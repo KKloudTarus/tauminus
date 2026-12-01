@@ -40,3 +40,14 @@ test("fonts come from bundled packages, never from the network", () => {
   const html = readFileSync(join(src, "..", "index.html"), "utf8");
   expect(html).not.toMatch(/fonts\.googleapis|fonts\.gstatic/u);
 });
+
+test("every font the app preloads is declared by a bundled package", () => {
+  const main = readFileSync(join(src, "main.tsx"), "utf8");
+  const families = [...main.matchAll(/fonts\.load\('[^"']*"([^"]+)"/gu)].map((m) => m[1] ?? "");
+  expect(families.length).toBeGreaterThan(0);
+  const styles = readFileSync(join(src, "app", "styles.css"), "utf8");
+  for (const family of families) {
+    const pkg = family.replace(" Variable", "").toLowerCase().replaceAll(" ", "-");
+    expect(styles).toContain(`@fontsource-variable/${pkg}/`);
+  }
+});
