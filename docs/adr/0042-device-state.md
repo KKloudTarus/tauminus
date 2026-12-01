@@ -102,18 +102,28 @@ rewrite, so an older device never erases a value that a newer one saved.
   The WAL goes with the database whenever it exists, because it can hold
   committed transactions that are not in the main file. Moving only the main
   file would let a fresh database discard that WAL.
-- A quarantine is a sequence of renames, so the store records it before it
-  starts (a `state.db.quarantine` file naming the target time) and removes the
-  record when the last rename is done. On startup, a record that is still there
-  means a quarantine was interrupted. The store finishes the renames that
-  remain, and never creates a fresh `state.db` while the record exists. If a
-  rename fails, the store stays closed and reports the error. A fresh database
-  therefore never sits beside a half-moved old one, and nothing is deleted.
-- When a quarantine finishes, whether in the same start or by resuming an
-  interrupted one, the user is told once. The notice says the workspace could
-  not be read, that a fresh one was created, and where the preserved files are
-  (the folder and the `state.db.broken-<time>` names). It is shown at the next
-  window and not again after the user dismisses it.
+- A quarantine is a sequence of renames followed by a notice, so the store keeps
+  a record (a `state.db.quarantine` file) through four phases and removes it
+  only at the end:
+  1. **Renaming.** The record names the target time and the files to move.
+  2. **Creating.** All renames are done. The record now also holds the full
+     paths of the preserved files, and the store creates the fresh database.
+  3. **Notice pending.** The fresh database is ready and committed. The record
+     stays, and the next window shows the notice with the preserved paths.
+  4. **Done.** The user dismisses the notice. The store removes the record.
+  A restart in any phase resumes from the record: phase 1 finishes the
+  remaining renames, phase 2 creates the fresh database if it is not there yet
+  (and never reuses a half-written one), and phase 3 shows the notice again.
+  The store never creates a fresh `state.db` while the record is in phase 1, and
+  a start after phase 2 never opens an empty workspace without the notice
+  pending. If a rename fails, the store stays closed and reports the error.
+  Acceptance includes a restart immediately after the final rename, one after
+  the fresh database is created, and one before the notice is dismissed. Nothing
+  is deleted.
+- The notice says the workspace could not be read, that a fresh one was
+  created, and where the preserved files are (the folder and the
+  `state.db.broken-<time>` names). It is shown at each window until the user
+  dismisses it, and not again after.
 - A JSON document that does not parse, or has a newer version, is reported and
   never overwritten ([ADR 0005](0005-saved-hosts.md)).
 
@@ -168,8 +178,10 @@ marks.
   option to import it again as a separate set. Nothing is overwritten. A start
   with the key and no marker imports. A start with the marker and no key does
   nothing.
-- The theme, key bindings, sidebar width and update notes move the same way,
-  each with its own marker, digest and the same rule for a changed value.
+- The theme, key bindings, sidebar width, update notes and the vault idle
+  timeout (`tauminus.vault.idleMinutes`) move the same way, each with its own
+  marker, digest and the same rule for a changed value. A user who set the
+  idle timeout to one minute keeps one minute, not the default fifteen.
 - The webview has nothing to lose: clearing its storage changes nothing.
 - A device restores its own layout and nothing else. Two devices of one user can
   never overwrite each other's layout.
