@@ -1,0 +1,42 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Two rules of docs/design.md that a stylesheet can break without any test
+// noticing: colors are written only in tokens.css, and no font is fetched.
+
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+import { expect, test } from "vitest";
+
+const src = join(import.meta.dirname, "..");
+
+function files(dir: string, ext: RegExp): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) return files(path, ext);
+    return ext.test(name) ? [path] : [];
+  });
+}
+
+const RAW = /#[\da-f]{3,8}\b|\b(?:rgba?|hsla?|oklch|oklab|lab|lch|hwb)\(/iu;
+
+test("no stylesheet except tokens.css writes a color value", () => {
+  const offenders = files(src, /\.css$/u)
+    .filter((path) => !path.endsWith(join("design", "tokens.css")))
+    .filter((path) => RAW.test(readFileSync(path, "utf8")));
+  expect(offenders).toEqual([]);
+});
+
+test("fonts come from bundled packages, never from the network", () => {
+  // An inline SVG carries its xmlns, which is a name and not a request.
+  const sheets = files(src, /\.css$/u).map((path) =>
+    readFileSync(path, "utf8").replaceAll(/url\("data:[^"]*"\)/gu, ""),
+  );
+  for (const sheet of sheets) {
+    expect(sheet).not.toMatch(/https?:\/\//u);
+    expect(sheet).not.toMatch(/fonts\.googleapis|fonts\.gstatic/u);
+  }
+  const html = readFileSync(join(src, "..", "index.html"), "utf8");
+  expect(html).not.toMatch(/fonts\.googleapis|fonts\.gstatic/u);
+});

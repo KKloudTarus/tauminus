@@ -1,32 +1,47 @@
 # Design system
 
-The desktop UI draws every color, surface, and control from the tokens and
-classes in `apps/desktop/src/app/styles.css`. New UI uses them instead of raw
-colors or `current/NN` opacities, so both themes and the phone layout keep
-working without extra code.
+The desktop UI draws every color, surface, and control from the tokens in
+`apps/desktop/src/design/tokens.css` and the classes in
+`apps/desktop/src/app/styles.css`. New UI uses them instead of raw colors or
+`current/NN` opacities, so both themes and the phone layout keep working
+without extra code.
 
 ## Tokens
 
-Each token is a CSS custom property, defined once per theme, and exposed to
-Tailwind as a color (`bg-surface-2`, `text-muted`, `border-line`).
+`tokens.css` is the only file that writes a color value. UI colors are oklch
+under `--tm-*` names. Terminal colors are hex, since xterm.js reads them for
+its WebGL glyph atlas. Light is the default, `.dark` and `.light` force a
+theme, and with neither class the system preference decides.
 
 | Token | Use |
 |---|---|
-| `--background` | Window chrome: tab bar, gaps |
-| `--surface-1` | Docked panels (host list), inputs, secondary buttons |
-| `--surface-2` | Hover and selected rows |
-| `--surface-3` | Dialogs, the palette, popovers |
-| `--line`, `--line-strong` | Hairlines; strong for control borders |
-| `--foreground`, `--muted`, `--faint` | Text levels; all three keep 4.5:1 on every surface |
-| `--accent`, `--accent-soft`, `--accent-fg` | Primary action, selection tint, text on accent |
-| `--ok`, `--warn`, `--danger` | State |
-| `--prod`, `--prod-soft` | Production hosts only |
-| `--scrim` | Behind modal content |
+| `--tm-bg`, `--tm-rail`, `--tm-pane`, `--tm-elev` | Surfaces: window, side rail, panes, dialogs and popovers |
+| `--tm-select` | Selected row |
+| `--tm-line`, `--tm-line-strong` | Hairlines; strong for control borders |
+| `--tm-text`, `--tm-text2`, `--tm-muted`, `--tm-dim` | Text levels; all keep 4.5:1 on every surface |
+| `--tm-accent`, `--tm-accent-soft`, `--tm-on-accent` | Selection and links, tint, text on accent |
+| `--tm-primary`, `--tm-primary-hover`, `--tm-on-primary` | Primary buttons |
+| `--tm-green`, `--tm-amber`, `--tm-red`, `--tm-sky` | State |
+| `--tm-prod-fill`, `--tm-prod-soft` | Production hosts only |
+| `--tm-red-soft`, `--tm-warn-bg` | Error and warning banners |
+| `--tm-diff-*`, `--tm-git-*`, `--tm-syn-*`, `--tm-fi-*` | Diffs, git status, syntax, file types |
+| `--tm-tooltip-bg`, `--tm-tooltip-fg`, `--tm-scrim`, `--tm-shadow-lg` | Tooltips, modal backdrop, elevation |
+| `--tm-radius*`, `--tm-space-*`, `--tm-font-*`, `--tm-focus-ring` | Scales shared by both themes |
 | `--terminal-*` | xterm.js theme: background, foreground, cursor, selection, 16 ANSI colors |
 
-`src/app/theme-contrast.test.ts` checks the WCAG contrast of every text token
-and ANSI color, and that the two copies of each theme in `styles.css` match.
-A palette change that fails it does not ship.
+The names `--background`, `--surface-1` to `--surface-3`, `--foreground`,
+`--muted`, `--faint`, `--accent`, `--ok`, `--warn`, `--danger`, `--prod` and the
+rest of the old set remain in `styles.css` as aliases of the tokens above. They
+go away as the old screens are replaced.
+
+Fonts are Geist (UI) and JetBrains Mono (code and terminal), bundled through
+fontsource, so the app never fetches a font.
+
+Three tests guard this file. `src/app/theme-contrast.test.ts` checks the WCAG
+contrast of every text token, status color, syntax color and ANSI color, and
+that the two copies of each theme match. `src/design/design-rules.test.ts`
+fails when another stylesheet writes a color or when a stylesheet or
+`index.html` names a font host. A palette change that fails them does not ship.
 
 ## Component classes
 
