@@ -15,7 +15,7 @@ publish.workspace = true
 portable-pty.workspace = true
 tauminus-app.workspace = true
 tauminus-domain.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]

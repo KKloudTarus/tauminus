@@ -1,0 +1,375 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Projects in memory for tests and the `e2e` build. It follows the backend's
+// rules: paths normalised per OS family, one project per folder on a host,
+// 2 000 in all and 512 per host, order kept per host, Home first and fixed.
+// Folders and repositories are declared up front; the real backend asks the
+// host. Remove runs nothing, as in the backend (`commandsRun` stays 0).
+
+import {
+  MAX_PATH_BYTES,
+  MAX_PROJECTS,
+  MAX_PROJECTS_PER_HOST,
+  type AddedProjectView,
+  type GitView,
+  type ProblemKind,
+  type ProjectAddInput,
+  type ProjectCheck,
+  type ProjectView,
+  type ProjectsClient,
+} from "./projects.ts";
+import { SessionCommandError } from "./sessions.ts";
+
+export type OsFamily = "posix" | "windows";
+
+/** A folder on a host: `null` for This computer, else a saved host's id. */
+export interface FakeFolder {
+  host: string | null;
+  path: string;
+  /** Absent: it exists and can be listed. */
+  problem?: Exclude<ProblemKind, "unreachable"> | undefined;
+}
+
+export interface FakeRepo {
+  host: string | null;
+  root: string;
+  /** `null` is a detached HEAD. */
+  branch: string | null;
+}
+
+export interface FakeProjectsOptions {
+  /** Folders that exist; a path not listed is missing. */
+  folders?: readonly FakeFolder[];
+  repos?: readonly FakeRepo[];
+  /** Saved hosts that exist; a project on another one is kept, flagged. */
+  hosts?: () => readonly string[];
+  /** Saved hosts that write Windows paths. */
+  windowsHosts?: readonly string[];
+  /** This computer's home folder. Absent: no Home project. */
+  home?: string;
+  /** Whether This computer writes Windows paths. */
+  localWindows?: boolean;
+}
+
+const reserved = /[<>:"|?*]/u;
+
+function fail(code: SessionCommandError["code"], message: string): never {
+  throw new SessionCommandError({ code, message });
+}
+
+function bytes(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+function hasControl(text: string): boolean {
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
+/** Resolves `.` and `..` below a root, the way the backend does. */
+function resolve(parts: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const part of parts) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") out.pop();
+    else out.push(part);
+  }
+  return out;
+}
+
+/**
+ * The backend's `HostPath::parse`: absolute, no control characters, at most
+ * 4 KiB, trailing separators removed, `.` and `..` resolved lexically.
+ * Throws a `path:` error.
+ */
+function refuse(why: string): never {
+  return fail("invalid_argument", `path: ${why}`);
+}
+
+export function normalisePath(family: OsFamily, text: string): string {
+  if (text === "") refuse("the path is empty");
+  if (bytes(text) > MAX_PATH_BYTES) refuse(`a path is at most ${MAX_PATH_BYTES} bytes`);
+  if (hasControl(text)) refuse("a path holds no NUL or control characters");
+  const absolute = "the path must be absolute";
+  if (family === "posix") {
+    if (!text.startsWith("/")) refuse(absolute);
+    const parts = resolve(text.split("/"));
+    return parts.length === 0 ? "/" : parts.map((p) => `/${p}`).join("");
+  }
+  const unified = text.replaceAll("/", "\\");
+  const check = (name: string) => {
+    if (reserved.test(name)) refuse(`the path has a name Windows does not allow: ${name}`);
+  };
+  let prefix: string;
+  let rest: string;
+  let unc = false;
+  if (unified.startsWith("\\\\")) {
+    const [server = "", share = "", ...tail] = unified.slice(2).split("\\");
+    if (server === "" || share === "") refuse(absolute);
+    for (const name of [server, share]) {
+      check(name);
+      if (name === "." || name === "..")
+        refuse(`the path has a name Windows does not allow: ${name}`);
+    }
+    prefix = `\\\\${server}\\${share}`;
+    rest = tail.join("\\");
+    unc = true;
+  } else if (/^[A-Za-z]:\\/u.test(unified)) {
+    prefix = `${unified.slice(0, 1).toUpperCase()}:`;
+    rest = unified.slice(3);
+  } else {
+    return refuse(absolute);
+  }
+  const parts = resolve(rest.split("\\"));
+  parts.forEach(check);
+  if (parts.length === 0) return unc ? prefix : `${prefix}\\`;
+  return prefix + parts.map((p) => `\\${p}`).join("");
+}
+
+/** What two paths compare as: Windows ignores case. */
+function key(family: OsFamily, path: string): string {
+  return family === "windows" ? path.toLowerCase() : path;
+}
+
+function within(family: OsFamily, path: string, root: string): boolean {
+  const [p, r] = [key(family, path), key(family, root)];
+  const sep = family === "posix" ? "/" : "\\";
+  return p.startsWith(r) && (r.endsWith(sep) || p.length === r.length || p[r.length] === sep);
+}
+
+function lastName(family: OsFamily, path: string): string {
+  const sep = family === "posix" ? "/" : "\\";
+  const last = path.split(sep).at(-1) ?? "";
+  const isRoot =
+    family === "posix" ? path === "/" : /^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)$/u.test(path);
+  return isRoot || last === "" ? path : last;
+}
+
+interface Stored {
+  id: string;
+  host: string | null;
+  path: string;
+  name: string;
+  origin: ProjectView["origin"];
+}
+
+function chars(text: string): string[] {
+  return Array.from(text);
+}
+
+function hostSort(a: string | null, b: string | null): number {
+  if (a === b) return 0;
+  if (a === null) return -1;
+  if (b === null) return 1;
+  return a < b ? -1 : 1;
+}
+
+function problemMessage(kind: ProblemKind): string {
+  return {
+    missing: "the folder does not exist",
+    notADirectory: "the path is not a folder",
+    unreadable: "the folder cannot be read",
+    unreachable: "the host could not be asked",
+  }[kind];
+}
+
+function checkName(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed === "" || chars(trimmed).length > 128 || hasControl(trimmed)) {
+    fail("invalid_argument", "name: name must be 1 to 128 characters with no control characters");
+  }
+  return trimmed;
+}
+
+export interface FakeProjects extends ProjectsClient {
+  /** Commands the fake ran on a host: only `add` and `check` ask it. */
+  readonly commandsRun: () => number;
+  /** The folder is gone from the host (moved, deleted). */
+  readonly removeFolder: (host: string | null, path: string) => void;
+  /** The folder exists, or has `problem` (lost its permissions). */
+  readonly setFolder: (folder: FakeFolder) => void;
+}
+
+export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
+  const folders = [...(options.folders ?? [])];
+  let stored: Stored[] = [];
+  let next = 1;
+  let run = 0;
+  const hostsNow = () => options.hosts?.() ?? [];
+  const familyOf = (host: string | null): OsFamily =>
+    host === null
+      ? options.localWindows
+        ? "windows"
+        : "posix"
+      : options.windowsHosts?.includes(host)
+        ? "windows"
+        : "posix";
+  const homeView = (): ProjectView[] =>
+    options.home === undefined
+      ? []
+      : [
+          {
+            id: "home",
+            host: null,
+            hostKnown: true,
+            path: normalisePath(familyOf(null), options.home),
+            name: "Home",
+            origin: { kind: "manual" },
+            order: 0,
+            home: true,
+          },
+        ];
+
+  const orderOf = (host: string | null) => stored.filter((p) => p.host === host);
+  const view = (p: Stored, order: number): ProjectView => ({
+    id: p.id,
+    host: p.host,
+    hostKnown: p.host === null || hostsNow().includes(p.host),
+    path: p.path,
+    name: p.name,
+    origin: p.origin,
+    order,
+    home: false,
+  });
+  /** One pass: the stored list is by host, then order, so order counts up per host. */
+  const list = (): ProjectView[] => {
+    const counts = new Map<string | null, number>();
+    const rest = stored
+      .toSorted((a, b) => hostSort(a.host, b.host))
+      .map((p) => {
+        const order = counts.get(p.host) ?? 0;
+        counts.set(p.host, order + 1);
+        return view(p, order);
+      });
+    return [...homeView(), ...rest];
+  };
+  const find = (id: string): Stored => {
+    if (id === "home") {
+      return fail("not_allowed", "the Home project cannot be renamed, moved, removed or reordered");
+    }
+    return stored.find((p) => p.id === id) ?? fail("not_found", `no project ${id}`);
+  };
+  const withPath = (host: string | null, path: string): Stored | undefined =>
+    stored.find(
+      (p) => p.host === host && key(familyOf(host), p.path) === key(familyOf(host), path),
+    );
+  const duplicate = (other: Stored): never =>
+    fail("invalid_argument", `path: this folder is already the project "${other.name}"`);
+  const probe = (host: string | null, path: string): ProblemKind | null => {
+    run += 1;
+    const family = familyOf(host);
+    const found = folders.find((f) => f.host === host && key(family, f.path) === key(family, path));
+    return found === undefined ? "missing" : (found.problem ?? null);
+  };
+  const gitOf = (host: string | null, path: string): GitView | null => {
+    run += 1;
+    const family = familyOf(host);
+    const repo = options.repos?.find((r) => r.host === host && within(family, path, r.root));
+    return repo === undefined ? null : { root: repo.root, branch: repo.branch };
+  };
+
+  return {
+    commandsRun: () => run,
+    removeFolder: (host, path) => {
+      const family = familyOf(host);
+      const at = folders.findIndex(
+        (f) => f.host === host && key(family, f.path) === key(family, path),
+      );
+      if (at >= 0) folders.splice(at, 1);
+    },
+    setFolder: (folder) => {
+      const family = familyOf(folder.host);
+      const at = folders.findIndex(
+        (f) => f.host === folder.host && key(family, f.path) === key(family, folder.path),
+      );
+      if (at >= 0) folders.splice(at, 1);
+      folders.push(folder);
+    },
+    list: () => Promise.resolve(list()),
+    add: async (input: ProjectAddInput): Promise<AddedProjectView> => {
+      const host = input.host ?? null;
+      if (host !== null && !hostsNow().includes(host)) {
+        return fail("not_found", `no saved host ${host}`);
+      }
+      const path = normalisePath(familyOf(host), input.path);
+      const given = input.name?.trim();
+      const name = checkName(
+        given
+          ? given
+          : chars(lastName(familyOf(host), path))
+              .slice(0, 128)
+              .join(""),
+      );
+      const existing = withPath(host, path);
+      if (existing) return duplicate(existing);
+      const problem = probe(host, path);
+      if (problem !== null) fail("invalid_argument", `path: ${problemMessage(problem)}`);
+      if (stored.length >= MAX_PROJECTS) fail("limit_reached", `at most ${MAX_PROJECTS} projects`);
+      if (orderOf(host).length >= MAX_PROJECTS_PER_HOST) {
+        fail("limit_reached", `at most ${MAX_PROJECTS_PER_HOST} projects on one host`);
+      }
+      const project: Stored = {
+        id: `project-${next++}`,
+        host,
+        path,
+        name,
+        origin: input.origin === "assignSession" ? { kind: "assignSession" } : { kind: "manual" },
+      };
+      stored = [...stored, project];
+      return {
+        projects: list(),
+        added: list().find((p) => p.id === project.id) ?? view(project, 0),
+        git: gitOf(host, path),
+      };
+    },
+    rename: async (id, name) => {
+      const project = find(id);
+      project.name = checkName(name);
+      return list();
+    },
+    setPath: async (id, path) => {
+      const project = find(id);
+      const normal = normalisePath(familyOf(project.host), path);
+      if (key(familyOf(project.host), normal) !== key(familyOf(project.host), project.path)) {
+        const other = withPath(project.host, normal);
+        if (other && other.id !== id) return duplicate(other);
+        const problem = probe(project.host, normal);
+        if (problem !== null) fail("invalid_argument", `path: ${problemMessage(problem)}`);
+      }
+      project.path = normal;
+      return list();
+    },
+    remove: async (id) => {
+      const project = find(id);
+      stored = stored.filter((p) => p !== project);
+      return list();
+    },
+    move: async (id, position) => {
+      const project = find(id);
+      const same = orderOf(project.host);
+      if (!Number.isInteger(position) || position < 0 || position >= same.length) {
+        fail(
+          "invalid_argument",
+          `position ${position} is past the ${same.length} projects on the host`,
+        );
+      }
+      const others = same.filter((p) => p !== project);
+      others.splice(position, 0, project);
+      stored = [...stored.filter((p) => p.host !== project.host), ...others];
+      return list();
+    },
+    check: async (id): Promise<ProjectCheck> => {
+      const home = id === "home" ? homeView()[0] : undefined;
+      const project = home === undefined ? find(id) : { host: null, path: home.path };
+      const problem = probe(project.host, project.path);
+      if (problem !== null) {
+        return { problem: { kind: problem, message: problemMessage(problem) }, git: null };
+      }
+      return { problem: null, git: gitOf(project.host, project.path) };
+    },
+  };
+}

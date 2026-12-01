@@ -1,0 +1,290 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A folder on a host, normalised by the host's OS family.
+//!
+//! Normalising is lexical: it never asks the host, so a symlink is not
+//! followed and a `..` after one resolves against the written path.
+
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
+use thiserror::Error;
+
+/// Longest path, in bytes, before and after normalising.
+pub const MAX_PATH: usize = 4096;
+
+/// How a host writes paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OsFamily {
+    /// `/` separates, names are case sensitive.
+    Posix,
+    /// `\` or `/` separate, drive letters and UNC shares, names ignore case.
+    Windows,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PathError {
+    #[error("the path is empty")]
+    Empty,
+    #[error("a path is at most {MAX_PATH} bytes")]
+    TooLong,
+    #[error("a path holds no NUL or control characters")]
+    Control,
+    #[error(
+        "the path must be absolute, from / on Linux and macOS, or from a drive or share on Windows"
+    )]
+    NotAbsolute,
+    #[error("the path has a name Windows does not allow: {0}")]
+    Name(String),
+}
+
+/// A normalised absolute path with the family that reads it.
+///
+/// Equality, order and hashing use a comparison key, so `C:/Work` and
+/// `c:\work` are one path on Windows while `/srv/App` and `/srv/app` are two
+/// on Linux. [`HostPath::as_str`] keeps the case the user wrote.
+#[derive(Debug, Clone)]
+pub struct HostPath {
+    family: OsFamily,
+    text: String,
+    key: String,
+}
+
+impl HostPath {
+    /// Checks and normalises `text`: absolute, no NUL or control characters,
+    /// at most [`MAX_PATH`] bytes, trailing separators removed, `.` dropped
+    /// and `..` resolved (at a root it stays at the root).
+    ///
+    /// O(length): one pass to check, one to split, one to join.
+    ///
+    /// # Errors
+    /// See [`PathError`].
+    pub fn parse(family: OsFamily, text: &str) -> Result<Self, PathError> {
+        if text.is_empty() {
+            return Err(PathError::Empty);
+        }
+        if text.len() > MAX_PATH {
+            return Err(PathError::TooLong);
+        }
+        if text.chars().any(char::is_control) {
+            return Err(PathError::Control);
+        }
+        let normal = match family {
+            OsFamily::Posix => posix(text)?,
+            OsFamily::Windows => windows(text)?,
+        };
+        if normal.len() > MAX_PATH {
+            return Err(PathError::TooLong);
+        }
+        let key = match family {
+            OsFamily::Posix => normal.clone(),
+            OsFamily::Windows => normal.to_lowercase(),
+        };
+        Ok(Self {
+            family,
+            text: normal,
+            key,
+        })
+    }
+
+    /// Reads a stored path, whose family its first character gives: a
+    /// normalised POSIX path starts with `/`, a normalised Windows path with
+    /// a drive letter or `\\`. O(length).
+    ///
+    /// # Errors
+    /// See [`PathError`].
+    pub fn parse_stored(text: &str) -> Result<Self, PathError> {
+        let family = if text.starts_with('/') {
+            OsFamily::Posix
+        } else {
+            OsFamily::Windows
+        };
+        Self::parse(family, text)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    #[must_use]
+    pub fn family(&self) -> OsFamily {
+        self.family
+    }
+
+    fn separator(&self) -> char {
+        match self.family {
+            OsFamily::Posix => '/',
+            OsFamily::Windows => '\\',
+        }
+    }
+
+    /// The last name, or `None` for a root (`/`, `C:\`, `\\server\share`).
+    #[must_use]
+    pub fn file_name(&self) -> Option<&str> {
+        let sep = self.separator();
+        let last = self.text.rsplit(sep).next()?;
+        let root = match self.family {
+            OsFamily::Posix => self.text == "/",
+            OsFamily::Windows => self.root_len() >= self.text.len() || last.is_empty(),
+        };
+        (!root && !last.is_empty()).then_some(last)
+    }
+
+    /// Length of the Windows root prefix in `text`.
+    fn root_len(&self) -> usize {
+        if self.text.starts_with("\\\\") {
+            // `\\server\share`: the second separator after the two leading.
+            let rest = &self.text[2..];
+            let first = rest.find('\\').unwrap_or(rest.len());
+            let after = &rest[(first + 1).min(rest.len())..];
+            let second = after.find('\\').unwrap_or(after.len());
+            2 + first + 1 + second
+        } else {
+            3
+        }
+    }
+
+    /// Whether this path is `root` or lies under it, compared on directory
+    /// boundaries: `/srv/app2` is not within `/srv/app`. O(length).
+    #[must_use]
+    pub fn within(&self, root: &Self) -> bool {
+        if self.family != root.family || !self.key.starts_with(&root.key) {
+            return false;
+        }
+        let sep = self.separator();
+        root.key.ends_with(sep)
+            || self.key.len() == root.key.len()
+            || self.key[root.key.len()..].starts_with(sep)
+    }
+}
+
+impl PartialEq for HostPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.family == other.family && self.key == other.key
+    }
+}
+
+impl Eq for HostPath {}
+
+impl Hash for HostPath {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.family.hash(state);
+        self.key.hash(state);
+    }
+}
+
+impl PartialOrd for HostPath {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HostPath {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.family, &self.key).cmp(&(other.family, &other.key))
+    }
+}
+
+impl fmt::Display for HostPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// Resolves `.` and `..` over `parts` below a root: `..` at the root
+/// removes nothing.
+fn resolve<'a>(parts: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    for part in parts {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            name => out.push(name),
+        }
+    }
+    out
+}
+
+fn posix(text: &str) -> Result<String, PathError> {
+    if !text.starts_with('/') {
+        return Err(PathError::NotAbsolute);
+    }
+    let parts = resolve(text.split('/'));
+    if parts.is_empty() {
+        return Ok("/".to_owned());
+    }
+    let mut out = String::with_capacity(text.len());
+    for part in parts {
+        out.push('/');
+        out.push_str(part);
+    }
+    Ok(out)
+}
+
+fn windows(text: &str) -> Result<String, PathError> {
+    let unified = text.replace('/', "\\");
+    let bytes = unified.as_bytes();
+    let (prefix, rest, unc) = if let Some(unc) = unified.strip_prefix("\\\\") {
+        let mut parts = unc.splitn(3, '\\');
+        let server = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        if server.is_empty() || share.is_empty() {
+            return Err(PathError::NotAbsolute);
+        }
+        for name in [server, share] {
+            check_name(name)?;
+            if name == "." || name == ".." {
+                return Err(PathError::Name(name.to_owned()));
+            }
+        }
+        (
+            format!("\\\\{server}\\{share}"),
+            parts.next().unwrap_or_default().to_owned(),
+            true,
+        )
+    } else if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+    {
+        (
+            format!("{}:", char::from(bytes[0].to_ascii_uppercase())),
+            unified[3..].to_owned(),
+            false,
+        )
+    } else {
+        return Err(PathError::NotAbsolute);
+    };
+    let parts = resolve(rest.split('\\'));
+    for name in &parts {
+        check_name(name)?;
+    }
+    let mut out = prefix;
+    if parts.is_empty() {
+        if !unc {
+            out.push('\\');
+        }
+        return Ok(out);
+    }
+    for part in parts {
+        out.push('\\');
+        out.push_str(part);
+    }
+    Ok(out)
+}
+
+/// A name Windows refuses: reserved characters, which also keeps out
+/// alternate data streams (`:`) and the `\\?\` and `\\.\` device prefixes.
+fn check_name(name: &str) -> Result<(), PathError> {
+    if name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err(PathError::Name(name.to_owned()));
+    }
+    Ok(())
+}
