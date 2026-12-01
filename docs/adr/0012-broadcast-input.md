@@ -150,11 +150,12 @@ that is an agent session ([ADR 0037](0037-agent-status-from-events.md)). It
 reads the record, not the pane's screen and not a status copied when the list
 was built. A target passes unless it is one of:
 
-| Target | Reason given |
-|---|---|
-| **Needs input** | waiting for an answer |
-| **Unknown** | no status source, or none that answers |
-| **Stale** | the host's link was lost, so the status is old |
+| Target | Reason given | Confirm and send |
+|---|---|---|
+| **Needs input** | waiting for an answer | offered, under the conditions below |
+| **Unknown** | no status source, or none that answers | never |
+| **Stale** | the host's link was lost, so the status is old | never |
+| **Unreadable** | the record is missing or the lookup failed | never |
 
 A session that is not an agent session passes. The refusal names the session
 in the report with its reason. The lookup is a map read, O(1) per target, so
@@ -167,10 +168,23 @@ in the report with its reason. The lookup is a map read, O(1) per target, so
 - **Order of checks.** The gate runs first. A passing target then goes through
   the authentication-prompt checks above, and the pane's guard reads the line
   at Enter. Each check can only refuse more.
-- **Confirm and send.** The report offers **Confirm and send** per skipped
-  session. A confirmation covers one send of one text to that session. It
-  names the session and the status record it saw, and it is void when that
-  record changes or the app restarts. It is never stored.
+- **Confirm and send applies to Needs input only.** Unknown, Stale and
+  Unreadable are hard denials: the report gives the reason and offers no
+  confirmation, because the app has no current evidence of what the agent is
+  waiting for (spec 9.1). A Needs input target is offered it only while its
+  record is live (not Stale) and carries a source, such as a hook event or a
+  matched screen rule, that put it in that state.
+- **The confirmation is bound to that state.** A confirmation covers one send
+  of one text to one session. It records the session key, the `changed_at`
+  stamp, the input kind and the source of the record the user saw. At send
+  time the gate reads the record again and sends only if the session still
+  exists, is still in Needs input, is not Stale, and `changed_at`, input kind
+  and source match. When any of them differs (the agent answered, moved to
+  Working, lost its host link, or asked another question), the send to that
+  target is refused and reported as "status changed since confirmation", and
+  the user may confirm again against the new state. Other targets of the same
+  run are unaffected. A confirmation is held in memory only. It is void when
+  the app restarts and is never stored.
 - **Broadcast keys are never confirmed.** A key stream cannot ask a question
   per key. A target in Needs input is skipped for broadcast keys, and the user
   types in that pane. An interrupt sent through broadcast follows the same

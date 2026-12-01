@@ -197,10 +197,11 @@ its directory. The shell's own Tab completes paths.
   is not a completion of the word being typed.
 - An option's fixed values come from the spec only. A value that names a file
   gets nothing.
-- [Spec 15-R4](../spec.md#15-snippets-autocomplete-broadcast) lists "paths"
-  among the sources. This ADR records the decision where the two disagree, and
-  the spec line is to be amended to "commands, arguments, history and
-  snippets".
+- Spec 15-R4 listed "paths" among the sources. The spec line and
+  `docs/plan/requirements.md` are amended with this ADR to read "commands,
+  arguments, history and snippets" and to say that no path is completed
+  ([spec 15](../spec.md#15-snippets-autocomplete-broadcast)). The spec and
+  this ADR agree.
 - Branch, pod and unit names stay out for the same reason, as in the
   consequences above.
 
@@ -221,5 +222,4 @@ shell's own keys.
 - A user typing at an agent pane in Needs input is not offered a completion
   there (it is not at a marked shell prompt) and cannot have text pushed into
   that pane by a broadcast accept elsewhere.
-- Users who expected file names in the list use the shell's Tab. The spec and
-  the plan said paths once, and the ADR now says no.
+- Users who expected file names in the list use the shell's Tab.
