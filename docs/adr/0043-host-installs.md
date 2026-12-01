@@ -35,7 +35,7 @@ reaches the install code:
 - Preflight, the inventory refresh, a reconnect, a wake, a restore and sync run
   read-only probes. They have no call into the install path. A test runs each
   of them against a `HostExec` fake and fails if any executed argv is in the
-  install set (spec 4.5-R6, 4.6-R9, 25.7).
+  install set (plan requirements 4.5-R6 and 4.6-R9: "Preflight and every background check never upgrade a runtime" and "A background connection never ... installs"; spec 25.7).
 - Agents and the `tauminus` command have no install call
   ([ADR 0038](0038-agents-on-guarded-hosts.md)). A worker never gains it.
 - The backend builds an install plan and keeps it as a single-use approval.
@@ -63,8 +63,9 @@ reaches the install code:
 - A host with the `prod` tag also asks the user to type the host name, as for
   any large-impact command (spec 25 rule 4, [ADR 0006](0006-prod-guard.md)).
 
-An install needs a live link. With the link Reconnecting, Needs attention or
-Disabled, the buttons are disabled and say why. The cached inventory stays
+An install needs a live link. In any Connection state other than Connected
+(Connecting, Reconnecting, Needs attention, Unreachable, Disabled), the buttons
+are disabled and say why. The cached inventory stays
 visible with its time.
 
 ### Methods per OS family
@@ -110,9 +111,9 @@ The plan therefore carries an explicit scope:
   is shown in the dialog.
 - The two environment variables above turn off the upgrade of an already
   installed formula and the upgrade or reinstall of dependents. The list then
-  holds tmux and any dependency that is not installed yet. A list with a
-  formula that is already installed, or with any formula that is neither tmux
-  nor a missing dependency, is refused ("Homebrew would change other
+  holds the target (tmux, which an Update lists because it is installed) and
+  any dependency that is not installed yet. A list with any other formula, such
+  as an installed dependency or a dependent, is refused ("Homebrew would change other
   packages"). The dialog then shows the manual instructions.
 - The dialog states that Homebrew may compile a formula from source when no
   bottle exists for this macOS, that a compile runs the formula's build steps
@@ -135,12 +136,10 @@ Arch refuses an update because the supported way to refresh its index is a full
 system upgrade, and a single-package upgrade against a stale index leaves the
 system in a state the distribution does not support.
 
-Herdr Core uses the same table, the same permission rules and the same checks.
-Its package names and sources belong to the Herdr adapter and its license check
-in ADR 0044 (still to be written, open question in
-[ADR 0036](0036-agent-workspace.md)). Until ADR 0044 names a source for a
-family, **Install Herdr Core** is disabled on that family and the dependency
-shows Unsupported with the manual instructions.
+Herdr Core has no package-manager source. **Install Herdr Core** and its update
+stay Unsupported on every family, and the dependency shows the manual
+instructions. ADR 0044 records the Herdr adapter and the reason. The install
+path of this ADR serves tmux only.
 
 ### The existing install source decides
 
@@ -170,7 +169,7 @@ ways forward of spec 4.5: retry, another runtime, or a plain terminal.
 | Windows host, or an OS not in the table (NixOS, Gentoo, Void, OpenBSD, unknown) | no supported method on this OS |
 | Not root and `sudo -n` fails | needs root, `sudo` asks for a password |
 | Homebrew absent, or the prefix is not writable by the user, or the user is root | no usable Homebrew |
-| Homebrew dry run lists a formula that is not tmux or a missing dependency | Homebrew would change other packages |
+| Homebrew dry run lists a formula other than tmux and its missing dependencies | Homebrew would change other packages |
 | Plan rejected at the claim (account, policy, inventory, package or digest changed, expired, or already claimed) | the host or the approval changed |
 | Manual or unowned binary (above) | managed outside a package manager |
 | Arch update | needs a full system upgrade |
@@ -222,7 +221,7 @@ undo, and the instructions name it per family.
   by itself.
 - **The app stops mid-install.** The run writes a row in `state.db`
   ([ADR 0042](0042-device-state.md)) before the first command: host id, runtime,
-  argv, start time. It writes the end time and outcome after the check. At
+  effective account, argv, digest, start time. It writes the end time and outcome after the check. At
   the next start a row with no end time becomes `interrupted`, and the host's
   dependency shows Unknown with that time until a check runs. The row holds no
   log text and never syncs.
@@ -233,8 +232,9 @@ undo, and the instructions name it per family.
 - **Two clicks on one host.** The backend allows one install at a time per host
   id. The second request is refused with "install in progress" and the dialog of
   the first run opens. Two Tauminus devices, or a person on a shell, are
-  arbitrated by the package manager's own lock. The loser reports the manager's
-  message and keeps the status Unknown until a check runs.
+  arbitrated by the package manager's own lock. A lock failure is a non-zero exit. The
+  loser reports the manager's message and ends by the outcome table: the check
+  runs, and with no tmux found the status is Not installed with the log tail.
 - **Repeat after success.** `install` of an installed package is a no-op or an
   upgrade. The plan checks the status first, so a click on an Up to date host
   is refused.
@@ -252,8 +252,8 @@ undo, and the instructions name it per family.
   offers **Postpone**. The default button is Postpone.
 - A repository that carries tmux older than 3.2 installs it and the check
   reports Needs update. The tab view of [ADR 0024](0024-tmux-tabs.md) stays
-  off for that host with the reason. The named-session shortcut of ADR 0017 and
-  plain terminals keep working. No source build is offered.
+  off for that host with the reason. Plain terminals keep working. ADR 0044
+  removes the named-session shortcut of ADR 0017. No source build is offered.
 - A host that cannot reach its repositories fails in the package manager and
   shows its message. Tauminus does not push a package from this computer over
   SFTP, because that makes Tauminus the distributor of a binary for each
@@ -266,7 +266,7 @@ behind `HostExec`. The click and the shown argv are the same.
 
 ## Alternatives rejected
 
-- **Install during preflight or Add host.** Breaks spec 25 rule 7 and 4.5-R6.
+- **Install during preflight or Add host.** Breaks spec 25 rule 7 and plan requirement 4.5-R6.
 - **A static tmux binary shipped by Tauminus.** Tauminus would own security
   fixes for each architecture, and the host's package manager would not know the
   binary exists.
@@ -291,7 +291,8 @@ behind `HostExec`. The click and the shown argv are the same.
 - An interrupted install leaves the status Unknown until a check runs. The user
   sees one extra step instead of a wrong answer.
 - Outside Homebrew the dialog does not list the dependencies a manager would pull in. A later change can read each manager's dry run, once its output format is verified per family.
-- Herdr Core installs wait for ADR 0044. The rules above apply to it unchanged.
+- Herdr Core gets no install or update here. ADR 0044 owns that decision.
+- Unverified, to check on a Mac and a Linux host before `M3-05` starts: that `brew upgrade` accepts `--force-bottle` (if it does not, the Homebrew Update row stays refused), and that tmux refuses a client whose protocol version differs from the server's (if it does not, the version-skew warning is removed and the inventory still shows both versions).
 - `HostExec` gains a streaming mode and a per-call deadline. The 1 MiB cap stays.
 - The install path, the plan store, the `state.db` table and the refusal table
   each need tests in the change that implements them (`M3-05`). The tests
