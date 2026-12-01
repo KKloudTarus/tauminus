@@ -7,7 +7,7 @@ import { render } from "vitest-browser-react";
 import { unnamedButtons } from "./audit.ts";
 import { Button, IconButton, Spinner } from "./Button.tsx";
 import { More } from "./icons.tsx";
-import { html, must, resetTheme, setTheme, THEMES } from "./test-support.tsx";
+import { across, html, must, resetTheme, setTheme, THEMES } from "./test-support.tsx";
 
 afterEach(() => {
   resetTheme();
@@ -141,6 +141,8 @@ describe("Button in both themes", () => {
       await expect.element(screen.getByRole("button", { name: "Primary" })).toBeVisible();
       const primary = screen.getByRole("button", { name: "Primary" }).element();
       expect(getComputedStyle(primary).backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+      const painted = across(() => getComputedStyle(primary).backgroundColor);
+      expect(painted.light).not.toBe(painted.dark);
       await expect
         .element(screen.getByRole("button", { name: "More" }))
         .toHaveAttribute("aria-pressed", "true");

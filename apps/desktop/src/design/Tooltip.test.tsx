@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { afterEach, describe, expect, it } from "vitest";
-import { userEvent } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Button, IconButton } from "./Button.tsx";
 import { More } from "./icons.tsx";
-import { html, resetTheme, setTheme, THEMES } from "./test-support.tsx";
-import { TOOLTIP_DELAY_MS, TooltipLayer } from "./Tooltip.tsx";
+import { across, html, resetTheme, setTheme, THEMES } from "./test-support.tsx";
+import { TOOLTIP_DELAY_MS, TOOLTIP_LEAVE_MS, TooltipLayer } from "./Tooltip.tsx";
 
 afterEach(resetTheme);
 
@@ -142,6 +142,21 @@ describe("Tooltip", () => {
   });
 });
 
+describe("Tooltip hover", () => {
+  it("stays while the pointer is on it and goes when the pointer leaves both", async () => {
+    const screen = await render(<Page />);
+    await settle();
+    const button = screen.getByRole("button", { name: "More actions" });
+    await userEvent.hover(button);
+    await shownAfter();
+    await userEvent.hover(page.elementLocator(html(tip())));
+    await sleep(TOOLTIP_LEAVE_MS + 250);
+    expect(tip()).not.toBeNull();
+    await userEvent.hover(screen.getByTestId("away"));
+    await expect.poll(tip).toBeNull();
+  });
+});
+
 describe("Tooltip in both themes", () => {
   for (const theme of THEMES) {
     it(`mounts with the ${theme} class`, async () => {
@@ -152,6 +167,8 @@ describe("Tooltip in both themes", () => {
       await shownAfter();
       expect(tip()?.getAttribute("role")).toBe("tooltip");
       expect(getComputedStyle(html(tip())).backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+      const painted = across(() => getComputedStyle(html(tip())).backgroundColor);
+      expect(painted.light).not.toBe(painted.dark);
     });
   }
 });

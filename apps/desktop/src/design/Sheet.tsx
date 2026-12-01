@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type KeyboardEvent, type ReactNode, useRef } from "react";
+import { type ReactNode, useRef } from "react";
 import { createPortal } from "react-dom";
 
 import { IconButton } from "./Button.tsx";
 import { cx } from "./cx.ts";
-import { LAYER_ATTR, trapTab, useModalFocus } from "./focus.ts";
+import { LAYER_ATTR, useModalFocus } from "./focus.ts";
 import { Close } from "./icons.tsx";
 
 export interface SheetProps {
@@ -21,16 +21,7 @@ export interface SheetProps {
 /** A panel that slides in from an edge over a scrim: the host drawer on a narrow window, a side inspector. Same focus rules as Dialog. */
 export function Sheet({ side = "left", label, onClose, children, className }: SheetProps) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
-  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "Escape") {
-      e.stopPropagation();
-      e.preventDefault();
-      onClose();
-      return;
-    }
-    if (ref.current) trapTab(e, ref.current);
-  };
+  useModalFocus(ref, { onEscape: onClose });
   return createPortal(
     <div
       className="tm-sheet-scrim"
@@ -51,7 +42,6 @@ export function Sheet({ side = "left", label, onClose, children, className }: Sh
         aria-modal="true"
         aria-label={label}
         tabIndex={-1}
-        onKeyDown={onKeyDown}
       >
         <IconButton label="Close" icon={<Close />} className="tm-sheet-close" onClick={onClose} />
         {children}

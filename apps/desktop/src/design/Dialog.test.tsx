@@ -9,7 +9,8 @@ import { render } from "vitest-browser-react";
 import { Button } from "./Button.tsx";
 import { Dialog, type DialogSize } from "./Dialog.tsx";
 import { TextInput } from "./Field.tsx";
-import { html, resetTheme, setTheme, THEMES, token } from "./test-support.tsx";
+import { ENTER_GUARD_MS } from "./focus.ts";
+import { across, html, resetTheme, setTheme, THEMES, token } from "./test-support.tsx";
 
 afterEach(resetTheme);
 
@@ -53,6 +54,82 @@ function Harness({
 }
 
 const active = () => document.activeElement;
+
+function Vanishing() {
+  const [shown, setShown] = useState(true);
+  const [open, setOpen] = useState(true);
+  return open ? (
+    <Dialog title="Vanish" onClose={() => setOpen(false)}>
+      {shown ? <Button onClick={() => setShown(false)}>Remove me</Button> : <p>Gone</p>}
+    </Dialog>
+  ) : null;
+}
+
+function VanishingWithFooter() {
+  const [shown, setShown] = useState(true);
+  return (
+    <Dialog title="Vanish" onClose={() => undefined} footer={<Button>Save</Button>}>
+      {shown ? <Button onClick={() => setShown(false)}>Remove me</Button> : <p>Gone</p>}
+    </Dialog>
+  );
+}
+
+function Auto() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)}>
+        Open it
+      </button>
+      {open ? (
+        <Dialog title="Auto" onClose={() => setOpen(false)}>
+          <input aria-label="Second" />
+          {/* oxlint-disable-next-line jsx-a11y/no-autofocus -- the test needs a child that takes focus itself */}
+          <input aria-label="Marked" autoFocus />
+        </Dialog>
+      ) : null}
+    </>
+  );
+}
+
+function Gone() {
+  const [open, setOpen] = useState(false);
+  return (
+    <main>
+      {open ? null : (
+        <button type="button" onClick={() => setOpen(true)}>
+          Open it
+        </button>
+      )}
+      {open ? (
+        <Dialog title="Gone" onClose={() => setOpen(false)}>
+          <p>Hello</p>
+        </Dialog>
+      ) : null}
+    </main>
+  );
+}
+
+function Danger({ log }: { log: string[] }) {
+  const [open, setOpen] = useState(true);
+  return open ? (
+    <Dialog
+      title="Delete host"
+      destructive
+      onClose={() => setOpen(false)}
+      footer={
+        <>
+          <Button onClick={() => setOpen(false)}>Cancel</Button>
+          <Button variant="danger" onClick={() => log.push("deleted")}>
+            Delete
+          </Button>
+        </>
+      }
+    >
+      <p>This cannot be undone.</p>
+    </Dialog>
+  ) : null;
+}
 
 describe("Dialog focus", () => {
   it("focuses data-autofocus before the first field", async () => {
@@ -187,6 +264,126 @@ describe("Dialog in both themes", () => {
       expect(getComputedStyle(dialog.element()).backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
       expect(getComputedStyle(document.documentElement).colorScheme).toBe(theme);
       expect(light).not.toBe("");
+      const painted = across(() => getComputedStyle(dialog.element()).backgroundColor);
+      expect(painted.light).not.toBe(painted.dark);
     });
   }
+});
+
+function Nested() {
+  const [outer, setOuter] = useState(true);
+  const [inner, setInner] = useState(false);
+  return outer ? (
+    <Dialog title="Outer" onClose={() => setOuter(false)}>
+      <Button onClick={() => setInner(true)}>Open inner</Button>
+      {inner ? (
+        <Dialog title="Inner" onClose={() => setInner(false)} footer={<Button>Done</Button>}>
+          <TextInput aria-label="Inner name" />
+        </Dialog>
+      ) : null}
+    </Dialog>
+  ) : null;
+}
+
+describe("Dialog layers", () => {
+  it("traps Tab in the inner dialog and closes only it on Escape", async () => {
+    const screen = await render(<Nested />);
+    const open = screen.getByRole("button", { name: "Open inner" });
+    await open.click();
+    const inner = screen.getByRole("dialog", { name: "Inner" }).element();
+    expect(inner.contains(active())).toBe(true);
+    // Close, Inner name, Done: five Tabs always stay inside the inner dialog.
+    for (let i = 0; i < 5; i += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- each key is pressed after the previous one
+      await userEvent.keyboard("{Tab}");
+      expect(inner.contains(active())).toBe(true);
+    }
+    await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+    expect(inner.contains(active())).toBe(true);
+    await userEvent.keyboard("{Escape}");
+    await expect.element(screen.getByRole("dialog", { name: "Inner" })).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("dialog", { name: "Outer" })).toBeVisible();
+    expect(active()).toBe(open.element());
+  });
+});
+
+describe("Dialog focus edge cases", () => {
+  it("closes on Escape after the focused control was removed", async () => {
+    const screen = await render(<Vanishing />);
+    await screen.getByRole("button", { name: "Remove me" }).click();
+    await expect.element(screen.getByText("Gone")).toBeVisible();
+    expect(active()).toBe(document.body);
+    await userEvent.keyboard("{Escape}");
+    await expect.element(screen.getByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("wraps Tab back into the dialog when focus fell to the body", async () => {
+    const screen = await render(<VanishingWithFooter />);
+    await screen.getByRole("button", { name: "Remove me" }).click();
+    await expect.element(screen.getByText("Gone")).toBeVisible();
+    await userEvent.keyboard("{Tab}");
+    expect(screen.getByRole("dialog").element().contains(active())).toBe(true);
+  });
+
+  it("keeps a child's autoFocus and still returns focus to the opener", async () => {
+    const screen = await render(<Auto />);
+    const opener = screen.getByRole("button", { name: "Open it" });
+    await opener.click();
+    expect(active()?.getAttribute("aria-label")).toBe("Marked");
+    await userEvent.keyboard("{Escape}");
+    await expect.element(screen.getByRole("dialog")).not.toBeInTheDocument();
+    expect(active()).toBe(opener.element());
+  });
+
+  it("falls back to the main landmark when the opener is gone", async () => {
+    const screen = await render(<Gone />);
+    await screen.getByRole("button", { name: "Open it" }).click();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(screen.getByRole("dialog")).not.toBeInTheDocument();
+    expect(active()?.tagName).toBe("MAIN");
+  });
+
+  it("ignores Escape while an input method is composing", async () => {
+    const screen = await render(<Harness dirty />);
+    await screen.getByRole("button", { name: "Open it" }).click();
+    const input = screen.getByLabelText("Name").element();
+    for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, ...init }),
+      );
+    }
+    expect(screen.getByRole("dialog").element()).toBeTruthy();
+    expect(document.body.querySelector(".tm-dialog-confirm:not([hidden])")).toBeNull();
+  });
+
+  it("is named by a non-string title", async () => {
+    const screen = await render(
+      <Dialog
+        title={
+          <span>
+            Rename <b>host</b>
+          </span>
+        }
+        onClose={() => undefined}
+      >
+        <p>Body</p>
+      </Dialog>,
+    );
+    await expect.element(screen.getByRole("dialog", { name: "Rename host" })).toBeVisible();
+  });
+});
+
+describe("destructive Dialog", () => {
+  it("focuses Cancel, ignores Enter for 300 ms, then lets it through", async () => {
+    const log: string[] = [];
+    const screen = await render(<Danger log={log} />);
+    expect(active()?.textContent).toBe("Cancel");
+    await userEvent.keyboard("{Enter}");
+    expect(screen.getByRole("dialog").element()).toBeTruthy();
+    expect(log).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, ENTER_GUARD_MS + 60));
+    await userEvent.keyboard("{Enter}");
+    await expect.element(screen.getByRole("dialog")).not.toBeInTheDocument();
+    expect(log).toEqual([]);
+  });
 });

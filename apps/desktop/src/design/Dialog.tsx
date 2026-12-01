@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { IconButton, Button } from "./Button.tsx";
 import { cx } from "./cx.ts";
-import { initialFocusTarget, LAYER_ATTR, trapTab, useModalFocus } from "./focus.ts";
+import { initialFocusTarget, LAYER_ATTR, useModalFocus } from "./focus.ts";
 import { Close } from "./icons.tsx";
 
 /** Widths in px: sm 440, md 540, lg 900, palette 600. The sizes live in primitives.css. */
@@ -26,6 +26,11 @@ export interface DialogProps {
   /** No header, for content that draws its own (the palette). */
   bare?: boolean;
   className?: string;
+  /**
+   * The action confirms something that cannot be undone: focus lands on Cancel
+   * and Enter is ignored for 300 ms after the dialog opens.
+   */
+  destructive?: boolean;
   /** "top" pins the top edge so the box does not jump as its content grows (the palette). */
   anchor?: "center" | "top";
 }
@@ -46,6 +51,7 @@ export function Dialog({
   label,
   dirty = false,
   bare = false,
+  destructive = false,
   className,
   anchor = "center",
 }: DialogProps) {
@@ -54,8 +60,7 @@ export function Dialog({
   const resume = useRef<HTMLElement | null>(null);
   const [asking, setAsking] = useState(false);
   const titleId = useId();
-  const name = label ?? (typeof title === "string" ? title : "Dialog");
-  useModalFocus(ref);
+  const name = label ?? (typeof title === "string" ? title : "this dialog");
 
   const ask = () => {
     resume.current =
@@ -69,6 +74,10 @@ export function Dialog({
     else onClose();
   };
   const keepEditing = () => setAsking(false);
+  useModalFocus(ref, {
+    onEscape: () => (asking ? keepEditing() : tryClose()),
+    destructive,
+  });
 
   const first = useRef(true);
   useEffect(() => {
@@ -84,17 +93,6 @@ export function Dialog({
       (back?.isConnected ? back : root ? initialFocusTarget(root) : null)?.focus();
     }
   }, [asking]);
-
-  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "Escape") {
-      e.stopPropagation();
-      e.preventDefault();
-      if (asking) keepEditing();
-      else tryClose();
-      return;
-    }
-    if (ref.current) trapTab(e, ref.current);
-  };
 
   return createPortal(
     <div
@@ -114,16 +112,16 @@ export function Dialog({
         className={cx("tm-dialog", `tm-size-${size}`, className)}
         role="dialog"
         aria-modal="true"
-        aria-label={name}
+        aria-label={label ?? (title ? undefined : "Dialog")}
+        aria-labelledby={label === undefined && title ? titleId : undefined}
         tabIndex={-1}
-        onKeyDown={onKeyDown}
       >
         <div ref={confirmRef} className="tm-dialog-confirm" hidden={!asking}>
           {asking ? (
             <>
               <div className="tm-dialog-head">
                 <div className="tm-dialog-titles">
-                  <h2 id={titleId}>Discard unsaved input?</h2>
+                  <h2>Discard unsaved input?</h2>
                 </div>
               </div>
               <div className="tm-dialog-body">
@@ -144,7 +142,7 @@ export function Dialog({
           {bare ? null : (
             <div className="tm-dialog-head">
               <div className="tm-dialog-titles">
-                <h2>{title}</h2>
+                <h2 id={titleId}>{title}</h2>
                 {description ? <p>{description}</p> : null}
               </div>
               <IconButton label="Close" icon={<Close />} onClick={tryClose} />

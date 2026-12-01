@@ -11,6 +11,15 @@ export interface TypeaheadState {
 /** How long a pause ends the current word. */
 export const TYPEAHEAD_RESET_MS = 700;
 
+/**
+ * Comparison form of a label or a typed prefix: lower case, accents removed
+ * (NFC and NFD input fold to the same text) and the Vietnamese d with stroke
+ * written as d, so typing "d" finds "Đà Nẵng" and "a" finds "Ấn Độ".
+ */
+export function fold(text: string): string {
+  return text.toLowerCase().normalize("NFD").replaceAll(/\p{M}/gu, "").replaceAll("\u0111", "d");
+}
+
 export const EMPTY: TypeaheadState = { text: "", at: 0 };
 
 export function typeaheadPush(state: TypeaheadState, key: string, now: number): TypeaheadState {
@@ -32,12 +41,13 @@ export function typeaheadMatch(
 ): number {
   const n = labels.length;
   if (n === 0 || text === "") return -1;
-  const cycling = text.split("").every((ch) => ch === text[0]);
-  const needle = cycling ? (text[0] ?? "") : text;
+  const word = fold(text);
+  const cycling = word.split("").every((ch) => ch === word[0]);
+  const needle = cycling ? (word[0] ?? "") : word;
   const first = cycling ? current + 1 : current;
   for (let step = 0; step < n; step += 1) {
     const i = (((first + step) % n) + n) % n;
-    if (!disabled[i] && (labels[i] ?? "").toLowerCase().startsWith(needle)) return i;
+    if (!disabled[i] && fold(labels[i] ?? "").startsWith(needle)) return i;
   }
   return -1;
 }

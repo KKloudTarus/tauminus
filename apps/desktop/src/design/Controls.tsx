@@ -1,9 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type ComponentPropsWithRef, type ReactNode, useEffect, useId, useRef } from "react";
+import {
+  type ComponentPropsWithRef,
+  type MouseEvent,
+  type ReactNode,
+  useEffect,
+  useId,
+  useRef,
+} from "react";
 
 import { cx } from "./cx.ts";
+import { Reason } from "./reason.tsx";
 
 export interface SwitchProps {
   checked: boolean;
@@ -30,6 +38,7 @@ export function Switch({
   className,
 }: SwitchProps) {
   const labelId = useId();
+  const reasonId = useId();
   const control = (
     <button
       id={id}
@@ -38,6 +47,7 @@ export function Switch({
       aria-checked={checked}
       aria-label={ariaLabel}
       aria-labelledby={label && !ariaLabel ? labelId : undefined}
+      aria-describedby={disabled && reason ? reasonId : undefined}
       aria-disabled={disabled || undefined}
       data-reason={disabled ? reason : undefined}
       className={cx("tm-switch", checked && "tm-on", !label && className)}
@@ -48,47 +58,85 @@ export function Switch({
       <span />
     </button>
   );
-  if (!label) return control;
+  const note = disabled && reason ? <Reason id={reasonId}>{reason}</Reason> : null;
+  if (!label) {
+    return (
+      <>
+        {control}
+        {note}
+      </>
+    );
+  }
   return (
-    <label className={cx("tm-switch-row", className)}>
-      {control}
-      <span id={labelId} className="tm-switch-label">
-        {label}
-      </span>
-    </label>
+    <>
+      <label className={cx("tm-switch-row", className)}>
+        {control}
+        <span id={labelId} className="tm-switch-label">
+          {label}
+        </span>
+      </label>
+      {note}
+    </>
   );
 }
 
-export interface CheckboxProps extends Omit<ComponentPropsWithRef<"input">, "type"> {
+interface ChoiceProps extends Omit<ComponentPropsWithRef<"input">, "type" | "disabled"> {
   label: ReactNode;
+  /** Unavailable. The input stays focusable (aria-disabled) so `reason` can show; it cannot change. */
+  disabled?: boolean;
+  reason?: string;
+}
+
+function Choice({
+  kind,
+  label,
+  disabled = false,
+  reason,
+  className,
+  onClick,
+  ...rest
+}: ChoiceProps & { kind: "checkbox" | "radio" }) {
+  const reasonId = useId();
+  const block = (e: MouseEvent<HTMLInputElement>) => {
+    if (disabled) e.preventDefault();
+    else onClick?.(e);
+  };
+  return (
+    <>
+      <label className={cx("tm-choice", className)}>
+        <input
+          {...rest}
+          type={kind}
+          className={kind === "radio" ? "tm-radio" : "tm-checkbox"}
+          aria-disabled={disabled || undefined}
+          aria-describedby={disabled && reason ? reasonId : rest["aria-describedby"]}
+          data-reason={disabled ? reason : undefined}
+          onClick={block}
+        />
+        <span>{label}</span>
+      </label>
+      {disabled && reason ? <Reason id={reasonId}>{reason}</Reason> : null}
+    </>
+  );
+}
+
+export interface CheckboxProps extends Omit<ChoiceProps, "ref"> {
   /** Neither checked nor unchecked: a parent of mixed children. */
   indeterminate?: boolean;
 }
 
-export function Checkbox({ label, indeterminate = false, className, ...rest }: CheckboxProps) {
+export function Checkbox({ indeterminate = false, ...rest }: CheckboxProps) {
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (input.current) input.current.indeterminate = indeterminate;
   }, [indeterminate]);
-  return (
-    <label className={cx("tm-choice", className)}>
-      <input {...rest} ref={input} type="checkbox" className="tm-checkbox" />
-      <span>{label}</span>
-    </label>
-  );
+  return <Choice {...rest} ref={input} kind="checkbox" />;
 }
 
-export interface RadioProps extends Omit<ComponentPropsWithRef<"input">, "type"> {
-  label: ReactNode;
-}
+export type RadioProps = ChoiceProps;
 
-export function Radio({ label, className, ...rest }: RadioProps) {
-  return (
-    <label className={cx("tm-choice", className)}>
-      <input {...rest} type="radio" className="tm-radio" />
-      <span>{label}</span>
-    </label>
-  );
+export function Radio(props: RadioProps) {
+  return <Choice {...props} kind="radio" />;
 }
 
 /** Radios that share a name form one group the arrow keys move through. */

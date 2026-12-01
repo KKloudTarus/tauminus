@@ -43,10 +43,20 @@ describe("icon adapter", () => {
 
   test("the lint rule forbids the package everywhere except the adapter", () => {
     const config = read(join(src, "..", "oxlint.config.ts"));
-    expect(config).toContain('group: ["@phosphor-icons/*"]');
+    expect(config).toContain('group: ["@phosphor-icons/**"]');
     expect(config).toMatch(
       /files: \["src\/design\/icons\.tsx"\],\s*rules: \{ "no-restricted-imports": "off" \}/u,
     );
+  });
+
+  test("no file requires or dynamically imports the package either", () => {
+    const offenders = files(src, /\.(?:ts|tsx)$/u)
+      .filter((path) => path !== self)
+      .filter((path) => /require\(\s*["']@phosphor-icons\//u.test(read(path)))
+      .map(rel);
+    expect(offenders).toEqual([]);
+    const config = read(join(src, "..", "oxlint.config.ts"));
+    expect(config).toContain('"typescript/no-require-imports": "error"');
   });
 
   test("the check itself catches an import", () => {
@@ -62,6 +72,22 @@ describe("icon-only buttons", () => {
     expect(iconButtonsWithoutLabel("<div>\n<IconButton\n  icon={<X />}\n/></div>")).toEqual([2]);
     expect(iconButtonsWithoutLabel('<IconButton label="Close" icon={<X />} />')).toEqual([]);
     expect(iconButtonsWithoutLabel("<IconButton\n label={name}\n icon={i} />")).toEqual([]);
+  });
+
+  test("the source check is not fooled by a > inside a prop", () => {
+    expect(iconButtonsWithoutLabel("<IconButton icon={<X />} onClick={() => f()} />")).toEqual([1]);
+    expect(
+      iconButtonsWithoutLabel(
+        '<IconButton\n  icon={<X />}\n  onClick={(e) => a > b}\n  label="Close"\n/>',
+      ),
+    ).toEqual([]);
+    expect(
+      iconButtonsWithoutLabel(
+        '<IconButton label="Go" icon={<Arrow direction={a > b ? 1 : 2} />} />',
+      ),
+    ).toEqual([]);
+    expect(iconButtonsWithoutLabel('<IconButton title="label=x" icon={<X />} />')).toEqual([1]);
+    expect(iconButtonsWithoutLabel("<IconButtonGroup />")).toEqual([]);
   });
 
   test("no source file renders an IconButton without a label", () => {
@@ -151,6 +177,54 @@ describe("motion", () => {
       .filter((d) => /(?<![\w-])\d*\.?\d+m?s\b/u.test(d.value))
       .filter((d) => d.selector !== ".tm-spinner .tm-spinner-arc");
     expect(offenders).toEqual([]);
+  });
+
+  test("under reduced motion transitions stop too, not only animations", () => {
+    const css = read(join(design, "primitives.css"));
+    const block =
+      /@media \(prefers-reduced-motion: reduce\) \{(\s*\.tm-dialog,[\s\S]*?)\n  \}\n/u.exec(
+        css,
+      )?.[1] ?? "";
+    expect(block).toMatch(/\.tm-btn,[\s\S]*?\.tm-switch > span,[\s\S]*?\{\s*transition: none;/u);
+    expect(block).toMatch(/\.tm-dialog,[\s\S]*?animation: none;/u);
+  });
+
+  test("touch targets come from the fixed tokens", () => {
+    const css = read(join(design, "primitives.css"));
+    const coarse = /@media \(pointer: coarse\) \{([\s\S]*?)\n  \}\n/u.exec(css)?.[1] ?? "";
+    expect(coarse).toContain("var(--tm-touch-target)");
+    expect(coarse).toContain("var(--tm-touch-field-text)");
+    expect(coarse).not.toMatch(/\b(?:height|width|min-height|min-width|font-size):\s*\d+px/u);
+    for (const cls of [
+      ".tm-btn",
+      ".tm-icon-btn",
+      ".tm-input",
+      ".tm-select",
+      ".tm-menu-item",
+      ".tm-select-opt",
+      ".tm-switch",
+      ".tm-choice",
+    ]) {
+      expect(coarse).toContain(cls);
+    }
+  });
+
+  test("the spinner's development check is gated by import.meta.env.DEV", () => {
+    expect(read(join(design, "Button.tsx"))).toMatch(
+      /import\.meta\.env\.DEV && el\?\.closest\(TERMINAL_SURFACE\)/u,
+    );
+  });
+
+  test("pressed states use the pressed token and focus rings stay inset on rows", () => {
+    const css = read(join(design, "primitives.css"));
+    expect(css).toMatch(
+      /\.tm-btn:active:not\(\[aria-disabled="true"\]\) \{\s*background: var\(--tm-pressed\)/u,
+    );
+    expect(css).toMatch(
+      /\.tm-menu-item:focus-visible,\s*\.tm-menu:focus-visible \{\s*outline: var\(--tm-focus-ring\);\s*outline-offset: -1px/u,
+    );
+    expect(css).toMatch(/\.tm-select-opt\.tm-hi \{[^}]*outline: var\(--tm-focus-ring\)/u);
+    expect(css).toMatch(/\.tm-switch:not\(\.tm-on\) \{\s*border-color: var\(--tm-dim\)/u);
   });
 
   test("focus in the primitives is the neutral ring", () => {

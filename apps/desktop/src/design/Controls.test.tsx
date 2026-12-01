@@ -6,12 +6,15 @@ import { afterEach, describe, expect, it } from "vitest";
 import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
+import { Button, IconButton } from "./Button.tsx";
 import { Checkbox, Radio, RadioGroup, Switch } from "./Controls.tsx";
 import { Field, TextInput } from "./Field.tsx";
 import { Pill } from "./Pill.tsx";
 import { Sheet } from "./Sheet.tsx";
-import { html, resetTheme, setTheme, THEMES } from "./test-support.tsx";
-import { ToastProvider, useToast } from "./Toast.tsx";
+import { across, html, resetTheme, setTheme, THEMES } from "./test-support.tsx";
+import { More } from "./icons.tsx";
+import { TOAST_MAX_CHARS, ToastProvider, useToast } from "./Toast.tsx";
+import { TooltipLayer, tooltipText } from "./Tooltip.tsx";
 
 afterEach(resetTheme);
 
@@ -27,6 +30,31 @@ function Toggle({ reason, disabled }: { reason?: string; disabled?: boolean }) {
     />
   );
 }
+
+function Timed() {
+  const toast = useToast();
+  return (
+    <>
+      <button type="button" onClick={() => toast("First", { duration: 500 })}>
+        Push first
+      </button>
+      <button type="button" onClick={() => toast("Second", { duration: 5000 })}>
+        Push second
+      </button>
+      <button type="button" onClick={() => toast("Held", { duration: 300 })}>
+        Push held
+      </button>
+      <button type="button" onClick={() => toast("w".repeat(600))}>
+        Push long
+      </button>
+      <p data-testid="away" style={{ marginTop: 200 }}>
+        Away
+      </p>
+    </>
+  );
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("Field", () => {
   it("ties label, hint and error to the control", async () => {
@@ -241,6 +269,12 @@ describe("control primitives in both themes", () => {
       expect(root.colorScheme).toBe(theme);
       const on = getComputedStyle(screen.getByRole("switch").element()).backgroundColor;
       expect(on).not.toBe("rgba(0, 0, 0, 0)");
+      const pill = html(screen.getByText("Unsaved").element());
+      const painted = across(
+        () =>
+          `${getComputedStyle(pill).color}|${getComputedStyle(html(screen.getByRole("status").element())).backgroundColor}`,
+      );
+      expect(painted.light).not.toBe(painted.dark);
     });
   }
 
@@ -255,4 +289,125 @@ describe("control primitives in both themes", () => {
       await expect.element(screen.getByRole("dialog", { name: "Hosts" })).toBeVisible();
     });
   }
+});
+
+describe("unavailable controls keep their reason", () => {
+  it("Switch with a label and a reason has tooltip text and a description", async () => {
+    const screen = await render(
+      <>
+        <TooltipLayer />
+        <Switch
+          checked={false}
+          onChange={() => undefined}
+          label="Sync"
+          disabled
+          reason="Sign in first"
+        />
+      </>,
+    );
+    const sw = html(screen.getByRole("switch", { name: "Sync" }).element());
+    expect(tooltipText(sw)).toBe("Sync. Sign in first");
+    const described = document.getElementById(sw.getAttribute("aria-describedby") ?? "");
+    expect(described?.textContent).toBe("Sign in first");
+    // The reason is not part of the accessible name.
+    await expect.element(screen.getByRole("switch", { name: "Sync", exact: true })).toBeVisible();
+  });
+
+  it("IconButton describes itself by its reason", async () => {
+    const screen = await render(
+      <IconButton
+        label="Open terminal"
+        icon={<More />}
+        disabled
+        reason="dev-box is disconnected"
+      />,
+    );
+    const button = html(
+      screen.getByRole("button", { name: "Open terminal", exact: true }).element(),
+    );
+    const described = document.getElementById(button.getAttribute("aria-describedby") ?? "");
+    expect(described?.textContent).toBe("dev-box is disconnected");
+    expect(tooltipText(button)).toBe("Open terminal. dev-box is disconnected");
+  });
+
+  it("Button keeps the reason out of its accessible name", async () => {
+    const screen = await render(
+      <Button disabled reason="Connect the host first">
+        Upload
+      </Button>,
+    );
+    await expect.element(screen.getByRole("button", { name: "Upload", exact: true })).toBeVisible();
+    expect(tooltipText(html(screen.getByRole("button").element()))).toBe(
+      "Upload. Connect the host first",
+    );
+  });
+
+  it("Checkbox and Radio stay focusable, keep their value and give a reason", async () => {
+    const screen = await render(
+      <>
+        <Checkbox label="Sync keys" disabled reason="Managed by your team" />
+        <RadioGroup label="Auth">
+          <Radio name="auth" value="key" label="Key" defaultChecked />
+          <Radio name="auth" value="agent" label="Agent" disabled reason="No agent running" />
+        </RadioGroup>
+      </>,
+    );
+    const box = screen.getByRole("checkbox", { name: "Sync keys", exact: true });
+    html(box.element()).focus();
+    expect(document.activeElement).toBe(box.element());
+    await userEvent.keyboard("{ }");
+    await expect.element(box).not.toBeChecked();
+    await expect.element(box).toHaveAttribute("aria-disabled", "true");
+    expect(
+      document.getElementById(box.element().getAttribute("aria-describedby") ?? "")?.textContent,
+    ).toBe("Managed by your team");
+    html(screen.getByRole("radio", { name: "Agent", exact: true }).element()).click();
+    await expect.element(screen.getByRole("radio", { name: "Key" })).toBeChecked();
+    await expect.element(screen.getByRole("radio", { name: "Agent" })).not.toBeChecked();
+  });
+});
+
+describe("Toast timing", () => {
+  it("does not restart a toast's timer when another is pushed", async () => {
+    const screen = await render(
+      <ToastProvider>
+        <Timed />
+      </ToastProvider>,
+    );
+    await screen.getByRole("button", { name: "Push first" }).click();
+    await sleep(300);
+    await screen.getByRole("button", { name: "Push second" }).click();
+    // First was due at 500 ms. A restart at 300 ms would keep it until 800 ms.
+    await sleep(350);
+    await expect.element(screen.getByText("First")).not.toBeInTheDocument();
+    await expect.element(screen.getByText("Second")).toBeVisible();
+  });
+
+  it("pauses while the pointer is over a toast and resumes after", async () => {
+    const screen = await render(
+      <ToastProvider>
+        <Timed />
+      </ToastProvider>,
+    );
+    await screen.getByRole("button", { name: "Push held" }).click();
+    await userEvent.hover(screen.getByText("Held"));
+    await sleep(600);
+    await expect.element(screen.getByText("Held")).toBeVisible();
+    await userEvent.hover(screen.getByTestId("away"));
+    await expect.element(screen.getByText("Held")).not.toBeInTheDocument();
+  });
+
+  it("caps a long message and wraps it", async () => {
+    const screen = await render(
+      <ToastProvider>
+        <Timed />
+      </ToastProvider>,
+    );
+    await screen.getByRole("button", { name: "Push long" }).click();
+    const text = html(document.body.querySelector(".tm-toast-text"));
+    expect(text.textContent?.length).toBe(TOAST_MAX_CHARS);
+    expect(getComputedStyle(text).overflowWrap).toBe("anywhere");
+    const box = html(document.body.querySelector(".tm-toast")).getBoundingClientRect();
+    expect(box.right).toBeLessThanOrEqual(window.innerWidth);
+  });
 });

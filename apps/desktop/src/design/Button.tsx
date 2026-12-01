@@ -4,6 +4,7 @@
 import { type ComponentPropsWithRef, type MouseEvent, type ReactNode, useId } from "react";
 
 import { cx } from "./cx.ts";
+import { Reason } from "./reason.tsx";
 
 /** Selector of the surfaces a busy mark must never sit on or inside. */
 export const TERMINAL_SURFACE = ".xterm, [data-terminal-surface]";
@@ -18,7 +19,7 @@ export function Spinner({ className }: { className?: string }) {
   return (
     <span
       ref={(el) => {
-        if (el?.closest(TERMINAL_SURFACE)) {
+        if (import.meta.env.DEV && el?.closest(TERMINAL_SURFACE)) {
           console.error(
             "Spinner rendered inside a terminal surface; a busy mark never goes there.",
           );
@@ -80,26 +81,24 @@ export function Button({
     else onClick?.(e);
   };
   return (
-    <button
-      {...rest}
-      type={type}
-      className={cx("tm-btn", `tm-btn-${variant}`, size === "sm" && "tm-btn-sm", className)}
-      aria-disabled={inert || undefined}
-      aria-busy={busy || undefined}
-      aria-describedby={disabled && reason ? reasonId : rest["aria-describedby"]}
-      data-reason={disabled ? reason : undefined}
-      data-kbd={kbd}
-      onClick={block}
-    >
-      {busy ? <Spinner /> : icon}
-      <span className="tm-btn-text">{children}</span>
-      {kbd ? <kbd>{kbd}</kbd> : null}
-      {disabled && reason ? (
-        <span id={reasonId} className="tm-sr">
-          {reason}
-        </span>
-      ) : null}
-    </button>
+    <>
+      <button
+        {...rest}
+        type={type}
+        className={cx("tm-btn", `tm-btn-${variant}`, size === "sm" && "tm-btn-sm", className)}
+        aria-disabled={inert || undefined}
+        aria-busy={busy || undefined}
+        aria-describedby={disabled && reason ? reasonId : rest["aria-describedby"]}
+        data-reason={disabled ? reason : undefined}
+        data-kbd={kbd}
+        onClick={block}
+      >
+        {busy ? <Spinner /> : icon}
+        <span className="tm-btn-text">{children}</span>
+        {kbd ? <kbd>{kbd}</kbd> : null}
+      </button>
+      {disabled && reason ? <Reason id={reasonId}>{reason}</Reason> : null}
+    </>
   );
 }
 
@@ -132,27 +131,32 @@ export function IconButton({
   type = "button",
   ...rest
 }: IconButtonProps) {
+  const reasonId = useId();
   return (
-    <button
-      {...rest}
-      type={type}
-      className={cx(
-        "tm-icon-btn",
-        variant === "danger" && "tm-icon-btn-danger",
-        size === "sm" && "tm-icon-btn-sm",
-        className,
-      )}
-      aria-label={label}
-      aria-pressed={pressed}
-      aria-disabled={disabled || undefined}
-      data-reason={disabled ? reason : undefined}
-      data-kbd={kbd}
-      onClick={(e) => {
-        if (disabled) e.preventDefault();
-        else onClick?.(e);
-      }}
-    >
-      {icon}
-    </button>
+    <>
+      <button
+        {...rest}
+        type={type}
+        className={cx(
+          "tm-icon-btn",
+          variant === "danger" && "tm-icon-btn-danger",
+          size === "sm" && "tm-icon-btn-sm",
+          className,
+        )}
+        aria-label={label}
+        aria-pressed={pressed}
+        aria-disabled={disabled || undefined}
+        aria-describedby={disabled && reason ? reasonId : rest["aria-describedby"]}
+        data-reason={disabled ? reason : undefined}
+        data-kbd={kbd}
+        onClick={(e) => {
+          if (disabled) e.preventDefault();
+          else onClick?.(e);
+        }}
+      >
+        {icon}
+      </button>
+      {disabled && reason ? <Reason id={reasonId}>{reason}</Reason> : null}
+    </>
   );
 }

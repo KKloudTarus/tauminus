@@ -9,6 +9,9 @@ import { clampAxis } from "./position.ts";
 /** Delay before a tooltip shows on pointer hover. Keyboard focus shows it at once. */
 export const TOOLTIP_DELAY_MS = 350;
 
+/** Grace period for the pointer to travel from the control onto the tooltip (WCAG 1.4.13, hoverable). */
+export const TOOLTIP_LEAVE_MS = 150;
+
 interface Tip {
   text: string;
   kbd: string | undefined;
@@ -23,21 +26,32 @@ function unavailable(el: HTMLElement): boolean {
   return el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true";
 }
 
-function visibleText(el: HTMLElement): string {
+/** The control's name: aria-label, else the text of its aria-labelledby, else its visible text. */
+function nameOf(el: HTMLElement): string {
+  const label = el.getAttribute("aria-label");
+  if (label) return label;
+  const by = el.getAttribute("aria-labelledby");
+  if (by) {
+    const text = by
+      .split(/\s+/u)
+      .map((id) => document.getElementById(id)?.textContent?.trim() ?? "")
+      .join(" ")
+      .trim();
+    if (text) return text;
+  }
   return (el.querySelector(".tm-btn-text") ?? el).textContent?.trim() ?? "";
 }
 
 /**
- * What a tooltip says for an element: the data-tip text, else the
- * aria-label of a button with no visible text, else the visible text of an
- * unavailable control that has a data-reason. An unavailable control appends
- * its data-reason. Returns null for an element that gets no tooltip.
+ * What a tooltip says for an element: the data-tip text, else the aria-label
+ * of a button with no visible text, else the name of an unavailable control
+ * that has a data-reason (its label, labelledby text or visible text). An
+ * unavailable control appends its data-reason. Returns null for an element
+ * that gets no tooltip.
  */
 export function tooltipText(el: HTMLElement): string | null {
-  const off = unavailable(el);
-  const reason = off ? el.dataset["reason"] : undefined;
-  const own =
-    el.dataset["tip"] ?? el.getAttribute("aria-label") ?? (reason ? visibleText(el) || null : null);
+  const reason = unavailable(el) ? el.dataset["reason"] : undefined;
+  const own = el.dataset["tip"] ?? el.getAttribute("aria-label") ?? (reason ? nameOf(el) : "");
   if (!own) return null;
   return reason ? `${own}. ${reason}` : own;
 }
@@ -49,15 +63,17 @@ function target(node: EventTarget | null): HTMLElement | null {
   // Menus and listboxes print a reason beside the item; no second copy.
   if (el.closest('[role="menu"],[role="listbox"]')) return null;
   if (el.dataset["tip"]) return el;
-  // A button with visible text names itself; it gets a tooltip only for its reason.
-  if (visibleText(el) !== "" && !(unavailable(el) && el.dataset["reason"])) return null;
+  // A control with visible text names itself; it gets a tooltip only for its reason.
+  const text = (el.querySelector(".tm-btn-text") ?? el).textContent?.trim() ?? "";
+  if (text !== "" && !(unavailable(el) && el.dataset["reason"])) return null;
   return el;
 }
 
 /**
  * One tooltip for the whole document, driven by attributes: `data-tip`,
  * `data-reason` and `data-kbd`, or the aria-label of an icon button. Mount it
- * once near the root. A tooltip never takes focus.
+ * once near the root. The tooltip never takes focus; it stays while the
+ * pointer is on it and Escape dismisses it.
  */
 export function TooltipLayer() {
   const [tip, setTip] = useState<Tip | null>(null);
@@ -65,15 +81,27 @@ export function TooltipLayer() {
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let leave: ReturnType<typeof setTimeout> | undefined;
+    // True from the moment a tooltip is scheduled until it is gone; the
+    // document-wide listeners do nothing otherwise.
+    let armed = false;
     const hide = () => {
+      if (!armed) return;
+      armed = false;
       clearTimeout(timer);
+      clearTimeout(leave);
       setTip(null);
     };
     const show = (el: HTMLElement, delay: number) => {
       clearTimeout(timer);
+      clearTimeout(leave);
+      armed = true;
       const open = () => {
         const text = tooltipText(el);
-        if (text === null) return;
+        if (text === null) {
+          armed = false;
+          return;
+        }
         const r = el.getBoundingClientRect();
         setTip({
           text,
@@ -89,9 +117,17 @@ export function TooltipLayer() {
     };
     const over = (e: PointerEvent) => {
       if (e.pointerType === "touch") return;
+      if (e.target instanceof Element && e.target.closest(".tm-tooltip")) {
+        clearTimeout(leave);
+        return;
+      }
       const el = target(e.target);
       if (el) show(el, TOOLTIP_DELAY_MS);
-      else hide();
+      else if (armed) {
+        clearTimeout(timer);
+        clearTimeout(leave);
+        leave = setTimeout(hide, TOOLTIP_LEAVE_MS);
+      }
     };
     const focus = (e: FocusEvent) => {
       const el = target(e.target);
@@ -109,6 +145,7 @@ export function TooltipLayer() {
     window.addEventListener("scroll", hide, true);
     return () => {
       clearTimeout(timer);
+      clearTimeout(leave);
       document.removeEventListener("pointerover", over);
       document.removeEventListener("focusin", focus);
       document.removeEventListener("focusout", hide);

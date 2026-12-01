@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
@@ -9,7 +9,7 @@ import { IconButton } from "./Button.tsx";
 import { Dialog } from "./Dialog.tsx";
 import { More } from "./icons.tsx";
 import { Menu, type MenuEntry, useMenu } from "./Menu.tsx";
-import { html, resetTheme, setTheme, THEMES } from "./test-support.tsx";
+import { across, html, resetTheme, setTheme, THEMES } from "./test-support.tsx";
 
 afterEach(resetTheme);
 
@@ -46,6 +46,7 @@ function Row({ log }: { log: string[] }) {
           label="dev-box actions"
           items={items}
           onClose={menu.close}
+          opener={menu.at.opener}
         />
       ) : null}
     </>
@@ -189,6 +190,135 @@ describe("Menu in both themes", () => {
       await expect.poll(menu).not.toBeNull();
       expect(menu()?.getAttribute("role")).toBe("menu");
       expect(getComputedStyle(html(menu())).backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+      const painted = across(() => getComputedStyle(html(menu())).backgroundColor);
+      expect(painted.light).not.toBe(painted.dark);
     });
   }
+});
+
+function Custom({ items }: { items: MenuEntry[] }) {
+  const m = useMenu();
+  return (
+    <>
+      <button type="button" data-testid="anchor" onClick={(e) => m.openAt(e.currentTarget)}>
+        Actions
+      </button>
+      <button type="button">After</button>
+      {m.at ? (
+        <Menu
+          x={m.at.x}
+          y={m.at.y}
+          label="Actions"
+          items={items}
+          onClose={m.close}
+          opener={m.at.opener}
+        />
+      ) : null}
+    </>
+  );
+}
+
+describe("Menu keyboard and reasons", () => {
+  it("closes on Tab and puts focus back on the opener, so Tab moves on from it", async () => {
+    const screen = await render(<Custom items={[{ label: "One", run: () => undefined }]} />);
+    const anchor = screen.getByRole("button", { name: "Actions" });
+    await anchor.click();
+    await expect.poll(menu).not.toBeNull();
+    await userEvent.keyboard("{Tab}");
+    expect(menu()).toBeNull();
+    expect(document.activeElement?.textContent).toBe("After");
+  });
+
+  it("takes focus itself when every item is unavailable, and Escape closes it", async () => {
+    const screen = await render(
+      <Custom
+        items={[
+          { label: "One", reason: "No host" },
+          { label: "Two", reason: "No host" },
+        ]}
+      />,
+    );
+    const anchor = screen.getByRole("button", { name: "Actions" });
+    await anchor.click();
+    await expect.poll(menu).not.toBeNull();
+    expect(document.activeElement).toBe(menu());
+    await userEvent.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(menu());
+    await userEvent.keyboard("{Escape}");
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(anchor.element());
+  });
+
+  it("shows both the hint and the reason of an item", async () => {
+    const screen = await render(
+      <Custom items={[{ label: "Paste", hint: "Ctrl+V", reason: "Clipboard is empty" }]} />,
+    );
+    await screen.getByRole("button", { name: "Actions" }).click();
+    await expect.poll(menu).not.toBeNull();
+    const item = screen.getByRole("menuitem", { name: /Paste/ }).element();
+    expect(item.textContent).toContain("Clipboard is empty");
+    expect(item.textContent).toContain("Ctrl+V");
+    expect(item.getAttribute("aria-disabled")).toBe("true");
+    const described = document.getElementById(item.getAttribute("aria-describedby") ?? "");
+    expect(described?.textContent).toBe("Clipboard is empty");
+  });
+
+  it("toggles from its own opener instead of closing and reopening", async () => {
+    const screen = await render(<Custom items={[{ label: "One", run: () => undefined }]} />);
+    const anchor = screen.getByRole("button", { name: "Actions" });
+    await anchor.click();
+    await expect.poll(menu).not.toBeNull();
+    await anchor.click();
+    await expect.poll(menu).toBeNull();
+    await anchor.click();
+    await expect.poll(menu).not.toBeNull();
+  });
+
+  it("accepts two items with the same label without a duplicate key warning", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const screen = await render(
+      <Custom
+        items={[
+          { label: "Open", run: () => undefined },
+          "sep",
+          { label: "Open", run: () => undefined },
+          "sep",
+        ]}
+      />,
+    );
+    await screen.getByRole("button", { name: "Actions" }).click();
+    await expect.poll(menu).not.toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Open" }).all()).toHaveLength(2);
+    expect(error.mock.calls.flat().join(" ")).not.toContain("same key");
+    error.mockRestore();
+  });
+
+  it("ignores Escape while an input method is composing", async () => {
+    const screen = await render(<Custom items={[{ label: "One", run: () => undefined }]} />);
+    await screen.getByRole("button", { name: "Actions" }).click();
+    await expect.poll(menu).not.toBeNull();
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(menu()).not.toBeNull();
+  });
+
+  it("keeps Tab inside a Dialog: it closes the menu and moves on from the opener", async () => {
+    const screen = await render(
+      <Dialog title="Host" onClose={() => undefined}>
+        <Custom items={[{ label: "One", run: () => undefined }]} />
+      </Dialog>,
+    );
+    await screen.getByRole("button", { name: "Actions" }).click();
+    await expect.poll(menu).not.toBeNull();
+    await userEvent.keyboard("{Tab}");
+    expect(menu()).toBeNull();
+    expect(document.activeElement?.textContent).toBe("After");
+    expect(screen.getByRole("dialog").element().contains(document.activeElement)).toBe(true);
+  });
 });

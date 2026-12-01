@@ -26,14 +26,7 @@
     white-space: nowrap;
   }
 
-  :where(
-    .tm-btn,
-    .tm-icon-btn,
-    .tm-select,
-    .tm-switch,
-    .tm-menu-item,
-    .tm-select-list
-  ):focus-visible,
+  :where(.tm-btn, .tm-icon-btn, .tm-select, .tm-switch):focus-visible,
   :where(.tm-checkbox, .tm-radio):focus-visible {
     outline: var(--tm-focus-ring);
     outline-offset: 2px;
@@ -120,12 +113,16 @@
   .tm-btn:hover:not([aria-disabled="true"]) {
     background: var(--tm-hover);
   }
+  .tm-btn:active:not([aria-disabled="true"]) {
+    background: var(--tm-pressed);
+  }
   .tm-btn-primary {
     background: var(--tm-primary);
     border-color: var(--tm-primary);
     color: var(--tm-on-primary);
   }
-  .tm-btn-primary:hover:not([aria-disabled="true"]) {
+  .tm-btn-primary:hover:not([aria-disabled="true"]),
+  .tm-btn-primary:active:not([aria-disabled="true"]) {
     background: var(--tm-primary-hover);
     border-color: var(--tm-primary-hover);
   }
@@ -181,6 +178,9 @@
   .tm-icon-btn:hover:not([aria-disabled="true"]) {
     background: var(--tm-hover);
     color: var(--tm-text);
+  }
+  .tm-icon-btn:active:not([aria-disabled="true"]) {
+    background: var(--tm-pressed);
   }
   .tm-icon-btn[aria-pressed="true"] {
     background: var(--tm-select);
@@ -252,7 +252,7 @@
     border-color: var(--tm-danger-line);
   }
   .tm-input:disabled,
-  .tm-select:disabled {
+  .tm-select[aria-disabled="true"] {
     background: var(--tm-hover);
     color: var(--tm-dim);
     cursor: not-allowed;
@@ -266,6 +266,9 @@
     gap: var(--tm-space-2);
     text-align: left;
     cursor: pointer;
+  }
+  .tm-select[aria-disabled="true"] {
+    cursor: not-allowed;
   }
   .tm-select[aria-expanded="true"] {
     border-color: var(--tm-muted);
@@ -316,6 +319,11 @@
   }
   .tm-select-opt.tm-hi {
     background: var(--tm-select);
+    outline: var(--tm-focus-ring);
+    outline-offset: -1px;
+  }
+  .tm-select-opt:active:not([aria-disabled="true"]) {
+    background: var(--tm-pressed);
   }
   .tm-select-opt[aria-selected="true"] {
     font-weight: 500;
@@ -364,8 +372,23 @@
   .tm-menu-item:focus-visible {
     background: var(--tm-select);
   }
-  .tm-menu-item:focus-visible {
-    outline: none;
+  .tm-menu-item:active:not([aria-disabled="true"]) {
+    background: var(--tm-pressed);
+  }
+  /* The fill alone is 1.1 to 1.3:1 against the menu; the neutral ring marks the focused item. */
+  .tm-menu-item:focus-visible,
+  .tm-menu:focus-visible {
+    outline: var(--tm-focus-ring);
+    outline-offset: -1px;
+  }
+  .tm-menu-note {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    margin-left: auto;
+  }
+  .tm-menu-note > small {
+    margin-left: 0;
   }
   .tm-menu-item > small {
     margin-left: auto;
@@ -396,7 +419,6 @@
     color: var(--tm-tooltip-fg);
     font-size: var(--tm-fs-xs);
     line-height: 1.4;
-    pointer-events: none;
   }
   .tm-tooltip kbd {
     margin-left: var(--tm-space-2);
@@ -612,6 +634,10 @@
     box-shadow: var(--tm-elev-1);
     transition: transform var(--tm-dur-fast) var(--tm-ease);
   }
+  /* The off track meets 3:1 against the surface through its border. */
+  .tm-switch:not(.tm-on) {
+    border-color: var(--tm-dim);
+  }
   .tm-switch.tm-on {
     background: var(--tm-primary);
     border-color: var(--tm-primary);
@@ -689,6 +715,8 @@
     border-radius: 50%;
     background: var(--tm-on-primary);
   }
+  .tm-checkbox[aria-disabled="true"],
+  .tm-radio[aria-disabled="true"],
   .tm-checkbox:disabled,
   .tm-radio:disabled {
     background: var(--tm-hover);
@@ -769,6 +797,7 @@
   .tm-toast-text {
     flex: 1;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
   .tm-toast-ok > svg:first-child {
     color: var(--tm-green);
@@ -780,6 +809,7 @@
     color: var(--tm-red);
   }
 
+  /* Reduced motion: no entrance animation and no transition. */
   @media (prefers-reduced-motion: reduce) {
     .tm-dialog,
     .tm-select-list,
@@ -787,6 +817,57 @@
     .tm-sheet,
     .tm-toast {
       animation: none;
+    }
+    .tm-btn,
+    .tm-icon-btn,
+    .tm-input,
+    .tm-select,
+    .tm-switch,
+    .tm-switch > span,
+    .tm-checkbox,
+    .tm-radio {
+      transition: none;
+    }
+  }
+
+  /*
+   * Touch: 40 px targets and 16 px field text (iOS zooms the page on a smaller
+   * field), from the fixed tokens that UI size and density never shrink. The
+   * switch keeps its look and gets a 40 px hit area; a choice row is 40 px high.
+   */
+  @media (pointer: coarse) {
+    .tm-btn,
+    .tm-btn-sm,
+    .tm-input:not(.tm-textarea),
+    .tm-select {
+      height: var(--tm-touch-target);
+    }
+    .tm-btn,
+    .tm-btn-sm {
+      min-width: var(--tm-touch-target);
+    }
+    .tm-icon-btn,
+    .tm-icon-btn-sm {
+      width: var(--tm-touch-target);
+      height: var(--tm-touch-target);
+    }
+    .tm-input,
+    .tm-select {
+      font-size: var(--tm-touch-field-text);
+    }
+    .tm-menu-item,
+    .tm-select-opt {
+      min-height: var(--tm-touch-target);
+    }
+    .tm-switch::before {
+      content: "";
+      position: absolute;
+      /* Over the padding box (32 x 18): 40 x 40 with the border. */
+      inset: -11px -4px;
+    }
+    .tm-switch-row,
+    .tm-choice {
+      min-height: var(--tm-touch-target);
     }
   }
 }

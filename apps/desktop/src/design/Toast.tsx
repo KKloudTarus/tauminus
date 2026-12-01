@@ -7,7 +7,6 @@ import {
   use,
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -32,6 +31,8 @@ interface Item extends ToastOptions {
 }
 
 export const TOAST_MS = 5000;
+/** Longest message kept; a toast is a glance, not a log. */
+export const TOAST_MAX_CHARS = 280;
 const MAX_VISIBLE = 4;
 
 const ToastContext = createContext<(message: string, options?: ToastOptions) => void>(() => {});
@@ -41,19 +42,27 @@ export function useToast() {
   return use(ToastContext);
 }
 
-function ToastItem({ item, dismiss }: { item: Item; dismiss: () => void }) {
+function ToastItem({ item, dismiss }: { item: Item; dismiss: (id: number) => void }) {
   const kind = item.kind ?? "info";
+  const [paused, setPaused] = useState(false);
+  const { id, duration } = item;
+  // The timer depends on this toast only: pushing or dismissing another one
+  // does not restart it. Hover or focus pauses it; leaving starts it over.
   useEffect(() => {
-    const ms = item.duration ?? (kind === "error" ? undefined : TOAST_MS);
-    if (ms === undefined) return undefined;
-    const timer = setTimeout(dismiss, ms);
+    const ms = duration ?? (kind === "error" ? undefined : TOAST_MS);
+    if (ms === undefined || paused) return undefined;
+    const timer = setTimeout(() => dismiss(id), ms);
     return () => clearTimeout(timer);
-  }, [item.duration, kind, dismiss]);
+  }, [id, duration, kind, paused, dismiss]);
   const icon = kind === "ok" ? <CheckCircle /> : kind === "error" ? <WarningCircle /> : <Info />;
   return (
     <div
       className={cx("tm-toast", `tm-toast-${kind}`)}
       role={kind === "error" ? "alert" : "status"}
+      onPointerEnter={() => setPaused(true)}
+      onPointerLeave={() => setPaused(false)}
+      onFocus={() => setPaused(true)}
+      onBlur={() => setPaused(false)}
     >
       {icon}
       <span className="tm-toast-text">{item.message}</span>
@@ -62,13 +71,13 @@ function ToastItem({ item, dismiss }: { item: Item; dismiss: () => void }) {
           size="sm"
           onClick={() => {
             item.action?.run();
-            dismiss();
+            dismiss(id);
           }}
         >
           {item.action.label}
         </Button>
       ) : null}
-      <IconButton label="Dismiss" icon={<Close />} size="sm" onClick={dismiss} />
+      <IconButton label="Dismiss" icon={<Close />} size="sm" onClick={() => dismiss(id)} />
     </div>
   );
 }
@@ -79,20 +88,20 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const next = useRef(0);
   const push = useCallback((message: string, options: ToastOptions = {}) => {
     next.current += 1;
-    const item: Item = { ...options, id: next.current, message };
+    const text =
+      message.length > TOAST_MAX_CHARS ? `${message.slice(0, TOAST_MAX_CHARS - 1)}…` : message;
+    const item: Item = { ...options, id: next.current, message: text };
     setItems((all) => [...all, item].slice(-MAX_VISIBLE));
   }, []);
-  const value = useMemo(() => push, [push]);
+  const dismiss = useCallback((id: number) => {
+    setItems((all) => all.filter((x) => x.id !== id));
+  }, []);
   return (
-    <ToastContext value={value}>
+    <ToastContext value={push}>
       {children}
       <section className="tm-toasts" aria-label="Notifications">
         {items.map((item) => (
-          <ToastItem
-            key={item.id}
-            item={item}
-            dismiss={() => setItems((all) => all.filter((x) => x.id !== item.id))}
-          />
+          <ToastItem key={item.id} item={item} dismiss={dismiss} />
         ))}
       </section>
     </ToastContext>

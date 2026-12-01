@@ -5,9 +5,13 @@
 // gallery page (design-gallery.html, dev server only). Reduced motion uses
 // the real media query, which a Vitest component test cannot switch.
 
-import { type Page, expect, test } from "@playwright/test";
+import { type Locator, type Page, expect, test } from "@playwright/test";
 
 const GALLERY = "/design-gallery.html";
+
+/** Waits for an element's entrance animation, which scales it slightly while it runs. */
+const settled = (locator: Locator) =>
+  locator.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
 
 /** Infinite animations running anywhere in the document, with the properties they change. */
 async function repeating(page: Page) {
@@ -82,6 +86,7 @@ for (const [size, width] of [
     await page.getByRole("button", { name: `Open ${size}` }).click();
     const dialog = page.getByRole("dialog", { name: `Dialog ${size}` });
     await expect(dialog).toBeVisible();
+    await settled(dialog);
     const box = await dialog.boundingBox();
     expect(Math.round(box?.width ?? 0)).toBe(width);
     await expect(page.getByLabel("Name", { exact: true })).toBeFocused();
@@ -191,4 +196,107 @@ test("both themes paint the primitives from tokens", async ({ page }) => {
   const light = await paint(page, "light");
   const dark = await paint(page, "dark");
   expect(light).not.toBe(dark);
+});
+
+test("under prefers-reduced-motion transitions stop too", async ({ page }) => {
+  await page.goto(GALLERY);
+  const read = () =>
+    page.evaluate(() => {
+      // oxlint-disable-next-line unicorn/consistent-function-scoping -- runs in the page, cannot be shared
+      const duration = (el: Element | null) =>
+        el ? getComputedStyle(el).transitionDuration : "missing";
+      return {
+        button: duration(document.querySelector(".tm-btn")),
+        knob: duration(document.querySelector(".tm-switch > span")),
+        input: duration(document.querySelector(".tm-input")),
+      };
+    });
+  const normal = await read();
+  expect(normal.button).toBe("0.12s, 0.12s, 0.12s");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  expect(await read()).toEqual({ button: "0s", knob: "0s", input: "0s" });
+});
+
+test("a coarse pointer gives the primitives 40 px targets and 16 px field text", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    hasTouch: true,
+    viewport: { width: 1100, height: 800 },
+  });
+  const page = await context.newPage();
+  await page.goto(GALLERY);
+  expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(true);
+  // UI size and density never shrink a touch target.
+  await page.evaluate(() => {
+    document.documentElement.setAttribute("data-ui-size", "small");
+    document.documentElement.setAttribute("data-density", "compact");
+  });
+  const size = (selector: string) =>
+    page
+      .locator(selector)
+      .first()
+      .evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return { w: r.width, h: r.height, font: getComputedStyle(el).fontSize };
+      });
+  for (const selector of [".tm-btn", ".tm-btn-sm", ".tm-icon-btn", ".tm-input", ".tm-select"]) {
+    // oxlint-disable-next-line no-await-in-loop -- one control at a time
+    const box = await size(selector);
+    expect(box.h, `${selector} height`).toBeGreaterThanOrEqual(40);
+    if (selector !== ".tm-input" && selector !== ".tm-select")
+      expect(box.w, `${selector} width`).toBeGreaterThanOrEqual(40);
+  }
+  expect((await size(".tm-input")).font).toBe("16px");
+  expect((await size(".tm-select")).font).toBe("16px");
+  // The switch keeps its look and has a 40 px hit area through its ::before.
+  const hit = await page.locator(".tm-switch").evaluate((el) => {
+    const pseudo = getComputedStyle(el, "::before");
+    const look = el.getBoundingClientRect();
+    return {
+      w: Number.parseFloat(pseudo.width),
+      h: Number.parseFloat(pseudo.height),
+      look: [look.width, look.height],
+    };
+  });
+  expect(hit.h).toBeGreaterThanOrEqual(40);
+  expect(hit.w).toBeGreaterThanOrEqual(40);
+  expect(hit.look).toEqual([34, 20]);
+  // A choice row is 40 px high.
+  expect((await size(".tm-choice")).h).toBeGreaterThanOrEqual(40);
+  // Rows of an open listbox and menu.
+  await page.getByRole("button", { name: "Role" }).tap();
+  await settled(page.getByRole("listbox"));
+  expect((await size(".tm-select-opt")).h).toBeGreaterThanOrEqual(40);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() =>
+    document.querySelector('[data-testid="row"]')?.dispatchEvent(
+      new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: 200,
+        clientY: 200,
+      }),
+    ),
+  );
+  await expect(page.getByRole("menu")).toBeVisible();
+  await settled(page.getByRole("menu"));
+  expect((await size(".tm-menu-item")).h).toBeGreaterThanOrEqual(40);
+  await page.keyboard.press("Escape");
+  // Dialog Close.
+  await page.getByRole("button", { name: "Open md" }).tap();
+  await settled(page.getByRole("dialog"));
+  const close = await page.getByRole("dialog").getByRole("button", { name: "Close" }).boundingBox();
+  expect(close?.width).toBeGreaterThanOrEqual(40);
+  expect(close?.height).toBeGreaterThanOrEqual(40);
+  await context.close();
+});
+
+test("a fine pointer keeps the compact sizes", async ({ page }) => {
+  await page.goto(GALLERY);
+  const h = await page
+    .locator(".tm-btn")
+    .first()
+    .evaluate((el) => el.getBoundingClientRect().height);
+  expect(h).toBeLessThan(40);
 });

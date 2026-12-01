@@ -4,8 +4,8 @@
 import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import { cx } from "./cx.ts";
-import { LAYER_ATTR } from "./focus.ts";
+import { cx, uniqueKeys } from "./cx.ts";
+import { composing, LAYER_ATTR } from "./focus.ts";
 import { Check, ChevronDown } from "./icons.tsx";
 import { placeBeside } from "./position.ts";
 import { EMPTY, typeaheadMatch, typeaheadPush } from "./typeahead.ts";
@@ -22,7 +22,9 @@ export interface SelectProps {
   value: string | undefined;
   onChange: (value: string) => void;
   options: readonly SelectOption[];
+  /** Unavailable. The trigger stays focusable (aria-disabled) so `reason` can show. */
   disabled?: boolean;
+  reason?: string;
   id?: string;
   className?: string;
   "aria-label"?: string;
@@ -46,6 +48,7 @@ export function Select({
   onChange,
   options,
   disabled = false,
+  reason,
   id,
   className,
   placeholder = "",
@@ -58,7 +61,9 @@ export function Select({
   const button = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLUListElement>(null);
   const typed = useRef(EMPTY);
+  const reasonId = useId();
   const listId = useId();
+  const keys = uniqueKeys(options.map((o) => o.value));
   const enabled = options.flatMap((o, i) => (o.disabled ? [] : [i]));
 
   // Position once per open: constant work, below the button or above it when
@@ -104,6 +109,7 @@ export function Select({
   }, [hi, open]);
 
   const show = () => {
+    if (disabled || options.length === 0) return;
     const at = options[current]?.disabled ? -1 : current;
     setHi(at >= 0 ? at : (enabled[0] ?? 0));
     typed.current = EMPTY;
@@ -126,6 +132,7 @@ export function Select({
   };
 
   const onListKey = (e: KeyboardEvent<HTMLUListElement>) => {
+    if (composing(e.nativeEvent)) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       step(1);
@@ -168,7 +175,9 @@ export function Select({
         type="button"
         data-field
         className={cx("tm-select", className)}
-        disabled={disabled}
+        aria-disabled={disabled || undefined}
+        data-reason={disabled ? reason : undefined}
+        aria-describedby={disabled && reason ? reasonId : undefined}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
@@ -176,7 +185,7 @@ export function Select({
         aria-labelledby={ariaLabelledBy}
         onClick={() => (open ? close() : show())}
         onKeyDown={(e) => {
-          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+          if (!open && !disabled && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
             e.preventDefault();
             show();
           }
@@ -185,6 +194,11 @@ export function Select({
         <span className="tm-select-value">{options[current]?.label ?? placeholder}</span>
         <ChevronDown className="tm-select-chev" />
       </button>
+      {disabled && reason ? (
+        <span id={reasonId} className="tm-sr">
+          {reason}
+        </span>
+      ) : null}
       {open
         ? createPortal(
             <ul
@@ -195,13 +209,13 @@ export function Select({
               tabIndex={-1}
               aria-label={ariaLabel}
               aria-labelledby={ariaLabelledBy}
-              aria-activedescendant={`${listId}-${hi}`}
+              aria-activedescendant={enabled.includes(hi) ? `${listId}-${hi}` : undefined}
               {...{ [LAYER_ATTR]: "" }}
               onKeyDown={onListKey}
             >
               {options.map((o, i) => (
                 <li
-                  key={o.value}
+                  key={keys[i]}
                   id={`${listId}-${i}`}
                   data-i={i}
                   role="option"

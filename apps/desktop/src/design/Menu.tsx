@@ -13,8 +13,8 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
-import { cx } from "./cx.ts";
-import { LAYER_ATTR } from "./focus.ts";
+import { cx, uniqueKeys } from "./cx.ts";
+import { composing, LAYER_ATTR } from "./focus.ts";
 import { clampToWindow } from "./position.ts";
 
 export interface MenuItem {
@@ -22,7 +22,7 @@ export interface MenuItem {
   icon?: ReactNode;
   /** Absent means the item is unavailable. */
   run?: () => void;
-  /** Why the item is unavailable, or a note beside an available one. */
+  /** Why the item is unavailable. Shown beside the label, together with `hint`. */
   reason?: string;
   danger?: boolean;
   /** Text at the right edge, such as a shortcut. */
@@ -35,8 +35,10 @@ export interface MenuProps {
   y: number;
   label: string;
   items: readonly MenuEntry[];
-  /** `refocus` is true when focus should go back to the element that opened the menu. */
+  /** `refocus` is true when focus should go back to the element that opened it. */
   onClose: (refocus: boolean) => void;
+  /** The element that opened the menu. A press on it is not "outside": the opener toggles the menu. */
+  opener?: HTMLElement;
 }
 
 const ITEM = '[role="menuitem"]:not([aria-disabled="true"])';
@@ -44,11 +46,13 @@ const ITEM = '[role="menuitem"]:not([aria-disabled="true"])';
 /**
  * A menu at a point. Up and Down move and wrap, Home and End jump, Escape
  * closes and returns focus to the opener. An unavailable item stays in the
- * list and shows its reason. The box is clamped 8 px inside the window.
+ * list and shows its reason; a menu with no available item takes focus
+ * itself, so Escape still closes it. The box is clamped 8 px inside the window.
  */
-export function Menu({ x, y, label, items, onClose }: MenuProps) {
+export function Menu({ x, y, label, items, onClose, opener }: MenuProps) {
   const ref = useRef<HTMLDivElement>(null);
   const baseId = useId();
+  const keys = uniqueKeys(items.map((it) => (it === "sep" ? "\u0000sep" : it.label)));
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -62,12 +66,14 @@ export function Menu({ x, y, label, items, onClose }: MenuProps) {
     el.style.left = `${at.left}px`;
     el.style.top = `${at.top}px`;
     el.style.visibility = "visible";
-    el.querySelector<HTMLElement>(ITEM)?.focus();
+    (el.querySelector<HTMLElement>(ITEM) ?? el).focus();
   }, [x, y]);
 
   useEffect(() => {
     const away = (e: PointerEvent) => {
-      if (!(e.target instanceof Node && ref.current?.contains(e.target))) onClose(false);
+      const t = e.target;
+      if (t instanceof Node && (ref.current?.contains(t) || opener?.contains(t))) return;
+      onClose(false);
     };
     const blur = () => onClose(false);
     document.addEventListener("pointerdown", away);
@@ -78,14 +84,15 @@ export function Menu({ x, y, label, items, onClose }: MenuProps) {
       window.removeEventListener("resize", blur);
       window.removeEventListener("blur", blur);
     };
-  }, [onClose]);
+  }, [onClose, opener]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (composing(e.nativeEvent)) return;
     const els = Array.from(ref.current?.querySelectorAll<HTMLElement>(ITEM) ?? []);
     const i = els.findIndex((el) => el === document.activeElement);
-    const move = (to: number | undefined) => {
+    const move = (to: number) => {
       e.preventDefault();
-      els[(((to ?? 0) % els.length) + els.length) % els.length]?.focus();
+      if (els.length > 0) els[((to % els.length) + els.length) % els.length]?.focus();
     };
     if (e.key === "Escape") {
       e.preventDefault();
@@ -113,21 +120,19 @@ export function Menu({ x, y, label, items, onClose }: MenuProps) {
     >
       {items.map((it, i) => {
         if (it === "sep") {
-          const before = items[i - 1];
-          const key = `sep-after-${typeof before === "object" ? before.label : "start"}`;
           // oxlint-disable-next-line jsx-a11y/control-has-associated-label -- a separator has no label
-          return <div key={key} className="tm-menu-sep" role="separator" />;
+          return <div key={keys[i]} className="tm-menu-sep" role="separator" />;
         }
         const off = !it.run;
-        const note = it.hint ?? (off ? it.reason : undefined);
+        const reason = off ? it.reason : undefined;
         return (
           <button
-            key={it.label}
+            key={keys[i]}
             type="button"
             role="menuitem"
             className={cx("tm-menu-item", it.danger && "tm-menu-danger")}
             aria-disabled={off || undefined}
-            aria-describedby={off && it.reason ? `${baseId}-${i}` : undefined}
+            aria-describedby={reason ? `${baseId}-${i}` : undefined}
             tabIndex={-1}
             data-reason={it.reason}
             onClick={() => {
@@ -138,7 +143,12 @@ export function Menu({ x, y, label, items, onClose }: MenuProps) {
           >
             {it.icon}
             <span>{it.label}</span>
-            {note ? <small id={`${baseId}-${i}`}>{note}</small> : null}
+            {reason || it.hint ? (
+              <span className="tm-menu-note">
+                {reason ? <small id={`${baseId}-${i}`}>{reason}</small> : null}
+                {it.hint ? <small>{it.hint}</small> : null}
+              </span>
+            ) : null}
           </button>
         );
       })}
@@ -155,12 +165,17 @@ export interface MenuAnchor {
 
 /**
  * State and handlers for an element that has a menu. Right-click opens at the
- * pointer; Shift+F10, the Menu key and a button open under the element.
- * Spread `triggerProps` on the row and call `openAt(button)` from a button.
+ * pointer; Shift+F10, the Menu key and a button open under the element, and the
+ * same button closes it again. Spread `triggerProps` on the row, call
+ * `openAt(button)` from a button and pass `at.opener` to `<Menu opener>`.
  */
 export function useMenu() {
   const [at, setAt] = useState<MenuAnchor | null>(null);
   const openAt = (el: HTMLElement, x?: number, y?: number) => {
+    if (at?.opener === el && x === undefined) {
+      setAt(null);
+      return;
+    }
     const r = el.getBoundingClientRect();
     setAt({ x: x ?? r.left + 16, y: y ?? r.bottom + 2, opener: el });
   };

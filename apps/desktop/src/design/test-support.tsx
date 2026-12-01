@@ -44,3 +44,18 @@ export function must<T>(value: T | null | undefined): T {
 export function byRole(role: string): HTMLElement | null {
   return document.body.querySelector<HTMLElement>(`[role="${role}"]`);
 }
+
+/**
+ * Reads the same value under both theme classes. A theme that fails to apply,
+ * or a component that ignores its tokens, gives equal values and fails the
+ * assertion that compares them. The theme that was set stays set.
+ */
+export function across(read: () => string): { light: string; dark: string } {
+  const before = document.documentElement.className;
+  setTheme("dark");
+  const dark = read();
+  setTheme("light");
+  const light = read();
+  document.documentElement.className = before;
+  return { light, dark };
+}

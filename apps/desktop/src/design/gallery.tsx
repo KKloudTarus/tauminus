@@ -47,6 +47,7 @@ function Gallery() {
           Saving
         </Button>
         <Button>Plain</Button>
+        <Button size="sm">Small</Button>
         <Button disabled reason="Connect the host first">
           Upload
         </Button>
@@ -90,6 +91,7 @@ function Gallery() {
           y={menu.at.y}
           label="dev-box actions"
           onClose={menu.close}
+          opener={menu.at.opener}
           items={[
             { label: "Add project", run: () => undefined },
             { label: "New terminal", reason: "dev-box is disconnected" },

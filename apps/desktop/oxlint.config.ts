@@ -40,6 +40,8 @@ export default defineConfig({
     "typescript/no-floating-promises": "error",
     "typescript/no-misused-promises": "error",
     "typescript/consistent-type-imports": "error",
+    // require() would bypass no-restricted-imports (the icon adapter rule).
+    "typescript/no-require-imports": "error",
     "no-restricted-imports": [
       "error",
       {
@@ -53,7 +55,7 @@ export default defineConfig({
             message: "Import from @/ipc; bindings.ts is generated and wrapped there.",
           },
           {
-            group: ["@phosphor-icons/*"],
+            group: ["@phosphor-icons/**"],
             message:
               "Import icons from @/design/icons.tsx, the single adapter of the icon package.",
           },
