@@ -110,8 +110,9 @@ otherwise pass. The patterns use the glob the runtime uses, not string equality.
 the bridge out of a webview, and `__TAURI_INTERNALS__` cannot be deleted
 (Context). The control is the denial, so the isolation tests (below) prove the
 denial for every command rather than the absence of the object. Plan exit
-criterion 6 of M8 and the first test of issue #195 say "undefined" for
-`__TAURI_INTERNALS__`. They are amended to the tests below. If a test shows any
+criterion 6 of M8 and the first test of issue #195 said "undefined" for
+`__TAURI_INTERNALS__`. `docs/plan/epic.md` is amended with this ADR to the tests
+below, and issue #195 takes the same text. If a test shows any
 command or event reachable from the preview, the fallback is a plain `wry`
 child webview that Tauri's manager never touches, which has no bridge at all.
 That costs a raw-window-handle path per OS and is not taken before a test fails.
@@ -186,7 +187,8 @@ head rules sit in `tauminus-domain` and run without a network (below).
 
 The check runs on the client-to-upstream direction only. The reply direction is
 the existing `pipe` with its 4 MiB per channel, 64 MiB per connection and 30 s
-limits, unchanged. The forward adds, removes and rewrites no header, so the dev
+limits, unchanged except for the TLS check of the first reply bytes (see Failure
+classes). The forward adds, removes and rewrites no header, so the dev
 server sees the Host the page used and builds correct absolute URLs.
 
 Each request head is read into a buffer of 16 384 bytes, terminator included,

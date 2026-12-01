@@ -1,6 +1,6 @@
 # ADR 0010: Shared SSH connections, port forwarding, and SFTP
 
-- Status: accepted
+- Status: accepted, amended 2026-12-01 (the transfer queue and the tunnel model)
 - Date: 2026-10-23
 
 ## Context
@@ -212,8 +212,12 @@ it registers, so the window needs no permission to listen to app events.
 
 ## Amendment 2026-12-01: the transfer queue and the tunnel model (M8)
 
-The decisions above stand, with two replaced. "Transfers run one at a time per
-session, four at once in all" is replaced by the next section. "Saving a host
+The decisions above stand, with three replaced. "Transfers run one at a time per
+session, four at once in all" is replaced by the next section. The sentences
+"a login that fails waits for the next try" and "One new login runs per session
+at a time, and one refused or cancelled stops the retries of the whole session,
+so a dead password never counts against the account once per transfer" are
+replaced by "Login failures across transfers" below. "Saving a host
 stops any of its running rules that the edit removed or changed" holds for a
 host edit and for a removed rule, and no longer holds for an edit of a rule's
 fields (see Apply and Restart). The queue follows
@@ -275,6 +279,28 @@ file. An idle session closes after 30 s.
 - At most 1 000 items wait or run (`MAX_QUEUED`). Finished items are kept to 200
   (`KEEP_FINISHED`). Both stay.
 
+**Login failures across transfers.** Each running transfer has its own session,
+so the old guard "one refused login stops the whole session" no longer covers
+them. `Connections` keeps a login verdict per saved host id instead:
+
+- A drop of a live connection is retried by each affected transfer after 2, 5 and
+  10 s as above. The retries of one host share one login through the per-host lock
+  of `Connections`: 8 transfers cost one login attempt per round, not 8.
+- The first login for a host that ends refused (a wrong password or code, a key
+  the server turns down) or cancelled (the user closes the prompt) sets the
+  verdict `Refused` with that error. It is set on the first refusal, not the
+  third, so a dead credential is tried once.
+- While the verdict stands, no session of that host tries the credential. Every
+  Transferring item of the host that waits for a retry, and every Queued item of
+  it, ends as Failed with the same error. Items of other hosts are not touched.
+  A Failed item keeps its part file, so Retry resumes.
+- The verdict clears on a user action: Retry or Resume on an item of the host,
+  Reconnect, an edit of the host or its identity, or unlocking the vault. The next
+  login then asks for a password or code as the vault or the host requires.
+- The stored-password mark of [ADR 0017](0017-reconnect.md) applies to a stored
+  password the server turned down: no pane or transfer sends it again until the
+  user edits it.
+
 **Sessions per connection.** A server limits session channels per connection, and
 10 is the common value (plan decision D47). A connection already carries the
 project-files session, the SFTP page's browse session, a journal tail and one
@@ -325,7 +351,8 @@ next one. The plan is:
   without rewriting it. The strict reader rejects unknown fields, so an older
   build never loads the file and drops the field.
 - On the sync wire, the writer writes the lowest version that holds its content
-  ([ADR 0030](0030-sync.md), wire version amendment). While no rule has a
+  ([ADR 0030](0030-sync.md) as amended in pull request 248, which states the
+  rule). While no rule has a
   project, the hosts wire stays at its current value (`HOSTS_WIRE_VERSION`, 12
   today), and older devices keep syncing. The first rule with a project raises
   that object to the new revision. A device that cannot read it stops syncing
@@ -369,7 +396,8 @@ reason for the three cases, and for the 2 s floor.
 
 ### A busy port names its owner
 
-A bind that fails with `AddrInUse` after the retries above (20 tries, 50 ms apart)
+A bind that fails with `AddrInUse` after the bind retries of `tunnel.rs` (`BIND_RETRIES = 20` tries,
+`BIND_RETRY_EVERY` = 50 ms apart)
 returns `PortInUse` with the address that was busy, the owner and a suggestion.
 `PermissionDenied` on bind, the server's refusal of `tcpip-forward` (`Denied`) and
 a closed connection are separate errors with their own text.
