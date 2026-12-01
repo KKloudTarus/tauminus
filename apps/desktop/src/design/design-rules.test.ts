@@ -52,10 +52,9 @@ function withoutRefs(value: string): string {
   let text = value
     .replaceAll(/url\((?:[^()]|\([^()]*\))*\)/gu, " ")
     .replaceAll(/"[^"]*"|'[^']*'/gu, " ");
-  const ref = /var\(\s*--[\w-]+\s*(?:,([^()]*))?\)/u;
-  for (let step = 0; step < 16 && ref.test(text); step += 1) {
-    text = text.replace(ref, (_all, fallback: string | undefined) => ` ${fallback ?? ""} `);
-  }
+  // Only the token name is exempt. A fallback, even one with parentheses, stays
+  // in the text; the closing parenthesis holds no letters and is harmless.
+  text = text.replaceAll(/var\(\s*--[\w-]+\s*,?/gu, " ");
   return text;
 }
 
@@ -103,6 +102,14 @@ test("the color check catches hex, functions and named colors", () => {
   expect(rawColors("a { color: var(--tm-red, red); }")).toEqual(["color: red"]);
   expect(rawColors("a { color: var(--a, var(--b, blue)); }")).toEqual(["color: blue"]);
   expect(rawColors("a { COLOR: red; }")).toEqual(["color: red"]);
+  // A fallback that is a function keeps the palette reference valid and is still scanned.
+  expect(
+    rawColors("a { background: var(--tm-red, linear-gradient(transparent, transparent)); }"),
+  ).toEqual([]);
+  expect(rawColors("a { background: var(--tm-red, linear-gradient(red, blue)); }")).toEqual([
+    "background: red",
+    "background: blue",
+  ]);
   // Custom properties and gradients are color values too.
   expect(rawColors("a { --local: red; color: var(--local); }")).toEqual(["--local: red"]);
   expect(rawColors("a { background-image: linear-gradient(red, blue); }")).toEqual([

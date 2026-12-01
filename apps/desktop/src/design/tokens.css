@@ -451,6 +451,9 @@
   --tm-fs-md: 13px;
   --tm-fs-lg: 14px;
   --tm-fs-xl: 16px;
+  /* Fixed pixels: UI Size and density never shrink a touch target or its text. */
+  --tm-touch-target: 40px;
+  --tm-touch-field-text: 16px;
   --tm-ctl-h: 32px;
   --tm-ctl-h-sm: 28px;
   --tm-dur-fast: 120ms;

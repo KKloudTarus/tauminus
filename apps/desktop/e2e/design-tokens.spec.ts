@@ -69,3 +69,38 @@ test("Tailwind transition utilities follow the motion setting", async ({ page })
   await page.evaluate(() => document.documentElement.setAttribute("data-motion", "reduced"));
   expect(await duration()).toBe("0.001s");
 });
+
+test("a coarse pointer keeps 16 px field text and 40 px targets at the small UI size", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    hasTouch: true,
+    viewport: { width: 1100, height: 800 },
+  });
+  const page = await context.newPage();
+  await page.goto("/");
+  expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(true);
+  await page.evaluate(() => document.documentElement.setAttribute("data-ui-size", "small"));
+  expect(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe(
+    "15px",
+  );
+  const sizes = await page.evaluate(() => {
+    const field = document.createElement("input");
+    field.className = "field";
+    const button = document.createElement("button");
+    button.className = "btn";
+    document.body.append(field, button);
+    const out = {
+      fieldText: getComputedStyle(field).fontSize,
+      fieldHeight: field.getBoundingClientRect().height,
+      buttonHeight: button.getBoundingClientRect().height,
+    };
+    field.remove();
+    button.remove();
+    return out;
+  });
+  expect(sizes.fieldText).toBe("16px");
+  expect(sizes.fieldHeight).toBeGreaterThanOrEqual(40);
+  expect(sizes.buttonHeight).toBeGreaterThanOrEqual(40);
+  await context.close();
+});

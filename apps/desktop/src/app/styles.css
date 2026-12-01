@@ -430,19 +430,19 @@
     }
   }
 
-  /* Touch screens get 40 px targets. */
+  /* Touch screens get 40 px targets and 16 px field text, whatever UI Size says. */
   @media (pointer: coarse) {
     .btn {
-      min-height: 2.5rem;
+      min-height: var(--tm-touch-target);
     }
     .icon-btn {
-      width: 2.5rem;
-      height: 2.5rem;
+      width: var(--tm-touch-target);
+      height: var(--tm-touch-target);
     }
     .field {
-      min-height: 2.5rem;
+      min-height: var(--tm-touch-target);
       /* Under 16 px, mobile browsers zoom the page when a field takes focus. */
-      font-size: 1rem !important;
+      font-size: var(--tm-touch-field-text) !important;
     }
   }
 }
