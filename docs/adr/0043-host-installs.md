@@ -38,12 +38,28 @@ reaches the install code:
   install set (spec 4.5-R6, 4.6-R9, 25.7).
 - Agents and the `tauminus` command have no install call
   ([ADR 0038](0038-agents-on-guarded-hosts.md)). A worker never gains it.
-- The backend builds an install plan: host id, runtime, the argv list, and the
-  inventory revision it was built from. The dialog shows that argv list
-  verbatim with the host name and the account it runs as. The run call takes the
-  plan id. The backend executes the stored argv and nothing rebuilt from the
-  dialog. If the inventory changed since the plan, the run is refused and the
-  dialog is rebuilt.
+- The backend builds an install plan and keeps it as a single-use approval.
+  The plan carries: host id, the effective account (the uid the commands run
+  as, after `sudo -n` or the Homebrew owner is resolved), the guard policy
+  revision of the host, the inventory revision, the package manager and the
+  package, the approved scope (below), and a SHA-256 digest of the ordered
+  argv list. The dialog shows the argv list verbatim with the host name and
+  that account.
+- The run call takes the plan id. The backend claims the plan with one atomic
+  state change from `open` to `claimed`. One claim wins. A second call with the
+  same id, from the same or another window, is refused and runs nothing. A
+  claimed plan is never reopened, whatever the outcome.
+- Between the click and the first command the backend recomputes host id,
+  account, policy revision, inventory revision, package manager, package and
+  the argv digest. The recompute reads the host (`id -u`, the manager's path)
+  and the guard policy, and changes nothing. Any difference rejects the run
+  before a command executes. A plan also expires 5 minutes after it was built.
+- On a rejection the dialog closes the run view and shows what differs ("The
+  account changed from deploy to root", "The host's guard policy changed",
+  "The host changed since this plan") and the old and new values. It offers
+  **Review again**, which builds a new plan and asks for a new confirmation,
+  including the typed host name on a `prod` host. A rejected plan is never
+  executed in part.
 - A host with the `prod` tag also asks the user to type the host name, as for
   any large-impact command (spec 25 rule 4, [ADR 0006](0006-prod-guard.md)).
 
@@ -55,9 +71,13 @@ visible with its time.
 
 Preflight reports the OS family. The method is the package manager of that
 family, run by the host. Tauminus downloads no file, runs no `curl | sh`,
-builds nothing from source and installs no language package (npm, pip, cargo).
-The package manager checks signatures against keys the host already trusts
-(repository keys, checksums of bottles).
+starts no source build of its own and installs no language package (npm, pip,
+cargo). The package manager checks signatures against keys the host already
+trusts (repository keys, checksums of bottles).
+
+Installing a package also installs the dependencies the manager resolves for
+it. The dialog says so for every family. Homebrew can additionally compile from
+source and change other formulae, so its scope is spelled out below.
 
 | Family | Install | Update | Permission |
 |---|---|---|---|
@@ -67,11 +87,43 @@ The package manager checks signatures against keys the host already trusts
 | Alpine | `apk add tmux` | `apk add --upgrade tmux` | root |
 | Arch | `pacman -S --noconfirm --needed tmux` | refused | root |
 | FreeBSD | `pkg install -y tmux` | `pkg upgrade -y tmux` | root |
-| macOS with Homebrew | `brew install tmux` | `brew upgrade tmux` | the user who owns the prefix, never root |
+| macOS with Homebrew | `brew install --force-bottle tmux` | `brew upgrade --force-bottle tmux` | the user who owns the prefix, never root |
 | macOS with MacPorts | `port install tmux` | `port upgrade tmux` | root |
 
-`DEBIAN_FRONTEND=noninteractive` is set for apt. Commands run in the order shown.
+`DEBIAN_FRONTEND=noninteractive` is set for apt. Both Homebrew commands run with
+`HOMEBREW_NO_INSTALL_UPGRADE=1` and `HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1`. Commands run in the order shown.
 The first non-zero exit stops the plan.
+
+### Homebrew scope
+
+By its documentation, `brew install` upgrades an installed but outdated formula
+and, with outdated dependents or broken linkage present, runs `brew upgrade` or
+`brew reinstall` on them. `--force-bottle` installs from a bottle when one
+exists. Homebrew documents no option or variable that forbids a source build,
+so Tauminus cannot guarantee that none happens.
+
+The plan therefore carries an explicit scope:
+
+- It runs `brew install --dry-run --force-bottle tmux` (or `brew upgrade
+  --dry-run --force-bottle tmux`) while it is built. The dry run changes
+  nothing. Its list of formulae to install or upgrade is the approved scope and
+  is shown in the dialog.
+- The two environment variables above turn off the upgrade of an already
+  installed formula and the upgrade or reinstall of dependents. The list then
+  holds tmux and any dependency that is not installed yet. A list with a
+  formula that is already installed, or with any formula that is neither tmux
+  nor a missing dependency, is refused ("Homebrew would change other
+  packages"). The dialog then shows the manual instructions.
+- The dialog states that Homebrew may compile a formula from source when no
+  bottle exists for this macOS, that a compile runs the formula's build steps
+  and can pass the 10 minute deadline, and that the user confirms this scope.
+- The run repeats the dry run as its first step. A list that differs from the
+  approved scope aborts the run before the install command, like any other
+  rejection above.
+
+The scope of the other managers is the package and the dependencies the manager
+resolves. Their dry-run output is not read, which is a known gap recorded under
+Consequences.
 
 Root means uid 0, or `sudo -n`. The plan probes `sudo -n true` while it is
 built, which changes nothing. Tauminus never types a password into `sudo` or
@@ -118,6 +170,8 @@ ways forward of spec 4.5: retry, another runtime, or a plain terminal.
 | Windows host, or an OS not in the table (NixOS, Gentoo, Void, OpenBSD, unknown) | no supported method on this OS |
 | Not root and `sudo -n` fails | needs root, `sudo` asks for a password |
 | Homebrew absent, or the prefix is not writable by the user, or the user is root | no usable Homebrew |
+| Homebrew dry run lists a formula that is not tmux or a missing dependency | Homebrew would change other packages |
+| Plan rejected at the claim (account, policy, inventory, package or digest changed, expired, or already claimed) | the host or the approval changed |
 | Manual or unowned binary (above) | managed outside a package manager |
 | Arch update | needs a full system upgrade |
 | Link not Connected | no live link |
@@ -236,6 +290,7 @@ behind `HostExec`. The click and the shown argv are the same.
   index. The dialog lists it with the install command.
 - An interrupted install leaves the status Unknown until a check runs. The user
   sees one extra step instead of a wrong answer.
+- Outside Homebrew the dialog does not list the dependencies a manager would pull in. A later change can read each manager's dry run, once its output format is verified per family.
 - Herdr Core installs wait for ADR 0044. The rules above apply to it unchanged.
 - `HostExec` gains a streaming mode and a per-call deadline. The 1 MiB cap stays.
 - The install path, the plan store, the `state.db` table and the refusal table
