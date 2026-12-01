@@ -1,6 +1,6 @@
 # ADR 0024: tmux windows as tabs
 
-- Status: accepted
+- Status: accepted, partly superseded by [ADR 0044](0044-runtimes-and-herdr.md) on 2026-12-01. Superseded: joining the session on every connect (the `tmux_tabs` setting and `new-session -A`), what closing a tab does, and the refusal of a session with a split window. The control-mode parser, flow control and pane-as-session decisions stand.
 - Date: 2026-10-24
 
 ## Context
@@ -9,8 +9,8 @@ v0.4 shows a host's tmux windows as native tabs through tmux control
 mode. A saved host can already join a tmux session on every connect
 (ADR 0017), rendered by tmux inside one pane. In control mode tmux sends
 each pane's output and its changes as text lines, and takes commands.
-A panel of two (architecture, and an advocate who read tmux's, iTerm2's
-and WezTerm's sources) weighed where to read the protocol, how panes
+A panel of two (architecture, and an advocate who read tmux's source and
+the control-mode clients that exist) weighed where to read the protocol, how panes
 map onto the session pipeline, flow control, and what the first slice
 holds.
 

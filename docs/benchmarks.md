@@ -41,8 +41,25 @@ The machines differ, so the 15% gap against the WebGL run is indicative.
 
 ## 2026-10-21: russh against OpenSSH (spike)
 
-See [feature-parity.md](feature-parity.md#verified-by-experiment): 263 to
-278 MiB/s for 256 MiB of stdout over one SSH channel on loopback.
+A spike on 2026-10-21 ran `russh` 0.64.1 and `russh-sftp` 3.0.1 against two
+OpenSSH 10.6p1 servers on Linux, one acting as a jump host. All 11 checks passed.
+
+| Check | Result |
+|---|---|
+| `known_hosts` match | pass |
+| `known_hosts` changed key | rejected with "server key changed at line 1" |
+| Ed25519 public key | pass |
+| OpenSSH user certificate | pass; `sshd` logged `ED25519-CERT ... CA ED25519` |
+| ssh-agent | pass |
+| PTY shell and `window_change` | pass; `stty size` reported `40 132` |
+| 256 MiB stdout | 263 to 278 MiB/s in 32 KiB chunks; OpenSSH client measured the same way: 198 to 216 MiB/s |
+| Local forward (`direct-tcpip`) | pass |
+| ProxyJump | pass |
+| Remote forward (`tcpip-forward`) | pass |
+| SFTP 4 MiB write, read, list | 64 ms |
+
+Not covered: password and keyboard-interactive (the lab `sshd` ran without root
+and without PAM), FIDO2, Windows, macOS.
 
 ## 2026-10-21: four panes, cold start, idle memory (v0.1 exit criteria)
 
@@ -124,9 +141,8 @@ Idle, one local tab, 30 s after launch:
 | Total | 370 MB | 208 MB |
 
 PSS splits shared libraries between the processes that map them, so it is
-the fairer total. Termius is not installed on this machine, so the
-comparison the roadmap asks for is still to do, as are the macOS and
-Windows webviews.
+the fairer total. The macOS and Windows webviews are not measured on
+this machine.
 
 ## 2026-10-22: all three webviews on GitHub runners (v0.1 exit criteria)
 
@@ -182,23 +198,21 @@ Against the targets:
   round stays within 50 MiB of RSS after the round before on every
   platform, and does not climb.
 
-### Idle next to Termius on the same runner
+### Idle, whole process tree
 
-`ci/idle.sh` starts each app the same way and reads the whole process tree
-30 s later, shells left out. Termius 10.2.1 from termius.com; its Windows
-download returned 404, so there is no Windows row. Five runs, four for
-the macOS DOM build:
+`ci/idle.sh` starts the app and reads the whole process tree 30 s later,
+shells left out. This is the total across the app and its webview
+processes, a different quantity from the webview-only RSS above. Five runs
+on 2026-10-22, four for the macOS DOM build:
 
-| Runner | Tauminus window | Termius window | Tauminus RSS | Termius RSS |
-|---|---|---|---|---|
-| Ubuntu 22.04 | 127 to 144 ms | 579 to 2277 ms | 369 to 372 MiB | 1407 to 1503 MiB |
-| macOS 15, WebGL | not readable on the runner | not readable | 256 to 265 MiB | 1073 to 1194 MiB |
-| macOS 15, DOM | not readable | not readable | 226 to 231 MiB | 1189 to 1211 MiB |
+| Runner | Window shown after launch | RSS |
+|---|---|---|
+| Ubuntu 22.04 | 127 to 144 ms | 369 to 372 MiB |
+| macOS 15, WebGL | not readable on the runner | 256 to 265 MiB |
+| macOS 15, DOM | not readable on the runner | 226 to 231 MiB |
 
-Tauminus shows its window 4 to 16 times sooner on Linux and uses about a
-quarter of Termius's memory idle. Cold start to the first shell output was
-855 ms on Linux, 3.9 to 6.0 s on macOS and 4.1 s on Windows runners, all
-unsigned first launches.
+Cold start to the first shell output was 855 ms on Linux, 3.9 to 6.0 s on
+macOS and 4.1 s on Windows runners, all unsigned first launches.
 
 ### What the benchmark found
 
