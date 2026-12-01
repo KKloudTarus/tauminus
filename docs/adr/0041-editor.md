@@ -122,3 +122,289 @@ terminal bytes out of React state.
 - Hosts with high latency see the save state stay on Saving until the host
   confirms. Auto save does not queue a second write while one is in flight; it
   writes the latest text once the first returns.
+
+## Amendment 2026-12-01: file access rules (M7)
+
+M7 builds the file tree, the editor's save path and Git status on one use
+case, `ProjectFiles`, with two implementations behind one port: the local file
+system for This computer and SFTP for a saved host ([ADR
+0010](0010-connections-and-forwarding.md), amended the same day). The text
+above stays as decided. This section fixes what it left open: the inputs of
+the conflict check, the failure of every step of a save, and the limits. The
+plan's table for the file tree, Git status and Editor save
+([epic](../plan/epic.md#38-other-mechanisms), section 3.8) is the source of
+the numbers. The requirements served are `11-R4` (no Delete), `11-R16`
+(conflict check) and `12-R2` (Git refresh), listed in
+[requirements](../plan/requirements.md).
+
+### Units and where the checks run
+
+- 10 MB is 10 485 760 bytes and 100 MB is 104 857 600 bytes. The spec does
+  not say which megabyte; the binary one matches the KiB and MiB used by every
+  other limit in these ADRs.
+- The backend decides everything below: size class, binary, encoding, policy,
+  conflict, replace. The webview sends a path, a text and a version number, and
+  gets back a state. It never decides that a save may proceed (plan rule X8).
+- Every path is resolved inside the project root with `realpath` (SFTP) or
+  `canonicalize` (local) before use. A path that leaves the root through `..`
+  or a link is refused. The check is per call. A user on the host who swaps a
+  link between the check and the use is not stopped; the login is that user's
+  own, so this adds no access.
+
+### File tree
+
+- A folder is listed one call per opened folder and cached per project until
+  **Refresh**. A folder is never listed again because a sibling opened.
+- The backend sorts folders first, then files, each by name without case, and
+  returns at most 100 000 entries and 32 MiB of names, the bounds of ADR 0010.
+  Past either bound the call fails with the existing too-many error and the
+  folder shows it, with Retry. The sort is O(n log n) for n up to 100 000.
+- The view shows the first 5 000 rows of a folder and the count of the rest.
+  Rows are virtualised above 500, so the DOM holds the visible rows only. A name
+  filter searches the 5 000 shown rows; it does not list the rest.
+- `EntryKind` gains a no-access value next to file, folder, link and other. A
+  link is shown as a link and opens as its target (`stat` follows links). A
+  folder that returns a permission error shows the host's message and Retry and
+  does not expand.
+- A host that is not connected shows that listing needs a connection and offers
+  Reconnect. The tree keeps the last listing on screen, marked as not current,
+  and does not clear it.
+- The tree has no Delete. `ProjectFiles` has no remove operation, so no menu,
+  key or drag can reach one. Create, rename, move and copy exist. A rename or
+  move never replaces a file unless the user answers Replace to the conflict
+  question. Replace uses the replace path of Saving below, so where the
+  transport cannot replace safely it fails with the same error and offers Keep
+  both. A file never replaces a folder, and a folder never merges into one.
+- The Files view of v0.3 to v0.5 still has `RemoveFile` and `RemoveDir` in
+  `sftp_change`. That view is outside the project tree and its replacement is
+  planned in M8 (`M8-03`). This ADR does not touch it.
+
+### Reading a file
+
+- `stat` runs first. Only a regular file is opened, after links are resolved.
+  A pipe, socket or device is shown as information and never opened, because a
+  read of a pipe waits for a writer.
+- Up to 10 MB: one read of the whole file, then a check that the bytes read
+  equal the size from `stat`. A file that grew past 10 MB between the two is
+  treated as the larger class.
+- Over 10 MB and up to 100 MB: opens read-only, read by ranges of 1 MiB on
+  demand. The view holds at most 8 ranges. Search is a scan of ranges by the
+  backend that returns at most 1 000 matches, can be cancelled, and moves the
+  whole file over the link once per scan: O(size) bytes.
+- Over 100 MB: information only, with **Download** (into the transfer queue)
+  and **Open in terminal**.
+- Binary: a NUL byte in the first 8 KiB, or anywhere in a file read whole, makes
+  a file binary. A file that starts with a UTF-16 byte order mark is not
+  binary. UTF-16 without a mark is shown as binary.
+- A file whose name or first line marks a private key shows metadata only.
+  Its contents never leave the backend.
+- A read of a file the user cannot read fails with the host's message. It is
+  not shown as empty.
+
+### Encodings and line endings
+
+- Detection order: byte order mark (UTF-8, UTF-16 LE, UTF-16 BE), then strict
+  UTF-8, then Windows-1252. Windows-1252 as `encoding_rs` implements it maps
+  all 256 byte values to a character and back (checked on 0.8.42), so the
+  fallback reads and writes any bytes without loss.
+- Decoding is strict. A multi-byte legacy encoding the user picks that meets an
+  invalid sequence is refused for that file instead of inserting U+FFFD.
+- `decode_file` in `tauminus-charset` is lossy and stays out of the editor.
+  Its `Transcoder::encode` replaces what a charset cannot hold with `_`, which
+  is right for typed input and wrong for a file.
+- Encoding uses `encoding_rs` without replacement, with two exceptions found
+  in its behaviour (0.8.42): its encoder writes HTML numeric references for an
+  unmappable character, and its encoder for UTF-16 produces UTF-8. The save
+  path therefore calls the encoder in its no-replacement form, treats any
+  unmappable character as an error naming the first one, and writes UTF-16
+  with `str::encode_utf16`.
+- A file that opened with a byte order mark is saved with it.
+- Line endings: the editor holds LF. The detected ending (LF, CRLF or CR, by
+  majority; a tie is LF) is restored on save, and a final newline is neither
+  added nor removed. A file with more than one ending shows Mixed in the status
+  bar and is saved with the majority ending, which rewrites the other lines.
+  The first save of a mixed file says so before it writes.
+- Choosing another encoding in the status bar converts the text on the next
+  save. Reopening with another encoding asks first when there are unsaved
+  edits.
+
+### Saving: the sequence and where it can stop
+
+A save runs on a snapshot of the text and its version number. One write per
+file (host and resolved path) is in flight. Auto save and manual save that
+arrive during a write coalesce into one more write of the latest text.
+
+| Step | Action | If it fails or the host answers wrong |
+|---|---|---|
+| 1 | Encode the snapshot. Refuse over 10 MB. | Not saved with the reason. Nothing on the host. |
+| 2 | Eligibility, first check: policy read from the backend for this host, write permission by opening the target for write without truncation, then closing it. | Not saved. An auto save also stops. If the policy cannot be read or times out, the answer is deny. |
+| 3 | Conflict check against the baseline (next section). | Conflict, edits kept, Reload, Compare or Overwrite. |
+| 4 | Create `.<name>.tauminus-save-<random>` in the target's folder with `EXCL`, mode 0600. Write in chunks. Ask the server to flush (`fsync@openssh.com`) when it offers it. Set the target's mode on the handle, without setuid, setgid or sticky, as an upload does (ADR 0010). Close. | Remove the staged file, report Not saved. If the connection is gone the removal cannot run: see disconnect below. |
+| 5 | Eligibility, second check: same policy version as step 2, and `stat` of the target equal to step 3. | Remove the staged file. Not saved, or Conflict if the target changed. |
+| 6 | Replace: `posix-rename@openssh.com` on SFTP, `rename` on the local file system. | `CannotReplace` (below), or the host's error with the original untouched. |
+| 7 | `stat` the target, record the new baseline, show Saved with the time. | The write is done. A failed `stat` keeps the old baseline, so the next save reports a conflict instead of overwriting blindly. |
+
+Saved shows only after step 6 returns success. A reply lost in step 6 is
+covered under disconnect.
+
+The staged file sits in the target's folder, so the rename stays on one file
+system and is atomic on POSIX. The name carries a leading dot and 16 hex
+digits. A name longer than 255 bytes is cut before the suffix is added. ADR 0010
+refuses server names ending in `.tauminus-part`. A name with
+`.tauminus-save-` is an ordinary hidden file in the tree.
+
+`CannotReplace` is a distinct error with a reason. It is returned when:
+
+- the server does not offer `posix-rename@openssh.com` (SFTP 3 rename refuses
+  an existing target, and the removal-then-rename fallback that `rename_over`
+  uses for uploads is not used here, because it leaves a window with no file);
+- the staged file's owner or group differs from the target's, since a rename
+  would change who owns it;
+- on This computer (Unix), the target has more than one hard link, since a
+  rename would detach the others.
+
+The original and the unsaved edits both survive, the staged file is removed,
+and **Save as** is offered. Remote hard links, ACLs and extended attributes
+cannot be read over SFTP 3, so a replace drops them. That limit is stated in
+the file's info row.
+
+Save as writes a staged file and then renames without replacing. SFTP rename
+refuses an existing name. Locally the rename is a hard link followed by removal
+of the staged name, with the fallback downloads use on file systems without
+hard links. An existing name fails with a message and the dialog stays open. A
+read-only target can only be saved this way (11-R13).
+
+A save that fails stops auto save for that file until a manual save succeeds
+(11-R13). Retry runs the whole table again, including both checks.
+
+### Conflicts
+
+Baseline: the `stat` size and modification time, and the SHA-256 of the bytes,
+as of the last confirmed save, or of the open if there is no save yet. After a
+save the size and time come from the `stat` in step 7 and the hash from the
+bytes written. SHA-256 is already a dependency of `tauminus-app`.
+
+The check at step 3:
+
+1. The target is gone: conflict, with **Overwrite** recreating it and **Save
+   as** offered.
+2. Size or modification time differs from the baseline: conflict. No hash is
+   read.
+3. Both equal: read the file (at most 10 MB) and compare its hash. A different
+   hash is a conflict. This catches an edit that kept the size and ran inside
+   the same second. SFTP version 3 reports whole seconds, so this case is
+   reachable on a host.
+
+Cost: one `stat`, plus a read of the whole file when size and time match.
+That is O(size) per save, with size at most 10 MB, and the one-write-in-flight
+rule keeps these reads from stacking. A user on a slow link who edits a large
+file can turn auto save off.
+
+The options:
+
+- **Reload** replaces the document with the file as one undoable transaction,
+  so Ctrl+Z brings the edits back. It sets a new baseline.
+- **Compare** opens `@codemirror/merge` with the file on the left and the
+  buffer on the right. It changes nothing on the host.
+- **Overwrite** skips step 3 once and runs the rest. Its success sets a new
+  baseline.
+
+One window remains. A writer that lands between step 5 and step 6, a few
+milliseconds locally and about one round trip on a host, is replaced without
+notice. SFTP has no compare-and-swap rename, so this stays open, as the text
+above already says.
+
+### Disconnect and restart
+
+- Before step 4: nothing exists on the host. Not saved, text kept.
+- During step 4: a partial staged file may remain, since the removal needs the
+  connection. The target is untouched. The backend keeps the staged path in
+  memory for that file. The next save of it, after a reconnect, removes that
+  path first, after `lstat` shows a regular file. Closing the app forgets the
+  path. The leftover is a hidden file named `.<name>.tauminus-save-*` in the
+  folder, and the Not saved message names it.
+- Step 6 sent, no reply: the target may or may not hold the new bytes. The
+  state is Not saved with "the host did not confirm". The backend keeps the
+  hash of that snapshot. On Retry, if the target's hash equals it, the save is
+  recorded as done after that read confirms it, and no conflict is raised.
+  Otherwise the normal check runs.
+- After the reply: Saved. An immediate disconnect changes nothing.
+- A broken connection is never repaired by replaying the write. Auto save
+  stops, and Retry is the user's act. Transfers resume by themselves because a
+  partial copy and a record exist (ADR 0010). A save has neither, and a command
+  that may have changed the host is never sent again by itself (plan rule S5).
+- The text lives in the webview and the backend's memory. A crash or a forced
+  quit loses what was typed since the last confirmed save. Closing the editor
+  or the app asks first when text is unsaved. Auto save keeps that window to
+  900 ms where it is allowed, and to the user's own pace where it is not.
+- A host policy that turns to guarded between steps 2 and 5 aborts at step 5.
+  A pending auto save then stays unsaved (M7 exit criterion 2). A policy that
+  changes after step 6 changes nothing already written.
+
+### Prod guard
+
+The command guard (ADR 0006) reads what is typed in a pane. A save is not a
+typed line and does not go through it. The same host policy decides instead,
+read by the backend:
+
+- Guarded and production hosts: auto save is off and the button reads Manual
+  save. A manual save runs the whole table. Spec 11 asks for no further
+  prompt, and none is added; the status bar names the host.
+- Policy unavailable, timed out or failing to parse: deny, as for every guard
+  check.
+- The tree's create, rename, move and copy are user actions that name the host,
+  source and target before they run.
+- An agent that writes a file goes through the host check of ADR 0038, not
+  through this path.
+
+### Git status
+
+- The command is `git status --porcelain=v2 -z --branch` through `HostExec`
+  (a local process for This computer, an exec channel for a host), with
+  `GIT_OPTIONAL_LOCKS=0`, so a read does not take the index lock or rewrite
+  `.git/index`. The domain parses the output. Paths follow `--`.
+- Refresh runs on exactly these events: opening Changes, a confirmed editor
+  save, a command ending in a project pane (OSC 133), the end of an agent
+  turn, and **Refresh** by hand.
+- Debounce is 500 ms, trailing, per project. Events inside the window merge
+  into one run that starts 500 ms after the last of them. One status process
+  runs per project at a time, and an event during a run schedules one more run
+  after it, so a burst costs at most two runs. **Refresh** by hand skips the
+  wait and still waits for a running one.
+- No watcher runs on the host. No timer polls. A change made by a tool outside
+  these events shows at the next event or at **Refresh**.
+- Limits: 20 000 entries, 8 MiB of output, 15 s per call (epic). Past the
+  entry or byte cap, the list shows the first entries and says the rest are
+  cut. A timeout shows Not refreshed with the last result kept, marked as not
+  current. A diff above 2 MiB for one file shows as too large with its
+  counts. Viewing a diff runs no write command.
+- An event for a host that is not connected is dropped and the letters in the
+  tree are marked as not current. No connection is opened for it.
+- Parsing and the refresh timer live in the domain and app layers. No Git
+  library is added; the CLI is the one the user already runs.
+
+### Reveal in the OS file manager
+
+Reveal works on This computer only. The backend refuses the command for a
+project on any other host, whatever the view shows. On a remote host the menu
+item stays visible and disabled, with the reason "Reveal works on This
+computer only" (plan decision D26). On This computer the backend checks the
+path is inside the project root and exists, then starts the OS file manager
+with an argument vector and no shell. Where the OS can select a file it does;
+otherwise it opens the containing folder. A link is revealed at the link's own
+location.
+
+### Consequences of this amendment
+
+- `ProjectFiles` needs a replace operation that returns `CannotReplace`
+  instead of falling back, a range read, `lstat`, and a write-open without
+  truncation. `SftpPort` has `stat` and a rename that never replaces today;
+  the rest is M7-02 (#174).
+- Two implementations pass one contract test suite. Fakes cover the host
+  and the policy for the unit and e2e tests.
+- Edits are lost on a crash. A draft file would remove that and would put a
+  second copy of file contents on disk. This ADR does not add one.
+- A save on a slow host costs a read of the whole file when size and time
+  match. Auto save on such a file is the user's choice to leave on.
+- The staged file may leak on a disconnect. The cost is one hidden file of at
+  most 10 MB per failed save, and the Not saved message names it.
