@@ -210,11 +210,11 @@ it registers, so the window needs no permission to listen to app events.
   that and are left for later.
 - Forwards keep running after the vault locks, as shells do.
 
-## Amendment 2026-12-01: file access for the editor and the tree (M7)
+## Amendment: file access for the editor and the tree (M7)
 
-The decisions above stand. M7 adds a second user of SFTP: the file tree, the
-editor and Git status of a project ([ADR 0041](0041-editor.md), amended the
-same day). This section says which connection they use and what they do when
+2026-12-01, for milestone M7. The decisions above stand. M7 adds a second user of SFTP: the file tree, the
+editor and Git status of a project ([ADR 0041](0041-editor.md), amended in
+the same change). This section says which connection they use and what they do when
 it ends.
 
 ### The shared connection

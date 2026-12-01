@@ -123,12 +123,12 @@ terminal bytes out of React state.
   confirms. Auto save does not queue a second write while one is in flight; it
   writes the latest text once the first returns.
 
-## Amendment 2026-12-01: file access rules (M7)
+## Amendment: file access rules (M7)
 
-M7 builds the file tree, the editor's save path and Git status on one use
+2026-12-01, for milestone M7. M7 builds the file tree, the editor's save path and Git status on one use
 case, `ProjectFiles`, with two implementations behind one port: the local file
 system for This computer and SFTP for a saved host ([ADR
-0010](0010-connections-and-forwarding.md), amended the same day). The text
+0010](0010-connections-and-forwarding.md), amended in the same change). The text
 above stays as decided. This section fixes what it left open: the inputs of
 the conflict check, the failure of every step of a save, and the limits. The
 plan's table for the file tree, Git status and Editor save
@@ -139,6 +139,9 @@ the numbers. The requirements served are `11-R4` (no Delete), `11-R16`
 
 ### Units and where the checks run
 
+- A number that plan section 3.8 does not set is a decision of this ADR: the
+  1 MiB range, the 8 held ranges, the 1 000 search matches, the 8 KiB binary
+  window, the 223 byte name budget and the cleanup record below.
 - 10 MB is 10 485 760 bytes and 100 MB is 104 857 600 bytes. The spec does
   not say which megabyte; the binary one matches the KiB and MiB used by every
   other limit in these ADRs.
@@ -172,9 +175,24 @@ the numbers. The requirements served are `11-R4` (no Delete), `11-R16`
 - The tree has no Delete. `ProjectFiles` has no remove operation, so no menu,
   key or drag can reach one. Create, rename, move and copy exist. A rename or
   move never replaces a file unless the user answers Replace to the conflict
-  question. Replace uses the replace path of Saving below, so where the
-  transport cannot replace safely it fails with the same error and offers Keep
-  both. A file never replaces a folder, and a folder never merges into one.
+  question. A file never replaces a folder, and a folder never merges into
+  one. Replace does not use the editor's save path, which encodes a text
+  snapshot and stops at 10 MB. It works on the bytes of the source:
+  - Move on one host renames the source onto the target directly, with
+    `posix-rename@openssh.com` on SFTP and `rename` locally. No staged copy
+    exists and no size limit applies. A local move across file systems makes
+    the staged copy of a copy, then removes the source.
+  - Copy streams the source in 256 KiB chunks into a staged file
+    `.<name>.tauminus-save-<random>` in the target's folder, created with
+    `EXCL` and mode 0600, then renames it onto the target with the same
+    operation. Binary files and files over 10 MB copy this way. The target's
+    mode is kept, and a new file takes the source's, both without setuid,
+    setgid or sticky bits.
+  - Without `posix-rename@openssh.com`, or when the staged file's owner or
+    group differs from the target's, the operation fails with `CannotReplace`
+    and the source and target are untouched. The tree shows its reason and
+    offers **Keep both**, which writes `name (1).ext`. The editor's save offers
+    **Save as** for the same error, because a save has no second file to keep.
 - The Files view of v0.3 to v0.5 still has `RemoveFile` and `RemoveDir` in
   `sftp_change`. That view is outside the project tree and its replacement is
   planned in M8 (`M8-03`). This ADR does not touch it.
@@ -189,7 +207,8 @@ the numbers. The requirements served are `11-R4` (no Delete), `11-R16`
   treated as the larger class.
 - Over 10 MB and up to 100 MB: opens read-only, read by ranges of 1 MiB on
   demand. The view holds at most 8 ranges. Search is a scan of ranges by the
-  backend that returns at most 1 000 matches, can be cancelled, and moves the
+  backend that returns at most 1 000 matches (these three numbers are decisions
+  of this ADR), can be cancelled, and moves the
   whole file over the link once per scan: O(size) bytes.
 - Over 100 MB: information only, with **Download** (into the transfer queue)
   and **Open in terminal**.
@@ -238,11 +257,11 @@ arrive during a write coalesce into one more write of the latest text.
 |---|---|---|
 | 1 | Encode the snapshot. Refuse over 10 MB. | Not saved with the reason. Nothing on the host. |
 | 2 | Eligibility, first check: policy read from the backend for this host. `lstat` of the target: if it is missing, go to Recreate below and skip the rest of this step. Otherwise write permission by opening the target for write without truncation, then closing it. | Not saved. An auto save also stops. If the policy cannot be read or times out, the answer is deny. |
-| 3 | Conflict check against the baseline (next section). It records the identity it observed: size, modification time and hash. | Conflict, edits kept, Reload, Compare or Overwrite. A target that vanished since step 2 goes to Recreate. |
+| 3 | Conflict check against the baseline (next section). It records the identity it observed: size, modification time, mode and hash. | Conflict, edits kept, Reload, Compare or Overwrite. A target that vanished since step 2 goes to Recreate. |
 | 4 | Create `.<name>.tauminus-save-<random>` in the target's folder with `EXCL`, mode 0600. Write in chunks. Ask the server to flush (`fsync@openssh.com`) when it offers it. Set the target's mode on the handle, without setuid, setgid or sticky, as an upload does (ADR 0010). Close. | Remove the staged file, report Not saved. If the connection is gone the removal cannot run: see disconnect below. |
 | 5 | Eligibility, second check: same policy version as step 2. Then the content recheck: `stat` of the target, a read of it and its SHA-256, then `stat` again. All must equal the baseline in force (see Conflicts: the last confirmed one, or the one the user approved with Overwrite). | Remove the staged file. Conflict if the target differs or changed during the read, Recreate if it is gone. Not saved on a policy change. |
 | 6 | Replace: `posix-rename@openssh.com` on SFTP, `rename` on the local file system. | `CannotReplace` (below), or the host's error with the original untouched. |
-| 7 | `stat` the target, record the new baseline, show Saved with the time. | The write is done. A failed `stat` keeps the old baseline, so the next save reports a conflict instead of overwriting blindly. |
+| 7 | `stat` the target, record the new baseline (size, time and mode from that `stat`, hash from the bytes written), show Saved with the time. | The write is done. A failed `stat` keeps the old baseline, so the next save reports a conflict instead of overwriting blindly. |
 
 Step 5 is the last act before the rename. Nothing is staged or read after it.
 Saved shows only after step 6 returns success. A reply lost in step 6 is
@@ -250,7 +269,10 @@ covered under disconnect.
 
 The staged file sits in the target's folder, so the rename stays on one file
 system and is atomic on POSIX. The name carries a leading dot and 16 hex
-digits. A name longer than 255 bytes is cut before the suffix is added. ADR 0010
+digits, 32 bytes with the marker. The target's name is cut to 223 bytes, on a
+UTF-8 character boundary, before they are added, so the whole staged name fits
+255 bytes and 255 UTF-16 units on Windows. A shorter name is not cut. Recreate
+and the tree's copy use the same rule. ADR 0010
 refuses server names ending in `.tauminus-part`. A name with
 `.tauminus-save-` is an ordinary hidden file in the tree.
 
@@ -276,7 +298,9 @@ hard links. An existing name fails with a message and the dialog stays open. A
 read-only target can only be saved this way (11-R13).
 
 A save that fails stops auto save for that file until a manual save succeeds
-(11-R13). Retry runs the whole table again, including both checks.
+(11-R13). Retry runs the whole table again, including both checks, except
+that after a lost rename reply the pending-hash check described under
+Disconnect runs before step 3.
 
 ### Recreate: the target is missing
 
@@ -295,9 +319,9 @@ separate action that runs the table again with these differences:
   that `lstat` of the path still finds nothing.
 - Staged file: the same `.<name>.tauminus-save-<random>`, created with `EXCL`
   and mode 0600, written and flushed as in step 4.
-- Mode of the new file: the mode recorded in the baseline from the last
-  `stat`, without setuid, setgid or sticky bits, set on the handle. A baseline
-  with no mode gets 0644 minus the local umask on This computer, and 0600 on a
+- Mode of the new file: the mode in the baseline (taken from the `stat` at the
+  open or at step 7 of the last save), without setuid, setgid or sticky bits,
+  set on the handle. A baseline with no mode gets 0644 minus the local umask on This computer, and 0600 on a
   host, which is the narrowest. The owner is the login user. The old owner,
   group, ACLs and attributes are not restored.
 - Publish: a rename that refuses an existing name, the one Save as uses (SFTP
@@ -314,10 +338,12 @@ separate action that runs the table again with these differences:
 
 ### Conflicts
 
-Baseline: the `stat` size and modification time, and the SHA-256 of the bytes,
-as of the last confirmed save, or of the open if there is no save yet. After a
-save the size and time come from the `stat` in step 7 and the hash from the
-bytes written. SHA-256 is already a dependency of `tauminus-app`.
+Baseline: the `stat` size, modification time and mode, and the SHA-256 of the
+bytes, as of the last confirmed save, or of the open if there is no save yet.
+After a save the size, time and mode come from the `stat` in step 7 and the
+hash from the bytes written. The check compares size, time and hash. The mode
+is kept for Recreate and for the new file's mode, and a changed mode alone is
+no conflict. SHA-256 is already a dependency of `tauminus-app`.
 
 The check at step 3:
 
@@ -371,15 +397,25 @@ no file. This residual risk is accepted.
 - Before step 4: nothing exists on the host. Not saved, text kept.
 - During step 4: a partial staged file may remain, since the removal needs the
   connection. The target is untouched. The backend keeps the staged path in
-  memory for that file. The next save of it, after a reconnect, removes that
-  path first, after `lstat` shows a regular file. Closing the app forgets the
-  path. The leftover is a hidden file named `.<name>.tauminus-save-*` in the
-  folder, and the Not saved message names it.
+  memory and, before step 4 creates it, in the device state database ([ADR
+  0042](0042-device-state.md)) as a cleanup record: host, target path, staged path, time. The record
+  is deleted once the staged file is renamed or removed. The next save of that
+  target removes the staged paths recorded for it, after `lstat` shows a
+  regular file with that name, and never the path of a save in flight. This
+  survives a restart. At most 8 records exist per target. Past that, the Not
+  saved message names the leftover and no record is kept.
+- No sweep runs when a folder opens, and none matches names by pattern. Opening
+  a folder is viewing, which changes nothing on the host (plan rule S2), and a
+  pattern could remove a file another tool named alike. A leftover that has no
+  record is a hidden file named `.<name>.tauminus-save-<16 hex>`, shown by the
+  tree's hidden-files toggle and removed from a terminal like any file.
 - Step 6 sent, no reply: the target may or may not hold the new bytes. The
   state is Not saved with "the host did not confirm". The backend keeps the
-  hash of that snapshot. On Retry, if the target's hash equals it, the save is
-  recorded as done after that read confirms it, and no conflict is raised.
-  Otherwise the normal check runs.
+  hash of that snapshot. On Retry, that check comes before step 3: the
+  backend reads the target, and if its hash equals the pending one the save is
+  recorded as done, with a new baseline, and step 3 never runs. A conflict is
+  therefore never raised against our own successful rename. Otherwise the
+  table runs from step 1.
 - During a Recreate, a lost reply at the publish step leaves the path
   possibly created. Retry runs Recreate or the conflict flow by what it
   finds, with the hash rule of the previous item.
@@ -403,8 +439,9 @@ typed line and does not go through it. The same host policy decides instead,
 read by the backend:
 
 - Guarded and production hosts: auto save is off and the button reads Manual
-  save. A manual save runs the whole table. Spec 11 asks for no further
-  prompt, and none is added; the status bar names the host.
+  save. A manual save runs the whole table. Spec 11 requires manual save here and
+  says nothing about a prompt. This ADR decides that none is added, and adding
+  one needs a spec change. The status bar names the host.
 - Policy unavailable, timed out or failing to parse: deny, as for every guard
   check.
 - The tree's create, rename, move and copy are user actions that name the host,
@@ -451,6 +488,10 @@ location.
 
 ### Consequences of this amendment
 
+- `RemoteEntry` gains owner and group (numeric ids from the SFTP attributes,
+  names where the server's listing gives them; ids from the file system
+  locally) and `EntryKind` gains no-access. The owner check of `CannotReplace`
+  compares these ids.
 - `ProjectFiles` needs a replace operation that returns `CannotReplace`
   instead of falling back, a range read, `lstat`, and a write-open without
   truncation. `SftpPort` has `stat` and a rename that never replaces today;
