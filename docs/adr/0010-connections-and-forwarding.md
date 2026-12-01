@@ -249,7 +249,7 @@ file. An idle session closes after 30 s.
 
 | State | Meaning | Leaves by |
 |---|---|---|
-| Queued | Waiting for a slot, or for a session on a host that is at its limit. It has a place in the order (its sequence number). | a slot frees: Transferring. Cancel: Cancelled. Pause: Paused. |
+| Queued | Waiting for a slot, or for a session on a host that is at its limit. It has a place in the order (its sequence number). | a slot frees: Transferring. Cancel: Cancelled. Pause: Paused. A refused host login (see Login failures across transfers): Failed. |
 | Transferring | Holds a slot and a session. Bytes move, or it waits for the connection (see below). | all bytes written and the size check passes: Completed. Error: Failed. Pause: Paused. Cancel: Cancelled. |
 | Paused | The user stopped it. It holds no slot and no session. The part file and its record stay. | Resume: Queued at its old place. Cancel: Cancelled. |
 | Completed | The finished file is in place and checked. | cleared from history |
@@ -268,8 +268,9 @@ file. An idle session closes after 30 s.
   starts the file over and the row says why.
 - A transfer cut off by a dropped connection stays Transferring and shows "Waiting
   for the connection, retry in 5 s". It holds its slot while it waits and logs in
-  again after 2, 5 and 10 s as above. After the third failure it is Failed with the
-  cause. It is never Completed without the size check. Pause and Cancel work during
+  again after 2, 5 and 10 s as above. After the third failure of the connection itself it is Failed with
+  the cause. A refused login is a different rule and fires on the first refusal
+  (see Login failures across transfers). It is never Completed without the size check. Pause and Cancel work during
   the wait.
 - A host-to-host copy is one item. It holds one slot, and one session channel on
   each of the two connections.
@@ -293,13 +294,17 @@ them. `Connections` keeps a login verdict per saved host id instead:
 - While the verdict stands, no session of that host tries the credential. Every
   Transferring item of the host that waits for a retry, and every Queued item of
   it, ends as Failed with the same error. Items of other hosts are not touched.
-  A Failed item keeps its part file, so Retry resumes.
+  A Failed item keeps its part file, so Retry resumes. A Paused item is not
+  touched: it keeps its place and holds no session. Resume is a user action that
+  clears the verdict, so it logs in again and asks as the vault or the host
+  requires.
 - The verdict clears on a user action: Retry or Resume on an item of the host,
   Reconnect, an edit of the host or its identity, or unlocking the vault. The next
   login then asks for a password or code as the vault or the host requires.
-- The stored-password mark of [ADR 0017](0017-reconnect.md) applies to a stored
-  password the server turned down: no pane or transfer sends it again until the
-  user edits it.
+- The stored-password mark of [ADR 0017](0017-reconnect.md) applies as that ADR
+  states it. A stored password a server turns down is not sent again, by any
+  pane, transfer or host, for that user name until the app quits. The user is
+  asked instead, and a typed password the server takes clears the mark.
 
 **Sessions per connection.** A server limits session channels per connection, and
 10 is the common value (plan decision D47). A connection already carries the
@@ -340,7 +345,7 @@ The `project` field is new on a rule. The revision numbers of `hosts.json` are
 already in use: version 3 is startup snippets, and the writer is at 13
 (`crates/tauminus-store/src/format.rs`). ADR 0044 (pull request 254) moves the
 file to 14. The field lands on the next revision after the highest one in `main`
-when `M8-07` merges: 14 if ADR 0044's change has not landed, 15 if it has. The
+when `M8-07` merges: 14 if ADR 0044 (pull request 254) has not landed, 15 if it has. The
 pull request names the number, and the second of two changes to land takes the
 next one. The plan is:
 
@@ -351,8 +356,7 @@ next one. The plan is:
   without rewriting it. The strict reader rejects unknown fields, so an older
   build never loads the file and drops the field.
 - On the sync wire, the writer writes the lowest version that holds its content
-  ([ADR 0030](0030-sync.md) as amended in pull request 248, which states the
-  rule). While no rule has a
+  (section "Wire version" of [ADR 0030](0030-sync.md)). While no rule has a
   project, the hosts wire stays at its current value (`HOSTS_WIRE_VERSION`, 12
   today), and older devices keep syncing. The first rule with a project raises
   that object to the new revision. A device that cannot read it stops syncing
