@@ -11,45 +11,67 @@ import {
   settingToSpec,
 } from "@/ipc/index.ts";
 
+/** How long the shell waits for the settings store at start before it renders with defaults. */
+export const SETTINGS_WAIT_MS = 3000;
+
 /** What the old code stored under a legacy key for `value`. */
 function encode(value: SettingValue): string {
   if (typeof value === "boolean") return value ? "1" : "0";
   return String(value);
 }
 
-/** Reads the text of a legacy key as the setting's type; `undefined` when it does not fit. */
-function decode(kind: SettingView["kind"], raw: string): SettingValue | undefined {
+const WHOLE_NUMBER = /^\s*[+-]?\d+\s*$/u;
+
+/**
+ * Reads the text of a legacy key as the setting's type, by the rules the
+ * backend applies (`parse_legacy` in the domain crate, which wins): a flag is
+ * `1` or `0`; a number is decimal digits with an optional sign and the
+ * setting's range, so `1e3` and `0x10` do not count; a choice is one of its
+ * options; text fits its size. `undefined` when it does not fit.
+ */
+export function decodeLegacy(kind: SettingView["kind"], raw: string): SettingValue | undefined {
   if (kind.type === "bool") {
     if (raw === "1") return true;
     return raw === "0" ? false : undefined;
   }
   if (kind.type === "int") {
-    const n = Number(raw);
-    return raw.trim() !== "" && Number.isInteger(n) ? n : undefined;
+    if (!WHOLE_NUMBER.test(raw)) return undefined;
+    const n = Number(raw.trim());
+    return Number.isSafeInteger(n) && n >= kind.min && n <= kind.max ? n : undefined;
   }
   if (kind.type === "choice") return kind.options.includes(raw) ? raw : undefined;
-  return raw;
+  return new TextEncoder().encode(raw).length <= kind.max ? raw : undefined;
+}
+
+/** Stops a migration that the shell stopped waiting for from deleting keys later. */
+export interface Abandon {
+  abandoned: boolean;
 }
 
 /**
  * Moves the old webview keys into the settings store, once. The backend
- * answers with the keys whose value it committed and read back; only those
- * are deleted here. A key that changed after the import stays and is
- * reported, never overwritten.
+ * answers with the keys whose value it committed and read back. The settings
+ * are listed next, and only then are those keys deleted, so a failure of the
+ * list leaves every key where it was. A key that changed after the import
+ * stays and is reported, never overwritten.
  */
 export async function migrateLegacyKeys(
   storage: Pick<Storage, "getItem" | "removeItem">,
   client: SettingsClient,
-): Promise<LegacyReportView> {
+  abandon: Abandon = { abandoned: false },
+): Promise<{ report: LegacyReportView; views: SettingView[] }> {
   const entries = Object.keys(LEGACY_KEYS).flatMap((key) => {
     const value = storage.getItem(key);
     return value === null ? [] : [{ key, value }];
   });
-  if (entries.length === 0) return { delete: [], kept: [] };
-  const report = await client.importLegacy(entries);
-  for (const key of report.delete) storage.removeItem(key);
+  const report: LegacyReportView =
+    entries.length === 0 ? { delete: [], kept: [] } : await client.importLegacy(entries);
+  const views = await client.list();
+  if (!abandon.abandoned) {
+    for (const key of report.delete) storage.removeItem(key);
+  }
   for (const kept of report.kept) console.warn(`kept ${kept.key}: ${kept.why}`);
-  return report;
+  return { report, views };
 }
 
 /**
@@ -58,12 +80,19 @@ export async function migrateLegacyKeys(
  * lookup, a write goes to the backend); every other key goes to `base`.
  * A setting that still holds its default reads as absent, so the caller's own
  * default applies as before.
+ *
+ * A write shows at once and the backend confirms behind it. When the backend
+ * refuses, the latest write of that key re-reads the store, so an earlier
+ * failure never undoes a later success.
  */
 export class SettingsStorage implements Storage {
-  [name: string]: any;
+  [name: string]: unknown;
   readonly #base: Storage | undefined;
   readonly #client: SettingsClient;
   readonly #views = new Map<string, SettingView>();
+  /** The newest write of each key; only it may roll back. */
+  readonly #latest = new Map<string, number>();
+  #counter = 0;
 
   constructor(base: Storage | undefined, client: SettingsClient, views: readonly SettingView[]) {
     this.#base = base;
@@ -95,54 +124,91 @@ export class SettingsStorage implements Storage {
       this.#base?.setItem(key, value);
       return;
     }
-    const parsed = decode(view.kind, value);
+    const parsed = decodeLegacy(view.kind, value);
     if (parsed === undefined) {
       console.warn(`ignoring a value ${key} does not accept`);
       return;
     }
-    this.#write(key, view, parsed);
+    this.#change(
+      key,
+      { ...view, value: settingToSpec(parsed), source: view.device ? "device" : "app" },
+      () => this.#client.set(view.id, parsed),
+    );
   }
 
+  /** The setting reads its default again; nothing is written to the synced file. */
   removeItem(key: string): void {
     const view = this.#views.get(key);
     if (!view) {
       this.#base?.removeItem(key);
       return;
     }
-    this.#write(key, view, settingFromSpec(view.default), "default");
+    this.#change(key, { ...view, value: view.default, source: "default" }, () =>
+      this.#client.reset(view.id),
+    );
   }
 
   clear(): void {
     this.#base?.clear();
+    for (const key of this.#views.keys()) this.removeItem(key);
   }
 
-  #write(key: string, view: SettingView, value: SettingValue, source?: "default"): void {
-    const spec = settingToSpec(value);
-    // Readers see the new value at once; the backend confirms or fails behind it.
-    this.#views.set(key, {
-      ...view,
-      value: spec,
-      source: source ?? (view.device ? "device" : "app"),
-    });
-    this.#client.set(view.id, value).catch((error: unknown) => {
-      console.warn(`could not save ${view.id}`, error);
-      this.#views.set(key, view);
+  #change(key: string, next: SettingView, send: () => Promise<unknown>): void {
+    this.#counter += 1;
+    const mine = this.#counter;
+    this.#latest.set(key, mine);
+    this.#views.set(key, next);
+    send().catch((error: unknown) => {
+      console.warn(`could not save ${next.id}`, error);
+      if (this.#latest.get(key) !== mine) return;
+      // Ask the store what it holds; the view stays as it was if that fails too.
+      this.#client
+        .list()
+        .then((views) => {
+          const stored = views.find((v) => v.id === next.id);
+          if (stored && this.#latest.get(key) === mine) this.#views.set(key, stored);
+        })
+        .catch((e: unknown) => console.warn(`could not re-read ${next.id}`, e));
     });
   }
 }
 
+function within<T>(work: Promise<T>, ms: number, abandon: Abandon): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      abandon.abandoned = true;
+      reject(new Error("the settings store did not answer in time"));
+    }, ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
 /**
  * The storage the app reads its old keys from. The old keys are imported
- * and deleted first. When the settings store is unavailable the browser's
- * own storage is used as before, and nothing is deleted.
+ * and deleted first. When the settings store fails, or does not answer within
+ * `waitMs`, the shell starts on the browser's own storage as before and
+ * nothing is deleted: the values stay in `base` for the next start.
  */
 export async function openSettingsStorage(
   base: Storage | undefined,
   client: SettingsClient,
+  waitMs: number = SETTINGS_WAIT_MS,
 ): Promise<Storage | undefined> {
+  const abandon: Abandon = { abandoned: false };
   try {
-    if (base) await migrateLegacyKeys(base, client);
-    return new SettingsStorage(base, client, await client.list());
+    const work = base
+      ? migrateLegacyKeys(base, client, abandon).then(({ views }) => views)
+      : client.list();
+    return new SettingsStorage(base, client, await within(work, waitMs, abandon));
   } catch (error) {
     console.warn("settings unavailable; using the browser's storage", error);
     return base;

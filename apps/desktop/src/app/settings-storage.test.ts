@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import type { SettingsClient } from "@/ipc/settings.ts";
 
-import { SettingsStorage, migrateLegacyKeys, openSettingsStorage } from "./settings-storage.ts";
+import {
+  SettingsStorage,
+  decodeLegacy,
+  migrateLegacyKeys,
+  openSettingsStorage,
+} from "./settings-storage.ts";
 
 function memory(initial: Record<string, string> = {}): Storage {
   const data = new Map(Object.entries(initial));
@@ -46,11 +51,11 @@ describe("legacy key migration", () => {
 
   it("is idempotent when the keys survive a stop before deletion", async () => {
     const client = fakeSettings();
-    const first = await migrateLegacyKeys(memory(LEGACY), client);
+    const first = (await migrateLegacyKeys(memory(LEGACY), client)).report;
     // The keys are back, as if the webview stopped before it removed them.
     const base = memory(LEGACY);
     await client.set("appearance.theme", "light");
-    const second = await migrateLegacyKeys(base, client);
+    const second = (await migrateLegacyKeys(base, client)).report;
     expect(second).toEqual(first);
     expect(left(base)).toEqual([]);
     const storage = new SettingsStorage(base, client, await client.list());
@@ -62,7 +67,7 @@ describe("legacy key migration", () => {
     await migrateLegacyKeys(memory(LEGACY), client);
     const base = memory({ ...LEGACY, "tauminus.theme": "light" });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const report = await migrateLegacyKeys(base, client);
+    const { report } = await migrateLegacyKeys(base, client);
     expect(report.kept.map((k) => k.key)).toEqual(["tauminus.theme"]);
     expect(base.getItem("tauminus.theme")).toBe("light");
     expect(left(base)).toEqual(["tauminus.theme"]);
@@ -123,5 +128,166 @@ describe("settings storage", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(storage.getItem("tauminus.theme")).toBeNull();
     warn.mockRestore();
+  });
+});
+
+describe("start-up failures", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("keeps every key and its value when the list fails after a successful import", async () => {
+    const base = memory(LEGACY);
+    const real = fakeSettings();
+    const client: SettingsClient = {
+      ...real,
+      list: () => Promise.reject(new Error("list failed")),
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const storage = await openSettingsStorage(base, client);
+    expect(storage).toBe(base);
+    expect(left(base)).toHaveLength(6);
+    expect(base.getItem("tauminus.theme")).toBe("dark");
+    // The next start finds the marker, lists, and deletes.
+    const again = await openSettingsStorage(base, real);
+    expect(left(base)).toEqual([]);
+    expect(again?.getItem("tauminus.theme")).toBe("dark");
+    warn.mockRestore();
+  });
+
+  it("starts on the browser's storage when the store is slow, and never deletes later", async () => {
+    vi.useFakeTimers();
+    const base = memory(LEGACY);
+    let release: (() => void) | undefined;
+    const real = fakeSettings();
+    const client: SettingsClient = {
+      ...real,
+      list: () =>
+        new Promise((resolve) => {
+          release = () => void real.list().then(resolve);
+        }),
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const opened = openSettingsStorage(base, client, 100);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(await opened).toBe(base);
+    release?.();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(left(base)).toHaveLength(6);
+    warn.mockRestore();
+  });
+});
+
+/** A promise that rejects when `fail` is called. */
+function failLater() {
+  const controller = new AbortController();
+  const promise = new Promise<void>((_resolve, reject) => {
+    controller.signal.addEventListener("abort", () => reject(new Error("first failed")));
+  });
+  return { promise, fail: () => controller.abort() };
+}
+
+describe("write ordering and removal", () => {
+  it("a late failure of an earlier write does not undo a later success", async () => {
+    const real = fakeSettings();
+    const first = failLater();
+    let calls = 0;
+    const client: SettingsClient = {
+      ...real,
+      set: async (id, value) => {
+        calls += 1;
+        if (calls === 1) {
+          await first.promise;
+        }
+        return real.set(id, value);
+      },
+    };
+    const storage = new SettingsStorage(memory(), client, await client.list());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    storage.setItem("tauminus.theme", "light");
+    storage.setItem("tauminus.theme", "dark");
+    await Promise.resolve();
+    first.fail();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(storage.getItem("tauminus.theme")).toBe("dark");
+    expect((await real.list()).find((v) => v.id === "appearance.theme")?.value).toEqual({
+      text: "dark",
+    });
+    warn.mockRestore();
+  });
+
+  it("a failure of the latest write shows what the store holds", async () => {
+    const real = fakeSettings();
+    await real.set("appearance.theme", "light");
+    const client: SettingsClient = { ...real, set: () => Promise.reject(new Error("no")) };
+    const storage = new SettingsStorage(memory(), client, await client.list());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    storage.setItem("tauminus.theme", "dark");
+    expect(storage.getItem("tauminus.theme")).toBe("dark");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(storage.getItem("tauminus.theme")).toBe("light");
+    warn.mockRestore();
+  });
+
+  it("removeItem resets the setting instead of writing its default", async () => {
+    const client = fakeSettings();
+    await client.set("layout.sidebarOpen", false);
+    const set = vi.spyOn(client, "set");
+    const storage = new SettingsStorage(memory(), client, await client.list());
+    storage.removeItem("tauminus.sidebar");
+    expect(storage.getItem("tauminus.sidebar")).toBeNull();
+    await new Promise((r) => setTimeout(r, 0));
+    const view = (await client.list()).find((v) => v.id === "layout.sidebarOpen");
+    expect(view?.source).toBe("default");
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it("clear resets every settings key and empties the browser's storage", async () => {
+    const base = memory({ "tauminus.workspaces": "{}" });
+    const client = fakeSettings();
+    await client.set("appearance.theme", "dark");
+    await client.set("vault.idleMinutes", 30);
+    const storage = new SettingsStorage(base, client, await client.list());
+    storage.clear();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(base.getItem("tauminus.workspaces")).toBeNull();
+    expect(storage.getItem("tauminus.theme")).toBeNull();
+    const sources = (await client.list()).map((v) => v.source);
+    expect(new Set(sources)).toEqual(new Set(["default"]));
+  });
+});
+
+async function kinds(id: string) {
+  const list = await fakeSettings().list();
+  return list.find((v) => v.id === id)?.kind;
+}
+
+describe("legacy reading rules", () => {
+  // The same table is in the domain crate (`legacy_reading_rules_are_pinned`);
+  // the backend's rule wins.
+  it("reads numbers as the backend does", async () => {
+    const kind = await kinds("updates.lastCheck");
+    if (!kind) throw new Error("missing kind");
+    for (const ok of ["0", "12", "+5", " 7 ", "9007199254740991"]) {
+      expect(decodeLegacy(kind, ok)).not.toBeUndefined();
+    }
+    for (const bad of ["", "1e3", "0x10", "5.0", "1_000", "-1", "9007199254740992", "\uFF19"]) {
+      expect(decodeLegacy(kind, bad)).toBeUndefined();
+    }
+  });
+
+  it("reads flags, choices, text and ranges as the backend does", async () => {
+    const flag = await kinds("layout.sidebarOpen");
+    const theme = await kinds("appearance.theme");
+    const keymap = await kinds("input.keymap");
+    const idle = await kinds("vault.idleMinutes");
+    if (!flag || !theme || !keymap || !idle) throw new Error("missing kind");
+    for (const bad of ["", "true", "2", " 1"]) expect(decodeLegacy(flag, bad)).toBeUndefined();
+    expect(decodeLegacy(flag, "1")).toBe(true);
+    expect(decodeLegacy(theme, "dark")).toBe("dark");
+    expect(decodeLegacy(theme, "Dark")).toBeUndefined();
+    expect(decodeLegacy(keymap, "x".repeat(16384))).toBeDefined();
+    expect(decodeLegacy(keymap, "x".repeat(16385))).toBeUndefined();
+    expect(decodeLegacy(idle, "1440")).toBe(1440);
+    expect(decodeLegacy(idle, "0")).toBeUndefined();
+    expect(decodeLegacy(idle, "1441")).toBeUndefined();
   });
 });
