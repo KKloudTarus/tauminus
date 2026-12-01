@@ -10,7 +10,7 @@
 //! [`SettingsStore`] port; device values live in `state.db` behind
 //! [`StateStore`] and never leave the device.
 //!
-//! One book owns both stores' settings. Every change takes the book's lock,
+//! One book owns both stores' settings. A change takes the writer lock,
 //! writes to the store first, then publishes to the in-memory copy, so a
 //! failed write leaves what readers see as it was. A write refused with
 //! [`StoreError::Conflict`] reloads the file, as [`HostBook`](crate::HostBook)
@@ -26,21 +26,27 @@
 //! the values it holds, at most 1 MiB. A device change is one `state.db` row,
 //! O(log n). A group reset is O(d) in the definitions plus one file write.
 //!
-//! Shared state: the document and the device cache sit behind one
-//! `tokio::sync::Mutex`, held across the store calls, so changes serialize
-//! and no reader sees a half-applied change.
+//! Shared state: the document and the device cache sit behind a
+//! `std::sync::RwLock` that is held only to copy or publish, never across a
+//! store call, so a read never waits for a write. Writers take a separate
+//! `tokio::sync::Mutex` for the whole change (copy, store call, publish), so
+//! changes serialize. Every store call has a timeout ([`STORE_TIMEOUT`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tauminus_domain::HostId;
 use tauminus_domain::settings::{
-    Definition, Registry, Scope, SettingsDoc, SettingsError, Value, ValueSource, parse_legacy,
+    Definition, LEGACY_KEYS, MAX_VALUE_BYTES, Registry, Scope, SettingsDoc, SettingsError, Value,
+    ValueSource, legacy_setting, parse_legacy,
 };
 use thiserror::Error;
 use tokio::sync::Mutex;
+use tokio::time::timeout;
 
 use crate::ports::{BoxFuture, StoreError};
 use crate::state::{StateError, StateStore};
@@ -74,7 +80,16 @@ pub enum SettingsBookError {
     Store(#[from] StoreError),
     #[error(transparent)]
     State(#[from] StateError),
+    /// `state.db` could not be opened, so device settings cannot be saved.
+    /// Shared settings still work and device settings read their defaults.
+    #[error("this device's settings are unavailable: {0}")]
+    DeviceUnavailable(String),
 }
+
+/// How long one call to a store may take before the book gives up on it. A
+/// call that times out may still finish later; the book then holds the
+/// state from before it, and the next change builds on that.
+pub const STORE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One setting as Settings shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,8 +135,11 @@ struct Inner {
 pub struct SettingsBook {
     registry: Registry,
     shared: Arc<dyn SettingsStore>,
-    state: Arc<dyn StateStore>,
-    inner: Mutex<Inner>,
+    /// `state.db`, or why it is not available.
+    device: Result<Arc<dyn StateStore>, String>,
+    inner: RwLock<Inner>,
+    writer: Mutex<()>,
+    timeout: Duration,
 }
 
 impl std::fmt::Debug for SettingsBook {
@@ -182,32 +200,73 @@ fn write_marker(map: &BTreeMap<String, String>) -> String {
 }
 
 impl SettingsBook {
-    /// Loads `settings.json` and this device's values.
+    /// Loads `settings.json` and this device's values. When `state.db` cannot
+    /// be read the book still opens: device settings read their defaults and
+    /// writing one fails with [`SettingsBookError::DeviceUnavailable`].
     ///
     /// # Errors
-    /// The store's error when the file is unreadable or newer than this
-    /// build; the file is left as it is.
+    /// The store's error when the file is unreadable, newer than this build,
+    /// or does not answer within [`STORE_TIMEOUT`]; the file is left as it is.
     pub async fn open(
         registry: Registry,
         shared: Arc<dyn SettingsStore>,
         state: Arc<dyn StateStore>,
     ) -> Result<Self, SettingsBookError> {
-        let doc = shared.load().await?;
-        let device = Self::load_device(&registry, state.as_ref()).await?;
-        Ok(Self {
-            registry,
-            shared,
-            state,
-            inner: Mutex::new(Inner { doc, device }),
-        })
+        Self::open_with_timeout(registry, shared, Ok(state), STORE_TIMEOUT).await
     }
 
-    async fn load_device(
-        registry: &Registry,
-        state: &dyn StateStore,
-    ) -> Result<HashMap<String, Value>, StateError> {
+    /// As [`open`](Self::open) when `state.db` could not be opened, for the
+    /// reason given.
+    ///
+    /// # Errors
+    /// As [`open`](Self::open).
+    pub async fn open_without_device(
+        registry: Registry,
+        shared: Arc<dyn SettingsStore>,
+        reason: String,
+    ) -> Result<Self, SettingsBookError> {
+        Self::open_with_timeout(registry, shared, Err(reason), STORE_TIMEOUT).await
+    }
+
+    /// [`open`](Self::open) with the store timeout given.
+    ///
+    /// # Errors
+    /// As [`open`](Self::open).
+    pub async fn open_with_timeout(
+        registry: Registry,
+        shared: Arc<dyn SettingsStore>,
+        state: Result<Arc<dyn StateStore>, String>,
+        timeout: Duration,
+    ) -> Result<Self, SettingsBookError> {
+        let mut book = Self {
+            registry,
+            shared,
+            device: state,
+            inner: RwLock::new(Inner {
+                doc: SettingsDoc::default(),
+                device: HashMap::new(),
+            }),
+            writer: Mutex::new(()),
+            timeout,
+        };
+        let doc = book.shared_io(book.shared.load()).await?;
+        let mut device_values = HashMap::new();
+        if let Ok(state) = &book.device {
+            match book.state_io(state.settings()).await {
+                Ok(rows) => device_values = Self::decode_device(&book.registry, rows),
+                Err(e) => book.device = Err(e.to_string()),
+            }
+        }
+        *book.write_inner() = Inner {
+            doc,
+            device: device_values,
+        };
+        Ok(book)
+    }
+
+    fn decode_device(registry: &Registry, rows: Vec<(String, String)>) -> HashMap<String, Value> {
         let mut out = HashMap::new();
-        for (id, text) in state.settings().await? {
+        for (id, text) in rows {
             // A row this build cannot read keeps its place on disk and the
             // default applies.
             let Some(def) = registry.get(&id).filter(|d| d.device) else {
@@ -217,12 +276,55 @@ impl SettingsBook {
                 out.insert(id, v);
             }
         }
-        Ok(out)
+        out
+    }
+
+    fn read_inner(&self) -> RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_inner(&self) -> RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn shared_io<T>(
+        &self,
+        call: impl Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
+        timeout(self.timeout, call).await.unwrap_or_else(|_| {
+            Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the settings file did not answer in time",
+            )))
+        })
+    }
+
+    async fn state_io<T>(
+        &self,
+        call: impl Future<Output = Result<T, StateError>>,
+    ) -> Result<T, StateError> {
+        timeout(self.timeout, call).await.unwrap_or_else(|_| {
+            Err(StateError::Unavailable(
+                "the workspace file did not answer in time".to_owned(),
+            ))
+        })
+    }
+
+    fn state(&self) -> Result<&Arc<dyn StateStore>, SettingsBookError> {
+        self.device
+            .as_ref()
+            .map_err(|why| SettingsBookError::DeviceUnavailable(why.clone()))
     }
 
     #[must_use]
     pub fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    /// Whether device settings can be saved.
+    #[must_use]
+    pub fn device_available(&self) -> bool {
+        self.device.is_ok()
     }
 
     fn def(&self, id: &str) -> Result<&Definition, SettingsError> {
@@ -232,23 +334,23 @@ impl SettingsBook {
     }
 
     /// The value of `id` for `host` (or the App scope), and where it came
-    /// from. O(1) plus one value lookup.
+    /// from. O(1) plus one value lookup; never waits for a write.
     ///
     /// # Errors
     /// [`SettingsError::Unknown`] for an id this build does not define.
-    pub async fn get(
+    pub fn get(
         &self,
         id: &str,
         host: Option<&HostId>,
     ) -> Result<(Value, ValueSource), SettingsError> {
-        let def = *self.def(id)?;
-        let inner = self.inner.lock().await;
-        Ok(resolve(&inner, &def, host))
+        let def = self.def(id)?;
+        Ok(resolve(&self.read_inner(), def, host))
     }
 
-    /// Every setting with its resolved value, in definition order. O(d).
-    pub async fn entries(&self, host: Option<&HostId>) -> Vec<SettingEntry> {
-        let inner = self.inner.lock().await;
+    /// Every setting with its value, in definition order. O(d); never waits
+    /// for a write.
+    pub fn entries(&self, host: Option<&HostId>) -> Vec<SettingEntry> {
+        let inner = self.read_inner();
         self.registry
             .definitions()
             .map(|def| {
@@ -263,23 +365,20 @@ impl SettingsBook {
     }
 
     /// Saves `next` as the shared document, then publishes it. A conflict
-    /// reloads the file and fails.
-    async fn save_doc(
-        &self,
-        inner: &mut Inner,
-        next: SettingsDoc,
-    ) -> Result<(), SettingsBookError> {
+    /// reloads the file and fails. Callers hold the writer lock.
+    async fn save_doc(&self, next: SettingsDoc) -> Result<(), SettingsBookError> {
         next.check_limits()?;
-        if next == inner.doc {
+        if next == self.read_inner().doc {
             return Ok(());
         }
-        match self.shared.save(&next).await {
+        match self.shared_io(self.shared.save(&next)).await {
             Ok(()) => {
-                inner.doc = next;
+                self.write_inner().doc = next;
                 Ok(())
             }
             Err(StoreError::Conflict) => {
-                inner.doc = self.shared.load().await?;
+                let doc = self.shared_io(self.shared.load()).await?;
+                self.write_inner().doc = doc;
                 Err(StoreError::Conflict.into())
             }
             Err(e) => Err(e.into()),
@@ -301,29 +400,29 @@ impl SettingsBook {
     ) -> Result<(), SettingsBookError> {
         let def = *self.def(id)?;
         def.kind.check(id, &value)?;
-        let mut inner = self.inner.lock().await;
+        let _writer = self.writer.lock().await;
         match scope {
             Scope::App if def.device => {
-                self.state
-                    .put_setting(id.to_owned(), value.to_plain())
+                let state = self.state()?;
+                self.state_io(state.put_setting(id.to_owned(), value.to_plain()))
                     .await?;
-                inner.device.insert(id.to_owned(), value);
+                self.write_inner().device.insert(id.to_owned(), value);
             }
             Scope::App => {
-                let mut next = inner.doc.clone();
+                let mut next = self.read_inner().doc.clone();
                 next.app.insert(id.to_owned(), value);
-                self.save_doc(&mut inner, next).await?;
+                self.save_doc(next).await?;
             }
             Scope::Host(host) => {
                 if !def.host {
                     return Err(SettingsError::NotPerHost(id.to_owned()).into());
                 }
-                let mut next = inner.doc.clone();
+                let mut next = self.read_inner().doc.clone();
                 next.hosts
                     .entry(host.clone())
                     .or_default()
                     .insert(id.to_owned(), value);
-                self.save_doc(&mut inner, next).await?;
+                self.save_doc(next).await?;
             }
         }
         Ok(())
@@ -338,15 +437,60 @@ impl SettingsBook {
         if !def.host {
             return Err(SettingsError::NotPerHost(id.to_owned()).into());
         }
-        let mut inner = self.inner.lock().await;
-        let mut next = inner.doc.clone();
+        let _writer = self.writer.lock().await;
+        let mut next = self.read_inner().doc.clone();
         if let Some(record) = next.hosts.get_mut(host) {
             record.remove(id);
             if record.is_empty() {
                 next.hosts.remove(host);
             }
         }
-        self.save_doc(&mut inner, next).await
+        self.save_doc(next).await
+    }
+
+    /// Removes the App value of one setting (this device's value for a
+    /// device setting), so it reads its default again. Overrides stay.
+    ///
+    /// # Errors
+    /// [`SettingsError::Unknown`], or the store's error.
+    pub async fn reset(&self, id: &str) -> Result<(), SettingsBookError> {
+        let def = *self.def(id)?;
+        let _writer = self.writer.lock().await;
+        if def.device {
+            if self.read_inner().device.contains_key(id) {
+                let state = self.state()?;
+                self.state_io(state.delete_setting(id.to_owned())).await?;
+                self.write_inner().device.remove(id);
+            }
+            return Ok(());
+        }
+        let mut next = self.read_inner().doc.clone();
+        next.app.remove(id);
+        self.save_doc(next).await
+    }
+
+    /// Drops every override of the hosts for which `keep` is false: the
+    /// book does not know the host list, so the caller says which hosts
+    /// exist. One file write, and none when nothing is dropped.
+    ///
+    /// # Errors
+    /// The store's error.
+    pub async fn retain_hosts(
+        &self,
+        keep: impl Fn(&HostId) -> bool,
+    ) -> Result<(), SettingsBookError> {
+        let _writer = self.writer.lock().await;
+        let mut next = self.read_inner().doc.clone();
+        next.hosts.retain(|h, _| keep(h));
+        self.save_doc(next).await
+    }
+
+    /// Drops one host's overrides, for a host that was deleted.
+    ///
+    /// # Errors
+    /// The store's error.
+    pub async fn prune_host(&self, host: &HostId) -> Result<(), SettingsBookError> {
+        self.retain_hosts(|h| h != host).await
     }
 
     /// Resets the values of `group` in one scope and leaves other groups and
@@ -367,8 +511,8 @@ impl SettingsBook {
             .definitions()
             .filter(|d| d.group == group)
             .collect();
-        let mut inner = self.inner.lock().await;
-        let mut next = inner.doc.clone();
+        let _writer = self.writer.lock().await;
+        let mut next = self.read_inner().doc.clone();
         match scope {
             Scope::App => {
                 for def in ids.iter().filter(|d| !d.device) {
@@ -386,12 +530,14 @@ impl SettingsBook {
                 }
             }
         }
-        self.save_doc(&mut inner, next).await?;
+        self.save_doc(next).await?;
         if matches!(scope, Scope::App) {
             for def in ids.iter().filter(|d| d.device) {
-                if inner.device.contains_key(def.id) {
-                    self.state.delete_setting(def.id.to_owned()).await?;
-                    inner.device.remove(def.id);
+                if self.read_inner().device.contains_key(def.id) {
+                    let state = self.state()?;
+                    self.state_io(state.delete_setting(def.id.to_owned()))
+                        .await?;
+                    self.write_inner().device.remove(def.id);
                 }
             }
         }
@@ -402,17 +548,26 @@ impl SettingsBook {
     /// those to keep, without writing. O(k).
     fn classify_legacy(
         &self,
-        inner: &Inner,
         marker: &BTreeMap<String, String>,
         entries: &[LegacyEntry],
     ) -> Result<Plan, SettingsError> {
+        let inner = self.read_inner();
         let mut report = LegacyReport::default();
         let mut next = inner.doc.clone();
         // Committed this run: (key, setting id, value).
         let mut commit: Vec<(String, String, Value)> = Vec::new();
         let mut seen = BTreeSet::new();
         for e in entries {
-            if !seen.insert(e.key.as_str()) {
+            // Only the keys of the first settings count; anything else is
+            // not hashed, stored or reported.
+            if legacy_setting(&e.key).is_none() || !seen.insert(e.key.as_str()) {
+                continue;
+            }
+            if e.value.len() > MAX_VALUE_BYTES {
+                report.kept.push(LegacyKept {
+                    key: e.key.clone(),
+                    why: "is over the size limit of a setting".to_owned(),
+                });
                 continue;
             }
             let d = digest(&e.key, &e.value);
@@ -464,6 +619,10 @@ impl SettingsBook {
 
     /// Imports the webview's legacy keys (ADR 0042).
     ///
+    /// At most one entry per legacy key is accepted (more is refused), a key
+    /// that is not a legacy key is ignored before it is hashed, and a value
+    /// over [`MAX_VALUE_BYTES`] is kept and reported.
+    ///
     /// The marker row in `state.db` holds a digest of each imported key's
     /// text. A key is imported once: a value that the stores already hold is
     /// never overwritten, so a value the user set in the new Settings
@@ -473,30 +632,40 @@ impl SettingsBook {
     /// stores were read back and hold its value, or when the marker already
     /// holds the digest of exactly this text. A key whose text differs from
     /// the marker's digest was changed after the import: it is kept and
-    /// reported, never overwritten and never deleted.
+    /// reported, never overwritten and never deleted. That is also what an
+    /// older build that rewrites a `tauminus.*` key after a downgrade
+    /// leaves: the key stays and is reported on every start until it is
+    /// removed by hand, because adopting a stale local value silently would
+    /// overwrite the newer one.
     ///
     /// Cost: O(k) for k entries, one file write and at most k row writes.
     ///
     /// # Errors
-    /// The store's error; nothing is deleted then.
+    /// The store's error, or [`SettingsBookError::DeviceUnavailable`] when
+    /// `state.db` is not available (the marker lives there); nothing is
+    /// deleted then.
     pub async fn import_legacy(
         &self,
         entries: &[LegacyEntry],
     ) -> Result<LegacyReport, SettingsBookError> {
-        let mut inner = self.inner.lock().await;
+        if entries.len() > LEGACY_KEYS.len() {
+            return Err(SettingsError::Limit("legacy entries").into());
+        }
+        let state = self.state()?;
+        let _writer = self.writer.lock().await;
         let mut marker = read_marker(
-            self.state
-                .setting(LEGACY_MARKER.to_owned())
+            self.state_io(state.setting(LEGACY_MARKER.to_owned()))
                 .await?
                 .as_deref(),
         );
-        let (mut report, next, commit) = self.classify_legacy(&inner, &marker, entries)?;
-        self.save_doc(&mut inner, next).await?;
+        let (mut report, next, commit) = self.classify_legacy(&marker, entries)?;
+        self.save_doc(next).await?;
         for (_, id, value) in &commit {
             let def = self.def(id)?;
-            if def.device && !inner.device.contains_key(id) {
-                self.state.put_setting(id.clone(), value.to_plain()).await?;
-                inner.device.insert(id.clone(), value.clone());
+            if def.device && !self.read_inner().device.contains_key(id) {
+                self.state_io(state.put_setting(id.clone(), value.to_plain()))
+                    .await?;
+                self.write_inner().device.insert(id.clone(), value.clone());
             }
         }
         if !commit.is_empty() {
@@ -505,22 +674,20 @@ impl SettingsBook {
                     marker.insert(e.key.clone(), digest(&e.key, &e.value));
                 }
             }
-            self.state
-                .put_setting(LEGACY_MARKER.to_owned(), write_marker(&marker))
+            self.state_io(state.put_setting(LEGACY_MARKER.to_owned(), write_marker(&marker)))
                 .await?;
         }
         // Read back from the stores, not from the copies in memory.
-        let stored = self.shared.load().await?;
+        let stored = self.shared_io(self.shared.load()).await?;
         let stored_marker = read_marker(
-            self.state
-                .setting(LEGACY_MARKER.to_owned())
+            self.state_io(state.setting(LEGACY_MARKER.to_owned()))
                 .await?
                 .as_deref(),
         );
         for (key, id, value) in commit {
             let def = *self.def(&id)?;
             let back = if def.device {
-                match self.state.setting(id.clone()).await? {
+                match self.state_io(state.setting(id.clone())).await? {
                     Some(t) => def.kind.from_plain(&id, &t).ok(),
                     None => None,
                 }
@@ -540,7 +707,7 @@ impl SettingsBook {
                 });
             }
         }
-        inner.doc = stored;
+        self.write_inner().doc = stored;
         report.delete.sort();
         Ok(report)
     }

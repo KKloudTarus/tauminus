@@ -163,6 +163,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         sync::sync_choose_folder::<tauri::Wry>,
         settings::settings_list,
         settings::settings_set,
+        settings::settings_reset,
         settings::settings_override,
         settings::settings_clear_override,
         settings::settings_reset_group,
@@ -204,29 +205,53 @@ fn manage_libraries<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::pa
     });
 }
 
-/// The settings book over `settings.json` and `state.db`, kept as they are
-/// and reported when one cannot be read (ADR 0042).
+/// Opens `state.db` once and manages it, then builds the settings book over
+/// it and `settings.json`. A file that cannot be read is kept as it is and
+/// reported. The book still opens when only `state.db` fails: shared settings
+/// work and device settings read their defaults (ADR 0042).
 fn manage_settings<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::Path) {
-    let opened = tauminus_store::state::SqliteStateStore::open(config_dir)
-        .map_err(|e| e.to_string())
-        .and_then(|opened| {
-            let state: Arc<dyn tauminus_app::state::StateStore> = Arc::new(opened.store);
-            let shared = Arc::new(tauminus_store::JsonSettingsStore::new(
-                config_dir.join("settings.json"),
-            ));
-            tauri::async_runtime::block_on(tauminus_app::settings::SettingsBook::open(
-                tauminus_domain::settings::Registry::builtin(),
-                shared,
-                state,
-            ))
-            .map_err(|e| e.to_string())
-        });
-    app.manage(match opened {
-        Ok(book) => settings::Settings::Ready(Arc::new(book)),
+    let (store, notice) = match tauminus_store::state::SqliteStateStore::open(config_dir) {
+        Ok(opened) => (
+            Ok(Arc::new(opened.store) as Arc<dyn tauminus_app::state::StateStore>),
+            opened.notice,
+        ),
         Err(error) => {
-            // Keep the files as they are; saving now could destroy them.
+            tracing::error!(%error, "state.db unavailable");
+            (Err(error.to_string()), None)
+        }
+    };
+    let shared = Arc::new(tauminus_store::JsonSettingsStore::new(
+        config_dir.join("settings.json"),
+    ));
+    let registry = tauminus_domain::settings::Registry::builtin();
+    let device = store.clone();
+    app.manage(settings::StateDb { store, notice });
+    let opened = tauri::async_runtime::block_on(async {
+        match device {
+            Ok(state) => tauminus_app::settings::SettingsBook::open(registry, shared, state).await,
+            Err(why) => {
+                tauminus_app::settings::SettingsBook::open_without_device(registry, shared, why)
+                    .await
+            }
+        }
+    });
+    app.manage(match opened {
+        Ok(book) => {
+            // Overrides of hosts that no longer exist are dropped.
+            if let hosts::Hosts::Ready(hosts) = &*app.state::<hosts::Hosts>() {
+                let inventory = tauri::async_runtime::block_on(hosts.snapshot());
+                if let Err(error) = tauri::async_runtime::block_on(
+                    book.retain_hosts(|h| inventory.host(h).is_some()),
+                ) {
+                    tracing::warn!(%error, "could not drop overrides of deleted hosts");
+                }
+            }
+            settings::Settings::Ready(Arc::new(book))
+        }
+        Err(error) => {
+            // Keep the file as it is; saving now could destroy it.
             tracing::error!(%error, "settings unavailable");
-            settings::Settings::Unavailable(error)
+            settings::Settings::Unavailable(error.to_string())
         }
     });
 }

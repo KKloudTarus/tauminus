@@ -717,11 +717,26 @@ fn settings_commands_run_against_the_managed_state() {
     );
     assert_eq!(setting(&list, "appearance.theme")["source"], "app");
 
+    // An override needs a saved host.
+    let gone = call(
+        &app,
+        "settings_override",
+        json!({"host": "nobody", "id": "appearance.theme", "value": {"text": "light"}}),
+    )
+    .unwrap_err();
+    assert_eq!(gone["code"], "not_found");
+    let saved = call(
+        &app,
+        "host_save",
+        json!({"host": {"label": "db", "address": "db.internal"}}),
+    )
+    .unwrap();
+    let host = saved["hosts"][0]["id"].as_str().unwrap().to_owned();
     // No built-in setting is overridable per host yet, so Host scope refuses.
     let refused = call(
         &app,
         "settings_override",
-        json!({"host": "web", "id": "appearance.theme", "value": {"text": "light"}}),
+        json!({"host": host, "id": "appearance.theme", "value": {"text": "light"}}),
     )
     .unwrap_err();
     assert_eq!(refused["code"], "invalid_argument");

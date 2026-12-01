@@ -80,7 +80,7 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     default: 15,
     apply: "now",
     host: false,
-    device: false,
+    device: true,
   },
 ];
 
@@ -195,6 +195,13 @@ export function fakeSettings(
         save();
         return view(undefined);
       }),
+    reset: (id) =>
+      run(() => {
+        definition(id);
+        delete state.app[id];
+        save();
+        return view(undefined);
+      }),
     override: (host, id, value) =>
       run(() => {
         const def = definition(id);
@@ -237,8 +244,12 @@ export function fakeSettings(
       run(() => {
         const report: LegacyReportView = { delete: [], kept: [] };
         const seen = new Set<string>();
+        if (entries.length > Object.keys(LEGACY_KEYS).length) {
+          throw new Error("legacy entries is over its limit");
+        }
         for (const { key, value } of entries) {
-          if (seen.has(key)) continue;
+          // Only the legacy keys count; the others are ignored, not reported.
+          if (!(key in LEGACY_KEYS) || seen.has(key)) continue;
           seen.add(key);
           const done = state.imported[key];
           if (done !== undefined) {

@@ -25,6 +25,8 @@ export interface SettingsClient {
   list(host?: string): Promise<SettingView[]>;
   /** Sets a value in the App scope. */
   set(id: string, value: SettingValue): Promise<SettingView[]>;
+  /** Removes the App value of one setting so it reads its default again. */
+  reset(id: string): Promise<SettingView[]>;
   /** Overrides a setting for a host; refused when the setting is not per host. */
   override(host: string, id: string, value: SettingValue): Promise<SettingView[]>;
   /** The host inherits the App value again. */
@@ -73,6 +75,7 @@ async function unwrap<T>(result: Promise<Outcome<T>>): Promise<T> {
 export const tauriSettings: SettingsClient = {
   list: (host) => unwrap(commands.settingsList(host ?? null)),
   set: (id, value) => unwrap(commands.settingsSet(id, toSpec(value))),
+  reset: (id) => unwrap(commands.settingsReset(id)),
   override: (host, id, value) => unwrap(commands.settingsOverride(host, id, toSpec(value))),
   clearOverride: (host, id) => unwrap(commands.settingsClearOverride(host, id)),
   resetGroup: (group, host) => unwrap(commands.settingsResetGroup(host ?? null, group)),

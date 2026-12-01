@@ -417,7 +417,7 @@ pub const BUILTIN: &[Definition] = &[
         default: DefaultValue::Int(15),
         apply: ApplyMode::Now,
         host: false,
-        device: false,
+        device: true,
     },
 ];
 
@@ -584,6 +584,41 @@ mod tests {
         );
         assert!(p("tauminus.vault.idleMinutes", "0").is_err());
         assert!(p("tauminus.nothing", "x").is_err());
+    }
+
+    /// The same table is in `apps/desktop/src/app/settings-storage.test.ts`:
+    /// the webview's reading of a legacy key must agree with this one.
+    #[test]
+    fn legacy_reading_rules_are_pinned() {
+        let r = Registry::builtin();
+        let int = |raw: &str| parse_legacy(&r, "tauminus.updates.last", raw).is_ok();
+        for ok in ["0", "12", "+5", " 7 ", "9007199254740991"] {
+            assert!(int(ok), "{ok:?} is accepted");
+        }
+        for bad in [
+            "",
+            "1e3",
+            "0x10",
+            "5.0",
+            "1_000",
+            "-1",
+            "9007199254740992",
+            "\u{ff19}",
+        ] {
+            assert!(!int(bad), "{bad:?} is refused");
+        }
+        let flag = |raw: &str| parse_legacy(&r, "tauminus.sidebar", raw).is_ok();
+        assert!(flag("1") && flag("0"));
+        for bad in ["", "true", "2", " 1"] {
+            assert!(!flag(bad), "{bad:?} is refused");
+        }
+        let theme = |raw: &str| parse_legacy(&r, "tauminus.theme", raw).is_ok();
+        assert!(theme("dark") && !theme("Dark") && !theme(""));
+        let keymap = |raw: &str| parse_legacy(&r, "tauminus.keymap", raw).is_ok();
+        assert!(keymap("{}") && keymap(&"x".repeat(MAX_VALUE_BYTES)));
+        assert!(!keymap(&"x".repeat(MAX_VALUE_BYTES + 1)));
+        let idle = |raw: &str| parse_legacy(&r, "tauminus.vault.idleMinutes", raw).is_ok();
+        assert!(idle("1") && idle("1440") && !idle("0") && !idle("1441"));
     }
 
     #[test]

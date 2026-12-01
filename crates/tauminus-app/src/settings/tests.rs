@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use tauminus_domain::settings::{
-    ApplyMode, DefaultValue, Definition, Kind, Registry, Scope, SettingsDoc, SettingsError, Value,
-    ValueSource,
+    ApplyMode, DefaultValue, Definition, Kind, MAX_VALUE_BYTES, Registry, Scope, SettingsDoc,
+    SettingsError, Value, ValueSource,
 };
+
+use std::time::Duration;
 
 use super::*;
 use crate::state::MemoryStateStore;
@@ -76,16 +78,16 @@ fn host_scope(id: &str) -> Scope {
     Scope::Host(host(id))
 }
 
-async fn value(r: &Rig, id: &str, h: Option<&str>) -> (Value, ValueSource) {
+fn value(r: &Rig, id: &str, h: Option<&str>) -> (Value, ValueSource) {
     let h = h.map(host);
-    r.book.get(id, h.as_ref()).await.unwrap()
+    r.book.get(id, h.as_ref()).unwrap()
 }
 
 #[tokio::test]
 async fn resolution_runs_host_then_app_then_default() {
     let r = rig().await;
     assert_eq!(
-        value(&r, "term.font", Some("a")).await,
+        value(&r, "term.font", Some("a")),
         (Value::Int(13), ValueSource::Default)
     );
     r.book
@@ -93,7 +95,7 @@ async fn resolution_runs_host_then_app_then_default() {
         .await
         .unwrap();
     assert_eq!(
-        value(&r, "term.font", Some("a")).await,
+        value(&r, "term.font", Some("a")),
         (Value::Int(16), ValueSource::App)
     );
     r.book
@@ -101,15 +103,15 @@ async fn resolution_runs_host_then_app_then_default() {
         .await
         .unwrap();
     assert_eq!(
-        value(&r, "term.font", Some("a")).await,
+        value(&r, "term.font", Some("a")),
         (Value::Int(20), ValueSource::Host)
     );
     assert_eq!(
-        value(&r, "term.font", Some("b")).await,
+        value(&r, "term.font", Some("b")),
         (Value::Int(16), ValueSource::App)
     );
     assert_eq!(
-        value(&r, "term.font", None).await,
+        value(&r, "term.font", None),
         (Value::Int(16), ValueSource::App)
     );
 }
@@ -130,7 +132,7 @@ async fn clearing_an_override_brings_the_app_value_back() {
         .await
         .unwrap();
     assert_eq!(
-        value(&r, "term.font", Some("a")).await,
+        value(&r, "term.font", Some("a")),
         (Value::Int(16), ValueSource::App)
     );
     assert!(
@@ -151,7 +153,7 @@ async fn a_host_write_never_changes_the_app_value() {
         .await
         .unwrap();
     assert_eq!(
-        value(&r, "term.bell", None).await,
+        value(&r, "term.bell", None),
         (Value::Bool(true), ValueSource::App)
     );
     assert_eq!(
@@ -200,28 +202,28 @@ async fn reset_of_a_group_in_one_scope_leaves_the_rest() {
 
     // Host scope: only host a's overrides of the group.
     r.book.reset_group(&host_scope("a"), "term").await.unwrap();
-    assert_eq!(value(&r, "term.font", Some("a")).await.0, Value::Int(16));
-    assert_eq!(value(&r, "term.font", Some("b")).await.0, Value::Int(22));
-    assert_eq!(value(&r, "term.bell", None).await.0, Value::Bool(true));
+    assert_eq!(value(&r, "term.font", Some("a")).0, Value::Int(16));
+    assert_eq!(value(&r, "term.font", Some("b")).0, Value::Int(22));
+    assert_eq!(value(&r, "term.bell", None).0, Value::Bool(true));
 
     // App scope: the group's App and device values, not other groups, not hosts.
     r.book.reset_group(&Scope::App, "term").await.unwrap();
     assert_eq!(
-        value(&r, "term.font", None).await,
+        value(&r, "term.font", None),
         (Value::Int(13), ValueSource::Default)
     );
-    assert_eq!(value(&r, "term.font", Some("b")).await.0, Value::Int(22));
-    assert_eq!(value(&r, "files.depth", None).await.0, Value::Int(5));
-    assert_eq!(value(&r, "files.cache", None).await.0, Value::Bool(false));
+    assert_eq!(value(&r, "term.font", Some("b")).0, Value::Int(22));
+    assert_eq!(value(&r, "files.depth", None).0, Value::Int(5));
+    assert_eq!(value(&r, "files.cache", None).0, Value::Bool(false));
 
     r.book.reset_group(&Scope::App, "files").await.unwrap();
-    assert_eq!(value(&r, "files.depth", None).await.0, Value::Int(3));
+    assert_eq!(value(&r, "files.depth", None).0, Value::Int(3));
     assert_eq!(
-        value(&r, "files.cache", None).await,
+        value(&r, "files.cache", None),
         (Value::Bool(true), ValueSource::Default)
     );
     assert_eq!(r.state.setting("files.cache".into()).await.unwrap(), None);
-    assert_eq!(value(&r, "term.font", Some("b")).await.0, Value::Int(22));
+    assert_eq!(value(&r, "term.font", Some("b")).0, Value::Int(22));
     assert!(matches!(
         r.book.reset_group(&Scope::App, "nope").await,
         Err(SettingsBookError::Settings(SettingsError::UnknownGroup(_)))
@@ -258,13 +260,10 @@ async fn device_values_go_to_state_db_and_shared_values_to_the_file() {
     .await
     .unwrap();
     assert_eq!(
-        again.get("files.cache", None).await.unwrap().0,
+        again.get("files.cache", None).unwrap().0,
         Value::Bool(false)
     );
-    assert_eq!(
-        again.get("files.depth", None).await.unwrap().0,
-        Value::Int(4)
-    );
+    assert_eq!(again.get("files.depth", None).unwrap().0, Value::Int(4));
 }
 
 #[tokio::test]
@@ -329,7 +328,7 @@ async fn a_stored_value_of_the_wrong_type_falls_back() {
     .await
     .unwrap();
     assert_eq!(
-        book.get("term.font", None).await.unwrap(),
+        book.get("term.font", None).unwrap(),
         (Value::Int(13), ValueSource::Default)
     );
 }
@@ -358,7 +357,7 @@ async fn a_conflicting_write_is_refused_and_the_file_is_reloaded() {
         Some(&Value::Int(14))
     );
     // The book now holds the other window's file, and the retry works.
-    assert_eq!(value(&r, "term.bell", None).await.0, Value::Bool(true));
+    assert_eq!(value(&r, "term.bell", None).0, Value::Bool(true));
     r.book
         .write(&Scope::App, "term.font", Value::Int(15))
         .await
@@ -372,7 +371,7 @@ async fn a_conflicting_write_is_refused_and_the_file_is_reloaded() {
 #[tokio::test]
 async fn the_builtin_registry_opens() {
     let r = rig_with(Registry::builtin()).await;
-    let entries = r.book.entries(None).await;
+    let entries = r.book.entries(None);
     assert_eq!(entries.len(), Registry::builtin().definitions().count());
     assert!(entries.iter().all(|e| e.source == ValueSource::Default));
 }
@@ -405,19 +404,16 @@ async fn migration_keeps_every_value_and_lists_every_key_for_deletion() {
     keys.sort();
     assert_eq!(report.delete, keys);
     let book = &r.book;
-    let get = |id| async move { book.get(id, None).await.unwrap().0 };
-    assert_eq!(get("appearance.theme").await, Value::Text("dark".into()));
+    let get = |id| book.get(id, None).unwrap().0;
+    assert_eq!(get("appearance.theme"), Value::Text("dark".into()));
     assert_eq!(
-        get("input.keymap").await,
+        get("input.keymap"),
         Value::Text("{\"tab.new\":\"Ctrl+T\"}".into())
     );
-    assert_eq!(get("layout.sidebarOpen").await, Value::Bool(false));
-    assert_eq!(get("updates.auto").await, Value::Bool(false));
-    assert_eq!(
-        get("updates.lastCheck").await,
-        Value::Int(1_700_000_000_000)
-    );
-    assert_eq!(get("vault.idleMinutes").await, Value::Int(30));
+    assert_eq!(get("layout.sidebarOpen"), Value::Bool(false));
+    assert_eq!(get("updates.auto"), Value::Bool(false));
+    assert_eq!(get("updates.lastCheck"), Value::Int(1_700_000_000_000));
+    assert_eq!(get("vault.idleMinutes"), Value::Int(30));
 }
 
 #[tokio::test]
@@ -436,7 +432,7 @@ async fn migration_is_idempotent_after_a_stop_between_commit_and_key_deletion() 
     assert_eq!(second, first);
     assert_eq!(r.file.saves(), saves, "nothing is written twice");
     assert_eq!(
-        r.book.get("appearance.theme", None).await.unwrap().0,
+        r.book.get("appearance.theme", None).unwrap().0,
         Value::Text("light".into()),
         "the user's later value survives"
     );
@@ -459,7 +455,7 @@ async fn a_changed_legacy_value_is_kept_and_reported() {
     assert!(!report.delete.contains(&"tauminus.theme".to_owned()));
     assert_eq!(report.delete.len(), 5);
     assert_eq!(
-        r.book.get("appearance.theme", None).await.unwrap().0,
+        r.book.get("appearance.theme", None).unwrap().0,
         Value::Text("dark".into()),
         "never overwritten"
     );
@@ -479,8 +475,15 @@ async fn migration_does_not_overwrite_a_value_already_stored() {
     let report = r.book.import_legacy(&all_legacy()).await.unwrap();
     let kept: Vec<_> = report.kept.iter().map(|k| k.key.as_str()).collect();
     assert_eq!(kept, ["tauminus.theme", "tauminus.sidebar"]);
+    for k in &report.kept {
+        assert!(
+            k.why.ends_with("already holds a different value"),
+            "{}",
+            k.why
+        );
+    }
     assert_eq!(
-        r.book.get("appearance.theme", None).await.unwrap().0,
+        r.book.get("appearance.theme", None).unwrap().0,
         Value::Text("light".into())
     );
 }
@@ -497,7 +500,8 @@ async fn an_unreadable_legacy_value_is_kept_and_reported() {
         .await
         .unwrap();
     assert_eq!(report.delete.len(), 0);
-    assert_eq!(report.kept.len(), 2);
+    // A key that is not a legacy key is ignored, not reported.
+    assert_eq!(report.kept.len(), 1);
     assert_eq!(r.file.saves(), 0);
 }
 
@@ -520,4 +524,288 @@ async fn a_failed_save_deletes_nothing() {
     let report = r.book.import_legacy(&all_legacy()).await.unwrap();
     assert_eq!(report.delete.len(), 6);
     assert!(r.file.contents().app.contains_key("future"));
+}
+
+#[tokio::test]
+async fn import_bounds_its_input() {
+    let r = rig_with(Registry::builtin()).await;
+    let too_many: Vec<_> = (0..7)
+        .map(|i| legacy(&format!("tauminus.k{i}"), "x"))
+        .collect();
+    assert!(matches!(
+        r.book.import_legacy(&too_many).await,
+        Err(SettingsBookError::Settings(SettingsError::Limit(_)))
+    ));
+    let long = "k".repeat(MAX_VALUE_BYTES + 1);
+    let report = r
+        .book
+        .import_legacy(&[
+            legacy("tauminus.keymap", &long),
+            legacy("tauminus.unknown", "x"),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(report.delete.len(), 0);
+    assert_eq!(report.kept.len(), 1);
+    assert_eq!(report.kept[0].key, "tauminus.keymap");
+    assert_eq!(
+        r.state.setting("_import.legacy".into()).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_read_does_not_wait_for_a_slow_write() {
+    let r = rig().await;
+    r.file.set_save_delay(Duration::from_millis(400));
+    let book = Arc::new(r.book);
+    let writer = {
+        let book = Arc::clone(&book);
+        tokio::spawn(async move { book.write(&Scope::App, "term.font", Value::Int(20)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let began = std::time::Instant::now();
+    assert_eq!(
+        book.get("files.cache", None).unwrap().1,
+        ValueSource::Default
+    );
+    assert_eq!(book.entries(None).len(), DEFS.len());
+    assert!(
+        began.elapsed() < Duration::from_millis(100),
+        "{:?}",
+        began.elapsed()
+    );
+    // The old value is served until the write lands, then the new one.
+    assert_eq!(book.get("term.font", None).unwrap().0, Value::Int(13));
+    writer.await.unwrap().unwrap();
+    assert_eq!(book.get("term.font", None).unwrap().0, Value::Int(20));
+}
+
+#[tokio::test]
+async fn writers_take_turns_and_lose_nothing() {
+    let r = rig().await;
+    r.file.set_save_delay(Duration::from_millis(20));
+    let book = Arc::new(r.book);
+    let tasks: Vec<_> = (8..16)
+        .map(|n| {
+            let book = Arc::clone(&book);
+            let id = if n % 2 == 0 {
+                "term.font"
+            } else {
+                "files.depth"
+            };
+            tokio::spawn(async move { book.write(&Scope::App, id, Value::Int(n.min(8))).await })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    assert_eq!(book.get("files.depth", None).unwrap().0, Value::Int(8));
+    assert_eq!(r.file.contents().app.len(), 2);
+}
+
+#[tokio::test]
+async fn a_store_that_hangs_times_out() {
+    let file = Arc::new(MemorySettingsStore::new());
+    file.set_save_delay(Duration::from_millis(500));
+    let state = Arc::new(MemoryStateStore::new());
+    let slow_open = SettingsBook::open_with_timeout(
+        Registry::new(DEFS, READERS).unwrap(),
+        file.clone(),
+        Ok(state.clone()),
+        Duration::from_millis(50),
+    )
+    .await;
+    assert!(
+        matches!(&slow_open, Err(SettingsBookError::Store(StoreError::Io(e))) if e.kind() == std::io::ErrorKind::TimedOut),
+        "{slow_open:?}"
+    );
+    file.set_save_delay(Duration::ZERO);
+    let book = SettingsBook::open_with_timeout(
+        Registry::new(DEFS, READERS).unwrap(),
+        file.clone(),
+        Ok(state),
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap();
+    file.set_save_delay(Duration::from_millis(500));
+    let err = book
+        .write(&Scope::App, "term.font", Value::Int(20))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SettingsBookError::Store(StoreError::Io(_))),
+        "{err}"
+    );
+    assert_eq!(book.get("term.font", None).unwrap().1, ValueSource::Default);
+}
+
+#[tokio::test]
+async fn without_state_db_shared_settings_work_and_device_ones_fail_clearly() {
+    let file = Arc::new(MemorySettingsStore::new());
+    let book = SettingsBook::open_without_device(
+        Registry::new(DEFS, READERS).unwrap(),
+        file.clone(),
+        "the workspace file is open in another window".to_owned(),
+    )
+    .await
+    .unwrap();
+    assert!(!book.device_available());
+    book.write(&Scope::App, "files.depth", Value::Int(4))
+        .await
+        .unwrap();
+    assert_eq!(book.get("files.depth", None).unwrap().0, Value::Int(4));
+    assert_eq!(
+        book.get("files.cache", None).unwrap(),
+        (Value::Bool(true), ValueSource::Default)
+    );
+    let err = book
+        .write(&Scope::App, "files.cache", Value::Bool(false))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, SettingsBookError::DeviceUnavailable(m) if m.contains("another window"))
+    );
+    assert!(
+        err.to_string()
+            .contains("this device's settings are unavailable")
+    );
+    assert!(matches!(
+        book.import_legacy(&[legacy("tauminus.theme", "dark")])
+            .await,
+        Err(SettingsBookError::DeviceUnavailable(_))
+    ));
+    book.reset_group(&Scope::App, "files").await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unreadable_device_store_degrades_instead_of_failing_open() {
+    let file = Arc::new(MemorySettingsStore::new());
+    let state = Arc::new(MemoryStateStore::new());
+    state.fail_settings_reads(true);
+    let book = SettingsBook::open(Registry::new(DEFS, READERS).unwrap(), file, state)
+        .await
+        .unwrap();
+    assert!(!book.device_available());
+    book.write(&Scope::App, "term.bell", Value::Bool(true))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deleted_hosts_lose_their_overrides() {
+    let r = rig().await;
+    r.book
+        .write(&host_scope("a"), "term.font", Value::Int(20))
+        .await
+        .unwrap();
+    r.book
+        .write(&host_scope("b"), "term.font", Value::Int(22))
+        .await
+        .unwrap();
+    r.book
+        .write(&host_scope("c"), "term.bell", Value::Bool(true))
+        .await
+        .unwrap();
+    r.book.prune_host(&host("a")).await.unwrap();
+    assert!(!r.file.contents().hosts.contains_key(&host("a")));
+    assert_eq!(value(&r, "term.font", Some("b")).0, Value::Int(22));
+    r.book.retain_hosts(|h| h.as_str() == "c").await.unwrap();
+    let hosts: Vec<_> = r
+        .file
+        .contents()
+        .hosts
+        .keys()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(hosts, ["c"]);
+    let saves = r.file.saves();
+    r.book.retain_hosts(|_| true).await.unwrap();
+    assert_eq!(r.file.saves(), saves, "nothing to drop, nothing written");
+}
+
+#[tokio::test]
+async fn a_key_is_kept_when_the_store_does_not_read_back_what_was_written() {
+    let r = rig_with(Registry::builtin()).await;
+    r.file.forget_on_load(true);
+    let report = r
+        .book
+        .import_legacy(&[
+            legacy("tauminus.theme", "dark"),
+            legacy("tauminus.sidebar", "0"),
+        ])
+        .await
+        .unwrap();
+    // The theme is shared and the file forgot it; the sidebar is a device
+    // value and read back from state.db.
+    assert_eq!(report.delete, ["tauminus.sidebar"]);
+    assert_eq!(report.kept.len(), 1);
+    assert_eq!(report.kept[0].key, "tauminus.theme");
+    assert!(report.kept[0].why.contains("did not read back"));
+}
+
+#[tokio::test]
+async fn a_failure_between_the_two_phases_of_a_group_reset_is_reported() {
+    let r = rig().await;
+    r.book
+        .write(&Scope::App, "files.depth", Value::Int(5))
+        .await
+        .unwrap();
+    r.book
+        .write(&Scope::App, "files.cache", Value::Bool(false))
+        .await
+        .unwrap();
+    r.state.fail_setting_deletes(true);
+    let err = r.book.reset_group(&Scope::App, "files").await.unwrap_err();
+    assert!(matches!(err, SettingsBookError::State(_)), "{err}");
+    // The file phase committed; the device row is still there and read.
+    assert!(!r.file.contents().app.contains_key("files.depth"));
+    assert_eq!(
+        r.state
+            .setting("files.cache".into())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("false")
+    );
+    assert_eq!(value(&r, "files.cache", None).0, Value::Bool(false));
+    // Retrying once the store works finishes the reset.
+    r.state.fail_setting_deletes(false);
+    r.book.reset_group(&Scope::App, "files").await.unwrap();
+    assert_eq!(r.state.setting("files.cache".into()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn reset_removes_one_value_and_nothing_else() {
+    let r = rig().await;
+    r.book
+        .write(&Scope::App, "term.font", Value::Int(16))
+        .await
+        .unwrap();
+    r.book
+        .write(&Scope::App, "term.bell", Value::Bool(true))
+        .await
+        .unwrap();
+    r.book
+        .write(&host_scope("a"), "term.font", Value::Int(20))
+        .await
+        .unwrap();
+    r.book
+        .write(&Scope::App, "files.cache", Value::Bool(false))
+        .await
+        .unwrap();
+    r.book.reset("term.font").await.unwrap();
+    r.book.reset("files.cache").await.unwrap();
+    assert_eq!(
+        value(&r, "term.font", None),
+        (Value::Int(13), ValueSource::Default)
+    );
+    assert_eq!(value(&r, "term.font", Some("a")).0, Value::Int(20));
+    assert_eq!(value(&r, "term.bell", None).0, Value::Bool(true));
+    assert_eq!(r.state.setting("files.cache".into()).await.unwrap(), None);
+    assert!(matches!(
+        r.book.reset("nope").await,
+        Err(SettingsBookError::Settings(SettingsError::Unknown(_)))
+    ));
 }

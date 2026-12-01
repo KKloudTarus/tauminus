@@ -26,11 +26,13 @@
 //! 16 KiB per value. Reading or writing costs O(v) in the values.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize, ser::Error as _};
-use serde_json::Value as Json;
+use serde_json::value::RawValue;
 use tauminus_app::ports::{BoxFuture, StoreError};
 use tauminus_app::settings::SettingsStore;
 use tauminus_domain::HostId;
@@ -47,61 +49,124 @@ struct Head {
     version: u32,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct File {
-    version: u32,
-    #[serde(default)]
-    app: BTreeMap<String, Json>,
-    #[serde(default)]
-    hosts: BTreeMap<String, BTreeMap<String, Json>>,
-}
+/// A map that refuses a key it has already read, as a struct refuses a
+/// repeated field: the value that would win must not depend on the order.
+struct Unique<V>(BTreeMap<String, V>);
 
-fn from_json_value(v: &Json) -> Value {
-    match v {
-        Json::Bool(b) => Value::Bool(*b),
-        Json::Number(n) => n
-            .as_i64()
-            .map_or_else(|| Value::Opaque(v.to_string()), Value::Int),
-        Json::String(s) => Value::Text(s.clone()),
-        _ => Value::Opaque(v.to_string()),
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for Unique<V> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Walk<V>(std::marker::PhantomData<V>);
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for Walk<V> {
+            type Value = Unique<V>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry::<String, V>()? {
+                    if out.contains_key(&k) {
+                        return Err(serde::de::Error::custom(format!("duplicate key `{k}`")));
+                    }
+                    out.insert(k, v);
+                }
+                Ok(Unique(out))
+            }
+        }
+        d.deserialize_map(Walk(std::marker::PhantomData))
     }
 }
 
-fn to_json_value(v: &Value) -> Result<Json, serde_json::Error> {
-    Ok(match v {
-        Value::Bool(b) => Json::Bool(*b),
-        Value::Int(i) => Json::from(*i),
-        Value::Text(t) => Json::String(t.clone()),
-        Value::Opaque(t) => serde_json::from_str(t)?,
-    })
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileIn {
+    #[serde(rename = "version")]
+    _version: u32,
+    #[serde(default = "empty")]
+    app: Unique<Box<RawValue>>,
+    #[serde(default = "empty")]
+    hosts: Unique<Unique<Box<RawValue>>>,
 }
 
-fn record(r: BTreeMap<String, Json>) -> BTreeMap<String, Value> {
-    r.into_iter()
-        .map(|(k, v)| (k, from_json_value(&v)))
-        .collect()
+fn empty<T>() -> Unique<T> {
+    Unique(BTreeMap::new())
 }
 
-fn record_json(r: &BTreeMap<String, Value>) -> Result<BTreeMap<String, Json>, serde_json::Error> {
+#[derive(Serialize)]
+struct FileOut<'a> {
+    version: u32,
+    app: BTreeMap<&'a str, Box<RawValue>>,
+    hosts: BTreeMap<String, BTreeMap<&'a str, Box<RawValue>>>,
+}
+
+/// A JSON integer in canonical form that fits `i64` (no sign on zero).
+fn canonical_int(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let plain = !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits == "0" || !digits.starts_with('0'));
+    if !plain || text == "-0" {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// A boolean, an integer or a string is read as such; every other JSON text
+/// (null, a float, an exponent, a number outside `i64`, an array, an object)
+/// is kept as the exact text it had.
+fn from_raw(raw: &RawValue) -> Value {
+    let text = raw.get();
+    match text {
+        "true" => return Value::Bool(true),
+        "false" => return Value::Bool(false),
+        _ => {}
+    }
+    if let Some(i) = canonical_int(text) {
+        return Value::Int(i);
+    }
+    if text.starts_with('"')
+        && let Ok(s) = serde_json::from_str::<String>(text)
+    {
+        return Value::Text(s);
+    }
+    Value::Opaque(text.to_owned())
+}
+
+fn to_raw(v: &Value) -> Result<Box<RawValue>, serde_json::Error> {
+    match v {
+        Value::Bool(b) => RawValue::from_string(b.to_string()),
+        Value::Int(i) => RawValue::from_string(i.to_string()),
+        Value::Text(t) => serde_json::value::to_raw_value(t),
+        Value::Opaque(t) => RawValue::from_string(t.clone()),
+    }
+}
+
+fn record(r: BTreeMap<String, Box<RawValue>>) -> BTreeMap<String, Value> {
+    r.into_iter().map(|(k, v)| (k, from_raw(&v))).collect()
+}
+
+fn record_out(
+    r: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<&str, Box<RawValue>>, serde_json::Error> {
     r.iter()
-        .map(|(k, v)| Ok((k.clone(), to_json_value(v)?)))
+        .map(|(k, v)| Ok((k.as_str(), to_raw(v)?)))
         .collect()
 }
 
-/// O(v).
+/// Compact, so what is written never exceeds what a reader accepted. O(v).
 pub(crate) fn to_json(doc: &SettingsDoc) -> Result<Vec<u8>, serde_json::Error> {
     doc.check_limits().map_err(serde_json::Error::custom)?;
-    let file = File {
+    let file = FileOut {
         version: VERSION,
-        app: record_json(&doc.app)?,
+        app: record_out(&doc.app)?,
         hosts: doc
             .hosts
             .iter()
-            .map(|(h, r)| Ok((h.to_string(), record_json(r)?)))
+            .map(|(h, r)| Ok((h.to_string(), record_out(r)?)))
             .collect::<Result<_, serde_json::Error>>()?,
     };
-    let mut bytes = serde_json::to_vec_pretty(&file)?;
+    let mut bytes = serde_json::to_vec(&file)?;
     bytes.push(b'\n');
     if bytes.len() > MAX_FILE_BYTES {
         return Err(serde_json::Error::custom(format!(
@@ -112,7 +177,9 @@ pub(crate) fn to_json(doc: &SettingsDoc) -> Result<Vec<u8>, serde_json::Error> {
     Ok(bytes)
 }
 
-/// Checks the version, the structure and the caps. O(v).
+/// Checks the version, the structure and the caps. A document that could not
+/// be saved again (its compact form is over the cap) is refused here, so a
+/// file that loads can always be saved. O(v).
 pub(crate) fn from_json(bytes: &[u8]) -> Result<SettingsDoc, String> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(format!(
@@ -127,20 +194,22 @@ pub(crate) fn from_json(bytes: &[u8]) -> Result<SettingsDoc, String> {
             head.version
         ));
     }
-    let file: File = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let file: FileIn = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let hosts = file
         .hosts
+        .0
         .into_iter()
         .map(|(h, r)| {
             let id = HostId::parse(&h).map_err(|e| e.to_string())?;
-            Ok((id, record(r)))
+            Ok((id, record(r.0)))
         })
         .collect::<Result<_, String>>()?;
     let doc = SettingsDoc {
-        app: record(file.app),
+        app: record(file.app.0),
         hosts,
     };
     doc.check_limits().map_err(|e| e.to_string())?;
+    to_json(&doc).map_err(|e| format!("it cannot be saved again: {e}"))?;
     Ok(doc)
 }
 
@@ -157,7 +226,7 @@ pub struct JsonSettingsStore {
 impl JsonSettingsStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
-            file: JsonFile::new(path, "settings file"),
+            file: JsonFile::new(path, "settings file").strict(),
             refused: Arc::default(),
         }
     }

@@ -377,6 +377,11 @@ export const commands = {
 	/**  Sets a value in the App scope. A device setting is kept on this device. */
 	settingsSet: (id: string, value: SettingValueSpec) => typedError<SettingView[], CommandError>(__TAURI_INVOKE("settings_set", { id, value })),
 	/**
+	 *  Removes the App value of one setting, so it reads its default again.
+	 *  Host overrides stay.
+	 */
+	settingsReset: (id: string) => typedError<SettingView[], CommandError>(__TAURI_INVOKE("settings_reset", { id })),
+	/**
 	 *  Overrides a setting for one host. Refused for a setting that is not
 	 *  overridable per host. The App value does not change.
 	 */

@@ -118,12 +118,20 @@ async fn a_book_rewrite_keeps_a_newer_devices_value() {
     )
     .await
     .unwrap();
-    book.write(&Scope::App, "vault.idleMinutes", Value::Int(5))
+    book.write(&Scope::App, "appearance.theme", Value::Text("dark".into()))
         .await
         .unwrap();
-    book.reset_group(&Scope::App, "vault").await.unwrap();
     let text = std::fs::read_to_string(dir.path()).unwrap();
-    assert!(text.contains("future.thing"), "{text}");
+    assert!(
+        text.contains("future.thing") && text.contains("dark"),
+        "{text}"
+    );
+    book.reset_group(&Scope::App, "appearance").await.unwrap();
+    let text = std::fs::read_to_string(dir.path()).unwrap();
+    assert!(
+        text.contains("future.thing") && !text.contains("dark"),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -261,13 +269,124 @@ async fn the_book_runs_over_both_real_stores_and_survives_a_restart() {
     // Restart: the keys were never deleted, so the same entries come again.
     let book = open().await;
     assert_eq!(book.import_legacy(&entries).await.unwrap(), first);
-    let theme = book.get("appearance.theme", None).await.unwrap().0;
+    let theme = book.get("appearance.theme", None).unwrap().0;
     assert_eq!(theme, Value::Text("dark".into()));
-    let side = book.get("layout.sidebarOpen", None).await.unwrap().0;
+    let side = book.get("layout.sidebarOpen", None).unwrap().0;
     assert_eq!(side, Value::Bool(false));
+    // The vault idle time is a device setting: it is in state.db, never in
+    // the synced file.
     assert!(
-        std::fs::read_to_string(dir.path())
+        !std::fs::read_to_string(dir.path())
             .unwrap()
             .contains("vault.idleMinutes")
     );
+    assert_eq!(
+        book.get("vault.idleMinutes", None).unwrap().0,
+        Value::Int(30)
+    );
+}
+
+#[tokio::test]
+async fn opaque_numbers_come_back_as_written() {
+    let dir = Dir::new();
+    let text = r#"{"version":1,"app":{"n.big":123456789012345678901234567890,"n.exp":1e2,"n.dec":1.50,"n.negzero":-0,"n.neg":-5,"n.lead":0.10,"n.i64":9223372036854775807,"n.over":9223372036854775808}}"#;
+    std::fs::write(dir.path(), text).unwrap();
+    let store = dir.store();
+    let mut doc = store.load().await.unwrap();
+    assert_eq!(doc.app["n.neg"], Value::Int(-5));
+    assert_eq!(doc.app["n.i64"], Value::Int(i64::MAX));
+    for k in ["n.big", "n.exp", "n.dec", "n.negzero", "n.over"] {
+        assert!(matches!(doc.app[k], Value::Opaque(_)), "{k}");
+    }
+    doc.app.insert("a.flag".into(), Value::Bool(true));
+    store.save(&doc).await.unwrap();
+    let written = std::fs::read_to_string(dir.path()).unwrap();
+    for needle in [
+        "123456789012345678901234567890",
+        "\"n.exp\":1e2",
+        "\"n.dec\":1.50",
+        "\"n.negzero\":-0",
+        "\"n.lead\":0.10",
+        "9223372036854775808",
+    ] {
+        assert!(written.contains(needle), "{needle} in {written}");
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_key_in_a_record_is_refused() {
+    for bad in [
+        &br#"{"version":1,"app":{"a.flag":true,"a.flag":false}}"#[..],
+        br#"{"version":1,"hosts":{"h":{"a":1,"a":2}}}"#,
+        br#"{"version":1,"hosts":{"h":{"a":1},"h":{"b":2}}}"#,
+    ] {
+        let err = from_json(bad).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_loads_can_be_saved_again() {
+    // 600 KiB compact, mostly opaque values written with generous spacing:
+    // pretty printing would have doubled it.
+    let mut text = String::from(r#"{"version":1,"app":{"#);
+    for i in 0..40 {
+        if i > 0 {
+            text.push(',');
+        }
+        let body = vec!["1"; 7_000].join(",");
+        let _ = write!(text, r#""k{i}":[{body}]"#);
+    }
+    text.push_str("}}");
+    assert!(
+        text.len() > 500_000 && text.len() < MAX_FILE_BYTES,
+        "{}",
+        text.len()
+    );
+    let doc = from_json(text.as_bytes()).unwrap();
+    let bytes = to_json(&doc).unwrap();
+    assert!(bytes.len() <= MAX_FILE_BYTES);
+    assert_eq!(from_json(&bytes).unwrap(), doc);
+}
+
+#[tokio::test]
+async fn a_symlink_or_a_fifo_at_the_path_is_refused_without_hanging() {
+    let dir = Dir::new();
+    let target = dir.0.join("elsewhere.json");
+    std::fs::write(&target, br#"{"version":1,"app":{}}"#).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, dir.path()).unwrap();
+        let err = dir.store().load().await.unwrap_err();
+        assert!(
+            matches!(&err, StoreError::Corrupt(m) if m.contains("symbolic link")),
+            "{err}"
+        );
+        assert!(!err.to_string().contains(dir.0.to_str().unwrap()));
+        std::fs::remove_file(dir.path()).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.path())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            let err = tokio::time::timeout(std::time::Duration::from_secs(5), dir.store().load())
+                .await
+                .expect("a FIFO must not hang the read")
+                .unwrap_err();
+            assert!(
+                matches!(&err, StoreError::Corrupt(m) if m.contains("regular")),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn error_text_names_the_file_and_no_path() {
+    let dir = Dir::new();
+    std::fs::write(dir.path(), br#"{"version":1,"x":1}"#).unwrap();
+    let err = dir.store().load().await.unwrap_err().to_string();
+    assert!(err.contains("settings file"), "{err}");
+    assert!(!err.contains("saved hosts"), "{err}");
+    let conflict = StoreError::Conflict.to_string();
+    assert!(!conflict.contains("hosts"), "{conflict}");
 }

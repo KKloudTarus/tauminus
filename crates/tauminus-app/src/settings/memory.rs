@@ -5,6 +5,7 @@
 //! tests of the book and of the IPC layer.
 
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use tauminus_domain::settings::SettingsDoc;
 
@@ -17,6 +18,9 @@ struct Held {
     /// What this store last loaded or saved.
     seen: SettingsDoc,
     saves: usize,
+    /// Test hooks.
+    save_delay: Duration,
+    forget_on_load: bool,
 }
 
 /// Holds one document. [`MemorySettingsStore::change_elsewhere`] plays
@@ -45,6 +49,18 @@ impl MemorySettingsStore {
         self.held().file.clone()
     }
 
+    /// Makes every load and save take `delay` before it applies, to test that
+    /// reads do not wait for a write and that a store that hangs times out.
+    pub fn set_save_delay(&self, delay: Duration) {
+        self.held().save_delay = delay;
+    }
+
+    /// Makes `load` answer with an empty App record, as a disk that lost
+    /// what was just written would.
+    pub fn forget_on_load(&self, forget: bool) {
+        self.held().forget_on_load = forget;
+    }
+
     /// Successful saves so far.
     #[must_use]
     pub fn saves(&self) -> usize {
@@ -54,22 +70,36 @@ impl MemorySettingsStore {
 
 impl SettingsStore for MemorySettingsStore {
     fn load(&self) -> BoxFuture<'_, Result<SettingsDoc, StoreError>> {
-        let mut h = self.held();
-        h.seen = h.file.clone();
-        let doc = h.file.clone();
-        Box::pin(async move { Ok(doc) })
+        Box::pin(async move {
+            let delay = self.held().save_delay;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let mut h = self.held();
+            h.seen = h.file.clone();
+            let mut doc = h.file.clone();
+            if h.forget_on_load {
+                doc.app.clear();
+            }
+            Ok(doc)
+        })
     }
 
     fn save<'a>(&'a self, doc: &'a SettingsDoc) -> BoxFuture<'a, Result<(), StoreError>> {
-        let mut h = self.held();
-        let result = if h.file == h.seen {
-            h.file = doc.clone();
-            h.seen = doc.clone();
-            h.saves += 1;
-            Ok(())
-        } else {
-            Err(StoreError::Conflict)
-        };
-        Box::pin(async move { result })
+        let delay = self.held().save_delay;
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let mut h = self.held();
+            if h.file == h.seen {
+                h.file = doc.clone();
+                h.seen = doc.clone();
+                h.saves += 1;
+                Ok(())
+            } else {
+                Err(StoreError::Conflict)
+            }
+        })
     }
 }

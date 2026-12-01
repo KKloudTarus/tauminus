@@ -29,6 +29,9 @@ struct Inner {
     inventory: BTreeMap<String, InventoryCacheRecord>,
     recents: BTreeMap<String, Vec<RecentRecord>>,
     notice: Option<QuarantineNotice>,
+    /// Test hooks: calls to these fail with `Unavailable` while set.
+    fail_setting_deletes: bool,
+    fail_settings_reads: bool,
 }
 
 /// The state store held in memory. Calls apply when made, under one lock.
@@ -49,6 +52,16 @@ impl MemoryStateStore {
         let store = Self::default();
         store.lock().notice = Some(notice);
         store
+    }
+
+    /// Makes `delete_setting` fail, to test a failure between two writes.
+    pub fn fail_setting_deletes(&self, fail: bool) {
+        self.lock().fail_setting_deletes = fail;
+    }
+
+    /// Makes `settings` fail, to test a device store that cannot be read.
+    pub fn fail_settings_reads(&self, fail: bool) {
+        self.lock().fail_settings_reads = fail;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -260,6 +273,9 @@ impl StateStore for MemoryStateStore {
 
     fn settings(&self) -> BoxFuture<'_, Result<Vec<(String, String)>, StateError>> {
         self.run(|s| {
+            if s.fail_settings_reads {
+                return Err(StateError::Unavailable("reads are failing".to_owned()));
+            }
             Ok(s.settings
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -270,6 +286,9 @@ impl StateStore for MemoryStateStore {
     fn delete_setting(&self, id: String) -> BoxFuture<'_, Result<bool, StateError>> {
         self.run(|s| {
             check_lookup("key", &id)?;
+            if s.fail_setting_deletes {
+                return Err(StateError::Unavailable("deletes are failing".to_owned()));
+            }
             Ok(s.settings.remove(&id).is_some())
         })
     }

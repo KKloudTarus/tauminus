@@ -14,6 +14,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_app::settings::{LegacyEntry, SettingEntry, SettingsBook, SettingsBookError};
+use tauminus_app::state::{QuarantineNotice, StateStore};
 use tauminus_domain::HostId;
 use tauminus_domain::settings::{
     ApplyMode, Definition, Kind, Scope, SettingsError, Value, ValueSource,
@@ -28,6 +29,19 @@ use crate::ipc::{CommandError, ErrorCode};
 pub(crate) enum Settings {
     Ready(Arc<SettingsBook>),
     Unavailable(String),
+}
+
+/// `state.db`, opened once for every consumer: the store when it opened, or
+/// why it did not, and the quarantine notice that a finished quarantine
+/// leaves for the window to show (ADR 0042). Settings use the store; the
+/// notice waits for the code that shows it.
+pub(crate) struct StateDb {
+    pub(crate) store: Result<Arc<dyn StateStore>, String>,
+    #[allow(
+        dead_code,
+        reason = "read by the workspace restore that shows the notice"
+    )]
+    pub(crate) notice: Option<QuarantineNotice>,
 }
 
 impl Settings {
@@ -50,6 +64,7 @@ impl From<SettingsBookError> for CommandError {
             SettingsBookError::Settings(SettingsError::Limit(_)) => ErrorCode::LimitReached,
             SettingsBookError::Settings(_) => ErrorCode::InvalidArgument,
             SettingsBookError::Store(_) | SettingsBookError::State(_) => ErrorCode::StoreFailed,
+            SettingsBookError::DeviceUnavailable(_) => ErrorCode::Unavailable,
         };
         Self::new(code, error.to_string())
     }
@@ -230,8 +245,8 @@ fn host_id(host: &str) -> Result<HostId, CommandError> {
     HostId::parse(host).map_err(invalid)
 }
 
-async fn list_for(book: &SettingsBook, host: Option<&HostId>) -> Vec<SettingView> {
-    book.entries(host).await.iter().map(view_of).collect()
+fn list_for(book: &SettingsBook, host: Option<&HostId>) -> Vec<SettingView> {
+    book.entries(host).iter().map(view_of).collect()
 }
 
 /// Every setting with its value for the App scope, or for the host `host`
@@ -244,7 +259,7 @@ pub(crate) async fn settings_list(
 ) -> Result<Vec<SettingView>, CommandError> {
     let book = settings.book()?;
     let host = host.as_deref().map(host_id).transpose()?;
-    Ok(list_for(book, host.as_ref()).await)
+    Ok(list_for(book, host.as_ref()))
 }
 
 /// Sets a value in the App scope. A device setting is kept on this device.
@@ -257,7 +272,20 @@ pub(crate) async fn settings_set(
 ) -> Result<Vec<SettingView>, CommandError> {
     let book = settings.book()?;
     book.write(&Scope::App, &id, from_spec(value)?).await?;
-    Ok(list_for(book, None).await)
+    Ok(list_for(book, None))
+}
+
+/// Removes the App value of one setting, so it reads its default again.
+/// Host overrides stay.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn settings_reset(
+    settings: State<'_, Settings>,
+    id: String,
+) -> Result<Vec<SettingView>, CommandError> {
+    let book = settings.book()?;
+    book.reset(&id).await?;
+    Ok(list_for(book, None))
 }
 
 /// Overrides a setting for one host. Refused for a setting that is not
@@ -266,15 +294,23 @@ pub(crate) async fn settings_set(
 #[specta::specta]
 pub(crate) async fn settings_override(
     settings: State<'_, Settings>,
+    hosts: State<'_, crate::hosts::Hosts>,
     host: String,
     id: String,
     value: SettingValueSpec,
 ) -> Result<Vec<SettingView>, CommandError> {
     let book = settings.book()?;
     let host = host_id(&host)?;
+    // An override is for a saved host; the book does not know the host list.
+    if hosts.book()?.address(&host).await.is_none() {
+        return Err(CommandError::new(
+            ErrorCode::NotFound,
+            format!("no saved host {host}"),
+        ));
+    }
     book.write(&Scope::Host(host.clone()), &id, from_spec(value)?)
         .await?;
-    Ok(list_for(book, Some(&host)).await)
+    Ok(list_for(book, Some(&host)))
 }
 
 /// Removes a host's override, so the host inherits the App value again.
@@ -288,7 +324,7 @@ pub(crate) async fn settings_clear_override(
     let book = settings.book()?;
     let host = host_id(&host)?;
     book.clear_override(&host, &id).await?;
-    Ok(list_for(book, Some(&host)).await)
+    Ok(list_for(book, Some(&host)))
 }
 
 /// Resets one group in one scope: the App scope when `host` is absent, else
@@ -304,7 +340,7 @@ pub(crate) async fn settings_reset_group(
     let host = host.as_deref().map(host_id).transpose()?;
     let scope = host.clone().map_or(Scope::App, Scope::Host);
     book.reset_group(&scope, &group).await?;
-    Ok(list_for(book, host.as_ref()).await)
+    Ok(list_for(book, host.as_ref()))
 }
 
 /// Imports the old webview keys once. The webview deletes exactly the keys
