@@ -71,7 +71,7 @@ older tables (8 ids and 14 ids) are merged into it.
 | Move tab left and right | Ctrl+Shift+PageUp, Ctrl+Shift+PageDown | ⌘⇧←, ⌘⇧→ | everywhere |
 | Toggle the sidebar (tree and icon rail) | Ctrl+Shift+H | ⌘⇧H | everywhere |
 | Clear the scrollback | Ctrl+Shift+K | ⌘K | a terminal has focus |
-| Search history | Ctrl+Shift+R | ⌘⇧R | a terminal or the tab bar has focus |
+| Search history | Ctrl+Shift+R | ⌘⇧R | anywhere in the window outside a dialog |
 | Fill the saved password | Ctrl+Shift+L | ⌘⇧L | a terminal has focus |
 | Command completion | Ctrl+Shift+Space | Ctrl+Shift+Space | a terminal has focus |
 | Save the open file | Ctrl+S | ⌘S | the editor has focus only |
