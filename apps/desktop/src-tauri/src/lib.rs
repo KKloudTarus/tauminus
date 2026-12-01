@@ -21,6 +21,7 @@ mod notices;
 mod recordings;
 mod secrets;
 mod serial;
+mod settings;
 mod snippets;
 mod ssh;
 mod sync;
@@ -160,6 +161,12 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         sync::sync_reviews,
         sync::sync_review_accept,
         sync::sync_choose_folder::<tauri::Wry>,
+        settings::settings_list,
+        settings::settings_set,
+        settings::settings_override,
+        settings::settings_clear_override,
+        settings::settings_reset_group,
+        settings::settings_import_legacy,
     ])
 }
 
@@ -193,6 +200,33 @@ fn manage_libraries<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::pa
             // Keep the file as it is; saving now would destroy it.
             tracing::error!(error = %e, "saved highlight sets unavailable");
             triggers::Triggers::Unavailable(e.to_string())
+        }
+    });
+}
+
+/// The settings book over `settings.json` and `state.db`, kept as they are
+/// and reported when one cannot be read (ADR 0042).
+fn manage_settings<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::Path) {
+    let opened = tauminus_store::state::SqliteStateStore::open(config_dir)
+        .map_err(|e| e.to_string())
+        .and_then(|opened| {
+            let state: Arc<dyn tauminus_app::state::StateStore> = Arc::new(opened.store);
+            let shared = Arc::new(tauminus_store::JsonSettingsStore::new(
+                config_dir.join("settings.json"),
+            ));
+            tauri::async_runtime::block_on(tauminus_app::settings::SettingsBook::open(
+                tauminus_domain::settings::Registry::builtin(),
+                shared,
+                state,
+            ))
+            .map_err(|e| e.to_string())
+        });
+    app.manage(match opened {
+        Ok(book) => settings::Settings::Ready(Arc::new(book)),
+        Err(error) => {
+            // Keep the files as they are; saving now could destroy them.
+            tracing::error!(%error, "settings unavailable");
+            settings::Settings::Unavailable(error)
         }
     });
 }
@@ -257,6 +291,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         }
     });
     manage_libraries(app, &config_dir);
+    manage_settings(app, &config_dir);
     let vault = open_vault(app, &config_dir);
     manage_history(app, &vault, &config_dir);
     app.manage(Arc::new(tauminus_app::recording::Recordings::new(

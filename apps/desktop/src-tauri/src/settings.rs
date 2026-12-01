@@ -1,0 +1,338 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Settings over IPC (spec 22.2, ADR 0042): read every setting for the App
+//! scope or one host, write a value, override it for a host, clear an
+//! override, reset a group, and import the webview's old keys.
+//!
+//! Each change returns the whole list for the scope it changed, so the view
+//! never holds a stale copy. The registry has a handful of entries, so the
+//! list costs O(d) for d definitions.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use tauminus_app::settings::{LegacyEntry, SettingEntry, SettingsBook, SettingsBookError};
+use tauminus_domain::HostId;
+use tauminus_domain::settings::{
+    ApplyMode, Definition, Kind, Scope, SettingsError, Value, ValueSource,
+};
+use tauri::State;
+
+use crate::ipc::{CommandError, ErrorCode};
+
+/// The settings book, or why it could not be opened. A file at a newer
+/// version or one that does not parse is kept as it is and reported; the
+/// rest of the app works with the defaults.
+pub(crate) enum Settings {
+    Ready(Arc<SettingsBook>),
+    Unavailable(String),
+}
+
+impl Settings {
+    pub(crate) fn book(&self) -> Result<&SettingsBook, CommandError> {
+        match self {
+            Self::Ready(book) => Ok(book),
+            Self::Unavailable(reason) => {
+                Err(CommandError::new(ErrorCode::StoreFailed, reason.clone()))
+            }
+        }
+    }
+}
+
+impl From<SettingsBookError> for CommandError {
+    fn from(error: SettingsBookError) -> Self {
+        let code = match &error {
+            SettingsBookError::Settings(
+                SettingsError::Unknown(_) | SettingsError::UnknownGroup(_),
+            ) => ErrorCode::NotFound,
+            SettingsBookError::Settings(SettingsError::Limit(_)) => ErrorCode::LimitReached,
+            SettingsBookError::Settings(_) => ErrorCode::InvalidArgument,
+            SettingsBookError::Store(_) | SettingsBookError::State(_) => ErrorCode::StoreFailed,
+        };
+        Self::new(code, error.to_string())
+    }
+}
+
+/// A value on the wire. Whole numbers travel as JavaScript numbers, so they
+/// stay within 2^53.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SettingValueSpec {
+    Bool(bool),
+    Int(f64),
+    Text(String),
+}
+
+/// What a setting accepts.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(crate) enum SettingKindSpec {
+    Bool,
+    Int { min: f64, max: f64 },
+    Choice { options: Vec<String> },
+    Text { max: f64 },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ApplyModeSpec {
+    Now,
+    Apply,
+    NewSessions,
+    Reconnect,
+    Restart,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SettingSourceSpec {
+    Default,
+    App,
+    Host,
+    Device,
+}
+
+/// One setting as Settings shows it: its definition, its value in the
+/// scope asked for, and where that value comes from.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SettingView {
+    pub(crate) id: String,
+    pub(crate) group: String,
+    pub(crate) kind: SettingKindSpec,
+    pub(crate) apply: ApplyModeSpec,
+    /// A host may override it.
+    pub(crate) host: bool,
+    /// Kept on this device and never synced.
+    pub(crate) device: bool,
+    pub(crate) default: SettingValueSpec,
+    pub(crate) value: SettingValueSpec,
+    pub(crate) source: SettingSourceSpec,
+}
+
+/// A legacy webview key and the text it held.
+#[derive(Debug, Clone, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LegacyEntryInput {
+    pub(crate) key: String,
+    pub(crate) value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LegacyKeptView {
+    pub(crate) key: String,
+    pub(crate) why: String,
+}
+
+/// What an import did: the keys the webview may delete, and the keys it
+/// must keep, with why.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LegacyReportView {
+    pub(crate) delete: Vec<String>,
+    pub(crate) kept: Vec<LegacyKeptView>,
+}
+
+const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+
+fn invalid(error: impl std::fmt::Display) -> CommandError {
+    CommandError::new(ErrorCode::InvalidArgument, error.to_string())
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "bounded to 2^53 by the registry"
+)]
+fn number(n: i64) -> f64 {
+    n as f64
+}
+
+fn to_spec(value: &Value) -> SettingValueSpec {
+    match value {
+        Value::Bool(b) => SettingValueSpec::Bool(*b),
+        Value::Int(i) => SettingValueSpec::Int(number(*i)),
+        // The registry never holds an opaque value for a known id.
+        Value::Text(t) | Value::Opaque(t) => SettingValueSpec::Text(t.clone()),
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "whole and within 2^53, checked"
+)]
+fn from_spec(spec: SettingValueSpec) -> Result<Value, CommandError> {
+    Ok(match spec {
+        SettingValueSpec::Bool(b) => Value::Bool(b),
+        SettingValueSpec::Text(t) => Value::Text(t),
+        SettingValueSpec::Int(n) => {
+            if !n.is_finite() || n.fract().abs() > 0.0 || n.abs() > MAX_SAFE {
+                return Err(invalid("a whole number is expected"));
+            }
+            Value::Int(n as i64)
+        }
+    })
+}
+
+fn kind(kind: &Kind) -> SettingKindSpec {
+    match kind {
+        Kind::Bool => SettingKindSpec::Bool,
+        Kind::Int { min, max } => SettingKindSpec::Int {
+            min: number(*min),
+            max: number(*max),
+        },
+        Kind::Choice(options) => SettingKindSpec::Choice {
+            options: options.iter().map(|o| (*o).to_owned()).collect(),
+        },
+        Kind::Text { max } => SettingKindSpec::Text {
+            max: number(i64::try_from(*max).unwrap_or(i64::MAX)),
+        },
+    }
+}
+
+fn view_of(entry: &SettingEntry) -> SettingView {
+    let Definition {
+        id,
+        group,
+        kind: k,
+        default,
+        apply,
+        host,
+        device,
+    } = entry.def;
+    SettingView {
+        id: id.to_owned(),
+        group: group.to_owned(),
+        kind: kind(&k),
+        apply: match apply {
+            ApplyMode::Now => ApplyModeSpec::Now,
+            ApplyMode::Apply => ApplyModeSpec::Apply,
+            ApplyMode::NewSessions => ApplyModeSpec::NewSessions,
+            ApplyMode::Reconnect => ApplyModeSpec::Reconnect,
+            ApplyMode::Restart => ApplyModeSpec::Restart,
+        },
+        host,
+        device,
+        default: to_spec(&default.value()),
+        value: to_spec(&entry.value),
+        source: match entry.source {
+            ValueSource::Default => SettingSourceSpec::Default,
+            ValueSource::App => SettingSourceSpec::App,
+            ValueSource::Host => SettingSourceSpec::Host,
+            ValueSource::Device => SettingSourceSpec::Device,
+        },
+    }
+}
+
+fn host_id(host: &str) -> Result<HostId, CommandError> {
+    HostId::parse(host).map_err(invalid)
+}
+
+async fn list_for(book: &SettingsBook, host: Option<&HostId>) -> Vec<SettingView> {
+    book.entries(host).await.iter().map(view_of).collect()
+}
+
+/// Every setting with its value for the App scope, or for the host `host`
+/// names (its override, else the App value, else the default).
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn settings_list(
+    settings: State<'_, Settings>,
+    host: Option<String>,
+) -> Result<Vec<SettingView>, CommandError> {
+    let book = settings.book()?;
+    let host = host.as_deref().map(host_id).transpose()?;
+    Ok(list_for(book, host.as_ref()).await)
+}
+
+/// Sets a value in the App scope. A device setting is kept on this device.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn settings_set(
+    settings: State<'_, Settings>,
+    id: String,
+    value: SettingValueSpec,
+) -> Result<Vec<SettingView>, CommandError> {
+    let book = settings.book()?;
+    book.write(&Scope::App, &id, from_spec(value)?).await?;
+    Ok(list_for(book, None).await)
+}
+
+/// Overrides a setting for one host. Refused for a setting that is not
+/// overridable per host. The App value does not change.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn settings_override(
+    settings: State<'_, Settings>,
+    host: String,
+    id: String,
+    value: SettingValueSpec,
+) -> Result<Vec<SettingView>, CommandError> {
+    let book = settings.book()?;
+    let host = host_id(&host)?;
+    book.write(&Scope::Host(host.clone()), &id, from_spec(value)?)
+        .await?;
+    Ok(list_for(book, Some(&host)).await)
+}
+
+/// Removes a host's override, so the host inherits the App value again.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn settings_clear_override(
+    settings: State<'_, Settings>,
+    host: String,
+    id: String,
+) -> Result<Vec<SettingView>, CommandError> {
+    let book = settings.book()?;
+    let host = host_id(&host)?;
+    book.clear_override(&host, &id).await?;
+    Ok(list_for(book, Some(&host)).await)
+}
+
+/// Resets one group in one scope: the App scope when `host` is absent, else
+/// that host's overrides. Other groups and the other scopes stay.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn settings_reset_group(
+    settings: State<'_, Settings>,
+    host: Option<String>,
+    group: String,
+) -> Result<Vec<SettingView>, CommandError> {
+    let book = settings.book()?;
+    let host = host.as_deref().map(host_id).transpose()?;
+    let scope = host.clone().map_or(Scope::App, Scope::Host);
+    book.reset_group(&scope, &group).await?;
+    Ok(list_for(book, host.as_ref()).await)
+}
+
+/// Imports the old webview keys once. The webview deletes exactly the keys
+/// in `delete`, after this returns.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn settings_import_legacy(
+    settings: State<'_, Settings>,
+    entries: Vec<LegacyEntryInput>,
+) -> Result<LegacyReportView, CommandError> {
+    let book = settings.book()?;
+    let entries: Vec<LegacyEntry> = entries
+        .into_iter()
+        .map(|e| LegacyEntry {
+            key: e.key,
+            value: e.value,
+        })
+        .collect();
+    let report = book.import_legacy(&entries).await?;
+    Ok(LegacyReportView {
+        delete: report.delete,
+        kept: report
+            .kept
+            .into_iter()
+            .map(|k| LegacyKeptView {
+                key: k.key,
+                why: k.why,
+            })
+            .collect(),
+    })
+}

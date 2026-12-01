@@ -369,6 +369,30 @@ export const commands = {
 	syncReviewAccept: (seen: SeenInput[]) => typedError<string[], CommandError>(__TAURI_INVOKE("sync_review_accept", { seen })),
 	/**  Opens the system's folder dialog; `None` when nothing was chosen. */
 	syncChooseFolder: () => typedError<string | null, CommandError>(__TAURI_INVOKE("sync_choose_folder")),
+	/**
+	 *  Every setting with its value for the App scope, or for the host `host`
+	 *  names (its override, else the App value, else the default).
+	 */
+	settingsList: (host: string | null) => typedError<SettingView[], CommandError>(__TAURI_INVOKE("settings_list", { host })),
+	/**  Sets a value in the App scope. A device setting is kept on this device. */
+	settingsSet: (id: string, value: SettingValueSpec) => typedError<SettingView[], CommandError>(__TAURI_INVOKE("settings_set", { id, value })),
+	/**
+	 *  Overrides a setting for one host. Refused for a setting that is not
+	 *  overridable per host. The App value does not change.
+	 */
+	settingsOverride: (host: string, id: string, value: SettingValueSpec) => typedError<SettingView[], CommandError>(__TAURI_INVOKE("settings_override", { host, id, value })),
+	/**  Removes a host's override, so the host inherits the App value again. */
+	settingsClearOverride: (host: string, id: string) => typedError<SettingView[], CommandError>(__TAURI_INVOKE("settings_clear_override", { host, id })),
+	/**
+	 *  Resets one group in one scope: the App scope when `host` is absent, else
+	 *  that host's overrides. Other groups and the other scopes stay.
+	 */
+	settingsResetGroup: (host: string | null, group: string) => typedError<SettingView[], CommandError>(__TAURI_INVOKE("settings_reset_group", { host, group })),
+	/**
+	 *  Imports the old webview keys once. The webview deletes exactly the keys
+	 *  in `delete`, after this returns.
+	 */
+	settingsImportLegacy: (entries: LegacyEntryInput[]) => typedError<LegacyReportView, CommandError>(__TAURI_INVOKE("settings_import_legacy", { entries })),
 };
 
 /* Types */
@@ -394,6 +418,8 @@ export type ActiveRecording = {
 
 /**  The user's reply to a prompt. */
 export type AnswerSpec = { kind: "trustHostKey"; remember: boolean } | { kind: "secret"; value: string } | { kind: "responses"; values: string[] } | { kind: "cancel" };
+
+export type ApplyModeSpec = "now" | "apply" | "newSessions" | "reconnect" | "restart";
 
 export type AuthMethodSpec = "agent" | "publicKey" | "keyboardInteractive" | "password";
 
@@ -865,6 +891,26 @@ export type KeychainSpec = { kind: "unavailable"; reason: string } | { kind: "of
 { kind: "on"; presence: boolean };
 
 /**  A folder's entries and where it is, so the view can go up. */
+/**  A legacy webview key and the text it held. */
+export type LegacyEntryInput = {
+	key: string,
+	value: string,
+};
+
+export type LegacyKeptView = {
+	key: string,
+	why: string,
+};
+
+/**
+ *  What an import did: the keys the webview may delete, and the keys it
+ *  must keep, with why.
+ */
+export type LegacyReportView = {
+	delete: string[],
+	kept: LegacyKeptView[],
+};
+
 export type Listing = {
 	path: string,
 	parent: string | null,
@@ -1062,6 +1108,34 @@ export type SessionHandle = number;
  *  Settings as the view edits them. Every field is optional; a missing one
  *  inherits from the group.
  */
+export type SettingKindSpec = { type: "bool" } | { type: "int"; min: number; max: number } | { type: "choice"; options: string[] } | { type: "text"; max: number };
+
+export type SettingSourceSpec = "default" | "app" | "host" | "device";
+
+/**
+ *  A value on the wire. Whole numbers travel as JavaScript numbers, so they
+ *  stay within 2^53.
+ */
+export type SettingValueSpec = { bool: boolean } | { int: number } | { text: string };
+
+/**
+ *  One setting as Settings shows it: its definition, its value in the
+ *  scope asked for, and where that value comes from.
+ */
+export type SettingView = {
+	id: string,
+	group: string,
+	kind: SettingKindSpec,
+	apply: ApplyModeSpec,
+	/**  A host may override it. */
+	host: boolean,
+	/**  Kept on this device and never synced. */
+	device: boolean,
+	default: SettingValueSpec,
+	value: SettingValueSpec,
+	source: SettingSourceSpec,
+};
+
 export type SettingsSpec = {
 	user?: string | null,
 	port?: number | null,
