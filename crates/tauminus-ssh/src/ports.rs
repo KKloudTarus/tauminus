@@ -1,0 +1,546 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! This machine's ports, for the tunnels: which process holds a busy
+//! port, whether a port can be bound, and the plain connect a remote
+//! rule's probe makes (ADR 0010).
+//!
+//! The owner lookup runs once per conflict and only for a listener on
+//! this machine. It is bounded at [`LOOKUP_LIMIT`], and the name it finds
+//! is cleaned by the caller, since a process chooses it. A process of
+//! another user that the lookup cannot read is no owner: the answer is
+//! `None`, which the view shows as unknown.
+
+use std::time::Duration;
+
+use tauminus_app::ports::{BoxFuture, LocalPorts};
+use tauminus_domain::{BindAddress, Destination, ProcessName};
+
+use crate::tunnel::{bind_socket, no_ipv6};
+
+/// The longest an owner lookup may take.
+const LOOKUP_LIMIT: Duration = Duration::from_secs(2);
+/// The most output read from a lookup tool.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "only macOS runs lsof; its parser is tested everywhere"
+    )
+)]
+const OUTPUT_CAP: u64 = 64 * 1024;
+
+/// The real ports of this machine.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsPorts;
+
+impl LocalPorts for OsPorts {
+    fn owner(&self, port: u16) -> BoxFuture<'_, Option<ProcessName>> {
+        Box::pin(async move {
+            let lookup = tokio::time::timeout(LOOKUP_LIMIT, os::owner(port)).await;
+            lookup
+                .ok()
+                .flatten()
+                .and_then(|name| ProcessName::new(&name))
+        })
+    }
+
+    fn is_free(&self, address: BindAddress, port: u16) -> bool {
+        let mut addresses = address.local_addresses().into_iter();
+        let Some(first) = addresses.next() else {
+            return false;
+        };
+        // Bound and dropped at once, as the listener itself binds: the
+        // first address must work, the second only where IPv6 exists.
+        if bind_socket(std::net::SocketAddr::new(first, port)).is_err() {
+            return false;
+        }
+        addresses.all(
+            |ip| match bind_socket(std::net::SocketAddr::new(ip, port)) {
+                Ok(_) => true,
+                Err(error) => no_ipv6(&error),
+            },
+        )
+    }
+
+    fn connect<'a>(&'a self, to: &'a Destination) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            tokio::net::TcpStream::connect((to.host.as_str(), to.port()))
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod os {
+    use super::linux;
+
+    pub(super) async fn owner(port: u16) -> Option<String> {
+        tokio::task::spawn_blocking(move || {
+            linux::owner_in(
+                std::path::Path::new("/proc"),
+                port,
+                std::time::Instant::now() + super::LOOKUP_LIMIT,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod os {
+    pub(super) async fn owner(port: u16) -> Option<String> {
+        super::lsof::owner(port).await
+    }
+}
+
+#[cfg(windows)]
+mod os {
+    pub(super) async fn owner(port: u16) -> Option<String> {
+        tokio::task::spawn_blocking(move || super::windows::owner(port))
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+mod os {
+    pub(super) async fn owner(_port: u16) -> Option<String> {
+        None
+    }
+}
+
+/// Linux: the socket's inode from `/proc/net/tcp` and `/proc/net/tcp6`,
+/// matched against `/proc/<pid>/fd` of the processes this user may read,
+/// and the name from `/proc/<pid>/comm`. Cost: one pass over both tables
+/// (T lines) and one over the readable descriptors (F), once per conflict,
+/// O(T + F), cut off at the deadline.
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::collections::HashSet;
+    use std::io::BufRead;
+    use std::path::Path;
+    use std::time::Instant;
+
+    /// `st` of a socket in the LISTEN state in `/proc/net/tcp`.
+    const LISTEN: &str = "0A";
+
+    /// The name of the process listening on `port`, reading the process
+    /// table under `proc`. `None` when none is found before `deadline` or
+    /// none is readable.
+    pub(super) fn owner_in(proc: &Path, port: u16, deadline: Instant) -> Option<String> {
+        let inodes = listening_inodes(proc, port, deadline);
+        if inodes.is_empty() {
+            return None;
+        }
+        let entries = std::fs::read_dir(proc).ok()?;
+        for entry in entries.flatten() {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let name = entry.file_name();
+            let Some(pid) = name
+                .to_str()
+                .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            else {
+                continue;
+            };
+            // Another user's process: no permission, so no answer from it.
+            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+                continue;
+            };
+            let holds = fds.flatten().any(|fd| {
+                std::fs::read_link(fd.path())
+                    .ok()
+                    .and_then(|target| socket_inode(&target.to_string_lossy()))
+                    .is_some_and(|inode| inodes.contains(&inode))
+            });
+            if holds {
+                let comm = std::fs::read_to_string(proc.join(pid).join("comm")).ok()?;
+                return Some(comm.trim_end().to_owned());
+            }
+        }
+        None
+    }
+
+    /// The inodes of the sockets listening on `port`, IPv4 and IPv6.
+    fn listening_inodes(proc: &Path, port: u16, deadline: Instant) -> HashSet<u64> {
+        let mut inodes = HashSet::new();
+        for table in ["net/tcp", "net/tcp6"] {
+            let Ok(file) = std::fs::File::open(proc.join(table)) else {
+                continue;
+            };
+            for (n, line) in std::io::BufReader::new(file).lines().enumerate() {
+                let Ok(line) = line else { break };
+                if n % 1024 == 0 && Instant::now() >= deadline {
+                    break;
+                }
+                if let Some(inode) = listener_inode(&line, port) {
+                    inodes.insert(inode);
+                }
+            }
+        }
+        inodes
+    }
+
+    /// The inode in one line of `/proc/net/tcp` when it is a listener on
+    /// `port`. Fields: `sl local rem st tx:rx tr:tm retrnsmt uid timeout
+    /// inode ...`, with the local address as `HEXIP:HEXPORT`.
+    fn listener_inode(line: &str, port: u16) -> Option<u64> {
+        let mut fields = line.split_whitespace();
+        let local = fields.nth(1)?;
+        let state = fields.nth(1)?;
+        if state != LISTEN {
+            return None;
+        }
+        let (_, hex_port) = local.rsplit_once(':')?;
+        if u16::from_str_radix(hex_port, 16).ok()? != port {
+            return None;
+        }
+        // After `st`: tx:rx, tr:tm, retrnsmt, uid, timeout, then inode.
+        let inode: u64 = fields.nth(5)?.parse().ok()?;
+        (inode != 0).then_some(inode)
+    }
+
+    /// `socket:[123]` is inode 123.
+    fn socket_inode(link: &str) -> Option<u64> {
+        link.strip_prefix("socket:[")?
+            .strip_suffix(']')?
+            .parse()
+            .ok()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn later() -> Instant {
+            Instant::now() + std::time::Duration::from_secs(5)
+        }
+
+        #[test]
+        fn a_line_names_its_inode_only_for_a_listener_on_the_port() {
+            let listen = "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55501 1 0000000000000000 100 0 0 10 0";
+            assert_eq!(listener_inode(listen, 8080), Some(55501));
+            assert_eq!(listener_inode(listen, 8081), None);
+            let established = "   1: 0100007F:1F90 0100007F:D2C4 01 00000000:00000000 00:00000000 00000000  1000        0 55502 1 0000000000000000 20 4 30 10 -1";
+            assert_eq!(listener_inode(established, 8080), None);
+            let v6 = "   2: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55503 1 0000000000000000 100 0 0 10 0";
+            assert_eq!(listener_inode(v6, 8080), Some(55503));
+            assert_eq!(
+                listener_inode("  sl  local_address rem_address   st", 8080),
+                None
+            );
+            assert_eq!(listener_inode("", 8080), None);
+        }
+
+        #[test]
+        fn a_socket_link_names_its_inode() {
+            assert_eq!(socket_inode("socket:[42]"), Some(42));
+            assert_eq!(socket_inode("pipe:[42]"), None);
+            assert_eq!(socket_inode("/dev/null"), None);
+            assert_eq!(socket_inode("socket:[x]"), None);
+        }
+
+        /// A process table under a temporary folder: pid 100 holds the
+        /// listener, pid 200 an established socket on the same port, pid
+        /// 300 is not readable.
+        #[cfg(unix)]
+        #[test]
+        fn the_owner_is_read_from_a_process_table() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let root = std::env::temp_dir().join(format!(
+                "tauminus-proc-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(root.join("net")).unwrap();
+            std::fs::write(
+                root.join("net/tcp"),
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 7001 1 0 100 0 0 10 0\n   1: 0100007F:1F90 0100007F:D2C4 01 00000000:00000000 00:00000000 00000000  1000        0 7002 1 0 20 4 30 10 -1\n",
+            )
+            .unwrap();
+            std::fs::write(root.join("net/tcp6"), "  sl  local_address\n").unwrap();
+            for (pid, inode, name) in [(100, 7001, "node\n"), (200, 7002, "curl\n")] {
+                let fds = root.join(pid.to_string()).join("fd");
+                std::fs::create_dir_all(&fds).unwrap();
+                symlink(format!("socket:[{inode}]"), fds.join("3")).unwrap();
+                std::fs::write(root.join(pid.to_string()).join("comm"), name).unwrap();
+            }
+            let hidden = root.join("300/fd");
+            std::fs::create_dir_all(&hidden).unwrap();
+            std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+            std::fs::create_dir_all(root.join("self")).unwrap();
+
+            assert_eq!(owner_in(&root, 8080, later()), Some("node".to_owned()));
+            // Nothing listens on this port.
+            assert_eq!(owner_in(&root, 9090, later()), None);
+            // A deadline already past finds nothing, and does not hang.
+            assert_eq!(owner_in(&root, 8080, Instant::now()), None);
+
+            std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        /// The real `/proc`, against a listener this test opens: the owner
+        /// is this process.
+        #[test]
+        fn the_real_proc_names_this_process_for_a_listener_it_opened() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let found = owner_in(Path::new("/proc"), port, later());
+            let own = std::fs::read_to_string("/proc/self/comm").unwrap();
+            assert_eq!(found.as_deref(), Some(own.trim_end()));
+            // A port nobody holds has no owner.
+            drop(listener);
+            assert_eq!(owner_in(Path::new("/proc"), port, later()), None);
+        }
+
+        #[test]
+        fn an_ipv6_listener_is_found_too() {
+            let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+                return; // a machine without IPv6
+            };
+            let port = listener.local_addr().unwrap().port();
+            let own = std::fs::read_to_string("/proc/self/comm").unwrap();
+            assert_eq!(
+                owner_in(Path::new("/proc"), port, later()).as_deref(),
+                Some(own.trim_end())
+            );
+        }
+    }
+}
+
+/// macOS: `lsof -nP -iTCP:<port> -sTCP:LISTEN -Fpc`, run by argument
+/// vector with no shell, the port formatted from a `u16`. Output is read
+/// to [`OUTPUT_CAP`] and the child is killed when the lookup is dropped.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "only macOS runs lsof; its parser is tested everywhere"
+    )
+)]
+mod lsof {
+    #[cfg(target_os = "macos")]
+    pub(super) async fn owner(port: u16) -> Option<String> {
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt as _;
+        let mut child = tokio::process::Command::new("lsof")
+            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut out = Vec::new();
+        child
+            .stdout
+            .take()?
+            .take(super::OUTPUT_CAP)
+            .read_to_end(&mut out)
+            .await
+            .ok()?;
+        let _ = child.kill().await;
+        parse(&String::from_utf8_lossy(&out))
+    }
+
+    /// The command name of the first process in `-Fpc` output: lines of
+    /// `p<pid>` each followed by `c<command>`.
+    pub(super) fn parse(output: &str) -> Option<String> {
+        let mut in_process = false;
+        for line in output.lines() {
+            if line.starts_with('p') {
+                in_process = true;
+            } else if in_process && let Some(command) = line.strip_prefix('c') {
+                return Some(command.to_owned());
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::parse;
+
+        #[test]
+        fn the_first_process_command_is_taken() {
+            assert_eq!(
+                parse("p4242\ncnode\np99\ncother\n").as_deref(),
+                Some("node")
+            );
+            assert_eq!(parse("p1\n").as_deref(), None);
+            assert_eq!(parse("").as_deref(), None);
+            // A command line before any process line is not a process.
+            assert_eq!(parse("cstray\np7\ncreal\n").as_deref(), Some("real"));
+        }
+    }
+}
+
+/// Windows: `GetExtendedTcpTable` with the listener owner-pid class, IPv4
+/// then IPv6, and the image name by `QueryFullProcessImageNameW`. The
+/// table is read once per conflict, O(L) for L listeners.
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "the IP Helper API is a C interface")]
+mod windows {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    /// The table's rows as raw bytes: the call is made twice, the first to
+    /// learn the size.
+    fn table(family: u32) -> Option<Vec<u8>> {
+        let mut size = 0_u32;
+        // SAFETY: a null table with a size of 0 asks only for the size.
+        let first = unsafe {
+            GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &raw mut size,
+                0,
+                family,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR {
+            return None;
+        }
+        // The size may grow between the calls; try a few times.
+        for _ in 0..3 {
+            let mut bytes = vec![0_u8; usize::try_from(size).ok()?];
+            // SAFETY: `bytes` is `size` bytes long, as the call is told.
+            let status = unsafe {
+                GetExtendedTcpTable(
+                    bytes.as_mut_ptr().cast(),
+                    &raw mut size,
+                    0,
+                    family,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            if status == NO_ERROR {
+                return Some(bytes);
+            }
+            if status != ERROR_INSUFFICIENT_BUFFER {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// A port is stored in network byte order in the low 16 bits.
+    fn port_of(raw: u32) -> u16 {
+        u16::from_be((raw & 0xffff) as u16)
+    }
+
+    fn pid_of(port: u16) -> Option<u32> {
+        if let Some(bytes) = table(u32::from(AF_INET)) {
+            // SAFETY: the buffer holds a MIB_TCPTABLE_OWNER_PID the call
+            // filled; `dwNumEntries` rows follow its header, within `bytes`.
+            let rows = unsafe {
+                let header = bytes.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+                std::slice::from_raw_parts(
+                    (&raw const (*header).table).cast::<MIB_TCPROW_OWNER_PID>(),
+                    (*header).dwNumEntries as usize,
+                )
+            };
+            if let Some(row) = rows.iter().find(|r| port_of(r.dwLocalPort) == port) {
+                return Some(row.dwOwningPid);
+            }
+        }
+        let bytes = table(u32::from(AF_INET6))?;
+        // SAFETY: as above, for the IPv6 table.
+        let rows = unsafe {
+            let header = bytes.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
+            std::slice::from_raw_parts(
+                (&raw const (*header).table).cast::<MIB_TCP6ROW_OWNER_PID>(),
+                (*header).dwNumEntries as usize,
+            )
+        };
+        rows.iter()
+            .find(|r| port_of(r.dwLocalPort) == port)
+            .map(|r| r.dwOwningPid)
+    }
+
+    /// The image file name of the process listening on `port`.
+    pub(super) fn owner(port: u16) -> Option<String> {
+        let pid = pid_of(port)?;
+        // SAFETY: a plain call with a pid; the handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            // A process of another user, or one that ended.
+            return None;
+        }
+        let mut buffer = vec![0_u16; 1024];
+        let mut length = u32::try_from(buffer.len()).ok()?;
+        // SAFETY: `buffer` holds `length` UTF-16 units, and the call sets
+        // `length` to the number it wrote.
+        let ok =
+            unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &raw mut length) };
+        // SAFETY: the handle came from OpenProcess and is closed once.
+        unsafe { CloseHandle(handle) };
+        if ok == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buffer[..usize::try_from(length).ok()?]);
+        path.rsplit(['\\', '/']).next().map(str::to_owned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_port_is_free_until_something_listens_on_it() {
+        let ports = OsPorts;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(!ports.is_free(BindAddress::Loopback, port));
+        drop(listener);
+        assert!(ports.is_free(BindAddress::Loopback, port));
+    }
+
+    #[tokio::test]
+    async fn the_owner_of_a_real_listener_is_this_process() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let owner = OsPorts.owner(port).await;
+        if cfg!(target_os = "linux") {
+            let own = std::fs::read_to_string("/proc/self/comm").unwrap();
+            assert_eq!(
+                owner.map(|n| n.as_str().to_owned()),
+                Some(own.trim_end().to_owned())
+            );
+        }
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn a_connect_reaches_a_listener_and_reports_a_refusal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let to =
+            Destination::new(tauminus_domain::HostName::parse("127.0.0.1").unwrap(), port).unwrap();
+        assert_eq!(OsPorts.connect(&to).await, Ok(()));
+        drop(listener);
+        let refused = OsPorts.connect(&to).await;
+        assert!(refused.is_err(), "{refused:?}");
+    }
+}
