@@ -27,14 +27,14 @@
 //! is never held across an `.await`, so a login, a probe or a port lookup
 //! never blocks `list` or `stop`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tauminus_domain::{
-    Bind, Forward, ForwardId, ForwardKind, ForwardRule, HostId, IdentityId, Label, PortConflict,
-    PortOwner, ServiceState, SshTarget, clean_text, suggest_port,
+    Bind, BindAddress, Forward, ForwardId, ForwardKind, ForwardRule, HostId, IdentityId, Label,
+    PortConflict, PortOwner, ServiceState, SshTarget, clean_text, suggest_port,
 };
 use thiserror::Error;
 use tokio::time::Instant;
@@ -112,11 +112,11 @@ impl fmt::Display for Failure {
     }
 }
 
-fn address_text(address: tauminus_domain::BindAddress) -> String {
+fn address_text(address: BindAddress) -> String {
     match address {
-        tauminus_domain::BindAddress::Loopback => "loopback".to_owned(),
-        tauminus_domain::BindAddress::Any => "every interface".to_owned(),
-        tauminus_domain::BindAddress::Ip(ip) => ip.to_string(),
+        BindAddress::Loopback => "loopback".to_owned(),
+        BindAddress::Any => "every interface".to_owned(),
+        BindAddress::Ip(ip) => ip.to_string(),
     }
 }
 
@@ -211,8 +211,6 @@ struct Running {
     generation: u64,
     service: ServiceState,
     /// A probe is in flight.
-    probing: bool,
-    last_probe: Option<Instant>,
     /// The attempt number of an Apply under way.
     applying: Option<u64>,
     /// Why the last Apply failed to start its new listener.
@@ -229,8 +227,6 @@ impl Running {
             identity: login.identity.clone(),
             generation,
             service: initial_service(&rule.forward),
-            probing: false,
-            last_probe: None,
             applying: None,
             apply_failure: None,
         }
@@ -246,6 +242,12 @@ struct Table {
     /// Bumped by each stop of a rule, and of a host. Absent is 0.
     rule_stops: HashMap<Key, u64>,
     host_stops: HashMap<HostId, u64>,
+    /// Rules with a probe in flight. Kept per rule, not per run, so an
+    /// Apply that replaces the run cannot start a second probe beside the
+    /// first.
+    probing: HashSet<Key>,
+    /// When each rule was last probed, for the 2 s floor.
+    last_probes: HashMap<Key, Instant>,
 }
 
 /// The host's stop count when a caller resolved it.
@@ -272,9 +274,9 @@ impl Table {
         self.next
     }
 
-    /// Ports of the rules running now, other than `except`, with who
-    /// holds each. O(n).
-    fn held(&self, except: &Key) -> HashMap<u16, (HostId, Label)> {
+    /// The listeners of the rules running now on this machine, other than
+    /// `except`, with who holds each. O(n).
+    fn held(&self, except: &Key) -> Vec<(Bind, HostId, Label)> {
         self.entries
             .iter()
             .filter(|(key, _)| *key != except)
@@ -284,7 +286,11 @@ impl Table {
                     if r.handle.status().ended.is_none()
                         && r.forward.kind() != ForwardKind::Remote =>
                 {
-                    Some((r.handle.port(), (host.clone(), r.label.clone())))
+                    let bind = Bind {
+                        address: r.forward.bind().address,
+                        port: r.handle.port(),
+                    };
+                    Some((bind, host.clone(), r.label.clone()))
                 }
                 _ => None,
             })
@@ -296,6 +302,9 @@ struct Shared {
     table: Mutex<Table>,
     ports: Arc<dyn LocalPorts>,
     clock: Arc<dyn Clock>,
+    /// Woken when a probe ends, for a run that had to wait for the probe
+    /// of the run before it.
+    idle: tokio::sync::Notify,
 }
 
 impl Shared {
@@ -316,6 +325,8 @@ impl Shared {
     ) -> Result<ServiceState, CheckError> {
         let job = {
             let mut table = self.lock();
+            let in_flight = table.probing.contains(key);
+            let last = table.last_probes.get(key).copied();
             let Some(Entry::Running(run)) = table.entries.get_mut(key) else {
                 return Err(CheckError::NotRunning);
             };
@@ -329,26 +340,23 @@ impl Shared {
                 return Ok(run.service.clone());
             };
             let now = Instant::now();
-            let too_soon = floor
-                && run
-                    .last_probe
-                    .is_some_and(|last| now.duration_since(last) < PROBE_FLOOR);
-            if run.probing || too_soon {
+            let too_soon = floor && last.is_some_and(|last| now.duration_since(last) < PROBE_FLOOR);
+            if in_flight || too_soon {
                 return Ok(run.service.clone());
             }
-            run.probing = true;
-            run.last_probe = Some(now);
-            Job {
+            let job = Job {
                 generation: run.generation,
                 kind: run.forward.kind(),
                 destination,
                 probe: run.handle.probe(),
-            }
+            };
+            table.probing.insert(key.clone());
+            table.last_probes.insert(key.clone(), now);
+            job
         };
         let _busy = Busy {
             shared: Arc::clone(self),
             key: key.clone(),
-            generation: job.generation,
         };
         let asked = tokio::time::timeout(PROBE_LIMIT, async {
             match job.kind {
@@ -393,16 +401,12 @@ struct Job {
 struct Busy {
     shared: Arc<Shared>,
     key: Key,
-    generation: u64,
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        if let Some(Entry::Running(run)) = self.shared.lock().entries.get_mut(&self.key)
-            && run.generation == self.generation
-        {
-            run.probing = false;
-        }
+        self.shared.lock().probing.remove(&self.key);
+        self.shared.idle.notify_waiters();
     }
 }
 
@@ -477,6 +481,7 @@ impl Forwards {
                 table: Mutex::default(),
                 ports,
                 clock,
+                idle: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -566,10 +571,12 @@ impl Forwards {
                 return Err(StartError::Stopped);
             }
             let attempt = table.number();
-            let new_port = rule.forward.bind().port;
-            // The new listener goes first only on another port. On the same
-            // port the old listener would still hold it, whatever the
-            // address, so that path lets go first.
+            let new_bind = rule.forward.bind();
+            // The new listener goes first when it can coexist with the old
+            // one: another port, or another specific address on the same
+            // port. When the two collide (the same bind, or a wildcard
+            // against an address on the same port) the old listener holds
+            // what the new one needs, so that path lets go first.
             let replace = match table.entries.get_mut(&key) {
                 Some(Entry::Starting { .. }) => return Err(StartError::Busy),
                 Some(Entry::Running(run)) if run.applying.is_some() => {
@@ -577,7 +584,8 @@ impl Forwards {
                 }
                 Some(Entry::Running(run))
                     if run.handle.status().ended.is_none()
-                        && run.forward.bind().port != new_port =>
+                        && run.forward.bind() != new_bind
+                        && !run.forward.bind().overlaps(new_bind) =>
                 {
                     run.applying = Some(attempt);
                     run.apply_failure = None;
@@ -706,10 +714,19 @@ impl Forwards {
         match error {
             // The holder of a remote rule's port is on the server, and port 0
             // takes whatever is free, so neither has a conflict to describe.
-            TunnelError::PortInUse { .. }
+            TunnelError::PortInUse { address, .. }
                 if forward.bind().port != 0 && forward.kind() != ForwardKind::Remote =>
             {
-                StartError::PortInUse(self.conflict(key, forward.bind()).await)
+                // The address that failed, as the adapter names it, decides
+                // which rule of this app is to blame.
+                let rule = forward.bind();
+                let failed = address
+                    .parse::<std::net::SocketAddr>()
+                    .map_or(rule, |at| Bind {
+                        address: BindAddress::Ip(at.ip()),
+                        port: at.port(),
+                    });
+                StartError::PortInUse(self.conflict(key, rule, failed).await)
             }
             TunnelError::BindPermission { address } => StartError::BindPermission(address),
             TunnelError::Denied(address) => StartError::ServerRefused(address),
@@ -721,9 +738,12 @@ impl Forwards {
     /// owner lookup, at most [`tauminus_domain::SUGGESTED_PORTS`] binds,
     /// and one pass over the table: no lookup repeats for a conflict, and
     /// none runs for a start that works.
-    async fn conflict(&self, key: &Key, bind: Bind) -> PortConflict {
+    async fn conflict(&self, key: &Key, bind: Bind, failed: Bind) -> PortConflict {
         let held = self.lock().held(key);
-        let owner = if let Some((host, label)) = held.get(&bind.port) {
+        // Only a rule whose listener overlaps the address that failed is
+        // named: one on another interface is not the cause.
+        let holder = held.iter().find(|(at, ..)| at.overlaps(failed));
+        let owner = if let Some((_, host, label)) = holder {
             PortOwner::Rule {
                 host: host.clone(),
                 label: label.clone(),
@@ -739,7 +759,8 @@ impl Forwards {
         let (address, busy) = (bind.address, bind.port);
         let suggestion = tokio::task::spawn_blocking(move || {
             suggest_port(busy, |port| {
-                !held.contains_key(&port) && ports.is_free(address, port)
+                let wanted = Bind { address, port };
+                !held.iter().any(|(at, ..)| at.overlaps(wanted)) && ports.is_free(address, port)
             })
         })
         .await
@@ -766,7 +787,11 @@ impl Forwards {
         // new one cannot bind, the old rule is listened for again.
         let mut previous = None;
         if let Launch::InPlace(old) = launch {
-            if old.handle.status().ended.is_none() {
+            // An identical bind that fails leaves the rule failed, with the
+            // cause. A different bind that collided with the old one has
+            // closed a tunnel for nothing, so the old rule is listened for
+            // again.
+            if old.handle.status().ended.is_none() && old.forward.bind() != rule.forward.bind() {
                 previous = Some(old.forward.clone());
             }
             old.handle.stop(RELEASE).await;
@@ -874,7 +899,24 @@ impl Forwards {
     fn probe_when_active(&self, key: Key, generation: u64) {
         let shared = Arc::clone(&self.shared);
         tokio::spawn(async move {
-            let _ = shared.probe(&key, Some(generation), false).await;
+            // A probe of a run that an Apply replaced may still be in
+            // flight: this run waits for it (one probe per rule), then asks.
+            loop {
+                let ended = shared.idle.notified();
+                tokio::pin!(ended);
+                ended.as_mut().enable();
+                let _ = shared.probe(&key, Some(generation), false).await;
+                let unchecked = matches!(
+                    shared.lock().entries.get(&key),
+                    Some(Entry::Running(run))
+                        if run.generation == generation
+                            && run.service == ServiceState::NotChecked
+                );
+                if !unchecked {
+                    return;
+                }
+                ended.await;
+            }
         });
     }
 

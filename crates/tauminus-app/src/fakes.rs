@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tauminus_domain::{
-    AuthOptions, BindAddress, Destination, Endpoint, Forward, HostId, HostName, ProcessName, Route,
-    SessionOptions, SshTarget, TerminalSize, UserName,
+    AuthOptions, Bind, BindAddress, Destination, Endpoint, Forward, HostId, HostName, ProcessName,
+    Route, SessionOptions, SshTarget, TerminalSize, UserName,
 };
 use tokio::sync::watch;
 
@@ -179,7 +179,7 @@ pub(crate) struct FakeConnection {
     /// connection were still held at that moment.
     pub(crate) starts: Mutex<Vec<(u16, usize)>>,
     /// Each listener's port, with the receiver that closes when it stops.
-    pub(crate) listening: Mutex<Vec<(u16, watch::Receiver<()>)>>,
+    pub(crate) listening: Mutex<Vec<(Bind, watch::Receiver<()>)>>,
 }
 
 /// SFTP whose transfers take `delay` each and remember what ran.
@@ -344,19 +344,20 @@ impl SshConnection for FakeConnection {
                 Some(Fault::Denied) => return Err(TunnelError::Denied("localhost:9000".into())),
                 None => {}
             }
-            // A listener of this connection that is still held keeps its port,
-            // whatever the address, as a real one does.
-            let held_here = forward.bind().port != 0
-                && self
-                    .listening
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(p, stop)| *p == forward.bind().port && stop.has_changed().is_ok());
-            if held_here || self.busy.lock().unwrap().contains(&forward.bind().port) {
+            // A listener of this connection that is still held keeps what it
+            // binds: another listener collides when the addresses overlap.
+            let wanted = forward.bind();
+            let held_here = self
+                .listening
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(bind, stop)| bind.overlaps(wanted) && stop.has_changed().is_ok());
+            let first = wanted.address.local_addresses()[0];
+            if held_here || self.busy.lock().unwrap().contains(&wanted.port) {
                 return Err(TunnelError::PortInUse {
-                    address: "127.0.0.1".into(),
-                    port: forward.bind().port,
+                    address: std::net::SocketAddr::new(first, wanted.port).to_string(),
+                    port: wanted.port,
                 });
             }
             let port = match forward.bind().port {
@@ -371,7 +372,13 @@ impl SshConnection for FakeConnection {
             let status_tx = Arc::new(status_tx);
             self.forwards.lock().unwrap().push(Arc::clone(&status_tx));
             let (stop, stopped) = watch::channel(());
-            self.listening.lock().unwrap().push((port, stopped.clone()));
+            self.listening.lock().unwrap().push((
+                Bind {
+                    port,
+                    ..forward.bind()
+                },
+                stopped.clone(),
+            ));
             self.stops.lock().unwrap().push(stopped);
             let (_, finished) = watch::channel(());
             let service = Arc::clone(&self.service);

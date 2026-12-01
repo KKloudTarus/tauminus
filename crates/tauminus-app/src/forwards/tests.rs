@@ -1116,3 +1116,114 @@ async fn text_from_the_network_is_shown_without_invisible_characters() {
         Failure::Other("link lost".into())
     );
 }
+
+#[tokio::test]
+async fn apply_keeps_the_old_listener_when_the_new_address_can_coexist() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    let old = local_on("web", BindAddress::Loopback, 8080);
+    go(&rig, &db, &old).await.unwrap();
+    let other = local_on("web", BindAddress::Ip("127.0.0.2".parse().unwrap()), 8080);
+    // 127.0.0.2 can listen beside 127.0.0.1 on one port, so the new
+    // listener goes first, and a failed bind leaves the original running.
+    *rig.connector.fault_once.lock().unwrap() = Some(Fault::Permission);
+    let error = apply(&rig, &db, &other).await.unwrap_err();
+    assert!(matches!(error, StartError::BindPermission(_)), "{error}");
+    let shown = state(&rig, "web");
+    assert_eq!((shown.phase, shown.port), (Phase::Active, Some(8080)));
+    assert_eq!(shown.running, Some(old.forward.clone()));
+    assert_eq!(shown.status.ended, None);
+    assert!(matches!(shown.failure, Some(Failure::BindPermission(_))));
+    let connection = first_connection(&rig);
+    assert_eq!(
+        connection.live_forwards(),
+        1,
+        "the original was not stopped"
+    );
+    assert_eq!(*connection.starts.lock().unwrap(), [(8080, 0)]);
+    // Without the fault the replacement is up before the old one stops.
+    assert_eq!(apply(&rig, &db, &other).await.unwrap(), 8080);
+    assert_eq!(*connection.starts.lock().unwrap(), [(8080, 0), (8080, 1)]);
+    assert_eq!(connection.live_forwards(), 1);
+    assert_eq!(state(&rig, "web").running, Some(other.forward.clone()));
+    // A wildcard collides with the specific address, so it lets go first.
+    let wide = local_on("web", BindAddress::Any, 8080);
+    assert_eq!(apply(&rig, &db, &wide).await.unwrap(), 8080);
+    assert_eq!(connection.starts.lock().unwrap()[2], (8080, 0));
+}
+
+#[tokio::test]
+async fn an_identical_bind_that_cannot_listen_again_leaves_the_rule_failed() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    let rule = local("web", 8080);
+    go(&rig, &db, &rule).await.unwrap();
+    rig.connector.busy.lock().unwrap().insert(8080);
+    let error = apply(&rig, &db, &rule).await.unwrap_err();
+    assert!(matches!(error, StartError::PortInUse(_)), "{error}");
+    // As ADR 0010 says: stopped, then Failed with the cause.
+    let shown = state(&rig, "web");
+    assert_eq!(shown.phase, Phase::Failed);
+    assert!(matches!(shown.failure, Some(Failure::PortInUse(_))));
+}
+
+#[tokio::test]
+async fn a_conflict_names_a_rule_only_when_its_listener_overlaps_the_failed_address() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    let on = |id: &str, ip: &str, port| local_on(id, BindAddress::Ip(ip.parse().unwrap()), port);
+    // A rule on 127.0.0.2 does not hold 127.0.0.1:8080.
+    go(&rig, &db, &on("a", "127.0.0.2", 8080)).await.unwrap();
+    go(&rig, &db, &on("c", "127.0.0.2", 8081)).await.unwrap();
+    rig.connector.busy.lock().unwrap().insert(8080);
+    rig.ports
+        .owners
+        .lock()
+        .unwrap()
+        .insert(8080, "nginx".into());
+    let Err(StartError::PortInUse(conflict)) = go(&rig, &db, &local("b", 8080)).await else {
+        panic!("expected PortInUse");
+    };
+    assert_eq!(
+        conflict.owner,
+        PortOwner::Process(ProcessName::new("nginx").unwrap())
+    );
+    // 8081 is free on loopback, though another interface uses it.
+    assert_eq!(conflict.suggestion, Some(8081));
+    // A rule on every interface does hold it, and its port is skipped.
+    go(&rig, &db, &local_on("d", BindAddress::Any, 7000))
+        .await
+        .unwrap();
+    go(&rig, &db, &local_on("e", BindAddress::Any, 7001))
+        .await
+        .unwrap();
+    rig.connector.busy.lock().unwrap().insert(7000);
+    let Err(StartError::PortInUse(conflict)) = go(&rig, &db, &local("f", 7000)).await else {
+        panic!("expected PortInUse");
+    };
+    assert!(matches!(&conflict.owner, PortOwner::Rule { label, .. } if label.as_str() == "d"));
+    assert_eq!(conflict.suggestion, Some(7002));
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_probe_runs_per_rule_across_an_apply() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    *rig.connector.service.delay.lock().unwrap() = Duration::from_secs(3);
+    go(&rig, &db, &local("web", 8080)).await.unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(asked(&rig), 1, "the first probe is open");
+    // Apply moves the rule to another port while that probe is held open.
+    *rig.connector.service.delay.lock().unwrap() = Duration::ZERO;
+    assert_eq!(apply(&rig, &db, &local("web", 9090)).await.unwrap(), 9090);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(asked(&rig), 1, "no second probe beside the first");
+    assert_eq!(state(&rig, "web").service, ServiceState::NotChecked);
+    // When the first ends, the new run is probed once, and its answer shows.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(asked(&rig), 2);
+    assert!(matches!(
+        state(&rig, "web").service,
+        ServiceState::Answering { .. }
+    ));
+}

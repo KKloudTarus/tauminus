@@ -100,6 +100,25 @@ impl BindAddress {
         }
     }
 
+    /// Whether a listener bound here and one bound at `other` on the same
+    /// port would collide. Equal addresses do, and so does a wildcard
+    /// against any address of its family: `0.0.0.0` covers every IPv4
+    /// address and `::` every IPv6 one. This build's listeners set
+    /// `IPV6_V6ONLY`, so its own `::` does not reach IPv4; another process's
+    /// dual-stack `::` may, which only the OS can tell. Two specific
+    /// loopback addresses such as 127.0.0.1 and 127.0.0.2 do not collide.
+    /// O(1).
+    pub fn overlaps(self, other: Self) -> bool {
+        let covers = |a: IpAddr, b: IpAddr| {
+            a == b
+                || (a.is_unspecified() && a.is_ipv4() == b.is_ipv4())
+                || (b.is_unspecified() && a.is_ipv4() == b.is_ipv4())
+        };
+        let ours = self.local_addresses();
+        let theirs = other.local_addresses();
+        ours.iter().any(|a| theirs.iter().any(|b| covers(*a, *b)))
+    }
+
     /// The addresses a local listener binds, first one required. Loopback
     /// also tries `::1`, which a machine without IPv6 lacks.
     pub fn local_addresses(self) -> Vec<IpAddr> {
@@ -123,6 +142,15 @@ impl BindAddress {
 pub struct Bind {
     pub address: BindAddress,
     pub port: u16,
+}
+
+impl Bind {
+    /// Whether the two listeners would collide: the same real port and
+    /// addresses that [`BindAddress::overlaps`]. Port 0 asks the OS for a
+    /// free port, so it never collides. O(1).
+    pub fn overlaps(self, other: Self) -> bool {
+        self.port != 0 && self.port == other.port && self.address.overlaps(other.address)
+    }
 }
 
 /// Where forwarded connections go.
@@ -385,6 +413,27 @@ mod tests {
         assert!(!BindAddress::Ip(mapped_lan).is_loopback());
         assert!(!BindAddress::Any.is_loopback());
         assert!(!BindAddress::Ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2))).is_loopback());
+    }
+
+    #[test]
+    fn binds_collide_only_on_the_same_port_and_overlapping_addresses() {
+        let at = |address, port| Bind { address, port };
+        let ip = |text: &str| BindAddress::Ip(text.parse().unwrap());
+        let loopback = BindAddress::Loopback;
+        assert!(at(loopback, 80).overlaps(at(loopback, 80)));
+        assert!(at(loopback, 80).overlaps(at(ip("127.0.0.1"), 80)));
+        assert!(!at(loopback, 80).overlaps(at(loopback, 81)));
+        // Two specific loopback addresses coexist on one port.
+        assert!(!at(ip("127.0.0.1"), 80).overlaps(at(ip("127.0.0.2"), 80)));
+        assert!(!at(loopback, 80).overlaps(at(ip("127.0.0.2"), 80)));
+        // A wildcard covers the specific addresses of its family.
+        assert!(at(BindAddress::Any, 80).overlaps(at(ip("127.0.0.2"), 80)));
+        assert!(at(ip("10.0.0.5"), 80).overlaps(at(BindAddress::Any, 80)));
+        assert!(at(ip("0.0.0.0"), 80).overlaps(at(ip("192.168.1.2"), 80)));
+        assert!(at(ip("::"), 80).overlaps(at(ip("::1"), 80)));
+        assert!(!at(ip("::"), 80).overlaps(at(ip("10.0.0.5"), 80)));
+        // Port 0 takes a free port, so it collides with nothing.
+        assert!(!at(loopback, 0).overlaps(at(loopback, 0)));
     }
 
     #[test]
