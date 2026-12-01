@@ -122,7 +122,7 @@ Examples were run on tmux 3.4 with an isolated socket.
 | Attach, path A | `-u -C attach-session -t '$3'` on an exec channel with no PTY | control stream |
 | Attach, path B | `-u attach-session -t '$3'` in a PTY | tmux's own screen |
 | Rename | `rename-session -t '$3' NAME` | none |
-| End | `kill-session -t '$3'` | none |
+| End | `if-shell -F -t '$3' '#{&&:#{==:#{pid},PID},#{==:#{session_created},CREATED}}' "kill-session -t '$3'" "display-message -p MISMATCH"`, with the stored pid and creation time | `MISMATCH` or nothing |
 | Detach, path A | `detach-client` over the control channel, then close it | none |
 | Detach, path B | close the PTY channel | none |
 
@@ -215,7 +215,7 @@ persistent tab, in layout order:
    the tab Cached with the cause and a **Retry** action.
 
 No step runs `new-session -A`, and a reconnect and a restore run no create
-command. A test with a `HostExec` fake fails when either issues `new-session`
+command. Herdr tabs skip these steps and wait for the user (see "Start safety"). A test with a `HostExec` fake fails when either issues `new-session`
 (M4-04 acceptance). Attaching a key whose tab is already open selects that tab
 and opens no second client.
 
@@ -233,15 +233,74 @@ buttons says the session keeps running on the host.
   ([ADR 0042](0042-device-state.md)).
 - **End process**: needs a live link, so it is disabled with the reason on any
   other link state. The app runs a fresh scan of that session, shows how many
-  windows it holds and how many other clients are attached, then verifies the
-  key and runs `kill-session -t '$N'` (Herdr: `hc kill tN`). A host with the
+  windows it holds and how many other clients are attached. It then runs the
+  bound End command below (Herdr: `hc kill tN`, see its limit). A host with the
   `prod` tag asks for the host name first, as for any large-impact command
   (spec 25 rule 4, [ADR 0006](0006-prod-guard.md)). The record is removed after a
   scan confirms the session is gone.
 
+### End is bound to the verified server
+
+A separate verify and `kill-session -t '$N'` leaves a gap. If the tmux server
+restarts in it and the new server holds a session with the same `$N`, the kill
+ends a stranger's session. The End command therefore carries the verified
+instance and witness into the same tmux invocation, and the server that
+executes the kill evaluates them:
+
+```
+tmux if-shell -F -t '$1' '#{&&:#{==:#{pid},3757355},#{==:#{session_created},1796126768}}' "kill-session -t '$1'" "display-message -p MISMATCH"
+```
+
+The argv after `tmux` is `if-shell`, `-F`, `-t`, `$1`, the format, the then
+command and the else command, as separate elements. The pid and the creation
+time are the stored digits, checked to be digits before the argv is built. The
+format runs inside the server that holds the session, so it cannot be answered
+by another server. A server restart between the scan and this call leaves a
+different `#{pid}`, and nothing is killed.
+
+Tested on tmux 3.4 with an isolated socket and three sessions (`$0`, `$1`,
+`$2`, one pid, one creation second):
+
+| Case | Result | Sessions left |
+|---|---|---|
+| Wrong pid | prints `MISMATCH`, exit 0 | `$0 $2 $1`, none killed |
+| Wrong creation time | prints `MISMATCH`, exit 0 | none killed |
+| Id that does not exist (`$9`) | prints `MISMATCH`, exit 0 | none killed |
+| Pid and creation time match | no output, exit 0 | `$1` gone |
+| Same command again | prints `MISMATCH`, exit 0 | unchanged |
+| No server running | `no server running on <socket>`, exit 1 | none |
+| The old key against a new server whose `$2` exists (new pid 3758450, old 3757355) | prints `MISMATCH`, exit 0 | all three kept |
+| Match on the last session | no output, exit 0, the server exits | none, `no server running` after |
+
+The app reads the result as follows and accepts nothing else:
+
+- Output `MISMATCH` and exit 0: nothing was killed. The tab shows "This session
+  changed on <host> since it was checked. Nothing was ended." with **Rescan**.
+- No output and exit 0: the kill ran. The record stays until a scan confirms the
+  key is gone.
+- Exit 1 with `no server running`: the session is gone, nothing was killed by
+  this call.
+- Any other output, any other exit code, or a link that dropped: ambiguous. The
+  call is not repeated. The tab shows "End requested at HH:MM, not confirmed"
+  (next section).
+
+The creation time is a second-resolution witness and sessions made together share
+it, as the test shows. It does not tell sessions of one server apart. The server
+pid does that job against a restart, and the id does it inside one server, where
+ids are never reused.
+
+**Herdr has no equivalent.** `hc kill tN` takes no condition on the core id or the
+creation time. The address is "this terminal forever on this core", so a stranger
+can answer to `tN` only after the core's state was wiped and a new core numbered a
+terminal the same way inside the gap. The adapter runs the check
+(`hc get tN --json`, core id and `created_ms`) and the kill back to back, and
+reports the residual in the End dialog's log. A conditional kill needs an
+upstream flag or the protocol client of the Herdr open items. Until then the
+risk stays, small and stated.
+
 ### Interrupted End
 
-`kill-session` is one command, and tmux either runs it or does not. If the link
+The bound command is one invocation, and tmux either runs it or does not. If the link
 drops after the app sent it, the outcome is unknown and the tab says "End
 requested at HH:MM, not confirmed". The session record keeps an `end_requested`
 time. After the next Connected scan:
@@ -249,8 +308,8 @@ time. After the next Connected scan:
 - The key is absent: the session ended, the tab shows "Session ended on host".
 - The key is present and the witness matches: the session is still running, and
   the tab offers **End process** again. Nothing re-sends the command by itself
-  (spec 25 rule 7). A repeat is safe because a second `kill-session` on a gone
-  id fails with `can't find session` and changes nothing.
+  (spec 25 rule 7). A repeat uses the same bound command, so a changed server
+  prints `MISMATCH` and kills nothing.
 - The instance changed: the session is gone with the old server (below).
 
 Herdr's `hc kill` hangs up, terminates, then kills, and returns the observed
@@ -321,28 +380,67 @@ shows no kind when no source gives one.
 - **Supported range.** Protocol generation 1 (`hello.generation`) and version
   0.1.22 or later. An older or newer generation reads Needs update with the
   version. The range changes by amending this ADR after a new check.
-- **Start safety.** On Unix, `hc ls`, `hc get`, `hc events`, `hc attach` and
-  `hc server status` start a stopped core: `connect_or_start` in
-  `crates/herdr-core/src/client.rs` and `status_may_start_core()` returning true
-  in `platform/unix.rs`. On Windows, `server status` does not start a core and other commands may refuse
-  to start one (`may_autostart`); Windows hosts are unverified. A start
-  resumes kept terminals as fresh shells. No read-only flag was found. So:
-  - Preflight, a reconnect, a wake and a restore run no `hc` client command
-    except `herdr-core --version`, which prints and exits before it connects.
-    They check for a core socket with `test -S` on the documented paths
-    (`$XDG_RUNTIME_DIR/herdr-core/default.sock`, then
-    `/run/user/<uid>/herdr-core/default.sock`, then the session's state
-    directory, whose exact socket path was not verified, so it is not probed).
-    On macOS no runtime directory exists, so the probe finds nothing and the
-    wording below applies.
-  - A socket found lets restore verify a key with `hc get tN --json`. A stale
-    socket after a core crash would still start a core in that call, and this is
-    the one residual start. No socket reads "No Herdr core found at the default
-    paths", never "stopped", because a config or `HC_SOCKET` override moves the
-    socket and the probe cannot read it.
-  - **Rescan** and **Start core** are user actions. The Rescan dialog says that
-    the Herdr command starts the core when it is stopped. **Start core** runs
-    `hc server start`.
+- **Start safety.** On Unix, `hc ls`, `hc get`, `hc events`, `hc attach`,
+  `hc connect` and `hc server status` start a stopped core. Evidence at herdr-core
+  `9b1208b` (`crates/herdr-core/src`): `call()` and `follow_events()` in
+  `cli.rs` use `client::connect_or_start`; `attach.rs:196` uses it; `hc connect`
+  goes through `platform::connect_for_app` (`platform/mod.rs:247`), which calls
+  it on Linux and goes through `macos_session::connect` on macOS;
+  `cli.rs:573` skips the start for `server status` only when
+  `platform::status_may_start_core()` is false, and `platform/unix.rs:73` returns
+  true. A start resumes kept terminals as fresh shells.
+  - **No non-starting liveness operation exists in `hc` on Unix.** The commands
+    that use `client::connect_existing` (no start) are `hc server stop`,
+    `hc server restart` and `hc update`, and each of them changes the core. On
+    Windows `server status` does not start a core (`platform/windows.rs:266`),
+    but Windows hosts are unverified and the adapter does not use it.
+  - **A socket path check is not a liveness check.** A stale socket file after a
+    core crash passes `test -S`, and the next `hc` call then fails to connect and
+    starts a core. The adapter runs no `test -S` probe for this purpose.
+  - A raw connect to the socket followed by the documented `hello` request is a
+    candidate. `platform::connect` is a plain `Stream::connect`
+    (`platform/unix.rs:65`) and the protocol is "one message per line"
+    (`schema/README.md`), so a client that only connects cannot spawn a core.
+    It has not been run, it needs the socket path (a config or `HC_SOCKET`
+    override moves it), and it needs `direct-streamlocal` on the host's sshd. It
+    is not used here. A recorded run in `M4-05` can adopt it by amending this ADR.
+  - **Restore runs no `hc` command that can start a core.** A Herdr tab restores
+    as "Waiting for you" with **Rescan** and **Start core**, on launch, on a
+    reconnect and on a wake. Preflight and the inventory refresh run only
+    `herdr-core --version`, which prints and exits before it connects. The
+    runtime axis for Herdr reads Unknown until a user action answers.
+  - **Rescan** and **Start core** are user actions. The Rescan dialog says the
+    Herdr command starts the core when it is stopped, before it runs
+    `hc ls --json`. **Start core** runs `hc server start`. The tabs waiting for
+    Herdr verify their keys from that one answer (core id, address, `state`,
+    `created_ms`), with no further `hc` call per tab.
+  - **Attach after Rescan.** The user's click on a verified tab runs
+    `hc attach tN` in a PTY. The call can start a core if the core exited after
+    the Rescan, and no hc option prevents that. The adapter reports the step
+    that failed and never reports success it did not see:
+    1. Rescan answered (core id, `state: live`, `created_ms`).
+    2. The PTY opened. `hc attach` of an address that no longer exists exits
+       with an error, and the tab says "Attach failed at step 2: <hc message>".
+    3. A check on a second channel, `hc server status --json`, compares the core
+       id and the `uptime_ms` with the time since the Rescan. An uptime shorter
+       than that time means a core started after the Rescan. The PTY closes and
+       the tab says "The Herdr core on <host> restarted at HH:MM while attaching.
+       Nothing is attached." A changed core id says the core was reset.
+    The start that the call itself caused cannot be undone, and the message says
+    one may have happened. The only way to remove it is an upstream read-only
+    attach or the protocol client above.
+  - Tests, with a Herdr fake behind `HostExec` that counts core starts and keeps
+    a stale socket file:
+    - **Stale socket.** A restore with the socket file present and no core runs
+      only `herdr-core --version`. The fake reports zero starts, and the tab is
+      "Waiting for you". Rescan then shows the dialog first, runs `hc ls --json`
+      once after the click, and the fake reports one start attributed to it.
+    - **Core exits between Rescan and attach.** The fake exits the core after the
+      Rescan. The user attaches. The test asserts the tab is not attached, the
+      message names step 2 or step 3 according to the fake's answer, the fake
+      reports exactly one start and none from restore, a reconnect or a wake.
+    - **Restore never starts.** Launch, a reconnect and a wake with Herdr tabs and
+      a dead core run no argv other than `herdr-core --version`.
 - **Install and update stay disabled on every OS family.** ADR 0043 allows only
   the package manager of the OS family and refuses `curl | sh` and manual or
   unowned binaries. The only documented herdr-core source is the project's
@@ -368,14 +466,18 @@ shows no kind when no source gives one.
    `--json`"), not run. The same holds for the `hc <semver>` text of
    `hc --version`, inferred from the CLI's clap name. Blocks the parser fixtures
    and the binary check of M4-05, which record real output from a core first.
-4. **A space's name and folder, and the output of `herdr-app ls`.** Not in the
+4. **A non-starting liveness check for herdr-core.** None exists in `hc` on Unix.
+   A raw socket connect with `hello` is a candidate that was not run. Blocks
+   Herdr restore without a user click, and an attach that cannot start a core.
+   Settled by a recorded run in `M4-05` or an upstream flag.
+5. **A space's name and folder, and the output of `herdr-app ls`.** Not in the
    core's API. `herdr-app ls` inspects an open window. Blocks naming a Herdr
    project after its space, and the origin tooltip's space name (M4-05).
-5. **Versions before 0.1.22, and Windows hosts.** Not read or run. Blocks support
+6. **Versions before 0.1.22, and Windows hosts.** Not read or run. Blocks support
    claims outside the range above.
-6. **Whether tmux forwards OSC 7501 in a redraw** (path B). Blocks the claim
+7. **Whether tmux forwards OSC 7501 in a redraw** (path B). Blocks the claim
    "hooks only" on path B from assumption to fact. `M5-01`.
-7. **tmux below 3.4.** The inventory formats were run on 3.4 only. Blocks the
+8. **tmux below 3.4.** The inventory formats were run on 3.4 only. Blocks the
    claim that path B and the inventory work on 3.0 and 3.1, which are outside
    the supported range for control mode already.
 
@@ -437,7 +539,9 @@ shows only with data that confirms it.
 | Host character set is not UTF-8 | Path B, with no `-u`. | none |
 | Herdr core id changed (state wiped) | Key mismatch, as for a tmux restart. | "The Herdr core on <host> was reset. This session is gone." |
 | Herdr terminal finished (`state: finished`) | The key matches, the terminal is not live. No attach. | "Finished, exit <code>, <reason>." with **New session** |
-| Herdr core stopped or not found | See "Start safety". | "No Herdr core found at the default paths." with **Rescan** and **Start core** |
+| Herdr tab on launch, reconnect or wake | No `hc` command runs. | "Waiting for you. Rescan or start the Herdr core on <host>." with **Rescan** and **Start core** |
+| Herdr core exits between Rescan and attach | See "Start safety", attach after Rescan. | "Attach failed at step <n>: <cause>", or "The Herdr core on <host> restarted at HH:MM while attaching. Nothing is attached." |
+| End finds another session or server (tmux) | The bound command kills nothing. | "This session changed on <host> since it was checked. Nothing was ended." |
 
 ### Bounds
 
@@ -445,7 +549,7 @@ shows only with data that confirms it.
 |---|---|
 | Inventory output | 20 000 lines and 8 MiB per scan, whole scan fails above either |
 | Inventory deadline | 15 s, the `HostExec` default |
-| Verify and End deadline | 15 s |
+| Verify and End deadline | 15 s, the End command is one invocation |
 | Control client unanswered commands | 65 536 |
 | Pane queue | pause at 1 MiB, resume below 256 KiB |
 | Control line, reply | 1 MiB per line, 20 000 lines and 8 MiB per reply |
@@ -470,8 +574,11 @@ shows only with data that confirms it.
   window.
 - **Link herdr-core as a library.** The crate is unpublished, and the version
   that matters is the one on the host.
-- **Run `hc ls` in preflight.** On Unix it starts a stopped core, which breaks
-  spec 25 rule 7 and 4.6-R9.
+- **Run `hc ls`, or `hc get` after a `test -S` check, on restore.** On Unix both
+  start a stopped core, and a stale socket passes the check. That breaks spec 25
+  rule 7 and 4.6-R9.
+- **Verify, then `kill-session -t '$N'` as two calls.** A server restart in the
+  gap can hand the id to another session.
 - **Convert `tmux = NAME` into a default runtime during migration.** The setting
   lives on the host and changes only while connected.
 - **Install Herdr Core with the project's installer script.** ADR 0043 refuses
