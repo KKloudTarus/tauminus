@@ -18,6 +18,7 @@ pub mod interchange;
 mod keychain;
 mod recordings;
 mod sealed_stream;
+mod settings;
 mod snippets;
 pub mod state;
 mod triggers;
@@ -28,6 +29,7 @@ mod vault_backend;
 pub use history_backend::FileHistoryBackend;
 pub use keychain::OsKeychain;
 pub use recordings::FileRecordingStore;
+pub use settings::JsonSettingsStore;
 pub use vault_backend::{FileVaultBackend, KeyStore};
 
 use std::hash::{DefaultHasher, Hash, Hasher};
