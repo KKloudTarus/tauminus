@@ -109,6 +109,11 @@ rewrite, so an older device never erases a value that a newer one saved.
   remain, and never creates a fresh `state.db` while the record exists. If a
   rename fails, the store stays closed and reports the error. A fresh database
   therefore never sits beside a half-moved old one, and nothing is deleted.
+- When a quarantine finishes, whether in the same start or by resuming an
+  interrupted one, the user is told once. The notice says the workspace could
+  not be read, that a fresh one was created, and where the preserved files are
+  (the folder and the `state.db.broken-<time>` names). It is shown at the next
+  window and not again after the user dismisses it.
 - A JSON document that does not parse, or has a newer version, is reported and
   never overwritten ([ADR 0005](0005-saved-hosts.md)).
 
@@ -146,19 +151,25 @@ marks.
 
 - The first start of the new build reads the old `tauminus.workspaces` key once
   and imports it into `state.db` in one transaction. The same transaction writes
-  an import marker (the id of the import and the time). The key is deleted only
-  after that transaction commits and the rows read back. A workspace that fails
+  an import marker: the id of the import, the time, and a digest of the exact
+  payload that was read. The key is deleted only after that transaction commits
+  and the rows read back. A workspace that fails
   validation is skipped and reported. If valid legacy data does not fit a bound
   (the old format allows 50 workspaces of 41 one-pane tabs, 2 050 tabs, over the
   cap of 2 000), nothing is imported, the key stays, and the UI reports the
   error and what to remove. Data is never dropped silently.
 - The import is safe to repeat. If the app stops after the commit and before the
-  key is deleted, the next start finds the marker, skips the import, and only
-  deletes the key. It adds no rows and never overwrites what the user changed
-  since. A start with the key and no marker imports. A start with the marker and
-  no key does nothing.
+  key is deleted, the next start finds the marker and compares the key's current
+  value with the digest. A value that matches is the payload that was imported,
+  so the start deletes the key and adds no rows. A value that differs was written
+  later (for example after a downgrade and a save in the old build). It is never
+  deleted without being read: the key stays, the start skips the import, and the
+  UI reports that the old workspace data changed after the import, with the
+  option to import it again as a separate set. Nothing is overwritten. A start
+  with the key and no marker imports. A start with the marker and no key does
+  nothing.
 - The theme, key bindings, sidebar width and update notes move the same way,
-  each with its own marker.
+  each with its own marker, digest and the same rule for a changed value.
 - The webview has nothing to lose: clearing its storage changes nothing.
 - A device restores its own layout and nothing else. Two devices of one user can
   never overwrite each other's layout.
