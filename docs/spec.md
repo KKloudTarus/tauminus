@@ -115,7 +115,8 @@ Relationship rules:
   project can hold plain, tmux and Herdr tabs at once; a whole project is never
   labelled "tmux".
 - A session's identity is host + runtime instance (an id for each install or
-  start of a runtime on that host) + the id the runtime gives the session.
+  start of a runtime on that host; a runtime that keeps its sessions across a
+  restart keeps its instance) + the id the runtime gives the session.
   Renaming a session creates no copy; attaching again never reruns a task.
 - When a host's runtime is reinstalled, or another runtime answers at the same
   place, the user is told, and old sessions are never merged with new ones.
@@ -718,6 +719,9 @@ rebound.
   - A watching device takes control by choosing **Take control**. Once control
     transfers, the runtime accepts input and resize only from the new holder.
   - Moving focus on one device never changes another device's view.
+  - Until the sync and relay milestone (M10), a tmux session attached from two
+    devices has two ordinary tmux clients and accepts input from both
+    ([ADR 0044](adr/0044-runtimes-and-herdr.md)).
 
 Survival by runtime (the expected defaults; Session info shows what the
 runtime reports):

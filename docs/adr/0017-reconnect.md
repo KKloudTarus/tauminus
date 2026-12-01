@@ -85,6 +85,9 @@ forgotten.
 
 ### tmux keeps the work
 
+Superseded 2026-12-01 by [ADR 0044](0044-runtimes-and-herdr.md) (see the last
+amendment). The text below describes the removed behaviour.
+
 A plain SSH terminal is tied to its connection. When the link is lost, the
 remote process is unverified until the host reports it. The existing
 named-session shortcut lets a host or group name a tmux session. Each

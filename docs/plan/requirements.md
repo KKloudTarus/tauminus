@@ -39,7 +39,7 @@ Fixed structure: **Host → Project → Tab → Pane**.
 - 1-R10 Vault: personal or team resources (hosts, identities, keys, snippets, more) with its own access rights and sync policy.
 - 1-R11 The same repository on two hosts is two projects.
 - 1-R12 Project origin and session runtime are separate attributes. One project can hold plain, tmux and Herdr tabs at once; a project is never labelled "tmux".
-- 1-R13 Session identity = host + runtime instance (an id per install or start of a runtime on that host) + the id the runtime gives the session. Renaming creates no copy; attaching again never reruns a task.
+- 1-R13 Session identity = host + runtime instance (an id per install or start of a runtime on that host; a runtime that keeps its sessions across a restart keeps its instance) + the id the runtime gives the session. Renaming creates no copy; attaching again never reruns a task.
 - 1-R14 When a host's runtime is reinstalled, or another runtime answers at the same place, the user is told and old sessions are never merged with new ones.
 - 1-R15 The agent CLI's conversation reference (`claude --resume`, `codex resume` id) is stored apart, used only to resume that conversation, never as session identity.
 - 1-R16 Every action that runs a command, starts an agent, reads or writes a file or forwards a port has a definite target host and project.

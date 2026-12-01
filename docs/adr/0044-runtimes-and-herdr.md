@@ -66,7 +66,7 @@ and panes, and the agent CLI's conversation id are not part of it.
 |---|---|---|---|
 | Plain | none, a plain terminal has no key | none | none |
 | tmux | `tmux:<pid>:<start_time>` from `#{pid} #{start_time}`, the server's own pid and start time (seconds) | `#{session_id}`, for example `$3` | `#{session_created}` |
-| Herdr | `herdr:<core id>`, the permanent random id of the core (`core.id` in `hello` and `server.status`) | the terminal address, for example `t7` | `created_ms` of the terminal |
+| Herdr | `herdr:<core id>`, the permanent random id of the core (`core.id` in `hello` and `server.status`); a core that keeps its terminals across a restart keeps its instance | the terminal address, for example `t7` | `created_ms` of the terminal |
 
 The witness is stored in the session record in `state.db`
 ([ADR 0042](0042-device-state.md)) and compared on verification. It is a second
@@ -515,8 +515,9 @@ Migration of `hosts.json`:
 
 ### Cases and what the UI says
 
-The tab keeps its place in every case below. Rule 10 of spec 25 holds: a state
-shows only with data that confirms it.
+The tab keeps its place in every case below. Rules 2 and 10 of spec 25 hold: a state
+shows only with data that confirms it, and "not known" is never shown as
+"stopped", "done" or "succeeded".
 
 | Case | What happens | What the tab or dialog says |
 |---|---|---|
@@ -526,7 +527,7 @@ shows only with data that confirms it.
 | Id gone, instance same | The session ended while the app was away. | "Session ended on host" and **New session**. |
 | Scan cannot run | No attach, tab Cached. | "Cannot check the sessions on <host>: <cause>" with **Retry**. |
 | tmux not running (`no server running`) | Runtime axis Not running. The sessions are gone. | "tmux is not running on <host>. The session no longer exists." |
-| Two devices attach the same key | Both are ordinary tmux clients. No `-d`. tmux's `window-size` decides the size, and the app never changes that option. Input from both reaches the pane. | Tab info: "Attached on another client" from `session_attached`. Watch and Take control (spec 10) arrive with M10. |
+| Two devices attach the same key | Both are ordinary tmux clients. No `-d`. tmux's `window-size` decides the size, and the app never changes that option. Input from both reaches the pane. | Tab info: "Attached on another client" from `session_attached`. Spec 10 gives one device control and the others watch. That control (Watch, Take control) is M10, and the interim behaviour is both clients typing, as recorded in spec 10. |
 | A window gains a second pane while path A is attached | The control client stays, shows that window's active pane, and keeps the other panes alive in tmux. | Notice on the tab: "Window <n> now has several panes. Showing the active one." Action **Open full tmux view**, which detaches and attaches again through path B. Nothing switches by itself. |
 | A window loses its split | Nothing changes. | none |
 | Windows are added or closed | `%window-add` and `%window-close` update the tab in order. Crossing four windows switches between panes of the tab and the window bar, and the selected window stays selected. | none |
