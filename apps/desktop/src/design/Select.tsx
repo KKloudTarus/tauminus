@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+
+import { cx } from "./cx.ts";
+import { LAYER_ATTR } from "./focus.ts";
+import { Check, ChevronDown } from "./icons.tsx";
+import { placeBeside } from "./position.ts";
+import { EMPTY, typeaheadMatch, typeaheadPush } from "./typeahead.ts";
+
+export interface SelectOption {
+  value: string;
+  label: string;
+  disabled?: boolean;
+  /** Why the option is unavailable, shown beside its label. */
+  reason?: string;
+}
+
+export interface SelectProps {
+  value: string | undefined;
+  onChange: (value: string) => void;
+  options: readonly SelectOption[];
+  disabled?: boolean;
+  id?: string;
+  className?: string;
+  "aria-label"?: string;
+  "aria-labelledby"?: string;
+  /** Shown when no option matches `value`. */
+  placeholder?: string;
+}
+
+/** Tallest the list grows before it scrolls, and one row's height, in px. */
+const LIST_MAX = 280;
+const ROW = 30;
+
+/**
+ * A dropdown drawn by the app, never the OS menu. The trigger is a button;
+ * the list is a listbox in a portal with aria-activedescendant. Up and Down
+ * move (wrapping), Home and End jump, Enter or Space picks, Escape closes
+ * without a change, letters jump to a match. Disabled options are skipped.
+ */
+export function Select({
+  value,
+  onChange,
+  options,
+  disabled = false,
+  id,
+  className,
+  placeholder = "",
+  "aria-label": ariaLabel,
+  "aria-labelledby": ariaLabelledBy,
+}: SelectProps) {
+  const current = options.findIndex((o) => o.value === value);
+  const [open, setOpen] = useState(false);
+  const [hi, setHi] = useState(0);
+  const button = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  const typed = useRef(EMPTY);
+  const listId = useId();
+  const enabled = options.flatMap((o, i) => (o.disabled ? [] : [i]));
+
+  // Position once per open: constant work, below the button or above it when
+  // the window has no room, and 8 px inside the window.
+  useLayoutEffect(() => {
+    const trigger = button.current;
+    const box = list.current;
+    if (!open || !trigger || !box) return;
+    const r = trigger.getBoundingClientRect();
+    const h = Math.min(LIST_MAX, options.length * ROW + 10);
+    const at = placeBeside(
+      r,
+      { w: Math.max(r.width, box.offsetWidth), h },
+      { w: window.innerWidth, h: window.innerHeight },
+    );
+    box.style.left = `${at.left}px`;
+    box.style.top = `${at.top}px`;
+    box.style.minWidth = `${Math.min(r.width, window.innerWidth - 16)}px`;
+    box.style.maxHeight = `${Math.min(LIST_MAX, window.innerHeight - 16)}px`;
+  }, [open, options.length]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    list.current?.focus();
+    const away = (e: PointerEvent) => {
+      const n = e.target;
+      if (n instanceof Node && !list.current?.contains(n) && !button.current?.contains(n)) {
+        setOpen(false);
+      }
+    };
+    const close = () => setOpen(false);
+    document.addEventListener("pointerdown", away);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("pointerdown", away);
+      window.removeEventListener("resize", close);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (open)
+      list.current?.querySelector(`[data-i="${hi}"]`)?.scrollIntoView?.({ block: "nearest" });
+  }, [hi, open]);
+
+  const show = () => {
+    const at = options[current]?.disabled ? -1 : current;
+    setHi(at >= 0 ? at : (enabled[0] ?? 0));
+    typed.current = EMPTY;
+    setOpen(true);
+  };
+  const close = () => {
+    setOpen(false);
+    button.current?.focus();
+  };
+  const pick = (i: number) => {
+    const o = options[i];
+    if (!o || o.disabled) return;
+    close();
+    if (o.value !== value) onChange(o.value);
+  };
+  const step = (d: number) => {
+    const k = enabled.indexOf(hi);
+    const n = enabled[(k + d + enabled.length) % enabled.length];
+    if (n !== undefined) setHi(n);
+  };
+
+  const onListKey = (e: KeyboardEvent<HTMLUListElement>) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      step(1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      step(-1);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      setHi(enabled[0] ?? 0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      setHi(enabled[enabled.length - 1] ?? 0);
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      pick(hi);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    } else if (e.key === "Tab") {
+      // Focus goes back to the trigger first, so Tab moves on from it.
+      close();
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      typed.current = typeaheadPush(typed.current, e.key, e.timeStamp);
+      const n = typeaheadMatch(
+        options.map((o) => o.label),
+        options.map((o) => o.disabled === true),
+        hi,
+        typed.current.text,
+      );
+      if (n >= 0) setHi(n);
+    }
+  };
+
+  return (
+    <>
+      <button
+        ref={button}
+        id={id}
+        type="button"
+        data-field
+        className={cx("tm-select", className)}
+        disabled={disabled}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-controls={open ? listId : undefined}
+        aria-label={ariaLabel}
+        aria-labelledby={ariaLabelledBy}
+        onClick={() => (open ? close() : show())}
+        onKeyDown={(e) => {
+          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+            e.preventDefault();
+            show();
+          }
+        }}
+      >
+        <span className="tm-select-value">{options[current]?.label ?? placeholder}</span>
+        <ChevronDown className="tm-select-chev" />
+      </button>
+      {open
+        ? createPortal(
+            <ul
+              ref={list}
+              id={listId}
+              className="tm-select-list"
+              role="listbox"
+              tabIndex={-1}
+              aria-label={ariaLabel}
+              aria-labelledby={ariaLabelledBy}
+              aria-activedescendant={`${listId}-${hi}`}
+              {...{ [LAYER_ATTR]: "" }}
+              onKeyDown={onListKey}
+            >
+              {options.map((o, i) => (
+                <li
+                  key={o.value}
+                  id={`${listId}-${i}`}
+                  data-i={i}
+                  role="option"
+                  aria-selected={i === current}
+                  aria-disabled={o.disabled || undefined}
+                  data-reason={o.disabled ? o.reason : undefined}
+                  className={cx("tm-select-opt", i === hi && "tm-hi")}
+                  onMouseEnter={() => {
+                    if (!o.disabled) setHi(i);
+                  }}
+                  onClick={() => pick(i)}
+                >
+                  <span className="tm-trunc">{o.label}</span>
+                  {o.disabled && o.reason ? <small>{o.reason}</small> : null}
+                  {i === current ? <Check className="tm-select-check" /> : null}
+                </li>
+              ))}
+            </ul>,
+            document.body,
+          )
+        : null}
+    </>
+  );
+}

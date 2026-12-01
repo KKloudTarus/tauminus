@@ -88,6 +88,29 @@ density and size. A palette change that fails them does not ship.
 Utilities override these classes, because Tailwind's utilities layer comes
 after the components layer.
 
+## Primitives
+
+`apps/desktop/src/design` holds the components new screens use, styled by
+`design/primitives.css` (classes `tm-*`, in the `components` layer). Import
+them from `@/design/index.ts`; icons come from `@/design/icons.tsx`, the only
+file that imports the icon package (`@phosphor-icons/react`, regular weight,
+16 px), enforced by oxlint and `primitives-rules.test.ts`.
+
+| Primitive | Behaviour |
+|---|---|
+| `Dialog` | Sizes `sm` 440, `md` 540, `lg` 900, `palette` 600. Focus goes to `data-autofocus`, then the first field, then the primary button. Tab wraps and closing returns focus to the opener. With `dirty`, Escape, a press on the scrim and Close ask Keep editing or Discard inside the same dialog. |
+| `Sheet` | Edge panel over a scrim with the same focus rules. |
+| `Select` | App-drawn listbox. Up and Down wrap, Home and End jump, Enter and Space pick, Escape closes without a change, letters type ahead, disabled options are skipped. |
+| `Menu`, `useMenu` | Right-click opens at the pointer; Shift+F10, the Menu key and a button open under the row. Arrows wrap. An unavailable item stays and shows its reason. |
+| `TooltipLayer` | One per window, driven by `data-tip`, `data-reason`, `data-kbd` and the `aria-label` of an icon button. 350 ms on hover, at once on keyboard focus. Appends the reason of an unavailable control. |
+| `Button`, `IconButton` | `busy` shows the busy mark beside the unchanged text. `disabled` with a `reason` keeps the control focusable (`aria-disabled`) so the reason can show. `IconButton` requires `label`. |
+| `Field`, `TextInput`, `Textarea`, `Switch`, `Checkbox`, `Radio`, `RadioGroup`, `Pill`, `ToastProvider` | Label, hint and error wired by id; `role="switch"`; native checkbox and radio; status always in text; `role="status"` and `role="alert"` toasts. |
+
+Menu and Select placement is O(1): they read the anchor and popup sizes once and
+clamp the box 8 px inside the window (`design/position.ts`).
+
+The old classes below stay until the screens that use them move over.
+
 ## Layout rules
 
 - The phone layout applies when the window is under 760 px wide, or under

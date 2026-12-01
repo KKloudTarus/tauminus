@@ -1,0 +1,194 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { afterEach, describe, expect, it } from "vitest";
+import { userEvent } from "vitest/browser";
+import { render } from "vitest-browser-react";
+
+import { IconButton } from "./Button.tsx";
+import { Dialog } from "./Dialog.tsx";
+import { More } from "./icons.tsx";
+import { Menu, type MenuEntry, useMenu } from "./Menu.tsx";
+import { html, resetTheme, setTheme, THEMES } from "./test-support.tsx";
+
+afterEach(resetTheme);
+
+function Row({ log }: { log: string[] }) {
+  const menu = useMenu();
+  const items: MenuEntry[] = [
+    { label: "Add project", run: () => log.push("add") },
+    { label: "New terminal", reason: "dev-box is disconnected" },
+    "sep",
+    { label: "Rename", run: () => log.push("rename") },
+    { label: "Delete", danger: true, run: () => log.push("delete") },
+  ];
+  return (
+    <>
+      <div
+        role="treeitem"
+        tabIndex={0}
+        aria-selected="false"
+        data-testid="row"
+        style={{ width: 200, height: 28 }}
+        {...menu.triggerProps}
+      >
+        dev-box
+        <IconButton
+          label="More actions"
+          icon={<More />}
+          onClick={(e) => menu.openAt(e.currentTarget)}
+        />
+      </div>
+      {menu.at ? (
+        <Menu
+          x={menu.at.x}
+          y={menu.at.y}
+          label="dev-box actions"
+          items={items}
+          onClose={menu.close}
+        />
+      ) : null}
+    </>
+  );
+}
+
+const menu = () => document.body.querySelector<HTMLElement>('[role="menu"]');
+const focused = () =>
+  document.activeElement?.textContent?.replace(/dev-box is disconnected/, "").trim();
+
+describe("Menu", () => {
+  it("opens at the pointer on right-click", async () => {
+    const screen = await render(<Row log={[]} />);
+    const row = screen.getByTestId("row").element();
+    row.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 90 }),
+    );
+    await expect.poll(menu).not.toBeNull();
+    const r = menu()?.getBoundingClientRect();
+    // The opening animation moves the box a few px, so allow for it.
+    expect(Math.abs((r?.left ?? 0) - 120)).toBeLessThan(5);
+    expect(Math.abs((r?.top ?? 0) - 90)).toBeLessThan(5);
+  });
+
+  it("opens under the row from Shift+F10", async () => {
+    const screen = await render(<Row log={[]} />);
+    const row = screen.getByTestId("row").element();
+    row.focus();
+    await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+    await expect.poll(menu).not.toBeNull();
+    const rowBox = row.getBoundingClientRect();
+    const box = menu()?.getBoundingClientRect();
+    expect(Math.abs((box?.top ?? 0) - (rowBox.bottom + 2))).toBeLessThan(5);
+  });
+
+  it("opens under the row from the Menu key", async () => {
+    const screen = await render(<Row log={[]} />);
+    screen.getByTestId("row").element().focus();
+    await userEvent.keyboard("{ContextMenu}");
+    await expect.poll(menu).not.toBeNull();
+  });
+
+  it("opens from a button and returns focus to it on Escape", async () => {
+    const screen = await render(<Row log={[]} />);
+    const button = screen.getByRole("button", { name: "More actions" });
+    await button.click();
+    await expect.poll(menu).not.toBeNull();
+    await userEvent.keyboard("{Escape}");
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(button.element());
+  });
+
+  it("wraps with the arrow keys, skips the unavailable item and jumps with Home and End", async () => {
+    const screen = await render(<Row log={[]} />);
+    screen.getByTestId("row").element().focus();
+    await userEvent.keyboard("{ContextMenu}");
+    await expect.poll(menu).not.toBeNull();
+    expect(focused()).toBe("Add project");
+    await userEvent.keyboard("{ArrowDown}");
+    expect(focused()).toBe("Rename");
+    await userEvent.keyboard("{ArrowDown}{ArrowDown}");
+    expect(focused()).toBe("Add project");
+    await userEvent.keyboard("{ArrowUp}");
+    expect(focused()).toBe("Delete");
+    await userEvent.keyboard("{Home}");
+    expect(focused()).toBe("Add project");
+    await userEvent.keyboard("{End}");
+    expect(focused()).toBe("Delete");
+  });
+
+  it("shows a disabled item's reason and does not run it", async () => {
+    const log: string[] = [];
+    const screen = await render(<Row log={log} />);
+    screen.getByTestId("row").element().focus();
+    await userEvent.keyboard("{ContextMenu}");
+    await expect.poll(menu).not.toBeNull();
+    const off = screen.getByRole("menuitem", { name: /New terminal/ });
+    await expect.element(off).toHaveAttribute("aria-disabled", "true");
+    expect(off.element().textContent).toContain("dev-box is disconnected");
+    html(off.element()).click();
+    expect(log).toEqual([]);
+    expect(menu()).not.toBeNull();
+  });
+
+  it("runs an item, closes, and focus is back on the row first", async () => {
+    const log: string[] = [];
+    const screen = await render(<Row log={log} />);
+    const row = screen.getByTestId("row").element();
+    row.focus();
+    await userEvent.keyboard("{ContextMenu}{ArrowDown}{Enter}");
+    expect(log).toEqual(["rename"]);
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(row);
+  });
+
+  it("stays 8 px inside the window", async () => {
+    const screen = await render(<Row log={[]} />);
+    screen
+      .getByTestId("row")
+      .element()
+      .dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          clientX: window.innerWidth + 500,
+          clientY: window.innerHeight + 500,
+        }),
+      );
+    await expect.poll(menu).not.toBeNull();
+    await Promise.all((menu()?.getAnimations() ?? []).map((a) => a.finished));
+    const r = menu()?.getBoundingClientRect();
+    expect(Math.round(r?.right ?? 0)).toBeLessThanOrEqual(window.innerWidth - 8);
+    expect(Math.round(r?.bottom ?? 0)).toBeLessThanOrEqual(window.innerHeight - 8);
+    expect(Math.round(r?.left ?? 0)).toBeGreaterThanOrEqual(8);
+  });
+
+  it("works inside a Dialog without losing the Dialog's opener", async () => {
+    const screen = await render(
+      <Dialog title="Host" onClose={() => undefined}>
+        <Row log={[]} />
+      </Dialog>,
+    );
+    const row = screen.getByTestId("row").element();
+    row.focus();
+    await userEvent.keyboard("{ContextMenu}");
+    await expect.poll(menu).not.toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+    await userEvent.keyboard("{Escape}");
+    expect(menu()).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+});
+
+describe("Menu in both themes", () => {
+  for (const theme of THEMES) {
+    it(`mounts with the ${theme} class`, async () => {
+      setTheme(theme);
+      const screen = await render(<Row log={[]} />);
+      screen.getByTestId("row").element().focus();
+      await userEvent.keyboard("{ContextMenu}");
+      await expect.poll(menu).not.toBeNull();
+      expect(menu()?.getAttribute("role")).toBe("menu");
+      expect(getComputedStyle(html(menu())).backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+    });
+  }
+});
