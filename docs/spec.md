@@ -176,9 +176,11 @@ Sources, in order of precedence:
 1. The agent CLI's hooks or official integration.
 2. **OSC 7501**, the open Program Status Protocol that herdr-core reads:
    `idle`, `working`, `done`, `blocked`, `error`, with a `kind` of
-   `permission`, `question` or `auth` where the program sends one. Whether
-   herdr-core carries the kind is checked before relying on it; without a kind
-   from any source, Needs input shows no kind.
+   `permission`, `question` or `auth` where the program sends one.
+   herdr-core 0.1.22 carries the kind: it stores and reports it on a `blocked`
+   status (checked 2026-12-01, [ADR 0044](adr/0044-runtimes-and-herdr.md)).
+   Which agent CLIs send it is checked per agent; without a kind from any
+   source, Needs input shows no kind.
 3. Screen rules per agent, matched against the end of the buffer (never the
    part the user scrolled to).
 4. Only a known running process.

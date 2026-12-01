@@ -66,7 +66,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 ### 2.3 Status sources and trust (spec:172-201)
 
 - 2.3-R1 Precedence: (1) the agent CLI's hooks or official integration; (2) OSC 7501 (`idle`, `working`, `done`, `blocked`, `error`, with `kind` `permission`, `question` or `auth` where sent); (3) screen rules per agent, matched against the end of the buffer, never the part the user scrolled to; (4) only a known running process.
-- 2.3-R2 Whether herdr-core carries the OSC 7501 kind is checked before relying on it. Without a kind from any source, Needs input shows no kind.
+- 2.3-R2 herdr-core 0.1.22 carries the OSC 7501 kind (checked 2026-12-01, ADR 0044). Which agent CLIs send it is checked per agent. Without a kind from any source, Needs input shows no kind.
 - 2.3-R3 A live hook beats screen rules. When the process exits, the hook loses precedence.
 - 2.3-R4 A report older than one already applied from the same source is ignored.
 - 2.3-R5 Screen rules may set activity, never a Completed result: a turn they see end is Unconfirmed. OSC 9, OSC 777 and BEL are weak evidence of Needs input only.
