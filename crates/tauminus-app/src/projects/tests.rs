@@ -21,6 +21,10 @@ struct MemoryProjects {
     /// What another window left behind, loaded after a conflict.
     other: StdMutex<Option<ProjectList>>,
     next: AtomicUsize,
+    /// A save waits for `release` once `block` is set; `entered` says it did.
+    block: AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 impl ProjectStore for MemoryProjects {
@@ -37,6 +41,12 @@ impl ProjectStore for MemoryProjects {
 
     fn save<'a>(&'a self, projects: &'a ProjectList) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
+            // A real save waits on two fsyncs; others run meanwhile.
+            tokio::task::yield_now().await;
+            if self.block.load(Ordering::Relaxed) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
             if self.fail.load(Ordering::Relaxed) {
                 return Err(StoreError::Io(std::io::Error::other("disk full")));
             }
@@ -133,6 +143,9 @@ struct FakeExec {
     calls: StdMutex<Vec<(HostRef, ExecRequest)>>,
     /// Keyed by the git subcommand (the argument after `-C <path>`).
     answers: StdMutex<BTreeMap<String, Result<ExecOutput, ExecError>>>,
+    active: AtomicUsize,
+    /// Most calls in flight at once.
+    max_overlap: AtomicUsize,
 }
 
 impl FakeExec {
@@ -170,7 +183,12 @@ impl HostExec for FakeExec {
         host: &'a HostRef,
         request: ExecRequest,
     ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
-        let sub = request.argv.get(3).cloned().unwrap_or_default();
+        let sub = request
+            .argv
+            .iter()
+            .find(|a| *a == "rev-parse" || *a == "symbolic-ref")
+            .cloned()
+            .unwrap_or_default();
         self.calls.lock().unwrap().push((host.clone(), request));
         let answer = self
             .answers
@@ -179,7 +197,13 @@ impl HostExec for FakeExec {
             .get(&sub)
             .cloned()
             .unwrap_or_else(|| Err(ExecError::Spawn("git: not found".into())));
-        Box::pin(async move { answer })
+        Box::pin(async move {
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_overlap.fetch_max(now, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            answer
+        })
     }
 }
 
@@ -390,8 +414,43 @@ async fn git_root_and_branch_are_read_through_the_host() {
     assert_eq!(calls[0].0, r.web);
     assert_eq!(
         calls[0].1.argv,
-        ["git", "-C", "/srv/api", "rev-parse", "--show-toplevel"]
+        [
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "--no-optional-locks",
+            "-C",
+            "/srv/api",
+            "rev-parse",
+            "--show-toplevel"
+        ]
     );
+    for (_, request) in calls.iter() {
+        assert!(
+            request
+                .env
+                .contains(&("GIT_TERMINAL_PROMPT".into(), "0".into()))
+        );
+        assert!(
+            request
+                .env
+                .contains(&("GIT_OPTIONAL_LOCKS".into(), "0".into()))
+        );
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG*",
+            "GIT_SSH_COMMAND",
+            "GIT_EXTERNAL_DIFF",
+        ] {
+            assert!(request.env_remove.contains(&name.to_owned()), "{name}");
+        }
+    }
+    assert!(git.confirmed);
     assert!(calls[0].1.max_output <= 16 * 1024);
     assert!(calls[0].1.timeout <= Duration::from_secs(15));
 }
@@ -705,5 +764,214 @@ async fn limits_come_back_as_typed_errors() {
     assert_eq!(
         add(&r, &r.web, &long).await.unwrap_err().field(),
         Some("path")
+    );
+}
+
+#[tokio::test]
+async fn concurrent_changes_on_different_folders_all_survive() {
+    let r = Arc::new(rig().await);
+    for f in ["/w/a", "/w/b", "/w/c", "/w/d", "/w/e"] {
+        r.folders.set(&r.web, f, Ok(()));
+    }
+    let a = add(&r, &r.web, "/w/a").await.unwrap().project;
+    let b = add(&r, &r.web, "/w/b").await.unwrap().project;
+    let c = add(&r, &r.web, "/w/c").await.unwrap().project;
+    let (r1, r2, r3, r4) = (r.clone(), r.clone(), r.clone(), r.clone());
+    let (a_id, c_id) = (a.id.clone(), c.id.clone());
+    let (t1, t2, t3, t4) = tokio::join!(
+        async move { add(&r1, &r1.web, "/w/d").await.map(drop) },
+        async move { r2.projects.rename(&a_id, "renamed").await },
+        async move { r3.projects.move_to(&c_id, 0).await },
+        async move { add(&r4, &r4.web, "/w/e").await.map(drop) },
+    );
+    for t in [t1, t4] {
+        t.unwrap();
+    }
+    t2.unwrap();
+    t3.unwrap();
+    let saved = r.store.saved.lock().unwrap().clone().unwrap();
+    let list = r.projects.list().await;
+    // Every change is in the list and in the file: none overwrote another.
+    assert_eq!(list.len(), 1 + 5);
+    assert_eq!(saved.len(), 5);
+    assert_eq!(saved.get(&a.id).unwrap().name.as_str(), "renamed");
+    assert_eq!(saved.get(&c.id).unwrap().order, 0);
+    assert_eq!(saved.get(&b.id).unwrap().order, 2);
+    assert!(
+        saved
+            .with_path(&r.web, &HostPath::parse(OsFamily::Posix, "/w/d").unwrap())
+            .is_some()
+    );
+    assert!(
+        saved
+            .with_path(&r.web, &HostPath::parse(OsFamily::Posix, "/w/e").unwrap())
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_reader_does_not_wait_for_a_save_in_flight() {
+    let r = Arc::new(rig().await);
+    r.store.block.store(true, Ordering::Relaxed);
+    let writer = {
+        let r = r.clone();
+        tokio::spawn(async move { add(&r, &r.web, "/srv/api").await.map(drop) })
+    };
+    r.store.entered.notified().await;
+    // The save is stuck: the list answers with what was last saved.
+    let during = tokio::time::timeout(Duration::from_secs(5), r.projects.list())
+        .await
+        .unwrap();
+    assert_eq!(during.len(), 1, "only Home until the save finishes");
+    r.store.block.store(false, Ordering::Relaxed);
+    r.store.release.notify_one();
+    writer.await.unwrap().unwrap();
+    assert_eq!(r.projects.list().await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_twin_keeps_its_folder_and_cannot_take_anothers() {
+    let r = rig().await;
+    let a = add(&r, &r.web, "/srv/api").await.unwrap().project;
+    // Two devices added the folder: the twin arrives through the store.
+    let mut theirs = r.store.saved.lock().unwrap().clone().unwrap();
+    let mut twin = a.clone();
+    twin.id = ProjectId::parse("twin").unwrap();
+    twin.name = Label::parse("twin").unwrap();
+    let mut all: Vec<Project> = theirs.iter().cloned().collect();
+    all.push(twin);
+    theirs = ProjectList::new(all).unwrap();
+    *r.store.other.lock().unwrap() = Some(theirs);
+    r.store.conflict.store(true, Ordering::Relaxed);
+    assert!(add(&r, &r.web, "/srv/web").await.is_err());
+    let id = ProjectId::parse("twin").unwrap();
+    let same = r.projects.set_path(&id, "/srv//api/").await.unwrap();
+    assert_eq!(same.path.as_str(), "/srv/api");
+    r.projects.set_path(&a.id, "/srv/api").await.unwrap();
+    let err = r.projects.set_path(&id, "/srv/web").await;
+    assert!(err.is_ok(), "a free folder is fine");
+    let err = r.projects.set_path(&a.id, "/srv/web").await.unwrap_err();
+    assert!(
+        matches!(&err, ProjectsError::Project(ProjectError::Duplicate { name }) if name == "twin"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn the_home_folder_cannot_also_be_a_project() {
+    let r = rig().await;
+    let err = add(&r, &HostRef::Local, "/home/me/").await.unwrap_err();
+    assert!(
+        matches!(&err, ProjectsError::Project(ProjectError::Duplicate { name }) if name == "Home"),
+        "{err}"
+    );
+    r.folders.set(&HostRef::Local, "/w/a", Ok(()));
+    let p = add(&r, &HostRef::Local, "/w/a").await.unwrap().project;
+    let err = r.projects.set_path(&p.id, "/home/me").await.unwrap_err();
+    assert_eq!(err.field(), Some("path"));
+    // The same path on a saved host is another folder.
+    r.folders.set(&r.web, "/home/me", Ok(()));
+    add(&r, &r.web, "/home/me").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_network_share_is_refused_on_this_computer_before_the_host_is_asked() {
+    let r = rig().await;
+    r.folders.windows.lock().unwrap().push(HostRef::Local);
+    let probes = r.folders.probes.load(Ordering::Relaxed);
+    let err = add(&r, &HostRef::Local, r"\\srv\share\x")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ProjectsError::Project(ProjectError::Path(PathError::Network))
+        ),
+        "{err}"
+    );
+    assert_eq!(err.field(), Some("path"));
+    assert_eq!(r.folders.probes.load(Ordering::Relaxed), probes);
+    // A saved Windows host is probed remotely, so a share there is fine.
+    r.folders.windows.lock().unwrap().push(r.web.clone());
+    r.folders.set(&r.web, r"\\srv\share\x", Ok(()));
+    add(&r, &r.web, r"\\srv\share\x").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_deleted_host_is_named_and_an_unreachable_one_is_no_path_error() {
+    let r = rig().await;
+    let p = add(&r, &r.web, "/srv/api").await.unwrap().project;
+    let HostRef::Saved(id) = r.web.clone() else {
+        unreachable!()
+    };
+    r.hosts
+        .edit(|i| i.remove_host(&id).map(drop))
+        .await
+        .unwrap();
+    let err = r.projects.set_path(&p.id, "/srv/web").await.unwrap_err();
+    assert!(matches!(&err, ProjectsError::HostGone(h) if *h == id));
+    assert!(err.to_string().contains("web"), "{err}");
+    assert_eq!(err.field(), None);
+    let problem = r.projects.problem(&p.id).await.unwrap();
+    assert!(matches!(&problem, Some(FolderProblem::Unreachable(m)) if m.contains("web")));
+    assert_eq!(
+        ProjectsError::Folder(FolderProblem::Unreachable("x".into())).field(),
+        None
+    );
+    assert_eq!(
+        ProjectsError::Folder(FolderProblem::Missing).field(),
+        Some("path")
+    );
+}
+
+#[tokio::test]
+async fn git_reports_what_it_cannot_trust_and_what_it_can_still_show() {
+    let r = rig().await;
+    // A root elsewhere (a symlinked folder, or a hostile core.worktree).
+    r.exec.repo("/etc", Some("main"));
+    let git = add(&r, &r.web, "/srv/api").await.unwrap().git.unwrap();
+    assert_eq!(git.root.as_str(), "/etc");
+    assert!(!git.confirmed);
+    // A branch name over 256 characters leaves the root and no branch.
+    let long = "b".repeat(257);
+    r.exec.repo("/srv/web", Some(&long));
+    let git = add(&r, &r.web, "/srv/web").await.unwrap().git.unwrap();
+    assert_eq!(git.root.as_str(), "/srv/web");
+    assert_eq!(git.branch, None);
+    assert!(git.confirmed);
+}
+
+#[tokio::test]
+async fn a_windows_root_in_msys_form_is_mapped() {
+    let r = rig().await;
+    r.folders.windows.lock().unwrap().push(r.web.clone());
+    r.folders.set(&r.web, r"C:\Work\x", Ok(()));
+    r.exec.repo("/c/Work/x", Some("main"));
+    let git = add(&r, &r.web, r"C:\Work\x").await.unwrap().git.unwrap();
+    assert_eq!(git.root.as_str(), r"C:\Work\x");
+    assert!(git.confirmed);
+    assert_eq!(
+        parse_root(OsFamily::Windows, "/d").unwrap().as_str(),
+        r"D:\"
+    );
+    assert_eq!(
+        parse_root(OsFamily::Windows, "C:/Work").unwrap().as_str(),
+        r"C:\Work"
+    );
+    assert_eq!(
+        parse_root(OsFamily::Posix, "/c/Work").unwrap().as_str(),
+        "/c/Work"
+    );
+}
+
+#[tokio::test]
+async fn the_two_git_calls_run_together() {
+    let r = rig().await;
+    r.exec.repo("/srv/api", Some("main"));
+    add(&r, &r.web, "/srv/api").await.unwrap();
+    assert_eq!(r.exec.count(), 2);
+    assert!(
+        r.exec.max_overlap.load(Ordering::Relaxed) >= 2,
+        "one waits for the other"
     );
 }

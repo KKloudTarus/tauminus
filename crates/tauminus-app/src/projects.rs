@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use tauminus_domain::{
-    HostId, HostPath, HostRef, HostsError, Label, Project, ProjectError, ProjectId, ProjectList,
-    ProjectOrigin, default_name,
+    HostId, HostPath, HostRef, HostsError, Label, OsFamily, PathError, Project, ProjectError,
+    ProjectId, ProjectList, ProjectOrigin, default_name,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, watch};
@@ -30,6 +30,10 @@ pub enum ProjectsError {
     Folder(FolderProblem),
     #[error("no saved host {0}")]
     NoSuchHost(HostId),
+    /// The project's saved host was deleted. The project is kept for when a
+    /// host of that id comes back.
+    #[error("the saved host {0} was deleted, so its folders cannot be reached")]
+    HostGone(HostId),
     #[error(transparent)]
     Id(#[from] HostsError),
     #[error(transparent)]
@@ -42,6 +46,8 @@ impl ProjectsError {
     pub fn field(&self) -> Option<&'static str> {
         match self {
             Self::Project(e) => e.field(),
+            // A host that does not answer is not a fault of the path.
+            Self::Folder(FolderProblem::Unreachable(_)) => None,
             Self::Folder(_) => Some("path"),
             _ => None,
         }
@@ -61,8 +67,13 @@ pub struct ProjectEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitInfo {
     pub root: HostPath,
-    /// `None` on a detached HEAD.
+    /// `None` on a detached HEAD, or when the name is over 256 characters.
     pub branch: Option<String>,
+    /// The root holds the project folder, as written. `false` when git
+    /// reports a root elsewhere: a symlinked folder resolves so, and so does
+    /// a hostile `core.worktree`, so the view must not treat it as the
+    /// folder's own repository.
+    pub confirmed: bool,
 }
 
 /// A project just added, with what Git said about its folder.
@@ -76,18 +87,25 @@ pub struct AddedProject {
 
 /// The projects of every host, and This computer's Home project.
 ///
-/// The list sits behind one async mutex, held for the copy, the save and
-/// the publish of a change, so changes are serialized and a failed save
-/// leaves the list as it was. Calls to the host (the folder check, `git`)
-/// run outside it. A change costs O(n) for n at most 2 000, plus O(path
-/// length) for each path of the same host it compares.
+/// The writer's copy sits behind one async mutex, held for the copy, the save
+/// and the publish of a change, so changes are serialized and a failed save
+/// leaves the list as it was. Readers use the published snapshot (an
+/// `Arc`, swapped after the save) and never wait for the two fsyncs. Calls
+/// to the host (the folder check, `git`) run outside both. A change costs
+/// O(n) for n at most 2 000, plus O(path length) for each path of the same
+/// host it compares.
 pub struct Projects {
     store: Arc<dyn ProjectStore>,
     folders: Arc<dyn HostFolders>,
     exec: Arc<dyn HostExec>,
     hosts: Arc<HostBook>,
     home: Option<Project>,
+    /// The writer's copy. Held across the copy, the save and the publish of
+    /// a change, so changes are serialized.
     list: Mutex<ProjectList>,
+    /// What readers see: the list as last saved. A reader never waits for a
+    /// save in flight.
+    published: RwLock<Arc<ProjectList>>,
     revision: watch::Sender<u64>,
 }
 
@@ -124,9 +142,19 @@ impl Projects {
                     order: 0,
                 })
             }),
+            published: RwLock::new(Arc::new(list.clone())),
             list: Mutex::new(list),
             revision: watch::Sender::new(0),
         })
+    }
+
+    fn snapshot(&self) -> Arc<ProjectList> {
+        Arc::clone(
+            &self
+                .published
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Bumped on every change to the list.
@@ -136,7 +164,7 @@ impl Projects {
 
     /// Home first, then the stored projects by host and order.
     pub async fn list(&self) -> Vec<ProjectEntry> {
-        let stored = self.list.lock().await.clone();
+        let stored = self.snapshot();
         let inventory = self.hosts.reading().await;
         let known = |p: &Project| match &p.host {
             HostRef::Local => true,
@@ -158,7 +186,7 @@ impl Projects {
     /// # Errors
     /// A path that is not valid for the host, a folder that is missing or
     /// unreadable (a field error on `path`), a folder the host already has
-    /// as a project (naming it), or a limit.
+    /// as a project, Home included (naming it), or a limit.
     pub async fn add(
         &self,
         host: HostRef,
@@ -181,17 +209,7 @@ impl Projects {
             Some(name) => Label::parse(name).map_err(ProjectError::from)?,
             None => Label::parse(&default_name(&path)).map_err(ProjectError::from)?,
         };
-        // A folder already listed needs no round trip to be refused.
-        if let Some(existing) = self.list.lock().await.with_path(&host, &path) {
-            return Err(ProjectError::Duplicate {
-                name: existing.name.as_str().to_owned(),
-            }
-            .into());
-        }
-        self.folders
-            .probe(&host, &path)
-            .await
-            .map_err(ProjectsError::Folder)?;
+        self.check_folder(&host, &path, None).await?;
         let id = ProjectId::parse(&self.store.new_id())?;
         let added = Project {
             id: id.clone(),
@@ -209,6 +227,54 @@ impl Projects {
         Ok(AddedProject { project, git })
     }
 
+    /// The checks a folder passes before it is a project's: no network
+    /// share on This computer (a probe would reach out with the user's
+    /// credentials), no other project (or Home) with it, and a folder the
+    /// host lists. Refusals come before the round trip to the host.
+    async fn check_folder(
+        &self,
+        host: &HostRef,
+        path: &HostPath,
+        except: Option<&ProjectId>,
+    ) -> Result<(), ProjectsError> {
+        if *host == HostRef::Local && path.is_network() {
+            return Err(ProjectError::Path(PathError::Network).into());
+        }
+        if let Some(home) = &self.home
+            && home.host == *host
+            && home.path == *path
+            && except != Some(&home.id)
+        {
+            return Err(ProjectError::Duplicate {
+                name: home.name.as_str().to_owned(),
+            }
+            .into());
+        }
+        let list = self.snapshot();
+        let other = match except {
+            Some(id) => list.other_with_path(host, path, id),
+            None => list.with_path(host, path),
+        };
+        if let Some(other) = other {
+            return Err(ProjectError::Duplicate {
+                name: other.name.as_str().to_owned(),
+            }
+            .into());
+        }
+        self.folders
+            .probe(host, path)
+            .await
+            .map_err(ProjectsError::Folder)
+    }
+
+    /// The saved host a project names, when it was deleted.
+    async fn gone_host(&self, host: &HostRef) -> Option<HostId> {
+        match host {
+            HostRef::Saved(id) if self.hosts.reading().await.host(id).is_none() => Some(id.clone()),
+            _ => None,
+        }
+    }
+
     pub async fn rename(&self, id: &ProjectId, name: &str) -> Result<(), ProjectsError> {
         let name = Label::parse(name).map_err(ProjectError::from)?;
         self.edit(|list| list.rename(id, name)).await?;
@@ -219,24 +285,17 @@ impl Projects {
     /// check as an add. Works for a project whose folder is gone, which is
     /// how the user chooses the path again.
     pub async fn set_path(&self, id: &ProjectId, path: &str) -> Result<Project, ProjectsError> {
-        let project = self.find(id).await?;
+        let project = self.find(id)?;
         if id.is_home() {
             return Err(ProjectError::Home.into());
         }
         let path = HostPath::parse(project.path.family(), path).map_err(ProjectError::from)?;
+        // A twin that keeps its own folder asks nothing of the host.
         if path != project.path {
-            if let Some(other) = self.list.lock().await.with_path(&project.host, &path)
-                && other.id != *id
-            {
-                return Err(ProjectError::Duplicate {
-                    name: other.name.as_str().to_owned(),
-                }
-                .into());
+            if let Some(gone) = self.gone_host(&project.host).await {
+                return Err(ProjectsError::HostGone(gone));
             }
-            self.folders
-                .probe(&project.host, &path)
-                .await
-                .map_err(ProjectsError::Folder)?;
+            self.check_folder(&project.host, &path, Some(id)).await?;
         }
         let next = self.edit(|list| list.set_path(id, path)).await?;
         next.get(id)
@@ -258,26 +317,29 @@ impl Projects {
     }
 
     /// Why the folder cannot be used now (moved, deleted, lost its
-    /// permissions, host unreachable), or `None` when it can.
+    /// permissions, host unreachable or deleted), or `None` when it can.
     pub async fn problem(&self, id: &ProjectId) -> Result<Option<FolderProblem>, ProjectsError> {
-        let project = self.find(id).await?;
+        let project = self.find(id)?;
+        if let Some(gone) = self.gone_host(&project.host).await {
+            return Ok(Some(FolderProblem::Unreachable(format!(
+                "the saved host {gone} was deleted"
+            ))));
+        }
         Ok(self.folders.probe(&project.host, &project.path).await.err())
     }
 
     /// The Git root and branch of a project's folder. `None` for a folder
     /// outside a repository, Git missing, or a host that does not answer.
     pub async fn git_of(&self, id: &ProjectId) -> Result<Option<GitInfo>, ProjectsError> {
-        let project = self.find(id).await?;
+        let project = self.find(id)?;
         Ok(self.git(&project.host, &project.path).await)
     }
 
-    async fn find(&self, id: &ProjectId) -> Result<Project, ProjectsError> {
+    fn find(&self, id: &ProjectId) -> Result<Project, ProjectsError> {
         if let Some(home) = self.home.as_ref().filter(|_| id.is_home()) {
             return Ok(home.clone());
         }
-        self.list
-            .lock()
-            .await
+        self.snapshot()
             .get(id)
             .cloned()
             .ok_or_else(|| ProjectError::NoSuch(id.clone()).into())
@@ -296,44 +358,77 @@ impl Projects {
             Err(StoreError::Conflict) => {
                 // Take the other window's list, so the next try builds on it.
                 *current = self.store.load().await?;
+                self.publish(&current);
                 self.revision.send_modify(|r| *r += 1);
                 return Err(StoreError::Conflict.into());
             }
             Err(e) => return Err(e.into()),
         }
         *current = next.clone();
+        self.publish(&current);
         self.revision.send_modify(|r| *r += 1);
         Ok(next)
     }
 
-    /// Two `git -C <folder>` calls: the top level, then the branch. Any
-    /// failure, a missing `git` included, gives `None`.
-    async fn git(&self, host: &HostRef, path: &HostPath) -> Option<GitInfo> {
-        let root = self
-            .git_line(host, path, &["rev-parse", "--show-toplevel"])
-            .await?;
-        let root = HostPath::parse(path.family(), &root).ok()?;
-        let branch = self
-            .git_line(host, path, &["symbolic-ref", "--short", "-q", "HEAD"])
-            .await
-            .filter(|b| b.chars().count() <= MAX_BRANCH);
-        Some(GitInfo { root, branch })
+    fn publish(&self, list: &ProjectList) {
+        *self
+            .published
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(list.clone());
     }
 
-    /// The first line `git -C <path> <args>` prints, when it exits 0 with
-    /// all its output and the line is text without control characters.
+    /// Two `git -C <folder>` calls run together, so the wait is one
+    /// deadline: the top level and the branch. Any failure, a missing `git`
+    /// included, gives `None`; a branch that cannot be read gives the root
+    /// alone.
+    async fn git(&self, host: &HostRef, path: &HostPath) -> Option<GitInfo> {
+        let (root, branch) = tokio::join!(
+            self.git_line(host, path, &["rev-parse", "--show-toplevel"]),
+            self.git_line(host, path, &["symbolic-ref", "--short", "-q", "HEAD"]),
+        );
+        let root = parse_root(path.family(), &root?)?;
+        let branch = branch.filter(|b| b.chars().count() <= MAX_BRANCH);
+        let confirmed = path.within(&root);
+        Some(GitInfo {
+            root,
+            branch,
+            confirmed,
+        })
+    }
+
+    /// The first line `git -C <path> <git_args>` prints, when it exits 0
+    /// with all its output and the line is text without control characters.
+    ///
+    /// Git runs without the repository's own settings that could run code
+    /// (no fsmonitor, no hooks), without optional locks, and without the
+    /// caller's `GIT_*` variables that move the repository or its config.
     async fn git_line(&self, host: &HostRef, path: &HostPath, git_args: &[&str]) -> Option<String> {
+        let null = match path.family() {
+            OsFamily::Posix => "/dev/null",
+            OsFamily::Windows => "NUL",
+        };
         // `path` is absolute, so it can never be read as an option.
-        let mut command = vec!["git".to_owned(), "-C".to_owned(), path.as_str().to_owned()];
+        let mut command: Vec<String> = [
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            &format!("core.hooksPath={null}"),
+            "--no-optional-locks",
+            "-C",
+            path.as_str(),
+        ]
+        .iter()
+        .map(|a| (*a).to_owned())
+        .collect();
         command.extend(git_args.iter().map(|a| (*a).to_owned()));
-        let output = self
-            .exec
-            .run(
-                host,
-                ExecRequest::new(command).limited(GIT_OUTPUT, GIT_TIMEOUT),
-            )
-            .await
-            .ok()?;
+        let mut request = ExecRequest::new(command).limited(GIT_OUTPUT, GIT_TIMEOUT);
+        request.env = vec![
+            ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
+            ("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned()),
+        ];
+        request.env_remove = GIT_SCRUB.iter().map(|n| (*n).to_owned()).collect();
+        let output = self.exec.run(host, request).await.ok()?;
         if output.code != Some(0) || output.truncated {
             return None;
         }
@@ -341,6 +436,46 @@ impl Projects {
         let line = text.lines().next()?.trim_end_matches('\r');
         (!line.is_empty() && !line.chars().any(char::is_control)).then(|| line.to_owned())
     }
+}
+
+/// Inherited variables that move git's repository, config or helpers.
+const GIT_SCRUB: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CONFIG*",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_ASKPASS",
+    "GIT_EXEC_PATH",
+];
+
+/// A root as git prints it. On a Windows family, git built for MSYS or
+/// Cygwin prints `/c/Work/x` for `C:\Work\x`.
+fn parse_root(family: OsFamily, text: &str) -> Option<HostPath> {
+    if family == OsFamily::Windows {
+        let b = text.as_bytes();
+        if b.len() >= 2
+            && b[0] == b'/'
+            && b[1].is_ascii_alphabetic()
+            && (b.len() == 2 || b[2] == b'/')
+        {
+            let drive = char::from(b[1]).to_ascii_uppercase();
+            let rest = text.get(2..).unwrap_or_default();
+            return HostPath::parse(
+                family,
+                &format!("{drive}:{}", if rest.is_empty() { "/" } else { rest }),
+            )
+            .ok();
+        }
+    }
+    HostPath::parse(family, text).ok()
 }
 
 #[cfg(test)]

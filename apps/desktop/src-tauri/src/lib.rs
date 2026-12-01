@@ -294,10 +294,11 @@ fn manage_projects<R: tauri::Runtime>(
     // This computer only: a saved host needs the SSH exec channel (ADR 0043),
     // which answers `Unreachable` until it exists.
     let store = Arc::new(JsonProjectStore::new(config_dir.join("projects.json")));
+    let local = Arc::new(LocalHost::new());
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
-        Arc::new(LocalHost),
-        Arc::new(LocalHost),
+        Arc::clone(&local) as Arc<dyn tauminus_app::ports::HostFolders>,
+        local as Arc<dyn tauminus_app::ports::HostExec>,
         hosts,
         home,
     ));

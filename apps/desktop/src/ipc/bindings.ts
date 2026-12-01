@@ -718,8 +718,13 @@ export type ForwardState = {
 
 export type GitView = {
 	root: string,
-	/**  `null` on a detached HEAD. */
+	/**  `null` on a detached HEAD or a branch name over 256 characters. */
 	branch: string | null,
+	/**
+	 *  The root holds the project folder as written. `false` for a symlinked
+	 *  folder or a root git reports elsewhere: show it as unconfirmed.
+	 */
+	confirmed: boolean,
 };
 
 /**  Grid size from the webview, validated before it reaches the use case. */
@@ -1027,7 +1032,10 @@ export type ProjectView = {
 	path: string,
 	name: string,
 	origin: ProjectOriginView,
-	/**  Place among its host's projects, from 0. */
+	/**
+	 *  Place among the stored projects of its host, from 0. Home is listed
+	 *  first and takes no place: its `order` is 0 and counts for nothing.
+	 */
 	order: number,
 	/**  The Home project of This computer: it never moves or goes away. */
 	home: boolean,

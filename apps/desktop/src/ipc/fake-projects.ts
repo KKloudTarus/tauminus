@@ -62,12 +62,31 @@ function bytes(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
+/** Control characters, and those that change how text reads or breaks lines. */
 function hasControl(text: string): boolean {
   for (const char of text) {
     const code = char.codePointAt(0) ?? 0;
-    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+    if (
+      code <= 0x1f ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x61c ||
+      code === 0x200e ||
+      code === 0x200f ||
+      (code >= 0x2028 && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069)
+    ) {
+      return true;
+    }
   }
   return false;
+}
+
+const DEVICES = new Set(["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]);
+
+/** A device name, with or without an extension: `NUL`, `com1.txt`. */
+function isDevice(name: string): boolean {
+  const stem = (name.split(".")[0] ?? name).replace(/ +$/u, "").toUpperCase();
+  return DEVICES.has(stem) || /^(COM|LPT)[1-9]$/u.test(stem);
 }
 
 /** Resolves `.` and `..` below a root, the way the backend does. */
@@ -102,7 +121,9 @@ export function normalisePath(family: OsFamily, text: string): string {
   }
   const unified = text.replaceAll("/", "\\");
   const check = (name: string) => {
-    if (reserved.test(name)) refuse(`the path has a name Windows does not allow: ${name}`);
+    if (reserved.test(name) || /[. ]$/u.test(name) || isDevice(name)) {
+      refuse(`the path has a name Windows does not allow: ${name}`);
+    }
   };
   let prefix: string;
   let rest: string;
@@ -132,7 +153,13 @@ export function normalisePath(family: OsFamily, text: string): string {
 
 /** What two paths compare as: Windows ignores case. */
 function key(family: OsFamily, path: string): string {
-  return family === "windows" ? path.toLowerCase() : path;
+  if (family === "posix") return path;
+  // Simple case pairs, but never a non-ASCII letter into ASCII: the Kelvin
+  // sign stays apart from `k`, as on NTFS.
+  return Array.from(path, (char) => {
+    const lower = char.toLowerCase();
+    return Array.from(lower).length === 1 && (char < "\u0080" || lower >= "\u0080") ? lower : char;
+  }).join("");
 }
 
 function within(family: OsFamily, path: string, root: string): boolean {
@@ -155,6 +182,10 @@ interface Stored {
   path: string;
   name: string;
   origin: ProjectView["origin"];
+}
+
+function duplicate(name: string): never {
+  return fail("invalid_argument", `path: this folder is already the project "${name}"`);
 }
 
 function chars(text: string): string[] {
@@ -253,12 +284,24 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
     }
     return stored.find((p) => p.id === id) ?? fail("not_found", `no project ${id}`);
   };
-  const withPath = (host: string | null, path: string): Stored | undefined =>
-    stored.find(
-      (p) => p.host === host && key(familyOf(host), p.path) === key(familyOf(host), path),
+  /** The refusals that come before the host is asked. */
+  const checkFolder = (host: string | null, path: string, except?: string): void => {
+    if (host === null && familyOf(null) === "windows" && path.startsWith("\\\\")) {
+      fail(
+        "invalid_argument",
+        "path: a network share (\\\\server\\share) cannot be a project on This computer",
+      );
+    }
+    const home = homeView()[0];
+    if (home && host === null && key(familyOf(null), home.path) === key(familyOf(null), path)) {
+      return duplicate(home.name);
+    }
+    const family = familyOf(host);
+    const other = stored.find(
+      (p) => p.host === host && p.id !== except && key(family, p.path) === key(family, path),
     );
-  const duplicate = (other: Stored): never =>
-    fail("invalid_argument", `path: this folder is already the project "${other.name}"`);
+    if (other) duplicate(other.name);
+  };
   const probe = (host: string | null, path: string): ProblemKind | null => {
     run += 1;
     const family = familyOf(host);
@@ -269,7 +312,9 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
     run += 1;
     const family = familyOf(host);
     const repo = options.repos?.find((r) => r.host === host && within(family, path, r.root));
-    return repo === undefined ? null : { root: repo.root, branch: repo.branch };
+    return repo === undefined
+      ? null
+      : { root: repo.root, branch: repo.branch, confirmed: within(family, path, repo.root) };
   };
 
   return {
@@ -304,8 +349,7 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
               .slice(0, 128)
               .join(""),
       );
-      const existing = withPath(host, path);
-      if (existing) return duplicate(existing);
+      checkFolder(host, path);
       const problem = probe(host, path);
       if (problem !== null) fail("invalid_argument", `path: ${problemMessage(problem)}`);
       if (stored.length >= MAX_PROJECTS) fail("limit_reached", `at most ${MAX_PROJECTS} projects`);
@@ -334,13 +378,19 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
     setPath: async (id, path) => {
       const project = find(id);
       const normal = normalisePath(familyOf(project.host), path);
+      // A twin keeps the folder it has, whoever shares it.
       if (key(familyOf(project.host), normal) !== key(familyOf(project.host), project.path)) {
-        const other = withPath(project.host, normal);
-        if (other && other.id !== id) return duplicate(other);
+        if (project.host !== null && !hostsNow().includes(project.host)) {
+          fail(
+            "unavailable",
+            `the saved host ${project.host} was deleted, so its folders cannot be reached`,
+          );
+        }
+        checkFolder(project.host, normal, id);
         const problem = probe(project.host, normal);
         if (problem !== null) fail("invalid_argument", `path: ${problemMessage(problem)}`);
+        project.path = normal;
       }
-      project.path = normal;
       return list();
     },
     remove: async (id) => {
@@ -365,6 +415,15 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
     check: async (id): Promise<ProjectCheck> => {
       const home = id === "home" ? homeView()[0] : undefined;
       const project = home === undefined ? find(id) : { host: null, path: home.path };
+      if (project.host !== null && !hostsNow().includes(project.host)) {
+        return {
+          problem: {
+            kind: "unreachable",
+            message: `the saved host ${project.host} was deleted`,
+          },
+          git: null,
+        };
+      }
       const problem = probe(project.host, project.path);
       if (problem !== null) {
         return { problem: { kind: problem, message: problemMessage(problem) }, git: null };

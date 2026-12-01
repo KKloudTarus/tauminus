@@ -386,3 +386,123 @@ fn ids_and_spaces_are_checked() {
     assert_eq!(ProjectOrigin::herdr(""), Err(ProjectError::Space));
     assert_eq!(ProjectOrigin::herdr("a\nb"), Err(ProjectError::Space));
 }
+
+#[test]
+fn windows_refuses_device_names_and_trailing_dots_or_spaces() {
+    for bad in [
+        r"C:\CON",
+        r"C:\a\NUL",
+        r"C:\a\com1.txt",
+        r"C:\a\Lpt9",
+        r"C:\prn.",
+        r"C:\aux .x",
+        r"C:\foo.",
+        r"C:\foo ",
+        r"C:\a\foo. \b",
+        r"\\srv\share ",
+        r"\\srv\nul",
+        r"\\srv\share\CONOUT$",
+    ] {
+        assert!(matches!(win(bad), Err(PathError::Name(_))), "{bad}");
+    }
+    // Names that only look like devices are fine, and POSIX has none of it.
+    for good in [
+        r"C:\com0",
+        r"C:\com10",
+        r"C:\console",
+        r"C:\a.b",
+        r"C:\.git",
+    ] {
+        assert!(win(good).is_ok(), "{good}");
+    }
+    assert!(posix("/CON/foo./bar ").is_ok());
+}
+
+#[test]
+fn the_folder_with_a_trailing_dot_cannot_become_a_second_project() {
+    // `C:\foo.` is refused, so it never sits beside `C:\foo`.
+    assert!(win(r"C:\foo.").is_err());
+    assert_eq!(win(r"C:\foo\.").unwrap(), win(r"C:\foo").unwrap());
+}
+
+#[test]
+fn windows_folds_case_by_simple_pairs_and_not_into_ascii() {
+    assert_eq!(win(r"C:\Éa").unwrap(), win(r"c:\éA").unwrap());
+    // The Kelvin sign is a different name from `k` on NTFS.
+    assert_ne!(win("C:\\\u{212a}").unwrap(), win(r"C:\k").unwrap());
+    assert_eq!(win(r"C:\K").unwrap(), win(r"C:\k").unwrap());
+}
+
+#[test]
+fn text_direction_and_line_separator_characters_are_refused() {
+    for c in [
+        '\u{2028}', '\u{2029}', '\u{202e}', '\u{202a}', '\u{2066}', '\u{200f}', '\u{061c}',
+    ] {
+        assert_eq!(posix(&format!("/a{c}b")), Err(PathError::Control), "{c:?}");
+        assert_eq!(win(&format!("C:\\a{c}b")), Err(PathError::Control), "{c:?}");
+    }
+}
+
+#[test]
+fn a_network_share_is_told_apart() {
+    assert!(win(r"\\srv\share\x").unwrap().is_network());
+    assert!(!win(r"C:\x").unwrap().is_network());
+    assert!(!posix("/x").unwrap().is_network());
+}
+
+#[test]
+fn a_twin_can_set_its_own_path_again() {
+    let one = saved("one");
+    let list = ProjectList::new(vec![
+        project("a", &one, "/x", 0),
+        project("b", &one, "/x", 1),
+    ]);
+    let mut list = list.unwrap();
+    // `b` shares `/x` with `a`; setting it again is no clash with itself.
+    list.set_path(&pid("b"), posix("/x/").unwrap()).unwrap();
+    list.set_path(&pid("a"), posix("/x").unwrap()).unwrap();
+    assert_eq!(
+        list.set_path(&pid("b"), posix("/y").unwrap()),
+        Ok(()),
+        "moving away is fine"
+    );
+    assert_eq!(
+        list.set_path(&pid("b"), posix("/x").unwrap()),
+        Err(ProjectError::Duplicate { name: "a".into() }),
+        "moving onto another project's folder is not"
+    );
+}
+
+#[test]
+fn sync_reads_saved_hosts_only_and_writing_back_keeps_local_projects() {
+    let web = saved("web");
+    let list = ProjectList::new(vec![
+        project("l1", &HostRef::Local, "/home/me/work", 0),
+        project("w1", &web, "/srv/a", 0),
+        project("w2", &web, "/srv/b", 1),
+    ])
+    .unwrap();
+    let synced: Vec<_> = list.synced().map(|p| p.id.to_string()).collect();
+    assert_eq!(synced, ["w1", "w2"]);
+    assert_eq!(list.local().count(), 1);
+    // A merge changes the synced part: one renamed, one gone, one new.
+    let mut merged: Vec<Project> = list.synced().cloned().collect();
+    merged.retain(|p| p.id != pid("w2"));
+    merged[0].name = Label::parse("renamed").unwrap();
+    merged.push(project("w3", &saved("db"), "/srv/c", 0));
+    let mut next = list.clone();
+    next.replace_synced(merged).unwrap();
+    let ids: Vec<_> = next.iter().map(|p| p.id.to_string()).collect();
+    assert_eq!(ids, ["l1", "w3", "w1"]);
+    assert_eq!(next.get(&pid("w1")).unwrap().name.as_str(), "renamed");
+    assert_eq!(next.get(&pid("l1")).unwrap().path.as_str(), "/home/me/work");
+    // An empty merge never drops This computer's projects.
+    next.replace_synced(vec![]).unwrap();
+    assert_eq!(next.len(), 1);
+    // A Local project in the synced input is a bug, and is refused.
+    assert!(matches!(
+        next.replace_synced(vec![project("x", &HostRef::Local, "/x", 0)]),
+        Err(ProjectError::LocalNotSynced(_))
+    ));
+    assert_eq!(next.len(), 1);
+}

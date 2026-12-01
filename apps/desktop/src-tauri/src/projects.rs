@@ -52,7 +52,8 @@ pub(crate) struct ProjectView {
     pub(crate) path: String,
     pub(crate) name: String,
     pub(crate) origin: ProjectOriginView,
-    /// Place among its host's projects, from 0.
+    /// Place among the stored projects of its host, from 0. Home is listed
+    /// first and takes no place: its `order` is 0 and counts for nothing.
     pub(crate) order: u32,
     /// The Home project of This computer: it never moves or goes away.
     pub(crate) home: bool,
@@ -62,8 +63,11 @@ pub(crate) struct ProjectView {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GitView {
     pub(crate) root: String,
-    /// `null` on a detached HEAD.
+    /// `null` on a detached HEAD or a branch name over 256 characters.
     pub(crate) branch: Option<String>,
+    /// The root holds the project folder as written. `false` for a symlinked
+    /// folder or a root git reports elsewhere: show it as unconfirmed.
+    pub(crate) confirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
@@ -182,6 +186,7 @@ fn git_view(git: &GitInfo) -> GitView {
     GitView {
         root: git.root.as_str().to_owned(),
         branch: git.branch.clone(),
+        confirmed: git.confirmed,
     }
 }
 

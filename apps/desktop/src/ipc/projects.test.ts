@@ -209,9 +209,9 @@ describe("fakeProjects", () => {
   it("reads the Git root and branch, and a folder without Git still works", async () => {
     const { client } = rig();
     const repo = await client.add({ host: "web", path: "/srv/api" });
-    expect(repo.git).toEqual({ root: "/srv/api", branch: "main" });
+    expect(repo.git).toEqual({ root: "/srv/api", branch: "main", confirmed: true });
     const detached = await client.add({ host: "db", path: "/srv/api" });
-    expect(detached.git).toEqual({ root: "/srv", branch: null });
+    expect(detached.git).toEqual({ root: "/srv", branch: null, confirmed: true });
     const plain = await client.add({ host: "web", path: "/srv/docs" });
     expect(plain.git).toBeNull();
     expect(plain.added.name).toBe("docs");
@@ -329,5 +329,97 @@ describe("fakeProjects", () => {
     expect(await client.list()).toHaveLength(2000);
     const all = await failure(client.add({ host: "h4", path: "/p519" }));
     expect(all.code).toBe("limit_reached");
+  });
+});
+
+describe("path rules added after review", () => {
+  it("refuses Windows device names, trailing dots and spaces", () => {
+    for (const bad of [
+      "C:\\CON",
+      "C:\\a\\NUL",
+      "C:\\a\\com1.txt",
+      "C:\\foo.",
+      "C:\\foo ",
+      "\\\\srv\\share ",
+    ]) {
+      expect(() => normalisePath("windows", bad)).toThrow(/^path: /u);
+    }
+    for (const good of ["C:\\com0", "C:\\com10", "C:\\console", "C:\\.git"]) {
+      expect(() => normalisePath("windows", good)).not.toThrow();
+    }
+    expect(normalisePath("posix", "/CON/foo./bar ")).toBe("/CON/foo./bar ");
+  });
+
+  it("refuses direction and line-separator characters", () => {
+    for (const char of ["\u2028", "\u202e", "\u2066", "\u200f"]) {
+      expect(() => normalisePath("posix", `/a${char}b`)).toThrow(/^path: /u);
+    }
+  });
+
+  it("folds case by simple pairs and keeps the Kelvin sign apart", async () => {
+    const client = fakeProjects({
+      localWindows: true,
+      folders: [
+        { host: null, path: "C:\\Éa" },
+        { host: null, path: "C:\\\u212a" },
+        { host: null, path: "C:\\k" },
+      ],
+    });
+    await client.add({ path: "C:\\Éa" });
+    await expect(client.add({ path: "c:\\éA" })).rejects.toThrow(/already the project/u);
+    await client.add({ path: "C:\\\u212a" });
+    const both = await client.add({ path: "C:\\k" });
+    expect(both.projects).toHaveLength(3);
+  });
+});
+
+describe("fakeProjects after review", () => {
+  it("refuses a network share on This computer and accepts it on a saved host", async () => {
+    const local = fakeProjects({ localWindows: true, folders: [] });
+    const refused = await failure(local.add({ path: "\\\\srv\\share\\x" }));
+    expect(refused.message).toMatch(/^path: a network share/u);
+    expect(local.commandsRun()).toBe(0);
+    const remote = fakeProjects({
+      windowsHosts: ["win"],
+      hosts: () => ["win"],
+      folders: [{ host: "win", path: "\\\\srv\\share\\x" }],
+    });
+    const added = await remote.add({ host: "win", path: "\\\\srv\\share\\x" });
+    expect(added.added.host).toBe("win");
+  });
+
+  it("refuses the home folder as a second project", async () => {
+    const client = fakeProjects({
+      home: "/home/me",
+      folders: [
+        { host: null, path: "/home/me" },
+        { host: null, path: "/w/a" },
+      ],
+    });
+    const error = await failure(client.add({ path: "/home/me/" }));
+    expect(error.message).toBe('path: this folder is already the project "Home"');
+    const { added } = await client.add({ path: "/w/a" });
+    const moved = await failure(client.setPath(added.id, "/home/me"));
+    expect(errorField(moved)).toBe("path");
+  });
+
+  it("names a deleted host and says unreachable, not a path error", async () => {
+    const hosts = ["web"];
+    const client = fakeProjects({
+      hosts: () => hosts,
+      folders: [
+        { host: "web", path: "/a" },
+        { host: "web", path: "/b" },
+      ],
+    });
+    const { added } = await client.add({ host: "web", path: "/a" });
+    hosts.length = 0;
+    const error = await failure(client.setPath(added.id, "/b"));
+    expect(error.code).toBe("unavailable");
+    expect(error.message).toContain("web");
+    expect(errorField(error)).toBeNull();
+    const checked = await client.check(added.id);
+    expect(checked.problem?.kind).toBe("unreachable");
+    expect(checked.problem?.message).toContain("web");
   });
 });

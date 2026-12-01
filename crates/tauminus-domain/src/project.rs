@@ -7,6 +7,12 @@
 //! A project names its host by id and never owns it: a project whose host
 //! was deleted stays in the list, so it comes back with the host (ADR 0042).
 //! The Home project of This computer is not stored; the use case adds it.
+//! Its `order` is not part of any list: the list shows it first, and the
+//! `order` of the stored projects of This computer counts from 0 without it.
+//!
+//! Projects of This computer are device-only. [`ProjectList::synced`] is what
+//! sync reads (saved hosts' projects), and [`ProjectList::replace_synced`]
+//! is how a merge writes back without touching them.
 
 mod path;
 
@@ -53,6 +59,8 @@ pub enum ProjectError {
     NoSuch(ProjectId),
     #[error("the Home project cannot be renamed, moved, removed or reordered")]
     Home,
+    #[error("project {0} is of This computer, which sync never carries")]
+    LocalNotSynced(ProjectId),
     #[error("position {position} is past the {len} projects on the host")]
     Position { position: usize, len: usize },
 }
@@ -243,6 +251,48 @@ impl ProjectList {
         self.projects.iter().filter(move |p| p.host == *host)
     }
 
+    /// A project on `host` with this folder other than `except`.
+    #[must_use]
+    pub fn other_with_path(
+        &self,
+        host: &HostRef,
+        path: &HostPath,
+        except: &ProjectId,
+    ) -> Option<&Project> {
+        self.projects
+            .iter()
+            .find(|p| p.host == *host && p.path == *path && p.id != *except)
+    }
+
+    /// The projects sync reads: those of saved hosts. A project of This
+    /// computer holds a path that means nothing on another device, so it
+    /// never leaves this one (ADR 0030).
+    pub fn synced(&self) -> impl Iterator<Item = &Project> {
+        self.projects
+            .iter()
+            .filter(|p| matches!(p.host, HostRef::Saved(_)))
+    }
+
+    /// The projects of This computer: the device-only part of the file.
+    pub fn local(&self) -> impl Iterator<Item = &Project> {
+        self.projects.iter().filter(|p| p.host == HostRef::Local)
+    }
+
+    /// Replaces the synced projects with `synced` (a sync's merge) and keeps
+    /// every project of This computer as it is. A project of This computer
+    /// in `synced` is refused. O(n log n).
+    pub fn replace_synced(&mut self, synced: Vec<Project>) -> Result<(), ProjectError> {
+        let mut all: Vec<Project> = self.local().cloned().collect();
+        for p in synced {
+            if p.host == HostRef::Local {
+                return Err(ProjectError::LocalNotSynced(p.id));
+            }
+            all.push(p);
+        }
+        *self = Self::new(all)?;
+        Ok(())
+    }
+
     /// The project on `host` with this folder, if any.
     #[must_use]
     pub fn with_path(&self, host: &HostRef, path: &HostPath) -> Option<&Project> {
@@ -323,9 +373,11 @@ impl ProjectList {
     /// no-op.
     pub fn set_path(&mut self, id: &ProjectId, path: HostPath) -> Result<(), ProjectError> {
         let i = self.index(id)?;
-        if let Some(other) = self.with_path(&self.projects[i].host, &path)
-            && other.id != *id
-        {
+        if self.projects[i].path == path {
+            // A twin keeps the folder it has, whoever shares it.
+            return Ok(());
+        }
+        if let Some(other) = self.other_with_path(&self.projects[i].host, &path, id) {
             return Err(ProjectError::Duplicate {
                 name: other.name.as_str().to_owned(),
             });

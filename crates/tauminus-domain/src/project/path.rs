@@ -29,8 +29,10 @@ pub enum PathError {
     Empty,
     #[error("a path is at most {MAX_PATH} bytes")]
     TooLong,
-    #[error("a path holds no NUL or control characters")]
+    #[error("a path holds no NUL, control or text-direction characters")]
     Control,
+    #[error("a network share (\\\\server\\share) cannot be a project on This computer")]
+    Network,
     #[error(
         "the path must be absolute, from / on Linux and macOS, or from a drive or share on Windows"
     )]
@@ -67,7 +69,7 @@ impl HostPath {
         if text.len() > MAX_PATH {
             return Err(PathError::TooLong);
         }
-        if text.chars().any(char::is_control) {
+        if text.chars().any(|c| c.is_control() || is_direction(c)) {
             return Err(PathError::Control);
         }
         let normal = match family {
@@ -79,7 +81,7 @@ impl HostPath {
         }
         let key = match family {
             OsFamily::Posix => normal.clone(),
-            OsFamily::Windows => normal.to_lowercase(),
+            OsFamily::Windows => normal.chars().flat_map(fold).collect(),
         };
         Ok(Self {
             family,
@@ -118,6 +120,12 @@ impl HostPath {
             OsFamily::Posix => '/',
             OsFamily::Windows => '\\',
         }
+    }
+
+    /// Whether this is a `\\server\share` path.
+    #[must_use]
+    pub fn is_network(&self) -> bool {
+        self.family == OsFamily::Windows && self.text.starts_with("\\\\")
     }
 
     /// The last name, or `None` for a root (`/`, `C:\`, `\\server\share`).
@@ -191,6 +199,29 @@ impl fmt::Display for HostPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.text)
     }
+}
+
+/// Characters that change how text reads or breaks lines: they let a path
+/// display as another one.
+fn is_direction(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Folds one character the way NTFS compares names, as near as a table
+/// free rule gets: ASCII and simple case pairs. A fold that would turn a
+/// non-ASCII character into ASCII (the Kelvin sign into `k`) is not made,
+/// because NTFS keeps those names apart.
+fn fold(c: char) -> impl Iterator<Item = char> {
+    let mut lower = c.to_lowercase();
+    let one = match (lower.next(), lower.next()) {
+        (Some(l), None) if c.is_ascii() || !l.is_ascii() => l,
+        _ => c,
+    };
+    std::iter::once(one)
 }
 
 /// Resolves `.` and `..` over `parts` below a root: `..` at the root
@@ -278,13 +309,29 @@ fn windows(text: &str) -> Result<String, PathError> {
 }
 
 /// A name Windows refuses: reserved characters, which also keeps out
-/// alternate data streams (`:`) and the `\\?\` and `\\.\` device prefixes.
+/// alternate data streams (`:`) and the `\\?\` and `\\.\` device prefixes;
+/// a trailing dot or space, which Windows drops, so `foo.` and `foo` would
+/// be one folder under two spellings; and device names (`CON`, `NUL`,
+/// `COM1`, ...) with or without an extension.
 fn check_name(name: &str) -> Result<(), PathError> {
-    if name
+    let bad = name
         .chars()
         .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
-    {
+        || name.ends_with(['.', ' '])
+        || is_device(name);
+    if bad {
         return Err(PathError::Name(name.to_owned()));
     }
     Ok(())
+}
+
+fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && matches!(upper.as_bytes()[3], b'1'..=b'9'))
 }

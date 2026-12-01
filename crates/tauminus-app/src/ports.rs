@@ -1057,6 +1057,12 @@ pub struct ExecRequest {
     pub max_output: usize,
     /// The call is stopped and reported [`ExecError::TimedOut`] after this.
     pub timeout: std::time::Duration,
+    /// Variables set for the command.
+    pub env: Vec<(String, String)>,
+    /// Inherited variables the command must not see: a name, or a prefix
+    /// ending in `*`. A host adapter that cannot remove variables (an SSH
+    /// exec channel) must refuse a request that needs it or say so.
+    pub env_remove: Vec<String>,
 }
 
 impl ExecRequest {
@@ -1067,6 +1073,8 @@ impl ExecRequest {
             argv,
             max_output: EXEC_OUTPUT,
             timeout: EXEC_TIMEOUT,
+            env: Vec::new(),
+            env_remove: Vec::new(),
         }
     }
 

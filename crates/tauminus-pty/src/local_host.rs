@@ -6,17 +6,46 @@
 //! same ports over an SSH exec channel.
 
 use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
 
 use tauminus_app::ports::{
     BoxFuture, ExecError, ExecOutput, ExecRequest, FolderProblem, HostExec, HostFolders,
 };
 use tauminus_domain::{HostPath, HostRef, OsFamily};
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
+use tokio::sync::Semaphore;
+
+/// Calls running at once. A call past it waits, inside its own deadline.
+const CONCURRENT: usize = 4;
+/// How long a folder probe may take. A stuck mount keeps its blocking
+/// thread until the system gives up, but the caller is told after this.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// After the command exits, how long its output may still be read: a
+/// grandchild that keeps the pipe open must not hold the call.
+const DRAIN: Duration = Duration::from_millis(200);
 
 /// The machine the app runs on.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LocalHost;
+#[derive(Debug, Clone)]
+pub struct LocalHost {
+    slots: Arc<Semaphore>,
+}
+
+impl Default for LocalHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LocalHost {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(CONCURRENT)),
+        }
+    }
+}
 
 const REMOTE: &str = "saved hosts are not reachable by this adapter";
 
@@ -30,20 +59,28 @@ impl HostExec for LocalHost {
             if *host != HostRef::Local {
                 return Err(ExecError::Unreachable(REMOTE.to_owned()));
             }
-            let timeout = request.timeout;
-            tokio::time::timeout(timeout, run_local(request))
+            let deadline = tokio::time::Instant::now() + request.timeout;
+            let _slot = tokio::time::timeout_at(deadline, self.slots.acquire())
                 .await
-                // The child was dropped with the future, and `kill_on_drop`
-                // ended it.
                 .map_err(|_| ExecError::TimedOut)?
+                .map_err(|e| ExecError::Spawn(e.to_string()))?;
+            run_local(request, deadline).await
         })
     }
 }
 
-/// Spawns the program, keeps at most `max_output` bytes of stdout and kills
-/// the child once more would come. stdin and stderr are closed: a program
-/// that waits for input gets end of file.
-async fn run_local(request: ExecRequest) -> Result<ExecOutput, ExecError> {
+/// Spawns the program in its own process group, keeps at most `max_output`
+/// bytes of stdout and stops the program once more would come. stdin and
+/// stderr are closed: a program that waits for input gets end of file.
+///
+/// A deadline kills the whole group (on Windows a job object would be
+/// needed; that is not done, and is unverified). A program that exits while
+/// a grandchild still holds the output pipe returns what it wrote, after
+/// [`DRAIN`].
+async fn run_local(
+    request: ExecRequest,
+    deadline: tokio::time::Instant,
+) -> Result<ExecOutput, ExecError> {
     let Some((program, args)) = request.argv.split_first() else {
         return Err(ExecError::Spawn("no command".to_owned()));
     };
@@ -54,38 +91,120 @@ async fn run_local(request: ExecRequest) -> Result<ExecOutput, ExecError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    for name in std::env::vars_os().map(|(name, _)| name) {
+        let name = name.to_string_lossy();
+        if request.env_remove.iter().any(|r| removes(r, &name)) {
+            command.env_remove(&*name);
+        }
+    }
+    command.envs(request.env.iter().map(|(k, v)| (k, v)));
+    #[cfg(unix)]
+    command.process_group(0);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = command
         .spawn()
         .map_err(|e| ExecError::Spawn(format!("{program}: {e}")))?;
-    let mut stdout = child
+    let pid = child.id();
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| ExecError::Spawn("no output pipe".to_owned()))?;
-    let cap = request.max_output;
-    let mut bytes = Vec::new();
-    // One byte past the cap tells "exactly full" from "more to come".
-    (&mut stdout)
-        .take(cap as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|e| ExecError::Spawn(e.to_string()))?;
-    let truncated = bytes.len() > cap;
-    if truncated {
-        bytes.truncate(cap);
-        let _ = child.start_kill();
+    let work = collect(&mut child, stdout, request.max_output);
+    if let Ok(result) = tokio::time::timeout_at(deadline, work).await {
+        return result;
     }
-    drop(stdout);
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| ExecError::Spawn(e.to_string()))?;
+    stop(&mut child, pid);
+    let _ = child.wait().await;
+    Err(ExecError::TimedOut)
+}
+
+/// Whether the rule `rule` (a name, or a prefix ending in `*`) names `name`.
+fn removes(rule: &str, name: &str) -> bool {
+    match rule.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == rule,
+    }
+}
+
+/// Ends the child and its process group.
+fn stop(child: &mut Child, pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.start_kill();
+}
+
+/// Reads output until the child exits, then drains for [`DRAIN`] more.
+async fn collect(
+    child: &mut Child,
+    mut stdout: tokio::process::ChildStdout,
+    cap: usize,
+) -> Result<ExecOutput, ExecError> {
+    let pid = child.id();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    let mut eof = false;
+    let status = loop {
+        tokio::select! {
+            biased;
+            status = child.wait() => {
+                break status.map_err(|e| ExecError::Spawn(e.to_string()))?;
+            }
+            read = stdout.read(&mut chunk), if !eof => {
+                let n = read.map_err(|e| ExecError::Spawn(e.to_string()))?;
+                if n == 0 {
+                    eof = true;
+                } else if take(&mut bytes, &chunk[..n], cap) {
+                    truncated = true;
+                    stop(child, pid);
+                    break child
+                        .wait()
+                        .await
+                        .map_err(|e| ExecError::Spawn(e.to_string()))?;
+                }
+            }
+        }
+    };
+    if !eof && !truncated {
+        let drain = async {
+            loop {
+                match stdout.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if take(&mut bytes, &chunk[..n], cap) {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        let _ = tokio::time::timeout(DRAIN, drain).await;
+    }
     Ok(ExecOutput {
         code: status.code(),
         stdout: bytes,
         truncated,
     })
+}
+
+/// Appends up to the cap. `true` when more came than fits.
+fn take(bytes: &mut Vec<u8>, chunk: &[u8], cap: usize) -> bool {
+    let room = cap.saturating_sub(bytes.len());
+    if chunk.len() > room {
+        bytes.extend_from_slice(&chunk[..room]);
+        return true;
+    }
+    bytes.extend_from_slice(chunk);
+    false
 }
 
 impl HostFolders for LocalHost {
@@ -111,10 +230,28 @@ impl HostFolders for LocalHost {
             if *host != HostRef::Local {
                 return Err(FolderProblem::Unreachable(REMOTE.to_owned()));
             }
+            // A share would make Windows send the user's credentials to
+            // whatever server the path names.
+            if path.is_network() {
+                return Err(FolderProblem::Unreadable(
+                    "a network share is not checked from This computer".to_owned(),
+                ));
+            }
             let path = std::path::PathBuf::from(path.as_str());
-            tokio::task::spawn_blocking(move || probe_dir(&path))
+            let unreachable = || FolderProblem::Unreachable("did not answer".to_owned());
+            let work = async {
+                let _slot = self
+                    .slots
+                    .acquire()
+                    .await
+                    .map_err(|e| FolderProblem::Unreachable(e.to_string()))?;
+                tokio::task::spawn_blocking(move || probe_dir(&path))
+                    .await
+                    .map_err(|e| FolderProblem::Unreachable(e.to_string()))?
+            };
+            tokio::time::timeout(PROBE_TIMEOUT, work)
                 .await
-                .map_err(|e| FolderProblem::Unreachable(e.to_string()))?
+                .map_err(|_| unreachable())?
         })
     }
 }
@@ -146,14 +283,14 @@ mod tests {
 
     #[tokio::test]
     async fn runs_an_argv_and_reports_the_status() {
-        let out = LocalHost
+        let out = LocalHost::new()
             .run(&HostRef::Local, run(&["echo", "a  b;c"]))
             .await
             .unwrap();
         assert_eq!(out.stdout, b"a  b;c\n");
         assert_eq!(out.code, Some(0));
         assert!(!out.truncated);
-        let out = LocalHost
+        let out = LocalHost::new()
             .run(&HostRef::Local, run(&["sh", "-c", "exit 3"]))
             .await
             .unwrap();
@@ -162,7 +299,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_argument_is_never_read_by_a_shell() {
-        let out = LocalHost
+        let out = LocalHost::new()
             .run(&HostRef::Local, run(&["printf", "%s", "$(echo hacked)"]))
             .await
             .unwrap();
@@ -173,12 +310,18 @@ mod tests {
     async fn output_is_capped_and_the_program_stopped() {
         let request =
             run(&["sh", "-c", "yes | head -c 1000000"]).limited(1000, Duration::from_secs(10));
-        let out = LocalHost.run(&HostRef::Local, request).await.unwrap();
+        let out = LocalHost::new()
+            .run(&HostRef::Local, request)
+            .await
+            .unwrap();
         assert!(out.truncated);
         assert_eq!(out.stdout.len(), 1000);
         // Exactly at the cap is not truncated.
         let request = run(&["sh", "-c", "printf 12345"]).limited(5, Duration::from_secs(10));
-        let out = LocalHost.run(&HostRef::Local, request).await.unwrap();
+        let out = LocalHost::new()
+            .run(&HostRef::Local, request)
+            .await
+            .unwrap();
         assert!(!out.truncated);
         assert_eq!(out.stdout, b"12345");
     }
@@ -187,14 +330,14 @@ mod tests {
     async fn a_slow_program_times_out_and_a_missing_one_is_a_spawn_error() {
         let request = run(&["sleep", "30"]).limited(10, Duration::from_millis(100));
         assert_eq!(
-            LocalHost.run(&HostRef::Local, request).await,
+            LocalHost::new().run(&HostRef::Local, request).await,
             Err(ExecError::TimedOut)
         );
-        let missing = LocalHost
+        let missing = LocalHost::new()
             .run(&HostRef::Local, run(&["tauminus-no-such-program"]))
             .await;
         assert!(matches!(missing, Err(ExecError::Spawn(_))));
-        let empty = LocalHost.run(&HostRef::Local, run(&[])).await;
+        let empty = LocalHost::new().run(&HostRef::Local, run(&[])).await;
         assert!(matches!(empty, Err(ExecError::Spawn(_))));
     }
 
@@ -202,16 +345,16 @@ mod tests {
     async fn a_saved_host_is_not_reachable_here() {
         let host = HostRef::Saved(tauminus_domain::HostId::parse("web").unwrap());
         assert!(matches!(
-            LocalHost.run(&host, run(&["true"])).await,
+            LocalHost::new().run(&host, run(&["true"])).await,
             Err(ExecError::Unreachable(_))
         ));
         assert!(matches!(
-            LocalHost.family(&host).await,
+            LocalHost::new().family(&host).await,
             Err(FolderProblem::Unreachable(_))
         ));
         let path = HostPath::parse(OsFamily::Posix, "/").unwrap();
         assert!(matches!(
-            LocalHost.probe(&host, &path).await,
+            LocalHost::new().probe(&host, &path).await,
             Err(FolderProblem::Unreachable(_))
         ));
     }
@@ -224,9 +367,12 @@ mod tests {
         std::fs::write(dir.join("file"), "x").unwrap();
         let probe = |p: &std::path::Path| {
             let path = HostPath::parse(OsFamily::Posix, p.to_str().unwrap()).unwrap();
-            async move { LocalHost.probe(&HostRef::Local, &path).await }
+            async move { LocalHost::new().probe(&HostRef::Local, &path).await }
         };
-        assert_eq!(LocalHost.family(&HostRef::Local).await, Ok(OsFamily::Posix));
+        assert_eq!(
+            LocalHost::new().family(&HostRef::Local).await,
+            Ok(OsFamily::Posix)
+        );
         assert_eq!(probe(&dir.join("sub")).await, Ok(()));
         assert_eq!(probe(&dir.join("nope")).await, Err(FolderProblem::Missing));
         assert_eq!(
@@ -248,5 +394,150 @@ mod tests {
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_cap_of_usize_max_does_not_overflow() {
+        let request = run(&["echo", "hi"]).limited(usize::MAX, Duration::from_secs(10));
+        let out = LocalHost::new()
+            .run(&HostRef::Local, request)
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, b"hi\n");
+        assert!(!out.truncated);
+        let request = run(&["echo", "hi"]).limited(0, Duration::from_secs(10));
+        let out = LocalHost::new()
+            .run(&HostRef::Local, request)
+            .await
+            .unwrap();
+        assert!(out.truncated);
+        assert_eq!(out.stdout, b"");
+    }
+
+    #[tokio::test]
+    async fn a_grandchild_holding_the_pipe_does_not_hold_the_call() {
+        let started = std::time::Instant::now();
+        let request = run(&["sh", "-c", "echo out; sleep 4 &"]);
+        let out = LocalHost::new()
+            .run(&HostRef::Local, request)
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, b"out\n");
+        assert_eq!(out.code, Some(0));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn a_timeout_kills_the_whole_process_group() {
+        let dir = std::env::temp_dir().join(format!("tauminus-pty-group-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let request = run(&["sh", "-c", &script]).limited(100, Duration::from_millis(500));
+        assert_eq!(
+            LocalHost::new().run(&HostRef::Local, request).await,
+            Err(ExecError::TimedOut)
+        );
+        let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+        let mut gone = false;
+        for _ in 0..40 {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if !alive {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(gone, "the grandchild outlived the call");
+    }
+
+    #[tokio::test]
+    async fn the_environment_is_scrubbed_and_set_as_asked() {
+        let host = LocalHost::new();
+        let plain = host.run(&HostRef::Local, run(&["env"])).await.unwrap();
+        let text = String::from_utf8_lossy(&plain.stdout).into_owned();
+        assert!(
+            text.contains("CARGO_"),
+            "the test run inherits cargo's variables"
+        );
+        let mut request = run(&["env"]);
+        request.env_remove = vec!["CARGO_*".into(), "PATH".into()];
+        request.env = vec![("GIT_TERMINAL_PROMPT".into(), "0".into())];
+        let out = host.run(&HostRef::Local, request).await;
+        // `env` itself needs a PATH to be found in some setups; either it
+        // ran without the variables, or it could not start at all.
+        if let Ok(out) = out {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(!text.contains("CARGO_"), "{text}");
+            assert!(!text.lines().any(|l| l.starts_with("PATH=")));
+            assert!(text.contains("GIT_TERMINAL_PROMPT=0"));
+        }
+        let mut request = run(&["sh", "-c", "echo \"${CARGO_PKG_NAME-unset}:$GIT_X\""]);
+        request.env_remove = vec!["CARGO_PKG_NAME".into()];
+        request.env = vec![("GIT_X".into(), "1".into())];
+        let out = host.run(&HostRef::Local, request).await.unwrap();
+        assert_eq!(out.stdout, b"unset:1\n");
+        assert!(removes("GIT_CONFIG*", "GIT_CONFIG_COUNT"));
+        assert!(removes("GIT_DIR", "GIT_DIR"));
+        assert!(!removes("GIT_DIR", "GIT_DIR2"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_cannot_start_reports_no_answer() {
+        let host = LocalHost::new();
+        // Every slot taken, as when four stuck calls hold them.
+        let held = host.slots.acquire_many(4).await.unwrap();
+        let path = HostPath::parse(OsFamily::Posix, "/").unwrap();
+        assert_eq!(
+            host.probe(&HostRef::Local, &path).await,
+            Err(FolderProblem::Unreachable("did not answer".into()))
+        );
+        drop(held);
+        assert_eq!(host.probe(&HostRef::Local, &path).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_run_past_the_slots_waits_inside_its_deadline() {
+        let host = LocalHost::new();
+        let held = host.slots.acquire_many(4).await.unwrap();
+        let request = run(&["true"]).limited(10, Duration::from_millis(100));
+        assert_eq!(
+            host.run(&HostRef::Local, request).await,
+            Err(ExecError::TimedOut)
+        );
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn four_runs_go_at_once_and_the_rest_queue() {
+        let host = LocalHost::new();
+        let started = std::time::Instant::now();
+        let runs = (0..8).map(|_| {
+            let host = host.clone();
+            tokio::spawn(async move { host.run(&HostRef::Local, run(&["sleep", "0.3"])).await })
+        });
+        for r in runs.collect::<Vec<_>>() {
+            r.await.unwrap().unwrap();
+        }
+        // Two waves of four: a third wave would mean fewer than four slots.
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(550), "{took:?}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_network_share_is_not_probed_here() {
+        // Built from a Windows path; on Unix the probe still refuses it
+        // before any file call.
+        let path = HostPath::parse(OsFamily::Windows, r"\\srv\share\x").unwrap();
+        let out = LocalHost::new().probe(&HostRef::Local, &path).await;
+        assert!(matches!(out, Err(FolderProblem::Unreadable(_))));
     }
 }

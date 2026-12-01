@@ -68,3 +68,11 @@ fn a_problem_keeps_its_cause_in_the_message() {
     assert_eq!(view.kind, ProblemKind::Unreadable);
     assert!(view.message.contains("permission denied"));
 }
+
+#[test]
+fn a_deleted_host_is_unavailable_and_carries_no_field() {
+    let gone: CommandError = ProjectsError::HostGone(HostId::parse("web").unwrap()).into();
+    assert_eq!(gone.code, ErrorCode::Unavailable);
+    assert!(gone.message.contains("web"));
+    assert!(!gone.message.starts_with("path: "));
+}
