@@ -157,7 +157,10 @@ fn a_service_that_does_not_answer_is_not_an_error_of_the_tunnel() {
     });
     assert_eq!(down.state, ServiceKind::NotResponding);
     assert_eq!(down.cause.as_deref(), Some("connection refused"));
-    assert!(down.at.is_some_and(|at| (at - 1_700_000_000_000.0).abs() < 1.0));
+    assert!(
+        down.at
+            .is_some_and(|at| (at - 1_700_000_000_000.0).abs() < 1.0)
+    );
     assert_eq!(
         ServiceSpec::from(&ServiceState::NotChecked).state,
         ServiceKind::NotChecked
