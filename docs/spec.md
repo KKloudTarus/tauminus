@@ -539,7 +539,7 @@ registry that feeds labels, key matching and the Settings editor. A few that a
 user meets daily: split right **Ctrl+Shift+D** and split down **Ctrl+Shift+E**
 (⌘D and ⌘⇧D), maximise pane **Ctrl+Shift+Enter**, close pane **Ctrl+Shift+X**,
 close tab **Ctrl+Shift+W** (⌘W), save **Ctrl+S** or **⌘S** only while the editor
-has focus, and Settings **Ctrl+,** or **⌘,**. **Ctrl+\** is never bound.
+has focus, and Settings **Ctrl+,** or **⌘,**. `Ctrl+\` is never bound.
 Interrupt, clear screen and reverse search go to the terminal and cannot be
 rebound.
 
