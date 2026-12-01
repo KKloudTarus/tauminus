@@ -29,7 +29,6 @@ serde_json.workspace = true
 sha2 = "0.11"
 specta.workspace = true
 specta-typescript.workspace = true
-tauminus-ai.workspace = true
 tauminus-app.workspace = true
 tauminus-import.workspace = true
 tauminus-cloud.workspace = true
