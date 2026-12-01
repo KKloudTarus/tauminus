@@ -237,13 +237,14 @@ arrive during a write coalesce into one more write of the latest text.
 | Step | Action | If it fails or the host answers wrong |
 |---|---|---|
 | 1 | Encode the snapshot. Refuse over 10 MB. | Not saved with the reason. Nothing on the host. |
-| 2 | Eligibility, first check: policy read from the backend for this host, write permission by opening the target for write without truncation, then closing it. | Not saved. An auto save also stops. If the policy cannot be read or times out, the answer is deny. |
-| 3 | Conflict check against the baseline (next section). | Conflict, edits kept, Reload, Compare or Overwrite. |
+| 2 | Eligibility, first check: policy read from the backend for this host. `lstat` of the target: if it is missing, go to Recreate below and skip the rest of this step. Otherwise write permission by opening the target for write without truncation, then closing it. | Not saved. An auto save also stops. If the policy cannot be read or times out, the answer is deny. |
+| 3 | Conflict check against the baseline (next section). It records the identity it observed: size, modification time and hash. | Conflict, edits kept, Reload, Compare or Overwrite. A target that vanished since step 2 goes to Recreate. |
 | 4 | Create `.<name>.tauminus-save-<random>` in the target's folder with `EXCL`, mode 0600. Write in chunks. Ask the server to flush (`fsync@openssh.com`) when it offers it. Set the target's mode on the handle, without setuid, setgid or sticky, as an upload does (ADR 0010). Close. | Remove the staged file, report Not saved. If the connection is gone the removal cannot run: see disconnect below. |
-| 5 | Eligibility, second check: same policy version as step 2, and `stat` of the target equal to step 3. | Remove the staged file. Not saved, or Conflict if the target changed. |
+| 5 | Eligibility, second check: same policy version as step 2. Then the content recheck: `stat` of the target, a read of it and its SHA-256, then `stat` again. All must equal the baseline in force (see Conflicts: the last confirmed one, or the one the user approved with Overwrite). | Remove the staged file. Conflict if the target differs or changed during the read, Recreate if it is gone. Not saved on a policy change. |
 | 6 | Replace: `posix-rename@openssh.com` on SFTP, `rename` on the local file system. | `CannotReplace` (below), or the host's error with the original untouched. |
 | 7 | `stat` the target, record the new baseline, show Saved with the time. | The write is done. A failed `stat` keeps the old baseline, so the next save reports a conflict instead of overwriting blindly. |
 
+Step 5 is the last act before the rename. Nothing is staged or read after it.
 Saved shows only after step 6 returns success. A reply lost in step 6 is
 covered under disconnect.
 
@@ -277,6 +278,40 @@ read-only target can only be saved this way (11-R13).
 A save that fails stops auto save for that file until a manual save succeeds
 (11-R13). Retry runs the whole table again, including both checks.
 
+### Recreate: the target is missing
+
+A target that was deleted or moved since the open or the last save is not a
+conflict with an edit, and Overwrite does not apply to it. The backend
+detects it at step 2, at step 3 and at step 5, and stops there with the state
+Not saved and a banner: "The file is gone from <host>. Recreate it, or Save as
+a new path." The buttons are **Recreate** and **Save as**. Reload is absent,
+since there is nothing to load. Auto save stops and never recreates a file by
+itself. **Recreate** is a
+separate action that runs the table again with these differences:
+
+- Step 2 needs no write probe. The write check is the creation of the staged
+  file in step 4, which also proves the folder is writable.
+- Step 3 and the content recheck do not apply. Step 5 checks the policy and
+  that `lstat` of the path still finds nothing.
+- Staged file: the same `.<name>.tauminus-save-<random>`, created with `EXCL`
+  and mode 0600, written and flushed as in step 4.
+- Mode of the new file: the mode recorded in the baseline from the last
+  `stat`, without setuid, setgid or sticky bits, set on the handle. A baseline
+  with no mode gets 0644 minus the local umask on This computer, and 0600 on a
+  host, which is the narrowest. The owner is the login user. The old owner,
+  group, ACLs and attributes are not restored.
+- Publish: a rename that refuses an existing name, the one Save as uses (SFTP
+  rename on a host, hard link then removal of the staged name locally). The
+  server applies it atomically, so if another writer recreated the path after
+  step 5 the rename fails with `Exists`. Nothing is replaced. The staged file
+  is removed, and the save goes back to step 3, which now finds a target and
+  shows the normal conflict dialog with Reload, Compare and Overwrite.
+- The parent folder is missing: the save fails at step 4 with the host's
+  message. The state is Not saved, the banner offers **Save as**, and no
+  folder is created. The editor never creates folders.
+- A success sets a new baseline from the `stat` and the bytes written, as in
+  step 7.
+
 ### Conflicts
 
 Baseline: the `stat` size and modification time, and the SHA-256 of the bytes,
@@ -286,8 +321,7 @@ bytes written. SHA-256 is already a dependency of `tauminus-app`.
 
 The check at step 3:
 
-1. The target is gone: conflict, with **Overwrite** recreating it and **Save
-   as** offered.
+1. The target is gone: not a conflict. Recreate (above).
 2. Size or modification time differs from the baseline: conflict. No hash is
    read.
 3. Both equal: read the file (at most 10 MB) and compare its hash. A different
@@ -295,9 +329,13 @@ The check at step 3:
    the same second. SFTP version 3 reports whole seconds, so this case is
    reachable on a host.
 
-Cost: one `stat`, plus a read of the whole file when size and time match.
-That is O(size) per save, with size at most 10 MB, and the one-write-in-flight
-rule keeps these reads from stacking. A user on a slow link who edits a large
+When a conflict is raised, the backend reads the file once to record the
+observed size, time and hash, whatever raised it. That is what the dialog's
+Compare shows and what Overwrite approves.
+
+Cost: one `stat`, plus a read of the whole file when size and time match, and
+the recheck read of step 5. That is O(size) per save with two reads, size at
+most 10 MB, and the one-write-in-flight rule keeps these reads from stacking. A user on a slow link who edits a large
 file can turn auto save off.
 
 The options:
@@ -306,13 +344,27 @@ The options:
   so Ctrl+Z brings the edits back. It sets a new baseline.
 - **Compare** opens `@codemirror/merge` with the file on the left and the
   buffer on the right. It changes nothing on the host.
-- **Overwrite** skips step 3 once and runs the rest. Its success sets a new
-  baseline.
+- **Overwrite** approves the identity the dialog recorded (size, time and
+  hash). It skips step 3 once and runs the rest, and step 5 rechecks against
+  that approved identity. The old baseline no longer applies. If the file changed
+  again after the dialog, step 5 raises a new conflict and the user chooses
+  again. Success sets a new baseline.
 
-One window remains. A writer that lands between step 5 and step 6, a few
-milliseconds locally and about one round trip on a host, is replaced without
-notice. SFTP has no compare-and-swap rename, so this stays open, as the text
-above already says.
+One window remains. It runs from the end of the recheck in step 5 (the
+second `stat`) to the moment the server applies the rename in step 6. That is
+about one round trip to the host, 20 to 200 ms in this ADR's workload, and
+microseconds to milliseconds locally. A writer that lands inside it is replaced. It goes unseen when the
+recheck has already read the bytes it changed, or when the change keeps the
+size and the one-second time the second `stat` compared. SFTP
+version 3 has no conditional rename, no compare-and-swap and no portable
+lock, so the check and the rename cannot be made one step over SFTP. The
+recheck sits last and the staged file is complete before it, so the window
+does not grow with the file's size.
+
+If the rename lands over a newer edit, the user sees Saved. The other
+writer's change is gone from the file, and no copy of the replaced file is
+kept, because keeping one by renaming it away first would leave a moment with
+no file. This residual risk is accepted.
 
 ### Disconnect and restart
 
@@ -328,6 +380,9 @@ above already says.
   hash of that snapshot. On Retry, if the target's hash equals it, the save is
   recorded as done after that read confirms it, and no conflict is raised.
   Otherwise the normal check runs.
+- During a Recreate, a lost reply at the publish step leaves the path
+  possibly created. Retry runs Recreate or the conflict flow by what it
+  finds, with the hash rule of the previous item.
 - After the reply: Saved. An immediate disconnect changes nothing.
 - A broken connection is never repaired by replaying the write. Auto save
   stops, and Retry is the user's act. Transfers resume by themselves because a
