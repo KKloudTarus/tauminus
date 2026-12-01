@@ -71,7 +71,7 @@ older tables (8 ids and 14 ids) are merged into it.
 | Move tab left and right | Ctrl+Shift+PageUp, Ctrl+Shift+PageDown | ⌘⇧←, ⌘⇧→ | everywhere |
 | Toggle the sidebar (tree and icon rail) | Ctrl+Shift+H | ⌘⇧H | everywhere |
 | Clear the scrollback | Ctrl+Shift+K | ⌘K | a terminal has focus |
-| Search history | Ctrl+Shift+R | ⌘⇧R | a terminal has focus |
+| Search history | Ctrl+Shift+R | ⌘⇧R | a terminal or the tab bar has focus |
 | Fill the saved password | Ctrl+Shift+L | ⌘⇧L | a terminal has focus |
 | Command completion | Ctrl+Shift+Space | Ctrl+Shift+Space | a terminal has focus |
 | Save the open file | Ctrl+S | ⌘S | the editor has focus only |
@@ -86,8 +86,12 @@ Three rules sit behind the table:
   foreground program. Split right is therefore Ctrl+Shift+D and split down
   Ctrl+Shift+E.
 - **Settings is the one allowed exception to the Ctrl+Shift rule.** Ctrl+, has no
-  terminal encoding (a terminal cannot send a comma with Ctrl held), so the
-  shell loses nothing. On macOS it is ⌘, as in every app there.
+  encoding in the terminal protocol Tauminus uses today (a classic terminal
+  cannot send a comma with Ctrl held), so the shell loses nothing. Extended
+  keyboard protocols such as xterm's modified keys can encode Ctrl+punctuation.
+  If Tauminus turns one on for a session, Settings warns that the terminal
+  would receive this key, as it does for any bound key. On macOS it is ⌘, as in
+  every app there.
 
 ### Keys passed to the terminal
 
