@@ -51,7 +51,9 @@ export interface Abandon {
 /**
  * Moves the old webview keys into the settings store, once. The backend
  * answers with the keys whose value it committed and read back. The settings
- * are listed next, and only then are those keys deleted, so a failure of the
+ * are listed next, and only then are those keys deleted, each only if it still
+ * holds the text that was imported (a key that changed meanwhile is kept and
+ * reported), so a failure of the
  * list leaves every key where it was. A key that changed after the import
  * stays and is reported, never overwritten.
  */
@@ -64,11 +66,25 @@ export async function migrateLegacyKeys(
     const value = storage.getItem(key);
     return value === null ? [] : [{ key, value }];
   });
-  const report: LegacyReportView =
+  const sent = new Map(entries.map((e) => [e.key, e.value]));
+  const answer: LegacyReportView =
     entries.length === 0 ? { delete: [], kept: [] } : await client.importLegacy(entries);
   const views = await client.list();
-  if (!abandon.abandoned) {
-    for (const key of report.delete) storage.removeItem(key);
+  const report: LegacyReportView = { delete: [], kept: [...answer.kept] };
+  for (const key of answer.delete) {
+    const now = storage.getItem(key);
+    if (abandon.abandoned) {
+      // The shell started without the store; the keys stay for the next start.
+    } else if (now === null) {
+      // Removed meanwhile: nothing left to delete.
+      report.delete.push(key);
+    } else if (now === sent.get(key)) {
+      storage.removeItem(key);
+      report.delete.push(key);
+    } else {
+      // The value changed after the snapshot, so the one imported is stale.
+      report.kept.push({ key, why: "changed after the snapshot was taken; kept as it is" });
+    }
   }
   for (const kept of report.kept) console.warn(`kept ${kept.key}: ${kept.why}`);
   return { report, views };

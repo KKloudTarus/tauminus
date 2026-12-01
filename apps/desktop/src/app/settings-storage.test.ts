@@ -131,6 +131,49 @@ describe("settings storage", () => {
   });
 });
 
+describe("a value that changes during the migration", () => {
+  it("is kept and reported, never deleted", async () => {
+    const base = memory(LEGACY);
+    const real = fakeSettings();
+    const client: SettingsClient = {
+      ...real,
+      // The user changes the theme while the list call is pending.
+      list: async () => {
+        base.setItem("tauminus.theme", "light");
+        return real.list();
+      },
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { report } = await migrateLegacyKeys(base, client);
+    expect(base.getItem("tauminus.theme")).toBe("light");
+    expect(report.delete).not.toContain("tauminus.theme");
+    expect(report.kept.map((k) => k.key)).toEqual(["tauminus.theme"]);
+    expect(report.kept[0]?.why).toMatch(/after the snapshot/u);
+    // The other five keys went.
+    expect(left(base)).toEqual(["tauminus.theme"]);
+    // The next start sees a changed value and keeps it, reporting it again.
+    const next = await migrateLegacyKeys(base, real);
+    expect(next.report.kept.map((k) => k.key)).toEqual(["tauminus.theme"]);
+    expect(base.getItem("tauminus.theme")).toBe("light");
+    warn.mockRestore();
+  });
+
+  it("a key removed meanwhile stays removed", async () => {
+    const base = memory(LEGACY);
+    const real = fakeSettings();
+    const client: SettingsClient = {
+      ...real,
+      list: async () => {
+        base.removeItem("tauminus.sidebar");
+        return real.list();
+      },
+    };
+    const { report } = await migrateLegacyKeys(base, client);
+    expect(report.kept).toEqual([]);
+    expect(left(base)).toEqual([]);
+  });
+});
+
 describe("start-up failures", () => {
   afterEach(() => vi.useRealTimers());
 

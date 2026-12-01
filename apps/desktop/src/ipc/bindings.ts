@@ -895,7 +895,6 @@ export type KeychainSpec = { kind: "unavailable"; reason: string } | { kind: "of
  */
 { kind: "on"; presence: boolean };
 
-/**  A folder's entries and where it is, so the view can go up. */
 /**  A legacy webview key and the text it held. */
 export type LegacyEntryInput = {
 	key: string,
@@ -916,6 +915,7 @@ export type LegacyReportView = {
 	kept: LegacyKeptView[],
 };
 
+/**  A folder's entries and where it is, so the view can go up. */
 export type Listing = {
 	path: string,
 	parent: string | null,
@@ -1109,10 +1109,6 @@ export type SessionExit = {
  */
 export type SessionHandle = number;
 
-/**
- *  Settings as the view edits them. Every field is optional; a missing one
- *  inherits from the group.
- */
 export type SettingKindSpec = { type: "bool" } | { type: "int"; min: number; max: number } | { type: "choice"; options: string[] } | { type: "text"; max: number };
 
 export type SettingSourceSpec = "default" | "app" | "host" | "device";
@@ -1141,6 +1137,10 @@ export type SettingView = {
 	source: SettingSourceSpec,
 };
 
+/**
+ *  Settings as the view edits them. Every field is optional; a missing one
+ *  inherits from the group.
+ */
 export type SettingsSpec = {
 	user?: string | null,
 	port?: number | null,

@@ -634,10 +634,7 @@ async fn a_store_that_hangs_times_out() {
         .write(&Scope::App, "term.font", Value::Int(20))
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, SettingsBookError::Store(StoreError::Io(_))),
-        "{err}"
-    );
+    assert!(matches!(err, SettingsBookError::TimedOut(_)), "{err}");
     assert_eq!(book.get("term.font", None).unwrap().1, ValueSource::Default);
 }
 
@@ -808,4 +805,172 @@ async fn reset_removes_one_value_and_nothing_else() {
         r.book.reset("nope").await,
         Err(SettingsBookError::Settings(SettingsError::Unknown(_)))
     ));
+}
+
+/// A shared store whose save commits `delay` after the call on a task that
+/// nobody can cancel: what a slow disk does after the caller timed out.
+struct LateStore {
+    inner: Arc<MemorySettingsStore>,
+    delay: Duration,
+}
+
+impl SettingsStore for LateStore {
+    fn load(&self) -> BoxFuture<'_, Result<SettingsDoc, StoreError>> {
+        self.inner.load()
+    }
+
+    fn save<'a>(&'a self, doc: &'a SettingsDoc) -> BoxFuture<'a, Result<(), StoreError>> {
+        let inner = Arc::clone(&self.inner);
+        let (doc, delay) = (doc.clone(), self.delay);
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            inner.save(&doc).await
+        });
+        Box::pin(async move {
+            task.await
+                .map_err(|e| StoreError::Io(std::io::Error::other(e)))?
+        })
+    }
+}
+
+const SHORT: Duration = Duration::from_millis(40);
+const LATE: Duration = Duration::from_millis(150);
+const SETTLED: Duration = Duration::from_millis(350);
+
+async fn late_rig() -> (
+    SettingsBook,
+    Arc<MemorySettingsStore>,
+    Arc<MemoryStateStore>,
+) {
+    let file = Arc::new(MemorySettingsStore::new());
+    let state = Arc::new(MemoryStateStore::new());
+    let late = Arc::new(LateStore {
+        inner: Arc::clone(&file),
+        delay: LATE,
+    });
+    let book = SettingsBook::open_with_timeout(
+        Registry::new(DEFS, READERS).unwrap(),
+        late,
+        Ok(state.clone()),
+        SHORT,
+    )
+    .await
+    .unwrap();
+    (book, file, state)
+}
+
+#[tokio::test]
+async fn a_shared_write_that_lands_after_the_timeout_is_not_lost_to_a_reset() {
+    let (book, file, _) = late_rig().await;
+    let err = book
+        .write(&Scope::App, "files.depth", Value::Int(5))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SettingsBookError::TimedOut(_)), "{err}");
+    // The next change waits for the late one; it cannot get in yet.
+    let early = book.reset("files.depth").await.unwrap_err();
+    assert!(matches!(early, SettingsBookError::TimedOut(_)), "{early}");
+    tokio::time::sleep(SETTLED).await;
+    // The late write landed, and the book published it.
+    assert_eq!(file.contents().app.get("files.depth"), Some(&Value::Int(5)));
+    assert_eq!(book.get("files.depth", None).unwrap().0, Value::Int(5));
+    // So a reset clears what is persisted, not just what the book saw.
+    // The reset's own save is slow too, so its caller times out; it applies.
+    let _ = book.reset("files.depth").await;
+    tokio::time::sleep(SETTLED).await;
+    assert!(!file.contents().app.contains_key("files.depth"));
+    assert_eq!(
+        book.get("files.depth", None).unwrap().1,
+        ValueSource::Default
+    );
+}
+
+#[tokio::test]
+async fn a_shared_write_that_lands_after_the_timeout_is_not_overwritten_by_an_unrelated_write() {
+    let (book, file, _) = late_rig().await;
+    let err = book
+        .write(&Scope::App, "files.depth", Value::Int(5))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SettingsBookError::TimedOut(_)));
+    tokio::time::sleep(SETTLED).await;
+    // The unrelated write itself is slow too; give the caller room for it.
+    let _ = book.write(&Scope::App, "term.font", Value::Int(20)).await;
+    tokio::time::sleep(SETTLED).await;
+    let saved = file.contents();
+    assert_eq!(saved.app.get("files.depth"), Some(&Value::Int(5)));
+    assert_eq!(saved.app.get("term.font"), Some(&Value::Int(20)));
+}
+
+#[tokio::test]
+async fn a_device_write_that_lands_after_the_timeout_is_not_lost_to_a_reset() {
+    let (book, _, state) = late_rig().await;
+    state.set_put_setting_delay(LATE);
+    let err = book
+        .write(&Scope::App, "files.cache", Value::Bool(false))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SettingsBookError::TimedOut(_)), "{err}");
+    tokio::time::sleep(SETTLED).await;
+    assert_eq!(
+        state
+            .setting("files.cache".into())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("false")
+    );
+    assert_eq!(book.get("files.cache", None).unwrap().0, Value::Bool(false));
+    book.reset("files.cache").await.unwrap();
+    assert_eq!(state.setting("files.cache".into()).await.unwrap(), None);
+    assert_eq!(
+        book.get("files.cache", None).unwrap().1,
+        ValueSource::Default
+    );
+}
+
+#[tokio::test]
+async fn a_device_write_that_lands_after_the_timeout_survives_an_unrelated_write() {
+    let (book, file, state) = late_rig().await;
+    state.set_put_setting_delay(LATE);
+    let err = book
+        .write(&Scope::App, "files.cache", Value::Bool(false))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SettingsBookError::TimedOut(_)));
+    tokio::time::sleep(SETTLED).await;
+    let _ = book.write(&Scope::App, "term.font", Value::Int(20)).await;
+    tokio::time::sleep(SETTLED).await;
+    assert_eq!(
+        state
+            .setting("files.cache".into())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("false")
+    );
+    assert_eq!(book.get("files.cache", None).unwrap().0, Value::Bool(false));
+    assert_eq!(file.contents().app.get("term.font"), Some(&Value::Int(20)));
+}
+
+#[tokio::test]
+async fn a_failed_late_write_leaves_the_snapshot_alone() {
+    let (book, file, _) = late_rig().await;
+    // Another window changes the file, so the late save is refused.
+    let mut other = file.contents();
+    other.app.insert("term.bell".into(), Value::Bool(true));
+    file.change_elsewhere(other);
+    let err = book
+        .write(&Scope::App, "files.depth", Value::Int(5))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SettingsBookError::TimedOut(_)));
+    tokio::time::sleep(SETTLED).await;
+    assert!(!file.contents().app.contains_key("files.depth"));
+    assert_eq!(
+        book.get("files.depth", None).unwrap().1,
+        ValueSource::Default
+    );
+    // The conflict reloaded the other window's file.
+    assert_eq!(book.get("term.bell", None).unwrap().0, Value::Bool(true));
 }

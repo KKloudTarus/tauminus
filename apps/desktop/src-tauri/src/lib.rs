@@ -241,7 +241,7 @@ fn manage_settings<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::pat
             if let hosts::Hosts::Ready(hosts) = &*app.state::<hosts::Hosts>() {
                 let inventory = tauri::async_runtime::block_on(hosts.snapshot());
                 if let Err(error) = tauri::async_runtime::block_on(
-                    book.retain_hosts(|h| inventory.host(h).is_some()),
+                    book.retain_hosts(move |h| inventory.host(h).is_some()),
                 ) {
                     tracing::warn!(%error, "could not drop overrides of deleted hosts");
                 }
