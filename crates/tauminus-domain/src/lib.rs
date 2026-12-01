@@ -32,7 +32,9 @@ mod zmodem;
 
 pub use flow::{FlowControl, FlowSignal, Watermarks};
 pub use forward::{
-    Bind, BindAddress, Destination, Forward, ForwardError, ForwardRule, MAX_FORWARDS,
+    Bind, BindAddress, Destination, Exposure, Forward, ForwardError, ForwardKind, ForwardRule,
+    MAX_FORWARDS, MAX_PROCESS_NAME, PortConflict, PortOwner, ProcessName, SUGGESTED_PORTS,
+    ServiceState, suggest_port, suggestion_window,
 };
 pub use guard::{
     Finding, GuardSettings, MAX_LINE, MAX_PATTERNS, MAX_POLICY_PATTERNS, Pattern, PatternError,
@@ -45,7 +47,7 @@ pub use history::{
 pub use hosts::{
     Exposed, ForwardId, Group, GroupId, Hop, Host, HostId, HostsError, IdentityId, Inventory,
     Label, MAX_GROUP_DEPTH, MAX_GROUPS, MAX_HOSTS, MAX_LABEL, MAX_ORIGIN, MAX_STARTUP, MAX_TAGS,
-    Origin, PROD_TAG, Protocol, Repair, Settings, SnippetId, Tag, TriggerSetId,
+    Origin, PROD_TAG, ProjectId, Protocol, Repair, Settings, SnippetId, Tag, TriggerSetId,
 };
 pub use keys::{KeyKind, PublicKeyLine, PublicKeyLineError, install_script, names_another_machine};
 pub use mosh::{MOSH_SERVER_SCRIPT, MoshConnect, MoshError, MoshKey};

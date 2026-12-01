@@ -4,9 +4,10 @@
 use std::sync::Arc;
 
 use tauminus_domain::{
-    EnvVar, ForwardId, ForwardRule, Group, GroupId, Hop, Host, HostId, HostName, HostsError,
-    IdentityAgent, IdentityId, Inventory, Label, MAX_GROUP_DEPTH, MAX_GROUPS, MAX_HOSTS, Policy,
-    Route, Settings, SnippetId, SshTarget, TelnetTarget, TriggerSetId, UserName, env_list,
+    EnvVar, ForwardError, ForwardId, ForwardRule, Group, GroupId, Hop, Host, HostId, HostName,
+    HostsError, IdentityAgent, IdentityId, Inventory, Label, MAX_GROUP_DEPTH, MAX_GROUPS,
+    MAX_HOSTS, Policy, Route, Settings, SnippetId, SshTarget, TelnetTarget, TriggerSetId, UserName,
+    env_list,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, watch};
@@ -115,6 +116,35 @@ impl HostBook {
             .host(id)
             .ok_or_else(|| HostsError::NoSuchHost(id.clone()))?;
         Ok(host.forwards.clone())
+    }
+
+    /// Saves a copy of one of a host's rules, under a new id and a free name
+    /// (`<name> copy`), that does not start with the host. Returns the copy.
+    /// O(log H + r²) for r ≤ 64 rules.
+    pub async fn duplicate_forward(
+        &self,
+        host: &HostId,
+        rule: &ForwardId,
+    ) -> Result<ForwardRule, HostBookError> {
+        let id = self.new_forward_id()?;
+        let mut copy = None;
+        self.edit(|inventory| {
+            let mut edited = inventory
+                .host(host)
+                .ok_or_else(|| HostsError::NoSuchHost(host.clone()))?
+                .clone();
+            let original = edited
+                .forwards
+                .iter()
+                .find(|r| r.id == *rule)
+                .ok_or_else(|| ForwardError::NoSuchRule(rule.to_string()))?;
+            let duplicate = original.duplicate(id, &edited.forwards);
+            edited.forwards.push(duplicate.clone());
+            copy = Some(duplicate);
+            inventory.put_host(edited)
+        })
+        .await?;
+        copy.ok_or_else(|| HostsError::from(ForwardError::NoSuchRule(rule.to_string())).into())
     }
 
     /// A host's startup snippets, as saved now. O(log H + k).

@@ -171,6 +171,7 @@ impl fmt::Display for Origin {
 }
 id_type!(GroupId, "group of hosts");
 id_type!(ForwardId, "port forwarding rule");
+id_type!(ProjectId, "project");
 id_type!(SnippetId, "saved command");
 id_type!(TriggerSetId, "set of highlight and trigger rules");
 id_type!(
