@@ -52,7 +52,10 @@ fontsource, so the app never fetches a font.
 
 Colors and their roles reach Tailwind as `bg-primary`, `bg-hover`,
 `bg-stage`, `border-danger-line`, `text-status-attention`, `shadow-elev-2` and
-the like. Tailwind's default transition duration and easing are `--tm-dur-fast`
+the like, with `bg-tooltip`, `bg-scroll` and `bg-select` for the surface roles. The syntax, file-type, git, diff
+and terminal colors are the one group read as plain CSS variables (the editor,
+the tree and xterm.js consume them from code), so they have no utility class.
+Tailwind's default transition duration and easing are `--tm-dur-fast`
 and `--tm-ease`, so `transition-*` utilities follow `data-motion` too. A
 component uses a color through `var(--tm-*)`; a named color, a hex or a color
 function in a declaration, a custom property or a gradient fails the guard.

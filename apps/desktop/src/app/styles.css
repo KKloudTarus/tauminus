@@ -80,6 +80,12 @@
   --color-warn-line: var(--tm-warn-line);
   --color-close-hover: var(--tm-close-hover);
   --color-focus-border: var(--tm-focus-border);
+  --color-tooltip: var(--tm-tooltip-bg);
+  --color-tooltip-fg: var(--tm-tooltip-fg);
+  --color-scroll: var(--tm-scroll);
+  --color-scroll-hover: var(--tm-scroll-hover);
+  --color-select: var(--tm-select);
+  --color-text-2: var(--tm-text2);
   --default-transition-duration: var(--tm-dur-fast);
   --default-transition-timing-function: var(--tm-ease);
   --font-sans:

@@ -43,10 +43,20 @@ const NAMED = new Set(
 const NOT_COLOR =
   /^(?:font|font-family|content|animation|animation-name|transition-property|will-change|grid-template-areas|--font[\w-]*)$/u;
 
-/** A var() or url() call, with one level of nesting, removed: its words are token names. */
+/**
+ * A reference to a token, with its name dropped and its fallback kept: in
+ * `var(--tm-red, red)` the identifier is exempt and `red` is inspected. A url()
+ * and a quoted string are removed. Nesting resolves from the inside out.
+ */
 function withoutRefs(value: string): string {
-  const call = /(?:var|url)\((?:[^()]|\([^()]*\))*\)/gu;
-  return value.replaceAll(call, " ").replaceAll(/"[^"]*"|'[^']*'/gu, " ");
+  let text = value
+    .replaceAll(/url\((?:[^()]|\([^()]*\))*\)/gu, " ")
+    .replaceAll(/"[^"]*"|'[^']*'/gu, " ");
+  const ref = /var\(\s*--[\w-]+\s*(?:,([^()]*))?\)/u;
+  for (let step = 0; step < 16 && ref.test(text); step += 1) {
+    text = text.replace(ref, (_all, fallback: string | undefined) => ` ${fallback ?? ""} `);
+  }
+  return text;
 }
 
 /** Comments and inline SVG removed: they hold prose and attribute values, not styles. */
@@ -62,8 +72,8 @@ export function rawColors(css: string): string[] {
   const text = bare(css);
   const hit = FUNCTIONS.exec(text);
   if (hit) found.push(hit[0]);
-  for (const decl of text.matchAll(/(?:^|[;{\s])(--[\w-]+|[a-z-]+)\s*:\s*([^;{}]+)/gu)) {
-    const prop = decl[1] ?? "";
+  for (const decl of text.matchAll(/(?:^|[;{\s])(--[\w-]+|[a-z-]+)\s*:\s*([^;{}]+)/giu)) {
+    const prop = (decl[1] ?? "").toLowerCase();
     if (NOT_COLOR.test(prop)) continue;
     for (const word of withoutRefs(decl[2] ?? "")
       .toLowerCase()
@@ -88,6 +98,11 @@ test("the color check catches hex, functions and named colors", () => {
     rawColors("a { color: var(--tm-red); background: var(--tm-green, var(--tm-amber)); }"),
   ).toEqual([]);
   expect(rawColors("a { font-family: Tahoma, system-ui; }")).toEqual([]);
+  // The token name is exempt, its fallback is not, and property names ignore case.
+  expect(rawColors("a { color: var(--tm-red); }")).toEqual([]);
+  expect(rawColors("a { color: var(--tm-red, red); }")).toEqual(["color: red"]);
+  expect(rawColors("a { color: var(--a, var(--b, blue)); }")).toEqual(["color: blue"]);
+  expect(rawColors("a { COLOR: red; }")).toEqual(["color: red"]);
   // Custom properties and gradients are color values too.
   expect(rawColors("a { --local: red; color: var(--local); }")).toEqual(["--local: red"]);
   expect(rawColors("a { background-image: linear-gradient(red, blue); }")).toEqual([
@@ -183,6 +198,12 @@ test("every reference role has a Tailwind color", () => {
     ["status-progress", "tm-status-progress"],
     ["status-completed", "tm-status-completed"],
     ["status-idle", "tm-status-idle"],
+    ["tooltip", "tm-tooltip-bg"],
+    ["tooltip-fg", "tm-tooltip-fg"],
+    ["scroll", "tm-scroll"],
+    ["scroll-hover", "tm-scroll-hover"],
+    ["select", "tm-select"],
+    ["text-2", "tm-text2"],
   ] as const;
   for (const [utility, token] of roles) {
     expect(styles).toContain(`--color-${utility}: var(--${token});`);
