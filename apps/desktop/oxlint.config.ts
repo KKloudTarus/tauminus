@@ -52,11 +52,35 @@ export default defineConfig({
             group: ["@/ipc/bindings*", "**/ipc/bindings*"],
             message: "Import from @/ipc; bindings.ts is generated and wrapped there.",
           },
+          {
+            group: ["@phosphor-icons/*"],
+            message:
+              "Import icons from @/design/icons.tsx, the single adapter of the icon package.",
+          },
         ],
       },
     ],
   },
   overrides: [
+    {
+      // Custom widgets (dialog, listbox, menu) carry their ARIA roles on divs:
+      // a native <dialog>, <select> or <menu> cannot be styled or positioned
+      // the way spec 24 and the design reference require. These four rules
+      // flag exactly that pattern. Names, focus and keys are still checked by
+      // the remaining jsx-a11y rules and by the component tests.
+      files: ["src/design/**"],
+      rules: {
+        "jsx-a11y/prefer-tag-over-role": "off",
+        "jsx-a11y/no-noninteractive-element-interactions": "off",
+        "jsx-a11y/no-noninteractive-element-to-interactive-role": "off",
+        "jsx-a11y/click-events-have-key-events": "off",
+      },
+    },
+    {
+      // The adapter is the one place the icon package may be imported.
+      files: ["src/design/icons.tsx"],
+      rules: { "no-restricted-imports": "off" },
+    },
     {
       files: ["src/ipc/**"],
       rules: {
