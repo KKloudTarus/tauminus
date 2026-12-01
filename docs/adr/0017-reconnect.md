@@ -159,8 +159,9 @@ Amended 2026-12-01 after [spec 4.6](../spec.md#46-connecting-and-watching-a-host
 and [spec 2.4](../spec.md#24-host-status). It replaces the per-pane numbers in
 "The pane reconnects, the backend does not" (1, 2, 5, 10, 15, then 30 s; 25
 tries; ten losses in half an hour), and it replaces the 15 s keepalive of
-"Noticing". The probe on waking moves from the panes to the host link. The timings and the never-give-up rule of the second amendment stand. The
-host link owns them now: the pane owns no timer and no retry.
+"Noticing". The probe on waking moves from the panes to the host link. The
+timings and the never-give-up rule of the second amendment stand. The host link
+owns them now: the pane owns no timer and no retry.
 
 - A backend use case, `HostLinks` in `tauminus-app`, owns one link per saved
   host and derives the host's Connection status from it. Panes and the webview
@@ -203,7 +204,7 @@ host link owns them now: the pane owns no timer and no retry.
 
 Amended 2026-12-01 by [ADR 0044](0044-runtimes-and-herdr.md). The section "tmux
 keeps the work" described a host or group setting that ran
-`new-session -A -s NAME` on every connect. That setting, the `-A` command and the
-rule on startup snippets for a host that joins tmux are removed. A session is
-attached by a verified key and created only on an explicit open. The rules on
+`new-session -A -s NAME` on every connect. That setting, the `-A` command and
+the rule on startup snippets for a host that joins tmux are removed. A session
+is attached by a verified key and created only on an explicit open. The rules on
 login-shell `PATH` and on session names written by Tauminus carry over.

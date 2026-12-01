@@ -719,8 +719,9 @@ rebound.
   - A watching device takes control by choosing **Take control**. Once control
     transfers, the runtime accepts input and resize only from the new holder.
   - Moving focus on one device never changes another device's view.
-  - Until the sync and relay milestone (M10), a tmux session attached from two
-    devices has two ordinary tmux clients and accepts input from both
+  - Controller and watcher roles for tmux belong to the later daemon and relay
+    work (10-R3 to 10-R6). Until then a tmux session attached from two devices
+    has two ordinary tmux clients and accepts input from both
     ([ADR 0044](adr/0044-runtimes-and-herdr.md)).
 
 Survival by runtime (the expected defaults; Session info shows what the
