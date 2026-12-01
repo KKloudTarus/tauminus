@@ -310,10 +310,37 @@ service is Not responding. It is not a rule state, so it can never read as Error
 and an Error never reads as Active. A rule that is Stopped shows Saved. A Dynamic
 rule has no fixed destination and its service state is Not applicable.
 
-A rule saved with a project makes `hosts.json` format version 3. A file whose
-rules have no project keeps version 2, or 1 without rules, so an older build keeps
-reading it (the rule above for version 2). Rule state and service state are never
-written to the file or synced.
+The `project` field is new on a rule. The revision numbers of `hosts.json` are
+already in use: version 3 is startup snippets, and the writer is at 13
+(`crates/tauminus-store/src/format.rs`). ADR 0044 (pull request 254) moves the
+file to 14. The field lands on the next revision after the highest one in `main`
+when `M8-07` merges: 14 if ADR 0044's change has not landed, 15 if it has. The
+pull request names the number, and the second of two changes to land takes the
+next one. The plan is:
+
+- The format reader accepts every version up to its own. A file of an older
+  version loads with no project on any rule.
+- Every save writes the build's version, as it does today. A rule with a project
+  is therefore in a file that an older build refuses by version, in place and
+  without rewriting it. The strict reader rejects unknown fields, so an older
+  build never loads the file and drops the field.
+- On the sync wire, the writer writes the lowest version that holds its content
+  ([ADR 0030](0030-sync.md), wire version amendment). While no rule has a
+  project, the hosts wire stays at its current value (`HOSTS_WIRE_VERSION`, 12
+  today), and older devices keep syncing. The first rule with a project raises
+  that object to the new revision. A device that cannot read it stops syncing
+  hosts and says why, which is what ADR 0030 does today for a newer hosts
+  version. A user who never sets a project sees no change.
+- Removing every project from the rules lowers the wire value again at the next
+  sync. The local file keeps its version.
+- A project id on a rule that names no project in `projects.json` shows as
+  "project missing". It is never deleted by the loader.
+- The rule record, not the host record, carries the field. Rule state and service
+  state are never written to the file or synced.
+
+The tests of `M8-07` cover a file of the previous version, a file one version
+newer than the build, the wire value with and without a project, and the
+revision number against `main` at merge.
 
 ### When the service probe runs
 

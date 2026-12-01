@@ -83,9 +83,28 @@ files of a view that held no persistent cookies.
 **Capabilities.** `main.json` changes from `"windows": ["main"]` to
 `"webviews": ["main"]`. The main window's own webview carries the label `main`.
 A child webview `preview-<n>` of the same window then matches nothing, even if
-its origin were ever taken for a local one. A test reads every file in
-`capabilities/` and fails if one has a `remote` key, or a `windows` or
-`webviews` pattern that matches `preview-1`.
+its origin were ever taken for a local one. The change goes in one commit, in
+this order:
+
+1. Add the scan test below. It fails on the current file, since `windows:
+   ["main"]` matches the pair.
+2. Change the one key in `main.json`. No permission entry changes.
+3. Run the scan and the e2e suite. The main webview keeps all 106 commands.
+
+The scan test mirrors the runtime rule of `resolve_access`: a capability matches
+a webview if one of its `webviews` patterns matches the webview label OR one of
+its `windows` patterns matches the label of the window that holds the webview.
+It uses the real pair, parent window `main` and webview `preview-<n>`, and runs
+for n in 1 to 8. For every file in `capabilities/` it asserts:
+
+- no `webviews` pattern matches `preview-<n>`,
+- no `windows` pattern matches `main`, so a capability scoped to the parent
+  window cannot reach the child,
+- there is no `remote` key.
+
+A positive control runs in the same test: the main webview, with window `main`
+and webview `main`, is matched by `main.json`. A scan that matches nothing would
+otherwise pass. The patterns use the glob the runtime uses, not string equality.
 
 **The bridge stays inert, not absent.** Tauri 2.12.5 offers no switch to leave
 the bridge out of a webview, and `__TAURI_INTERNALS__` cannot be deleted
@@ -202,7 +221,7 @@ server's configured host.
 | `Content-Length` repeated, not all digits, or sent with `Transfer-Encoding` | 400 |
 | `Transfer-Encoding` other than exactly `chunked` | 501 |
 | `Upgrade` other than exactly `websocket`, or an upgrade with a body | 501 |
-| On a prod host, a method other than `GET`, `HEAD`, `OPTIONS` (below) | 405 with `Allow` |
+| On a prod host without Allow writes: a method other than `GET`, `HEAD`, `OPTIONS`, or any `Upgrade` (below) | 405 with `Allow` |
 
 A synthetic reply is sent only while no byte has gone upstream on that
 connection. On a later request of a kept-alive connection the upstream may be
@@ -247,7 +266,8 @@ gets 501, so the host never sees h2.
 
 **Upgrade and WebSocket.** Hot reload needs WebSocket, so an upgrade to
 `websocket` is allowed after the same head checks, including Host and
-`Sec-Fetch-Site`. The connection then enters upgrade mode:
+`Sec-Fetch-Site`, except on a prod host without Allow writes, where it is
+refused (below). The connection then enters upgrade mode:
 
 - Client bytes that arrive before the first upstream byte close the connection.
   A client waits for the 101, so a pipelined request or a second head hidden
@@ -296,14 +316,20 @@ requests to a service on a prod host as the user, and the guard of
 - The first open of a given destination in an app run asks for confirmation. The
   dialog names the host, the project and the destination, and says the page can
   send requests to that service. The default button is Cancel.
-- The preview is read-only. Its forward passes `GET`, `HEAD` and `OPTIONS` and
-  refuses other methods with 405. WebSocket upgrades are `GET` and pass.
+- The preview has a method restriction. Its forward passes `GET`, `HEAD` and
+  `OPTIONS` and refuses other methods with 405. It also refuses a WebSocket
+  upgrade with 405, since the frames after a 101 are outside the method check
+  and carry any request the page chooses.
 - **Allow writes** is per view. It needs the host name typed, as for any
-  large-impact command (spec 25 rule 4). It resets when the view closes.
+  large-impact command (spec 25 rule 4). It lifts both the method restriction
+  and the upgrade refusal. It resets when the view closes.
+- Without writes, a dev server's hot reload does not connect. The tab says that
+  the socket was refused and offers Allow writes.
 - The tab shows the prod mark for as long as it is open.
 
-A `GET` that the service treats as a change is the service's concern. The rule
-narrows what a page can do. It does not make a prod service safe to browse.
+A service can change state on a `GET`, so the restriction is not a read-only
+guarantee. It removes the common write verbs and the socket channel. It does
+not make a prod service safe to browse.
 
 ### Cookies, storage, downloads, popups, permissions, devtools, schemes
 
@@ -341,7 +367,7 @@ checks in the preview and posts the results to the fixture server.
 | Globals | `typeof window.__TAURI__` is `undefined` in the preview. `window.__TAURI_INTERNALS__` has no working `invoke`. |
 | Invoke fails | `invoke` of each name in `command_names.rs`, and of `plugin:event\|listen`, `plugin:webview\|webview_close`, `plugin:window\|close`, rejects with an ACL error. A `fetch` to `ipc://localhost/<command>` and a call of `window.ipc.postMessage` change nothing and return no data. |
 | Local origin | A navigation to `tauri://localhost/`, to `http://tauri.localhost/` (Windows), and in a debug build to `http://localhost:1420/` is blocked, and `invoke` still fails in the view after each attempt. |
-| Capability scan | No file in `capabilities/` has `remote`, or a pattern that matches `preview-1`. |
+| Capability scan | For the pair (window `main`, webview `preview-1` to `preview-8`), no file in `capabilities/` matches by webview label or by window label, and none has `remote`. `main.json` still matches (`main`, `main`). |
 | Cookie store | A cookie set in the preview is absent from the main webview and from a second preview, and a cookie set in the main webview is absent from the preview. After close and reopen, the first preview's cookie is gone. |
 | Navigation | A link, `location.assign`, a meta refresh, a 302 and a frame to each blocked origin of the list above do not load, and each is reported with its URL. |
 | Popups, downloads, permissions | `window.open`, `target=_blank`, a `Content-Disposition: attachment` response and `getUserMedia`, `Notification.requestPermission`, `navigator.geolocation` and `navigator.clipboard.readText` each produce a denial and no prompt. |
@@ -364,7 +390,9 @@ listener with a counting upstream:
 - A TLS ClientHello and a SOCKS greeting close the connection with no reply.
 - An upgrade followed by a pipelined request closes the connection.
 - A 101 response relays frames both ways.
-- On a prod host, `POST` gets 405 and `GET` passes.
+- On a prod host without Allow writes, `POST` gets 405, `GET` passes, and a
+  WebSocket upgrade gets 405 and reaches no upstream byte. With Allow writes the
+  upgrade passes.
 
 ## Alternatives rejected
 
@@ -406,7 +434,7 @@ page and printing. Previews of remote origins that are not a Tauminus forward.
 - A dev server that insists on another Host (`localhost`, a project domain)
   fails with a blocked navigation until its configuration allows
   `127.0.0.1`. The tab says so.
-- Hot reload by WebSocket works. Server-sent events and long polling work, since
+- Hot reload by WebSocket works, except on a prod host without Allow writes. Server-sent events and long polling work, since
   the reply direction is a raw relay.
 - Subresource requests from a page to other origins are not blocked. A page can
   `fetch` another origin the webview can reach, including other loopback ports,
