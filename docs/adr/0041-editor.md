@@ -177,22 +177,31 @@ the numbers. The requirements served are `11-R4` (no Delete), `11-R16`
   move never replaces a file unless the user answers Replace to the conflict
   question. A file never replaces a folder, and a folder never merges into
   one. Replace does not use the editor's save path, which encodes a text
-  snapshot and stops at 10 MB. It works on the bytes of the source:
-  - Move on one host renames the source onto the target directly, with
-    `posix-rename@openssh.com` on SFTP and `rename` locally. No staged copy
-    exists and no size limit applies. A local move across file systems makes
-    the staged copy of a copy, then removes the source.
+  snapshot and stops at 10 MB. It acts on the source file. A move renames it
+  onto the target. A copy, or a move across file systems, stages a copy of its
+  bytes and renames that.
+  - Move on one host renames the source onto the target without reading it:
+    `posix-rename@openssh.com` on SFTP, `rename` on the local file system. No
+    staged copy exists and no size limit applies. The file put in place is the
+    source.
   - Copy streams the source in 256 KiB chunks into a staged file
     `.<name>.tauminus-save-<random>` in the target's folder, created with
-    `EXCL` and mode 0600, then renames it onto the target with the same
-    operation. Binary files and files over 10 MB copy this way. The target's
-    mode is kept, and a new file takes the source's, both without setuid,
-    setgid or sticky bits.
-  - Without `posix-rename@openssh.com`, or when the staged file's owner or
-    group differs from the target's, the operation fails with `CannotReplace`
-    and the source and target are untouched. The tree shows its reason and
-    offers **Keep both**, which writes `name (1).ext`. The editor's save offers
-    **Save as** for the same error, because a save has no second file to keep.
+    `EXCL` and mode 0600, then renames it onto the target the same way. The
+    file put in place is the staged file. Binary files and files over 10 MB
+    copy this way. The target's mode is kept, and a new file takes the
+    source's, both without setuid, setgid or sticky bits. A local move across
+    file systems copies like this, then removes the source after the rename.
+  - The operation fails with `CannotReplace` and leaves the source and the
+    target untouched when, on SFTP, the server does not offer
+    `posix-rename@openssh.com`, or when the file being put in place has an
+    owner or group that differs from the target's. For a move that file is the
+    source, so its ids are compared. For a copy it is the staged file. The
+    local file system has no extension to lack, so only the id check and the
+    hard link rule below apply to it. A failed copy removes its staged file, as
+    the save path does.
+  - The tree shows the reason and offers **Keep both**, which writes
+    `name (1).ext`. The editor's save offers **Save as** for the same error,
+    because a save has no second file to keep.
 - The Files view of v0.3 to v0.5 still has `RemoveFile` and `RemoveDir` in
   `sftp_change`. That view is outside the project tree and its replacement is
   planned in M8 (`M8-03`). This ADR does not touch it.
@@ -259,7 +268,7 @@ arrive during a write coalesce into one more write of the latest text.
 | 2 | Eligibility, first check: policy read from the backend for this host. `lstat` of the target: if it is missing, go to Recreate below and skip the rest of this step. Otherwise write permission by opening the target for write without truncation, then closing it. | Not saved. An auto save also stops. If the policy cannot be read or times out, the answer is deny. |
 | 3 | Conflict check against the baseline (next section). It records the identity it observed: size, modification time, mode and hash. | Conflict, edits kept, Reload, Compare or Overwrite. A target that vanished since step 2 goes to Recreate. |
 | 4 | Create `.<name>.tauminus-save-<random>` in the target's folder with `EXCL`, mode 0600. Write in chunks. Ask the server to flush (`fsync@openssh.com`) when it offers it. Set the target's mode on the handle, without setuid, setgid or sticky, as an upload does (ADR 0010). Close. | Remove the staged file, report Not saved. If the connection is gone the removal cannot run: see disconnect below. |
-| 5 | Eligibility, second check: same policy version as step 2. Then the content recheck: `stat` of the target, a read of it and its SHA-256, then `stat` again. All must equal the baseline in force (see Conflicts: the last confirmed one, or the one the user approved with Overwrite). | Remove the staged file. Conflict if the target differs or changed during the read, Recreate if it is gone. Not saved on a policy change. |
+| 5 | Eligibility, second check: same policy version as step 2. Then the content recheck: `stat` of the target, a read of it and its SHA-256, then `stat` again. Size, modification time and hash must equal the baseline in force (see Conflicts: the last confirmed one, or the one the user approved with Overwrite). Mode is not compared. | Remove the staged file. Conflict if the target differs or changed during the read, Recreate if it is gone. Not saved on a policy change. |
 | 6 | Replace: `posix-rename@openssh.com` on SFTP, `rename` on the local file system. | `CannotReplace` (below), or the host's error with the original untouched. |
 | 7 | `stat` the target, record the new baseline (size, time and mode from that `stat`, hash from the bytes written), show Saved with the time. | The write is done. A failed `stat` keeps the old baseline, so the next save reports a conflict instead of overwriting blindly. |
 
@@ -278,11 +287,13 @@ refuses server names ending in `.tauminus-part`. A name with
 
 `CannotReplace` is a distinct error with a reason. It is returned when:
 
-- the server does not offer `posix-rename@openssh.com` (SFTP 3 rename refuses
-  an existing target, and the removal-then-rename fallback that `rename_over`
+- on SFTP, the server does not offer `posix-rename@openssh.com` (SFTP 3
+  rename refuses an existing target, and the removal-then-rename fallback that `rename_over`
   uses for uploads is not used here, because it leaves a window with no file);
-- the staged file's owner or group differs from the target's, since a rename
-  would change who owns it;
+- the file being put in place has an owner or group that differs from the
+  target's, since a rename would change who owns the path. In a save that file
+  is the staged file. In the tree's move it is the source (see the tree
+  section);
 - on This computer (Unix), the target has more than one hard link, since a
   rename would detach the others.
 
@@ -491,7 +502,8 @@ location.
 - `RemoteEntry` gains owner and group (numeric ids from the SFTP attributes,
   names where the server's listing gives them; ids from the file system
   locally) and `EntryKind` gains no-access. The owner check of `CannotReplace`
-  compares these ids.
+  compares these ids, for the staged file of a save or copy and for the source
+  of a move.
 - `ProjectFiles` needs a replace operation that returns `CannotReplace`
   instead of falling back, a range read, `lstat`, and a write-open without
   truncation. `SftpPort` has `stat` and a rename that never replaces today;
