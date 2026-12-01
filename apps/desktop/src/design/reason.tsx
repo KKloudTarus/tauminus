@@ -13,3 +13,9 @@ export function Reason({ id, children }: { id: string; children: string }) {
     </span>
   );
 }
+
+/** Joins description ids into one aria-describedby value, dropping the empty ones. */
+export function describedBy(...ids: (string | undefined | false)[]): string | undefined {
+  const joined = ids.filter(Boolean).join(" ");
+  return joined === "" ? undefined : joined;
+}

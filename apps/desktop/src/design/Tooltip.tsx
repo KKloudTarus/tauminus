@@ -58,7 +58,11 @@ export function tooltipText(el: HTMLElement): string | null {
 
 function target(node: EventTarget | null): HTMLElement | null {
   if (!(node instanceof Element)) return null;
-  const el = node.closest<HTMLElement>("[data-tip], button[aria-label], [data-reason]");
+  // Hovering a choice's label text counts as hovering its control.
+  const el =
+    node.closest<HTMLElement>("[data-tip], button[aria-label], [data-reason]") ??
+    node.closest("label")?.querySelector<HTMLElement>("[data-reason]") ??
+    null;
   if (!el) return null;
   // Menus and listboxes print a reason beside the item; no second copy.
   if (el.closest('[role="menu"],[role="listbox"]')) return null;
@@ -85,9 +89,12 @@ export function TooltipLayer() {
     // True from the moment a tooltip is scheduled until it is gone; the
     // document-wide listeners do nothing otherwise.
     let armed = false;
+    // True while a tooltip is on screen: Escape then belongs to the tooltip.
+    let visible = false;
     const hide = () => {
       if (!armed) return;
       armed = false;
+      visible = false;
       clearTimeout(timer);
       clearTimeout(leave);
       setTip(null);
@@ -103,6 +110,7 @@ export function TooltipLayer() {
           return;
         }
         const r = el.getBoundingClientRect();
+        visible = true;
         setTip({
           text,
           kbd: el.dataset["kbd"],
@@ -134,14 +142,19 @@ export function TooltipLayer() {
       if (el && e.target instanceof Element && e.target.matches(":focus-visible")) show(el, 0);
       else hide();
     };
+    // On the window in the capture phase, ahead of an enclosing dialog's
+    // listener: the first Escape dismisses the tooltip and goes no further.
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") hide();
+      if (e.key !== "Escape" || !visible) return;
+      e.preventDefault();
+      e.stopPropagation();
+      hide();
     };
     document.addEventListener("pointerover", over);
     document.addEventListener("focusin", focus);
     document.addEventListener("focusout", hide);
     document.addEventListener("pointerdown", hide);
-    document.addEventListener("keydown", key);
+    window.addEventListener("keydown", key, true);
     window.addEventListener("scroll", hide, true);
     return () => {
       clearTimeout(timer);
@@ -150,7 +163,7 @@ export function TooltipLayer() {
       document.removeEventListener("focusin", focus);
       document.removeEventListener("focusout", hide);
       document.removeEventListener("pointerdown", hide);
-      document.removeEventListener("keydown", key);
+      window.removeEventListener("keydown", key, true);
       window.removeEventListener("scroll", hide, true);
     };
   }, []);

@@ -107,6 +107,42 @@ describe("busy Button", () => {
   });
 });
 
+describe("descriptions", () => {
+  it("keeps a caller's aria-describedby next to the reason", async () => {
+    const screen = await render(
+      <>
+        <p id="help">Needs a host</p>
+        <Button disabled reason="Connect first" aria-describedby="help">
+          Upload
+        </Button>
+        <IconButton
+          label="Open"
+          icon={<More />}
+          disabled
+          reason="No session"
+          aria-describedby="help"
+        />
+      </>,
+    );
+    for (const [name, reason] of [
+      ["Upload", "Connect first"],
+      ["Open", "No session"],
+    ] as const) {
+      const ids = (
+        screen
+          .getByRole("button", { name, exact: true })
+          .element()
+          .getAttribute("aria-describedby") ?? ""
+      ).split(" ");
+      expect(ids).toHaveLength(2);
+      expect(ids.map((id) => document.getElementById(id)?.textContent)).toEqual([
+        "Needs a host",
+        reason,
+      ]);
+    }
+  });
+});
+
 describe("accessible names", () => {
   it("an icon-only button without aria-label is reported, one with a label is not", async () => {
     const screen = await render(

@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 
 import { cx, uniqueKeys } from "./cx.ts";
 import { composing, LAYER_ATTR } from "./focus.ts";
+import { describedBy } from "./reason.tsx";
 import { Check, ChevronDown } from "./icons.tsx";
 import { placeConstrained } from "./position.ts";
 import { EMPTY, typeaheadMatch, typeaheadPush } from "./typeahead.ts";
@@ -29,6 +30,10 @@ export interface SelectProps {
   className?: string;
   "aria-label"?: string;
   "aria-labelledby"?: string;
+  /** From a Field: the hint and error text of the control. */
+  "aria-describedby"?: string | undefined;
+  /** Marks the trigger with data-invalid for styling (a button has no aria-invalid). */
+  "aria-invalid"?: boolean | undefined;
   /** Shown when no option matches `value`. */
   placeholder?: string;
 }
@@ -53,6 +58,8 @@ export function Select({
   placeholder = "",
   "aria-label": ariaLabel,
   "aria-labelledby": ariaLabelledBy,
+  "aria-describedby": ariaDescribedBy,
+  "aria-invalid": ariaInvalid,
 }: SelectProps) {
   const current = options.findIndex((o) => o.value === value);
   const [open, setOpen] = useState(false);
@@ -61,6 +68,8 @@ export function Select({
   const list = useRef<HTMLUListElement>(null);
   const typed = useRef(EMPTY);
   const reasonId = useId();
+  const fallbackId = useId();
+  const triggerId = id ?? fallbackId;
   const listId = useId();
   const keys = uniqueKeys(options.map((o) => o.value));
   const enabled = options.flatMap((o, i) => (o.disabled ? [] : [i]));
@@ -173,13 +182,14 @@ export function Select({
     <>
       <button
         ref={button}
-        id={id}
+        id={triggerId}
         type="button"
         data-field
         className={cx("tm-select", className)}
         aria-disabled={disabled || undefined}
         data-reason={disabled ? reason : undefined}
-        aria-describedby={disabled && reason ? reasonId : undefined}
+        aria-describedby={describedBy(ariaDescribedBy, disabled && reason ? reasonId : undefined)}
+        data-invalid={ariaInvalid || undefined}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
@@ -210,7 +220,8 @@ export function Select({
               role="listbox"
               tabIndex={-1}
               aria-label={ariaLabel}
-              aria-labelledby={ariaLabelledBy}
+              // Without its own label the list is named like the trigger: by the Field's label.
+              aria-labelledby={ariaLabelledBy ?? (ariaLabel ? undefined : triggerId)}
               aria-activedescendant={enabled.includes(hi) ? `${listId}-${hi}` : undefined}
               {...{ [LAYER_ATTR]: "" }}
               onKeyDown={onListKey}

@@ -345,6 +345,7 @@ describe("unavailable controls keep their reason", () => {
   it("Checkbox and Radio stay focusable, keep their value and give a reason", async () => {
     const screen = await render(
       <>
+        <TooltipLayer />
         <Checkbox label="Sync keys" disabled reason="Managed by your team" />
         <RadioGroup label="Auth">
           <Radio name="auth" value="key" label="Key" defaultChecked />
@@ -361,6 +362,14 @@ describe("unavailable controls keep their reason", () => {
     expect(
       document.getElementById(box.element().getAttribute("aria-describedby") ?? "")?.textContent,
     ).toBe("Managed by your team");
+    expect(tooltipText(html(box.element()))).toBe("Sync keys. Managed by your team");
+    const agent = html(screen.getByRole("radio", { name: "Agent", exact: true }).element());
+    expect(tooltipText(agent)).toBe("Agent. No agent running");
+    // Hovering the label text, where a pointer user rests, shows the same text.
+    await userEvent.hover(screen.getByText("Sync keys"));
+    await expect
+      .poll(() => document.body.querySelector('[role="tooltip"]')?.textContent, { timeout: 2000 })
+      .toBe("Sync keys. Managed by your team");
     html(screen.getByRole("radio", { name: "Agent", exact: true }).element()).click();
     await expect.element(screen.getByRole("radio", { name: "Key" })).toBeChecked();
     await expect.element(screen.getByRole("radio", { name: "Agent" })).not.toBeChecked();

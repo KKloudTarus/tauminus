@@ -197,7 +197,8 @@ const ask = async (how: "escape" | "scrim" | "close") => {
   else if (how === "scrim") {
     const scrim = document.body.querySelector<HTMLElement>(".tm-scrim");
     if (!scrim) throw new Error("no scrim");
-    await page.elementLocator(scrim).click({ position: { x: 4, y: 4 } });
+    // The test frame is narrower than 640 px, where the dialog covers the scrim: press it directly.
+    scrim.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
   } else await screen.getByRole("button", { name: "Close" }).click();
   return screen;
 };
@@ -379,11 +380,11 @@ describe("dirty Dialog confirmation", () => {
     await screen.getByRole("button", { name: "Open it" }).click();
     await userEvent.type(screen.getByLabelText("Name"), "web-1");
     const scrim = must(document.body.querySelector<HTMLElement>(".tm-scrim"));
-    const press = () => page.elementLocator(scrim).click({ position: { x: 4, y: 4 } });
-    await press();
+    const press = () => scrim.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    press();
     await expect.element(screen.getByRole("button", { name: "Discard" })).toBeVisible();
-    await press();
-    await press();
+    press();
+    press();
     await expect.element(screen.getByRole("button", { name: "Discard" })).toBeVisible();
     expect(active()?.textContent).toBe("Keep editing");
     await userEvent.keyboard("{Escape}");
@@ -391,6 +392,29 @@ describe("dirty Dialog confirmation", () => {
     await userEvent.keyboard("{Escape}");
     await screen.getByRole("button", { name: "Discard" }).click();
     await expect.element(screen.getByRole("dialog")).not.toBeInTheDocument();
+  });
+});
+
+describe("Dialog description", () => {
+  it("is the dialog's accessible description", async () => {
+    const screen = await render(
+      <Dialog title="Remove host" description="It stays on disk." onClose={() => undefined}>
+        <p>Body</p>
+      </Dialog>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Remove host" }).element();
+    expect(
+      document.getElementById(dialog.getAttribute("aria-describedby") ?? "")?.textContent,
+    ).toBe("It stays on disk.");
+  });
+
+  it("has no description reference without one", async () => {
+    const screen = await render(
+      <Dialog title="Remove host" onClose={() => undefined}>
+        <p>Body</p>
+      </Dialog>,
+    );
+    expect(screen.getByRole("dialog").element().hasAttribute("aria-describedby")).toBe(false);
   });
 });
 

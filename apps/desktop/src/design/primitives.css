@@ -270,6 +270,9 @@
   .tm-select[aria-disabled="true"] {
     cursor: not-allowed;
   }
+  .tm-select[data-invalid="true"] {
+    border-color: var(--tm-danger-line);
+  }
   .tm-select[aria-expanded="true"] {
     border-color: var(--tm-muted);
   }
@@ -538,23 +541,31 @@
       transform: translateY(4px) scale(0.99);
     }
   }
-  /* A narrow window turns a dialog into a bottom sheet. */
-  @media (max-width: 640px) {
-    .tm-scrim {
-      align-items: flex-end;
+  /*
+   * Spec 23: under 640 px of width or 560 px of height a dialog is full
+   * screen. Its header keeps the Close button at the top. (Sheet is the
+   * separate primitive for an edge panel.)
+   */
+  @media (max-width: 640px), (max-height: 560px) {
+    .tm-scrim,
+    .tm-scrim.tm-anchor-top {
+      align-items: stretch;
       padding: 0;
     }
-    .tm-scrim.tm-anchor-top {
-      padding-top: 0;
-    }
-    .tm-dialog {
-      max-width: none;
-      max-height: 92vh;
-      border-bottom: 0;
-      border-radius: var(--tm-radius-lg) var(--tm-radius-lg) 0 0;
-    }
+    .tm-dialog,
     .tm-size-lg {
-      height: 92vh;
+      width: 100%;
+      max-width: none;
+      height: 100%;
+      max-height: none;
+      border: 0;
+      border-radius: 0;
+    }
+    .tm-dialog-head {
+      padding-top: max(var(--tm-space-3), env(safe-area-inset-top));
+    }
+    .tm-dialog-foot {
+      padding-bottom: max(var(--tm-space-3), env(safe-area-inset-bottom));
     }
   }
 

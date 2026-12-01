@@ -60,6 +60,7 @@ export function Dialog({
   const resume = useRef<HTMLElement | null>(null);
   const [asking, setAsking] = useState(false);
   const titleId = useId();
+  const descId = useId();
   // A bare dialog renders no heading, so it cannot be named by one.
   const named = label === undefined && Boolean(title) && !bare;
   const name = label ?? (typeof title === "string" ? title : "this dialog");
@@ -118,6 +119,7 @@ export function Dialog({
         aria-modal="true"
         aria-label={named ? undefined : (label ?? (typeof title === "string" ? title : "Dialog"))}
         aria-labelledby={named ? titleId : undefined}
+        aria-describedby={description ? descId : undefined}
         tabIndex={-1}
       >
         <div ref={confirmRef} className="tm-dialog-confirm" hidden={!asking}>
@@ -147,7 +149,7 @@ export function Dialog({
             <div className="tm-dialog-head">
               <div className="tm-dialog-titles">
                 <h2 id={titleId}>{title}</h2>
-                {description ? <p>{description}</p> : null}
+                {description ? <p id={descId}>{description}</p> : null}
               </div>
               <IconButton label="Close" icon={<Close />} onClick={tryClose} />
             </div>

@@ -7,6 +7,7 @@ import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Dialog } from "./Dialog.tsx";
+import { Field } from "./Field.tsx";
 import { Select, type SelectOption } from "./Select.tsx";
 import { TYPEAHEAD_RESET_MS } from "./typeahead.ts";
 import { across, html, resetTheme, setTheme, THEMES } from "./test-support.tsx";
@@ -281,5 +282,26 @@ describe("Select edge cases", () => {
     await screen.getByRole("button", { name: "Dup" }).click();
     expect(error.mock.calls.flat().join(" ")).not.toContain("same key");
     error.mockRestore();
+  });
+});
+
+describe("Select name from a Field", () => {
+  it("names the trigger and the popup by the Field's label and passes hint and error on", async () => {
+    const screen = await render(
+      <Field label="Role" hint="Who can edit" error="Pick one">
+        {(control) => (
+          <Select {...control} value="viewer" onChange={() => undefined} options={OPTIONS} />
+        )}
+      </Field>,
+    );
+    const trigger = screen.getByRole("button", { name: "Role" });
+    expect(trigger.element().getAttribute("data-invalid")).toBe("true");
+    const described = (trigger.element().getAttribute("aria-describedby") ?? "").split(" ");
+    expect(described.map((id) => document.getElementById(id)?.textContent)).toEqual([
+      "Who can edit",
+      "Pick one",
+    ]);
+    await trigger.click();
+    await expect.element(screen.getByRole("listbox", { name: "Role" })).toBeVisible();
   });
 });

@@ -406,3 +406,35 @@ test("a bare dialog with a title is named by its title", async ({ page }) => {
       - paragraph: No header here
   `);
 });
+
+for (const [name, viewport] of [
+  ["a phone in portrait", { width: 390, height: 844 }],
+  ["a short landscape window", { width: 900, height: 500 }],
+] as const) {
+  test(`a Dialog is full screen on ${name}, with Close at the top`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await page.goto(GALLERY);
+    await page.getByRole("button", { name: "Open md" }).click();
+    const dialog = page.getByRole("dialog", { name: "Dialog md" });
+    await expect(dialog).toBeVisible();
+    await settled(dialog);
+    const box = await dialog.boundingBox();
+    expect(box).toEqual({ x: 0, y: 0, width: viewport.width, height: viewport.height });
+    const radius = await dialog.evaluate((el) => getComputedStyle(el).borderTopLeftRadius);
+    expect(radius).toBe("0px");
+    const close = await dialog.getByRole("button", { name: "Close" }).boundingBox();
+    expect(close?.y ?? 99).toBeLessThan(60);
+    expect((close?.x ?? 0) + (close?.width ?? 0)).toBeLessThanOrEqual(viewport.width);
+  });
+}
+
+test("a Dialog stays a centred box on a roomy window", async ({ page }) => {
+  await page.setViewportSize({ width: 1200, height: 760 });
+  await page.goto(GALLERY);
+  await page.getByRole("button", { name: "Open md" }).click();
+  const dialog = page.getByRole("dialog", { name: "Dialog md" });
+  await settled(dialog);
+  const box = await dialog.boundingBox();
+  expect(box?.width).toBe(540);
+  expect(box?.x ?? 0).toBeGreaterThan(100);
+});

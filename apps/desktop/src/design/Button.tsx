@@ -4,7 +4,7 @@
 import { type ComponentPropsWithRef, type MouseEvent, type ReactNode, useId } from "react";
 
 import { cx } from "./cx.ts";
-import { Reason } from "./reason.tsx";
+import { describedBy, Reason } from "./reason.tsx";
 
 /** Selector of the surfaces a busy mark must never sit on or inside. */
 export const TERMINAL_SURFACE = ".xterm, [data-terminal-surface]";
@@ -88,7 +88,10 @@ export function Button({
         className={cx("tm-btn", `tm-btn-${variant}`, size === "sm" && "tm-btn-sm", className)}
         aria-disabled={inert || undefined}
         aria-busy={busy || undefined}
-        aria-describedby={disabled && reason ? reasonId : rest["aria-describedby"]}
+        aria-describedby={describedBy(
+          rest["aria-describedby"],
+          disabled && reason ? reasonId : undefined,
+        )}
         data-reason={disabled ? reason : undefined}
         data-kbd={kbd}
         onClick={block}
@@ -146,7 +149,10 @@ export function IconButton({
         aria-label={label}
         aria-pressed={pressed}
         aria-disabled={disabled || undefined}
-        aria-describedby={disabled && reason ? reasonId : rest["aria-describedby"]}
+        aria-describedby={describedBy(
+          rest["aria-describedby"],
+          disabled && reason ? reasonId : undefined,
+        )}
         data-reason={disabled ? reason : undefined}
         data-kbd={kbd}
         onClick={(e) => {

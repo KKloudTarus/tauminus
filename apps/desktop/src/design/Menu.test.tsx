@@ -123,7 +123,7 @@ describe("Menu", () => {
     screen.getByTestId("row").element().focus();
     await userEvent.keyboard("{ContextMenu}");
     await expect.poll(menu).not.toBeNull();
-    const off = screen.getByRole("menuitem", { name: /New terminal/ });
+    const off = screen.getByRole("menuitem", { name: "New terminal", exact: true });
     await expect.element(off).toHaveAttribute("aria-disabled", "true");
     expect(off.element().textContent).toContain("dev-box is disconnected");
     html(off.element()).click();
@@ -255,7 +255,7 @@ describe("Menu keyboard and reasons", () => {
     );
     await screen.getByRole("button", { name: "Actions" }).click();
     await expect.poll(menu).not.toBeNull();
-    const item = screen.getByRole("menuitem", { name: /Paste/ }).element();
+    const item = screen.getByRole("menuitem", { name: "Paste", exact: true }).element();
     expect(item.textContent).toContain("Clipboard is empty");
     expect(item.textContent).toContain("Ctrl+V");
     expect(item.getAttribute("aria-disabled")).toBe("true");
@@ -320,5 +320,54 @@ describe("Menu keyboard and reasons", () => {
     expect(menu()).toBeNull();
     expect(document.activeElement?.textContent).toBe("After");
     expect(screen.getByRole("dialog").element().contains(document.activeElement)).toBe(true);
+  });
+});
+
+function Probe() {
+  const m = useMenu();
+  return (
+    <>
+      <div role="treeitem" aria-selected="false" tabIndex={0} data-testid="row" {...m.triggerProps}>
+        dev-box
+      </div>
+      <button
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={m.at !== null}
+        onClick={(e) => m.openAt(e.currentTarget)}
+      >
+        More
+      </button>
+      {m.at ? (
+        <Menu
+          x={m.at.x}
+          y={m.at.y}
+          label="Row"
+          items={[{ label: "New terminal", reason: "dev-box is disconnected" }]}
+          onClose={m.close}
+          opener={m.at.opener}
+        />
+      ) : null}
+    </>
+  );
+}
+
+describe("Menu opener semantics", () => {
+  it("announces a menu behind the trigger, and names a disabled item without its reason", async () => {
+    const screen = await render(<Probe />);
+    expect(screen.getByTestId("row").element().getAttribute("aria-haspopup")).toBe("menu");
+    expect(screen.getByTestId("row").element().hasAttribute("aria-expanded")).toBe(false);
+    const more = screen.getByRole("button", { name: "More" });
+    await expect.element(more).toHaveAttribute("aria-expanded", "false");
+    await more.click();
+    await expect.element(more).toHaveAttribute("aria-expanded", "true");
+    const item = screen.getByRole("menuitem", { name: "New terminal", exact: true });
+    const description = document.getElementById(
+      item.element().getAttribute("aria-describedby") ?? "",
+    );
+    expect(description?.textContent).toBe("dev-box is disconnected");
+    expect(item.element().getAttribute("aria-labelledby")).not.toBe(
+      item.element().getAttribute("aria-describedby"),
+    );
   });
 });

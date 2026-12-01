@@ -6,6 +6,7 @@ import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Button, IconButton } from "./Button.tsx";
+import { Dialog } from "./Dialog.tsx";
 import { More } from "./icons.tsx";
 import { across, html, resetTheme, setTheme, THEMES } from "./test-support.tsx";
 import { TOOLTIP_DELAY_MS, TOOLTIP_LEAVE_MS, TooltipLayer } from "./Tooltip.tsx";
@@ -139,6 +140,30 @@ describe("Tooltip", () => {
     await userEvent.keyboard("{Escape}");
     await expect.poll(tip).toBeNull();
     expect(screen.getByRole("button", { name: "More actions" }).element()).toBeTruthy();
+  });
+});
+
+describe("Tooltip and Escape", () => {
+  it("takes the first Escape, so an enclosing dialog closes on the second", async () => {
+    let closed = 0;
+    await render(
+      <>
+        <TooltipLayer />
+        <Dialog title="Share" onClose={() => (closed += 1)}>
+          <Button data-autofocus>Start</Button>
+          <IconButton label="More actions" icon={<More />} />
+        </Dialog>
+      </>,
+    );
+    await settle();
+    await userEvent.keyboard("{Tab}");
+    await shownAfter();
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(tip).toBeNull();
+    expect(closed).toBe(0);
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+    await userEvent.keyboard("{Escape}");
+    expect(closed).toBe(1);
   });
 });
 

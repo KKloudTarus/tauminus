@@ -11,7 +11,7 @@ import {
 } from "react";
 
 import { cx } from "./cx.ts";
-import { Reason } from "./reason.tsx";
+import { describedBy, Reason } from "./reason.tsx";
 
 export interface SwitchProps {
   checked: boolean;
@@ -97,6 +97,7 @@ function Choice({
   ...rest
 }: ChoiceProps & { kind: "checkbox" | "radio" }) {
   const reasonId = useId();
+  const labelId = useId();
   const block = (e: MouseEvent<HTMLInputElement>) => {
     if (disabled) e.preventDefault();
     else onClick?.(e);
@@ -108,12 +109,16 @@ function Choice({
           {...rest}
           type={kind}
           className={kind === "radio" ? "tm-radio" : "tm-checkbox"}
+          aria-labelledby={labelId}
           aria-disabled={disabled || undefined}
-          aria-describedby={disabled && reason ? reasonId : rest["aria-describedby"]}
+          aria-describedby={describedBy(
+            rest["aria-describedby"],
+            disabled && reason ? reasonId : undefined,
+          )}
           data-reason={disabled ? reason : undefined}
           onClick={block}
         />
-        <span>{label}</span>
+        <span id={labelId}>{label}</span>
       </label>
       {disabled && reason ? <Reason id={reasonId}>{reason}</Reason> : null}
     </>
