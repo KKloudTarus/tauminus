@@ -66,6 +66,10 @@
   --tm-git-a: oklch(0.495 0.13 150);
   --tm-git-d: oklch(0.53 0.17 25);
   --tm-git-new: oklch(0.525 0.13 40);
+  --tm-status-attention: oklch(0.515 0.12 65);
+  --tm-status-progress: oklch(0.5 0.1 220);
+  --tm-status-completed: oklch(0.495 0.12 150);
+  --tm-status-idle: oklch(0.51 0.015 250);
   --tm-red-soft: oklch(0.96 0.02 20);
   --tm-on-accent: oklch(0.99 0 0);
   --tm-prod-fill: oklch(0.5 0.17 25);
@@ -154,6 +158,10 @@
     --tm-git-a: oklch(0.76 0.12 150);
     --tm-git-d: oklch(0.72 0.13 22);
     --tm-git-new: oklch(0.72 0.11 40);
+    --tm-status-attention: oklch(0.82 0.09 80);
+    --tm-status-progress: oklch(0.8 0.08 220);
+    --tm-status-completed: oklch(0.8 0.07 150);
+    --tm-status-idle: oklch(0.685 0.014 250);
     --tm-red-soft: oklch(0.3 0.04 15);
     --tm-on-accent: oklch(0.2 0.02 270);
     --tm-prod-fill: oklch(0.5 0.17 25);
@@ -242,6 +250,10 @@
   --tm-git-a: oklch(0.76 0.12 150);
   --tm-git-d: oklch(0.72 0.13 22);
   --tm-git-new: oklch(0.72 0.11 40);
+  --tm-status-attention: oklch(0.82 0.09 80);
+  --tm-status-progress: oklch(0.8 0.08 220);
+  --tm-status-completed: oklch(0.8 0.07 150);
+  --tm-status-idle: oklch(0.685 0.014 250);
   --tm-red-soft: oklch(0.3 0.04 15);
   --tm-on-accent: oklch(0.2 0.02 270);
   --tm-prod-fill: oklch(0.5 0.17 25);
@@ -329,6 +341,10 @@
   --tm-git-a: oklch(0.495 0.13 150);
   --tm-git-d: oklch(0.53 0.17 25);
   --tm-git-new: oklch(0.525 0.13 40);
+  --tm-status-attention: oklch(0.515 0.12 65);
+  --tm-status-progress: oklch(0.5 0.1 220);
+  --tm-status-completed: oklch(0.495 0.12 150);
+  --tm-status-idle: oklch(0.51 0.015 250);
   --tm-red-soft: oklch(0.96 0.02 20);
   --tm-on-accent: oklch(0.99 0 0);
   --tm-prod-fill: oklch(0.5 0.17 25);
@@ -376,5 +392,54 @@
   --tm-space-6: 24px;
   --tm-font-ui: "Geist Variable", system-ui, sans-serif;
   --tm-font-mono: "JetBrains Mono Variable", ui-monospace, monospace;
-  --tm-focus-ring: 2px solid var(--tm-accent);
+  --tm-fs-root: 16px;
+  --tm-fs-2xs: 10px;
+  --tm-fs-xs: 11px;
+  --tm-fs-sm: 12px;
+  --tm-fs-md: 13px;
+  --tm-fs-lg: 14px;
+  --tm-fs-xl: 16px;
+  --tm-ctl-h: 32px;
+  --tm-ctl-h-sm: 28px;
+  --tm-dur-fast: 120ms;
+  --tm-dur: 180ms;
+  --tm-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  /* Focus is neutral, never the accent. */
+  --tm-focus-ring: 1px solid var(--tm-muted);
+}
+
+/* Settings > Appearance writes these attributes on the root element. */
+:root[data-ui-size="small"] {
+  --tm-fs-root: 15px;
+  --tm-fs-2xs: 9px;
+  --tm-fs-xs: 10px;
+  --tm-fs-sm: 11px;
+  --tm-fs-md: 12px;
+  --tm-fs-lg: 13px;
+  --tm-fs-xl: 15px;
+}
+
+:root[data-ui-size="large"] {
+  --tm-fs-root: 17px;
+  --tm-fs-2xs: 11px;
+  --tm-fs-xs: 12px;
+  --tm-fs-sm: 13px;
+  --tm-fs-md: 14px;
+  --tm-fs-lg: 15px;
+  --tm-fs-xl: 17px;
+}
+
+:root[data-density="compact"] {
+  --tm-ctl-h: 28px;
+  --tm-ctl-h-sm: 24px;
+}
+
+:root[data-density="comfortable"] {
+  --tm-ctl-h: 36px;
+  --tm-ctl-h-sm: 30px;
+}
+
+:root[data-motion="reduced"] {
+  --tm-dur-fast: 1ms;
+  --tm-dur: 1ms;
 }

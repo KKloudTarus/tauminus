@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
 
 const css = readFileSync(new URL("../design/tokens.css", import.meta.url), "utf8");
+const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
 
 /** The custom properties declared in the first block that opens with `selector {`. */
 function block(selector: string): Map<string, string> {
@@ -76,6 +77,15 @@ function contrast(fg: Rgba, bg: Rgba): number {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
+function rule(rulename: string): Map<string, string> {
+  const start = styles.indexOf(`${rulename} {`);
+  if (start < 0) throw new Error(`styles.css has no ${rulename} rule`);
+  const body = styles.slice(start, styles.indexOf("}", start));
+  return new Map(
+    [...body.matchAll(/([\w-]+):\s*var\((--[\w-]+)\);/gu)].map((m) => [m[1] ?? "", m[2] ?? ""]),
+  );
+}
+
 const ANSI = ["red", "green", "yellow", "blue", "magenta", "cyan", "white"];
 const SURFACES = ["--tm-bg", "--tm-rail", "--tm-pane", "--tm-elev"];
 
@@ -109,6 +119,8 @@ describe.each([".dark", ".light"])("%s", (selector) => {
     expect(below(states, color(surface), 4.5)).toEqual([]);
     const git = ["--tm-git-m", "--tm-git-a", "--tm-git-d", "--tm-git-new"];
     expect(below(git, color(surface), 4.5)).toEqual([]);
+    const status = ["attention", "progress", "completed", "idle"].map((n) => `--tm-status-${n}`);
+    expect(below(status, color(surface), 4.5)).toEqual([]);
   });
 
   test("selection keeps text readable", () => {
@@ -134,6 +146,18 @@ describe.each([".dark", ".light"])("%s", (selector) => {
     expect(contrast(color("--tm-diff-del-fg"), color("--tm-diff-del-bg"))).toBeGreaterThanOrEqual(
       4.5,
     );
+  });
+
+  test("the rendered primary button uses the pair that is tested", () => {
+    // .btn-primary in styles.css is what the New host Save button paints with.
+    const rest = rule(".btn-primary");
+    const hover = rule(".btn-primary:hover:not(:disabled)");
+    const text = color(rest.get("color") ?? "missing color");
+    expect(rest.get("background")).toBe("--tm-primary");
+    expect(hover.get("background")).toBe("--tm-primary-hover");
+    for (const bg of [rest.get("background"), hover.get("background")]) {
+      expect(contrast(text, color(bg ?? "missing"))).toBeGreaterThanOrEqual(4.5);
+    }
   });
 
   test("syntax and file-type colors read on the pane", () => {

@@ -51,3 +51,23 @@ test("every font the app preloads is declared by a bundled package", () => {
     expect(styles).toContain(`@fontsource-variable/${pkg}/`);
   }
 });
+
+test("focus is neutral and the appearance attributes rewrite the scales", () => {
+  const tokens = readFileSync(join(src, "design", "tokens.css"), "utf8");
+  const styles = readFileSync(join(src, "app", "styles.css"), "utf8");
+  expect(tokens).toMatch(/--tm-focus-ring:\s*1px solid var\(--tm-muted\)/u);
+  expect(styles).not.toMatch(/outline:[^;]*accent/u);
+  expect(styles).not.toMatch(/\.field:focus \{[^}]*accent/u);
+  for (const selector of [
+    '[data-ui-size="small"]',
+    '[data-ui-size="large"]',
+    '[data-density="compact"]',
+    '[data-density="comfortable"]',
+    '[data-motion="reduced"]',
+  ]) {
+    expect(tokens).toContain(`:root${selector} {`);
+  }
+  for (const name of ["attention", "progress", "completed", "idle"]) {
+    expect(tokens).toContain(`--tm-status-${name}:`);
+  }
+});

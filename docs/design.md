@@ -24,15 +24,25 @@ theme, and with neither class the system preference decides.
 | `--tm-green`, `--tm-amber`, `--tm-red`, `--tm-sky` | State |
 | `--tm-prod-fill`, `--tm-prod-soft` | Production hosts only |
 | `--tm-red-soft`, `--tm-warn-bg` | Error and warning banners |
+| `--tm-status-attention`, `--tm-status-progress`, `--tm-status-completed`, `--tm-status-idle` | Agents list headings |
 | `--tm-diff-*`, `--tm-git-*`, `--tm-syn-*`, `--tm-fi-*` | Diffs, git status, syntax, file types |
 | `--tm-tooltip-bg`, `--tm-tooltip-fg`, `--tm-scrim`, `--tm-shadow-lg` | Tooltips, modal backdrop, elevation |
-| `--tm-radius*`, `--tm-space-*`, `--tm-font-*`, `--tm-focus-ring` | Scales shared by both themes |
+| `--tm-radius*`, `--tm-space-*`, `--tm-font-*`, `--tm-fs-*`, `--tm-ctl-h*`, `--tm-dur*` | Scales shared by both themes |
+| `--tm-focus-ring` | Keyboard focus outline, neutral (`--tm-muted`) |
 | `--terminal-*` | xterm.js theme: background, foreground, cursor, selection, 16 ANSI colors |
 
 The names `--background`, `--surface-1` to `--surface-3`, `--foreground`,
 `--muted`, `--faint`, `--accent`, `--ok`, `--warn`, `--danger`, `--prod` and the
 rest of the old set remain in `styles.css` as aliases of the tokens above. They
 go away as the old screens are replaced.
+
+`data-ui-size` (`small`, `large`), `data-density` (`compact`, `comfortable`) and
+`data-motion="reduced"` on the root element rewrite the font sizes, the
+control heights and the transition durations. Without them the defaults in
+`tokens.css` apply.
+
+Focus is neutral: keyboard focus draws a 1 px outline in `--tm-muted`, and a
+focused field darkens its border. Neither uses the accent color.
 
 Fonts are Geist (UI) and JetBrains Mono (code and terminal), bundled through
 fontsource, so the app never fetches a font.
@@ -77,7 +87,8 @@ after the components layer.
   motion it stops and the control shows a static mark and its text. No other
   animation repeats. A spinner beside a terminal under load must keep dropped
   frames under 5% (`docs/benchmarks.md`).
-- The terminal never shows ligatures: commands appear as the bytes that run.
+- Terminal ligatures are off by default, so commands appear as the bytes that
+  run. A setting that turns them on is part of the Terminal settings (#133).
 
 ## Screenshots
 
