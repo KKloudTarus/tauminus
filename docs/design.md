@@ -16,17 +16,18 @@ theme, and with neither class the system preference decides.
 | Token | Use |
 |---|---|
 | `--tm-bg`, `--tm-rail`, `--tm-pane`, `--tm-elev` | Surfaces: window, side rail, panes, dialogs and popovers |
-| `--tm-select` | Selected row |
+| `--tm-select`, `--tm-hover`, `--tm-pressed` | Selected, hovered and pressed rows and controls |
+| `--tm-off`, `--tm-stage`, `--tm-scroll`, `--tm-scroll-hover` | Switch off state, canvas behind the terminal, scrollbar thumb |
 | `--tm-line`, `--tm-line-strong` | Hairlines; strong for control borders |
 | `--tm-text`, `--tm-text2`, `--tm-muted`, `--tm-dim` | Text levels; all keep 4.5:1 on every surface |
 | `--tm-accent`, `--tm-accent-soft`, `--tm-on-accent` | Selection and links, tint, text on accent |
 | `--tm-primary`, `--tm-primary-hover`, `--tm-on-primary` | Primary buttons |
 | `--tm-green`, `--tm-amber`, `--tm-red`, `--tm-sky` | State |
 | `--tm-prod-fill`, `--tm-prod-soft` | Production hosts only |
-| `--tm-red-soft`, `--tm-warn-bg` | Error and warning banners |
-| `--tm-status-attention`, `--tm-status-progress`, `--tm-status-completed`, `--tm-status-idle` | Agents list headings |
+| `--tm-red-soft`, `--tm-danger-line`, `--tm-warn-bg`, `--tm-warn-line`, `--tm-close-hover` | Error and warning banners, the close button hover |
+| `--tm-status-attention`, `--tm-status-progress`, `--tm-status-completed`, `--tm-status-idle` | Agents list headings (9.2): the attention color, the accent, aqua, grey |
 | `--tm-diff-*`, `--tm-git-*`, `--tm-syn-*`, `--tm-fi-*` | Diffs, git status, syntax, file types |
-| `--tm-tooltip-bg`, `--tm-tooltip-fg`, `--tm-scrim`, `--tm-shadow-lg` | Tooltips, modal backdrop, elevation |
+| `--tm-tooltip-bg`, `--tm-tooltip-fg`, `--tm-scrim`, `--tm-elev-1` to `--tm-elev-3`, `--tm-shadow-lg` | Tooltips, modal backdrop, elevation |
 | `--tm-radius*`, `--tm-space-*`, `--tm-font-*`, `--tm-fs-*`, `--tm-ctl-h*`, `--tm-dur*` | Scales shared by both themes |
 | `--tm-focus-ring` | Keyboard focus outline, neutral (`--tm-muted`) |
 | `--terminal-*` | xterm.js theme: background, foreground, cursor, selection, 16 ANSI colors |
@@ -38,7 +39,9 @@ go away as the old screens are replaced.
 
 `data-ui-size` (`small`, `large`), `data-density` (`compact`, `comfortable`) and
 `data-motion="reduced"` on the root element rewrite the font sizes, the
-control heights and the transition durations. Without them the defaults in
+control heights and the transition durations. Dialogs, drawers, fields and
+buttons take their durations from `--tm-dur` and `--tm-dur-fast`, so the
+attribute reaches all of them. Without them the defaults in
 `tokens.css` apply.
 
 Focus is neutral: keyboard focus draws a 1 px outline in `--tm-muted`, and a
@@ -47,11 +50,17 @@ focused field darkens its border. Neither uses the accent color.
 Fonts are Geist (UI) and JetBrains Mono (code and terminal), bundled through
 fontsource, so the app never fetches a font.
 
-Three tests guard this file. `src/app/theme-contrast.test.ts` checks the WCAG
+Colors and their roles reach Tailwind as `bg-primary`, `bg-hover`,
+`text-status-attention`, `shadow-elev-2` and the like.
+
+Four tests guard this file. `src/app/theme-contrast.test.ts` checks the WCAG
 contrast of every text token, status color, syntax color and ANSI color, and
 that the two copies of each theme match. `src/design/design-rules.test.ts`
 fails when another stylesheet writes a color or when a stylesheet or
-`index.html` names a font host. A palette change that fails them does not ship.
+`index.html` names a font host, including a named color, a `color()` function
+or a hex outside `tokens.css`, and when the Tauri CSP loosens `font-src` or
+`style-src`. `e2e/design-tokens.spec.ts` reads computed styles for motion,
+density and size. A palette change that fails them does not ship.
 
 ## Component classes
 
