@@ -69,21 +69,31 @@ holds secrets.
 
 `hosts.json`, `projects.json` and `settings.json` are small, read whole and
 written whole, so they keep the pattern of [ADR 0005](0005-saved-hosts.md):
-versioned, unknown fields rejected, atomic writes, and a check before each
-write that the file still holds what was last read. Sync and its review reuse
-that pattern for both new documents.
+versioned, unknown structural fields rejected, atomic writes, and a check
+before each write that the file still holds what was last read. Sync and its
+review reuse that pattern for both new documents.
+
+`settings.json` stores values by setting id. A setting id this build does not
+know is not a structural error: it is kept as read and written back on every
+rewrite, so an older device never erases a value that a newer one saved.
 
 ### Versions and files that cannot be read
 
 - `state.db` carries its schema version in `user_version`. A migration runs
   forward only, in one transaction. One that fails leaves the file as it was and
   is handled as an unreadable file.
-- A `state.db` with a newer version than the build is not opened. It is
-  renamed `state.db.v<N>`, a fresh file is created, and the user is told which
-  version wrote the old one.
-- A `state.db` that is not a database or fails its integrity check is renamed
-  `state.db.broken-<time>`, a fresh file is created, and the user is told.
-  Nothing is deleted.
+- A `state.db` with a newer version than the build is refused in place. The
+  file is not renamed, not opened for writing and not replaced, and the UI shows
+  an error that names the version that wrote it. After a downgrade the
+  workspace is therefore still there when the newer build returns. No
+  workspace state is read or saved until the user installs a build that reads
+  that version or chooses to start empty, which quarantines the file as below.
+- A `state.db` that is not a database or fails its integrity check is
+  quarantined: `state.db`, `state.db-wal` and `state.db-shm` are renamed
+  together to `state.db.broken-<time>`, `state.db.broken-<time>-wal` and
+  `state.db.broken-<time>-shm`, then a fresh file is created and the user is
+  told. The WAL moves with the database because it can hold committed
+  transactions that are not yet in the main file. Nothing is deleted.
 - A JSON document that does not parse, or has a newer version, is reported and
   never overwritten ([ADR 0005](0005-saved-hosts.md)).
 
@@ -98,8 +108,10 @@ that pattern for both new documents.
   written there.
 - Restoring attaches sessions that still exist first and never starts another
   agent (spec 7.5).
-- What is read back is checked field by field, with depth and pane counts
-  bounded: at most 64 panes in a window, 16 in a tab and 50 named workspaces. A
+- What is read back is checked field by field and bounded: at most 50 named
+  workspaces, 2 000 tabs in all, 64 KiB per pane tree, 64 panes in a window and
+  16 in a tab. Projects are bounded too: 2 000 in all, 512 per host and a path
+  up to 4 KiB. A
   layout is repaired as it loads so every layout keeps the invariants of
   [ADR 0003](0003-workspace-layout.md): a split of one child becomes the child, a
   child split in its parent's direction is folded in, and sizes that do not fit
@@ -124,6 +136,8 @@ marks.
   never overwrite each other's layout.
 - A session record lives as long as a tab or an Agents row refers to it. A lost
   connection or a session that is gone never removes the record by itself (spec
-  10); closing the tab, or deleting its host, does.
+  10). Closing a tab with **Detach** keeps the record while an Agents row still
+  refers to it, and the row stays. Closing a tab that no row refers to removes
+  its record, and so does deleting the host.
 - The backend needs a port for each store in `tauminus-app` and a SQLite adapter
   in `tauminus-store`; the domain gains no SQLite type.
