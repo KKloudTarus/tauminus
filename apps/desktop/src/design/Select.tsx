@@ -32,7 +32,7 @@ export interface SelectProps {
   "aria-labelledby"?: string;
   /** From a Field: the hint and error text of the control. */
   "aria-describedby"?: string | undefined;
-  /** Marks the trigger with data-invalid for styling (a button has no aria-invalid). */
+  /** From a Field: sets aria-invalid on the trigger, and data-invalid for the red border. */
   "aria-invalid"?: boolean | undefined;
   /** Shown when no option matches `value`. */
   placeholder?: string;
@@ -189,6 +189,8 @@ export function Select({
         aria-disabled={disabled || undefined}
         data-reason={disabled ? reason : undefined}
         aria-describedby={describedBy(ariaDescribedBy, disabled && reason ? reasonId : undefined)}
+        // oxlint-disable-next-line jsx-a11y/role-supports-aria-props -- aria-invalid is a global state; the lint rule is stricter than ARIA 1.2
+        aria-invalid={ariaInvalid || undefined}
         data-invalid={ariaInvalid || undefined}
         aria-haspopup="listbox"
         aria-expanded={open}

@@ -16,6 +16,7 @@ import { createPortal } from "react-dom";
 import { cx, uniqueKeys } from "./cx.ts";
 import { composing, LAYER_ATTR } from "./focus.ts";
 import { clampToWindow } from "./position.ts";
+import { describedBy } from "./reason.tsx";
 
 export interface MenuItem {
   label: string;
@@ -135,7 +136,10 @@ export function Menu({ x, y, label, items, onClose, opener }: MenuProps) {
             className={cx("tm-menu-item", it.danger && "tm-menu-danger")}
             aria-disabled={off || undefined}
             aria-labelledby={`${baseId}-l${i}`}
-            aria-describedby={reason ? `${baseId}-${i}` : undefined}
+            aria-describedby={describedBy(
+              reason ? `${baseId}-${i}` : undefined,
+              it.hint ? `${baseId}-h${i}` : undefined,
+            )}
             tabIndex={-1}
             data-reason={it.reason}
             onClick={() => {
@@ -149,7 +153,7 @@ export function Menu({ x, y, label, items, onClose, opener }: MenuProps) {
             {reason || it.hint ? (
               <span className="tm-menu-note">
                 {reason ? <small id={`${baseId}-${i}`}>{reason}</small> : null}
-                {it.hint ? <small>{it.hint}</small> : null}
+                {it.hint ? <small id={`${baseId}-h${i}`}>{it.hint}</small> : null}
               </span>
             ) : null}
           </button>
@@ -171,8 +175,9 @@ export interface MenuAnchor {
  * pointer; Shift+F10, the Menu key and a button open under the element, and the
  * same button closes it again. Spread `triggerProps` on the row, call
  * `openAt(button)` from a button and pass `at.opener` to `<Menu opener>`.
- * `triggerProps` carries aria-haspopup="menu". A button that opens the menu
- * should also set aria-expanded from `at`; a row should not.
+ * Spread `triggerProps` on a row (right-click, Shift+F10, the Menu key,
+ * aria-haspopup="menu") and `buttonProps` on a button (aria-haspopup,
+ * aria-expanded and the click that opens and closes the menu).
  */
 export function useMenu() {
   const [at, setAt] = useState<MenuAnchor | null>(null);
@@ -185,7 +190,7 @@ export function useMenu() {
     setAt({ x: x ?? r.left + 16, y: y ?? r.bottom + 2, opener: el });
   };
   const triggerProps = {
-    /** Announces a menu behind the element. Button callers also set aria-expanded={at !== null}; a row does not, since there it would mean tree expansion. */
+    /** For a row: announces a menu behind it. A row gets no aria-expanded, which would mean tree expansion; a button uses `buttonProps`. */
     "aria-haspopup": "menu" as const,
     onContextMenu: (e: MouseEvent<HTMLElement>) => {
       e.preventDefault();
@@ -200,10 +205,16 @@ export function useMenu() {
       }
     },
   };
+  /** For a button that opens the menu: announces the menu, its open state, and opens or closes it. */
+  const buttonProps = {
+    "aria-haspopup": "menu" as const,
+    "aria-expanded": at !== null,
+    onClick: (e: MouseEvent<HTMLElement>) => openAt(e.currentTarget),
+  };
   const close = (refocus: boolean) => {
     const opener = at?.opener;
     setAt(null);
     if (refocus) opener?.focus();
   };
-  return { at, openAt, triggerProps, close };
+  return { at, openAt, triggerProps, buttonProps, close };
 }

@@ -33,11 +33,7 @@ function Row({ log }: { log: string[] }) {
         {...menu.triggerProps}
       >
         dev-box
-        <IconButton
-          label="More actions"
-          icon={<More />}
-          onClick={(e) => menu.openAt(e.currentTarget)}
-        />
+        <IconButton label="More actions" icon={<More />} {...menu.buttonProps} />
       </div>
       {menu.at ? (
         <Menu
@@ -200,7 +196,7 @@ function Custom({ items }: { items: MenuEntry[] }) {
   const m = useMenu();
   return (
     <>
-      <button type="button" data-testid="anchor" onClick={(e) => m.openAt(e.currentTarget)}>
+      <button type="button" data-testid="anchor" {...m.buttonProps}>
         Actions
       </button>
       <button type="button">After</button>
@@ -259,8 +255,9 @@ describe("Menu keyboard and reasons", () => {
     expect(item.textContent).toContain("Clipboard is empty");
     expect(item.textContent).toContain("Ctrl+V");
     expect(item.getAttribute("aria-disabled")).toBe("true");
-    const described = document.getElementById(item.getAttribute("aria-describedby") ?? "");
-    expect(described?.textContent).toBe("Clipboard is empty");
+    await expect
+      .element(screen.getByRole("menuitem", { name: "Paste", exact: true }))
+      .toHaveAccessibleDescription("Clipboard is empty Ctrl+V");
   });
 
   it("toggles from its own opener instead of closing and reopening", async () => {
@@ -330,12 +327,7 @@ function Probe() {
       <div role="treeitem" aria-selected="false" tabIndex={0} data-testid="row" {...m.triggerProps}>
         dev-box
       </div>
-      <button
-        type="button"
-        aria-haspopup="menu"
-        aria-expanded={m.at !== null}
-        onClick={(e) => m.openAt(e.currentTarget)}
-      >
+      <button type="button" {...m.buttonProps}>
         More
       </button>
       {m.at ? (
@@ -358,6 +350,7 @@ describe("Menu opener semantics", () => {
     expect(screen.getByTestId("row").element().getAttribute("aria-haspopup")).toBe("menu");
     expect(screen.getByTestId("row").element().hasAttribute("aria-expanded")).toBe(false);
     const more = screen.getByRole("button", { name: "More" });
+    await expect.element(more).toHaveAttribute("aria-haspopup", "menu");
     await expect.element(more).toHaveAttribute("aria-expanded", "false");
     await more.click();
     await expect.element(more).toHaveAttribute("aria-expanded", "true");

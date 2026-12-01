@@ -119,7 +119,7 @@ export function Dialog({
         aria-modal="true"
         aria-label={named ? undefined : (label ?? (typeof title === "string" ? title : "Dialog"))}
         aria-labelledby={named ? titleId : undefined}
-        aria-describedby={description ? descId : undefined}
+        aria-describedby={description && !bare ? descId : undefined}
         tabIndex={-1}
       >
         <div ref={confirmRef} className="tm-dialog-confirm" hidden={!asking}>

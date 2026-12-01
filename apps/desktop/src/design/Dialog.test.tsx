@@ -418,6 +418,19 @@ describe("Dialog description", () => {
   });
 });
 
+describe("bare Dialog description", () => {
+  it("has no dangling aria-describedby, since a bare dialog renders no description", async () => {
+    const screen = await render(
+      <Dialog title="Palette" description="Type to search" bare onClose={() => undefined}>
+        <p>Results</p>
+      </Dialog>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Palette" });
+    expect(dialog.element().hasAttribute("aria-describedby")).toBe(false);
+    await expect.element(dialog).toHaveAccessibleDescription("");
+  });
+});
+
 describe("bare Dialog", () => {
   it("is named by its title although it renders no heading", async () => {
     const screen = await render(

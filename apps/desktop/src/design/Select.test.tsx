@@ -295,6 +295,7 @@ describe("Select name from a Field", () => {
       </Field>,
     );
     const trigger = screen.getByRole("button", { name: "Role" });
+    expect(trigger.element().getAttribute("aria-invalid")).toBe("true");
     expect(trigger.element().getAttribute("data-invalid")).toBe("true");
     const described = (trigger.element().getAttribute("aria-describedby") ?? "").split(" ");
     expect(described.map((id) => document.getElementById(id)?.textContent)).toEqual([
