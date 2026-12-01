@@ -189,7 +189,14 @@ export function Select({
         aria-disabled={disabled || undefined}
         data-reason={disabled ? reason : undefined}
         aria-describedby={describedBy(ariaDescribedBy, disabled && reason ? reasonId : undefined)}
-        // oxlint-disable-next-line jsx-a11y/role-supports-aria-props -- aria-invalid is a global state; the lint rule is stricter than ARIA 1.2
+        // WAI-ARIA 1.2 lists aria-invalid for the button role as inherited and
+        // deprecated, which is what this lint rule reports. It stays because a
+        // Field passes its invalid state to the control it wraps and assistive
+        // technology still announces it on a button. If the role changes to
+        // combobox (the select-only pattern), aria-invalid is a supported
+        // state there and this suppression goes away; data-invalid keeps the
+        // styling either way.
+        // oxlint-disable-next-line jsx-a11y/role-supports-aria-props -- deprecated inherited aria-invalid, kept on purpose (see above)
         aria-invalid={ariaInvalid || undefined}
         data-invalid={ariaInvalid || undefined}
         aria-haspopup="listbox"

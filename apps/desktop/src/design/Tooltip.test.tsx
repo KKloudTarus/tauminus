@@ -167,6 +167,48 @@ describe("Tooltip and Escape", () => {
   });
 });
 
+describe("Tooltip and a composing Escape", () => {
+  it("lets a composing Escape reach the focused field, then dismisses the tip and the dialog in order", async () => {
+    let closed = 0;
+    const screen = await render(
+      <>
+        <TooltipLayer />
+        <Dialog title="Share" onClose={() => (closed += 1)}>
+          <input aria-label="Name" data-autofocus />
+          <IconButton label="More actions" icon={<More />} />
+        </Dialog>
+      </>,
+    );
+    await settle();
+    const input = screen.getByLabelText("Name");
+    expect(document.activeElement).toBe(input.element());
+    await userEvent.hover(screen.getByRole("button", { name: "More actions" }));
+    await shownAfter();
+    let received: KeyboardEvent | undefined;
+    input
+      .element()
+      .addEventListener("keydown", (e) => (received = e instanceof KeyboardEvent ? e : undefined), {
+        once: true,
+      });
+    const composing = new KeyboardEvent("keydown", {
+      key: "Escape",
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    input.element().dispatchEvent(composing);
+    expect(received).toBe(composing);
+    expect(composing.defaultPrevented).toBe(false);
+    expect(tip()).not.toBeNull();
+    expect(closed).toBe(0);
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(tip).toBeNull();
+    expect(closed).toBe(0);
+    await userEvent.keyboard("{Escape}");
+    expect(closed).toBe(1);
+  });
+});
+
 describe("Tooltip hover", () => {
   it("stays while the pointer is on it and goes when the pointer leaves both", async () => {
     const screen = await render(<Page />);

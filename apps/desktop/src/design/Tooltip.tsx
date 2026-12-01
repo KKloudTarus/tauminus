@@ -4,6 +4,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { composing } from "./focus.ts";
 import { clampAxis } from "./position.ts";
 
 /** Delay before a tooltip shows on pointer hover. Keyboard focus shows it at once. */
@@ -145,7 +146,8 @@ export function TooltipLayer() {
     // On the window in the capture phase, ahead of an enclosing dialog's
     // listener: the first Escape dismisses the tooltip and goes no further.
     const key = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || !visible) return;
+      // A composing Escape belongs to the input method and reaches the field untouched.
+      if (e.key !== "Escape" || !visible || composing(e)) return;
       e.preventDefault();
       e.stopPropagation();
       hide();
