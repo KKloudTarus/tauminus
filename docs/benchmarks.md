@@ -198,6 +198,22 @@ Against the targets:
   round stays within 50 MiB of RSS after the round before on every
   platform, and does not climb.
 
+### Idle, whole process tree
+
+`ci/idle.sh` starts the app and reads the whole process tree 30 s later,
+shells left out. This is the total across the app and its webview
+processes, a different quantity from the webview-only RSS above. Five runs
+on 2026-10-22, four for the macOS DOM build:
+
+| Runner | Window shown after launch | RSS |
+|---|---|---|
+| Ubuntu 22.04 | 127 to 144 ms | 369 to 372 MiB |
+| macOS 15, WebGL | not readable on the runner | 256 to 265 MiB |
+| macOS 15, DOM | not readable on the runner | 226 to 231 MiB |
+
+Cold start to the first shell output was 855 ms on Linux, 3.9 to 6.0 s on
+macOS and 4.1 s on Windows runners, all unsigned first launches.
+
 ### What the benchmark found
 
 - On Windows every pane stayed empty: ConPTY asks for the cursor position
