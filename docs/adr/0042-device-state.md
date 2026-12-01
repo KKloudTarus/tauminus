@@ -80,8 +80,14 @@ rewrite, so an older device never erases a value that a newer one saved.
 ### Versions and files that cannot be read
 
 - `state.db` carries its schema version in `user_version`. A migration runs
-  forward only, in one transaction. One that fails leaves the file as it was and
-  is handled as an unreadable file.
+  forward only, in one transaction. A migration that fails rolls back and leaves
+  the file as it was. The cause decides what happens next:
+  - A failure that leaves a healthy file (disk full, a locked file, a permission
+    error) is a retryable error. `PRAGMA integrity_check` returns `ok` and the
+    data is still readable, so the file stays in place, the UI shows the error
+    and the next start retries. Nothing is quarantined.
+  - Only a confirmed corruption (the file is not a database, or
+    `integrity_check` reports a problem) leads to quarantine.
 - A `state.db` with a newer version than the build is refused in place. The
   file is not renamed, not opened for writing and not replaced, and the UI shows
   an error that names the version that wrote it. After a downgrade the
@@ -93,7 +99,10 @@ rewrite, so an older device never erases a value that a newer one saved.
   together to `state.db.broken-<time>`, `state.db.broken-<time>-wal` and
   `state.db.broken-<time>-shm`, then a fresh file is created and the user is
   told. The WAL moves with the database because it can hold committed
-  transactions that are not yet in the main file. Nothing is deleted.
+  transactions that are not yet in the main file. A fresh file opens only after
+  all three renames finish. If one fails, the store stays closed and reports the
+  error, so a fresh database never sits beside a half-moved old one. Nothing is
+  deleted.
 - A JSON document that does not parse, or has a newer version, is reported and
   never overwritten ([ADR 0005](0005-saved-hosts.md)).
 
@@ -110,9 +119,10 @@ rewrite, so an older device never erases a value that a newer one saved.
   agent (spec 7.5).
 - What is read back is checked field by field and bounded: at most 50 named
   workspaces, 2 000 tabs in all, 64 KiB per pane tree, 64 panes in a window and
-  16 in a tab. Projects are bounded too: 2 000 in all, 512 per host and a path
-  up to 4 KiB. A
-  layout is repaired as it loads so every layout keeps the invariants of
+  16 in a tab. A pane tree also nests at most 16 splits deep, checked before it
+  is normalized, so a long chain of splits cannot cost more than the bytes it
+  takes. Projects are bounded too: 2 000 in all, 512 per host and a path up to
+  4 KiB. A layout is repaired as it loads so every layout keeps the invariants of
   [ADR 0003](0003-workspace-layout.md): a split of one child becomes the child, a
   child split in its parent's direction is folded in, and sizes that do not fit
   are shared equally.
@@ -128,9 +138,14 @@ marks.
 
 ## Consequences
 
-- The first start of the new build reads the old `tauminus.workspaces` key once,
-  imports what passes validation into `state.db`, and deletes the key. The
-  theme, key bindings, sidebar width and update notes move the same way.
+- The first start of the new build reads the old `tauminus.workspaces` key once
+  and imports it into `state.db` in one transaction. The key is deleted only
+  after that transaction commits and the rows read back. A workspace that fails
+  validation is skipped and reported. If valid legacy data does not fit a bound
+  (the old format allows 50 workspaces of 41 one-pane tabs, 2 050 tabs, over the
+  cap of 2 000), nothing is imported, the key stays, and the UI reports the
+  error and what to remove. Data is never dropped silently. The theme, key
+  bindings, sidebar width and update notes move the same way.
 - The webview has nothing to lose: clearing its storage changes nothing.
 - A device restores its own layout and nothing else. Two devices of one user can
   never overwrite each other's layout.
