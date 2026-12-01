@@ -95,14 +95,20 @@ rewrite, so an older device never erases a value that a newer one saved.
   workspace state is read or saved until the user installs a build that reads
   that version or chooses to start empty, which quarantines the file as below.
 - A `state.db` that is not a database or fails its integrity check is
-  quarantined: `state.db`, `state.db-wal` and `state.db-shm` are renamed
-  together to `state.db.broken-<time>`, `state.db.broken-<time>-wal` and
-  `state.db.broken-<time>-shm`, then a fresh file is created and the user is
-  told. The WAL moves with the database because it can hold committed
-  transactions that are not yet in the main file. A fresh file opens only after
-  all three renames finish. If one fails, the store stays closed and reports the
-  error, so a fresh database never sits beside a half-moved old one. Nothing is
-  deleted.
+  quarantined. The files that exist among `state.db`, `state.db-wal` and
+  `state.db-shm` are renamed together to `state.db.broken-<time>` and its
+  `-wal` and `-shm` names. SQLite normally removes the WAL and the shm file
+  after a clean close, so a corrupt standalone database has one file to move.
+  The WAL goes with the database whenever it exists, because it can hold
+  committed transactions that are not in the main file. Moving only the main
+  file would let a fresh database discard that WAL.
+- A quarantine is a sequence of renames, so the store records it before it
+  starts (a `state.db.quarantine` file naming the target time) and removes the
+  record when the last rename is done. On startup, a record that is still there
+  means a quarantine was interrupted. The store finishes the renames that
+  remain, and never creates a fresh `state.db` while the record exists. If a
+  rename fails, the store stays closed and reports the error. A fresh database
+  therefore never sits beside a half-moved old one, and nothing is deleted.
 - A JSON document that does not parse, or has a newer version, is reported and
   never overwritten ([ADR 0005](0005-saved-hosts.md)).
 
@@ -139,13 +145,20 @@ marks.
 ## Consequences
 
 - The first start of the new build reads the old `tauminus.workspaces` key once
-  and imports it into `state.db` in one transaction. The key is deleted only
+  and imports it into `state.db` in one transaction. The same transaction writes
+  an import marker (the id of the import and the time). The key is deleted only
   after that transaction commits and the rows read back. A workspace that fails
   validation is skipped and reported. If valid legacy data does not fit a bound
   (the old format allows 50 workspaces of 41 one-pane tabs, 2 050 tabs, over the
   cap of 2 000), nothing is imported, the key stays, and the UI reports the
-  error and what to remove. Data is never dropped silently. The theme, key
-  bindings, sidebar width and update notes move the same way.
+  error and what to remove. Data is never dropped silently.
+- The import is safe to repeat. If the app stops after the commit and before the
+  key is deleted, the next start finds the marker, skips the import, and only
+  deletes the key. It adds no rows and never overwrites what the user changed
+  since. A start with the key and no marker imports. A start with the marker and
+  no key does nothing.
+- The theme, key bindings, sidebar width and update notes move the same way,
+  each with its own marker.
 - The webview has nothing to lose: clearing its storage changes nothing.
 - A device restores its own layout and nothing else. Two devices of one user can
   never overwrite each other's layout.
