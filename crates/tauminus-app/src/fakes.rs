@@ -107,6 +107,8 @@ pub(crate) struct FakeConnector {
     /// Ports other processes hold: a listener on one fails as busy.
     pub(crate) busy: Arc<Mutex<HashSet<u16>>>,
     pub(crate) fault: Arc<Mutex<Option<Fault>>>,
+    /// Refuses the next listener only.
+    pub(crate) fault_once: Arc<Mutex<Option<Fault>>>,
     pub(crate) service: Arc<FakeService>,
 }
 
@@ -134,6 +136,7 @@ impl SshConnector for FakeConnector {
             let connection = Arc::new(FakeConnection {
                 busy: Arc::clone(&self.busy),
                 fault: Arc::clone(&self.fault),
+                fault_once: Arc::clone(&self.fault_once),
                 service: Arc::clone(&self.service),
                 ..FakeConnection::default()
             });
@@ -170,10 +173,13 @@ pub(crate) struct FakeConnection {
     pub(crate) sftp: Arc<FakeSftp>,
     pub(crate) busy: Arc<Mutex<HashSet<u16>>>,
     pub(crate) fault: Arc<Mutex<Option<Fault>>>,
+    pub(crate) fault_once: Arc<Mutex<Option<Fault>>>,
     pub(crate) service: Arc<FakeService>,
     /// Each listener started: its port, and how many listeners of this
     /// connection were still held at that moment.
     pub(crate) starts: Mutex<Vec<(u16, usize)>>,
+    /// Each listener's port, with the receiver that closes when it stops.
+    pub(crate) listening: Mutex<Vec<(u16, watch::Receiver<()>)>>,
 }
 
 /// SFTP whose transfers take `delay` each and remember what ran.
@@ -323,7 +329,12 @@ impl SshConnection for FakeConnection {
             if self.closed.load(Ordering::Relaxed) {
                 return Err(TunnelError::Closed);
             }
-            let fault = *self.fault.lock().unwrap();
+            let fault = self
+                .fault_once
+                .lock()
+                .unwrap()
+                .take()
+                .or(*self.fault.lock().unwrap());
             match fault {
                 Some(Fault::Permission) => {
                     return Err(TunnelError::BindPermission {
@@ -333,7 +344,16 @@ impl SshConnection for FakeConnection {
                 Some(Fault::Denied) => return Err(TunnelError::Denied("localhost:9000".into())),
                 None => {}
             }
-            if self.busy.lock().unwrap().contains(&forward.bind().port) {
+            // A listener of this connection that is still held keeps its port,
+            // whatever the address, as a real one does.
+            let held_here = forward.bind().port != 0
+                && self
+                    .listening
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(p, stop)| *p == forward.bind().port && stop.has_changed().is_ok());
+            if held_here || self.busy.lock().unwrap().contains(&forward.bind().port) {
                 return Err(TunnelError::PortInUse {
                     address: "127.0.0.1".into(),
                     port: forward.bind().port,
@@ -351,6 +371,7 @@ impl SshConnection for FakeConnection {
             let status_tx = Arc::new(status_tx);
             self.forwards.lock().unwrap().push(Arc::clone(&status_tx));
             let (stop, stopped) = watch::channel(());
+            self.listening.lock().unwrap().push((port, stopped.clone()));
             self.stops.lock().unwrap().push(stopped);
             let (_, finished) = watch::channel(());
             let service = Arc::clone(&self.service);

@@ -226,10 +226,7 @@ impl ProcessName {
     /// characters, trimmed and cut to [`MAX_PROCESS_NAME`] characters.
     /// `None` when nothing is left, so the owner reads unknown. O(n).
     pub fn new(raw: &str) -> Option<Self> {
-        let cleaned: String = raw
-            .chars()
-            .filter(|c| !c.is_control() && !crate::history::invisible(*c))
-            .collect();
+        let cleaned = clean_text(raw, MAX_PROCESS_NAME);
         let cut: String = cleaned.trim().chars().take(MAX_PROCESS_NAME).collect();
         let cut = cut.trim_end();
         (!cut.is_empty()).then(|| Self(cut.to_owned()))
@@ -240,11 +237,22 @@ impl ProcessName {
     }
 }
 
+/// `raw` without control and invisible (including bidirectional)
+/// characters, cut to `limit` characters. For text that a process or the
+/// network chose and the view shows. O(n).
+pub fn clean_text(raw: &str, limit: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !crate::history::invisible(*c))
+        .take(limit)
+        .collect()
+}
+
 /// Who holds a busy port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortOwner {
-    /// The OS did not say, or the holder is a process of another user.
-    /// Shown as unknown, never guessed.
+    /// The OS did not say, or the lookup could not read the holder, such
+    /// as a process of another user on Linux. Shown as unknown, never
+    /// guessed.
     Unknown,
     /// A process on this machine.
     Process(ProcessName),

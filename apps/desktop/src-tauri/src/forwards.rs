@@ -510,17 +510,22 @@ pub(crate) async fn forward_check(
 #[specta::specta]
 pub(crate) async fn forward_duplicate(
     hosts: State<'_, crate::hosts::Hosts>,
+    gate: State<'_, crate::sync::Gate>,
     host: String,
     rule_id: String,
 ) -> Result<ForwardSpec, CommandError> {
     let host = HostId::parse(&host).map_err(invalid)?;
     let rule = ForwardId::parse(&rule_id).map_err(invalid)?;
-    let copy = hosts
+    // As any host edit: the sync review is moved along with the save, so a
+    // host the user accepted stays accepted.
+    let library = gate.library_before().await;
+    let done = hosts
         .book()?
         .duplicate_forward(&host, &rule)
         .await
-        .map_err(invalid)?;
-    Ok(ForwardSpec::from(&copy))
+        .map_err(CommandError::from)?;
+    gate.hosts_edited(library, &done.before, &done.after).await;
+    Ok(ForwardSpec::from(&done.rule))
 }
 
 /// Stops a rule. False when it was not running.

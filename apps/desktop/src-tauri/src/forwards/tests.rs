@@ -173,3 +173,16 @@ fn a_service_that_does_not_answer_is_not_an_error_of_the_tunnel() {
     assert!(matches!(codes[0], ErrorCode::BindDenied));
     assert!(matches!(codes[1], ErrorCode::ServerRefused));
 }
+
+#[test]
+fn a_failed_save_of_a_copy_is_a_store_failure_and_a_bad_rule_is_invalid() {
+    use tauminus_app::HostBookError;
+    use tauminus_app::ports::StoreError;
+    use tauminus_domain::{ForwardError, HostsError};
+    let store = CommandError::from(HostBookError::Store(StoreError::Conflict));
+    assert!(matches!(store.code, ErrorCode::StoreFailed));
+    let missing = CommandError::from(HostBookError::Hosts(HostsError::Forward(
+        ForwardError::NoSuchRule("nope".into()),
+    )));
+    assert!(matches!(missing.code, ErrorCode::InvalidArgument));
+}

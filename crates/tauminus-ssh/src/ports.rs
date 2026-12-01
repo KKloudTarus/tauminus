@@ -7,9 +7,11 @@
 //!
 //! The owner lookup runs once per conflict and only for a listener on
 //! this machine. It is bounded at [`LOOKUP_LIMIT`], and the name it finds
-//! is cleaned by the caller, since a process chooses it. A process of
-//! another user that the lookup cannot read is no owner: the answer is
-//! `None`, which the view shows as unknown.
+//! is cleaned by the caller, since a process chooses it. A process the
+//! lookup cannot read gives `None`, which the view shows as unknown. On
+//! Linux that is a process of another user. On Windows the query asks for
+//! limited rights only, so the OS may name a process of another user (as
+//! `netstat -b` would for an administrator); no token comparison is made.
 
 use std::time::Duration;
 
@@ -139,6 +141,8 @@ mod linux {
             return None;
         }
         let entries = std::fs::read_dir(proc).ok()?;
+        // One deadline for the whole scan, checked every few descriptors.
+        let mut seen = 0_u32;
         for entry in entries.flatten() {
             if Instant::now() >= deadline {
                 return None;
@@ -154,15 +158,27 @@ mod linux {
             let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
                 continue;
             };
-            let holds = fds.flatten().any(|fd| {
-                std::fs::read_link(fd.path())
+            let mut holds = false;
+            for fd in fds.flatten() {
+                seen += 1;
+                if seen.is_multiple_of(1024) && Instant::now() >= deadline {
+                    return None;
+                }
+                holds = std::fs::read_link(fd.path())
                     .ok()
                     .and_then(|target| socket_inode(&target.to_string_lossy()))
-                    .is_some_and(|inode| inodes.contains(&inode))
-            });
+                    .is_some_and(|inode| inodes.contains(&inode));
+                if holds {
+                    break;
+                }
+            }
             if holds {
-                let comm = std::fs::read_to_string(proc.join(pid).join("comm")).ok()?;
-                return Some(comm.trim_end().to_owned());
+                // A process that ended since, or a name that is not UTF-8,
+                // is not a reason to stop looking.
+                let Ok(comm) = std::fs::read(proc.join(pid).join("comm")) else {
+                    continue;
+                };
+                return Some(String::from_utf8_lossy(&comm).trim_end().to_owned());
             }
         }
         None
@@ -279,8 +295,19 @@ mod linux {
             std::fs::create_dir_all(&hidden).unwrap();
             std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
             std::fs::create_dir_all(root.join("self")).unwrap();
+            // A holder whose `comm` is gone (the process ended) is passed
+            // over, and the next one is found.
+            let gone = root.join("050/fd");
+            std::fs::create_dir_all(&gone).unwrap();
+            symlink("socket:[7001]", gone.join("3")).unwrap();
 
             assert_eq!(owner_in(&root, 8080, later()), Some("node".to_owned()));
+            // A name that is not UTF-8 is read lossily, not dropped.
+            std::fs::write(root.join("100/comm"), b"no\xffde\n").unwrap();
+            assert_eq!(
+                owner_in(&root, 8080, later()),
+                Some("no\u{fffd}de".to_owned())
+            );
             // Nothing listens on this port.
             assert_eq!(owner_in(&root, 9090, later()), None);
             // A deadline already past finds nothing, and does not hang.
@@ -319,8 +346,8 @@ mod linux {
     }
 }
 
-/// macOS: `lsof -nP -iTCP:<port> -sTCP:LISTEN -Fpc`, run by argument
-/// vector with no shell, the port formatted from a `u16`. Output is read
+/// macOS: `/usr/sbin/lsof -nP -iTCP:<port> -sTCP:LISTEN -Fpc`, run by
+/// argument vector with no shell and an empty environment (`LC_ALL=C`), the port formatted from a `u16`. Output is read
 /// to [`OUTPUT_CAP`] and the child is killed when the lookup is dropped.
 #[cfg_attr(
     not(target_os = "macos"),
@@ -334,8 +361,12 @@ mod lsof {
     pub(super) async fn owner(port: u16) -> Option<String> {
         use std::process::Stdio;
         use tokio::io::AsyncReadExt as _;
-        let mut child = tokio::process::Command::new("lsof")
+        // The system's own lsof, in a clean environment: no PATH search, and
+        // the output in the C locale.
+        let mut child = tokio::process::Command::new("/usr/sbin/lsof")
             .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
+            .env_clear()
+            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -402,9 +433,9 @@ mod windows {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
-    /// The table's rows as raw bytes: the call is made twice, the first to
-    /// learn the size.
-    fn table(family: u32) -> Option<Vec<u8>> {
+    /// The table, in 8-byte units so the rows are aligned: the call is made
+    /// twice, the first to learn the size in bytes.
+    fn table(family: u32) -> Option<Vec<u64>> {
         let mut size = 0_u32;
         // SAFETY: a null table with a size of 0 asks only for the size.
         let first = unsafe {
@@ -417,13 +448,13 @@ mod windows {
                 0,
             )
         };
-        if first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR {
+        if (first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR) || size == 0 {
             return None;
         }
         // The size may grow between the calls; try a few times.
         for _ in 0..3 {
-            let mut bytes = vec![0_u8; usize::try_from(size).ok()?];
-            // SAFETY: `bytes` is `size` bytes long, as the call is told.
+            let mut bytes = vec![0_u64; usize::try_from(size).ok()?.div_ceil(8)];
+            // SAFETY: `bytes` holds at least `size` bytes, as the call is told.
             let status = unsafe {
                 GetExtendedTcpTable(
                     bytes.as_mut_ptr().cast(),
@@ -437,6 +468,9 @@ mod windows {
             if status == NO_ERROR {
                 return Some(bytes);
             }
+            if size == 0 {
+                return None;
+            }
             if status != ERROR_INSUFFICIENT_BUFFER {
                 return None;
             }
@@ -449,30 +483,45 @@ mod windows {
         u16::from_be((raw & 0xffff) as u16)
     }
 
-    fn pid_of(port: u16) -> Option<u32> {
-        if let Some(bytes) = table(u32::from(AF_INET)) {
-            // SAFETY: the buffer holds a MIB_TCPTABLE_OWNER_PID the call
-            // filled; `dwNumEntries` rows follow its header, within `bytes`.
-            let rows = unsafe {
-                let header = bytes.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
-                std::slice::from_raw_parts(
-                    (&raw const (*header).table).cast::<MIB_TCPROW_OWNER_PID>(),
-                    (*header).dwNumEntries as usize,
-                )
-            };
-            if let Some(row) = rows.iter().find(|r| port_of(r.dwLocalPort) == port) {
-                return Some(row.dwOwningPid);
-            }
+    /// The rows of a table the call filled: `header` bytes, then `entries`
+    /// rows of `T`, checked against what the buffer holds.
+    ///
+    /// # Safety
+    /// `bytes` holds a table of rows of type `T` after a header of `header`
+    /// bytes whose first `u32` is the row count.
+    unsafe fn rows<T>(bytes: &[u64], header: usize) -> Option<&[T]> {
+        let length = bytes.len() * 8;
+        if length < header {
+            return None;
         }
+        let base = bytes.as_ptr().cast::<u8>();
+        // SAFETY: at least `header` >= 4 bytes are there, aligned to 8.
+        let entries = unsafe { base.cast::<u32>().read() } as usize;
+        let needed = entries
+            .checked_mul(std::mem::size_of::<T>())?
+            .checked_add(header)?;
+        if needed > length {
+            return None;
+        }
+        // SAFETY: `header..needed` lies inside the buffer, which is 8-byte
+        // aligned, and rows are laid out from `header` on.
+        Some(unsafe { std::slice::from_raw_parts(base.add(header).cast::<T>(), entries) })
+    }
+
+    fn pid_of(port: u16) -> Option<u32> {
+        // The header is the row count, padded to the rows' alignment.
+        let header = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        if let Some(bytes) = table(u32::from(AF_INET))
+            // SAFETY: the call filled an IPv4 listener table in `bytes`.
+            && let Some(rows) = unsafe { rows::<MIB_TCPROW_OWNER_PID>(&bytes, header) }
+            && let Some(row) = rows.iter().find(|r| port_of(r.dwLocalPort) == port)
+        {
+            return Some(row.dwOwningPid);
+        }
+        let header = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
         let bytes = table(u32::from(AF_INET6))?;
-        // SAFETY: as above, for the IPv6 table.
-        let rows = unsafe {
-            let header = bytes.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
-            std::slice::from_raw_parts(
-                (&raw const (*header).table).cast::<MIB_TCP6ROW_OWNER_PID>(),
-                (*header).dwNumEntries as usize,
-            )
-        };
+        // SAFETY: the call filled an IPv6 listener table in `bytes`.
+        let rows = unsafe { rows::<MIB_TCP6ROW_OWNER_PID>(&bytes, header) }?;
         rows.iter()
             .find(|r| port_of(r.dwLocalPort) == port)
             .map(|r| r.dwOwningPid)

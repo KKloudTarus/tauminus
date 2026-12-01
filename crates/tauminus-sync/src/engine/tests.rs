@@ -1955,5 +1955,29 @@ async fn the_hosts_wire_rises_with_the_first_rule_that_has_a_project_and_falls_b
     put(None).await.unwrap();
     a.sync().await;
     assert_eq!(newest_hosts_version(&target, &key, &device), 12);
+    // Deleting the rule that has a project lowers the wire the same way.
+    put(Some("web-app")).await.unwrap();
+    a.sync().await;
+    assert_eq!(newest_hosts_version(&target, &key, &device), 14);
+    a.hosts
+        .edit(|i| {
+            let mut host = new_host("h1", "db", "db.internal");
+            host.forwards = vec![];
+            i.put_host(host)
+        })
+        .await
+        .unwrap();
+    a.sync().await;
+    assert_eq!(newest_hosts_version(&target, &key, &device), 12);
+    // So does deleting the host.
+    put(Some("web-app")).await.unwrap();
+    a.sync().await;
+    assert_eq!(newest_hosts_version(&target, &key, &device), 14);
+    a.hosts
+        .edit(|i| i.remove_host(&HostId::parse("h1").unwrap()).map(drop))
+        .await
+        .unwrap();
+    a.sync().await;
+    assert_eq!(newest_hosts_version(&target, &key, &device), 12);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -1007,3 +1007,112 @@ async fn restore_stops_when_the_source_does_and_skips_a_rule_edited_away() {
     assert!(matches!(results[0].1, Err(StartError::Stopped)));
     assert_eq!(rig.connector.logins(), 0);
 }
+
+fn local_on(id: &str, address: BindAddress, port: u16) -> ForwardRule {
+    let mut rule = local(id, port);
+    let Forward::Local { to, .. } = rule.forward.clone() else {
+        unreachable!()
+    };
+    rule.forward = Forward::Local {
+        bind: Bind { address, port },
+        to,
+    };
+    rule
+}
+
+#[tokio::test]
+async fn apply_changes_the_bind_address_on_the_same_port_both_ways() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    go(&rig, &db, &local_on("web", BindAddress::Loopback, 8080))
+        .await
+        .unwrap();
+    // Loopback to every interface: the old listener lets go first.
+    let wide = local_on("web", BindAddress::Any, 8080);
+    assert_eq!(apply(&rig, &db, &wide).await.unwrap(), 8080);
+    let shown = state(&rig, "web");
+    assert_eq!((shown.phase, shown.failure), (Phase::Active, None));
+    assert_eq!(shown.running, Some(wide.forward.clone()));
+    // And back to loopback.
+    let narrow = local_on("web", BindAddress::Loopback, 8080);
+    assert_eq!(apply(&rig, &db, &narrow).await.unwrap(), 8080);
+    assert_eq!(state(&rig, "web").running, Some(narrow.forward));
+    let connection = first_connection(&rig);
+    assert_eq!(
+        *connection.starts.lock().unwrap(),
+        [(8080, 0), (8080, 0), (8080, 0)]
+    );
+    assert_eq!(connection.live_forwards(), 1);
+    // The owner lookup was never needed: Tauminus did not name itself.
+    assert_eq!(rig.ports.owner_lookups.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_same_port_apply_that_cannot_bind_listens_for_the_old_rule_again() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    let old = local_on("web", BindAddress::Loopback, 8080);
+    go(&rig, &db, &old).await.unwrap();
+    *rig.connector.fault_once.lock().unwrap() = Some(Fault::Permission);
+    let error = apply(&rig, &db, &local_on("web", BindAddress::Any, 8080))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StartError::BindPermission(_)), "{error}");
+    let shown = state(&rig, "web");
+    assert_eq!((shown.phase, shown.port), (Phase::Active, Some(8080)));
+    assert_eq!(shown.running, Some(old.forward.clone()));
+    assert!(matches!(shown.failure, Some(Failure::BindPermission(_))));
+    assert_eq!(first_connection(&rig).live_forwards(), 1);
+    // When the old bind cannot come back either, the rule is failed.
+    *rig.connector.fault.lock().unwrap() = Some(Fault::Permission);
+    apply(&rig, &db, &local_on("web", BindAddress::Any, 8080))
+        .await
+        .unwrap_err();
+    assert_eq!(state(&rig, "web").phase, Phase::Failed);
+}
+
+#[tokio::test]
+async fn a_local_conflict_ignores_a_remote_rule_and_names_a_local_rule_of_another_host() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    let web = login("web", "web.internal");
+    // A remote rule's port 8080 is on the server, not here.
+    go(&rig, &db, &remote("r", 8080)).await.unwrap();
+    rig.connector.busy.lock().unwrap().insert(8080);
+    rig.ports
+        .owners
+        .lock()
+        .unwrap()
+        .insert(8080, "nginx".into());
+    let Err(StartError::PortInUse(conflict)) = go(&rig, &web, &local("l", 8080)).await else {
+        panic!("expected PortInUse");
+    };
+    assert_eq!(
+        conflict.owner,
+        PortOwner::Process(ProcessName::new("nginx").unwrap())
+    );
+    assert_eq!(conflict.suggestion, Some(8081));
+    // A local rule of another host does bind on this machine.
+    go(&rig, &web, &local("other", 7000)).await.unwrap();
+    rig.connector.busy.lock().unwrap().insert(7000);
+    let Err(StartError::PortInUse(conflict)) = go(&rig, &db, &local("mine", 7000)).await else {
+        panic!("expected PortInUse");
+    };
+    assert!(matches!(conflict.owner, PortOwner::Rule { host, .. } if host == web.host));
+}
+
+#[tokio::test(start_paused = true)]
+async fn text_from_the_network_is_shown_without_invisible_characters() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    *rig.connector.service.answer.lock().unwrap() = Err("re\u{202e}fused\u{7}".into());
+    go(&rig, &db, &local("web", 8080)).await.unwrap();
+    assert!(matches!(
+        settle(&rig, "web").await,
+        ServiceState::NotResponding { cause, .. } if cause == "refused"
+    ));
+    assert_eq!(
+        Failure::other("link\u{2066} lost\u{0}"),
+        Failure::Other("link lost".into())
+    );
+}

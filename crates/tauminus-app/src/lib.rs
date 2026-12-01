@@ -41,7 +41,7 @@ pub use fill::{Fill, FillError, Offer};
 pub use forwards::{
     CheckError, Failure, Forwards, HostMark, Phase, RuleSource, RuleState, StartError, Ticket,
 };
-pub use hosts::{HostBook, HostBookError, IMPORT_GROUP, ImportReport, Reading};
+pub use hosts::{Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, Reading};
 pub use local::LocalShells;
 pub use mosh::{MoshOpenError, MoshSessions};
 pub use serial::SerialSessions;

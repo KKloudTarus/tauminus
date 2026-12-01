@@ -24,6 +24,14 @@ pub enum HostBookError {
     Config { what: String, error: std::io::Error },
 }
 
+/// A rule copied, and the inventory before and after the save.
+#[derive(Debug, Clone)]
+pub struct Duplicated {
+    pub rule: ForwardRule,
+    pub before: Inventory,
+    pub after: Inventory,
+}
+
 /// What an import added and what it left out, with the reason.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
@@ -119,32 +127,41 @@ impl HostBook {
     }
 
     /// Saves a copy of one of a host's rules, under a new id and a free name
-    /// (`<name> copy`), that does not start with the host. Returns the copy.
-    /// O(log H + r²) for r ≤ 64 rules.
+    /// (`<name> copy`), that does not start with the host. Returns the copy
+    /// with the inventory before and after, so a caller can move the sync
+    /// review along with the edit as any host edit does. O(log H + r²) for
+    /// r ≤ 64 rules.
     pub async fn duplicate_forward(
         &self,
         host: &HostId,
         rule: &ForwardId,
-    ) -> Result<ForwardRule, HostBookError> {
+    ) -> Result<Duplicated, HostBookError> {
         let id = self.new_forward_id()?;
         let mut copy = None;
-        self.edit(|inventory| {
-            let mut edited = inventory
-                .host(host)
-                .ok_or_else(|| HostsError::NoSuchHost(host.clone()))?
-                .clone();
-            let original = edited
-                .forwards
-                .iter()
-                .find(|r| r.id == *rule)
-                .ok_or_else(|| ForwardError::NoSuchRule(rule.to_string()))?;
-            let duplicate = original.duplicate(id, &edited.forwards);
-            edited.forwards.push(duplicate.clone());
-            copy = Some(duplicate);
-            inventory.put_host(edited)
+        let (before, after) = self
+            .edit_both(|inventory| {
+                let mut edited = inventory
+                    .host(host)
+                    .ok_or_else(|| HostsError::NoSuchHost(host.clone()))?
+                    .clone();
+                let original = edited
+                    .forwards
+                    .iter()
+                    .find(|r| r.id == *rule)
+                    .ok_or_else(|| ForwardError::NoSuchRule(rule.to_string()))?;
+                let duplicate = original.duplicate(id, &edited.forwards);
+                edited.forwards.push(duplicate.clone());
+                copy = Some(duplicate);
+                inventory.put_host(edited)
+            })
+            .await?;
+        let rule =
+            copy.ok_or_else(|| HostsError::from(ForwardError::NoSuchRule(rule.to_string())))?;
+        Ok(Duplicated {
+            rule,
+            before,
+            after,
         })
-        .await?;
-        copy.ok_or_else(|| HostsError::from(ForwardError::NoSuchRule(rule.to_string())).into())
     }
 
     /// A host's startup snippets, as saved now. O(log H + k).

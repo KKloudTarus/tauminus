@@ -34,7 +34,7 @@ pub use flow::{FlowControl, FlowSignal, Watermarks};
 pub use forward::{
     Bind, BindAddress, Destination, Exposure, Forward, ForwardError, ForwardKind, ForwardRule,
     MAX_FORWARDS, MAX_PROCESS_NAME, PortConflict, PortOwner, ProcessName, SUGGESTED_PORTS,
-    ServiceState, suggest_port, suggestion_window,
+    ServiceState, clean_text, suggest_port, suggestion_window,
 };
 pub use guard::{
     Finding, GuardSettings, MAX_LINE, MAX_PATTERNS, MAX_POLICY_PATTERNS, Pattern, PatternError,

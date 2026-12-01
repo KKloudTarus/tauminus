@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use tauminus_domain::{
     Bind, Forward, ForwardId, ForwardKind, ForwardRule, HostId, IdentityId, Label, PortConflict,
-    PortOwner, ServiceState, SshTarget, suggest_port,
+    PortOwner, ServiceState, SshTarget, clean_text, suggest_port,
 };
 use thiserror::Error;
 use tokio::time::Instant;
@@ -72,7 +72,7 @@ impl StartError {
             Self::PortInUse(conflict) => Failure::PortInUse(conflict.clone()),
             Self::BindPermission(address) => Failure::BindPermission(address.clone()),
             Self::ServerRefused(address) => Failure::ServerRefused(address.clone()),
-            other => Failure::Other(other.to_string()),
+            other => Failure::other(&other.to_string()),
         }
     }
 }
@@ -89,6 +89,14 @@ pub enum Failure {
     /// Anything else: the connection, a login that failed, a link that
     /// dropped.
     Other(String),
+}
+
+impl Failure {
+    /// A cause with control and invisible characters removed, since it may
+    /// come from the network or a process.
+    pub fn other(reason: &str) -> Self {
+        Self::Other(clean_text(reason, usize::MAX))
+    }
 }
 
 impl fmt::Display for Failure {
@@ -118,7 +126,10 @@ fn describe_conflict(conflict: &PortConflict) -> String {
     let owner = match &conflict.owner {
         PortOwner::Unknown => "unknown".to_owned(),
         PortOwner::Process(name) => name.as_str().to_owned(),
-        PortOwner::Rule { host, label } => format!("rule {} on host {host}", label.as_str()),
+        PortOwner::Rule { host, label } => format!(
+            "rule {} on host {host}",
+            clean_text(label.as_str(), usize::MAX)
+        ),
     };
     let mut text = format!(
         "port {} on {} is in use (held by: {owner})",
@@ -268,7 +279,11 @@ impl Table {
             .iter()
             .filter(|(key, _)| *key != except)
             .filter_map(|((host, _), entry)| match entry {
-                Entry::Running(r) if r.handle.status().ended.is_none() => {
+                // A remote rule's port is on the server, not on this machine.
+                Entry::Running(r)
+                    if r.handle.status().ended.is_none()
+                        && r.forward.kind() != ForwardKind::Remote =>
+                {
                     Some((r.handle.port(), (host.clone(), r.label.clone())))
                 }
                 _ => None,
@@ -349,11 +364,7 @@ impl Shared {
         let state = match asked {
             Ok(Ok(())) => ServiceState::Answering { at },
             Ok(Err(cause)) => ServiceState::NotResponding {
-                cause: cause
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(CAUSE_LIMIT)
-                    .collect(),
+                cause: clean_text(&cause, CAUSE_LIMIT),
                 at,
             },
             Err(_) => ServiceState::NotResponding {
@@ -555,14 +566,18 @@ impl Forwards {
                 return Err(StartError::Stopped);
             }
             let attempt = table.number();
-            let new_bind = rule.forward.bind();
+            let new_port = rule.forward.bind().port;
+            // The new listener goes first only on another port. On the same
+            // port the old listener would still hold it, whatever the
+            // address, so that path lets go first.
             let replace = match table.entries.get_mut(&key) {
                 Some(Entry::Starting { .. }) => return Err(StartError::Busy),
                 Some(Entry::Running(run)) if run.applying.is_some() => {
                     return Err(StartError::Busy);
                 }
                 Some(Entry::Running(run))
-                    if run.handle.status().ended.is_none() && run.forward.bind() != new_bind =>
+                    if run.handle.status().ended.is_none()
+                        && run.forward.bind().port != new_port =>
                 {
                     run.applying = Some(attempt);
                     run.apply_failure = None;
@@ -719,9 +734,16 @@ impl Forwards {
                 _ => PortOwner::Unknown,
             }
         };
-        let suggestion = suggest_port(bind.port, |port| {
-            !held.contains_key(&port) && self.shared.ports.is_free(bind.address, port)
-        });
+        // Up to 50 binds: off the async executor.
+        let ports = Arc::clone(&self.shared.ports);
+        let (address, busy) = (bind.address, bind.port);
+        let suggestion = tokio::task::spawn_blocking(move || {
+            suggest_port(busy, |port| {
+                !held.contains_key(&port) && ports.is_free(address, port)
+            })
+        })
+        .await
+        .unwrap_or(None);
         PortConflict {
             address: bind.address,
             port: bind.port,
@@ -740,15 +762,49 @@ impl Forwards {
         launch: Launch,
         prompter: Arc<dyn Prompter>,
     ) -> Result<u16, StartError> {
-        // An older run lets go of its port before the new one binds.
+        // An older run lets go of its port before the new one binds. If the
+        // new one cannot bind, the old rule is listened for again.
+        let mut previous = None;
         if let Launch::InPlace(old) = launch {
+            if old.handle.status().ended.is_none() {
+                previous = Some(old.forward.clone());
+            }
             old.handle.stop(RELEASE).await;
             // A stop while it let go wins before any login starts.
             if !self.is_current(&key, start) {
                 return Err(StartError::Stopped);
             }
         }
-        let started = self.open(login, &rule.forward, &key, prompter).await;
+        let mut started = self
+            .open(login, &rule.forward, &key, Arc::clone(&prompter))
+            .await;
+        // The new bind failed, so put the old listener back if it still can
+        // be: the tunnel then runs as before, with the failure beside it.
+        let mut restored = None;
+        if let (Err(error), Some(forward)) = (&started, previous)
+            && self.is_current(&key, start)
+        {
+            let before = ForwardRule {
+                forward,
+                ..rule.clone()
+            };
+            if let Ok(handle) = self.open(login, &before.forward, &key, prompter).await {
+                restored = Some((error.failure(), before, handle));
+            }
+        }
+        if let Some((failure, before, handle)) = restored {
+            let error = std::mem::replace(&mut started, Err(StartError::Stopped)).err();
+            return match self.reinstall(login, &before, &key, start, handle, failure) {
+                Ok(generation) => {
+                    self.probe_when_active(key, generation);
+                    Err(error.unwrap_or(StartError::Stopped))
+                }
+                Err(handle) => {
+                    handle.stop(RELEASE).await;
+                    Err(StartError::Stopped)
+                }
+            };
+        }
         let leftover = {
             let mut table = self.lock();
             let ours = matches!(
@@ -782,6 +838,34 @@ impl Forwards {
             handle.stop(RELEASE).await;
         }
         Err(StartError::Stopped)
+    }
+
+    /// Puts the old listener back as the running entry, with the failed
+    /// Apply beside it, if the start is still the one marked on the entry.
+    /// Otherwise the handle comes back to be dropped. Never waits.
+    fn reinstall(
+        &self,
+        login: &Login,
+        before: &ForwardRule,
+        key: &Key,
+        start: u64,
+        handle: ForwardHandle,
+        failure: Failure,
+    ) -> Result<u64, ForwardHandle> {
+        let mut table = self.lock();
+        if !matches!(
+            table.entries.get(key),
+            Some(Entry::Starting { start: current }) if *current == start
+        ) {
+            return Err(handle);
+        }
+        let generation = table.number();
+        let mut run = Running::new(handle, before, login, generation);
+        run.apply_failure = Some(failure);
+        table
+            .entries
+            .insert(key.clone(), Entry::Running(Box::new(run)));
+        Ok(generation)
     }
 
     /// The probe of the first case: the rule just became active. It runs
@@ -936,7 +1020,7 @@ fn state_of(host: &HostId, rule: &ForwardId, entry: &Entry) -> RuleState {
                     Phase::Failed,
                     None,
                     status,
-                    Some(Failure::Other(reason)),
+                    Some(Failure::other(&reason)),
                     reset(&running.service),
                     Some(running.forward.clone()),
                     false,

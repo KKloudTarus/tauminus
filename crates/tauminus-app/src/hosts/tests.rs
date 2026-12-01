@@ -471,6 +471,10 @@ async fn a_rule_is_duplicated_edited_and_deleted_with_its_host() {
         .duplicate_forward(&id, &ForwardId::parse("pg").unwrap())
         .await
         .unwrap();
+    // Before and after are what the edit changed, for the sync review.
+    assert_eq!(copy.before.host(&id).unwrap().forwards.len(), 1);
+    assert_eq!(copy.after.host(&id).unwrap().forwards.len(), 2);
+    let copy = copy.rule;
     assert_ne!(copy.id.as_str(), "pg");
     assert_eq!(copy.label.as_str(), "pg copy");
     assert!(!copy.auto_start);
@@ -492,7 +496,8 @@ async fn a_rule_is_duplicated_edited_and_deleted_with_its_host() {
     let second = book
         .duplicate_forward(&id, &ForwardId::parse("pg").unwrap())
         .await
-        .unwrap();
+        .unwrap()
+        .rule;
     assert_eq!(second.label.as_str(), "pg copy 2");
 
     // Delete: the rule goes with an edit of the host.
