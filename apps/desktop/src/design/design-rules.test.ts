@@ -39,8 +39,15 @@ const NAMED = new Set(
   ).split(" "),
 );
 
-const COLOR_PROPS =
-  /^(?:color|background(?:-color)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-\w+)?)?(?:-color)?|outline(?:-color)?|fill|stroke|box-shadow|text-shadow|text-decoration(?:-color)?|accent-color|caret-color|column-rule(?:-color)?)$/u;
+/** Declarations whose words are names, not colors. */
+const NOT_COLOR =
+  /^(?:font|font-family|content|animation|animation-name|transition-property|will-change|grid-template-areas|--font[\w-]*)$/u;
+
+/** A var() or url() call, with one level of nesting, removed: its words are token names. */
+function withoutRefs(value: string): string {
+  const call = /(?:var|url)\((?:[^()]|\([^()]*\))*\)/gu;
+  return value.replaceAll(call, " ").replaceAll(/"[^"]*"|'[^']*'/gu, " ");
+}
 
 /** Comments and inline SVG removed: they hold prose and attribute values, not styles. */
 function bare(css: string): string {
@@ -55,10 +62,13 @@ export function rawColors(css: string): string[] {
   const text = bare(css);
   const hit = FUNCTIONS.exec(text);
   if (hit) found.push(hit[0]);
-  for (const decl of text.matchAll(/(?:^|[;{\s])([a-z-]+)\s*:\s*([^;{}]+)/gu)) {
-    if (!COLOR_PROPS.test(decl[1] ?? "")) continue;
-    for (const word of (decl[2] ?? "").toLowerCase().matchAll(/[a-z]+/gu)) {
-      if (NAMED.has(word[0])) found.push(`${decl[1]}: ${word[0]}`);
+  for (const decl of text.matchAll(/(?:^|[;{\s])(--[\w-]+|[a-z-]+)\s*:\s*([^;{}]+)/gu)) {
+    const prop = decl[1] ?? "";
+    if (NOT_COLOR.test(prop)) continue;
+    for (const word of withoutRefs(decl[2] ?? "")
+      .toLowerCase()
+      .matchAll(/[a-z]+/gu)) {
+      if (NAMED.has(word[0])) found.push(`${prop}: ${word[0]}`);
     }
   }
   return found;
@@ -73,6 +83,20 @@ test("the color check catches hex, functions and named colors", () => {
   expect(rawColors("a { color: var(--tm-text); border-color: transparent; }")).toEqual([]);
   expect(rawColors("a { background: color-mix(in srgb, var(--a) 40%, transparent); }")).toEqual([]);
   expect(rawColors("/* color(red) is prose */ a { margin: 0; }")).toEqual([]);
+  // A token reference is how a component uses the palette, even when its name holds a color word.
+  expect(
+    rawColors("a { color: var(--tm-red); background: var(--tm-green, var(--tm-amber)); }"),
+  ).toEqual([]);
+  expect(rawColors("a { font-family: Tahoma, system-ui; }")).toEqual([]);
+  // Custom properties and gradients are color values too.
+  expect(rawColors("a { --local: red; color: var(--local); }")).toEqual(["--local: red"]);
+  expect(rawColors("a { background-image: linear-gradient(red, blue); }")).toEqual([
+    "background-image: red",
+    "background-image: blue",
+  ]);
+  expect(
+    rawColors("a { border-image: linear-gradient(to right, white, var(--tm-line)) 1; }"),
+  ).toEqual(["border-image: white"]);
 });
 
 test("no stylesheet except tokens.css writes a color value", () => {
@@ -136,5 +160,31 @@ test("focus is neutral and the appearance attributes rewrite the scales", () => 
   }
   for (const name of ["attention", "progress", "completed", "idle"]) {
     expect(tokens).toContain(`--tm-status-${name}:`);
+  }
+});
+
+test("every reference role has a Tailwind color", () => {
+  const styles = readFileSync(join(src, "app", "styles.css"), "utf8");
+  const roles = [
+    ["primary", "tm-primary"],
+    ["primary-hover", "tm-primary-hover"],
+    ["on-primary", "tm-on-primary"],
+    ["hover", "tm-hover"],
+    ["pressed", "tm-pressed"],
+    ["off", "tm-off"],
+    ["stage", "tm-stage"],
+    ["danger-bg", "tm-red-soft"],
+    ["danger-line", "tm-danger-line"],
+    ["warn-bg", "tm-warn-bg"],
+    ["warn-line", "tm-warn-line"],
+    ["close-hover", "tm-close-hover"],
+    ["focus-border", "tm-focus-border"],
+    ["status-attention", "tm-status-attention"],
+    ["status-progress", "tm-status-progress"],
+    ["status-completed", "tm-status-completed"],
+    ["status-idle", "tm-status-idle"],
+  ] as const;
+  for (const [utility, token] of roles) {
+    expect(styles).toContain(`--color-${utility}: var(--${token});`);
   }
 });

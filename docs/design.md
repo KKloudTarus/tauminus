@@ -51,7 +51,11 @@ Fonts are Geist (UI) and JetBrains Mono (code and terminal), bundled through
 fontsource, so the app never fetches a font.
 
 Colors and their roles reach Tailwind as `bg-primary`, `bg-hover`,
-`text-status-attention`, `shadow-elev-2` and the like.
+`bg-stage`, `border-danger-line`, `text-status-attention`, `shadow-elev-2` and
+the like. Tailwind's default transition duration and easing are `--tm-dur-fast`
+and `--tm-ease`, so `transition-*` utilities follow `data-motion` too. A
+component uses a color through `var(--tm-*)`; a named color, a hex or a color
+function in a declaration, a custom property or a gradient fails the guard.
 
 Four tests guard this file. `src/app/theme-contrast.test.ts` checks the WCAG
 contrast of every text token, status color, syntax color and ANSI color, and

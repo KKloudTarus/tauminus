@@ -73,6 +73,15 @@
   --shadow-elev-1: var(--tm-elev-1);
   --shadow-elev-2: var(--tm-elev-2);
   --shadow-elev-3: var(--tm-elev-3);
+  --color-stage: var(--tm-stage);
+  --color-danger-bg: var(--tm-red-soft);
+  --color-danger-line: var(--tm-danger-line);
+  --color-warn-bg: var(--tm-warn-bg);
+  --color-warn-line: var(--tm-warn-line);
+  --color-close-hover: var(--tm-close-hover);
+  --color-focus-border: var(--tm-focus-border);
+  --default-transition-duration: var(--tm-dur-fast);
+  --default-transition-timing-function: var(--tm-ease);
   --font-sans:
     "Geist Variable", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI",
     system-ui, sans-serif;

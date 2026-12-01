@@ -53,3 +53,19 @@ test("density and size change the rendered control", async ({ page }) => {
   await page.evaluate(() => document.documentElement.setAttribute("data-ui-size", "large"));
   expect(await root()).toBe("17px");
 });
+
+test("Tailwind transition utilities follow the motion setting", async ({ page }) => {
+  await page.goto("/");
+  const duration = () =>
+    page.evaluate(() => {
+      const probe = document.createElement("div");
+      probe.className = "transition-transform";
+      document.body.append(probe);
+      const value = getComputedStyle(probe).transitionDuration;
+      probe.remove();
+      return value;
+    });
+  expect(await duration()).toBe("0.12s");
+  await page.evaluate(() => document.documentElement.setAttribute("data-motion", "reduced"));
+  expect(await duration()).toBe("0.001s");
+});
