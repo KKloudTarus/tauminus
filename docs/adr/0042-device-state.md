@@ -1,6 +1,6 @@
 # ADR 0042: Device state lives in a local database; projects and settings sync as documents
 
-- Status: accepted
+- Status: accepted, amended 2026-12-01 (install runs)
 - Date: 2026-12-01
 
 ## Context
