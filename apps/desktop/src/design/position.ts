@@ -60,3 +60,30 @@ export function placeBeside(
     up,
   };
 }
+
+/**
+ * A popup of natural height `size.h` under an anchor or above it, on whichever
+ * side has room for all of it, else on the roomier side with its height cut
+ * to that room (`maxHeight`, for an overflow-y: auto box). The result is
+ * always inside [edge, view - edge]. O(1).
+ */
+export function placeConstrained(
+  anchor: Box,
+  size: Size,
+  view: Size,
+  gap = 4,
+  edge = EDGE,
+): { left: number; top: number; up: boolean; maxHeight: number } {
+  const below = Math.max(0, view.h - edge - (anchor.bottom + gap));
+  const above = Math.max(0, anchor.top - gap - edge);
+  const up = size.h > below && above > below;
+  const room = up ? above : below;
+  const maxHeight = Math.min(size.h, Math.max(room, 0), Math.max(0, view.h - 2 * edge));
+  const top = up ? anchor.top - gap - maxHeight : anchor.bottom + gap;
+  return {
+    left: clampAxis(anchor.left, size.w, view.w, edge),
+    top: clampAxis(top, maxHeight, view.h, edge),
+    up,
+    maxHeight,
+  };
+}

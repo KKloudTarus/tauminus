@@ -57,6 +57,8 @@ export function Menu({ x, y, label, items, onClose, opener }: MenuProps) {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    // Cut to the window so a long menu scrolls instead of overflowing it.
+    el.style.maxHeight = `${window.innerHeight - 16}px`;
     const at = clampToWindow(
       x,
       y,

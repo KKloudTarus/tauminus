@@ -10,7 +10,7 @@ import { Button } from "./Button.tsx";
 import { Dialog, type DialogSize } from "./Dialog.tsx";
 import { TextInput } from "./Field.tsx";
 import { ENTER_GUARD_MS } from "./focus.ts";
-import { across, html, resetTheme, setTheme, THEMES, token } from "./test-support.tsx";
+import { across, html, must, resetTheme, setTheme, THEMES, token } from "./test-support.tsx";
 
 afterEach(resetTheme);
 
@@ -370,6 +370,50 @@ describe("Dialog focus edge cases", () => {
       </Dialog>,
     );
     await expect.element(screen.getByRole("dialog", { name: "Rename host" })).toBeVisible();
+  });
+});
+
+describe("dirty Dialog confirmation", () => {
+  it("stays open on further presses outside and loses the text only on Discard", async () => {
+    const screen = await render(<Harness dirty />);
+    await screen.getByRole("button", { name: "Open it" }).click();
+    await userEvent.type(screen.getByLabelText("Name"), "web-1");
+    const scrim = must(document.body.querySelector<HTMLElement>(".tm-scrim"));
+    const press = () => page.elementLocator(scrim).click({ position: { x: 4, y: 4 } });
+    await press();
+    await expect.element(screen.getByRole("button", { name: "Discard" })).toBeVisible();
+    await press();
+    await press();
+    await expect.element(screen.getByRole("button", { name: "Discard" })).toBeVisible();
+    expect(active()?.textContent).toBe("Keep editing");
+    await userEvent.keyboard("{Escape}");
+    await expect.element(screen.getByLabelText("Name")).toHaveValue("web-1");
+    await userEvent.keyboard("{Escape}");
+    await screen.getByRole("button", { name: "Discard" }).click();
+    await expect.element(screen.getByRole("dialog")).not.toBeInTheDocument();
+  });
+});
+
+describe("bare Dialog", () => {
+  it("is named by its title although it renders no heading", async () => {
+    const screen = await render(
+      <Dialog title="Command palette" bare onClose={() => undefined}>
+        <p>Results</p>
+      </Dialog>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Command palette" });
+    await expect.element(dialog).toBeVisible();
+    expect(dialog.element().hasAttribute("aria-labelledby")).toBe(false);
+    expect(document.body.querySelector("h2")).toBeNull();
+  });
+
+  it("falls back to Dialog without a string title or label", async () => {
+    const screen = await render(
+      <Dialog bare onClose={() => undefined}>
+        <p>Results</p>
+      </Dialog>,
+    );
+    await expect.element(screen.getByRole("dialog", { name: "Dialog" })).toBeVisible();
   });
 });
 

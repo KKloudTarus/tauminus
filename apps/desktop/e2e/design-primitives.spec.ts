@@ -300,3 +300,109 @@ test("a fine pointer keeps the compact sizes", async ({ page }) => {
     .evaluate((el) => el.getBoundingClientRect().height);
   expect(h).toBeLessThan(40);
 });
+
+test("a long menu stays inside a short window and its last item is reachable by keyboard", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 480, height: 420 });
+  await page.goto(GALLERY);
+  const row = page.getByTestId("long-row");
+  await row.scrollIntoViewIfNeeded();
+  await row.focus();
+  await page.keyboard.press("Shift+F10");
+  const menu = page.getByRole("menu", { name: "Long actions" });
+  await expect(menu).toBeVisible();
+  await settled(menu);
+  const inside = async () => {
+    const box = await menu.boundingBox();
+    expect(box?.y ?? 0).toBeGreaterThanOrEqual(8);
+    expect((box?.y ?? 0) + (box?.height ?? 0)).toBeLessThanOrEqual(420 - 8 + 0.5);
+    expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(480 - 8 + 0.5);
+  };
+  await inside();
+  const scrolls = await menu.evaluate((el) => el.scrollHeight > el.clientHeight);
+  expect(scrolls).toBe(true);
+  await page.keyboard.press("End");
+  const last = page.getByRole("menuitem", { name: "Action 20" });
+  await expect(last).toBeFocused();
+  // The focused row is inside the menu's visible area.
+  const visible = await last.evaluate((el) => {
+    const m = el.closest('[role="menu"]')?.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return m !== undefined && r.top >= m.top - 1 && r.bottom <= m.bottom + 1;
+  });
+  expect(visible).toBe(true);
+  await inside();
+});
+
+test("a five-option Select shows every row or scrolls to it with a coarse pointer", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    hasTouch: true,
+    viewport: { width: 480, height: 420 },
+  });
+  const page = await context.newPage();
+  await page.goto(GALLERY);
+  const trigger = page.getByRole("button", { name: "Zone" });
+  // Park the trigger at the bottom edge, where the room above is what matters.
+  await trigger.evaluate((el) => {
+    el.style.position = "fixed";
+    el.style.left = "24px";
+    el.style.bottom = "4px";
+    el.style.width = "200px";
+  });
+  await trigger.tap();
+  const list = page.getByRole("listbox", { name: "Zone" });
+  await expect(list).toBeVisible();
+  await settled(list);
+  const box = await list.boundingBox();
+  expect(box?.y ?? 0).toBeGreaterThanOrEqual(8);
+  expect((box?.y ?? 0) + (box?.height ?? 0)).toBeLessThanOrEqual(420 - 8 + 0.5);
+  const rows = await list.evaluate((el) => ({
+    scroll: el.scrollHeight,
+    client: el.clientHeight,
+    row: el.querySelector('[role="option"]')?.getBoundingClientRect().height ?? 0,
+  }));
+  expect(rows.row).toBeGreaterThanOrEqual(40);
+  // Either the whole list fits, or it scrolls (overflow-y: auto) to reach the rest.
+  expect(
+    rows.scroll <= rows.client + 1 ||
+      (await list.evaluate((el) => getComputedStyle(el).overflowY === "auto")),
+  ).toBe(true);
+  await page.keyboard.press("End");
+  const last = page.getByRole("option", { name: "Zone e" });
+  const fits = await last.evaluate((el) => {
+    const l = el.closest('[role="listbox"]')?.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return l !== undefined && r.top >= l.top - 1 && r.bottom <= l.bottom + 1;
+  });
+  expect(fits).toBe(true);
+  await context.close();
+});
+
+test("a second press outside a dirty dialog keeps the confirmation and the typed text", async ({
+  page,
+}) => {
+  await page.goto(GALLERY);
+  await page.getByRole("button", { name: "Open md" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("web-1");
+  await page.mouse.click(4, 4);
+  await expect(page.getByRole("button", { name: "Discard" })).toBeVisible();
+  await page.mouse.click(4, 4);
+  await page.mouse.click(6, 6);
+  await expect(page.getByRole("button", { name: "Discard" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Keep editing" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByLabel("Name", { exact: true })).toHaveValue("web-1");
+});
+
+test("a bare dialog with a title is named by its title", async ({ page }) => {
+  await page.goto(GALLERY);
+  await page.getByRole("button", { name: "Open bare" }).click();
+  await expect(page.getByRole("dialog", { name: "Bare title" })).toBeVisible();
+  await expect(page.getByRole("dialog")).toMatchAriaSnapshot(`
+    - dialog "Bare title":
+      - paragraph: No header here
+  `);
+});

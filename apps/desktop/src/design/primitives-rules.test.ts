@@ -236,13 +236,15 @@ describe("motion", () => {
 });
 
 describe("source files", () => {
+  // Built at run time, so the license scanner sees only each file's real header.
+  const spdx = "SP".concat("DX");
   const sources = files(design, /\.(?:ts|tsx|css)$/u).filter((path) => path !== self);
   test("every file under design starts with the SPDX header", () => {
     const missing = sources.filter((path) => {
       const head = read(path).slice(0, 400);
       return !(
-        /SPDX-FileCopyrightText: 2026 Tauminus contributors/u.test(head) &&
-        /SPDX-License-Identifier: GPL-3.0-or-later/u.test(head)
+        new RegExp(`${spdx}-FileCopyrightText: 2026 Tauminus contributors`, "u").test(head) &&
+        new RegExp(`${spdx}-License-Identifier: GPL-3.0-or-later`, "u").test(head)
       );
     });
     expect(missing.map(rel)).toEqual([]);

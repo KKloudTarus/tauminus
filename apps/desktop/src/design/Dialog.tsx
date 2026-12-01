@@ -60,6 +60,8 @@ export function Dialog({
   const resume = useRef<HTMLElement | null>(null);
   const [asking, setAsking] = useState(false);
   const titleId = useId();
+  // A bare dialog renders no heading, so it cannot be named by one.
+  const named = label === undefined && Boolean(title) && !bare;
   const name = label ?? (typeof title === "string" ? title : "this dialog");
 
   const ask = () => {
@@ -104,7 +106,9 @@ export function Dialog({
         if (e.target === e.currentTarget) e.preventDefault();
       }}
       onPointerDown={(e) => {
-        if (e.target === e.currentTarget) tryClose();
+        // While the confirmation shows, outside presses leave it open: the
+        // typed text is lost only by Discard.
+        if (e.target === e.currentTarget && !asking) tryClose();
       }}
     >
       <div
@@ -112,8 +116,8 @@ export function Dialog({
         className={cx("tm-dialog", `tm-size-${size}`, className)}
         role="dialog"
         aria-modal="true"
-        aria-label={label ?? (title ? undefined : "Dialog")}
-        aria-labelledby={label === undefined && title ? titleId : undefined}
+        aria-label={named ? undefined : (label ?? (typeof title === "string" ? title : "Dialog"))}
+        aria-labelledby={named ? titleId : undefined}
         tabIndex={-1}
       >
         <div ref={confirmRef} className="tm-dialog-confirm" hidden={!asking}>

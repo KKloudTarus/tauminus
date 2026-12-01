@@ -7,7 +7,7 @@ import { createPortal } from "react-dom";
 import { cx, uniqueKeys } from "./cx.ts";
 import { composing, LAYER_ATTR } from "./focus.ts";
 import { Check, ChevronDown } from "./icons.tsx";
-import { placeBeside } from "./position.ts";
+import { placeConstrained } from "./position.ts";
 import { EMPTY, typeaheadMatch, typeaheadPush } from "./typeahead.ts";
 
 export interface SelectOption {
@@ -33,9 +33,8 @@ export interface SelectProps {
   placeholder?: string;
 }
 
-/** Tallest the list grows before it scrolls, and one row's height, in px. */
+/** Tallest the list grows before it scrolls, in px. */
 const LIST_MAX = 280;
-const ROW = 30;
 
 /**
  * A dropdown drawn by the app, never the OS menu. The trigger is a button;
@@ -73,17 +72,20 @@ export function Select({
     const box = list.current;
     if (!open || !trigger || !box) return;
     const r = trigger.getBoundingClientRect();
-    const h = Math.min(LIST_MAX, options.length * ROW + 10);
-    const at = placeBeside(
+    const view = { w: window.innerWidth, h: window.innerHeight };
+    // Measure the real list, not an assumed row height: rows are 40 px on a
+    // coarse pointer. Natural height is capped at LIST_MAX, then at the room.
+    box.style.maxHeight = `${Math.min(LIST_MAX, view.h - 16)}px`;
+    const at = placeConstrained(
       r,
-      { w: Math.max(r.width, box.offsetWidth), h },
-      { w: window.innerWidth, h: window.innerHeight },
+      { w: Math.max(r.width, box.offsetWidth), h: box.offsetHeight },
+      view,
     );
+    box.style.maxHeight = `${at.maxHeight}px`;
     box.style.left = `${at.left}px`;
     box.style.top = `${at.top}px`;
-    box.style.minWidth = `${Math.min(r.width, window.innerWidth - 16)}px`;
-    box.style.maxHeight = `${Math.min(LIST_MAX, window.innerHeight - 16)}px`;
-  }, [open, options.length]);
+    box.style.minWidth = `${Math.min(r.width, view.w - 16)}px`;
+  }, [open]);
 
   useEffect(() => {
     if (!open) return undefined;

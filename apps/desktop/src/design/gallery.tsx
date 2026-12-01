@@ -38,6 +38,9 @@ function Gallery() {
   const [role, setRole] = useState("viewer");
   const [on, setOn] = useState(false);
   const menu = useMenu();
+  const longMenu = useMenu();
+  const [zone, setZone] = useState("a");
+  const [bare, setBare] = useState(false);
   const toast = useToast();
   return (
     <main style={{ display: "flex", flexDirection: "column", gap: 12, padding: 24, maxWidth: 520 }}>
@@ -97,6 +100,41 @@ function Gallery() {
             { label: "New terminal", reason: "dev-box is disconnected" },
           ]}
         />
+      ) : null}
+      <Select
+        aria-label="Zone"
+        value={zone}
+        onChange={setZone}
+        options={["a", "b", "c", "d", "e"].map((v) => ({ value: v, label: `Zone ${v}` }))}
+      />
+      <div
+        role="treeitem"
+        aria-selected="false"
+        tabIndex={0}
+        data-testid="long-row"
+        style={{ padding: 8, border: "1px solid var(--tm-line)" }}
+        {...longMenu.triggerProps}
+      >
+        long list
+      </div>
+      {longMenu.at ? (
+        <Menu
+          x={longMenu.at.x}
+          y={longMenu.at.y}
+          label="Long actions"
+          onClose={longMenu.close}
+          opener={longMenu.at.opener}
+          items={Array.from({ length: 20 }, (_, i) => ({
+            label: `Action ${i + 1}`,
+            run: () => undefined,
+          }))}
+        />
+      ) : null}
+      <Button onClick={() => setBare(true)}>Open bare</Button>
+      {bare ? (
+        <Dialog title="Bare title" bare onClose={() => setBare(false)}>
+          <p>No header here</p>
+        </Dialog>
       ) : null}
       <Field label="Host name" hint="Shown in the sidebar">
         {(control) => <TextInput {...control} />}

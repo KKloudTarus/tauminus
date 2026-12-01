@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { clampAxis, clampToWindow, EDGE, placeBeside } from "./position.ts";
+import { clampAxis, clampToWindow, EDGE, placeBeside, placeConstrained } from "./position.ts";
 
 const view = { w: 1000, h: 700 };
 const size = { w: 200, h: 120 };
@@ -49,5 +49,43 @@ describe("placeBeside", () => {
 
   it("clamps horizontally", () => {
     expect(placeBeside({ left: 950, right: 990, top: 10, bottom: 40 }, size, view).left).toBe(792);
+  });
+});
+
+const box = (top: number) => ({ left: 20, right: 200, top, bottom: top + 32 });
+
+describe("placeConstrained", () => {
+  const short = { w: 480, h: 420 };
+  it("keeps a popup that fits below at its natural height", () => {
+    expect(placeConstrained(box(40), { w: 160, h: 120 }, short)).toEqual({
+      left: 20,
+      top: 76,
+      up: false,
+      maxHeight: 120,
+    });
+  });
+
+  it("cuts a popup taller than the room to the roomier side, inside the 8 px edge", () => {
+    const below = placeConstrained(box(40), { w: 160, h: 800 }, short);
+    expect(below.up).toBe(false);
+    expect(below.top).toBe(76);
+    expect(below.top + below.maxHeight).toBe(420 - 8);
+    const above = placeConstrained(box(330), { w: 160, h: 800 }, short);
+    expect(above.up).toBe(true);
+    expect(above.top).toBe(8);
+    expect(above.top + above.maxHeight).toBe(330 - 4);
+  });
+
+  it("flips above when only the room above holds all of it", () => {
+    const at = placeConstrained(box(300), { w: 160, h: 200 }, short);
+    expect(at.up).toBe(true);
+    expect(at.maxHeight).toBe(200);
+    expect(at.top).toBe(300 - 4 - 200);
+  });
+
+  it("never exceeds the window minus both edges", () => {
+    const at = placeConstrained(box(200), { w: 160, h: 9999 }, short);
+    expect(at.maxHeight).toBeLessThanOrEqual(420 - 16);
+    expect(at.top).toBeGreaterThanOrEqual(8);
   });
 });

@@ -351,6 +351,7 @@
     color: var(--tm-text);
     box-shadow: var(--tm-elev-2);
     font-size: var(--tm-fs-md);
+    overflow-y: auto;
     animation: tm-pop var(--tm-dur-fast) var(--tm-ease);
   }
   .tm-menu-item {
