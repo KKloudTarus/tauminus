@@ -89,13 +89,12 @@ function isDevice(name: string): boolean {
   return DEVICES.has(stem) || /^(COM|LPT)[1-9]$/u.test(stem);
 }
 
-/** Resolves `.` and `..` below a root, the way the backend does. */
+/** Drops `.` and empty segments. */
 function resolve(parts: readonly string[]): string[] {
   const out: string[] = [];
   for (const part of parts) {
     if (part === "" || part === ".") continue;
-    if (part === "..") out.pop();
-    else out.push(part);
+    out.push(part);
   }
   return out;
 }
@@ -113,6 +112,10 @@ export function normalisePath(family: OsFamily, text: string): string {
   if (text === "") refuse("the path is empty");
   if (bytes(text) > MAX_PATH_BYTES) refuse(`a path is at most ${MAX_PATH_BYTES} bytes`);
   if (hasControl(text)) refuse("a path holds no NUL or control characters");
+  // A link in the path would make `..` mean another folder: type the folder itself.
+  if (text.split(family === "posix" ? "/" : /[/\\]/u).includes("..")) {
+    refuse("a path has no `..`: type the folder itself");
+  }
   const absolute = "the path must be absolute";
   if (family === "posix") {
     if (!text.startsWith("/")) refuse(absolute);

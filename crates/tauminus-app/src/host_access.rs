@@ -1,0 +1,383 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Saved hosts for the Projects use case: [`HostExec`] and [`HostFolders`]
+//! over the SSH connection the other features share, and a router that
+//! sends This computer to a local adapter and a saved host to this one.
+//!
+//! The login is the same as for a shell: the host's group settings and
+//! identity, and a connection already open is reused. A prompt (an unknown
+//! host key, a password) is declined, because a project command has no
+//! dialog to show it in. A host that needs one works while a session to it
+//! is open, or when its key or agent signs in without asking.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use tauminus_domain::{HostId, HostPath, HostRef, OsFamily, UserName};
+
+use crate::connections::{Connections, Login};
+use crate::hosts::HostBook;
+use crate::ports::{
+    Answer, BoxFuture, EntryKind, ExecError, ExecOutput, ExecRequest, FolderProblem, HostExec,
+    HostFolders, Prompt, Prompter, SftpError, SshConnection, TerminalEvent,
+};
+use crate::vault::Vault;
+
+/// How long a folder check may take in all.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Resolves a saved host to a login. The desktop's implementation reads the
+/// host book and the vault; tests give a fixed one.
+pub trait LoginSource: Send + Sync + 'static {
+    fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, String>>;
+}
+
+/// The logins of the host book, with the vault's identities.
+pub struct BookLogins {
+    pub book: Arc<HostBook>,
+    pub vault: Arc<Vault>,
+    /// The name `ssh` would log in as when a host gives none; `None` when
+    /// unknown.
+    pub local_user: Option<UserName>,
+}
+
+impl std::fmt::Debug for BookLogins {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BookLogins").finish_non_exhaustive()
+    }
+}
+
+impl LoginSource for BookLogins {
+    fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, String>> {
+        Box::pin(async move {
+            let user = self
+                .local_user
+                .as_ref()
+                .ok_or_else(|| "the local user name is unknown".to_owned())?;
+            Login::resolve(&self.book, &self.vault, host, user)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+struct NoPrompts;
+
+impl Prompter for NoPrompts {
+    fn ask(&self, _prompt: Prompt) -> BoxFuture<'_, Answer> {
+        Box::pin(async { Answer::Cancel })
+    }
+}
+
+/// Runs argvs and looks at folders on saved hosts. Answers
+/// [`ExecError::Unreachable`] and [`FolderProblem::Unreachable`] for This
+/// computer: the router never sends it there.
+pub struct SshHosts {
+    logins: Arc<dyn LoginSource>,
+    connections: Arc<Connections>,
+    families: Mutex<HashMap<HostId, OsFamily>>,
+}
+
+impl std::fmt::Debug for SshHosts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshHosts").finish_non_exhaustive()
+    }
+}
+
+impl SshHosts {
+    pub fn new(logins: Arc<dyn LoginSource>, connections: Arc<Connections>) -> Self {
+        Self {
+            logins,
+            connections,
+            families: Mutex::default(),
+        }
+    }
+
+    async fn connection(&self, host: &HostRef) -> Result<(HostId, Arc<dyn SshConnection>), String> {
+        let HostRef::Saved(id) = host else {
+            return Err("This computer is not a saved host".to_owned());
+        };
+        let login = self.logins.login(id).await?;
+        let connection = self
+            .connections
+            .acquire(&login, Arc::new(NoPrompts))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((id.clone(), connection))
+    }
+
+    /// Windows when the login directory has a drive (OpenSSH for Windows
+    /// answers `/C:/Users/me`), else POSIX. Remembered per host.
+    async fn family_of(
+        &self,
+        id: &HostId,
+        connection: &Arc<dyn SshConnection>,
+    ) -> Result<OsFamily, String> {
+        if let Some(family) = self
+            .families
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+        {
+            return Ok(*family);
+        }
+        let sftp = connection.open_sftp().await.map_err(|e| e.to_string())?;
+        let home = sftp.canonicalize(".").await.map_err(|e| e.to_string())?;
+        let family = family_of_login_dir(&home);
+        self.families
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone(), family);
+        Ok(family)
+    }
+
+    async fn check(&self, host: &HostRef, path: &HostPath) -> Result<(), FolderProblem> {
+        let unreachable = FolderProblem::Unreachable;
+        let (_, connection) = self.connection(host).await.map_err(unreachable)?;
+        let sftp = connection
+            .open_sftp()
+            .await
+            .map_err(|e| unreachable(e.to_string()))?;
+        let remote = sftp_path(path);
+        let entry = sftp.stat(&remote).await.map_err(|e| sftp_problem(&e))?;
+        if entry.kind != EntryKind::Dir {
+            return Err(FolderProblem::NotADirectory);
+        }
+        match sftp.list(&remote).await {
+            // Too big to list is still a folder one can list.
+            Ok(_) | Err(SftpError::TooMany(_)) => {}
+            Err(e) => return Err(sftp_problem(&e)),
+        }
+        if path.family() == OsFamily::Posix {
+            // Listing needs read permission; a shell also needs search
+            // permission to enter, which only `cd` proves. A host that
+            // allows no commands (an SFTP-only account) skips this.
+            let command = format!("sh -c 'cd -- \"$1\" && pwd' sh {}", sh_quote(path.as_str()));
+            if let Ok(out) = run_command(&connection, &command, 4096, Duration::from_secs(10)).await
+                && out.code != Some(0)
+            {
+                return Err(FolderProblem::Unreadable(
+                    "the folder cannot be entered (no search permission)".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `/C:/Users/me` or `C:/Users/me` is Windows.
+fn family_of_login_dir(dir: &str) -> OsFamily {
+    let b = dir.strip_prefix('/').unwrap_or(dir).as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        OsFamily::Windows
+    } else {
+        OsFamily::Posix
+    }
+}
+
+/// The path as an SFTP server writes it: `/C:/Work` for `C:\Work`.
+fn sftp_path(path: &HostPath) -> String {
+    match path.family() {
+        OsFamily::Posix => path.as_str().to_owned(),
+        OsFamily::Windows => format!("/{}", path.as_str().replace('\\', "/")),
+    }
+}
+
+fn sftp_problem(error: &SftpError) -> FolderProblem {
+    let text = error.to_string();
+    let lower = text.to_lowercase();
+    match error {
+        SftpError::Closed => FolderProblem::Unreachable(text),
+        _ if lower.contains("no such") || lower.contains("not found") => FolderProblem::Missing,
+        _ => FolderProblem::Unreadable(text),
+    }
+}
+
+/// One argument for a POSIX shell, every login shell included (`sh`, bash,
+/// zsh, fish and tcsh read this the same).
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Runs `command` on a channel with no PTY and collects its output to the
+/// cap, ending at exit, the deadline, or the connection's loss.
+async fn run_command(
+    connection: &Arc<dyn SshConnection>,
+    command: &str,
+    cap: usize,
+    timeout: Duration,
+) -> Result<ExecOutput, ExecError> {
+    let mut stream = connection
+        .open_control(command)
+        .await
+        .map_err(|e| ExecError::Spawn(e.to_string()))?;
+    let mut bytes = Vec::new();
+    let read = async {
+        while let Some(event) = stream.events.recv().await {
+            match event {
+                TerminalEvent::Output(chunk) => {
+                    let room = cap.saturating_sub(bytes.len());
+                    if chunk.len() > room {
+                        bytes.extend_from_slice(&chunk[..room]);
+                        return Ok((None, true));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                TerminalEvent::Exited { code } => {
+                    return Ok((code.and_then(|c| i32::try_from(c).ok()), false));
+                }
+                TerminalEvent::Lost => {
+                    return Err(ExecError::Unreachable("the connection was lost".to_owned()));
+                }
+            }
+        }
+        Err(ExecError::Unreachable("the channel closed".to_owned()))
+    };
+    let outcome = tokio::time::timeout(timeout, read).await;
+    match outcome {
+        Ok(Ok((code, truncated))) => {
+            if truncated {
+                stream.terminator.kill();
+            }
+            Ok(ExecOutput {
+                code,
+                stdout: bytes,
+                truncated,
+            })
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => {
+            stream.terminator.kill();
+            Err(ExecError::TimedOut)
+        }
+    }
+}
+
+impl HostExec for SshHosts {
+    fn run<'a>(
+        &'a self,
+        host: &'a HostRef,
+        request: ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
+            let (id, connection) = self
+                .connection(host)
+                .await
+                .map_err(ExecError::Unreachable)?;
+            // The quoting is POSIX. A Windows host's shell is unknown (cmd,
+            // PowerShell, or a Unix one), so nothing is run there.
+            if self
+                .family_of(&id, &connection)
+                .await
+                .map_err(ExecError::Unreachable)?
+                == OsFamily::Windows
+            {
+                return Err(ExecError::Spawn(
+                    "commands on a Windows host are not supported yet".to_owned(),
+                ));
+            }
+            run_command(
+                &connection,
+                &remote_command(&request),
+                request.max_output,
+                request.timeout,
+            )
+            .await
+        })
+    }
+}
+
+/// `sh -c 'exec "$@" 2>/dev/null' sh env [-u NAME] [NAME=value] argv...`:
+/// the login shell only has to read single-quoted words, and stderr (which
+/// an exec channel merges into the output) is dropped. A removal rule
+/// ending in `*` removes the bare prefix name; the remote environment is the
+/// account's own, so this is not a defence against its owner.
+fn remote_command(request: &ExecRequest) -> String {
+    let mut words: Vec<String> = vec!["env".to_owned()];
+    for name in &request.env_remove {
+        words.push("-u".to_owned());
+        words.push(name.trim_end_matches('*').to_owned());
+    }
+    for (name, value) in &request.env {
+        words.push(format!("{name}={value}"));
+    }
+    words.extend(request.argv.iter().cloned());
+    let quoted: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
+    format!("sh -c 'exec \"$@\" 2>/dev/null' sh {}", quoted.join(" "))
+}
+
+impl HostFolders for SshHosts {
+    fn family<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<OsFamily, FolderProblem>> {
+        Box::pin(async move {
+            let (id, connection) = self
+                .connection(host)
+                .await
+                .map_err(FolderProblem::Unreachable)?;
+            self.family_of(&id, &connection)
+                .await
+                .map_err(FolderProblem::Unreachable)
+        })
+    }
+
+    fn probe<'a>(
+        &'a self,
+        host: &'a HostRef,
+        path: &'a HostPath,
+    ) -> BoxFuture<'a, Result<(), FolderProblem>> {
+        Box::pin(async move {
+            tokio::time::timeout(PROBE_TIMEOUT, self.check(host, path))
+                .await
+                .unwrap_or_else(|_| Err(FolderProblem::Unreachable("did not answer".to_owned())))
+        })
+    }
+}
+
+/// Sends This computer to `local` and a saved host to `saved`.
+pub struct Routed<L, S> {
+    pub local: Arc<L>,
+    pub saved: Arc<S>,
+}
+
+impl<L, S> std::fmt::Debug for Routed<L, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Routed").finish_non_exhaustive()
+    }
+}
+
+impl<L: HostExec, S: HostExec> HostExec for Routed<L, S> {
+    fn run<'a>(
+        &'a self,
+        host: &'a HostRef,
+        request: ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        match host {
+            HostRef::Local => self.local.run(host, request),
+            HostRef::Saved(_) => self.saved.run(host, request),
+        }
+    }
+}
+
+impl<L: HostFolders, S: HostFolders> HostFolders for Routed<L, S> {
+    fn family<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<OsFamily, FolderProblem>> {
+        match host {
+            HostRef::Local => self.local.family(host),
+            HostRef::Saved(_) => self.saved.family(host),
+        }
+    }
+
+    fn probe<'a>(
+        &'a self,
+        host: &'a HostRef,
+        path: &'a HostPath,
+    ) -> BoxFuture<'a, Result<(), FolderProblem>> {
+        match host {
+            HostRef::Local => self.local.probe(host, path),
+            HostRef::Saved(_) => self.saved.probe(host, path),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

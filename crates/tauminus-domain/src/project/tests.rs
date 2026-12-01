@@ -33,9 +33,8 @@ fn linux_is_case_sensitive() {
 fn posix_paths_resolve_dots_lexically() {
     assert_eq!(text(posix("/")), "/");
     assert_eq!(text(posix("///")), "/");
-    assert_eq!(text(posix("/a/./b/../c/")), "/a/c");
-    assert_eq!(text(posix("/a/b/../../..")), "/");
-    assert_eq!(text(posix("/../..")), "/");
+    assert_eq!(text(posix("/a/./b/./c/")), "/a/b/c");
+    assert_eq!(text(posix("/./.")), "/");
     assert_eq!(text(posix("/a/.../b")), "/a/.../b");
     assert_eq!(text(posix(r"/a\b")), r"/a\b");
     assert_eq!(text(posix("/ spaced name /x")), "/ spaced name /x");
@@ -45,12 +44,9 @@ fn posix_paths_resolve_dots_lexically() {
 fn windows_paths_resolve_dots_and_roots() {
     assert_eq!(text(win("C:/")), r"C:\");
     assert_eq!(text(win(r"c:\")), r"C:\");
-    assert_eq!(text(win(r"C:\a\..\..\b")), r"C:\b");
     assert_eq!(text(win(r"C:\a\.\b\\c")), r"C:\a\b\c");
     assert_eq!(text(win(r"\\srv\share")), r"\\srv\share");
-    assert_eq!(text(win("//srv/share/x/../y/")), r"\\srv\share\y");
-    // `..` cannot climb out of the share.
-    assert_eq!(text(win(r"\\srv\share\..\..")), r"\\srv\share");
+    assert_eq!(text(win("//srv/share/x/./y/")), r"\\srv\share\x\y");
     assert_eq!(
         win(r"\\SRV\Share\a").unwrap(),
         win(r"\\srv\share\A").unwrap()
@@ -59,7 +55,7 @@ fn windows_paths_resolve_dots_and_roots() {
 
 #[test]
 fn a_path_is_absolute() {
-    for bad in ["src", "./src", "../x", "~", "~/work", " /a"] {
+    for bad in ["src", "./src", "~", "~/work", " /a"] {
         assert_eq!(posix(bad), Err(PathError::NotAbsolute), "{bad}");
     }
     for bad in [
@@ -505,4 +501,25 @@ fn sync_reads_saved_hosts_only_and_writing_back_keeps_local_projects() {
         Err(ProjectError::LocalNotSynced(_))
     ));
     assert_eq!(next.len(), 1);
+}
+
+#[test]
+fn a_parent_segment_is_refused_because_a_link_changes_what_it_means() {
+    for bad in ["/a/..", "/a/../b", "/..", "/a/link/../y", "/a/b/../../c"] {
+        assert_eq!(posix(bad), Err(PathError::Parent), "{bad}");
+    }
+    for bad in [
+        r"C:\a\..",
+        "C:/a/../b",
+        r"C:\..\x",
+        r"\\srv\share\..\x",
+        r"C:\a/../b",
+    ] {
+        assert_eq!(win(bad), Err(PathError::Parent), "{bad}");
+    }
+    // Names that only contain dots are names. A backslash is a name
+    // character on POSIX, so `a\..` is one name there.
+    assert_eq!(text(posix("/a/.../b")), "/a/.../b");
+    assert_eq!(text(posix("/a/..b/c..")), "/a/..b/c..");
+    assert_eq!(text(posix(r"/a\..")), r"/a\..");
 }

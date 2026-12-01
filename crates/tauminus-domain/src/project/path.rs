@@ -4,7 +4,12 @@
 //! A folder on a host, normalised by the host's OS family.
 //!
 //! Normalising is lexical: it never asks the host, so a symlink is not
-//! followed and a `..` after one resolves against the written path.
+//! followed. That is why `..` is refused instead of resolved: with
+//! `a/link -> /x`, the shell enters `/x/..` for `a/link/..`, which is not
+//! `a`, so collapsing it would pick another folder than the one typed (and
+//! could make two spellings of one folder look different, or the reverse).
+//! The user types the folder itself. `.` and repeated or trailing separators
+//! mean nothing on any host and are dropped.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -27,6 +32,10 @@ pub enum OsFamily {
 pub enum PathError {
     #[error("the path is empty")]
     Empty,
+    #[error(
+        "a path has no `..`: type the folder itself, as a link in the path would make `..` mean another folder"
+    )]
+    Parent,
     #[error("a path is at most {MAX_PATH} bytes")]
     TooLong,
     #[error("a path holds no NUL, control or text-direction characters")]
@@ -55,8 +64,8 @@ pub struct HostPath {
 
 impl HostPath {
     /// Checks and normalises `text`: absolute, no NUL or control characters,
-    /// at most [`MAX_PATH`] bytes, trailing separators removed, `.` dropped
-    /// and `..` resolved (at a root it stays at the root).
+    /// at most [`MAX_PATH`] bytes, no `..` segment, trailing separators and
+    /// `.` dropped.
     ///
     /// O(length): one pass to check, one to split, one to join.
     ///
@@ -71,6 +80,13 @@ impl HostPath {
         }
         if text.chars().any(|c| c.is_control() || is_direction(c)) {
             return Err(PathError::Control);
+        }
+        let has_parent = match family {
+            OsFamily::Posix => text.split('/').any(|s| s == ".."),
+            OsFamily::Windows => text.split(['/', '\\']).any(|s| s == ".."),
+        };
+        if has_parent {
+            return Err(PathError::Parent);
         }
         let normal = match family {
             OsFamily::Posix => posix(text)?,

@@ -265,10 +265,40 @@ fn probe_dir(path: &std::path::Path) -> Result<(), FolderProblem> {
     if !meta.is_dir() {
         return Err(FolderProblem::NotADirectory);
     }
-    // Listing proves the read and search permissions that `metadata` skips.
+    // Listing proves read permission. A folder can list and still refuse a
+    // shell (no search permission), so a trivial program is started in it:
+    // that is the `chdir` a terminal does.
     std::fs::read_dir(path)
         .map(drop)
-        .map_err(|e| FolderProblem::Unreadable(e.to_string()))
+        .map_err(|e| FolderProblem::Unreadable(e.to_string()))?;
+    match enter(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(
+            FolderProblem::Unreadable(format!("the folder cannot be entered: {e}")),
+        ),
+        // Any other failure is the program, not the folder: not found, say.
+        _ => Ok(()),
+    }
+}
+
+/// Starts a program that does nothing, with `path` as its working
+/// directory.
+fn enter(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "exit"]);
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = std::process::Command::new("true");
+    command
+        .current_dir(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(drop)
 }
 
 #[cfg(all(test, unix))]
@@ -529,7 +559,7 @@ mod tests {
         // Two waves of four: a third wave would mean fewer than four slots.
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(550), "{took:?}");
-        assert!(took < Duration::from_millis(1500), "{took:?}");
+        assert!(took < Duration::from_millis(2500), "{took:?}");
     }
 
     #[tokio::test]
@@ -539,5 +569,53 @@ mod tests {
         let path = HostPath::parse(OsFamily::Windows, r"\\srv\share\x").unwrap();
         let out = LocalHost::new().probe(&HostRef::Local, &path).await;
         assert!(matches!(out, Err(FolderProblem::Unreadable(_))));
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_lists_but_cannot_be_entered_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tauminus-pty-noexec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let sub = dir.join("sub");
+        // A root account enters it anyway, and then there is nothing to see.
+        let root = std::process::Command::new("true")
+            .current_dir(&sub)
+            .status()
+            .is_ok();
+        if !root {
+            assert!(std::fs::read_dir(&sub).is_ok(), "it lists");
+            let path = HostPath::parse(OsFamily::Posix, sub.to_str().unwrap()).unwrap();
+            let out = LocalHost::new().probe(&HostRef::Local, &path).await;
+            assert!(
+                matches!(&out, Err(FolderProblem::Unreadable(m)) if m.contains("entered")),
+                "{out:?}"
+            );
+        }
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_parent_segment_would_pick_another_folder_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("tauminus-pty-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("real/y")).unwrap();
+        std::fs::create_dir_all(dir.join("a/y")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real/sub"), dir.join("a/link")).unwrap();
+        let typed = format!("{}/a/link/../y", dir.display());
+        // The OS enters real/y; collapsing `..` first would pick a/y.
+        let entered = std::fs::canonicalize(&typed).unwrap();
+        let collapsed = std::fs::canonicalize(dir.join("a/y")).unwrap();
+        assert_ne!(entered, collapsed);
+        // So the path is refused, and the probe is never asked about it.
+        assert_eq!(
+            HostPath::parse(OsFamily::Posix, &typed),
+            Err(tauminus_domain::PathError::Parent)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

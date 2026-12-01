@@ -16,6 +16,7 @@ mod files;
 mod fill;
 mod forwards;
 pub mod history;
+mod host_access;
 mod hosts;
 mod local;
 mod mosh;
@@ -42,6 +43,7 @@ pub use files::{
 };
 pub use fill::{Fill, FillError, Offer};
 pub use forwards::{Forwards, HostMark, RuleState, StartError, Ticket};
+pub use host_access::{BookLogins, LoginSource, Routed, SshHosts};
 pub use hosts::{HostBook, HostBookError, IMPORT_GROUP, ImportReport, Reading};
 pub use local::LocalShells;
 pub use mosh::{MoshOpenError, MoshSessions};

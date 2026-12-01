@@ -273,6 +273,8 @@ fn manage_projects<R: tauri::Runtime>(
     app: &tauri::App<R>,
     config_dir: &std::path::Path,
     home: Option<&std::path::Path>,
+    connections: Arc<tauminus_app::Connections>,
+    vault: Arc<Vault>,
 ) {
     let hosts = match &*app.state::<hosts::Hosts>() {
         hosts::Hosts::Ready(book) => Arc::clone(book),
@@ -291,14 +293,24 @@ fn manage_projects<R: tauri::Runtime>(
     let home = home
         .and_then(std::path::Path::to_str)
         .and_then(|text| HostPath::parse(family, text).ok());
-    // This computer only: a saved host needs the SSH exec channel (ADR 0043),
-    // which answers `Unreachable` until it exists.
+    // This computer through the local adapter, a saved host through the
+    // shared SSH connection (SFTP for the folder, an exec channel for git).
     let store = Arc::new(JsonProjectStore::new(config_dir.join("projects.json")));
-    let local = Arc::new(LocalHost::new());
+    let logins = Arc::new(tauminus_app::BookLogins {
+        book: Arc::clone(&hosts),
+        vault,
+        local_user: ssh::local_user()
+            .ok()
+            .and_then(|name| tauminus_domain::UserName::parse(&name).ok()),
+    });
+    let access = Arc::new(tauminus_app::Routed {
+        local: Arc::new(LocalHost::new()),
+        saved: Arc::new(tauminus_app::SshHosts::new(logins, connections)),
+    });
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
-        Arc::clone(&local) as Arc<dyn tauminus_app::ports::HostFolders>,
-        local as Arc<dyn tauminus_app::ports::HostExec>,
+        Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,
+        access as Arc<dyn tauminus_app::ports::HostExec>,
         hosts,
         home,
     ));
@@ -355,7 +367,9 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(files::UploadState(config_dir.join("transfers")));
     app.manage(files::Home(home.clone()));
     app.manage(drops::Drops::default());
-    app.manage(Arc::new(tauminus_app::Forwards::new(connections)));
+    app.manage(Arc::new(tauminus_app::Forwards::new(Arc::clone(
+        &connections,
+    ))));
     manage_terminals(app, connector, &sessions);
     let recording_sessions = Arc::clone(&sessions);
     let fill_sessions = Arc::clone(&sessions);
@@ -373,8 +387,14 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     });
     manage_libraries(app, &config_dir);
     manage_settings(app, &config_dir);
-    manage_projects(app, &config_dir, home.as_deref());
     let vault = open_vault(app, &config_dir);
+    manage_projects(
+        app,
+        &config_dir,
+        home.as_deref(),
+        connections,
+        Arc::clone(&vault),
+    );
     manage_history(app, &vault, &config_dir);
     app.manage(Arc::new(tauminus_app::recording::Recordings::new(
         Arc::new(tauminus_store::FileRecordingStore::new(

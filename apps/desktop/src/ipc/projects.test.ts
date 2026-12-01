@@ -110,12 +110,10 @@ describe("normalisePath", () => {
   });
 
   it("resolves dots, trailing separators and roots as the backend does", () => {
-    expect(normalisePath("posix", "/a/./b/../c//")).toBe("/a/c");
-    expect(normalisePath("posix", "/../..")).toBe("/");
+    expect(normalisePath("posix", "/a/./b/./c//")).toBe("/a/b/c");
+    expect(normalisePath("posix", "/./.")).toBe("/");
     expect(normalisePath("windows", "C:/")).toBe("C:\\");
-    expect(normalisePath("windows", "C:\\a\\..\\..\\b")).toBe("C:\\b");
-    expect(normalisePath("windows", "//srv/share/x/../y/")).toBe("\\\\srv\\share\\y");
-    expect(normalisePath("windows", "\\\\srv\\share\\..\\..")).toBe("\\\\srv\\share");
+    expect(normalisePath("windows", "//srv/share/x/./y/")).toBe("\\\\srv\\share\\x\\y");
   });
 
   it("refuses relative, control, reserved and long paths", () => {
@@ -173,7 +171,7 @@ describe("fakeProjects", () => {
   it("refuses the same folder twice on a host, naming the existing project", async () => {
     const { client } = rig();
     await client.add({ host: "web", path: "/srv/api", name: "API" });
-    const again = await failure(client.add({ host: "web", path: "/srv//api/../api/" }));
+    const again = await failure(client.add({ host: "web", path: "/srv//./api/" }));
     expect(again.code).toBe("invalid_argument");
     expect(again.message).toBe('path: this folder is already the project "API"');
     expect(errorField(again)).toBe("path");
@@ -333,6 +331,17 @@ describe("fakeProjects", () => {
 });
 
 describe("path rules added after review", () => {
+  it("refuses a `..` segment, which a link in the path would turn into another folder", () => {
+    for (const bad of ["/a/..", "/a/link/../y", "/..", "/a/b/../../c"]) {
+      expect(() => normalisePath("posix", bad)).toThrow(/no `\.\.`/u);
+    }
+    for (const bad of ["C:\\a\\..", "C:/a/../b", "\\\\srv\\share\\..\\x"]) {
+      expect(() => normalisePath("windows", bad)).toThrow(/no `\.\.`/u);
+    }
+    expect(normalisePath("posix", "/a/.../b")).toBe("/a/.../b");
+    expect(normalisePath("posix", "/a/..b/c..")).toBe("/a/..b/c..");
+  });
+
   it("refuses Windows device names, trailing dots and spaces", () => {
     for (const bad of [
       "C:\\CON",

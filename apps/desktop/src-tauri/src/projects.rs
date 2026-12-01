@@ -143,7 +143,9 @@ impl From<ProjectsError> for CommandError {
                 ErrorCode::LimitReached
             }
             ProjectsError::Project(ProjectError::Home) => ErrorCode::NotAllowed,
-            ProjectsError::Folder(FolderProblem::Unreachable(_)) => ErrorCode::Unavailable,
+            ProjectsError::Folder(FolderProblem::Unreachable(_)) | ProjectsError::HostGone(_) => {
+                ErrorCode::Unavailable
+            }
             ProjectsError::Project(_) | ProjectsError::Folder(_) | ProjectsError::Id(_) => {
                 ErrorCode::InvalidArgument
             }

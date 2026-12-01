@@ -299,7 +299,7 @@ async fn adding_the_same_folder_twice_names_the_existing_project() {
     let r = rig().await;
     add(&r, &r.web, "/srv/api").await.unwrap();
     let probes = r.folders.probes.load(Ordering::Relaxed);
-    let err = add(&r, &r.web, "/srv/api/../api/").await.unwrap_err();
+    let err = add(&r, &r.web, "/srv/./api/").await.unwrap_err();
     assert!(
         matches!(&err, ProjectsError::Project(ProjectError::Duplicate { name }) if name == "api"),
         "{err}"
