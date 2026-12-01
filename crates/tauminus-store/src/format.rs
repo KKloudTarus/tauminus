@@ -218,8 +218,18 @@ enum MethodRecord {
 }
 
 pub(crate) fn to_json(inventory: &Inventory) -> Result<Vec<u8>, serde_json::Error> {
+    to_json_at(inventory, VERSION)
+}
+
+/// As [`to_json`], with `version` in the file. The records are the same:
+/// version 13 only dropped an optional field, so a reader of version 12
+/// reads them.
+pub(crate) fn to_json_at(
+    inventory: &Inventory,
+    version: u32,
+) -> Result<Vec<u8>, serde_json::Error> {
     let file = File {
-        version: VERSION,
+        version,
         groups: inventory
             .groups()
             .map(|g| GroupRecord {

@@ -107,7 +107,7 @@ impl<'a> PayloadOut<'a> {
     fn of(state: &'a State, now: u64) -> Self {
         Self {
             schema: SCHEMA,
-            hosts_version: interchange::HOSTS_VERSION,
+            hosts_version: interchange::HOSTS_WIRE_VERSION,
             snippets_version: interchange::SNIPPETS_VERSION,
             device: &state.device,
             seq: state.seq,
