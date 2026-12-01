@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client";
 import { App } from "@/app/App.tsx";
 import { AppShell } from "@/app/shell.ts";
 import {
+  type ForwardSpec,
   filesClient,
   tmuxClient,
   forwardsClient,
@@ -49,7 +50,10 @@ const shell = new AppShell({
   hosts: await hostsClient(),
   vault: await vaultClient(),
   history: await historyClient(),
-  forwards: await forwardsClient((host, rule) => ruleLabel(host, rule)),
+  forwards: await forwardsClient((host, rule) => ruleLabel(host, rule), {
+    list: (host) => shell.hosts.getSnapshot().view.hosts.find((h) => h.id === host)?.forwards ?? [],
+    save: (host, forwards) => saveRules(host, forwards),
+  }),
   files: await filesClient(),
   serial: await serialClient(),
   recordings: await recordingsClient(),
@@ -108,6 +112,23 @@ function triggersOf(host: string): string[] {
 function ruleLabel(host: string, rule: string): string {
   const saved = shell.hosts.getSnapshot().view.hosts.find((h) => h.id === host);
   return saved?.forwards.find((r) => r.id === rule)?.label ?? "";
+}
+
+/** Saves `forwards` as a saved host's rules, for the `e2e` build's fake forwarding. */
+async function saveRules(host: string, forwards: ForwardSpec[]): Promise<void> {
+  const saved = shell.hosts.getSnapshot().view.hosts.find((h) => h.id === host);
+  if (!saved) throw new Error(`no host ${host}`);
+  await shell.hosts.saveHost({
+    id: saved.id,
+    label: saved.label,
+    address: saved.address,
+    group: saved.group,
+    tags: saved.tags,
+    settings: saved.settings,
+    forwards,
+    startup: saved.startup,
+    protocol: saved.protocol,
+  });
 }
 
 function rendererOverride(): "auto" | "dom" | "webgl" {
