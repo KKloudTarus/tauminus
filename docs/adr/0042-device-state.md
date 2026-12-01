@@ -1,0 +1,129 @@
+# ADR 0042: Device state lives in a local database; projects and settings sync as documents
+
+- Status: accepted
+- Date: 2026-12-01
+
+## Context
+
+[Spec 7.5](../spec.md#75-saving-the-layout) saves layout per device and
+restores workspaces. [Spec 22.2](../spec.md#222-scope-and-when-a-change-applies)
+and 18.2 keep shared settings apart from device-only data. [ADR 0036](0036-agent-workspace.md)
+makes Projects part of the product and says they cannot live in webview storage.
+
+[ADR 0013](0013-workspaces-and-status-dots.md) put workspaces in the webview's
+local storage, beside the theme and the key bindings, because no other reader
+needed them. That no longer holds:
+
+- Restoring a workspace attaches sessions that still exist and shows the Agents
+  list, so the backend must read the layout, session records and last known
+  status before the webview renders.
+- A webview can lose its storage (a cleared profile or a reset of its data), and
+  the tabs, panes and notes go with it.
+- Projects, shared settings and the phone layout need one writer that sync and
+  the phone can trust.
+
+## Decisions
+
+### Four documents, one writer
+
+| File | Holds | Syncs |
+|---|---|---|
+| `hosts.json` (exists) | Hosts, groups, forwards, host order | yes ([ADR 0030](0030-sync.md)) |
+| `projects.json` (new) | Projects and their order | yes, as a new document kind |
+| `settings.json` (new) | App values that are shared, and per-host overrides | yes, as a new document kind |
+| `state.db` (new) | Everything below | never |
+
+`state.db` holds: named workspaces, tabs and pane trees, the device layout
+(sidebar and Inspector width, open tree nodes, pane split ratios), settings
+that belong to the device, session records, the last known status of each agent
+session, seen marks, confirmed session-to-project mappings, the inventory cache
+and recents.
+
+The backend is the only writer of all four. The webview never opens a file and,
+once the move is done, keeps nothing under `tauminus.*` in its own storage.
+
+### What syncs and what never does
+
+Shared: hosts, groups, projects and their order, and the settings that the
+spec marks as shared (App values and Host overrides).
+
+Never shared, whatever the sync target: the device layout, local paths,
+forwarding listeners, installed fonts, seen marks (per device, spec 2.2), agent
+modes (spec 27), session records, last known status and the inventory cache.
+The layout is stored per device and per class, `desktop` or `phone`, so desktop
+sizes never reach a phone (spec 7.5). [ADR 0030](0030-sync.md) gets an
+amendment when the two new documents join sync.
+
+### Why a database for `state.db`
+
+It is written on every layout, tab and status change. A row update is
+O(log n) in the number of rows. Rewriting a JSON file on each change is
+O(size of the file), and a drag of a separator would write it again for every
+frame. Writes also commit as one transaction, so a crash never leaves half a
+layout. A drag writes once, when it ends.
+
+It is plain SQLite in WAL mode, opened by one connection owned by the store
+adapter. It holds no secret, so it has no cipher. [ADR 0008](0008-history.md)
+keeps history in an encrypted database for a different reason: history text
+holds secrets.
+
+`hosts.json`, `projects.json` and `settings.json` are small, read whole and
+written whole, so they keep the pattern of [ADR 0005](0005-saved-hosts.md):
+versioned, unknown fields rejected, atomic writes, and a check before each
+write that the file still holds what was last read. Sync and its review reuse
+that pattern for both new documents.
+
+### Versions and files that cannot be read
+
+- `state.db` carries its schema version in `user_version`. A migration runs
+  forward only, in one transaction. One that fails leaves the file as it was and
+  is handled as an unreadable file.
+- A `state.db` with a newer version than the build is not opened. It is
+  renamed `state.db.v<N>`, a fresh file is created, and the user is told which
+  version wrote the old one.
+- A `state.db` that is not a database or fails its integrity check is renamed
+  `state.db.broken-<time>`, a fresh file is created, and the user is told.
+  Nothing is deleted.
+- A JSON document that does not parse, or has a newer version, is reported and
+  never overwritten ([ADR 0005](0005-saved-hosts.md)).
+
+### Restoring
+
+- A tab whose host or folder is gone stays in place with an error. It does not
+  move to the home folder and it does not open a local shell. This replaces the
+  rule of ADR 0013 that a deleted host opens a local shell.
+- A tab stores the host's id and the project, never an endpoint, a jump host or a
+  proxy command. A connection is always read from `hosts.json` when the tab
+  opens. A command read back from storage would otherwise run whatever was
+  written there.
+- Restoring attaches sessions that still exist first and never starts another
+  agent (spec 7.5).
+- What is read back is checked field by field, with depth and pane counts
+  bounded: at most 64 panes in a window, 16 in a tab and 50 named workspaces. A
+  layout is repaired as it loads so every layout keeps the invariants of
+  [ADR 0003](0003-workspace-layout.md): a split of one child becomes the child, a
+  child split in its parent's direction is folded in, and sizes that do not fit
+  are shared equally.
+
+### Tab marks replace status dots
+
+The colour dots of ADR 0013 are replaced. A tab that is off screen shows a mark
+with its own shape and name for new output, an error, or a request for input,
+so colour is never the only signal (spec 24). Project rows show none. Noting a
+mark stays O(1) per output chunk and notifies only when the level rises. Agent
+status comes from [ADR 0037](0037-agent-status-from-events.md), not from these
+marks.
+
+## Consequences
+
+- The first start of the new build reads the old `tauminus.workspaces` key once,
+  imports what passes validation into `state.db`, and deletes the key. The
+  theme, key bindings, sidebar width and update notes move the same way.
+- The webview has nothing to lose: clearing its storage changes nothing.
+- A device restores its own layout and nothing else. Two devices of one user can
+  never overwrite each other's layout.
+- A session record lives as long as a tab or an Agents row refers to it. A lost
+  connection or a session that is gone never removes the record by itself (spec
+  10); closing the tab, or deleting its host, does.
+- The backend needs a port for each store in `tauminus-app` and a SQLite adapter
+  in `tauminus-store`; the domain gains no SQLite type.
