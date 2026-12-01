@@ -1,6 +1,6 @@
 # ADR 0017: Reconnecting, and tmux
 
-- Status: accepted, amended 2026-11-30 (timings from spec 4.6, persistent-session reconnect from spec 10)
+- Status: accepted, amended 2026-11-30 (timings from spec 4.6, persistent-session reconnect from spec 10), amended 2026-12-01 (a backend link per host)
 - Date: 2026-10-23
 
 ## Context
@@ -23,6 +23,9 @@ serial line never reconnect: there is nothing to connect to again.
 
 ### Noticing: rare keepalives, and a probe on waking
 
+The 15 s keepalive and the 5 s probe are replaced by the heartbeat of the
+third amendment. The probe on waking stays, run by the host link.
+
 Each keepalive wakes the radio, so a quiet link is checked every 15 s and
 given up after about a minute. The moment that matters is a wake or a
 network change, and the app hears of it: the `online` event, or focus
@@ -34,6 +37,10 @@ answer, since the answer may wait behind it: a busy pane that has not
 read its output for a while is not lost for it.
 
 ### The pane reconnects, the backend does not
+
+Replaced 2026-12-01 by the third amendment below. The numbers and the
+per-pane rules in this section no longer hold; the rules on host keys, the
+vault, the stored-password mark and what the terminal shows still do.
 
 The controller connects again after 1, 2, 5, 10, 15, then every 30 s,
 each give or take a quarter so panes do not knock in step, for 25 tries
@@ -141,3 +148,48 @@ These replace the timings above when v0.6 ships; the rest of this ADR stands.
   sent again still holds.
 - While disconnected, input is locked in a pane that shows old data, and the
   tabs and agents are shown as cached with the time last known.
+
+## Amendment: a backend link per host
+
+Amended 2026-12-01 after [spec 4.6](../spec.md#46-connecting-and-watching-a-host)
+and [spec 2.4](../spec.md#24-host-status). It replaces the per-pane numbers in
+"The pane reconnects, the backend does not" (1, 2, 5, 10, 15, then 30 s; 25
+tries; ten losses in half an hour), and it takes over the 15 s keepalive and
+the 5 s probe of "Noticing". The second amendment above keeps its content.
+
+- A backend use case, `HostLinks` in `tauminus-app`, owns one link per saved
+  host and derives the host's Connection status from it. Panes and the webview
+  own no timer and no retry. The pane controller loses its reconnect loop.
+- **Heartbeat.** After 5 s of silence the link sends a keepalive request. No
+  answer within 10 s marks the link lost. The first data after a connect must
+  arrive within 60 s, or the connect fails.
+- **Passing faults** (network, DNS, timeout, proxy, jump host) retry from 0.5 s,
+  doubling to 120 s, each delay with 25% jitter. The delay resets only after
+  the link stayed up for 60 s. A link that drops sooner continues from its
+  current step. The link never gives up. At 120 s it keeps trying and shows the
+  attempt count and the time of the next try.
+- **Authentication failure** waits 2, then 5, then 10 minutes between tries and
+  stays at 10 minutes. A host key change, an unsupported platform and a missing
+  permission stop the retries. The user can retry at once.
+- **Wake and network change** probe the live link first. The link is replaced
+  only when the probe fails. A manual **Reconnect** skips the wait.
+- **At most 6 connects are in flight per host**, the same bound as before, now
+  held by the link instead of by each pane.
+- **No prompt, ever, from an automatic reconnect.** The link tries only
+  credentials that need no answer from the user: an agent key, a key without a
+  passphrase, a stored password the server has not turned down, an unlocked
+  vault secret. If the next step needs a prompt (a passphrase, a one-time code,
+  a host key question, a locked vault), the link stops, sets Connection to
+  **Needs attention** with the reason "Sign-in needs you", and shows the prompt
+  only after the user clicks **Reconnect** or opens the host. Nothing is
+  answered for the user (spec 4.6, 25 rule 7). The rule on a stored password a
+  server turned down still holds.
+- **Panes reattach after state, not after the socket.** When the link reports
+  **Connected**, it fetches the host's full state: inventory, session list and
+  the journal offset. A pane reattaches only after that state is in, by the
+  attach-only path of the first amendment. Until then input stays locked and
+  the pane shows its old screen as Cached with the time.
+- Reconnecting never changes the selected host, tab or pane. A lost link
+  does not show that processes stopped (spec 2.4).
+- A background connection never installs, updates, restarts or replaces a
+  runtime ([ADR 0043](0043-host-installs.md)).
