@@ -23,14 +23,15 @@ serial line never reconnect: there is nothing to connect to again.
 
 ### Noticing: rare keepalives, and a probe on waking
 
-The 15 s keepalive and the 5 s probe are replaced by the heartbeat of the
-third amendment. The probe on waking stays, run by the host link.
+The 15 s keepalive is replaced by the heartbeat of the third amendment. The
+probe on waking stays, now run by the host link.
 
 Each keepalive wakes the radio, so a quiet link is checked every 15 s and
 given up after about a minute. The moment that matters is a wake or a
 network change, and the app hears of it: the `online` event, or focus
-coming back after 15 s or more away (a quick look away is no sleep). Each
-running pane then probes its link. The probe goes around the input queue,
+coming back after 15 s or more away (a quick look away is no sleep).
+Replaced 2026-12-01: the host link, not each running pane, then probes its
+link. The probe goes around the input queue,
 which a dead link may have filled; the SSH bridge pings the last hop and
 reports the link lost if nothing arrives within 5 s. Output counts as an
 answer, since the answer may wait behind it: a busy pane that has not
@@ -154,8 +155,9 @@ These replace the timings above when v0.6 ships; the rest of this ADR stands.
 Amended 2026-12-01 after [spec 4.6](../spec.md#46-connecting-and-watching-a-host)
 and [spec 2.4](../spec.md#24-host-status). It replaces the per-pane numbers in
 "The pane reconnects, the backend does not" (1, 2, 5, 10, 15, then 30 s; 25
-tries; ten losses in half an hour), and it takes over the 15 s keepalive and
-the 5 s probe of "Noticing". The second amendment above keeps its content.
+tries; ten losses in half an hour), and it replaces the 15 s keepalive of
+"Noticing". The probe on waking moves from the panes to the host link. The timings and the never-give-up rule of the second amendment stand. The
+host link owns them now: the pane owns no timer and no retry.
 
 - A backend use case, `HostLinks` in `tauminus-app`, owns one link per saved
   host and derives the host's Connection status from it. Panes and the webview
