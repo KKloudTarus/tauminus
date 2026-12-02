@@ -15,16 +15,10 @@ import {
 /** How long the shell waits for the settings store at start before it renders with defaults. */
 export const SETTINGS_WAIT_MS = 3000;
 
-/** Fast path after a write that answered Busy: quick re-reads for a commit that lands at once. */
-export const SETTLE_BACKOFF_MS: readonly number[] = [200, 400, 800];
 /** The most the shim waits for a pending write in all, across `settled` calls of about 30 s each. */
 export const SETTLE_TOTAL_MS = 5 * 60 * 1000;
 /** Wait before asking again when the `settled` call itself failed. */
 const SETTLE_RETRY_MS = 2000;
-
-function sameView(a: SettingView, b: SettingView): boolean {
-  return a.source === b.source && JSON.stringify(a.value) === JSON.stringify(b.value);
-}
 
 /** What the old code stored under a legacy key for `value`. */
 function encode(value: SettingValue): string {
@@ -181,39 +175,35 @@ export class SettingsStorage implements Storage {
     for (const key of this.#views.keys()) this.removeItem(key);
   }
 
+  /** Takes the store's value for `id` into the view, unless a newer write of the key came. */
+  #show(key: string, mine: number, id: string, views: readonly SettingView[]): void {
+    const stored = views.find((v) => v.id === id);
+    if (stored && this.#latest.get(key) === mine) this.#views.set(key, stored);
+  }
+
   /**
-   * After a Busy answer: a few quick re-reads, then the backend's completion
+   * After a Busy answer, one path: list once, then the backend's completion
    * signal, asked again while a change is still pending, up to
-   * `SETTLE_TOTAL_MS`. The view takes the settled value for the key, which is
-   * the old one when the change failed, and stops waiting.
+   * `SETTLE_TOTAL_MS`. Every answer replaces the view of the key, so the
+   * view ends on the settled value, which is the old one when the change
+   * failed. A newer write of the key stops the wait. No early answer ends it:
+   * a read taken while the change is pending shows the old value whatever
+   * the change will do.
    */
   async #settle(key: string, mine: number, id: string): Promise<void> {
     const started = Date.now();
-    const adopt = (views: readonly SettingView[]): boolean => {
-      const stored = views.find((v) => v.id === id);
-      const shown = this.#views.get(key);
-      if (!stored || !shown || this.#latest.get(key) !== mine) return false;
-      if (sameView(stored, shown)) return false;
-      this.#views.set(key, stored);
-      return true;
-    };
     // The waits are sequential on purpose: each follows the last answer.
     /* oxlint-disable no-await-in-loop */
-    for (const wait of SETTLE_BACKOFF_MS) {
-      await new Promise((resolve) => setTimeout(resolve, wait));
-      if (this.#latest.get(key) !== mine) return;
-      try {
-        if (adopt(await this.#client.list())) return;
-      } catch (error) {
-        console.warn(`could not re-read ${id}`, error);
-      }
+    try {
+      this.#show(key, mine, id, await this.#client.list());
+    } catch (error) {
+      console.warn(`could not re-read ${id}`, error);
     }
     while (Date.now() - started < SETTLE_TOTAL_MS) {
       if (this.#latest.get(key) !== mine) return;
       try {
         const answer = await this.#client.settled();
-        if (this.#latest.get(key) !== mine) return;
-        adopt(answer.settings);
+        this.#show(key, mine, id, answer.settings);
         if (!answer.pending) return;
       } catch (error) {
         console.warn(`could not wait for ${id}`, error);
@@ -232,19 +222,17 @@ export class SettingsStorage implements Storage {
     send().catch((error: unknown) => {
       console.warn(`could not save ${next.id}`, error);
       if (this.#latest.get(key) !== mine) return;
+      // A write the backend still had pending (Busy) may commit later, while
+      // reads keep answering with the old value: one path waits for it.
+      if (error instanceof SessionCommandError && error.code === "busy") {
+        void this.#settle(key, mine, next.id);
+        return;
+      }
       // Ask the store what it holds; the view stays as it was if that fails too.
       this.#client
         .list()
-        .then((views) => {
-          const stored = views.find((v) => v.id === next.id);
-          if (stored && this.#latest.get(key) === mine) this.#views.set(key, stored);
-        })
+        .then((views) => this.#show(key, mine, next.id, views))
         .catch((e: unknown) => console.warn(`could not re-read ${next.id}`, e));
-      // A write the backend still had pending (Busy) may commit later, while
-      // reads keep answering with the old value: read again as it settles.
-      if (error instanceof SessionCommandError && error.code === "busy") {
-        void this.#settle(key, mine, next.id);
-      }
     });
   }
 }

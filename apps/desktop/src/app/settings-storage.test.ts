@@ -304,6 +304,22 @@ async function kinds(id: string) {
   return list.find((v) => v.id === id)?.kind;
 }
 
+/** The next `list` answers `ms` late, as a slow IPC would; later ones are quick. */
+function slowFirstList(client: SettingsClient, ms: number): SettingsClient {
+  let slow = true;
+  return {
+    ...client,
+    list: async (host) => {
+      const views = await client.list(host);
+      if (slow) {
+        slow = false;
+        await new Promise((resolve) => setTimeout(resolve, ms));
+      }
+      return views;
+    },
+  };
+}
+
 /**
  * A client whose `set` answers Busy at once. The change finishes `after` ms
  * later (committing, or failing). `settled` waits for that, up to 30 s per
@@ -351,6 +367,37 @@ describe("a write the backend still had pending for long", () => {
     warn.mockRestore();
   });
 
+  it("is shown when the first list answers late and the change lands at 6 s", async () => {
+    vi.useFakeTimers();
+    const { client } = busyClient(fakeSettings(), 6000);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // The shim's own initial list is quick; the first one after Busy is slow.
+    const slow = slowFirstList(client, 500);
+    const initial = await client.list();
+    const shim = new SettingsStorage(memory(), slow, initial);
+    shim.setItem("tauminus.theme", "dark");
+    await vi.advanceTimersByTimeAsync(5900);
+    expect(shim.getItem("tauminus.theme")).toBeNull();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(shim.getItem("tauminus.theme")).toBe("dark");
+    warn.mockRestore();
+  });
+
+  it("is shown when the first list answers late and the change lands at 40 s", async () => {
+    vi.useFakeTimers();
+    const { client, calls } = busyClient(fakeSettings(), 40_000);
+    const initial = await client.list();
+    const shim = new SettingsStorage(memory(), slowFirstList(client, 500), initial);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    shim.setItem("tauminus.theme", "dark");
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(calls.settled).toBe(2);
+    expect(shim.getItem("tauminus.theme")).toBeNull();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(shim.getItem("tauminus.theme")).toBe("dark");
+    warn.mockRestore();
+  });
+
   it("is shown when it lands 40 s after Busy, after a second wait round", async () => {
     vi.useFakeTimers();
     const { client, calls } = busyClient(fakeSettings(), 40_000);
@@ -387,17 +434,7 @@ describe("a write the backend still had pending", () => {
 
   it("is shown once it lands, after the first re-read still saw the old value", async () => {
     vi.useFakeTimers();
-    const real = fakeSettings();
-    const client: SettingsClient = {
-      ...real,
-      // Answers Busy now; the change commits 300 ms later.
-      set: (id, value) => {
-        setTimeout(() => void real.set(id, value), 300);
-        return Promise.reject(
-          new SessionCommandError({ code: "busy", message: "the change may still apply" }),
-        );
-      },
-    };
+    const { client } = busyClient(fakeSettings(), 300);
     const storage = new SettingsStorage(memory(), client, await client.list());
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     storage.setItem("tauminus.theme", "dark");
@@ -405,8 +442,7 @@ describe("a write the backend still had pending", () => {
     // The first re-read comes back with the previous value.
     await vi.advanceTimersByTimeAsync(50);
     expect(storage.getItem("tauminus.theme")).toBeNull();
-    // The write lands at 300 ms; the poll at 600 ms (200 + 400) sees it.
-    await vi.advanceTimersByTimeAsync(600);
+    await vi.advanceTimersByTimeAsync(400);
     expect(storage.getItem("tauminus.theme")).toBe("dark");
     warn.mockRestore();
   });
