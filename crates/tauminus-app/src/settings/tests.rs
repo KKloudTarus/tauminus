@@ -974,3 +974,91 @@ async fn a_failed_late_write_leaves_the_snapshot_alone() {
     // The conflict reloaded the other window's file.
     assert_eq!(book.get("term.bell", None).unwrap().0, Value::Bool(true));
 }
+
+#[tokio::test]
+async fn a_retry_does_not_trust_an_import_that_never_read_back() {
+    let r = rig_with(Registry::builtin()).await;
+    let entry = [legacy("tauminus.theme", "dark")];
+    r.file.forget_on_load(true);
+    let first = r.book.import_legacy(&entry).await.unwrap();
+    assert_eq!(first.delete.len(), 0);
+    assert_eq!(first.kept.len(), 1);
+    // No digest was written for a value that did not read back.
+    assert_eq!(
+        r.state.setting("_import.legacy".into()).await.unwrap(),
+        None
+    );
+    // The store still does not read it back: the same import keeps the key.
+    let second = r.book.import_legacy(&entry).await.unwrap();
+    assert_eq!(second.delete.len(), 0);
+    assert_eq!(second.kept.len(), 1);
+    assert_eq!(
+        r.state.setting("_import.legacy".into()).await.unwrap(),
+        None
+    );
+    // Once it reads back, the key is listed and the digest recorded.
+    r.file.forget_on_load(false);
+    let third = r.book.import_legacy(&entry).await.unwrap();
+    assert_eq!(third.delete, ["tauminus.theme"]);
+    assert_eq!(third.kept.len(), 0);
+    let marker = r
+        .state
+        .setting("_import.legacy".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(marker.starts_with("tauminus.theme\t"), "{marker}");
+}
+
+#[tokio::test]
+async fn only_the_keys_that_read_back_are_recorded() {
+    let r = rig_with(Registry::builtin()).await;
+    r.file.forget_on_load(true);
+    let report = r
+        .book
+        .import_legacy(&[
+            legacy("tauminus.theme", "dark"),
+            legacy("tauminus.sidebar", "0"),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(report.delete, ["tauminus.sidebar"]);
+    let marker = r
+        .state
+        .setting("_import.legacy".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        marker.contains("tauminus.sidebar") && !marker.contains("tauminus.theme"),
+        "{marker}"
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_legacy_key_is_refused() {
+    let r = rig_with(Registry::builtin()).await;
+    let err = r
+        .book
+        .import_legacy(&[
+            legacy("tauminus.theme", "dark"),
+            legacy("tauminus.theme", "light"),
+        ])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, SettingsBookError::Settings(SettingsError::Invalid { id, why })
+            if id == "tauminus.theme" && why.contains("twice")),
+        "{err}"
+    );
+    assert_eq!(r.file.saves(), 0);
+    assert_eq!(
+        r.state.setting("_import.legacy".into()).await.unwrap(),
+        None
+    );
+    // Two unknown keys with one name are not legacy keys and are ignored.
+    r.book
+        .import_legacy(&[legacy("tauminus.zz", "1"), legacy("tauminus.zz", "2")])
+        .await
+        .unwrap();
+}

@@ -65,6 +65,8 @@ impl From<SettingsBookError> for CommandError {
             SettingsBookError::Settings(_) => ErrorCode::InvalidArgument,
             SettingsBookError::Store(_) | SettingsBookError::State(_) => ErrorCode::StoreFailed,
             SettingsBookError::DeviceUnavailable(_) => ErrorCode::Unavailable,
+            // The change may still apply; the view retries when it ends.
+            SettingsBookError::TimedOut(_) => ErrorCode::Busy,
         };
         Self::new(code, error.to_string())
     }
@@ -371,4 +373,65 @@ pub(crate) async fn settings_import_legacy(
             })
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use tauminus_app::ports::StoreError;
+    use tauminus_app::state::StateError;
+    use tauminus_domain::settings::SettingsError;
+
+    use super::*;
+
+    fn code(error: SettingsBookError) -> ErrorCode {
+        CommandError::from(error).code
+    }
+
+    /// Every variant of the book's error maps to a code, and a change that
+    /// timed out says it may still apply.
+    #[test]
+    fn book_errors_map_to_codes() {
+        let timed_out = CommandError::from(SettingsBookError::TimedOut(
+            "the settings store did not answer in time",
+        ));
+        assert_eq!(timed_out.code, ErrorCode::Busy);
+        assert!(
+            timed_out.message.contains("may still apply"),
+            "{}",
+            timed_out.message
+        );
+
+        let unknown = SettingsError::Unknown("x".into());
+        assert_eq!(
+            code(SettingsBookError::Settings(unknown)),
+            ErrorCode::NotFound
+        );
+        let group = SettingsError::UnknownGroup("x".into());
+        assert_eq!(
+            code(SettingsBookError::Settings(group)),
+            ErrorCode::NotFound
+        );
+        let limit = SettingsError::Limit("x");
+        assert_eq!(
+            code(SettingsBookError::Settings(limit)),
+            ErrorCode::LimitReached
+        );
+        let host = SettingsError::NotPerHost("x".into());
+        assert_eq!(
+            code(SettingsBookError::Settings(host)),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            code(SettingsBookError::Store(StoreError::Conflict)),
+            ErrorCode::StoreFailed
+        );
+        assert_eq!(
+            code(SettingsBookError::State(StateError::Closed)),
+            ErrorCode::StoreFailed
+        );
+        assert_eq!(
+            code(SettingsBookError::DeviceUnavailable("x".into())),
+            ErrorCode::Unavailable
+        );
+    }
 }

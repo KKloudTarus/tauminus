@@ -497,11 +497,10 @@ impl Core {
         let mut next = inner.doc.clone();
         // Committed this run: (key, setting id, value).
         let mut commit: Vec<(String, String, Value)> = Vec::new();
-        let mut seen = BTreeSet::new();
         for e in entries {
             // Only the keys of the first settings count; anything else is
             // not hashed, stored or reported.
-            if legacy_setting(&e.key).is_none() || !seen.insert(e.key.as_str()) {
+            if legacy_setting(&e.key).is_none() {
                 continue;
             }
             if e.value.len() > MAX_VALUE_BYTES {
@@ -560,15 +559,17 @@ impl Core {
 
     /// Imports the webview's legacy keys (ADR 0042).
     ///
-    /// At most one entry per legacy key is accepted (more is refused), a key
+    /// At most one entry per legacy key is accepted (a repeated key is
+    /// refused, so the digest recorded identifies the value imported), a key
     /// that is not a legacy key is ignored before it is hashed, and a value
     /// over [`MAX_VALUE_BYTES`] is kept and reported.
     ///
     /// The marker row in `state.db` holds a digest of each imported key's
-    /// text. A key is imported once: a value that the stores already hold is
+    /// text, written only for a value that read back from its store. A key is
+    /// imported once: a value that the stores already hold is
     /// never overwritten, so a value the user set in the new Settings
     /// survives a repeated import. Commit order is the shared file, the
-    /// device rows, then the marker, so a stop before the marker repeats the
+    /// device rows, a read-back of both, then the marker, so a stop before it repeats the
     /// whole import harmlessly. `delete` lists a key only after the
     /// stores were read back and hold its value, or when the marker already
     /// holds the digest of exactly this text. A key whose text differs from
@@ -603,19 +604,11 @@ impl Core {
                 self.write_inner().device.insert(id.clone(), value.clone());
             }
         }
-        if !commit.is_empty() {
-            for e in entries {
-                if commit.iter().any(|(k, _, _)| *k == e.key) {
-                    marker.insert(e.key.clone(), digest(&e.key, &e.value));
-                }
-            }
-            state
-                .put_setting(LEGACY_MARKER.to_owned(), write_marker(&marker))
-                .await?;
-        }
-        // Read back from the stores, not from the copies in memory.
+        // Read back from the stores, not from the copies in memory. Only a
+        // value that reads back gets a digest in the marker: a retry then
+        // checks it again instead of trusting an earlier attempt.
         let stored = self.shared.load().await?;
-        let stored_marker = read_marker(state.setting(LEGACY_MARKER.to_owned()).await?.as_deref());
+        let mut confirmed = Vec::new();
         for (key, id, value) in commit {
             let def = *self.def(&id)?;
             let back = if def.device {
@@ -626,17 +619,33 @@ impl Core {
             } else {
                 stored.app.get(&id).cloned()
             };
-            let digest_ok = entries
-                .iter()
-                .find(|e| e.key == key)
-                .is_some_and(|e| stored_marker.get(&key) == Some(&digest(&e.key, &e.value)));
-            if back.as_ref() == Some(&value) && digest_ok {
-                report.delete.push(key);
+            if back.as_ref() == Some(&value) {
+                confirmed.push(key);
             } else {
                 report.kept.push(LegacyKept {
                     key,
                     why: "the stored value did not read back".to_owned(),
                 });
+            }
+        }
+        if !confirmed.is_empty() {
+            for e in entries.iter().filter(|e| confirmed.contains(&e.key)) {
+                marker.insert(e.key.clone(), digest(&e.key, &e.value));
+            }
+            state
+                .put_setting(LEGACY_MARKER.to_owned(), write_marker(&marker))
+                .await?;
+            let stored_marker =
+                read_marker(state.setting(LEGACY_MARKER.to_owned()).await?.as_deref());
+            for e in entries.iter().filter(|e| confirmed.contains(&e.key)) {
+                if stored_marker.get(&e.key) == Some(&digest(&e.key, &e.value)) {
+                    report.delete.push(e.key.clone());
+                } else {
+                    report.kept.push(LegacyKept {
+                        key: e.key.clone(),
+                        why: "the import record did not read back".to_owned(),
+                    });
+                }
             }
         }
         self.write_inner().doc = stored;
@@ -847,15 +856,17 @@ impl SettingsBook {
 
     /// Imports the webview's legacy keys (ADR 0042).
     ///
-    /// At most one entry per legacy key is accepted (more is refused), a key
+    /// At most one entry per legacy key is accepted (a repeated key is
+    /// refused, so the digest recorded identifies the value imported), a key
     /// that is not a legacy key is ignored before it is hashed, and a value
     /// over [`MAX_VALUE_BYTES`] is kept and reported.
     ///
     /// The marker row in `state.db` holds a digest of each imported key's
-    /// text. A key is imported once: a value that the stores already hold is
+    /// text, written only for a value that read back from its store. A key is
+    /// imported once: a value that the stores already hold is
     /// never overwritten, so a value the user set in the new Settings
     /// survives a repeated import. Commit order is the shared file, the
-    /// device rows, then the marker, so a stop before the marker repeats the
+    /// device rows, a read-back of both, then the marker, so a stop before it repeats the
     /// whole import harmlessly. `delete` lists a key only after the
     /// stores were read back and hold its value, or when the marker already
     /// holds the digest of exactly this text. A key whose text differs from
@@ -878,6 +889,16 @@ impl SettingsBook {
     ) -> Result<LegacyReport, SettingsBookError> {
         if entries.len() > LEGACY_KEYS.len() {
             return Err(SettingsError::Limit("legacy entries").into());
+        }
+        let mut seen = BTreeSet::new();
+        for e in entries {
+            if legacy_setting(&e.key).is_some() && !seen.insert(e.key.as_str()) {
+                return Err(SettingsError::Invalid {
+                    id: e.key.clone(),
+                    why: "is listed twice".to_owned(),
+                }
+                .into());
+            }
         }
         let entries = entries.to_vec();
         self.run(move |c| async move { c.import_legacy(&entries).await })
