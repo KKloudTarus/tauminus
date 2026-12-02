@@ -33,6 +33,8 @@ export interface FakeWorkspace extends WorkspacesClient {
   readonly saves: number;
   /** The last workspace saved, for tests. */
   readonly saved: WorkspaceSpec | undefined;
+  /** Closes the window as the backend does: drains the view first. */
+  close(): Promise<void>;
 }
 
 function panes(tree: PaneTreeSpec): number {
@@ -88,7 +90,14 @@ export function fakeWorkspace(options: FakeWorkspaceOptions = {}): FakeWorkspace
     saved = undefined;
   }
   let saves = 0;
+  let drain: (() => Promise<void>) | undefined;
   return {
+    async onClose(handler) {
+      drain = handler;
+    },
+    async close() {
+      await drain?.();
+    },
     get saves() {
       return saves;
     },

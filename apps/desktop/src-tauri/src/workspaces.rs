@@ -9,13 +9,19 @@
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 use tauminus_app::workspaces::{LegacyReport, LoadedWorkspace, Workspaces, WorkspacesError};
 use tauminus_domain::workspace::{
     Direction, PaneLaunch, PaneTree, ProjectSelection, SavedTab, Transport, UnavailableReason,
     WorkspaceDoc, WorkspaceError,
 };
 use tauminus_domain::{Parity, SerialFlow, StopBits};
+
 use tauri::State;
+use tauri::ipc::Channel;
+use tokio::sync::Notify;
 
 use crate::ipc::{CommandError, ErrorCode};
 use crate::serial::{FlowSpec, ParitySpec, SerialSpec};
@@ -34,6 +40,37 @@ impl WorkspacesState {
                 Err(CommandError::new(ErrorCode::StoreFailed, reason.clone()))
             }
         }
+    }
+}
+
+/// How long a closing window waits for the view to hand over its last
+/// change before it writes what it has and closes anyway.
+pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// The handshake that lets the view send its last change before the window
+/// closes: the backend asks over `ask`, the view saves and answers with
+/// `workspace_closed`.
+#[derive(Default)]
+pub(crate) struct CloseGate {
+    ask: Mutex<Option<Channel<()>>>,
+    answered: Notify,
+    closing: AtomicBool,
+}
+
+impl CloseGate {
+    /// Starts a close once: true when the view was asked and the caller must
+    /// wait for [`Self::answered`] before it closes the window.
+    pub(crate) fn begin(&self) -> Option<bool> {
+        if self.closing.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let ask = self.ask.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(ask.as_ref().is_some_and(|channel| channel.send(()).is_ok()))
+    }
+
+    /// Waits for the view's answer, at most `wait`.
+    pub(crate) async fn answered(&self, wait: Duration) {
+        let _ = tokio::time::timeout(wait, self.answered.notified()).await;
     }
 }
 
@@ -426,6 +463,33 @@ pub(crate) async fn workspace_import_legacy(
             .await
             .map_err(CommandError::from)?,
     ))
+}
+
+/// Asks to be told when the window is about to close, so the view can
+/// send its last change first. It answers with `workspace_closed`.
+#[tauri::command]
+#[specta::specta]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects State by value into command handlers"
+)]
+pub(crate) fn workspace_on_close(gate: State<'_, CloseGate>, on_close: Channel<()>) {
+    *gate.ask.lock().unwrap_or_else(PoisonError::into_inner) = Some(on_close);
+}
+
+/// The view sent its last change: write it now, and let the window close.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn workspace_closed(
+    state: State<'_, WorkspacesState>,
+    gate: State<'_, CloseGate>,
+) -> Result<(), CommandError> {
+    let flushed = match &*state {
+        WorkspacesState::Ready(workspaces) => workspaces.flush().await.map_err(CommandError::from),
+        WorkspacesState::Unavailable(_) => Ok(()),
+    };
+    gate.answered.notify_one();
+    flushed
 }
 
 #[cfg(test)]

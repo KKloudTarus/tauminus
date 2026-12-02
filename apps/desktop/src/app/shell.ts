@@ -1189,6 +1189,13 @@ export class AppShell {
     );
     this.#stopSaving = this.workspace.subscribe(() => saver.changed());
     saver.changed();
+    // A change still on its way when the window closes reaches the backend
+    // before its last write.
+    client
+      .onClose(() => saver.drain())
+      .catch((error: unknown) => {
+        console.warn("could not watch for the window closing", error);
+      });
   }
 
   /** The history client, when this window keeps one. */

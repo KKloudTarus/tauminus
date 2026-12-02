@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { Channel } from "@tauri-apps/api/core";
+
 import {
   type LegacyConversionView,
   type LegacyImportView,
@@ -48,6 +50,11 @@ export interface WorkspacesClient {
    * Delete the key only when the result says `deleteKey`.
    */
   importLegacy(raw: string): Promise<LegacyImportView>;
+  /**
+   * Runs `drain` when the window is about to close; it closes once `drain`
+   * settles (or after two seconds), after writing what the backend holds.
+   */
+  onClose(drain: () => Promise<void>): Promise<void>;
 }
 
 type Result<T> = Promise<
@@ -67,4 +74,15 @@ export const tauriWorkspaces: WorkspacesClient = {
     await unwrap(commands.workspaceSave(workspace));
   },
   importLegacy: (raw) => unwrap(commands.workspaceImportLegacy(raw)),
+  async onClose(drain) {
+    const closing = new Channel<null>();
+    closing.onmessage = () => {
+      void drain()
+        .catch(() => {})
+        .finally(() => {
+          commands.workspaceClosed().catch(() => {});
+        });
+    };
+    await commands.workspaceOnClose(closing);
+  },
 };

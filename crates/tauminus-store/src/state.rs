@@ -1090,8 +1090,9 @@ impl StateStore for SqliteStateStore {
                 // A tab that moves to another project, or out of one, is no
                 // longer selected in it.
                 db(tx.execute(
-                    "DELETE FROM project_selections WHERE tab_id = ?1 AND project_id IS NOT ?2",
-                    params![tab.id, tab.project_id],
+                    "DELETE FROM project_selections
+                     WHERE tab_id = ?1 AND (project_id IS NOT ?2 OR workspace_id IS NOT ?3)",
+                    params![tab.id, tab.project_id, tab.workspace_id],
                 ))?;
                 upsert_tab(tx, &tab)
             })
@@ -1172,6 +1173,13 @@ impl StateStore for SqliteStateStore {
         let bytes = sets.iter().map(set_bytes).sum::<usize>() + len(&marker.0) + len(&marker.1);
         self.run_sized(bytes, move |conn| {
             write(conn, |tx| {
+                // In this transaction: of two overlapping imports, one commits.
+                if exists(tx, "SELECT 1 FROM device_settings WHERE id = ?1", &marker.0)? {
+                    return Err(StateError::Invalid {
+                        what: "import marker",
+                        why: "an import already ran",
+                    });
+                }
                 for set in &sets {
                     if exists(
                         tx,
@@ -1197,15 +1205,12 @@ impl StateStore for SqliteStateStore {
                         max: MAX_TABS,
                     });
                 }
-                if !exists(tx, "SELECT 1 FROM device_settings WHERE id = ?1", &marker.0)? {
-                    room(tx, "device_settings", MAX_SETTINGS, "settings")?;
-                }
+                room(tx, "device_settings", MAX_SETTINGS, "settings")?;
                 for set in &sets {
                     write_set(tx, set)?;
                 }
                 db(tx.execute(
-                    "INSERT INTO device_settings (id, value) VALUES (?1, ?2)
-                     ON CONFLICT (id) DO UPDATE SET value = excluded.value",
+                    "INSERT INTO device_settings (id, value) VALUES (?1, ?2)",
                     params![marker.0, marker.1],
                 ))?;
                 Ok(())

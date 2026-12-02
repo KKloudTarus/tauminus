@@ -448,6 +448,28 @@ pub async fn a_selection_follows_its_tab(store: Arc<dyn StateStore>) {
         store.project_selections("w1".into()).await.unwrap(),
         [select("alpha", "a1")]
     );
+    // A tab that moves to another workspace, in the same project, is no
+    // longer selected in the one it left.
+    store
+        .save_workspace(set("w2", vec![], vec![]))
+        .await
+        .unwrap();
+    store
+        .put_tab(in_project("a1", "w2", "alpha"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.project_selections("w1".into()).await.unwrap().len(),
+        0
+    );
+    store
+        .save_workspace(set(
+            "w1",
+            vec![in_project("a2", "w1", "alpha")],
+            vec![select("alpha", "a2")],
+        ))
+        .await
+        .unwrap();
     // So does its workspace.
     assert!(store.delete_workspace("w1".into()).await.unwrap());
     assert!(
@@ -511,7 +533,16 @@ pub async fn import_workspaces_is_one_all_or_nothing_step(store: Arc<dyn StateSt
         store.all_tabs().await.unwrap(),
         store.setting("_import.test".into()).await.unwrap(),
     );
-    let other_marker = || ("_import.test".to_string(), "digest-2".to_string());
+    let other_marker = || ("_import.other".to_string(), "digest-2".to_string());
+    // The marker is checked in the import's own transaction: a second import
+    // with it is refused even when its workspaces would fit.
+    let result = store
+        .import_workspaces(
+            vec![set("n9", vec![tab("n9-a", "n9", 0)], vec![])],
+            ("_import.test".to_string(), "digest-2".to_string()),
+        )
+        .await;
+    assert!(result.is_err(), "{result:?}");
     let refused = [
         // A workspace that exists already.
         vec![
@@ -542,6 +573,7 @@ pub async fn import_workspaces_is_one_all_or_nothing_step(store: Arc<dyn StateSt
         let result = store.import_workspaces(sets, other_marker()).await;
         assert!(result.is_err(), "{result:?}");
     }
+    assert_eq!(store.setting("_import.other".into()).await.unwrap(), None);
     assert_eq!(
         (
             store.workspaces().await.unwrap(),

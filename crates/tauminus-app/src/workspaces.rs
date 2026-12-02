@@ -324,6 +324,25 @@ impl Workspaces {
             .collect()
     }
 
+    /// What an import answers when the marker says one ran: the same text
+    /// may go once a barrier says the import is on disk (it may have
+    /// committed without reaching it); other text stays. None without a
+    /// marker.
+    async fn imported_before(&self, digest: &str) -> Result<Option<LegacyReport>, WorkspacesError> {
+        let state = &self.inner.state;
+        let Some(marker) = state.setting(LEGACY_MARKER.to_owned()).await? else {
+            return Ok(None);
+        };
+        let mut report = repeat_report(&marker, digest);
+        if report.delete_key
+            && let Err(error) = state.make_durable().await
+        {
+            report.delete_key = false;
+            report.kept = Some(format!("the import could not be made durable: {error}"));
+        }
+        Ok(Some(report))
+    }
+
     fn set_of(&self, doc: WorkspaceDoc) -> WorkspaceSet {
         let mut tabs = Vec::with_capacity(doc.tabs.len());
         let mut pane_trees = Vec::with_capacity(doc.tabs.len());
@@ -381,16 +400,7 @@ impl Workspaces {
     ) -> Result<LegacyReport, WorkspacesError> {
         let state = &self.inner.state;
         let digest = digest(raw);
-        if let Some(marker) = state.setting(LEGACY_MARKER.to_owned()).await? {
-            let mut report = imported_before(&marker, &digest);
-            // The import may have committed without reaching the disk: the
-            // key goes only once a barrier says it is there.
-            if report.delete_key
-                && let Err(error) = state.make_durable().await
-            {
-                report.delete_key = false;
-                report.kept = Some(format!("the import could not be made durable: {error}"));
-            }
+        if let Some(report) = self.imported_before(&digest).await? {
             return Ok(report);
         }
         let payload = match payload {
@@ -445,19 +455,59 @@ impl Workspaces {
                 }),
             }
         }
-        let tabs_now = state.all_tabs().await?.len();
-        if let Some(why) = over_bounds(existing.len(), tabs_now, &sets) {
+        // The current workspace keeps its room whether it was written yet or
+        // not: one workspace and as many tabs as it can hold.
+        let named = existing
+            .iter()
+            .filter(|w| w.id != CURRENT_WORKSPACE)
+            .count();
+        let tabs_named = state
+            .all_tabs()
+            .await?
+            .iter()
+            .filter(|t| t.workspace_id != CURRENT_WORKSPACE)
+            .count();
+        if let Some(why) = over_bounds(named, tabs_named, &sets) {
             return Ok(LegacyReport {
                 kept: Some(why),
                 skipped: report.skipped,
                 ..LegacyReport::default()
             });
         }
+        let marker = format!("1	{id}	{}	{digest}", now_ms());
+        self.commit_import(sets, marker, &digest, report).await
+    }
+
+    /// Commits an import with its marker, reads both back and reaches a
+    /// barrier; only then may the key go.
+    async fn commit_import(
+        &self,
+        sets: Vec<WorkspaceSet>,
+        marker: String,
+        digest: &str,
+        mut report: LegacyReport,
+    ) -> Result<LegacyReport, WorkspacesError> {
+        let state = &self.inner.state;
         let ids: Vec<String> = sets.iter().map(|s| s.workspace.id.clone()).collect();
-        let marker = format!("1\t{id}\t{}\t{digest}", now_ms());
-        state
+        match state
             .import_workspaces(sets, (LEGACY_MARKER.to_owned(), marker.clone()))
-            .await?;
+            .await
+        {
+            Ok(()) => {}
+            // Another import committed since the marker was read: answer as
+            // for a repeat.
+            Err(StateError::Invalid {
+                what: "import marker",
+                ..
+            }) => {
+                if let Some(report) = self.imported_before(digest).await? {
+                    return Ok(report);
+                }
+                report.kept = Some("another import ran at the same time".to_owned());
+                return Ok(report);
+            }
+            Err(error) => return Err(error.into()),
+        }
         // Read back from the store before the key may go.
         let stored = state.workspaces().await?;
         let all_back = ids.iter().all(|id| stored.iter().any(|w| &w.id == id));
@@ -477,7 +527,7 @@ impl Workspaces {
 
 /// What an import does when one ran before: the same text may go; other
 /// text stays.
-fn imported_before(marker: &str, digest: &str) -> LegacyReport {
+fn repeat_report(marker: &str, digest: &str) -> LegacyReport {
     if marker_digest(marker) == Some(digest) {
         LegacyReport {
             delete_key: true,
@@ -495,15 +545,17 @@ fn imported_before(marker: &str, digest: &str) -> LegacyReport {
     }
 }
 
-/// Why `sets` do not fit next to what the store holds, if they do not.
-fn over_bounds(workspaces_now: usize, tabs_now: usize, sets: &[WorkspaceSet]) -> Option<String> {
+/// Why `sets` do not fit next to the named workspaces the store holds and
+/// the room the current workspace keeps (one workspace, `MAX_PANES` tabs,
+/// since each tab holds a pane), if they do not.
+fn over_bounds(named: usize, tabs_named: usize, sets: &[WorkspaceSet]) -> Option<String> {
     let tabs_adding: usize = sets.iter().map(|s| s.tabs.len()).sum();
-    let over = workspaces_now + sets.len() > MAX_WORKSPACES || tabs_now + tabs_adding > MAX_TABS;
+    let workspaces_left = MAX_WORKSPACES - 1;
+    let tabs_left = MAX_TABS - MAX_PANES;
+    let over = named + sets.len() > workspaces_left || tabs_named + tabs_adding > tabs_left;
     over.then(|| {
         format!(
-            "the saved workspaces do not fit: {} workspaces with {tabs_adding} tabs would \
-             join {workspaces_now} with {tabs_now} tabs, over the limit of {MAX_WORKSPACES} \
-             workspaces and {MAX_TABS} tabs; remove some from the old list and start again",
+            "the saved workspaces do not fit: {} workspaces with {tabs_adding} tabs would              join {named} with {tabs_named} tabs, over the {workspaces_left} workspaces and              {tabs_left} tabs left beside the open tabs; they stay where they are",
             sets.len(),
         )
     })

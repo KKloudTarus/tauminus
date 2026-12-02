@@ -194,10 +194,13 @@ impl StateStore for MemoryStateStore {
                 return Err(StateError::Missing("workspace"));
             }
             full(&s.tabs, &tab.id, MAX_TABS, "tabs")?;
-            // A selection names a tab of its project; a tab that moves to
-            // another project, or out of one, is no longer selected in it.
-            s.selections.retain(|(_, project), selected| {
-                *selected != tab.id || tab.project_id.as_deref() == Some(project.as_str())
+            // A selection names a tab of its project in its workspace; a tab
+            // that moves to another project or workspace, or out of a
+            // project, is no longer selected where it was.
+            s.selections.retain(|(workspace, project), selected| {
+                *selected != tab.id
+                    || (tab.project_id.as_deref() == Some(project.as_str())
+                        && tab.workspace_id == *workspace)
             });
             s.tabs.insert(tab.id.clone(), tab);
             Ok(())
@@ -288,6 +291,12 @@ impl StateStore for MemoryStateStore {
     ) -> BoxFuture<'_, Result<(), StateError>> {
         self.run(|s| {
             check_import(&sets, &marker)?;
+            if s.settings.contains_key(&marker.0) {
+                return Err(StateError::Invalid {
+                    what: "import marker",
+                    why: "an import already ran",
+                });
+            }
             if sets
                 .iter()
                 .any(|set| s.workspaces.contains_key(&set.workspace.id))

@@ -126,6 +126,7 @@ describe("AppShell workspaces", () => {
       load: () => Promise.reject(new Error("state.db unavailable")),
       save: () => Promise.reject(new Error("state.db unavailable")),
       importLegacy: () => Promise.reject(new Error("state.db unavailable")),
+      onClose: () => Promise.reject(new Error("state.db unavailable")),
     });
     expect(app.workspace.focusedSpec()).toBeUndefined();
     expect(app.workspace.getSnapshot().tabs).toHaveLength(1);
@@ -157,6 +158,19 @@ describe("AppShell workspaces", () => {
     });
     expect(store.saves).toBe(saves);
     expect(store.saved).toEqual(kept);
+  });
+
+  it("hands its last change to the backend before the window closes", async () => {
+    const store = fakeWorkspace();
+    const app = shell();
+    await app.restoreWorkspace(store);
+    await settle();
+    // Changed, then closed in the same turn: the close waits for the save.
+    app.workspace.newTab();
+    app.workspace.split("row");
+    await store.close();
+    expect(store.saved?.tabs).toHaveLength(2);
+    expect(store.saved?.tabs[1]?.tree.kind).toBe("split");
   });
 
   it("does not save the tabs it closes when it goes away", async () => {

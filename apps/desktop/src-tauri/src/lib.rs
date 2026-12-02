@@ -103,6 +103,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         workspaces::workspace_load,
         workspaces::workspace_save,
         workspaces::workspace_import_legacy,
+        workspaces::workspace_on_close,
+        workspaces::workspace_closed,
         triggers::trigger_defaults_save,
         triggers::trigger_pattern_check,
         triggers::trigger_prepare,
@@ -305,6 +307,7 @@ fn manage_workspaces<R: tauri::Runtime>(app: &tauri::App<R>) {
         )),
         Err(why) => workspaces::WorkspacesState::Unavailable(why),
     });
+    app.manage(workspaces::CloseGate::default());
 }
 
 /// The projects, in `projects.json`. They need the saved hosts to tell a
@@ -665,14 +668,31 @@ pub fn run() -> anyhow::Result<()> {
                 let handle = app.handle().clone();
                 let this = window.clone();
                 window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { .. } = event
-                        && let workspaces::WorkspacesState::Ready(workspaces) =
-                            &*handle.state::<workspaces::WorkspacesState>()
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                        && let Some(asked) = handle.state::<workspaces::CloseGate>().begin()
                     {
-                        // Write the change still waiting for its turn.
-                        if let Err(error) = tauri::async_runtime::block_on(workspaces.flush()) {
-                            tracing::warn!(%error, "the workspace could not be saved");
-                        }
+                        // The view may still be sending its last change: ask
+                        // it to finish, write what is pending, then close.
+                        api.prevent_close();
+                        let handle = handle.clone();
+                        let window = this.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if asked {
+                                handle
+                                    .state::<workspaces::CloseGate>()
+                                    .answered(workspaces::CLOSE_WAIT)
+                                    .await;
+                            }
+                            if let workspaces::WorkspacesState::Ready(workspaces) =
+                                &*handle.state::<workspaces::WorkspacesState>()
+                                && let Err(error) = workspaces.flush().await
+                            {
+                                tracing::warn!(%error, "the workspace could not be saved");
+                            }
+                            if let Err(error) = window.destroy() {
+                                tracing::warn!(%error, "the window could not be closed");
+                            }
+                        });
                     }
                     if let tauri::WindowEvent::Focused(focused) = event {
                         handle.state::<notices::Notices>().set_focused(*focused);

@@ -119,12 +119,14 @@ export function templateOf(
 
 /**
  * Saves at most once per task: a burst of changes in one turn of the event
- * loop sends one copy, the last. The backend spaces the writes.
+ * loop sends one copy, the last. Copies go one after another, so the
+ * backend never takes an older one after a newer; it spaces the writes.
  */
 export class WorkspaceSaver {
   readonly #client: WorkspacesClient;
   readonly #current: () => WorkspaceSpec;
   #queued = false;
+  #sending: Promise<void> = Promise.resolve();
 
   constructor(client: WorkspacesClient, current: () => WorkspaceSpec) {
     this.#client = client;
@@ -135,11 +137,24 @@ export class WorkspaceSaver {
     if (this.#queued) return;
     this.#queued = true;
     queueMicrotask(() => {
-      this.#queued = false;
-      this.#client.save(this.#current()).catch((error: unknown) => {
+      if (this.#queued) this.#send();
+    });
+  }
+
+  /** Sends what is queued now and resolves once the backend has every copy. */
+  async drain(): Promise<void> {
+    if (this.#queued) this.#send();
+    await this.#sending;
+  }
+
+  #send(): void {
+    this.#queued = false;
+    const workspace = this.#current();
+    this.#sending = this.#sending
+      .then(() => this.#client.save(workspace))
+      .catch((error: unknown) => {
         console.warn("could not save the workspace", error);
       });
-    });
   }
 }
 

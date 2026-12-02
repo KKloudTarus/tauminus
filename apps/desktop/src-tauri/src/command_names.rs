@@ -46,6 +46,8 @@ const COMMANDS: &[&str] = &[
     "workspace_load",
     "workspace_save",
     "workspace_import_legacy",
+    "workspace_on_close",
+    "workspace_closed",
     "trigger_defaults_save",
     "trigger_pattern_check",
     "trigger_prepare",

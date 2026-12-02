@@ -265,9 +265,11 @@ pub trait StateStore: Send + Sync + 'static {
         &self,
         workspace_id: String,
     ) -> BoxFuture<'_, Result<Vec<ProjectSelectionRecord>, StateError>>;
-    /// Adds new workspaces and sets one device setting (an import's marker)
-    /// in a single transaction. All or nothing. Each workspace id and tab id
-    /// must be new, and the bounds hold for the store as a whole afterwards.
+    /// Adds new workspaces and one device setting (an import's marker) in a
+    /// single transaction. All or nothing. The marker must not exist yet: it
+    /// is checked in the same transaction, so of two overlapping imports
+    /// only one commits. Each workspace id and tab id must be new, and the
+    /// bounds hold for the store as a whole afterwards.
     fn import_workspaces(
         &self,
         sets: Vec<WorkspaceSet>,

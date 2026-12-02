@@ -264,9 +264,10 @@ async fn a_burst_of_changes_writes_at_most_twice_a_second() {
         f64::from(u32::try_from(writes).unwrap()) <= 2.0 * seconds.ceil(),
         "{writes} writes in {seconds} s"
     );
-    // The last change is the one stored.
-    let loaded = rig.workspaces.load().await.unwrap();
-    assert_eq!(loaded.doc.tabs[0].title, "change 99");
+    // The writer stored the last change by itself: read the store, since
+    // load() would write what is pending first.
+    let stored = rig.state.tabs(CURRENT_WORKSPACE.into()).await.unwrap();
+    assert_eq!(stored[0].title, "change 99");
 }
 
 #[tokio::test(start_paused = true)]
@@ -535,6 +536,48 @@ async fn a_legacy_payload_over_the_bounds_imports_nothing() {
     assert_eq!(report.imported.len(), 0);
     assert_eq!(rig.state.workspaces().await.unwrap().len(), 0);
     assert_eq!(rig.state.setting(LEGACY_MARKER.into()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn an_import_leaves_room_for_the_open_tabs() {
+    let one = || vec![LegacyTree::Pane(LegacyPane::Local)];
+    let payload = |n: usize| LegacyPayload {
+        workspaces: (0..n).map(|i| legacy(&format!("W{i}"), one())).collect(),
+        skipped: vec![],
+    };
+    // Fifty would fill the store before the open tabs are first written.
+    let full = rig().await;
+    let report = full
+        .workspaces
+        .import_legacy("raw-50", Ok(payload(MAX_WORKSPACES)))
+        .await
+        .unwrap();
+    assert!(!report.delete_key);
+    assert!(report.kept.as_deref().unwrap().contains("do not fit"));
+
+    // Forty-nine fit, whether the open tabs were written first or after.
+    for current_first in [true, false] {
+        let rig = rig().await;
+        let current = WorkspaceDoc {
+            tabs: (0..MAX_PANES)
+                .map(|i| tab(&format!("t{i}"), None, local()))
+                .collect(),
+            ..WorkspaceDoc::default()
+        };
+        if current_first {
+            rig.workspaces.save(current.clone()).unwrap();
+            rig.workspaces.flush().await.unwrap();
+        }
+        let report = rig
+            .workspaces
+            .import_legacy("raw-49", Ok(payload(MAX_WORKSPACES - 1)))
+            .await
+            .unwrap();
+        assert!(report.delete_key, "{report:?}");
+        rig.workspaces.save(current).unwrap();
+        rig.workspaces.flush().await.unwrap();
+        assert_eq!(rig.state.workspaces().await.unwrap().len(), MAX_WORKSPACES);
+    }
 }
 
 #[tokio::test]

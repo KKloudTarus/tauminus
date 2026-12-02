@@ -150,6 +150,13 @@ export const commands = {
 	 *  webview's old saved-workspaces key. Delete the key only when `deleteKey` is true.
 	 */
 	workspaceImportLegacy: (raw: string) => typedError<LegacyImportView, CommandError>(__TAURI_INVOKE("workspace_import_legacy", { raw })),
+	/**
+	 *  Asks to be told when the window is about to close, so the view can
+	 *  send its last change first. It answers with `workspace_closed`.
+	 */
+	workspaceOnClose: (onClose: Channel<null>) => __TAURI_INVOKE<void>("workspace_on_close", { onClose }),
+	/**  The view sent its last change: write it now, and let the window close. */
+	workspaceClosed: () => typedError<null, CommandError>(__TAURI_INVOKE("workspace_closed")),
 	/**  The sets every session gets, in precedence order. */
 	triggerDefaultsSave: (ids: string[]) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_defaults_save", { ids })),
 	/**

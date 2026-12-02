@@ -43,6 +43,8 @@
     "allow-workspace-load",
     "allow-workspace-save",
     "allow-workspace-import-legacy",
+    "allow-workspace-on-close",
+    "allow-workspace-closed",
     "allow-trigger-defaults-save",
     "allow-trigger-pattern-check",
     "allow-trigger-prepare",
