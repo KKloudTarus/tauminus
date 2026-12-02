@@ -1062,3 +1062,65 @@ async fn a_repeated_legacy_key_is_refused() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn no_device_key_is_listed_while_the_barrier_fails() {
+    let r = rig_with(Registry::builtin()).await;
+    r.state.fail_make_durable(true);
+    let entries = all_legacy();
+    let report = r.book.import_legacy(&entries).await.unwrap();
+    // The theme is a shared value, already synced to disk by the file write.
+    assert_eq!(report.delete, ["tauminus.theme"]);
+    let mut kept: Vec<_> = report.kept.iter().map(|k| k.key.as_str()).collect();
+    kept.sort_unstable();
+    assert_eq!(
+        kept,
+        [
+            "tauminus.keymap",
+            "tauminus.sidebar",
+            "tauminus.updates.auto",
+            "tauminus.updates.last",
+            "tauminus.vault.idleMinutes",
+        ]
+    );
+    assert!(report.kept[0].why.contains("durable"));
+    // The marker holds the digests now, but a replay does not trust it
+    // without the barrier either.
+    let again = r.book.import_legacy(&entries).await.unwrap();
+    assert_eq!(again.delete, ["tauminus.theme"]);
+    assert_eq!(again.kept.len(), 5);
+    // Once the barrier works, every key is listed.
+    r.state.fail_make_durable(false);
+    let done = r.book.import_legacy(&entries).await.unwrap();
+    assert_eq!(done.delete.len(), 6);
+    assert_eq!(done.kept.len(), 0);
+}
+
+#[tokio::test]
+async fn the_barrier_runs_after_the_device_rows_and_the_marker() {
+    let r = rig_with(Registry::builtin()).await;
+    r.book.import_legacy(&all_legacy()).await.unwrap();
+    let at = r.state.settings_at_barrier().expect("the barrier ran");
+    assert_eq!(at.get("vault.idleMinutes").map(String::as_str), Some("30"));
+    assert_eq!(
+        at.get("layout.sidebarOpen").map(String::as_str),
+        Some("false")
+    );
+    let marker = at
+        .get("_import.legacy")
+        .expect("the marker was written first");
+    assert!(marker.contains("tauminus.vault.idleMinutes"));
+}
+
+#[tokio::test]
+async fn a_shared_only_import_needs_no_barrier() {
+    let r = rig_with(Registry::builtin()).await;
+    r.state.fail_make_durable(true);
+    let report = r
+        .book
+        .import_legacy(&[legacy("tauminus.theme", "dark")])
+        .await
+        .unwrap();
+    assert_eq!(report.delete, ["tauminus.theme"]);
+    assert!(r.state.settings_at_barrier().is_none());
+}

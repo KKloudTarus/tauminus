@@ -4,6 +4,7 @@
 import {
   LEGACY_KEYS,
   type LegacyReportView,
+  SessionCommandError,
   type SettingValue,
   type SettingView,
   type SettingsClient,
@@ -13,6 +14,13 @@ import {
 
 /** How long the shell waits for the settings store at start before it renders with defaults. */
 export const SETTINGS_WAIT_MS = 3000;
+
+/** Waits between re-reads after a write that was still pending when it answered; about 5 s in all. */
+export const SETTLE_BACKOFF_MS: readonly number[] = [200, 400, 800, 1600, 2000];
+
+function sameView(a: SettingView, b: SettingView): boolean {
+  return a.source === b.source && JSON.stringify(a.value) === JSON.stringify(b.value);
+}
 
 /** What the old code stored under a legacy key for `value`. */
 function encode(value: SettingValue): string {
@@ -169,6 +177,27 @@ export class SettingsStorage implements Storage {
     for (const key of this.#views.keys()) this.removeItem(key);
   }
 
+  /** Re-reads with a growing wait until the key's value changes or the waits run out. */
+  async #settle(key: string, mine: number, id: string): Promise<void> {
+    // The waits are sequential on purpose: each follows the last answer.
+    /* oxlint-disable no-await-in-loop */
+    for (const wait of SETTLE_BACKOFF_MS) {
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      if (this.#latest.get(key) !== mine) return;
+      try {
+        const stored = (await this.#client.list()).find((v) => v.id === id);
+        const shown = this.#views.get(key);
+        if (stored && shown && this.#latest.get(key) === mine && !sameView(stored, shown)) {
+          this.#views.set(key, stored);
+          return;
+        }
+      } catch (error) {
+        console.warn(`could not re-read ${id}`, error);
+      }
+    }
+    /* oxlint-enable no-await-in-loop */
+  }
+
   #change(key: string, next: SettingView, send: () => Promise<unknown>): void {
     this.#counter += 1;
     const mine = this.#counter;
@@ -185,6 +214,11 @@ export class SettingsStorage implements Storage {
           if (stored && this.#latest.get(key) === mine) this.#views.set(key, stored);
         })
         .catch((e: unknown) => console.warn(`could not re-read ${next.id}`, e));
+      // A write the backend still had pending (Busy) may commit later, while
+      // reads keep answering with the old value: read again as it settles.
+      if (error instanceof SessionCommandError && error.code === "busy") {
+        void this.#settle(key, mine, next.id);
+      }
     });
   }
 }

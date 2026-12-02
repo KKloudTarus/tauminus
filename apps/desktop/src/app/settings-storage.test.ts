@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { fakeSettings } from "@/ipc/fake-settings.ts";
+import { SessionCommandError } from "@/ipc/index.ts";
 import type { SettingsClient } from "@/ipc/settings.ts";
 
 import {
@@ -302,6 +303,63 @@ async function kinds(id: string) {
   const list = await fakeSettings().list();
   return list.find((v) => v.id === id)?.kind;
 }
+
+describe("a write the backend still had pending", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("is shown once it lands, after the first re-read still saw the old value", async () => {
+    vi.useFakeTimers();
+    const real = fakeSettings();
+    const client: SettingsClient = {
+      ...real,
+      // Answers Busy now; the change commits 300 ms later.
+      set: (id, value) => {
+        setTimeout(() => void real.set(id, value), 300);
+        return Promise.reject(
+          new SessionCommandError({ code: "busy", message: "the change may still apply" }),
+        );
+      },
+    };
+    const storage = new SettingsStorage(memory(), client, await client.list());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    storage.setItem("tauminus.theme", "dark");
+    expect(storage.getItem("tauminus.theme")).toBe("dark");
+    // The first re-read comes back with the previous value.
+    await vi.advanceTimersByTimeAsync(50);
+    expect(storage.getItem("tauminus.theme")).toBeNull();
+    // The write lands at 300 ms; the poll at 600 ms (200 + 400) sees it.
+    await vi.advanceTimersByTimeAsync(600);
+    expect(storage.getItem("tauminus.theme")).toBe("dark");
+    warn.mockRestore();
+  });
+
+  it("stops polling when a newer write supersedes it", async () => {
+    vi.useFakeTimers();
+    const real = fakeSettings();
+    let calls = 0;
+    const client: SettingsClient = {
+      ...real,
+      set: (id, value) => {
+        calls += 1;
+        if (calls === 1) {
+          return Promise.reject(new SessionCommandError({ code: "busy", message: "pending" }));
+        }
+        return real.set(id, value);
+      },
+    };
+    const list = vi.spyOn(client, "list");
+    const storage = new SettingsStorage(memory(), client, await client.list());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    storage.setItem("tauminus.theme", "dark");
+    await vi.advanceTimersByTimeAsync(10);
+    storage.setItem("tauminus.theme", "light");
+    const before = list.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(list.mock.calls.length).toBe(before);
+    expect(storage.getItem("tauminus.theme")).toBe("light");
+    warn.mockRestore();
+  });
+});
 
 describe("legacy reading rules", () => {
   // The same table is in the domain crate (`legacy_reading_rules_are_pinned`);

@@ -570,7 +570,9 @@ impl Core {
     /// never overwritten, so a value the user set in the new Settings
     /// survives a repeated import. Commit order is the shared file, the
     /// device rows, a read-back of both, then the marker, so a stop before it repeats the
-    /// whole import harmlessly. `delete` lists a key only after the
+    /// whole import harmlessly. A device value and the marker are then made
+    /// durable (`StateStore::make_durable`); when that fails no device key is
+    /// listed. `delete` lists a key only after the
     /// stores were read back and hold its value, or when the marker already
     /// holds the digest of exactly this text. A key whose text differs from
     /// the marker's digest was changed after the import: it is kept and
@@ -646,6 +648,31 @@ impl Core {
                         why: "the import record did not read back".to_owned(),
                     });
                 }
+            }
+        }
+        // The device rows and the marker must survive a power loss before the
+        // webview deletes its copy; the shared file is synced on every write.
+        // Keys replayed from the marker need the barrier too: an earlier run
+        // may have written the marker and then failed here.
+        let device_keys: Vec<String> = report
+            .delete
+            .iter()
+            .filter(|k| {
+                legacy_setting(k)
+                    .and_then(|id| self.registry.get(id))
+                    .is_some_and(|d| d.device)
+            })
+            .cloned()
+            .collect();
+        if !device_keys.is_empty()
+            && let Err(error) = state.make_durable().await
+        {
+            report.delete.retain(|k| !device_keys.contains(k));
+            for key in device_keys {
+                report.kept.push(LegacyKept {
+                    key,
+                    why: format!("could not be made durable on this device: {error}"),
+                });
             }
         }
         self.write_inner().doc = stored;
@@ -867,7 +894,9 @@ impl SettingsBook {
     /// never overwritten, so a value the user set in the new Settings
     /// survives a repeated import. Commit order is the shared file, the
     /// device rows, a read-back of both, then the marker, so a stop before it repeats the
-    /// whole import harmlessly. `delete` lists a key only after the
+    /// whole import harmlessly. A device value and the marker are then made
+    /// durable (`StateStore::make_durable`); when that fails no device key is
+    /// listed. `delete` lists a key only after the
     /// stores were read back and hold its value, or when the marker already
     /// holds the digest of exactly this text. A key whose text differs from
     /// the marker's digest was changed after the import: it is kept and
