@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The text a pane tree is kept as in `state.db`, and the reader for the
-//! workspaces the webview kept under `tauminus.workspaces` (ADR 0042).
+//! workspaces the webview kept in its own storage (ADR 0042).
 //!
 //! A tree is `{"version":1,"tree":…}`. A node is `{"pane":…}` or
 //! `{"split":{"direction","sizes","children"}}`; a pane is tagged by
@@ -277,7 +277,7 @@ fn serial(
     Ok(port)
 }
 
-/// Reads the text the webview kept under `tauminus.workspaces`: a list of
+/// Reads the text the webview kept its saved workspaces in: a list of
 /// `{id, name, tabs}`, each tab a template of `{kind: "pane", spec}` and
 /// `{kind: "split", direction, sizes, children}`.
 ///

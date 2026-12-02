@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The current workspace in `state.db`, and the one-time import of the
-//! workspaces the webview kept under `tauminus.workspaces` (ADR 0042).
+//! workspaces the webview kept in its own storage (ADR 0042).
 //!
 //! The view sends the whole workspace on every change. [`Workspaces::save`]
 //! checks it at once and keeps only the newest copy; a writer task stores
@@ -46,7 +46,7 @@ use crate::state::{
 pub const CURRENT_WORKSPACE: &str = "current";
 /// The shortest time between two writes of the current workspace.
 pub const SAVE_DELAY: Duration = Duration::from_millis(500);
-/// The `state.db` row that records the import of `tauminus.workspaces`. It
+/// The `state.db` row that records the import of the webview's old key. It
 /// is not a setting; the settings book skips ids it does not know.
 pub const LEGACY_MARKER: &str = "_import.workspaces";
 /// What a pane opened over a typed-in SSH connection is called once it is a

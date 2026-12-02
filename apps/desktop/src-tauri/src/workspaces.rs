@@ -3,8 +3,8 @@
 
 //! The current workspace over IPC (ADR 0042). The view sends the whole
 //! workspace on each change and the backend writes it at most twice a
-//! second; it loads it once at start. The old saved workspaces under
-//! `tauminus.workspaces` are imported once, and the view deletes the key
+//! second; it loads it once at start. The saved workspaces the webview
+//! kept in its own storage are imported once, and the view deletes its key
 //! only when the import says so.
 
 use serde::{Deserialize, Serialize};
@@ -411,7 +411,7 @@ pub(crate) async fn workspace_save(
 }
 
 /// Imports the old saved workspaces, `raw` being the exact text of the
-/// `tauminus.workspaces` key. Delete the key only when `deleteKey` is true.
+/// webview's old saved-workspaces key. Delete the key only when `deleteKey` is true.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn workspace_import_legacy(
