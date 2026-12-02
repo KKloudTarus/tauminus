@@ -1115,6 +1115,7 @@ export type SessionExit = {
  */
 export type SessionHandle = number;
 
+/**  What a setting accepts. */
 export type SettingKindSpec = { type: "bool" } | { type: "int"; min: number; max: number } | { type: "choice"; options: string[] } | { type: "text"; max: number };
 
 export type SettingSourceSpec = "default" | "app" | "host" | "device";
@@ -1123,7 +1124,7 @@ export type SettingSourceSpec = "default" | "app" | "host" | "device";
  *  A value on the wire. Whole numbers travel as JavaScript numbers, so they
  *  stay within 2^53.
  */
-export type SettingValueSpec = { bool: boolean } | { int: number } | { text: string };
+export type SettingValueSpec = ({ bool: boolean }) & { int?: never; text?: never } | ({ int: number }) & { bool?: never; text?: never } | ({ text: string }) & { bool?: never; int?: never };
 
 /**
  *  One setting as Settings shows it: its definition, its value in the

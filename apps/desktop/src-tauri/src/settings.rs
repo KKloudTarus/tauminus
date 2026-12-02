@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use specta::datatype::DataType;
 use tauminus_app::settings::{LegacyEntry, SettingEntry, SettingsBook, SettingsBookError};
 use tauminus_app::state::{QuarantineNotice, StateStore};
 use tauminus_domain::HostId;
@@ -35,12 +36,12 @@ pub(crate) enum Settings {
 /// why it did not, and the quarantine notice that a finished quarantine
 /// leaves for the window to show (ADR 0042). Settings use the store; the
 /// notice waits for the code that shows it.
+#[allow(
+    dead_code,
+    reason = "read by the workspace restore that shares the store and shows the notice"
+)]
 pub(crate) struct StateDb {
     pub(crate) store: Result<Arc<dyn StateStore>, String>,
-    #[allow(
-        dead_code,
-        reason = "read by the workspace restore that shows the notice"
-    )]
     pub(crate) notice: Option<QuarantineNotice>,
 }
 
@@ -72,13 +73,27 @@ impl From<SettingsBookError> for CommandError {
     }
 }
 
+/// A whole number on the wire: up to 2^53, so a JavaScript number holds it
+/// exactly. It is an `f64` in Rust, which specta would type `number | null`
+/// (NaN and infinity have no JSON form); the checks in `from_spec` rule them
+/// out, so the generated type is a plain `number`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Whole(f64);
+
+impl Type for Whole {
+    fn definition(_: &mut specta::Types) -> DataType {
+        DataType::Reference(specta_typescript::define("number"))
+    }
+}
+
 /// A value on the wire. Whole numbers travel as JavaScript numbers, so they
 /// stay within 2^53.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum SettingValueSpec {
     Bool(bool),
-    Int(f64),
+    Int(Whole),
     Text(String),
 }
 
@@ -87,9 +102,9 @@ pub(crate) enum SettingValueSpec {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum SettingKindSpec {
     Bool,
-    Int { min: f64, max: f64 },
+    Int { min: Whole, max: Whole },
     Choice { options: Vec<String> },
-    Text { max: f64 },
+    Text { max: Whole },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Type)]
@@ -176,8 +191,8 @@ fn invalid(error: impl std::fmt::Display) -> CommandError {
     clippy::cast_precision_loss,
     reason = "bounded to 2^53 by the registry"
 )]
-fn number(n: i64) -> f64 {
-    n as f64
+fn number(n: i64) -> Whole {
+    Whole(n as f64)
 }
 
 fn to_spec(value: &Value) -> SettingValueSpec {
@@ -197,7 +212,7 @@ fn from_spec(spec: SettingValueSpec) -> Result<Value, CommandError> {
     Ok(match spec {
         SettingValueSpec::Bool(b) => Value::Bool(b),
         SettingValueSpec::Text(t) => Value::Text(t),
-        SettingValueSpec::Int(n) => {
+        SettingValueSpec::Int(Whole(n)) => {
             if !n.is_finite() || n.fract().abs() > 0.0 || n.abs() > MAX_SAFE {
                 return Err(invalid("a whole number is expected"));
             }
