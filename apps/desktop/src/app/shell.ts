@@ -1092,17 +1092,20 @@ export class AppShell {
    * change. A pane of a saved host opens as the host is saved now; one
    * whose host is gone, or that cannot be opened again, shows why and
    * opens nothing, never a local shell in its place. With nothing kept, or
-   * the backend out of reach, one local tab opens. With `restore` false
+   * the backend out of reach, one local tab opens. When the kept tabs did
+   * not all come back (the load failed, a tab did not read, or tabs did not
+   * fit), nothing is saved, so the store keeps them. With `restore` false
    * (the person chose a new terminal at launch), only that tab opens.
    */
   async restoreWorkspace(client: WorkspacesClient, restore = true): Promise<void> {
     // An empty list while it loads would read every saved host as deleted.
     if (this.hosts.getSnapshot().status === "loading") await this.hosts.load();
     let loaded: LoadedWorkspaceView | undefined;
+    let failed: string | undefined;
     try {
       if (restore) loaded = await client.load();
     } catch (error) {
-      this.hosts.notify(`The open tabs could not be restored: ${messageOf(error)}`);
+      failed = messageOf(error);
     }
     const ready = this.hosts.getSnapshot().status === "ready";
     const hosts = this.hosts.getSnapshot().view.hosts;
@@ -1162,8 +1165,21 @@ export class AppShell {
         : []),
       ...(skipped > 0 ? [`${skipped} tabs did not fit under the pane limit`] : []),
     ];
-    if (notes.length > 0) this.hosts.notify(`Restored tabs: ${notes.join("; ")}`);
     this.#stopSaving?.();
+    this.#stopSaving = undefined;
+    // What did not come back is still in the store. Saving now would replace
+    // it, so this window keeps its changes to itself.
+    if (failed !== undefined || (loaded?.unreadableTabs.length ?? 0) > 0 || skipped > 0) {
+      const why =
+        failed === undefined
+          ? `Restored tabs: ${notes.join("; ")}`
+          : `The open tabs could not be restored: ${failed}`;
+      this.hosts.notify(
+        `${why}. Tabs in this window are not saved, so the kept ones stay as they are`,
+      );
+      return;
+    }
+    if (notes.length > 0) this.hosts.notify(`Restored tabs: ${notes.join("; ")}`);
     const saver = new WorkspaceSaver(client, () =>
       workspaceSpecOf(
         this.workspace.getSnapshot(),

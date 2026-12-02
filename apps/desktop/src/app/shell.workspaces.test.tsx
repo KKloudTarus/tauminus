@@ -9,6 +9,7 @@ import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeSync } from "@/ipc/fake-sync.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
+import type { WorkspacesClient } from "@/ipc/index.ts";
 
 import { AppShell } from "./shell.ts";
 
@@ -129,6 +130,33 @@ describe("AppShell workspaces", () => {
     expect(app.workspace.focusedSpec()).toBeUndefined();
     expect(app.workspace.getSnapshot().tabs).toHaveLength(1);
     expect(app.hosts.getSnapshot().notice).toMatch(/could not be restored/u);
+  });
+
+  it("saves nothing after a restore that left kept tabs behind", async () => {
+    const store = fakeWorkspace();
+    const first = shell();
+    await first.restoreWorkspace(store);
+    first.workspace.newTab();
+    await settle();
+    const kept = structuredClone(store.saved);
+    const saves = store.saves;
+
+    // The store refuses what it holds, or a tab does not read back.
+    const restoreWith = async (client: WorkspacesClient) => {
+      const fresh = shell();
+      await fresh.restoreWorkspace(client);
+      expect(fresh.workspace.getSnapshot().tabs.length).toBeGreaterThan(0);
+      fresh.workspace.newTab();
+      await settle();
+      expect(fresh.hosts.getSnapshot().notice).toMatch(/not saved/u);
+    };
+    await restoreWith({ ...store, load: () => Promise.reject(new Error("panes: at most 64")) });
+    await restoreWith({
+      ...store,
+      load: async () => ({ ...(await store.load()), unreadableTabs: [kept!.tabs[0]!.id] }),
+    });
+    expect(store.saves).toBe(saves);
+    expect(store.saved).toEqual(kept);
   });
 
   it("does not save the tabs it closes when it goes away", async () => {

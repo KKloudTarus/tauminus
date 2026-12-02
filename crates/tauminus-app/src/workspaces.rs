@@ -382,7 +382,16 @@ impl Workspaces {
         let state = &self.inner.state;
         let digest = digest(raw);
         if let Some(marker) = state.setting(LEGACY_MARKER.to_owned()).await? {
-            return Ok(imported_before(&marker, &digest));
+            let mut report = imported_before(&marker, &digest);
+            // The import may have committed without reaching the disk: the
+            // key goes only once a barrier says it is there.
+            if report.delete_key
+                && let Err(error) = state.make_durable().await
+            {
+                report.delete_key = false;
+                report.kept = Some(format!("the import could not be made durable: {error}"));
+            }
+            return Ok(report);
         }
         let payload = match payload {
             Ok(payload) => payload,

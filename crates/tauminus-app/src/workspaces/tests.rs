@@ -482,6 +482,17 @@ async fn an_import_interrupted_before_the_key_went_is_safe_to_run_again() {
     assert!(first.kept.is_some());
     assert_eq!(named(&rig).await.len(), 3);
 
+    // A second start with the barrier still failing keeps the key too: the
+    // committed import may not be on disk yet.
+    let still = rig
+        .workspaces
+        .import_legacy("raw-1", Ok(three_workspaces()))
+        .await
+        .unwrap();
+    assert!(!still.delete_key);
+    assert!(still.kept.as_deref().unwrap().contains("durable"));
+    assert_eq!(named(&rig).await.len(), 3);
+
     // The next start reads the same key again: nothing is added and the key
     // may go now.
     rig.state.fail_make_durable(false);
