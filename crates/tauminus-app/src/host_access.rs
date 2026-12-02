@@ -17,6 +17,19 @@
 //! still fail here while a terminal to it is open, because the prompt is
 //! declined and the terminal's connection is not shared.
 //!
+//! Channel opens are the one thing a deadline cannot cancel. Cutting the
+//! SSH library's open half way can leave a channel the server confirms late
+//! without a handle, holding one of the connection's session slots for as
+//! long as the connection lives (and Files or Forwards may hold it for
+//! days). So an open runs in a task that owns it to the end, and the slot is
+//! an owned permit held until the channel is closed. Opening and running
+//! are separate steps ([`ControlChannel`]): a channel that arrives after
+//! the caller left is closed without any command sent. A dead peer can hold
+//! at most [`OPENS_PER_HOST`] such tasks, and the next open fails at once
+//! with `Unreachable`. The other choice, a connection of its own that the
+//! deadline closes, was not taken: it would cost a login (and a prompt) per
+//! project call.
+//!
 //! Every call is bounded as a whole. One deadline covers the login, the
 //! discovery of the host's OS, the channel open and the command, so a stalled
 //! step cannot hold the caller: a folder check gives up after 15 s with
@@ -33,19 +46,17 @@ use tauminus_domain::{HostId, HostPath, HostRef, OsFamily, UserName};
 use crate::connections::{Connections, Login};
 use crate::hosts::HostBook;
 use crate::ports::{
-    Answer, BoxFuture, ConnectError, EntryKind, ExecError, ExecOutput, ExecRequest, FolderProblem,
-    HostExec, HostFolders, Prompt, Prompter, SftpError, SftpPort, SshConnection, TerminalEvent,
-    TerminalStream,
+    Answer, BoxFuture, ConnectError, ControlChannel, EntryKind, ExecError, ExecOutput, ExecRequest,
+    FolderProblem, HostExec, HostFolders, Prompt, Prompter, SftpError, SftpPort, SshConnection,
+    TerminalEvent, TerminalStream,
 };
 use crate::vault::Vault;
 use tokio::sync::{Semaphore, oneshot};
 
 /// Channel opens that may be outstanding on one host at once. An open that
-/// the caller gave up on keeps its slot until it ends.
+/// the caller gave up on keeps its slot until the server answers and the
+/// channel is closed. A further open fails at once instead of waiting.
 const OPENS_PER_HOST: usize = 4;
-/// The longest an open task lives. A peer that never answers a channel open
-/// would otherwise hold its slot for good.
-const OPEN_CEILING: Duration = Duration::from_secs(60);
 /// How long a folder check may take in all.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -235,35 +246,59 @@ fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// Opens a channel in a task of its own, which owns the result. The caller
-/// may stop waiting (a deadline drops its future), but the open is never
-/// cancelled half way, so a channel the server confirms late is not lost
-/// inside the SSH library with its session slot taken: the task receives it,
-/// finds the caller gone and hands it to `discard`, which closes it. The
-/// slot is an owned permit held until the task ends, so outstanding opens
-/// stay bounded, and [`OPEN_CEILING`] ends a peer that never answers.
-async fn open_owned<T: Send + 'static>(
+/// Why an open did not give a channel.
+enum OpenFailure {
+    /// [`OPENS_PER_HOST`] opens are outstanding already.
+    Busy,
+    Failed(String),
+}
+
+impl OpenFailure {
+    fn text(self) -> String {
+        match self {
+            Self::Busy => "too many channel opens are waiting on this host".to_owned(),
+            Self::Failed(why) => why,
+        }
+    }
+}
+
+/// Runs `open` in a task of its own, which owns the result. The caller may
+/// stop waiting, but the open is never dropped, so nothing is lost inside
+/// the SSH library. `deliver` runs in the task once the open has answered,
+/// and gets `wanted`: whether the caller still waits. The slot is an owned
+/// permit, held until `deliver` returns.
+async fn open_owned<A, T, Fut>(
     slots: &Arc<Semaphore>,
-    open: impl Future<Output = Result<T, ConnectError>> + Send + 'static,
+    open: Fut,
+    deliver: impl FnOnce(A, bool) -> BoxFuture<'static, Result<T, ConnectError>> + Send + 'static,
     discard: fn(T),
-) -> Result<T, String> {
+) -> Result<T, OpenFailure>
+where
+    A: Send + 'static,
+    T: Send + 'static,
+    Fut: Future<Output = Result<A, ConnectError>> + Send + 'static,
+{
     let permit = Arc::clone(slots)
-        .acquire_owned()
-        .await
-        .map_err(|e| e.to_string())?;
-    let (tx, rx) = oneshot::channel();
+        .try_acquire_owned()
+        .map_err(|_| OpenFailure::Busy)?;
+    let (tx, rx) = oneshot::channel::<Result<T, String>>();
     tokio::spawn(async move {
-        let _permit = permit;
-        let result = match tokio::time::timeout(OPEN_CEILING, open).await {
-            Ok(opened) => opened.map_err(|e| e.to_string()),
-            Err(_) => Err("the channel did not open".to_owned()),
+        let result = match open.await {
+            // The caller is checked at the last moment: a channel that
+            // arrives after it left gets no command.
+            Ok(opened) => deliver(opened, !tx.is_closed())
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
         };
         if let Err(Ok(late)) = tx.send(result) {
             discard(late);
         }
+        drop(permit);
     });
     rx.await
-        .map_err(|_| "the open ended without an answer".to_owned())?
+        .map_err(|_| OpenFailure::Failed("the open ended without an answer".to_owned()))?
+        .map_err(OpenFailure::Failed)
 }
 
 async fn open_sftp(
@@ -271,7 +306,14 @@ async fn open_sftp(
     connection: &Arc<dyn SshConnection>,
 ) -> Result<Arc<dyn SftpPort>, String> {
     let conn = Arc::clone(connection);
-    open_owned(slots, async move { conn.open_sftp().await }, drop).await
+    open_owned(
+        slots,
+        async move { conn.open_sftp().await },
+        |sftp, _| Box::pin(async move { Ok(sftp) }),
+        drop,
+    )
+    .await
+    .map_err(OpenFailure::text)
 }
 
 /// Runs `command` on a channel with no PTY and collects its output to the
@@ -285,14 +327,28 @@ async fn run_command(
 ) -> Result<ExecOutput, ExecError> {
     let conn = Arc::clone(connection);
     let command = command.to_owned();
-    // A stream that arrives after the caller gave up is ended at once.
+    // Open the channel, then run the command only if the caller still
+    // waits; a channel that arrives late is closed with nothing sent.
     let mut stream = open_owned(
         slots,
-        async move { conn.open_control(&command).await },
+        async move { conn.open_session().await },
+        move |channel: Box<dyn ControlChannel>, wanted| {
+            Box::pin(async move {
+                if wanted {
+                    channel.exec(command).await
+                } else {
+                    channel.close().await;
+                    Err(ConnectError::Cancelled)
+                }
+            })
+        },
         |late: TerminalStream| late.terminator.kill(),
     )
     .await
-    .map_err(ExecError::Spawn)?;
+    .map_err(|e| match e {
+        OpenFailure::Busy => ExecError::Unreachable(e.text()),
+        OpenFailure::Failed(why) => ExecError::Spawn(why),
+    })?;
     let mut bytes = Vec::new();
     let read = async {
         while let Some(event) = stream.events.recv().await {

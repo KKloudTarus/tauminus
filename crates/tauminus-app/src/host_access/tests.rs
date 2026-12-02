@@ -10,9 +10,9 @@ use tokio::sync::{mpsc, watch};
 
 use crate::fakes::login;
 use crate::ports::{
-    ConnectError, Download, ForwardHandle, HostStore, ProjectStore, RemoteEntry, SftpPort,
-    SshConnector, StoreError, TerminalInput, TerminalStream, Terminator, TransferProgress,
-    TunnelError, Upload,
+    ConnectError, ControlChannel, Download, ForwardHandle, HostStore, ProjectStore, RemoteEntry,
+    SftpPort, SshConnector, StoreError, TerminalInput, TerminalStream, Terminator,
+    TransferProgress, TunnelError, Upload,
 };
 use crate::projects::Projects;
 
@@ -112,10 +112,16 @@ enum Reply {
     Out(&'static str, u32),
     Lost,
     Hang,
-    /// The channel never opens.
-    StallOpen,
-    /// The channel opens after this long, whoever still waits.
-    LateOpen(Duration),
+}
+
+/// How a channel open goes.
+#[derive(Clone, Copy)]
+enum OpenMode {
+    Normal,
+    /// The server never confirms.
+    Stall,
+    /// The server confirms after this long, whoever still waits.
+    Late(Duration),
 }
 
 struct Killer(Arc<AtomicUsize>);
@@ -129,9 +135,78 @@ impl Terminator for Killer {
 #[derive(Default)]
 struct FakeConn {
     sftp: Arc<FakeSftp>,
-    commands: StdMutex<Vec<String>>,
-    replies: StdMutex<Vec<(&'static str, Reply)>>,
+    /// Commands sent on a channel (not merely opened).
+    commands: Arc<StdMutex<Vec<String>>>,
+    replies: Arc<StdMutex<Vec<(&'static str, Reply)>>>,
     kills: Arc<AtomicUsize>,
+    /// Channels opened and then closed without a command.
+    closed_channels: Arc<AtomicUsize>,
+    /// Session opens begun.
+    sessions: Arc<AtomicUsize>,
+    /// This many opens go normally before `mode` applies.
+    normal_opens: AtomicUsize,
+    mode: StdMutex<Option<OpenMode>>,
+}
+
+impl FakeConn {
+    fn set_mode(&self, mode: OpenMode) {
+        *self.mode.lock().unwrap() = Some(mode);
+    }
+}
+
+struct FakeChannel {
+    commands: Arc<StdMutex<Vec<String>>>,
+    replies: Arc<StdMutex<Vec<(&'static str, Reply)>>>,
+    kills: Arc<AtomicUsize>,
+    closed_channels: Arc<AtomicUsize>,
+}
+
+impl ControlChannel for FakeChannel {
+    fn exec(
+        self: Box<Self>,
+        command: String,
+    ) -> BoxFuture<'static, Result<TerminalStream, ConnectError>> {
+        self.commands.lock().unwrap().push(command.clone());
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(word, _)| command.contains(word))
+            .map(|(_, r)| r.clone());
+        Box::pin(async move {
+            let (events_tx, events) = mpsc::channel(8);
+            let (input, _unused) = mpsc::channel::<TerminalInput>(1);
+            match reply {
+                None => return Err(ConnectError::Cancelled),
+                Some(Reply::Out(text, code)) => {
+                    events_tx
+                        .send(TerminalEvent::Output(text.as_bytes().to_vec()))
+                        .await
+                        .unwrap();
+                    events_tx
+                        .send(TerminalEvent::Exited { code: Some(code) })
+                        .await
+                        .unwrap();
+                }
+                Some(Reply::Lost) => events_tx.send(TerminalEvent::Lost).await.unwrap(),
+                Some(Reply::Hang) => {
+                    // Keep the sender alive so the stream never ends.
+                    std::mem::forget(events_tx);
+                }
+            }
+            Ok(TerminalStream {
+                input,
+                events,
+                terminator: Box::new(Killer(self.kills)),
+            })
+        })
+    }
+
+    fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
+        self.closed_channels.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    }
 }
 
 impl SshConnection for FakeConn {
@@ -150,49 +225,35 @@ impl SshConnection for FakeConn {
     }
     fn open_control<'a>(
         &'a self,
-        command: &'a str,
+        _command: &'a str,
     ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
-        self.commands.lock().unwrap().push(command.to_owned());
-        let reply = self
-            .replies
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(word, _)| command.contains(word))
-            .map(|(_, r)| r.clone());
-        let kills = Arc::clone(&self.kills);
+        // The adapter opens and runs in two steps.
+        Box::pin(async { Err(ConnectError::Cancelled) })
+    }
+    fn open_session(&self) -> BoxFuture<'_, Result<Box<dyn ControlChannel>, ConnectError>> {
+        self.sessions.fetch_add(1, Ordering::SeqCst);
+        let mode = if self
+            .normal_opens
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            OpenMode::Normal
+        } else {
+            self.mode.lock().unwrap().unwrap_or(OpenMode::Normal)
+        };
+        let channel = FakeChannel {
+            commands: Arc::clone(&self.commands),
+            replies: Arc::clone(&self.replies),
+            kills: Arc::clone(&self.kills),
+            closed_channels: Arc::clone(&self.closed_channels),
+        };
         Box::pin(async move {
-            if matches!(reply, Some(Reply::StallOpen)) {
-                std::future::pending::<()>().await;
+            match mode {
+                OpenMode::Normal => {}
+                OpenMode::Stall => std::future::pending::<()>().await,
+                OpenMode::Late(after) => tokio::time::sleep(after).await,
             }
-            if let Some(Reply::LateOpen(after)) = reply {
-                tokio::time::sleep(after).await;
-            }
-            let (events_tx, events) = mpsc::channel(8);
-            let (input, _unused) = mpsc::channel::<TerminalInput>(1);
-            match reply {
-                None => return Err(ConnectError::Cancelled),
-                Some(Reply::Out(text, code)) => {
-                    events_tx
-                        .send(TerminalEvent::Output(text.as_bytes().to_vec()))
-                        .await
-                        .unwrap();
-                    events_tx
-                        .send(TerminalEvent::Exited { code: Some(code) })
-                        .await
-                        .unwrap();
-                }
-                Some(Reply::Lost) => events_tx.send(TerminalEvent::Lost).await.unwrap(),
-                Some(Reply::Hang | Reply::StallOpen | Reply::LateOpen(_)) => {
-                    // Keep the sender alive so the stream never ends.
-                    std::mem::forget(events_tx);
-                }
-            }
-            Ok(TerminalStream {
-                input,
-                events,
-                terminator: Box::new(Killer(kills)),
-            })
+            Ok(Box::new(channel) as Box<dyn ControlChannel>)
         })
     }
     fn open_sftp(&self) -> BoxFuture<'_, Result<Arc<dyn SftpPort>, ConnectError>> {
@@ -689,7 +750,7 @@ async fn stalled_os_discovery_ends_at_the_deadline() {
 #[tokio::test(start_paused = true)]
 async fn a_channel_that_never_opens_ends_at_the_deadline() {
     let r = rig();
-    r.reply("hangopen", Reply::StallOpen);
+    r.conn.set_mode(OpenMode::Stall);
     let request = ExecRequest::new(vec!["hangopen".into()]).limited(10, Duration::from_secs(3));
     let started = tokio::time::Instant::now();
     assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
@@ -700,7 +761,7 @@ async fn a_channel_that_never_opens_ends_at_the_deadline() {
     );
     // A folder check whose enter-check channel never opens ends too.
     r.dir("/srv/api");
-    r.reply("cd --", Reply::StallOpen);
+    r.conn.set_mode(OpenMode::Stall);
     assert_eq!(
         r.hosts
             .probe(&r.web, &path(OsFamily::Posix, "/srv/api"))
@@ -715,8 +776,9 @@ async fn an_add_whose_git_never_answers_still_ends_saved_with_no_git() {
     r.dir("/srv/api");
     // The folder check passes; both git calls then stall at the channel.
     r.reply("cd --", Reply::Out("/srv/api\n", 0));
-    r.reply("rev-parse", Reply::StallOpen);
-    r.reply("symbolic-ref", Reply::StallOpen);
+    // The cd check's channel opens; the two git channels never do.
+    r.conn.normal_opens.store(1, Ordering::SeqCst);
+    r.conn.set_mode(OpenMode::Stall);
     let book = Arc::new(
         HostBook::open(Arc::new(MemoryHosts::default()))
             .await
@@ -753,43 +815,64 @@ async fn an_add_whose_git_never_answers_still_ends_saved_with_no_git() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_channel_confirmed_after_the_deadline_is_closed_and_its_slot_freed() {
+async fn a_channel_confirmed_after_the_ceiling_is_closed_without_a_command() {
     let r = rig();
-    r.reply("late", Reply::LateOpen(Duration::from_secs(10)));
+    r.reply("late", Reply::Out("x", 0));
+    r.conn.set_mode(OpenMode::Late(Duration::from_secs(90)));
     let request = ExecRequest::new(vec!["late".into()]).limited(10, Duration::from_secs(3));
     assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
     let slots = r.hosts.slots(&HostId::parse("web").unwrap());
-    // The caller is gone, the open is still outstanding, and holds its slot.
-    assert_eq!(r.conn.kills.load(Ordering::SeqCst), 0);
+    // The caller is gone and the open is outstanding, holding its slot.
     assert_eq!(slots.available_permits(), OPENS_PER_HOST - 1);
-    tokio::time::sleep(Duration::from_secs(8)).await;
-    // The channel arrived at 10 s: it was ended, and the slot came back.
-    assert_eq!(
-        r.conn.kills.load(Ordering::SeqCst),
-        1,
-        "the late channel was closed"
+    // Well past a minute: the open is not dropped and the slot not recycled.
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert_eq!(slots.available_permits(), OPENS_PER_HOST - 1);
+    assert_eq!(r.conn.closed_channels.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    // The channel arrived at 90 s: closed, no command ever sent, slot freed.
+    assert_eq!(r.conn.closed_channels.load(Ordering::SeqCst), 1);
+    assert!(
+        r.conn.commands.lock().unwrap().is_empty(),
+        "no command was dispatched"
     );
+    assert_eq!(r.conn.kills.load(Ordering::SeqCst), 0);
     assert_eq!(slots.available_permits(), OPENS_PER_HOST);
 }
 
 #[tokio::test(start_paused = true)]
-async fn outstanding_opens_are_capped_per_host_and_a_dead_peer_lets_go() {
+async fn a_channel_that_arrives_while_the_caller_waits_gets_its_command() {
     let r = rig();
-    r.reply("dead", Reply::StallOpen);
+    r.reply("soon", Reply::Out("ok\n", 0));
+    r.conn.set_mode(OpenMode::Late(Duration::from_secs(1)));
+    let request = ExecRequest::new(vec!["soon".into()]).limited(10, Duration::from_secs(3));
+    let out = r.hosts.run(&r.web, request).await.unwrap();
+    assert_eq!(out.stdout, b"ok\n");
+    assert_eq!(r.conn.commands.lock().unwrap().len(), 1);
+    assert_eq!(r.conn.closed_channels.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_peer_cannot_grow_the_open_tasks_past_the_cap() {
+    let r = rig();
+    r.conn.set_mode(OpenMode::Stall);
     let slots = r.hosts.slots(&HostId::parse("web").unwrap());
     for _ in 0..OPENS_PER_HOST {
         let request = ExecRequest::new(vec!["dead".into()]).limited(10, Duration::from_secs(1));
         assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
     }
     assert_eq!(slots.available_permits(), 0);
-    let opened = r.conn.commands.lock().unwrap().len();
-    // A fifth waits for a slot inside its own deadline and opens nothing.
+    assert_eq!(r.conn.sessions.load(Ordering::SeqCst), OPENS_PER_HOST);
+    // A fifth fails at once: no waiting, no new open.
+    let started = tokio::time::Instant::now();
     let request = ExecRequest::new(vec!["dead".into()]).limited(10, Duration::from_secs(1));
-    assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
-    assert_eq!(r.conn.commands.lock().unwrap().len(), opened);
-    // The open ceiling ends the stuck tasks and frees the slots.
-    tokio::time::sleep(OPEN_CEILING + Duration::from_secs(1)).await;
-    assert_eq!(slots.available_permits(), OPENS_PER_HOST);
+    let out = r.hosts.run(&r.web, request).await;
+    assert!(matches!(out, Err(ExecError::Unreachable(m)) if m.contains("too many")));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(r.conn.sessions.load(Ordering::SeqCst), OPENS_PER_HOST);
+    // Minutes later the tasks are still the same four: nothing recycles them.
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(slots.available_permits(), 0);
+    assert_eq!(r.conn.sessions.load(Ordering::SeqCst), OPENS_PER_HOST);
     // Another host has slots of its own.
     assert_eq!(
         r.hosts

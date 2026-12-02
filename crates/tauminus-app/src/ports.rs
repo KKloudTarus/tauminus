@@ -368,6 +368,19 @@ pub enum TunnelError {
     Closed,
 }
 
+/// A session channel the server confirmed, with no command sent yet.
+pub trait ControlChannel: Send + 'static {
+    /// Sends `command` and returns the stream, as
+    /// [`SshConnection::open_control`] does.
+    fn exec(
+        self: Box<Self>,
+        command: String,
+    ) -> BoxFuture<'static, Result<TerminalStream, ConnectError>>;
+
+    /// Ends the channel without running anything.
+    fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
+}
+
 /// One login to a host, shared by the shell, SFTP, and forwards that use
 /// it. It closes when the last of them drops it.
 pub trait SshConnection: Send + Sync + 'static {
@@ -390,6 +403,15 @@ pub trait SshConnection: Send + Sync + 'static {
         &'a self,
         command: &'a str,
     ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>>;
+
+    /// Opens a session channel and runs nothing on it. The caller then
+    /// chooses [`ControlChannel::exec`] or [`ControlChannel::close`]: the
+    /// split lets a caller that gave up while the server was confirming the
+    /// channel end it without a command ever starting. A connection that
+    /// cannot split the two answers [`ConnectError::Cancelled`].
+    fn open_session(&self) -> BoxFuture<'_, Result<Box<dyn ControlChannel>, ConnectError>> {
+        Box::pin(async { Err(ConnectError::Cancelled) })
+    }
 
     /// Starts the SFTP subsystem on a channel of its own.
     fn open_sftp(&self) -> BoxFuture<'_, Result<Arc<dyn SftpPort>, ConnectError>>;
