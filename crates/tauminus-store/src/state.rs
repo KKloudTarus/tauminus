@@ -1087,8 +1087,8 @@ impl StateStore for SqliteStateStore {
                 if !exists(tx, "SELECT 1 FROM tabs WHERE id = ?1", &tab.id)? {
                     room(tx, "tabs", MAX_TABS, "tabs")?;
                 }
-                // A tab that moves to another project, or out of one, is no
-                // longer selected in it.
+                // A tab that moves to another project or workspace, or out
+                // of a project, is no longer selected where it was.
                 db(tx.execute(
                     "DELETE FROM project_selections
                      WHERE tab_id = ?1 AND (project_id IS NOT ?2 OR workspace_id IS NOT ?3)",

@@ -474,7 +474,7 @@ impl Workspaces {
                 ..LegacyReport::default()
             });
         }
-        let marker = format!("1	{id}	{}	{digest}", now_ms());
+        let marker = format!("1\t{id}\t{}\t{digest}", now_ms());
         self.commit_import(sets, marker, &digest, report).await
     }
 
@@ -555,7 +555,9 @@ fn over_bounds(named: usize, tabs_named: usize, sets: &[WorkspaceSet]) -> Option
     let over = named + sets.len() > workspaces_left || tabs_named + tabs_adding > tabs_left;
     over.then(|| {
         format!(
-            "the saved workspaces do not fit: {} workspaces with {tabs_adding} tabs would              join {named} with {tabs_named} tabs, over the {workspaces_left} workspaces and              {tabs_left} tabs left beside the open tabs; they stay where they are",
+            "the saved workspaces do not fit: {} workspaces with {tabs_adding} tabs would \
+             join {named} with {tabs_named} tabs, over the {workspaces_left} workspaces and \
+             {tabs_left} tabs left beside the open tabs; they stay where they are",
             sets.len(),
         )
     })

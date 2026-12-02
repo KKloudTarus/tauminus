@@ -532,7 +532,9 @@ async fn a_legacy_payload_over_the_bounds_imports_nothing() {
         .await
         .unwrap();
     assert!(!report.delete_key);
-    assert!(report.kept.as_deref().unwrap().contains("do not fit"));
+    let kept = report.kept.as_deref().unwrap();
+    assert!(kept.contains("do not fit"));
+    assert!(!kept.contains("  "), "{kept}");
     assert_eq!(report.imported.len(), 0);
     assert_eq!(rig.state.workspaces().await.unwrap().len(), 0);
     assert_eq!(rig.state.setting(LEGACY_MARKER.into()).await.unwrap(), None);
