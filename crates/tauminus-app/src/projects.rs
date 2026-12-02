@@ -384,18 +384,26 @@ impl Projects {
     /// included, gives `None`; a branch that cannot be read gives the root
     /// alone.
     async fn git(&self, host: &HostRef, path: &HostPath) -> Option<GitInfo> {
-        // Whatever the adapter does, the wait ends at the deadline: the
-        // project is saved already, so a git reading that does not come is
-        // the same as no repository.
-        let both = async {
-            tokio::join!(
-                self.git_line(host, path, &["rev-parse", "--show-toplevel"]),
-                self.git_line(host, path, &["symbolic-ref", "--short", "-q", "HEAD"]),
-            )
-        };
-        let (root, branch) = tokio::time::timeout(GIT_TIMEOUT, both).await.ok()?;
-        let root = parse_root(path.family(), &root?)?;
-        let branch = branch.filter(|b| b.chars().count() <= MAX_BRANCH);
+        // Whatever the adapter does, the wait ends at one deadline, and each
+        // call keeps what it got: a branch that does not come leaves the
+        // confirmed root, and a root that does not come leaves nothing to
+        // show (the branch of an unknown repository is no use).
+        let deadline = tokio::time::Instant::now() + GIT_TIMEOUT;
+        let (root, branch) = tokio::join!(
+            tokio::time::timeout_at(
+                deadline,
+                self.git_line(host, path, &["rev-parse", "--show-toplevel"])
+            ),
+            tokio::time::timeout_at(
+                deadline,
+                self.git_line(host, path, &["symbolic-ref", "--short", "-q", "HEAD"])
+            ),
+        );
+        let root = parse_root(path.family(), &root.ok()??)?;
+        let branch = branch
+            .ok()
+            .flatten()
+            .filter(|b| b.chars().count() <= MAX_BRANCH);
         let confirmed = path.within(&root);
         Some(GitInfo {
             root,

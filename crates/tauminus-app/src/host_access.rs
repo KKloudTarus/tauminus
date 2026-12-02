@@ -24,6 +24,7 @@
 //! `TimedOut`, and a family lookup after 15 s.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -32,11 +33,19 @@ use tauminus_domain::{HostId, HostPath, HostRef, OsFamily, UserName};
 use crate::connections::{Connections, Login};
 use crate::hosts::HostBook;
 use crate::ports::{
-    Answer, BoxFuture, EntryKind, ExecError, ExecOutput, ExecRequest, FolderProblem, HostExec,
-    HostFolders, Prompt, Prompter, SftpError, SshConnection, TerminalEvent,
+    Answer, BoxFuture, ConnectError, EntryKind, ExecError, ExecOutput, ExecRequest, FolderProblem,
+    HostExec, HostFolders, Prompt, Prompter, SftpError, SftpPort, SshConnection, TerminalEvent,
+    TerminalStream,
 };
 use crate::vault::Vault;
+use tokio::sync::{Semaphore, oneshot};
 
+/// Channel opens that may be outstanding on one host at once. An open that
+/// the caller gave up on keeps its slot until it ends.
+const OPENS_PER_HOST: usize = 4;
+/// The longest an open task lives. A peer that never answers a channel open
+/// would otherwise hold its slot for good.
+const OPEN_CEILING: Duration = Duration::from_secs(60);
 /// How long a folder check may take in all.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -90,6 +99,7 @@ pub struct SshHosts {
     logins: Arc<dyn LoginSource>,
     connections: Arc<Connections>,
     families: Mutex<HashMap<HostId, OsFamily>>,
+    opens: Mutex<HashMap<HostId, Arc<Semaphore>>>,
 }
 
 impl std::fmt::Debug for SshHosts {
@@ -104,6 +114,7 @@ impl SshHosts {
             logins,
             connections,
             families: Mutex::default(),
+            opens: Mutex::default(),
         }
     }
 
@@ -118,6 +129,18 @@ impl SshHosts {
             .await
             .map_err(|e| e.to_string())?;
         Ok((id.clone(), connection))
+    }
+
+    /// The open slots of one host: at most [`OPENS_PER_HOST`] opens, whoever
+    /// still waits for them.
+    fn slots(&self, id: &HostId) -> Arc<Semaphore> {
+        Arc::clone(
+            self.opens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(id.clone())
+                .or_insert_with(|| Arc::new(Semaphore::new(OPENS_PER_HOST))),
+        )
     }
 
     /// Windows when the login directory has a drive (OpenSSH for Windows
@@ -135,7 +158,7 @@ impl SshHosts {
         {
             return Ok(*family);
         }
-        let sftp = connection.open_sftp().await.map_err(|e| e.to_string())?;
+        let sftp = open_sftp(&self.slots(id), connection).await?;
         let home = sftp.canonicalize(".").await.map_err(|e| e.to_string())?;
         let family = family_of_login_dir(&home);
         self.families
@@ -147,11 +170,9 @@ impl SshHosts {
 
     async fn check(&self, host: &HostRef, path: &HostPath) -> Result<(), FolderProblem> {
         let unreachable = FolderProblem::Unreachable;
-        let (_, connection) = self.connection(host).await.map_err(unreachable)?;
-        let sftp = connection
-            .open_sftp()
-            .await
-            .map_err(|e| unreachable(e.to_string()))?;
+        let (id, connection) = self.connection(host).await.map_err(unreachable)?;
+        let slots = self.slots(&id);
+        let sftp = open_sftp(&slots, &connection).await.map_err(unreachable)?;
         let remote = sftp_path(path);
         let entry = sftp.stat(&remote).await.map_err(|e| sftp_problem(&e))?;
         if entry.kind != EntryKind::Dir {
@@ -167,7 +188,8 @@ impl SshHosts {
             // permission to enter, which only `cd` proves. A host that
             // allows no commands (an SFTP-only account) skips this.
             let command = format!("sh -c 'cd -- \"$1\" && pwd' sh {}", sh_quote(path.as_str()));
-            if let Ok(out) = run_command(&connection, &command, 4096, Duration::from_secs(10)).await
+            if let Ok(out) =
+                run_command(&slots, &connection, &command, 4096, Duration::from_secs(10)).await
                 && out.code != Some(0)
             {
                 return Err(FolderProblem::Unreadable(
@@ -213,18 +235,64 @@ fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// Opens a channel in a task of its own, which owns the result. The caller
+/// may stop waiting (a deadline drops its future), but the open is never
+/// cancelled half way, so a channel the server confirms late is not lost
+/// inside the SSH library with its session slot taken: the task receives it,
+/// finds the caller gone and hands it to `discard`, which closes it. The
+/// slot is an owned permit held until the task ends, so outstanding opens
+/// stay bounded, and [`OPEN_CEILING`] ends a peer that never answers.
+async fn open_owned<T: Send + 'static>(
+    slots: &Arc<Semaphore>,
+    open: impl Future<Output = Result<T, ConnectError>> + Send + 'static,
+    discard: fn(T),
+) -> Result<T, String> {
+    let permit = Arc::clone(slots)
+        .acquire_owned()
+        .await
+        .map_err(|e| e.to_string())?;
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let result = match tokio::time::timeout(OPEN_CEILING, open).await {
+            Ok(opened) => opened.map_err(|e| e.to_string()),
+            Err(_) => Err("the channel did not open".to_owned()),
+        };
+        if let Err(Ok(late)) = tx.send(result) {
+            discard(late);
+        }
+    });
+    rx.await
+        .map_err(|_| "the open ended without an answer".to_owned())?
+}
+
+async fn open_sftp(
+    slots: &Arc<Semaphore>,
+    connection: &Arc<dyn SshConnection>,
+) -> Result<Arc<dyn SftpPort>, String> {
+    let conn = Arc::clone(connection);
+    open_owned(slots, async move { conn.open_sftp().await }, drop).await
+}
+
 /// Runs `command` on a channel with no PTY and collects its output to the
 /// cap, ending at exit, the deadline, or the connection's loss.
 async fn run_command(
+    slots: &Arc<Semaphore>,
     connection: &Arc<dyn SshConnection>,
     command: &str,
     cap: usize,
     timeout: Duration,
 ) -> Result<ExecOutput, ExecError> {
-    let mut stream = connection
-        .open_control(command)
-        .await
-        .map_err(|e| ExecError::Spawn(e.to_string()))?;
+    let conn = Arc::clone(connection);
+    let command = command.to_owned();
+    // A stream that arrives after the caller gave up is ended at once.
+    let mut stream = open_owned(
+        slots,
+        async move { conn.open_control(&command).await },
+        |late: TerminalStream| late.terminator.kill(),
+    )
+    .await
+    .map_err(ExecError::Spawn)?;
     let mut bytes = Vec::new();
     let read = async {
         while let Some(event) = stream.events.recv().await {
@@ -306,6 +374,7 @@ impl SshHosts {
             ));
         }
         run_command(
+            &self.slots(&id),
             &connection,
             &remote_command(request),
             request.max_output,

@@ -114,6 +114,8 @@ enum Reply {
     Hang,
     /// The channel never opens.
     StallOpen,
+    /// The channel opens after this long, whoever still waits.
+    LateOpen(Duration),
 }
 
 struct Killer(Arc<AtomicUsize>);
@@ -163,6 +165,9 @@ impl SshConnection for FakeConn {
             if matches!(reply, Some(Reply::StallOpen)) {
                 std::future::pending::<()>().await;
             }
+            if let Some(Reply::LateOpen(after)) = reply {
+                tokio::time::sleep(after).await;
+            }
             let (events_tx, events) = mpsc::channel(8);
             let (input, _unused) = mpsc::channel::<TerminalInput>(1);
             match reply {
@@ -178,7 +183,7 @@ impl SshConnection for FakeConn {
                         .unwrap();
                 }
                 Some(Reply::Lost) => events_tx.send(TerminalEvent::Lost).await.unwrap(),
-                Some(Reply::Hang | Reply::StallOpen) => {
+                Some(Reply::Hang | Reply::StallOpen | Reply::LateOpen(_)) => {
                     // Keep the sender alive so the stream never ends.
                     std::mem::forget(events_tx);
                 }
@@ -745,4 +750,51 @@ async fn an_add_whose_git_never_answers_still_ends_saved_with_no_git() {
         started.elapsed()
     );
     assert_eq!(projects.list().await.len(), 1, "the project is saved");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_channel_confirmed_after_the_deadline_is_closed_and_its_slot_freed() {
+    let r = rig();
+    r.reply("late", Reply::LateOpen(Duration::from_secs(10)));
+    let request = ExecRequest::new(vec!["late".into()]).limited(10, Duration::from_secs(3));
+    assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
+    let slots = r.hosts.slots(&HostId::parse("web").unwrap());
+    // The caller is gone, the open is still outstanding, and holds its slot.
+    assert_eq!(r.conn.kills.load(Ordering::SeqCst), 0);
+    assert_eq!(slots.available_permits(), OPENS_PER_HOST - 1);
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    // The channel arrived at 10 s: it was ended, and the slot came back.
+    assert_eq!(
+        r.conn.kills.load(Ordering::SeqCst),
+        1,
+        "the late channel was closed"
+    );
+    assert_eq!(slots.available_permits(), OPENS_PER_HOST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn outstanding_opens_are_capped_per_host_and_a_dead_peer_lets_go() {
+    let r = rig();
+    r.reply("dead", Reply::StallOpen);
+    let slots = r.hosts.slots(&HostId::parse("web").unwrap());
+    for _ in 0..OPENS_PER_HOST {
+        let request = ExecRequest::new(vec!["dead".into()]).limited(10, Duration::from_secs(1));
+        assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
+    }
+    assert_eq!(slots.available_permits(), 0);
+    let opened = r.conn.commands.lock().unwrap().len();
+    // A fifth waits for a slot inside its own deadline and opens nothing.
+    let request = ExecRequest::new(vec!["dead".into()]).limited(10, Duration::from_secs(1));
+    assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
+    assert_eq!(r.conn.commands.lock().unwrap().len(), opened);
+    // The open ceiling ends the stuck tasks and frees the slots.
+    tokio::time::sleep(OPEN_CEILING + Duration::from_secs(1)).await;
+    assert_eq!(slots.available_permits(), OPENS_PER_HOST);
+    // Another host has slots of its own.
+    assert_eq!(
+        r.hosts
+            .slots(&HostId::parse("db").unwrap())
+            .available_permits(),
+        OPENS_PER_HOST
+    );
 }
