@@ -584,3 +584,68 @@ fn placement_stays_fast_at_the_limits() {
         "Windows span 50 projects"
     );
 }
+
+#[test]
+fn tilde_joins_home_with_one_separator_at_the_byte_limit() {
+    // A 4 094-byte home and `/p` make the 4 096-byte absolute spelling.
+    let home_text = format!("/{}", "h".repeat(4093));
+    assert_eq!(home_text.len(), 4094);
+    let home = HostPath::parse(OsFamily::Posix, &home_text).unwrap();
+    let host = saved("h1");
+    let project = format!("{home_text}/p");
+    let projects = list(
+        OsFamily::Posix,
+        &host,
+        &[("p", &project), ("h", &home_text)],
+    );
+    let mut s = session(&host, OsFamily::Posix, &[Some("~/p")]);
+    s.home = Some(home);
+    assert_eq!(place(&s, &projects, &nobody()), suggested("p"));
+    s.windows = vec![window(0, Some(&project))];
+    assert_eq!(place(&s, &projects, &nobody()), suggested("p"));
+    s.windows = vec![window(0, Some("~"))];
+    assert_eq!(place(&s, &projects, &nobody()), suggested("h"));
+    // A home of `/` and a drive root join without doubling too.
+    s.home = Some(HostPath::parse(OsFamily::Posix, "/").unwrap());
+    s.windows = vec![window(0, Some("~/x"))];
+    let root = list(OsFamily::Posix, &host, &[("x", "/x")]);
+    assert_eq!(place(&s, &root, &nobody()), suggested("x"));
+    let mut w = session(&host, OsFamily::Windows, &[Some("~/x")]);
+    w.home = Some(HostPath::parse(OsFamily::Windows, r"C:\").unwrap());
+    let root = list(OsFamily::Windows, &host, &[("x", r"C:\x")]);
+    assert_eq!(place(&w, &root, &nobody()), suggested("x"));
+}
+
+#[test]
+fn nested_roots_are_tried_deepest_first() {
+    // 512 nested roots, 50 windows in the deepest: each window tries one
+    // root, so the work is counted, not timed.
+    let host = saved("h1");
+    let paths: Vec<String> = (1..=512).map(|d| "/a".repeat(d)).collect();
+    let named: Vec<String> = (0..512).map(|i| format!("p{i}")).collect();
+    let pairs: Vec<(&str, &str)> = named
+        .iter()
+        .zip(&paths)
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let projects = list(OsFamily::Posix, &host, &pairs);
+    let roots = by_depth(projects.on_host(&host).collect());
+    assert_eq!(roots.len(), 512);
+    assert!(
+        roots
+            .windows(2)
+            .all(|w| w[0].path.depth() > w[1].path.depth())
+    );
+    let deep = format!("{}/x", "/a".repeat(512));
+    let path = HostPath::parse(OsFamily::Posix, &deep).unwrap();
+    let (hit, tried) = deepest(&roots, &path);
+    assert_eq!((hit.unwrap().id.as_str(), tried), ("p511", 1));
+    // A path in no root tries them all once, and is Outside.
+    let (miss, tried) = deepest(&roots, &HostPath::parse(OsFamily::Posix, "/z").unwrap());
+    assert_eq!((miss.is_none(), tried), (true, 512));
+
+    let dirs: Vec<&str> = vec![deep.as_str(); 50];
+    let refs: Vec<Option<&str>> = dirs.iter().map(|d| Some(*d)).collect();
+    let s = session(&host, OsFamily::Posix, &refs);
+    assert_eq!(place(&s, &projects, &nobody()), suggested("p511"));
+}

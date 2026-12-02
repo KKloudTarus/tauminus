@@ -109,14 +109,16 @@ fn resolve(
         }
         _ => None,
     };
-    let parsed = match rest {
-        Some(rest) => {
-            let Some(home) = home else {
-                return Err(UnassignedReason::HomeUnknown { window });
-            };
-            HostPath::parse(os, &format!("{}{}{rest}", home.as_str(), sep(os)))
-        }
-        None => HostPath::parse(os, text),
+    let parsed = match (rest, home) {
+        (Some(_), None) => return Err(UnassignedReason::HomeUnknown { window }),
+        (Some(""), Some(home)) => Ok(home.clone()),
+        // `rest` starts with a separator, so the home loses its own trailing
+        // one: exactly one separator joins them.
+        (Some(rest), Some(home)) => HostPath::parse(
+            os,
+            &format!("{}{rest}", home.as_str().trim_end_matches(sep(os))),
+        ),
+        (None, _) => HostPath::parse(os, text),
     };
     parsed.map_err(|error| UnassignedReason::BadDirectory { window, error })
 }
@@ -128,19 +130,26 @@ fn sep(os: OsFamily) -> char {
     }
 }
 
-/// The deepest of `roots` that contains `path`. Roots with one folder (two
-/// devices added it) tie, and the lower id wins so the answer is stable.
-fn deepest<'a>(roots: &[&'a Project], path: &HostPath) -> Option<&'a Project> {
-    roots
-        .iter()
-        .copied()
-        .filter(|p| path.within(&p.path))
-        .max_by(|a, b| {
-            a.path
-                .depth()
-                .cmp(&b.path.depth())
-                .then_with(|| b.id.cmp(&a.id))
-        })
+/// The host's roots, deepest first and by id among equals (two devices may
+/// have added one folder, and the lower id wins so the answer is stable).
+/// Each depth is computed once. O(P log P + P x D).
+fn by_depth(roots: Vec<&Project>) -> Vec<&Project> {
+    let mut keyed: Vec<(usize, &Project)> =
+        roots.into_iter().map(|p| (p.path.depth(), p)).collect();
+    keyed.sort_by(|(da, a), (db, b)| db.cmp(da).then_with(|| a.id.cmp(&b.id)));
+    keyed.into_iter().map(|(_, p)| p).collect()
+}
+
+/// The first of `roots` (in [`by_depth`] order) that contains `path`, with
+/// how many roots were tried. Every root that contains a path is one of its
+/// ancestors, so the first hit is the deepest.
+fn deepest<'a>(roots: &[&'a Project], path: &HostPath) -> (Option<&'a Project>, usize) {
+    for (i, p) in roots.iter().enumerate() {
+        if path.within(&p.path) {
+            return (Some(p), i + 1);
+        }
+    }
+    (None, roots.len())
 }
 
 /// Places `session`.
@@ -150,10 +159,10 @@ fn deepest<'a>(roots: &[&'a Project], path: &HostPath) -> Option<&'a Project> {
 /// project that is gone or on another host is ignored, and the session is
 /// matched as if it had none.
 ///
-/// Complexity: O(n) to pick the host's projects out of the list, then
-/// O(W x P x D) for W windows, P projects on the host and D path depth.
-/// With 512 projects per host and 50 windows that is about 25 600 path
-/// comparisons, under 1 ms. No trie is needed at this size.
+/// Complexity: O(n) to pick the host's projects out of the list, O(P log P)
+/// to order them by depth once, then O(W x P x D) worst case for W windows,
+/// P projects on the host and D path depth. A window inside nested roots
+/// stops at its first hit. No trie is needed at this size.
 #[must_use]
 pub fn place(
     session: &DiscoveredSession,
@@ -177,7 +186,7 @@ pub fn place(
     if session.windows.is_empty() {
         return unassigned(UnassignedReason::NoWindows);
     }
-    let roots: Vec<&Project> = projects.on_host(&session.key.host).collect();
+    let roots = by_depth(projects.on_host(&session.key.host).collect());
     let mut found: Vec<&ProjectId> = Vec::new();
     for w in &session.windows {
         let Some(dir) = w.start_dir.as_deref().filter(|d| !d.is_empty()) else {
@@ -187,7 +196,7 @@ pub fn place(
             Ok(path) => path,
             Err(reason) => return unassigned(reason),
         };
-        match deepest(&roots, &path) {
+        match deepest(&roots, &path).0 {
             Some(p) => {
                 if !found.contains(&&p.id) {
                     found.push(&p.id);
