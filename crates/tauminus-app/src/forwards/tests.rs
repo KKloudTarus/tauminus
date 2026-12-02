@@ -1305,3 +1305,27 @@ async fn the_owner_lookup_is_asked_about_the_address_that_failed() {
         [("127.0.0.1".parse::<std::net::IpAddr>().unwrap(), 8080)]
     );
 }
+
+#[tokio::test]
+async fn a_failed_restart_of_a_port_zero_rule_keeps_its_listener() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    let any = local_on("web", BindAddress::Loopback, 0);
+    let assigned = go(&rig, &db, &any).await.unwrap();
+    // Another ephemeral port can coexist with the assigned one, so the new
+    // listener goes first and a failure leaves the old one running.
+    *rig.connector.fault_once.lock().unwrap() = Some(Fault::Permission);
+    let error = apply(&rig, &db, &any).await.unwrap_err();
+    assert!(matches!(error, StartError::BindPermission(_)), "{error}");
+    let shown = state(&rig, "web");
+    assert_eq!((shown.phase, shown.port), (Phase::Active, Some(assigned)));
+    assert!(matches!(shown.failure, Some(Failure::BindPermission(_))));
+    assert_eq!(first_connection(&rig).live_forwards(), 1);
+    // Restarted for real, it gets another port and the old one goes.
+    let next = apply(&rig, &db, &any).await.unwrap();
+    assert_ne!(next, assigned);
+    assert_eq!(first_connection(&rig).live_forwards(), 1);
+    // Asking for the assigned port itself still collides, so it goes first.
+    let same = local_on("web", BindAddress::Loopback, next);
+    assert_eq!(apply(&rig, &db, &same).await.unwrap(), next);
+}

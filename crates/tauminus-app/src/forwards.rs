@@ -1045,8 +1045,8 @@ impl Forwards {
 /// then has to let go first. The old endpoint is what its listener really
 /// holds (`port` is the assigned one for a rule saved with port 0). A
 /// remote rule listens on the server and the others on this machine, so
-/// they never collide with each other. An identical configured bind
-/// always does. O(1).
+/// they never collide with each other. A requested port 0 takes a free
+/// port, so it collides with nothing. O(1).
 fn collides(old: &Forward, port: u16, new: &Forward) -> bool {
     let server = |f: &Forward| f.kind() == ForwardKind::Remote;
     if server(old) != server(new) {
@@ -1056,7 +1056,7 @@ fn collides(old: &Forward, port: u16, new: &Forward) -> bool {
         address: old.bind().address,
         port,
     };
-    old.bind() == new.bind() || held.overlaps(new.bind())
+    held.overlaps(new.bind())
 }
 
 /// A fixed destination waits for its first probe; a proxy has none.
