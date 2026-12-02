@@ -143,6 +143,8 @@ struct FakeExec {
     calls: StdMutex<Vec<(HostRef, ExecRequest)>>,
     /// Keyed by the git subcommand (the argument after `-C <path>`).
     answers: StdMutex<BTreeMap<String, Result<ExecOutput, ExecError>>>,
+    /// Every call waits forever, as a stalled adapter would.
+    hang: AtomicBool,
     active: AtomicUsize,
     /// Most calls in flight at once.
     max_overlap: AtomicUsize,
@@ -198,6 +200,9 @@ impl HostExec for FakeExec {
             .cloned()
             .unwrap_or_else(|| Err(ExecError::Spawn("git: not found".into())));
         Box::pin(async move {
+            if self.hang.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_overlap.fetch_max(now, Ordering::SeqCst);
             tokio::task::yield_now().await;
@@ -973,5 +978,21 @@ async fn the_two_git_calls_run_together() {
     assert!(
         r.exec.max_overlap.load(Ordering::Relaxed) >= 2,
         "one waits for the other"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn git_that_never_answers_ends_the_add_saved_with_no_git() {
+    let r = rig().await;
+    r.exec.hang.store(true, Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    let added = add(&r, &r.web, "/srv/api").await.unwrap();
+    assert_eq!(added.git, None);
+    assert_eq!(started.elapsed(), GIT_TIMEOUT);
+    assert_eq!(r.projects.list().await.len(), 2);
+    assert_eq!(
+        r.store.saves.load(Ordering::Relaxed),
+        1,
+        "saved before git was asked"
     );
 }

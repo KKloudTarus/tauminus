@@ -28,6 +28,7 @@ struct FakeSftp {
     lists: StdMutex<BTreeMap<String, &'static str>>,
     stat_calls: StdMutex<Vec<String>>,
     canonicalized: AtomicUsize,
+    stall_canonicalize: std::sync::atomic::AtomicBool,
 }
 
 fn entry(kind: EntryKind) -> RemoteEntry {
@@ -64,7 +65,13 @@ impl SftpPort for FakeSftp {
     fn canonicalize<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<String, SftpError>> {
         self.canonicalized.fetch_add(1, Ordering::SeqCst);
         let home = self.home.lock().unwrap().clone();
-        Box::pin(async move { Ok(home) })
+        let stall = self.stall_canonicalize.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if stall {
+                std::future::pending::<()>().await;
+            }
+            Ok(home)
+        })
     }
     fn mkdir<'a>(&'a self, _p: &'a str) -> BoxFuture<'a, Result<(), SftpError>> {
         Box::pin(async { Err(SftpError::Closed) })
@@ -105,6 +112,8 @@ enum Reply {
     Out(&'static str, u32),
     Lost,
     Hang,
+    /// The channel never opens.
+    StallOpen,
 }
 
 struct Killer(Arc<AtomicUsize>);
@@ -151,6 +160,9 @@ impl SshConnection for FakeConn {
             .map(|(_, r)| r.clone());
         let kills = Arc::clone(&self.kills);
         Box::pin(async move {
+            if matches!(reply, Some(Reply::StallOpen)) {
+                std::future::pending::<()>().await;
+            }
             let (events_tx, events) = mpsc::channel(8);
             let (input, _unused) = mpsc::channel::<TerminalInput>(1);
             match reply {
@@ -166,7 +178,7 @@ impl SshConnection for FakeConn {
                         .unwrap();
                 }
                 Some(Reply::Lost) => events_tx.send(TerminalEvent::Lost).await.unwrap(),
-                Some(Reply::Hang) => {
+                Some(Reply::Hang | Reply::StallOpen) => {
                     // Keep the sender alive so the stream never ends.
                     std::mem::forget(events_tx);
                 }
@@ -220,13 +232,18 @@ impl SshConnector for FakeSsh {
 
 struct FixedLogins {
     missing: bool,
+    stall: std::sync::atomic::AtomicBool,
 }
 
 impl LoginSource for FixedLogins {
     fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, String>> {
         let missing = self.missing;
+        let stall = self.stall.load(Ordering::SeqCst);
         let id = host.to_string();
         Box::pin(async move {
+            if stall {
+                std::future::pending::<()>().await;
+            }
             if missing {
                 return Err(format!("no saved host {id}"));
             }
@@ -236,6 +253,7 @@ impl LoginSource for FixedLogins {
 }
 
 struct Rig {
+    logins: Arc<FixedLogins>,
     conn: Arc<FakeConn>,
     connector: Arc<FakeSsh>,
     hosts: SshHosts,
@@ -252,8 +270,13 @@ fn rig_with(missing: bool) -> Rig {
     let connections = Arc::new(Connections::new(
         Arc::clone(&connector) as Arc<dyn SshConnector>
     ));
+    let logins = Arc::new(FixedLogins {
+        missing,
+        stall: std::sync::atomic::AtomicBool::default(),
+    });
     Rig {
-        hosts: SshHosts::new(Arc::new(FixedLogins { missing }), connections),
+        hosts: SshHosts::new(Arc::clone(&logins) as Arc<dyn LoginSource>, connections),
+        logins,
         conn,
         connector,
         web: HostRef::Saved(HostId::parse("web").unwrap()),
@@ -625,4 +648,101 @@ async fn a_project_is_added_on_a_saved_host_end_to_end() {
     assert_eq!(err.field(), Some("path"));
     assert_eq!(projects.list().await.len(), 1);
     assert_eq!(r.connector.logins.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_login_ends_every_call_at_its_deadline() {
+    let r = rig();
+    r.logins.stall.store(true, Ordering::SeqCst);
+    let request = ExecRequest::new(vec!["true".into()]).limited(10, Duration::from_secs(3));
+    assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
+    let p = path(OsFamily::Posix, "/srv/api");
+    assert_eq!(
+        r.hosts.probe(&r.web, &p).await,
+        Err(FolderProblem::Unreachable("did not answer".into()))
+    );
+    assert_eq!(
+        r.hosts.family(&r.web).await,
+        Err(FolderProblem::Unreachable("did not answer".into()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_os_discovery_ends_at_the_deadline() {
+    let r = rig();
+    r.conn.sftp.stall_canonicalize.store(true, Ordering::SeqCst);
+    let request = ExecRequest::new(vec!["true".into()]).limited(10, Duration::from_secs(3));
+    let started = tokio::time::Instant::now();
+    assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    assert_eq!(
+        r.hosts.family(&r.web).await,
+        Err(FolderProblem::Unreachable("did not answer".into()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_channel_that_never_opens_ends_at_the_deadline() {
+    let r = rig();
+    r.reply("hangopen", Reply::StallOpen);
+    let request = ExecRequest::new(vec!["hangopen".into()]).limited(10, Duration::from_secs(3));
+    let started = tokio::time::Instant::now();
+    assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(3),
+        "the whole request, not a part"
+    );
+    // A folder check whose enter-check channel never opens ends too.
+    r.dir("/srv/api");
+    r.reply("cd --", Reply::StallOpen);
+    assert_eq!(
+        r.hosts
+            .probe(&r.web, &path(OsFamily::Posix, "/srv/api"))
+            .await,
+        Err(FolderProblem::Unreachable("did not answer".into()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_add_whose_git_never_answers_still_ends_saved_with_no_git() {
+    let r = rig();
+    r.dir("/srv/api");
+    // The folder check passes; both git calls then stall at the channel.
+    r.reply("cd --", Reply::Out("/srv/api\n", 0));
+    r.reply("rev-parse", Reply::StallOpen);
+    r.reply("symbolic-ref", Reply::StallOpen);
+    let book = Arc::new(
+        HostBook::open(Arc::new(MemoryHosts::default()))
+            .await
+            .unwrap(),
+    );
+    let host = Host::new(
+        HostId::parse("web").unwrap(),
+        Label::parse("web").unwrap(),
+        HostName::parse("web.internal").unwrap(),
+    );
+    book.edit(|i| i.put_host(host)).await.unwrap();
+    let ssh = Arc::new(r.hosts);
+    let projects = Projects::open(
+        Arc::new(MemoryProjects::default()),
+        Arc::clone(&ssh) as Arc<dyn HostFolders>,
+        ssh as Arc<dyn HostExec>,
+        book,
+        None,
+    )
+    .await
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    let added = projects
+        .add(r.web.clone(), "/srv/api", None, ProjectOrigin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(added.git, None);
+    assert!(
+        started.elapsed() <= Duration::from_secs(11),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(projects.list().await.len(), 1, "the project is saved");
 }

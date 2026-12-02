@@ -238,22 +238,41 @@ impl HostFolders for LocalHost {
                 ));
             }
             let path = std::path::PathBuf::from(path.as_str());
-            let unreachable = || FolderProblem::Unreachable("did not answer".to_owned());
-            let work = async {
-                let _slot = self
-                    .slots
-                    .acquire()
-                    .await
-                    .map_err(|e| FolderProblem::Unreachable(e.to_string()))?;
-                tokio::task::spawn_blocking(move || probe_dir(&path))
-                    .await
-                    .map_err(|e| FolderProblem::Unreachable(e.to_string()))?
-            };
-            tokio::time::timeout(PROBE_TIMEOUT, work)
-                .await
-                .map_err(|_| unreachable())?
+            bounded_blocking(Arc::clone(&self.slots), PROBE_TIMEOUT, move || {
+                probe_dir(&path)
+            })
+            .await
         })
     }
+}
+
+/// Runs `work` on the blocking pool under one of `slots`, and gives up
+/// waiting after `wait`. The slot is an owned permit moved into the closure,
+/// so it is held until the work really ends: a filesystem call stuck on a
+/// dead mount keeps its slot and its thread, and later probes queue (and
+/// time out) instead of piling more threads onto the mount.
+async fn bounded_blocking(
+    slots: Arc<Semaphore>,
+    wait: Duration,
+    work: impl FnOnce() -> Result<(), FolderProblem> + Send + 'static,
+) -> Result<(), FolderProblem> {
+    let did_not_answer = || FolderProblem::Unreachable("did not answer".to_owned());
+    let run = async {
+        let permit = slots
+            .acquire_owned()
+            .await
+            .map_err(|e| FolderProblem::Unreachable(e.to_string()))?;
+        tokio::task::spawn_blocking(move || {
+            let result = work();
+            drop(permit);
+            result
+        })
+        .await
+        .map_err(|e| FolderProblem::Unreachable(e.to_string()))?
+    };
+    tokio::time::timeout(wait, run)
+        .await
+        .map_err(|_| did_not_answer())?
 }
 
 /// Follows symlinks, as a shell opening the folder would.
@@ -266,39 +285,17 @@ fn probe_dir(path: &std::path::Path) -> Result<(), FolderProblem> {
         return Err(FolderProblem::NotADirectory);
     }
     // Listing proves read permission. A folder can list and still refuse a
-    // shell (no search permission), so a trivial program is started in it:
-    // that is the `chdir` a terminal does.
+    // shell (no search permission), so the search bit is asked of the
+    // system. Nothing is started: a program found through `PATH` or a
+    // shell's start-up files could be one the folder itself holds.
     std::fs::read_dir(path)
         .map(drop)
         .map_err(|e| FolderProblem::Unreadable(e.to_string()))?;
-    match enter(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(
-            FolderProblem::Unreadable(format!("the folder cannot be entered: {e}")),
-        ),
-        // Any other failure is the program, not the folder: not found, say.
-        _ => Ok(()),
-    }
-}
-
-/// Starts a program that does nothing, with `path` as its working
-/// directory.
-fn enter(path: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/C", "exit"]);
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = std::process::Command::new("true");
-    command
-        .current_dir(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(drop)
+    #[cfg(unix)]
+    nix::unistd::access(path, nix::unistd::AccessFlags::X_OK)
+        .map_err(|e| FolderProblem::Unreadable(format!("the folder cannot be entered: {e}")))?;
+    // Windows has no search bit: a folder that lists can be entered.
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -617,5 +614,65 @@ mod tests {
             Err(tauminus_domain::PathError::Parent)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_program_in_the_folder_is_never_run_by_a_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tauminus-pty-hostile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("ran");
+        for name in ["true", "cmd", "sh"] {
+            let program = dir.join(name);
+            std::fs::write(
+                &program,
+                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = HostPath::parse(OsFamily::Posix, dir.to_str().unwrap()).unwrap();
+        assert_eq!(LocalHost::new().probe(&HostRef::Local, &path).await, Ok(()));
+        // The old probe started `true` with this folder as its directory, so
+        // a `PATH` entry of `.` ran the folder's own. Give a late run time.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!marker.exists(), "the probe ran a program from the folder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_blocked_probe_keeps_its_slot_until_the_work_ends() {
+        let slots = Arc::new(Semaphore::new(4));
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let hold = Arc::new(std::sync::Mutex::new(hold));
+        // Four probes stuck past their wait: each times out.
+        for _ in 0..4 {
+            let hold = Arc::clone(&hold);
+            let out = bounded_blocking(Arc::clone(&slots), Duration::from_millis(50), move || {
+                // Until released, as a read on a dead mount would be.
+                let _ = hold.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+            .await;
+            assert_eq!(
+                out,
+                Err(FolderProblem::Unreachable("did not answer".into()))
+            );
+        }
+        // Every waiter is gone, yet no slot is free: the closures still run.
+        assert_eq!(slots.available_permits(), 0);
+        let fifth =
+            bounded_blocking(Arc::clone(&slots), Duration::from_millis(50), || Ok(())).await;
+        assert_eq!(
+            fifth,
+            Err(FolderProblem::Unreachable("did not answer".into()))
+        );
+        // Release them: the slots come back once the work ends.
+        for _ in 0..4 {
+            release.send(()).unwrap();
+        }
+        let freed = tokio::time::timeout(Duration::from_secs(5), slots.acquire_many(4)).await;
+        assert!(freed.is_ok(), "the slots never came back");
     }
 }

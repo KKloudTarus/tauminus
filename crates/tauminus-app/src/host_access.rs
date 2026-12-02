@@ -10,6 +10,18 @@
 //! host key, a password) is declined, because a project command has no
 //! dialog to show it in. A host that needs one works while a session to it
 //! is open, or when its key or agent signs in without asking.
+//!
+//! Limit: a terminal opens its own connection (see `connections.rs`), and
+//! the project adapter only reuses a live one for the same login. A host
+//! that asks for an interactive password or a one-time code can therefore
+//! still fail here while a terminal to it is open, because the prompt is
+//! declined and the terminal's connection is not shared.
+//!
+//! Every call is bounded as a whole. One deadline covers the login, the
+//! discovery of the host's OS, the channel open and the command, so a stalled
+//! step cannot hold the caller: a folder check gives up after 15 s with
+//! `Unreachable("did not answer")`, a command after its own `timeout` with
+//! `TimedOut`, and a family lookup after 15 s.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -262,30 +274,44 @@ impl HostExec for SshHosts {
         request: ExecRequest,
     ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
         Box::pin(async move {
-            let (id, connection) = self
-                .connection(host)
+            // One deadline for the whole request: login, OS discovery, the
+            // channel open and the command.
+            tokio::time::timeout(request.timeout, self.run_remote(host, &request))
                 .await
-                .map_err(ExecError::Unreachable)?;
-            // The quoting is POSIX. A Windows host's shell is unknown (cmd,
-            // PowerShell, or a Unix one), so nothing is run there.
-            if self
-                .family_of(&id, &connection)
-                .await
-                .map_err(ExecError::Unreachable)?
-                == OsFamily::Windows
-            {
-                return Err(ExecError::Spawn(
-                    "commands on a Windows host are not supported yet".to_owned(),
-                ));
-            }
-            run_command(
-                &connection,
-                &remote_command(&request),
-                request.max_output,
-                request.timeout,
-            )
-            .await
+                .unwrap_or(Err(ExecError::TimedOut))
         })
+    }
+}
+
+impl SshHosts {
+    async fn run_remote(
+        &self,
+        host: &HostRef,
+        request: &ExecRequest,
+    ) -> Result<ExecOutput, ExecError> {
+        let (id, connection) = self
+            .connection(host)
+            .await
+            .map_err(ExecError::Unreachable)?;
+        // The quoting is POSIX. A Windows host's shell is unknown (cmd,
+        // PowerShell, or a Unix one), so nothing is run there.
+        if self
+            .family_of(&id, &connection)
+            .await
+            .map_err(ExecError::Unreachable)?
+            == OsFamily::Windows
+        {
+            return Err(ExecError::Spawn(
+                "commands on a Windows host are not supported yet".to_owned(),
+            ));
+        }
+        run_command(
+            &connection,
+            &remote_command(request),
+            request.max_output,
+            request.timeout,
+        )
+        .await
     }
 }
 
@@ -311,13 +337,18 @@ fn remote_command(request: &ExecRequest) -> String {
 impl HostFolders for SshHosts {
     fn family<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<OsFamily, FolderProblem>> {
         Box::pin(async move {
-            let (id, connection) = self
-                .connection(host)
+            let discover = async {
+                let (id, connection) = self
+                    .connection(host)
+                    .await
+                    .map_err(FolderProblem::Unreachable)?;
+                self.family_of(&id, &connection)
+                    .await
+                    .map_err(FolderProblem::Unreachable)
+            };
+            tokio::time::timeout(PROBE_TIMEOUT, discover)
                 .await
-                .map_err(FolderProblem::Unreachable)?;
-            self.family_of(&id, &connection)
-                .await
-                .map_err(FolderProblem::Unreachable)
+                .unwrap_or_else(|_| Err(FolderProblem::Unreachable("did not answer".to_owned())))
         })
     }
 

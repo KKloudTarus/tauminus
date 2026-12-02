@@ -80,8 +80,10 @@ pub struct GitInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddedProject {
     pub project: Project,
-    /// `None` when the folder is not in a repository or Git is not
-    /// installed. The project works either way.
+    /// `None` when the folder is not in a repository, Git is not installed,
+    /// or Git did not answer within 10 s. The project is saved before Git is
+    /// asked and works either way, so the caller sees a finished add whose
+    /// repository details are missing, never a half-added project.
     pub git: Option<GitInfo>,
 }
 
@@ -382,10 +384,16 @@ impl Projects {
     /// included, gives `None`; a branch that cannot be read gives the root
     /// alone.
     async fn git(&self, host: &HostRef, path: &HostPath) -> Option<GitInfo> {
-        let (root, branch) = tokio::join!(
-            self.git_line(host, path, &["rev-parse", "--show-toplevel"]),
-            self.git_line(host, path, &["symbolic-ref", "--short", "-q", "HEAD"]),
-        );
+        // Whatever the adapter does, the wait ends at the deadline: the
+        // project is saved already, so a git reading that does not come is
+        // the same as no repository.
+        let both = async {
+            tokio::join!(
+                self.git_line(host, path, &["rev-parse", "--show-toplevel"]),
+                self.git_line(host, path, &["symbolic-ref", "--short", "-q", "HEAD"]),
+            )
+        };
+        let (root, branch) = tokio::time::timeout(GIT_TIMEOUT, both).await.ok()?;
         let root = parse_root(path.family(), &root?)?;
         let branch = branch.filter(|b| b.chars().count() <= MAX_BRANCH);
         let confirmed = path.within(&root);
