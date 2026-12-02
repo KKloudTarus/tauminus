@@ -146,9 +146,17 @@ struct FakeConn {
     /// This many opens go normally before `mode` applies.
     normal_opens: AtomicUsize,
     mode: StdMutex<Option<OpenMode>>,
+    /// Queueing a command on a new channel never finishes.
+    dispatch_pending: std::sync::atomic::AtomicBool,
+    /// False once the connection has ended: the pool logs in again.
+    ended: std::sync::atomic::AtomicBool,
 }
 
 impl FakeConn {
+    fn reply_with(&self, word: &'static str, reply: Reply) {
+        self.replies.lock().unwrap().push((word, reply));
+    }
+
     fn set_mode(&self, mode: OpenMode) {
         *self.mode.lock().unwrap() = Some(mode);
     }
@@ -159,14 +167,26 @@ struct FakeChannel {
     replies: Arc<StdMutex<Vec<(&'static str, Reply)>>>,
     kills: Arc<AtomicUsize>,
     closed_channels: Arc<AtomicUsize>,
+    /// Queueing the command never finishes, as a full send queue would.
+    dispatch_pending: bool,
+    sent: StdMutex<Option<String>>,
 }
 
 impl ControlChannel for FakeChannel {
-    fn exec(
-        self: Box<Self>,
-        command: String,
-    ) -> BoxFuture<'static, Result<TerminalStream, ConnectError>> {
-        self.commands.lock().unwrap().push(command.clone());
+    fn exec(&self, command: String) -> BoxFuture<'_, Result<(), ConnectError>> {
+        Box::pin(async move {
+            if self.dispatch_pending {
+                std::future::pending::<()>().await;
+            }
+            // Recorded when the queueing completes, not when it starts.
+            self.commands.lock().unwrap().push(command.clone());
+            *self.sent.lock().unwrap() = Some(command);
+            Ok(())
+        })
+    }
+
+    fn stream(self: Box<Self>) -> TerminalStream {
+        let command = self.sent.lock().unwrap().clone().unwrap_or_default();
         let reply = self
             .replies
             .lock()
@@ -174,33 +194,30 @@ impl ControlChannel for FakeChannel {
             .iter()
             .find(|(word, _)| command.contains(word))
             .map(|(_, r)| r.clone());
-        Box::pin(async move {
-            let (events_tx, events) = mpsc::channel(8);
-            let (input, _unused) = mpsc::channel::<TerminalInput>(1);
-            match reply {
-                None => return Err(ConnectError::Cancelled),
-                Some(Reply::Out(text, code)) => {
-                    events_tx
-                        .send(TerminalEvent::Output(text.as_bytes().to_vec()))
-                        .await
-                        .unwrap();
-                    events_tx
-                        .send(TerminalEvent::Exited { code: Some(code) })
-                        .await
-                        .unwrap();
-                }
-                Some(Reply::Lost) => events_tx.send(TerminalEvent::Lost).await.unwrap(),
-                Some(Reply::Hang) => {
-                    // Keep the sender alive so the stream never ends.
-                    std::mem::forget(events_tx);
-                }
+        let (events_tx, events) = mpsc::channel(8);
+        let (input, _unused) = mpsc::channel::<TerminalInput>(1);
+        match reply {
+            None | Some(Reply::Lost) => {
+                events_tx.try_send(TerminalEvent::Lost).unwrap();
             }
-            Ok(TerminalStream {
-                input,
-                events,
-                terminator: Box::new(Killer(self.kills)),
-            })
-        })
+            Some(Reply::Out(text, code)) => {
+                events_tx
+                    .try_send(TerminalEvent::Output(text.as_bytes().to_vec()))
+                    .unwrap();
+                events_tx
+                    .try_send(TerminalEvent::Exited { code: Some(code) })
+                    .unwrap();
+            }
+            Some(Reply::Hang) => {
+                // Keep the sender alive so the stream never ends.
+                std::mem::forget(events_tx);
+            }
+        }
+        TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Killer(Arc::clone(&self.kills))),
+        }
     }
 
     fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
@@ -246,6 +263,8 @@ impl SshConnection for FakeConn {
             replies: Arc::clone(&self.replies),
             kills: Arc::clone(&self.kills),
             closed_channels: Arc::clone(&self.closed_channels),
+            dispatch_pending: self.dispatch_pending.load(Ordering::SeqCst),
+            sent: StdMutex::new(None),
         };
         Box::pin(async move {
             match mode {
@@ -261,7 +280,7 @@ impl SshConnection for FakeConn {
         Box::pin(async move { Ok(sftp) })
     }
     fn is_open(&self) -> bool {
-        true
+        !self.ended.load(Ordering::SeqCst)
     }
     fn closed(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::pending())
@@ -269,7 +288,7 @@ impl SshConnection for FakeConn {
 }
 
 struct FakeSsh {
-    conn: Arc<FakeConn>,
+    conn: StdMutex<Arc<FakeConn>>,
     logins: AtomicUsize,
 }
 
@@ -282,7 +301,7 @@ impl SshConnector for FakeSsh {
         _forward_agent: bool,
     ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
         self.logins.fetch_add(1, Ordering::SeqCst);
-        let conn = Arc::clone(&self.conn) as Arc<dyn SshConnection>;
+        let conn = Arc::clone(&self.conn.lock().unwrap()) as Arc<dyn SshConnection>;
         Box::pin(async move { Ok(conn) })
     }
     fn run_script<'a>(
@@ -330,7 +349,7 @@ fn rig_with(missing: bool) -> Rig {
     let conn = Arc::new(FakeConn::default());
     *conn.sftp.home.lock().unwrap() = "/home/ops".to_owned();
     let connector = Arc::new(FakeSsh {
-        conn: Arc::clone(&conn),
+        conn: StdMutex::new(Arc::clone(&conn)),
         logins: AtomicUsize::new(0),
     });
     let connections = Arc::new(Connections::new(
@@ -358,6 +377,14 @@ fn path(family: OsFamily, text: &str) -> HostPath {
 }
 
 impl Rig {
+    fn dyn_conn(&self) -> Arc<dyn SshConnection> {
+        Arc::clone(&self.conn) as Arc<dyn SshConnection>
+    }
+    /// The open slots of the first connection.
+    fn slots(&self) -> Arc<Semaphore> {
+        self.hosts
+            .slots(&HostId::parse("web").unwrap(), &self.dyn_conn())
+    }
     fn dir(&self, p: &str) {
         self.conn
             .sftp
@@ -821,7 +848,7 @@ async fn a_channel_confirmed_after_the_ceiling_is_closed_without_a_command() {
     r.conn.set_mode(OpenMode::Late(Duration::from_secs(90)));
     let request = ExecRequest::new(vec!["late".into()]).limited(10, Duration::from_secs(3));
     assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
-    let slots = r.hosts.slots(&HostId::parse("web").unwrap());
+    let slots = r.slots();
     // The caller is gone and the open is outstanding, holding its slot.
     assert_eq!(slots.available_permits(), OPENS_PER_HOST - 1);
     // Well past a minute: the open is not dropped and the slot not recycled.
@@ -855,7 +882,7 @@ async fn a_channel_that_arrives_while_the_caller_waits_gets_its_command() {
 async fn a_dead_peer_cannot_grow_the_open_tasks_past_the_cap() {
     let r = rig();
     r.conn.set_mode(OpenMode::Stall);
-    let slots = r.hosts.slots(&HostId::parse("web").unwrap());
+    let slots = r.slots();
     for _ in 0..OPENS_PER_HOST {
         let request = ExecRequest::new(vec!["dead".into()]).limited(10, Duration::from_secs(1));
         assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
@@ -876,8 +903,61 @@ async fn a_dead_peer_cannot_grow_the_open_tasks_past_the_cap() {
     // Another host has slots of its own.
     assert_eq!(
         r.hosts
-            .slots(&HostId::parse("db").unwrap())
+            .slots(&HostId::parse("db").unwrap(), &r.dyn_conn())
             .available_permits(),
         OPENS_PER_HOST
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_still_being_queued_when_the_caller_leaves_is_not_sent() {
+    let r = rig();
+    r.reply("queued", Reply::Out("x", 0));
+    // The channel confirms at once; queueing the command never finishes.
+    r.conn.dispatch_pending.store(true, Ordering::SeqCst);
+    let request = ExecRequest::new(vec!["queued".into()]).limited(10, Duration::from_secs(3));
+    assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
+    // Let the task see the caller gone.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(
+        r.conn.commands.lock().unwrap().is_empty(),
+        "no command was enqueued"
+    );
+    assert_eq!(
+        r.conn.closed_channels.load(Ordering::SeqCst),
+        1,
+        "the channel was closed"
+    );
+    assert_eq!(r.slots().available_permits(), OPENS_PER_HOST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_connection_for_the_host_gets_fresh_open_slots() {
+    let r = rig();
+    r.conn.set_mode(OpenMode::Stall);
+    let old = r.slots();
+    for _ in 0..OPENS_PER_HOST {
+        let request = ExecRequest::new(vec!["dead".into()]).limited(10, Duration::from_secs(1));
+        assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
+    }
+    assert_eq!(old.available_permits(), 0);
+    // The host is repointed: the old connection ends, the pool logs in again
+    // and hands out a different one.
+    let fresh = Arc::new(FakeConn::default());
+    *fresh.sftp.home.lock().unwrap() = "/home/ops".to_owned();
+    fresh.reply_with("hello", Reply::Out("hi\n", 0));
+    r.conn.ended.store(true, Ordering::SeqCst);
+    *r.connector.conn.lock().unwrap() = Arc::clone(&fresh);
+    let request = ExecRequest::new(vec!["hello".into()]).limited(10, Duration::from_secs(5));
+    let out = r.hosts.run(&r.web, request).await.unwrap();
+    assert_eq!(out.stdout, b"hi\n");
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 2);
+    // The old set stays exhausted by its own pending opens; the new one is whole.
+    assert_eq!(old.available_permits(), 0);
+    let new = r.hosts.slots(
+        &HostId::parse("web").unwrap(),
+        &(Arc::clone(&fresh) as Arc<dyn SshConnection>),
+    );
+    assert!(!Arc::ptr_eq(&old, &new));
+    assert_eq!(new.available_permits(), OPENS_PER_HOST);
 }

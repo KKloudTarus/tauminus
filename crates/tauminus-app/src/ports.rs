@@ -370,14 +370,15 @@ pub enum TunnelError {
 
 /// A session channel the server confirmed, with no command sent yet.
 pub trait ControlChannel: Send + 'static {
-    /// Sends `command` and returns the stream, as
-    /// [`SshConnection::open_control`] does.
-    fn exec(
-        self: Box<Self>,
-        command: String,
-    ) -> BoxFuture<'static, Result<TerminalStream, ConnectError>>;
+    /// Queues `command` on the channel. This can wait (the connection's send
+    /// queue may be full), and dropping the future before it finishes sends
+    /// nothing; the channel stays the caller's to [`close`](Self::close).
+    fn exec(&self, command: String) -> BoxFuture<'_, Result<(), ConnectError>>;
 
-    /// Ends the channel without running anything.
+    /// After `exec` succeeded: the stream of the command's output.
+    fn stream(self: Box<Self>) -> TerminalStream;
+
+    /// Ends the channel.
     fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
 }
 
@@ -405,7 +406,7 @@ pub trait SshConnection: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>>;
 
     /// Opens a session channel and runs nothing on it. The caller then
-    /// chooses [`ControlChannel::exec`] or [`ControlChannel::close`]: the
+    /// queues a command with [`ControlChannel::exec`] or ends the channel with [`ControlChannel::close`]: the
     /// split lets a caller that gave up while the server was confirming the
     /// channel end it without a command ever starting. A connection that
     /// cannot split the two answers [`ConnectError::Cancelled`].

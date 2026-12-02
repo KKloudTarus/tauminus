@@ -132,8 +132,9 @@ impl Connection {
     /// No PTY, no environment, no agent: the command alone, its output
     /// passed through as bytes.
     async fn control(&self, command: &str) -> Result<TerminalStream, ConnectError> {
-        let channel = self.session().await?;
-        channel.exec(command.to_owned()).await
+        let session = self.session().await?;
+        session.exec(command.to_owned()).await?;
+        Ok(Box::new(session).stream())
     }
 
     /// A confirmed session channel with nothing sent on it.
@@ -152,24 +153,18 @@ struct Session {
     connection: Arc<Connection>,
 }
 
-impl Session {
-    async fn exec(self, command: String) -> Result<TerminalStream, ConnectError> {
-        self.channel.exec(true, command).await.map_err(protocol)?;
-        Ok(bridge::spawn(self.channel, self.connection, Encoding::Utf8))
-    }
-}
-
 impl ControlChannel for Session {
-    fn exec(
-        self: Box<Self>,
-        command: String,
-    ) -> BoxFuture<'static, Result<TerminalStream, ConnectError>> {
-        Box::pin((*self).exec(command))
+    fn exec(&self, command: String) -> BoxFuture<'_, Result<(), ConnectError>> {
+        Box::pin(async move { self.channel.exec(true, command).await.map_err(protocol) })
+    }
+
+    fn stream(self: Box<Self>) -> TerminalStream {
+        bridge::spawn(self.channel, self.connection, Encoding::Utf8)
     }
 
     fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
         Box::pin(async move {
-            // No command was sent: end the channel on both sides.
+            // Nothing was sent, or the send was given up: end the channel.
             let _ = self.channel.close().await;
         })
     }

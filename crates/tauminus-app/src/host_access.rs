@@ -51,12 +51,23 @@ use crate::ports::{
     TerminalEvent, TerminalStream,
 };
 use crate::vault::Vault;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
 
 /// Channel opens that may be outstanding on one host at once. An open that
 /// the caller gave up on keeps its slot until the server answers and the
 /// channel is closed. A further open fails at once instead of waiting.
 const OPENS_PER_HOST: usize = 4;
+/// The open slots of one connection, with the connection they belong to.
+struct Opens {
+    connection: std::sync::Weak<dyn SshConnection>,
+    slots: Arc<Semaphore>,
+}
+
+/// Whether two handles are the same connection (data address, not vtable).
+fn same_connection(a: &Arc<dyn SshConnection>, b: &Arc<dyn SshConnection>) -> bool {
+    std::ptr::eq(Arc::as_ptr(a).cast::<()>(), Arc::as_ptr(b).cast::<()>())
+}
+
 /// How long a folder check may take in all.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -110,7 +121,7 @@ pub struct SshHosts {
     logins: Arc<dyn LoginSource>,
     connections: Arc<Connections>,
     families: Mutex<HashMap<HostId, OsFamily>>,
-    opens: Mutex<HashMap<HostId, Arc<Semaphore>>>,
+    opens: Mutex<HashMap<HostId, Opens>>,
 }
 
 impl std::fmt::Debug for SshHosts {
@@ -142,16 +153,31 @@ impl SshHosts {
         Ok((id.clone(), connection))
     }
 
-    /// The open slots of one host: at most [`OPENS_PER_HOST`] opens, whoever
-    /// still waits for them.
-    fn slots(&self, id: &HostId) -> Arc<Semaphore> {
-        Arc::clone(
-            self.opens
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(id.clone())
-                .or_insert_with(|| Arc::new(Semaphore::new(OPENS_PER_HOST))),
-        )
+    /// The open slots of the connection a host is reached through: at most
+    /// [`OPENS_PER_HOST`] opens outstanding on it, whoever still waits. They
+    /// belong to the connection, not to the host id: when the pool hands out
+    /// another connection for the host (it was repointed, or the old one
+    /// closed), that one gets a fresh set. The old connection's pending opens
+    /// keep the old set and release their permits there.
+    fn slots(&self, id: &HostId, connection: &Arc<dyn SshConnection>) -> Arc<Semaphore> {
+        let mut opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = opens.get(id)
+            && known
+                .connection
+                .upgrade()
+                .is_some_and(|c| same_connection(&c, connection))
+        {
+            return Arc::clone(&known.slots);
+        }
+        let slots = Arc::new(Semaphore::new(OPENS_PER_HOST));
+        opens.insert(
+            id.clone(),
+            Opens {
+                connection: Arc::downgrade(connection),
+                slots: Arc::clone(&slots),
+            },
+        );
+        slots
     }
 
     /// Windows when the login directory has a drive (OpenSSH for Windows
@@ -169,7 +195,7 @@ impl SshHosts {
         {
             return Ok(*family);
         }
-        let sftp = open_sftp(&self.slots(id), connection).await?;
+        let sftp = open_sftp(&self.slots(id, connection), connection).await?;
         let home = sftp.canonicalize(".").await.map_err(|e| e.to_string())?;
         let family = family_of_login_dir(&home);
         self.families
@@ -182,7 +208,7 @@ impl SshHosts {
     async fn check(&self, host: &HostRef, path: &HostPath) -> Result<(), FolderProblem> {
         let unreachable = FolderProblem::Unreachable;
         let (id, connection) = self.connection(host).await.map_err(unreachable)?;
-        let slots = self.slots(&id);
+        let slots = self.slots(&id, &connection);
         let sftp = open_sftp(&slots, &connection).await.map_err(unreachable)?;
         let remote = sftp_path(path);
         let entry = sftp.stat(&remote).await.map_err(|e| sftp_problem(&e))?;
@@ -262,15 +288,28 @@ impl OpenFailure {
     }
 }
 
+/// Resolves when the caller has stopped waiting for the open.
+type Cancelled = BoxFuture<'static, ()>;
+
+/// Tells the task, by being dropped, that the caller is gone.
+struct Gone(watch::Sender<bool>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 /// Runs `open` in a task of its own, which owns the result. The caller may
 /// stop waiting, but the open is never dropped, so nothing is lost inside
-/// the SSH library. `deliver` runs in the task once the open has answered,
-/// and gets `wanted`: whether the caller still waits. The slot is an owned
-/// permit, held until `deliver` returns.
+/// the SSH library. `deliver` runs in the task once the open has answered and
+/// gets a [`Cancelled`] future: a step that waits (queueing a command) must
+/// race it, so a caller that left during the wait ends it. The slot is an
+/// owned permit, held until `deliver` returns.
 async fn open_owned<A, T, Fut>(
     slots: &Arc<Semaphore>,
     open: Fut,
-    deliver: impl FnOnce(A, bool) -> BoxFuture<'static, Result<T, ConnectError>> + Send + 'static,
+    deliver: impl FnOnce(A, Cancelled) -> BoxFuture<'static, Result<T, ConnectError>> + Send + 'static,
     discard: fn(T),
 ) -> Result<T, OpenFailure>
 where
@@ -282,13 +321,15 @@ where
         .try_acquire_owned()
         .map_err(|_| OpenFailure::Busy)?;
     let (tx, rx) = oneshot::channel::<Result<T, String>>();
+    let (gone_tx, mut gone_rx) = watch::channel(false);
+    // Dropped with this future: on completion, or when a deadline drops it.
+    let _gone = Gone(gone_tx);
+    let cancelled: Cancelled = Box::pin(async move {
+        let _ = gone_rx.wait_for(|gone| *gone).await;
+    });
     tokio::spawn(async move {
         let result = match open.await {
-            // The caller is checked at the last moment: a channel that
-            // arrives after it left gets no command.
-            Ok(opened) => deliver(opened, !tx.is_closed())
-                .await
-                .map_err(|e| e.to_string()),
+            Ok(opened) => deliver(opened, cancelled).await.map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
         };
         if let Err(Ok(late)) = tx.send(result) {
@@ -309,7 +350,7 @@ async fn open_sftp(
     open_owned(
         slots,
         async move { conn.open_sftp().await },
-        |sftp, _| Box::pin(async move { Ok(sftp) }),
+        |sftp, _cancelled| Box::pin(async move { Ok(sftp) }),
         drop,
     )
     .await
@@ -332,13 +373,26 @@ async fn run_command(
     let mut stream = open_owned(
         slots,
         async move { conn.open_session().await },
-        move |channel: Box<dyn ControlChannel>, wanted| {
+        move |channel: Box<dyn ControlChannel>, cancelled| {
             Box::pin(async move {
-                if wanted {
-                    channel.exec(command).await
-                } else {
-                    channel.close().await;
-                    Err(ConnectError::Cancelled)
+                // Queueing the command can wait (a full send queue); the
+                // caller leaving during that wait stops it, and the channel
+                // is closed with the command not sent.
+                let sent = tokio::select! {
+                    biased;
+                    () = cancelled => None,
+                    sent = channel.exec(command) => Some(sent),
+                };
+                match sent {
+                    Some(Ok(())) => Ok(channel.stream()),
+                    Some(Err(e)) => {
+                        channel.close().await;
+                        Err(e)
+                    }
+                    None => {
+                        channel.close().await;
+                        Err(ConnectError::Cancelled)
+                    }
                 }
             })
         },
@@ -430,7 +484,7 @@ impl SshHosts {
             ));
         }
         run_command(
-            &self.slots(&id),
+            &self.slots(&id, &connection),
             &connection,
             &remote_command(request),
             request.max_output,
