@@ -1227,3 +1227,81 @@ async fn one_probe_runs_per_rule_across_an_apply() {
         ServiceState::Answering { .. }
     ));
 }
+
+#[tokio::test]
+async fn apply_after_a_port_zero_start_compares_the_assigned_port() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    let any = local_on("web", BindAddress::Loopback, 0);
+    let assigned = go(&rig, &db, &any).await.unwrap();
+    assert_ne!(assigned, 0);
+    // The user saves the port the rule was given. That is the rule's own
+    // listener, so Apply lets go of it first and listens again.
+    let saved = local_on("web", BindAddress::Loopback, assigned);
+    assert_eq!(apply(&rig, &db, &saved).await.unwrap(), assigned);
+    assert_eq!(state(&rig, "web").running, Some(saved.forward));
+    assert_eq!(first_connection(&rig).live_forwards(), 1);
+}
+
+#[tokio::test]
+async fn local_and_remote_binds_are_different_namespaces_in_apply() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    let old = local("web", 8080);
+    go(&rig, &db, &old).await.unwrap();
+    // Local to remote with the same address and port: the server's listener
+    // starts first, and a refusal keeps the local one running.
+    *rig.connector.fault_once.lock().unwrap() = Some(Fault::Denied);
+    let error = apply(&rig, &db, &remote("web", 8080)).await.unwrap_err();
+    assert!(matches!(error, StartError::ServerRefused(_)), "{error}");
+    let shown = state(&rig, "web");
+    assert_eq!((shown.phase, shown.port), (Phase::Active, Some(8080)));
+    assert_eq!(shown.running, Some(old.forward.clone()));
+    assert!(matches!(shown.failure, Some(Failure::ServerRefused(_))));
+    let connection = first_connection(&rig);
+    assert_eq!(connection.live_forwards(), 1);
+    assert_eq!(*connection.starts.lock().unwrap(), [(8080, 0)]);
+    // Accepted, the remote listener is up before the local one stops.
+    assert_eq!(apply(&rig, &db, &remote("web", 8080)).await.unwrap(), 8080);
+    assert_eq!(*connection.starts.lock().unwrap(), [(8080, 0), (8080, 1)]);
+    assert_eq!(connection.live_forwards(), 1);
+    // And the reverse.
+    *rig.connector.fault_once.lock().unwrap() = Some(Fault::Permission);
+    apply(&rig, &db, &old).await.unwrap_err();
+    assert_eq!(state(&rig, "web").phase, Phase::Active);
+    assert_eq!(apply(&rig, &db, &old).await.unwrap(), 8080);
+    assert_eq!(connection.starts.lock().unwrap().last(), Some(&(8080, 1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_activation_probe_task_ends_when_the_link_ends_before_it_runs() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    let before = Arc::strong_count(&rig.forwards.shared);
+    go(&rig, &db, &local("web", 8080)).await.unwrap();
+    // The link ends before the spawned probe first runs.
+    first_connection(&rig).drop_link();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        asked(&rig),
+        0,
+        "nothing is asked of a rule that is not running"
+    );
+    assert_eq!(
+        Arc::strong_count(&rig.forwards.shared),
+        before,
+        "the probe task has ended"
+    );
+}
+
+#[tokio::test]
+async fn the_owner_lookup_is_asked_about_the_address_that_failed() {
+    let rig = rig(FakeConnector::default());
+    let db = login("db", "db.internal");
+    rig.connector.busy.lock().unwrap().insert(8080);
+    go(&rig, &db, &local("web", 8080)).await.unwrap_err();
+    assert_eq!(
+        *rig.ports.owner_asked.lock().unwrap(),
+        [("127.0.0.1".parse::<std::net::IpAddr>().unwrap(), 8080)]
+    );
+}

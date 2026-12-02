@@ -670,7 +670,9 @@ async fn a_port_another_process_holds_is_reported_as_in_use_after_the_retries() 
     // 20 retries, 50 ms apart.
     assert!(started.elapsed() >= Duration::from_millis(900));
     // The real lookup names the holder, which is this process.
-    let owner = tauminus_ssh::OsPorts.owner(port).await;
+    let owner = tauminus_ssh::OsPorts
+        .owner(Ipv4Addr::LOCALHOST.into(), port)
+        .await;
     if cfg!(target_os = "linux") {
         let own = std::fs::read_to_string("/proc/self/comm").unwrap();
         assert_eq!(owner.unwrap().as_str(), own.trim_end());

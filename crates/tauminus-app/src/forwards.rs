@@ -571,7 +571,6 @@ impl Forwards {
                 return Err(StartError::Stopped);
             }
             let attempt = table.number();
-            let new_bind = rule.forward.bind();
             // The new listener goes first when it can coexist with the old
             // one: another port, or another specific address on the same
             // port. When the two collide (the same bind, or a wildcard
@@ -584,8 +583,7 @@ impl Forwards {
                 }
                 Some(Entry::Running(run))
                     if run.handle.status().ended.is_none()
-                        && run.forward.bind() != new_bind
-                        && !run.forward.bind().overlaps(new_bind) =>
+                        && !collides(&run.forward, run.handle.port(), &rule.forward) =>
                 {
                     run.applying = Some(attempt);
                     run.apply_failure = None;
@@ -749,7 +747,15 @@ impl Forwards {
                 label: label.clone(),
             }
         } else {
-            match tokio::time::timeout(LOOKUP_LIMIT, self.shared.ports.owner(bind.port)).await {
+            // The failed address, so a listener on another interface of the
+            // same port is not named.
+            let asked = std::net::SocketAddr::new(failed.address.local_addresses()[0], failed.port);
+            match tokio::time::timeout(
+                LOOKUP_LIMIT,
+                self.shared.ports.owner(asked.ip(), asked.port()),
+            )
+            .await
+            {
                 Ok(Some(name)) => PortOwner::Process(name),
                 _ => PortOwner::Unknown,
             }
@@ -905,7 +911,11 @@ impl Forwards {
                 let ended = shared.idle.notified();
                 tokio::pin!(ended);
                 ended.as_mut().enable();
-                let _ = shared.probe(&key, Some(generation), false).await;
+                // The rule is no longer running (the link ended, or it was
+                // stopped or replaced): nothing is left to wait for.
+                if shared.probe(&key, Some(generation), false).await.is_err() {
+                    return;
+                }
                 let unchecked = matches!(
                     shared.lock().entries.get(&key),
                     Some(Entry::Running(run))
@@ -1029,6 +1039,24 @@ impl Forwards {
     fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
         self.shared.lock()
     }
+}
+
+/// Whether the new rule's listener would collide with the old one, which
+/// then has to let go first. The old endpoint is what its listener really
+/// holds (`port` is the assigned one for a rule saved with port 0). A
+/// remote rule listens on the server and the others on this machine, so
+/// they never collide with each other. An identical configured bind
+/// always does. O(1).
+fn collides(old: &Forward, port: u16, new: &Forward) -> bool {
+    let server = |f: &Forward| f.kind() == ForwardKind::Remote;
+    if server(old) != server(new) {
+        return false;
+    }
+    let held = Bind {
+        address: old.bind().address,
+        port,
+    };
+    old.bind() == new.bind() || held.overlaps(new.bind())
 }
 
 /// A fixed destination waits for its first probe; a proxy has none.

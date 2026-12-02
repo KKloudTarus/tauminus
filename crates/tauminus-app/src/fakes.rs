@@ -66,6 +66,8 @@ pub(crate) struct FakePorts {
     /// Shared with the connector, whose listeners fail on these.
     pub(crate) taken: Arc<Mutex<HashSet<u16>>>,
     pub(crate) owners: Mutex<HashMap<u16, String>>,
+    /// The address and port each owner lookup was asked about.
+    pub(crate) owner_asked: Mutex<Vec<(std::net::IpAddr, u16)>>,
     pub(crate) owner_lookups: AtomicUsize,
     pub(crate) free_checks: AtomicUsize,
     /// The destination of a remote rule's probe: connects made, and what
@@ -75,7 +77,8 @@ pub(crate) struct FakePorts {
 }
 
 impl LocalPorts for FakePorts {
-    fn owner(&self, port: u16) -> BoxFuture<'_, Option<ProcessName>> {
+    fn owner(&self, address: std::net::IpAddr, port: u16) -> BoxFuture<'_, Option<ProcessName>> {
+        self.owner_asked.lock().unwrap().push((address, port));
         self.owner_lookups.fetch_add(1, Ordering::Relaxed);
         let name = self.owners.lock().unwrap().get(&port).cloned();
         Box::pin(async move { name.and_then(|n| ProcessName::new(&n)) })
@@ -179,7 +182,7 @@ pub(crate) struct FakeConnection {
     /// connection were still held at that moment.
     pub(crate) starts: Mutex<Vec<(u16, usize)>>,
     /// Each listener's port, with the receiver that closes when it stops.
-    pub(crate) listening: Mutex<Vec<(Bind, watch::Receiver<()>)>>,
+    pub(crate) listening: Mutex<Vec<(bool, Bind, watch::Receiver<()>)>>,
 }
 
 /// SFTP whose transfers take `delay` each and remember what ran.
@@ -352,7 +355,12 @@ impl SshConnection for FakeConnection {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(bind, stop)| bind.overlaps(wanted) && stop.has_changed().is_ok());
+                .any(|(remote, bind, stop)| {
+                    // A server's listener and one on this machine never collide.
+                    *remote == (forward.kind() == tauminus_domain::ForwardKind::Remote)
+                        && bind.overlaps(wanted)
+                        && stop.has_changed().is_ok()
+                });
             let first = wanted.address.local_addresses()[0];
             if held_here || self.busy.lock().unwrap().contains(&wanted.port) {
                 return Err(TunnelError::PortInUse {
@@ -373,6 +381,7 @@ impl SshConnection for FakeConnection {
             self.forwards.lock().unwrap().push(Arc::clone(&status_tx));
             let (stop, stopped) = watch::channel(());
             self.listening.lock().unwrap().push((
+                forward.kind() == tauminus_domain::ForwardKind::Remote,
                 Bind {
                     port,
                     ..forward.bind()

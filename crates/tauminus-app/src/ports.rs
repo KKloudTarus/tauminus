@@ -421,10 +421,12 @@ pub enum TunnelError {
 /// What this machine's network stack and process table can tell about the
 /// ports a rule listens on, and the one connect a remote rule's probe makes.
 pub trait LocalPorts: Send + Sync {
-    /// The process that listens on `port` here, once per conflict. `None`
+    /// The process that listens on `address` and `port` here, once per
+    /// conflict. A listener on another address of the same port is not an
+    /// owner, but a wildcard listener of the address's family is. `None`
     /// when the OS does not say, as for a process of another user. The
     /// adapter bounds the lookup at 2 s and cleans the name.
-    fn owner(&self, port: u16) -> BoxFuture<'_, Option<ProcessName>>;
+    fn owner(&self, address: std::net::IpAddr, port: u16) -> BoxFuture<'_, Option<ProcessName>>;
 
     /// Whether `port` can be bound on `address` now: a bind that is closed
     /// at once. Not a reservation.

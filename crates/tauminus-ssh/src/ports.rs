@@ -13,12 +13,30 @@
 //! limited rights only, so the OS may name a process of another user (as
 //! `netstat -b` would for an administrator); no token comparison is made.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use tauminus_app::ports::{BoxFuture, LocalPorts};
 use tauminus_domain::{BindAddress, Destination, ProcessName};
 
 use crate::tunnel::{bind_socket, no_ipv6};
+
+/// Whether a listener bound at `listener` takes connections to, and so
+/// blocks a bind of, `wanted`: the same address, or a wildcard. A `0.0.0.0`
+/// listener covers IPv4 addresses and a `::` listener covers IPv6 ones, and
+/// also IPv4 ones, since the tables do not say whether it is IPv6-only and
+/// a bind that failed means something holds it. A wanted wildcard is
+/// blocked by any listener of its family. O(1).
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code, reason = "only the platform lookups call it")
+)]
+fn covers(listener: IpAddr, wanted: IpAddr) -> bool {
+    let (l, w) = (listener.to_canonical(), wanted.to_canonical());
+    l == w
+        || (l.is_unspecified() && (l.is_ipv6() || w.is_ipv4()))
+        || (w.is_unspecified() && l.is_ipv4() == w.is_ipv4())
+}
 
 /// The longest an owner lookup may take.
 const LOOKUP_LIMIT: Duration = Duration::from_secs(2);
@@ -37,9 +55,9 @@ const OUTPUT_CAP: u64 = 64 * 1024;
 pub struct OsPorts;
 
 impl LocalPorts for OsPorts {
-    fn owner(&self, port: u16) -> BoxFuture<'_, Option<ProcessName>> {
+    fn owner(&self, address: IpAddr, port: u16) -> BoxFuture<'_, Option<ProcessName>> {
         Box::pin(async move {
-            let lookup = tokio::time::timeout(LOOKUP_LIMIT, os::owner(port)).await;
+            let lookup = tokio::time::timeout(LOOKUP_LIMIT, os::owner(address, port)).await;
             lookup
                 .ok()
                 .flatten()
@@ -79,10 +97,11 @@ impl LocalPorts for OsPorts {
 mod os {
     use super::linux;
 
-    pub(super) async fn owner(port: u16) -> Option<String> {
+    pub(super) async fn owner(address: std::net::IpAddr, port: u16) -> Option<String> {
         tokio::task::spawn_blocking(move || {
             linux::owner_in(
                 std::path::Path::new("/proc"),
+                address,
                 port,
                 std::time::Instant::now() + super::LOOKUP_LIMIT,
             )
@@ -95,15 +114,15 @@ mod os {
 
 #[cfg(target_os = "macos")]
 mod os {
-    pub(super) async fn owner(port: u16) -> Option<String> {
-        super::lsof::owner(port).await
+    pub(super) async fn owner(address: std::net::IpAddr, port: u16) -> Option<String> {
+        super::lsof::owner(address, port).await
     }
 }
 
 #[cfg(windows)]
 mod os {
-    pub(super) async fn owner(port: u16) -> Option<String> {
-        tokio::task::spawn_blocking(move || super::windows::owner(port))
+    pub(super) async fn owner(address: std::net::IpAddr, port: u16) -> Option<String> {
+        tokio::task::spawn_blocking(move || super::windows::owner(address, port))
             .await
             .ok()
             .flatten()
@@ -112,7 +131,7 @@ mod os {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod os {
-    pub(super) async fn owner(_port: u16) -> Option<String> {
+    pub(super) async fn owner(_address: std::net::IpAddr, _port: u16) -> Option<String> {
         None
     }
 }
@@ -124,8 +143,10 @@ mod os {
 /// O(T + F), cut off at the deadline.
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::covers;
     use std::collections::HashSet;
     use std::io::BufRead;
+    use std::net::IpAddr;
     use std::path::Path;
     use std::time::Instant;
 
@@ -135,8 +156,13 @@ mod linux {
     /// The name of the process listening on `port`, reading the process
     /// table under `proc`. `None` when none is found before `deadline` or
     /// none is readable.
-    pub(super) fn owner_in(proc: &Path, port: u16, deadline: Instant) -> Option<String> {
-        let inodes = listening_inodes(proc, port, deadline);
+    pub(super) fn owner_in(
+        proc: &Path,
+        address: IpAddr,
+        port: u16,
+        deadline: Instant,
+    ) -> Option<String> {
+        let inodes = listening_inodes(proc, address, port, deadline);
         if inodes.is_empty() {
             return None;
         }
@@ -185,7 +211,12 @@ mod linux {
     }
 
     /// The inodes of the sockets listening on `port`, IPv4 and IPv6.
-    fn listening_inodes(proc: &Path, port: u16, deadline: Instant) -> HashSet<u64> {
+    fn listening_inodes(
+        proc: &Path,
+        address: IpAddr,
+        port: u16,
+        deadline: Instant,
+    ) -> HashSet<u64> {
         let mut inodes = HashSet::new();
         for table in ["net/tcp", "net/tcp6"] {
             let Ok(file) = std::fs::File::open(proc.join(table)) else {
@@ -196,7 +227,7 @@ mod linux {
                 if n % 1024 == 0 && Instant::now() >= deadline {
                     break;
                 }
-                if let Some(inode) = listener_inode(&line, port) {
+                if let Some(inode) = listener_inode(&line, address, port) {
                     inodes.insert(inode);
                 }
             }
@@ -207,20 +238,47 @@ mod linux {
     /// The inode in one line of `/proc/net/tcp` when it is a listener on
     /// `port`. Fields: `sl local rem st tx:rx tr:tm retrnsmt uid timeout
     /// inode ...`, with the local address as `HEXIP:HEXPORT`.
-    fn listener_inode(line: &str, port: u16) -> Option<u64> {
+    fn listener_inode(line: &str, wanted: IpAddr, port: u16) -> Option<u64> {
         let mut fields = line.split_whitespace();
         let local = fields.nth(1)?;
         let state = fields.nth(1)?;
         if state != LISTEN {
             return None;
         }
-        let (_, hex_port) = local.rsplit_once(':')?;
+        let (hex_address, hex_port) = local.rsplit_once(':')?;
         if u16::from_str_radix(hex_port, 16).ok()? != port {
+            return None;
+        }
+        // A listener on another address of the port is not the holder.
+        if !covers(hex_ip(hex_address)?, wanted) {
             return None;
         }
         // After `st`: tx:rx, tr:tm, retrnsmt, uid, timeout, then inode.
         let inode: u64 = fields.nth(5)?.parse().ok()?;
         (inode != 0).then_some(inode)
+    }
+
+    /// An address as the kernel prints it: each 32-bit word of it in
+    /// hexadecimal, in the machine's byte order. 8 digits are IPv4, 32 IPv6.
+    fn hex_ip(hex: &str) -> Option<IpAddr> {
+        let word = |at: usize| -> Option<[u8; 4]> {
+            Some(
+                u32::from_str_radix(hex.get(at..at + 8)?, 16)
+                    .ok()?
+                    .to_ne_bytes(),
+            )
+        };
+        match hex.len() {
+            8 => Some(IpAddr::from(word(0)?)),
+            32 => {
+                let mut bytes = [0_u8; 16];
+                for n in 0..4 {
+                    bytes[n * 4..n * 4 + 4].copy_from_slice(&word(n * 8)?);
+                }
+                Some(IpAddr::from(bytes))
+            }
+            _ => None,
+        }
     }
 
     /// `socket:[123]` is inode 123.
@@ -242,17 +300,24 @@ mod linux {
         #[test]
         fn a_line_names_its_inode_only_for_a_listener_on_the_port() {
             let listen = "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55501 1 0000000000000000 100 0 0 10 0";
-            assert_eq!(listener_inode(listen, 8080), Some(55501));
-            assert_eq!(listener_inode(listen, 8081), None);
+            let lo: IpAddr = "127.0.0.1".parse().unwrap();
+            assert_eq!(listener_inode(listen, lo, 8080), Some(55501));
+            assert_eq!(listener_inode(listen, lo, 8081), None);
+            // Another address of the same port is not this listener.
+            let other: IpAddr = "127.0.0.2".parse().unwrap();
+            assert_eq!(listener_inode(listen, other, 8080), None);
             let established = "   1: 0100007F:1F90 0100007F:D2C4 01 00000000:00000000 00:00000000 00000000  1000        0 55502 1 0000000000000000 20 4 30 10 -1";
-            assert_eq!(listener_inode(established, 8080), None);
+            assert_eq!(listener_inode(established, lo, 8080), None);
             let v6 = "   2: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55503 1 0000000000000000 100 0 0 10 0";
-            assert_eq!(listener_inode(v6, 8080), Some(55503));
             assert_eq!(
-                listener_inode("  sl  local_address rem_address   st", 8080),
+                listener_inode(v6, "::1".parse().unwrap(), 8080),
+                Some(55503)
+            );
+            assert_eq!(
+                listener_inode("  sl  local_address rem_address   st", lo, 8080),
                 None
             );
-            assert_eq!(listener_inode("", 8080), None);
+            assert_eq!(listener_inode("", lo, 8080), None);
         }
 
         #[test]
@@ -281,11 +346,16 @@ mod linux {
             std::fs::create_dir_all(root.join("net")).unwrap();
             std::fs::write(
                 root.join("net/tcp"),
-                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 7001 1 0 100 0 0 10 0\n   1: 0100007F:1F90 0100007F:D2C4 01 00000000:00000000 00:00000000 00000000  1000        0 7002 1 0 20 4 30 10 -1\n",
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 7001 1 0 100 0 0 10 0\n   1: 0100007F:1F90 0100007F:D2C4 01 00000000:00000000 00:00000000 00000000  1000        0 7002 1 0 20 4 30 10 -1\n   2: 0200007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 7003 1 0 100 0 0 10 0\n   3: 00000000:2382 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 7004 1 0 100 0 0 10 0\n",
             )
             .unwrap();
             std::fs::write(root.join("net/tcp6"), "  sl  local_address\n").unwrap();
-            for (pid, inode, name) in [(100, 7001, "node\n"), (200, 7002, "curl\n")] {
+            for (pid, inode, name) in [
+                (100, 7001, "node\n"),
+                (200, 7002, "curl\n"),
+                (400, 7003, "other\n"),
+                (500, 7004, "wild\n"),
+            ] {
                 let fds = root.join(pid.to_string()).join("fd");
                 std::fs::create_dir_all(&fds).unwrap();
                 symlink(format!("socket:[{inode}]"), fds.join("3")).unwrap();
@@ -301,17 +371,36 @@ mod linux {
             std::fs::create_dir_all(&gone).unwrap();
             symlink("socket:[7001]", gone.join("3")).unwrap();
 
-            assert_eq!(owner_in(&root, 8080, later()), Some("node".to_owned()));
+            let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+            assert_eq!(
+                owner_in(&root, ip("127.0.0.1"), 8080, later()),
+                Some("node".to_owned())
+            );
+            // Two listeners on one port, on different addresses: each
+            // address finds its own holder.
+            assert_eq!(
+                owner_in(&root, ip("127.0.0.2"), 8080, later()),
+                Some("other".to_owned())
+            );
+            assert_eq!(owner_in(&root, ip("10.0.0.1"), 8080, later()), None);
+            // A wildcard listener holds every address of its family.
+            assert_eq!(
+                owner_in(&root, ip("10.0.0.1"), 9090, later()),
+                Some("wild".to_owned())
+            );
+            assert_eq!(owner_in(&root, ip("::1"), 9090, later()), None);
+            // A wanted wildcard is blocked by any listener of its family.
+            assert!(owner_in(&root, ip("0.0.0.0"), 8080, later()).is_some());
             // A name that is not UTF-8 is read lossily, not dropped.
             std::fs::write(root.join("100/comm"), b"no\xffde\n").unwrap();
             assert_eq!(
-                owner_in(&root, 8080, later()),
+                owner_in(&root, ip("127.0.0.1"), 8080, later()),
                 Some("no\u{fffd}de".to_owned())
             );
             // Nothing listens on this port.
-            assert_eq!(owner_in(&root, 9090, later()), None);
+            assert_eq!(owner_in(&root, ip("127.0.0.1"), 9191, later()), None);
             // A deadline already past finds nothing, and does not hang.
-            assert_eq!(owner_in(&root, 8080, Instant::now()), None);
+            assert_eq!(owner_in(&root, ip("127.0.0.1"), 8080, Instant::now()), None);
 
             std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
             let _ = std::fs::remove_dir_all(&root);
@@ -323,12 +412,25 @@ mod linux {
         fn the_real_proc_names_this_process_for_a_listener_it_opened() {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
-            let found = owner_in(Path::new("/proc"), port, later());
+            let found = owner_in(
+                Path::new("/proc"),
+                "127.0.0.1".parse().unwrap(),
+                port,
+                later(),
+            );
             let own = std::fs::read_to_string("/proc/self/comm").unwrap();
             assert_eq!(found.as_deref(), Some(own.trim_end()));
             // A port nobody holds has no owner.
             drop(listener);
-            assert_eq!(owner_in(Path::new("/proc"), port, later()), None);
+            assert_eq!(
+                owner_in(
+                    Path::new("/proc"),
+                    "127.0.0.1".parse().unwrap(),
+                    port,
+                    later()
+                ),
+                None
+            );
         }
 
         #[test]
@@ -339,14 +441,14 @@ mod linux {
             let port = listener.local_addr().unwrap().port();
             let own = std::fs::read_to_string("/proc/self/comm").unwrap();
             assert_eq!(
-                owner_in(Path::new("/proc"), port, later()).as_deref(),
+                owner_in(Path::new("/proc"), "::1".parse().unwrap(), port, later()).as_deref(),
                 Some(own.trim_end())
             );
         }
     }
 }
 
-/// macOS: `/usr/sbin/lsof -nP -iTCP:<port> -sTCP:LISTEN -Fpc`, run by
+/// macOS: `/usr/sbin/lsof -nP -iTCP:<port> -sTCP:LISTEN -Fpcn`, run by
 /// argument vector with no shell and an empty environment (`LC_ALL=C`), the port formatted from a `u16`. Output is read
 /// to [`OUTPUT_CAP`] and the child is killed when the lookup is dropped.
 #[cfg_attr(
@@ -358,13 +460,13 @@ mod linux {
 )]
 mod lsof {
     #[cfg(target_os = "macos")]
-    pub(super) async fn owner(port: u16) -> Option<String> {
+    pub(super) async fn owner(address: std::net::IpAddr, port: u16) -> Option<String> {
         use std::process::Stdio;
         use tokio::io::AsyncReadExt as _;
         // The system's own lsof, in a clean environment: no PATH search, and
         // the output in the C locale.
         let mut child = tokio::process::Command::new("/usr/sbin/lsof")
-            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
+            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpcn"])
             .env_clear()
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
@@ -382,37 +484,64 @@ mod lsof {
             .await
             .ok()?;
         let _ = child.kill().await;
-        parse(&String::from_utf8_lossy(&out))
+        parse(&String::from_utf8_lossy(&out), address)
     }
 
-    /// The command name of the first process in `-Fpc` output: lines of
-    /// `p<pid>` each followed by `c<command>`.
-    pub(super) fn parse(output: &str) -> Option<String> {
-        let mut in_process = false;
+    /// The command of the first process in `-Fpcn` output whose listener
+    /// takes `wanted`: lines of `p<pid>`, `c<command>`, then `n<name>` for
+    /// each socket, as `127.0.0.1:8080`, `*:8080` or `[::1]:8080`. A `*`
+    /// is a wildcard of both families.
+    pub(super) fn parse(output: &str, wanted: std::net::IpAddr) -> Option<String> {
+        let mut command: Option<&str> = None;
         for line in output.lines() {
             if line.starts_with('p') {
-                in_process = true;
-            } else if in_process && let Some(command) = line.strip_prefix('c') {
+                command = None;
+            } else if let Some(name) = line.strip_prefix('c') {
+                command = Some(name);
+            } else if let Some(name) = line.strip_prefix('n')
+                && let Some(command) = command
+                && let Some((host, _)) = name.rsplit_once(':')
+                && listens(host, wanted)
+            {
                 return Some(command.to_owned());
             }
         }
         None
     }
 
+    fn listens(host: &str, wanted: std::net::IpAddr) -> bool {
+        if host == "*" {
+            return true;
+        }
+        host.trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|listener| super::covers(listener, wanted))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::parse;
 
+        fn ip(text: &str) -> std::net::IpAddr {
+            text.parse().unwrap()
+        }
+
         #[test]
-        fn the_first_process_command_is_taken() {
-            assert_eq!(
-                parse("p4242\ncnode\np99\ncother\n").as_deref(),
-                Some("node")
-            );
-            assert_eq!(parse("p1\n").as_deref(), None);
-            assert_eq!(parse("").as_deref(), None);
-            // A command line before any process line is not a process.
-            assert_eq!(parse("cstray\np7\ncreal\n").as_deref(), Some("real"));
+        fn the_process_holding_the_wanted_address_is_taken() {
+            let out = "p4242\ncnode\nn127.0.0.1:8080\np99\ncother\nn127.0.0.2:8080\n";
+            assert_eq!(parse(out, ip("127.0.0.1")).as_deref(), Some("node"));
+            assert_eq!(parse(out, ip("127.0.0.2")).as_deref(), Some("other"));
+            assert_eq!(parse(out, ip("10.0.0.1")), None);
+            // A wildcard holds every address; `::` also the IPv4 ones.
+            let wild = "p7\ncwild\nn*:8080\n";
+            assert_eq!(parse(wild, ip("10.0.0.1")).as_deref(), Some("wild"));
+            let v6 = "p8\ncsix\nn[::1]:8080\n";
+            assert_eq!(parse(v6, ip("::1")).as_deref(), Some("six"));
+            assert_eq!(parse(v6, ip("127.0.0.1")), None);
+            assert_eq!(parse("p1\n", ip("127.0.0.1")), None);
+            assert_eq!(parse("", ip("127.0.0.1")), None);
+            // A name line with no process before it is no process.
+            assert_eq!(parse("n127.0.0.1:80\np7\ncreal\n", ip("127.0.0.1")), None);
         }
     }
 }
@@ -508,13 +637,22 @@ mod windows {
         Some(unsafe { std::slice::from_raw_parts(base.add(header).cast::<T>(), entries) })
     }
 
-    fn pid_of(port: u16) -> Option<u32> {
+    /// The 4 bytes of an IPv4 address as the table stores them: the
+    /// network-order bytes of the `u32`.
+    fn v4(raw: u32) -> std::net::IpAddr {
+        std::net::IpAddr::from(raw.to_ne_bytes())
+    }
+
+    fn pid_of(wanted: std::net::IpAddr, port: u16) -> Option<u32> {
+        use super::covers;
         // The header is the row count, padded to the rows' alignment.
         let header = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
         if let Some(bytes) = table(u32::from(AF_INET))
             // SAFETY: the call filled an IPv4 listener table in `bytes`.
             && let Some(rows) = unsafe { rows::<MIB_TCPROW_OWNER_PID>(&bytes, header) }
-            && let Some(row) = rows.iter().find(|r| port_of(r.dwLocalPort) == port)
+            && let Some(row) = rows
+                .iter()
+                .find(|r| port_of(r.dwLocalPort) == port && covers(v4(r.dwLocalAddr), wanted))
         {
             return Some(row.dwOwningPid);
         }
@@ -523,13 +661,16 @@ mod windows {
         // SAFETY: the call filled an IPv6 listener table in `bytes`.
         let rows = unsafe { rows::<MIB_TCP6ROW_OWNER_PID>(&bytes, header) }?;
         rows.iter()
-            .find(|r| port_of(r.dwLocalPort) == port)
+            .find(|r| {
+                port_of(r.dwLocalPort) == port
+                    && covers(std::net::IpAddr::from(r.ucLocalAddr), wanted)
+            })
             .map(|r| r.dwOwningPid)
     }
 
-    /// The image file name of the process listening on `port`.
-    pub(super) fn owner(port: u16) -> Option<String> {
-        let pid = pid_of(port)?;
+    /// The image file name of the process listening on `address` and `port`.
+    pub(super) fn owner(address: std::net::IpAddr, port: u16) -> Option<String> {
+        let pid = pid_of(address, port)?;
         // SAFETY: a plain call with a pid; the handle is closed below.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
@@ -570,7 +711,7 @@ mod tests {
     async fn the_owner_of_a_real_listener_is_this_process() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let owner = OsPorts.owner(port).await;
+        let owner = OsPorts.owner("127.0.0.1".parse().unwrap(), port).await;
         if cfg!(target_os = "linux") {
             let own = std::fs::read_to_string("/proc/self/comm").unwrap();
             assert_eq!(
