@@ -32,6 +32,9 @@ struct Inner {
     /// Test hooks: calls to these fail with `Unavailable` while set.
     fail_setting_deletes: bool,
     fail_settings_reads: bool,
+    fail_make_durable: bool,
+    /// The settings as they were at the last `make_durable` call.
+    settings_at_barrier: Option<BTreeMap<String, String>>,
     /// `put_setting` commits this long after it is called, on a task the
     /// caller cannot cancel, as a slow disk finishing after a timeout would.
     put_setting_delay: std::time::Duration,
@@ -60,6 +63,17 @@ impl MemoryStateStore {
     /// Makes `delete_setting` fail, to test a failure between two writes.
     pub fn fail_setting_deletes(&self, fail: bool) {
         self.lock().fail_setting_deletes = fail;
+    }
+
+    /// Makes `make_durable` fail, to test a barrier that cannot be reached.
+    pub fn fail_make_durable(&self, fail: bool) {
+        self.lock().fail_make_durable = fail;
+    }
+
+    /// The device settings as they were when `make_durable` last ran, to
+    /// check what the barrier covered.
+    pub fn settings_at_barrier(&self) -> Option<BTreeMap<String, String>> {
+        self.lock().settings_at_barrier.clone()
     }
 
     /// Makes `put_setting` commit `delay` after the call, even when the caller
@@ -315,6 +329,16 @@ impl StateStore for MemoryStateStore {
                 return Err(StateError::Unavailable("deletes are failing".to_owned()));
             }
             Ok(s.settings.remove(&id).is_some())
+        })
+    }
+
+    fn make_durable(&self) -> BoxFuture<'_, Result<(), StateError>> {
+        self.run(|s| {
+            s.settings_at_barrier = Some(s.settings.clone());
+            if s.fail_make_durable {
+                return Err(StateError::Unavailable("the barrier is failing".to_owned()));
+            }
+            Ok(())
         })
     }
 
