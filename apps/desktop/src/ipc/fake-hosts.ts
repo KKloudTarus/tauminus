@@ -44,7 +44,50 @@ export function fakeHostAddress(id: string): string | undefined {
   return addresses.get(id);
 }
 
-export function fakeHosts(): HostsClient {
+/** Hosts and groups that exist before the app starts. A host names its group; a group names its parent. */
+export interface FakeHostsSeed {
+  groups?: readonly { name: string; parent?: string }[];
+  hosts?: readonly {
+    label: string;
+    address: string;
+    user?: string;
+    group?: string;
+    tags?: readonly string[];
+  }[];
+}
+
+/** The key where a browser test leaves what the fakes start with, as JSON by client (`e2e/scenarios.ts`). */
+export const E2E_SEED_KEY = "tauminus.e2e.seed";
+
+/** Whether `value` has the lists a seed has, whatever they hold. */
+function isHostsSeed(value: unknown): value is FakeHostsSeed {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (!("groups" in value) || Array.isArray(value.groups)) &&
+    (!("hosts" in value) || Array.isArray(value.hosts))
+  );
+}
+
+/**
+ * The hosts a browser test seeded before the app started, or `undefined`:
+ * nothing stored, or text that is not a seed. O(n) in the seed's size.
+ */
+export function e2eHostsSeed(
+  storage: Pick<Storage, "getItem"> = window.localStorage,
+): FakeHostsSeed | undefined {
+  try {
+    const raw = storage.getItem(E2E_SEED_KEY);
+    if (raw === null) return undefined;
+    const seed: unknown = JSON.parse(raw);
+    if (typeof seed !== "object" || seed === null || !("hosts" in seed)) return undefined;
+    return isHostsSeed(seed.hosts) ? seed.hosts : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function fakeHosts(seed: FakeHostsSeed = {}): HostsClient {
   let groups: GroupView[] = [];
   let hosts: Omit<HostView, "target" | "problem" | "guarded" | "forwardsAgent">[] = [];
   let next = 1;
@@ -137,6 +180,21 @@ export function fakeHosts(): HostsClient {
     hosts = [...hosts.filter((h) => h.id !== host.id), host];
     addresses.set(host.id, host.address);
   };
+
+  for (const group of seed.groups ?? []) {
+    const parent = groups.find((g) => g.name === group.parent)?.id ?? null;
+    groups.push({ id: id(), name: group.name, parent, settings: {} });
+  }
+  for (const host of seed.hosts ?? []) {
+    saveHost({
+      label: host.label,
+      address: host.address,
+      group: groups.find((g) => g.name === host.group)?.id ?? null,
+      tags: [...(host.tags ?? [])],
+      settings: host.user ? { user: host.user } : {},
+      forwards: [],
+    });
+  }
 
   return {
     list: async () => view(),

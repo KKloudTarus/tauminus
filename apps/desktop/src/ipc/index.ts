@@ -199,10 +199,11 @@ export async function sessionClient(): Promise<SessionClient> {
   return (await import("./sessions.ts")).tauriSessions;
 }
 
-/** The hosts client for this build; the `e2e` build keeps hosts in memory. */
+/** The hosts client for this build; the `e2e` build keeps hosts in memory, starting with the ones a test seeded. */
 export async function hostsClient(): Promise<HostsClient> {
   if (import.meta.env.MODE === "e2e") {
-    return (await import("./fake-hosts.ts")).fakeHosts();
+    const { e2eHostsSeed, fakeHosts } = await import("./fake-hosts.ts");
+    return fakeHosts(e2eHostsSeed());
   }
   return (await import("./hosts.ts")).tauriHosts;
 }
