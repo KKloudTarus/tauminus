@@ -40,6 +40,8 @@ struct Inner {
     /// `put_setting` commits this long after it is called, on a task the
     /// caller cannot cancel, as a slow disk finishing after a timeout would.
     put_setting_delay: std::time::Duration,
+    /// Calls to `save_workspace` that wrote.
+    workspace_saves: usize,
 }
 
 /// The state store held in memory. Calls apply when made, under one lock.
@@ -82,6 +84,12 @@ impl MemoryStateStore {
     /// stops waiting for it.
     pub fn set_put_setting_delay(&self, delay: std::time::Duration) {
         self.lock().put_setting_delay = delay;
+    }
+
+    /// How many times `save_workspace` wrote, to test how often a caller
+    /// writes.
+    pub fn workspace_saves(&self) -> usize {
+        self.lock().workspace_saves
     }
 
     /// Makes `settings` fail, to test a device store that cannot be read.
@@ -250,6 +258,7 @@ impl StateStore for MemoryStateStore {
                     max: MAX_TABS,
                 });
             }
+            s.workspace_saves += 1;
             insert_set(s, set);
             Ok(())
         })

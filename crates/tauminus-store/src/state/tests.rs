@@ -2370,10 +2370,11 @@ fn a_version_1_file_moves_to_version_2_with_its_workspaces() {
             .as_deref(),
         Some("{}")
     );
-    assert!(
+    assert_eq!(
         futures_block(store.project_selections("w1".into()))
             .unwrap()
-            .is_empty()
+            .len(),
+        0
     );
     drop(store);
     let conn = Connection::open(dir.db()).unwrap();
