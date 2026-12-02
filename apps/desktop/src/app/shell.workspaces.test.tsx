@@ -173,6 +173,31 @@ describe("AppShell workspaces", () => {
     expect(store.saved?.tabs[1]?.tree.kind).toBe("split");
   });
 
+  it("closes only after the changes made while its last save was on its way", async () => {
+    const store = fakeWorkspace();
+    const app = shell();
+    await app.restoreWorkspace(store);
+    await settle();
+    const releaseFirst = store.holdSaves();
+    app.workspace.newTab();
+    await settle();
+    // The close starts while that save is still with the backend, and the
+    // layout changes once more before it lands.
+    let closed = false;
+    const closing = store.close().then(() => {
+      closed = true;
+    });
+    const releaseSecond = store.holdSaves();
+    app.workspace.split("row");
+    releaseFirst();
+    await settle();
+    expect(closed).toBe(false);
+    releaseSecond();
+    await closing;
+    expect(store.saved?.tabs).toHaveLength(2);
+    expect(store.saved?.tabs[1]?.tree.kind).toBe("split");
+  });
+
   it("does not save the tabs it closes when it goes away", async () => {
     const store = fakeWorkspace();
     const app = shell();

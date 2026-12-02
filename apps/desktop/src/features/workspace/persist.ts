@@ -141,10 +141,15 @@ export class WorkspaceSaver {
     });
   }
 
-  /** Sends what is queued now and resolves once the backend has every copy. */
+  /**
+   * Sends what is queued and resolves once the backend has every copy,
+   * including copies of changes made while it waited.
+   */
   async drain(): Promise<void> {
     if (this.#queued) this.#send();
-    await this.#sending;
+    const sending = this.#sending;
+    await sending;
+    if (this.#queued || sending !== this.#sending) await this.drain();
   }
 
   #send(): void {

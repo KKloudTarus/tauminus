@@ -668,12 +668,15 @@ pub fn run() -> anyhow::Result<()> {
                 let handle = app.handle().clone();
                 let this = window.clone();
                 window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                        && let Some(asked) = handle.state::<workspaces::CloseGate>().begin()
-                    {
-                        // The view may still be sending its last change: ask
-                        // it to finish, write what is pending, then close.
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        // Every request waits for the save: the first asks
+                        // the view to send its last change, writes what is
+                        // pending and then closes the window; a request made
+                        // meanwhile changes nothing.
                         api.prevent_close();
+                        let Some(asked) = handle.state::<workspaces::CloseGate>().begin() else {
+                            return;
+                        };
                         let handle = handle.clone();
                         let window = this.clone();
                         tauri::async_runtime::spawn(async move {

@@ -35,6 +35,11 @@ export interface FakeWorkspace extends WorkspacesClient {
   readonly saved: WorkspaceSpec | undefined;
   /** Closes the window as the backend does: drains the view first. */
   close(): Promise<void>;
+  /**
+   * Holds the saves that start from now on until the returned function is
+   * called, as a slow backend would.
+   */
+  holdSaves(): () => void;
 }
 
 function panes(tree: PaneTreeSpec): number {
@@ -91,7 +96,19 @@ export function fakeWorkspace(options: FakeWorkspaceOptions = {}): FakeWorkspace
   }
   let saves = 0;
   let drain: (() => Promise<void>) | undefined;
+  let held: Promise<void> | undefined;
   return {
+    holdSaves() {
+      const release: { done?: () => void } = {};
+      const promise = new Promise<void>((done) => {
+        release.done = done;
+      });
+      held = promise;
+      return () => {
+        if (held === promise) held = undefined;
+        release.done?.();
+      };
+    },
     async onClose(handler) {
       drain = handler;
     },
@@ -117,6 +134,7 @@ export function fakeWorkspace(options: FakeWorkspaceOptions = {}): FakeWorkspace
     },
     async save(workspace) {
       check(workspace);
+      if (held) await held;
       saves += 1;
       saved = structuredClone(workspace);
       try {

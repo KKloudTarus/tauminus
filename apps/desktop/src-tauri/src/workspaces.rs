@@ -497,6 +497,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_close_starts_once_and_needs_no_view() {
+        let gate = CloseGate::default();
+        // No view asked to be told: the close goes ahead without waiting.
+        assert_eq!(gate.begin(), Some(false));
+        // A second request joins the close already under way.
+        assert_eq!(gate.begin(), None);
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_the_view_ends_on_its_answer() {
+        let gate = CloseGate::default();
+        gate.answered.notify_one();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.answered(Duration::from_secs(30)),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[test]
     fn a_workspace_crosses_ipc_and_back() {
         let json = r#"{
           "tabs": [{
