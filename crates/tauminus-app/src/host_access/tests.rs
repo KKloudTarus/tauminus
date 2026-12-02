@@ -961,3 +961,54 @@ async fn a_new_connection_for_the_host_gets_fresh_open_slots() {
     assert!(!Arc::ptr_eq(&old, &new));
     assert_eq!(new.available_permits(), OPENS_PER_HOST);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_old_connection_keeps_its_exhausted_set_after_a_new_one_appears() {
+    let r = rig();
+    r.conn.set_mode(OpenMode::Stall);
+    let a = r.slots();
+    for _ in 0..OPENS_PER_HOST {
+        let request = ExecRequest::new(vec!["dead".into()]).limited(10, Duration::from_secs(1));
+        assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
+    }
+    assert_eq!(a.available_permits(), 0);
+    // A second connection for the same host id appears and is used.
+    let fresh = Arc::new(FakeConn::default());
+    let id = HostId::parse("web").unwrap();
+    let b = r
+        .hosts
+        .slots(&id, &(Arc::clone(&fresh) as Arc<dyn SshConnection>));
+    assert_eq!(b.available_permits(), OPENS_PER_HOST);
+    // A request still on the first one looks its set up again: the same
+    // semaphore, still exhausted, not four fresh permits.
+    let again = r.slots();
+    assert!(Arc::ptr_eq(&a, &again));
+    assert_eq!(again.available_permits(), 0);
+    assert!(!Arc::ptr_eq(&a, &b));
+    // And B's set is still B's.
+    let b_again = r
+        .hosts
+        .slots(&id, &(Arc::clone(&fresh) as Arc<dyn SshConnection>));
+    assert!(Arc::ptr_eq(&b, &b_again));
+}
+
+#[tokio::test]
+async fn sets_of_dead_connections_are_dropped_on_lookup() {
+    let r = rig();
+    let id = HostId::parse("web").unwrap();
+    let _first = r.slots();
+    for _ in 0..3 {
+        let gone = Arc::new(FakeConn::default());
+        let _ = r
+            .hosts
+            .slots(&id, &(Arc::clone(&gone) as Arc<dyn SshConnection>));
+        // `gone` drops here: its weak entry is dead.
+    }
+    let _ = r.slots();
+    let opens = r.hosts.opens.lock().unwrap();
+    assert_eq!(
+        opens.get(&id).unwrap().len(),
+        1,
+        "only the live connection's set"
+    );
+}

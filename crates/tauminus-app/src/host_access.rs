@@ -121,7 +121,7 @@ pub struct SshHosts {
     logins: Arc<dyn LoginSource>,
     connections: Arc<Connections>,
     families: Mutex<HashMap<HostId, OsFamily>>,
-    opens: Mutex<HashMap<HostId, Opens>>,
+    opens: Mutex<HashMap<HostId, Vec<Opens>>>,
 }
 
 impl std::fmt::Debug for SshHosts {
@@ -157,26 +157,29 @@ impl SshHosts {
     /// [`OPENS_PER_HOST`] opens outstanding on it, whoever still waits. They
     /// belong to the connection, not to the host id: when the pool hands out
     /// another connection for the host (it was repointed, or the old one
-    /// closed), that one gets a fresh set. The old connection's pending opens
-    /// keep the old set and release their permits there.
+    /// closed), that one gets a fresh set, and the old connection keeps its
+    /// own until it is gone. The list per host is bounded by the connections
+    /// alive at once; dead entries are dropped on each lookup.
     fn slots(&self, id: &HostId, connection: &Arc<dyn SshConnection>) -> Arc<Semaphore> {
         let mut opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(known) = opens.get(id)
-            && known
+        let sets = opens.entry(id.clone()).or_default();
+        // A set lives as long as its connection: dead ones go, live ones stay
+        // even when another connection for the host has appeared, so a request
+        // still on the old connection finds its own exhausted set again.
+        sets.retain(|known| known.connection.strong_count() > 0);
+        if let Some(known) = sets.iter().find(|known| {
+            known
                 .connection
                 .upgrade()
                 .is_some_and(|c| same_connection(&c, connection))
-        {
+        }) {
             return Arc::clone(&known.slots);
         }
         let slots = Arc::new(Semaphore::new(OPENS_PER_HOST));
-        opens.insert(
-            id.clone(),
-            Opens {
-                connection: Arc::downgrade(connection),
-                slots: Arc::clone(&slots),
-            },
-        );
+        sets.push(Opens {
+            connection: Arc::downgrade(connection),
+            slots: Arc::clone(&slots),
+        });
         slots
     }
 
