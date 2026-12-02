@@ -16,10 +16,12 @@ mod files;
 mod fill;
 mod forwards;
 pub mod history;
+mod host_access;
 mod hosts;
 mod local;
 mod mosh;
 pub mod ports;
+mod projects;
 pub mod recording;
 mod serial;
 mod session;
@@ -43,9 +45,11 @@ pub use fill::{Fill, FillError, Offer};
 pub use forwards::{
     CheckError, Failure, Forwards, HostMark, Phase, RuleSource, RuleState, StartError, Ticket,
 };
+pub use host_access::{BookLogins, LoginSource, Routed, SshHosts};
 pub use hosts::{Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, Reading};
 pub use local::LocalShells;
 pub use mosh::{MoshOpenError, MoshSessions};
+pub use projects::{AddedProject, GitInfo, ProjectEntry, Projects, ProjectsError};
 pub use serial::SerialSessions;
 pub use session::{RECENT_OUTPUT, SessionConfig, SessionError, SessionManager, SessionSlot};
 pub use snippets::{Skipped, SnippetBook, SnippetBookError, startup_text};

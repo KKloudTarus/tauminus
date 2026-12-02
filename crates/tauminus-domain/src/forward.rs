@@ -8,7 +8,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use thiserror::Error;
 
-use crate::hosts::{ForwardId, HostId, Label, MAX_LABEL, ProjectId};
+use crate::hosts::{ForwardId, HostId, Label, MAX_LABEL};
+use crate::project::ProjectId;
 use crate::ssh::HostName;
 
 /// Most rules one host keeps.
