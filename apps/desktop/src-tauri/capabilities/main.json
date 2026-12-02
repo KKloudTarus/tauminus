@@ -117,6 +117,7 @@
     "allow-settings-override",
     "allow-settings-clear-override",
     "allow-settings-reset-group",
-    "allow-settings-import-legacy"
+    "allow-settings-import-legacy",
+    "allow-settings-settled"
   ]
 }

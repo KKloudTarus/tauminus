@@ -304,6 +304,84 @@ async function kinds(id: string) {
   return list.find((v) => v.id === id)?.kind;
 }
 
+/**
+ * A client whose `set` answers Busy at once. The change finishes `after` ms
+ * later (committing, or failing). `settled` waits for that, up to 30 s per
+ * call like the backend, and says pending when the bound ran out first.
+ */
+function busyClient(real: SettingsClient, after: number, fails = false) {
+  const calls = { settled: 0 };
+  let finished: Promise<void> = Promise.resolve();
+  const client: SettingsClient = {
+    ...real,
+    set: (id, value) => {
+      finished = new Promise<void>((resolve) => {
+        setTimeout(() => {
+          if (fails) resolve();
+          else void real.set(id, value).then(() => resolve());
+        }, after);
+      });
+      return Promise.reject(new SessionCommandError({ code: "busy", message: "may still apply" }));
+    },
+    settled: async () => {
+      calls.settled += 1;
+      const done = await Promise.race([
+        finished.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 30_000)),
+      ]);
+      return { pending: !done, settings: await real.list() };
+    },
+  };
+  return { client, calls };
+}
+
+describe("a write the backend still had pending for long", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("is shown when it lands 6 s after Busy", async () => {
+    vi.useFakeTimers();
+    const { client } = busyClient(fakeSettings(), 6000);
+    const storage = new SettingsStorage(memory(), client, await client.list());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    storage.setItem("tauminus.theme", "dark");
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(storage.getItem("tauminus.theme")).toBeNull();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(storage.getItem("tauminus.theme")).toBe("dark");
+    warn.mockRestore();
+  });
+
+  it("is shown when it lands 40 s after Busy, after a second wait round", async () => {
+    vi.useFakeTimers();
+    const { client, calls } = busyClient(fakeSettings(), 40_000);
+    const storage = new SettingsStorage(memory(), client, await client.list());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    storage.setItem("tauminus.theme", "dark");
+    await vi.advanceTimersByTimeAsync(35_000);
+    // The first wait ended pending at 30 s and was asked again.
+    expect(calls.settled).toBe(2);
+    expect(storage.getItem("tauminus.theme")).toBeNull();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(storage.getItem("tauminus.theme")).toBe("dark");
+    expect(calls.settled).toBe(2);
+    warn.mockRestore();
+  });
+
+  it("keeps the old value and stops waiting when the change fails", async () => {
+    vi.useFakeTimers();
+    const real = fakeSettings();
+    await real.set("appearance.theme", "light");
+    const { client, calls } = busyClient(real, 3000, true);
+    const storage = new SettingsStorage(memory(), client, await client.list());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    storage.setItem("tauminus.theme", "dark");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(storage.getItem("tauminus.theme")).toBe("light");
+    expect(calls.settled).toBe(1);
+    warn.mockRestore();
+  });
+});
+
 describe("a write the backend still had pending", () => {
   afterEach(() => vi.useRealTimers());
 

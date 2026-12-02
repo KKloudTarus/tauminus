@@ -398,6 +398,12 @@ export const commands = {
 	 *  in `delete`, after this returns.
 	 */
 	settingsImportLegacy: (entries: LegacyEntryInput[]) => typedError<LegacyReportView, CommandError>(__TAURI_INVOKE("settings_import_legacy", { entries })),
+	/**
+	 *  Waits up to 30 s for the change that was still being saved when its
+	 *  command answered Busy, then returns whether one is still pending and the
+	 *  settings now. The view asks again while `pending` is true.
+	 */
+	settingsSettled: () => typedError<SettledView, CommandError>(__TAURI_INVOKE("settings_settled")),
 };
 
 /* Types */
@@ -1184,6 +1190,14 @@ export type SettingsSpec = {
 	 *  groups', this level's first.
 	 */
 	triggers?: string[] | null,
+};
+
+/**  The answer to waiting for a change that was still being saved. */
+export type SettledView = {
+	/**  A change is still being saved: ask again. */
+	pending: boolean,
+	/**  The settings for the App scope as they are now. */
+	settings: SettingView[],
 };
 
 export type SetupSpec = { kind: "locked" } | { kind: "off" } | { kind: "on"; through: TargetKind; shown: string };

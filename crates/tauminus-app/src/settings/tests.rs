@@ -1124,3 +1124,40 @@ async fn a_shared_only_import_needs_no_barrier() {
     assert_eq!(report.delete, ["tauminus.theme"]);
     assert!(r.state.settings_at_barrier().is_none());
 }
+
+#[tokio::test]
+async fn settled_answers_when_the_pending_change_has_finished() {
+    let (book, file, _) = late_rig().await;
+    let err = book
+        .write(&Scope::App, "files.depth", Value::Int(5))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SettingsBookError::TimedOut(_)));
+    // Still being saved: a short wait says so.
+    assert!(!book.settled(Duration::from_millis(10)).await);
+    assert_eq!(
+        book.get("files.depth", None).unwrap().1,
+        ValueSource::Default
+    );
+    // A longer wait returns when the store has committed, and the book
+    // already shows the value.
+    assert!(book.settled(Duration::from_secs(2)).await);
+    assert_eq!(file.contents().app.get("files.depth"), Some(&Value::Int(5)));
+    assert_eq!(book.get("files.depth", None).unwrap().0, Value::Int(5));
+    // Nothing pending: it answers at once.
+    assert!(book.settled(Duration::from_millis(10)).await);
+}
+
+#[tokio::test]
+async fn settled_also_answers_when_the_change_failed() {
+    let (book, file, _) = late_rig().await;
+    let mut other = file.contents();
+    other.app.insert("term.bell".into(), Value::Bool(true));
+    file.change_elsewhere(other);
+    let _ = book.write(&Scope::App, "files.depth", Value::Int(5)).await;
+    assert!(book.settled(Duration::from_secs(2)).await);
+    assert_eq!(
+        book.get("files.depth", None).unwrap().1,
+        ValueSource::Default
+    );
+}

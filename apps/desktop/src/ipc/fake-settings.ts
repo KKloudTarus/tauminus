@@ -240,6 +240,8 @@ export function fakeSettings(
         save();
         return view(host);
       }),
+    // Every change here finishes before it answers, so nothing is ever pending.
+    settled: () => run(() => ({ pending: false, settings: view(undefined) })),
     importLegacy: (entries: LegacyEntryInput[]): Promise<LegacyReportView> =>
       run(() => {
         const report: LegacyReportView = { delete: [], kept: [] };

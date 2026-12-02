@@ -168,6 +168,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         settings::settings_clear_override,
         settings::settings_reset_group,
         settings::settings_import_legacy,
+        settings::settings_settled,
     ])
 }
 

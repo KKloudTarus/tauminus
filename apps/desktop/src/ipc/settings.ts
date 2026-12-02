@@ -6,11 +6,12 @@ import {
   type LegacyReportView,
   type SettingValueSpec,
   type SettingView,
+  type SettledView,
   commands,
 } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 
-export type { LegacyEntryInput, LegacyReportView, SettingValueSpec, SettingView };
+export type { LegacyEntryInput, LegacyReportView, SettingValueSpec, SettingView, SettledView };
 
 /** A setting's value as the view handles it. Whole numbers only. */
 export type SettingValue = boolean | number | string;
@@ -33,6 +34,12 @@ export interface SettingsClient {
   clearOverride(host: string, id: string): Promise<SettingView[]>;
   /** Resets one group in the App scope, or in one host's overrides. */
   resetGroup(group: string, host?: string): Promise<SettingView[]>;
+  /**
+   * Waits (the backend bounds one call at about 30 s) for the change that
+   * was still being saved when a command answered Busy. `pending` stays true
+   * while it is; the settings are the App scope as they are now.
+   */
+  settled(): Promise<SettledView>;
   /** Moves the old webview keys in; the answer says which keys to delete. */
   importLegacy(entries: LegacyEntryInput[]): Promise<LegacyReportView>;
 }
@@ -79,5 +86,6 @@ export const tauriSettings: SettingsClient = {
   override: (host, id, value) => unwrap(commands.settingsOverride(host, id, toSpec(value))),
   clearOverride: (host, id) => unwrap(commands.settingsClearOverride(host, id)),
   resetGroup: (group, host) => unwrap(commands.settingsResetGroup(host ?? null, group)),
+  settled: () => unwrap(commands.settingsSettled()),
   importLegacy: (entries) => unwrap(commands.settingsImportLegacy(entries)),
 };

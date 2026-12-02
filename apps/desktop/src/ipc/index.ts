@@ -47,6 +47,7 @@ export {
   type LegacyReportView,
   type SettingValue,
   type SettingView,
+  type SettledView,
   type SettingsClient,
   LEGACY_KEYS,
   fromSpec as settingFromSpec,

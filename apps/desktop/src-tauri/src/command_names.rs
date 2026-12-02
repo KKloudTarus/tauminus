@@ -120,4 +120,5 @@ const COMMANDS: &[&str] = &[
     "settings_clear_override",
     "settings_reset_group",
     "settings_import_legacy",
+    "settings_settled",
 ];

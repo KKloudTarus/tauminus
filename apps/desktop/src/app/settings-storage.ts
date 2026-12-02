@@ -15,8 +15,12 @@ import {
 /** How long the shell waits for the settings store at start before it renders with defaults. */
 export const SETTINGS_WAIT_MS = 3000;
 
-/** Waits between re-reads after a write that was still pending when it answered; about 5 s in all. */
-export const SETTLE_BACKOFF_MS: readonly number[] = [200, 400, 800, 1600, 2000];
+/** Fast path after a write that answered Busy: quick re-reads for a commit that lands at once. */
+export const SETTLE_BACKOFF_MS: readonly number[] = [200, 400, 800];
+/** The most the shim waits for a pending write in all, across `settled` calls of about 30 s each. */
+export const SETTLE_TOTAL_MS = 5 * 60 * 1000;
+/** Wait before asking again when the `settled` call itself failed. */
+const SETTLE_RETRY_MS = 2000;
 
 function sameView(a: SettingView, b: SettingView): boolean {
   return a.source === b.source && JSON.stringify(a.value) === JSON.stringify(b.value);
@@ -177,24 +181,46 @@ export class SettingsStorage implements Storage {
     for (const key of this.#views.keys()) this.removeItem(key);
   }
 
-  /** Re-reads with a growing wait until the key's value changes or the waits run out. */
+  /**
+   * After a Busy answer: a few quick re-reads, then the backend's completion
+   * signal, asked again while a change is still pending, up to
+   * `SETTLE_TOTAL_MS`. The view takes the settled value for the key, which is
+   * the old one when the change failed, and stops waiting.
+   */
   async #settle(key: string, mine: number, id: string): Promise<void> {
+    const started = Date.now();
+    const adopt = (views: readonly SettingView[]): boolean => {
+      const stored = views.find((v) => v.id === id);
+      const shown = this.#views.get(key);
+      if (!stored || !shown || this.#latest.get(key) !== mine) return false;
+      if (sameView(stored, shown)) return false;
+      this.#views.set(key, stored);
+      return true;
+    };
     // The waits are sequential on purpose: each follows the last answer.
     /* oxlint-disable no-await-in-loop */
     for (const wait of SETTLE_BACKOFF_MS) {
       await new Promise((resolve) => setTimeout(resolve, wait));
       if (this.#latest.get(key) !== mine) return;
       try {
-        const stored = (await this.#client.list()).find((v) => v.id === id);
-        const shown = this.#views.get(key);
-        if (stored && shown && this.#latest.get(key) === mine && !sameView(stored, shown)) {
-          this.#views.set(key, stored);
-          return;
-        }
+        if (adopt(await this.#client.list())) return;
       } catch (error) {
         console.warn(`could not re-read ${id}`, error);
       }
     }
+    while (Date.now() - started < SETTLE_TOTAL_MS) {
+      if (this.#latest.get(key) !== mine) return;
+      try {
+        const answer = await this.#client.settled();
+        if (this.#latest.get(key) !== mine) return;
+        adopt(answer.settings);
+        if (!answer.pending) return;
+      } catch (error) {
+        console.warn(`could not wait for ${id}`, error);
+        await new Promise((resolve) => setTimeout(resolve, SETTLE_RETRY_MS));
+      }
+    }
+    console.warn(`gave up waiting for ${id}`);
     /* oxlint-enable no-await-in-loop */
   }
 

@@ -129,6 +129,16 @@ pub(crate) struct SettingView {
     pub(crate) source: SettingSourceSpec,
 }
 
+/// The answer to waiting for a change that was still being saved.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SettledView {
+    /// A change is still being saved: ask again.
+    pub(crate) pending: bool,
+    /// The settings for the App scope as they are now.
+    pub(crate) settings: Vec<SettingView>,
+}
+
 /// A legacy webview key and the text it held.
 #[derive(Debug, Clone, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -152,6 +162,9 @@ pub(crate) struct LegacyReportView {
     pub(crate) delete: Vec<String>,
     pub(crate) kept: Vec<LegacyKeptView>,
 }
+
+/// How long one `settings_settled` call waits for a change in flight.
+const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
 
@@ -262,6 +275,22 @@ pub(crate) async fn settings_list(
     let book = settings.book()?;
     let host = host.as_deref().map(host_id).transpose()?;
     Ok(list_for(book, host.as_ref()))
+}
+
+/// Waits up to 30 s for the change that was still being saved when its
+/// command answered Busy, then returns whether one is still pending and the
+/// settings now. The view asks again while `pending` is true.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn settings_settled(
+    settings: State<'_, Settings>,
+) -> Result<SettledView, CommandError> {
+    let book = settings.book()?;
+    let settled = book.settled(SETTLE_WAIT).await;
+    Ok(SettledView {
+        pending: !settled,
+        settings: list_for(book, None),
+    })
 }
 
 /// Sets a value in the App scope. A device setting is kept on this device.

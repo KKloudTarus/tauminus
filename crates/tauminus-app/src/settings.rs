@@ -801,6 +801,18 @@ impl SettingsBook {
         }
     }
 
+    /// Waits up to `wait` for the change in flight, if any, to settle. `true`
+    /// when nothing is pending now, so the settings read afterwards are what
+    /// the stores hold (a change that failed left them as they were);
+    /// `false` when a change is still being saved. This is the completion
+    /// signal for a caller that was told a change timed out: it asks again
+    /// while the answer is `false`. Never waits for readers.
+    pub async fn settled(&self, wait: Duration) -> bool {
+        timeout(wait, Arc::clone(&self.core.writer).lock_owned())
+            .await
+            .is_ok()
+    }
+
     /// Writes `value` in `scope`: the App value, or a host's override.
     /// A write in Host scope never touches the App value.
     ///
