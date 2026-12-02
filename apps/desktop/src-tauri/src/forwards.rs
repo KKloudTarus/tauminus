@@ -4,7 +4,6 @@
 //! Port forwarding over IPC: the rules a host saves, and starting,
 //! applying, stopping, checking and watching them.
 
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
