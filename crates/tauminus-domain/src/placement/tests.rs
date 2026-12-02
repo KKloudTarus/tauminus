@@ -649,3 +649,37 @@ fn nested_roots_are_tried_deepest_first() {
     let s = session(&host, OsFamily::Posix, &refs);
     assert_eq!(place(&s, &projects, &nobody()), suggested("p511"));
 }
+
+#[test]
+fn a_home_of_another_os_family_leaves_tilde_unassigned() {
+    let host = saved("h1");
+    let projects = list(OsFamily::Posix, &host, &[("a", "/srv/a")]);
+    let mut s = session(&host, OsFamily::Windows, &[Some("~")]);
+    s.home = Some(HostPath::parse(OsFamily::Posix, "/srv/a").unwrap());
+    for dir in ["~", "~/x", r"~\x"] {
+        s.windows = vec![window(0, Some(dir))];
+        let p = place(&s, &projects, &nobody());
+        assert_eq!(
+            p,
+            Placement::Unassigned {
+                reason: UnassignedReason::HomeOtherOs { window: 0 }
+            },
+            "{dir}"
+        );
+    }
+    assert_eq!(
+        reason(&place(&s, &projects, &nobody())),
+        "Window 0 starts in ~ and the home folder is written for another system"
+    );
+    // The other way round, and the matching families still resolve.
+    let mut p = session(&host, OsFamily::Posix, &[Some("~"), Some("~/x")]);
+    p.home = Some(HostPath::parse(OsFamily::Windows, r"C:\Users\a").unwrap());
+    assert!(matches!(
+        place(&p, &projects, &nobody()),
+        Placement::Unassigned {
+            reason: UnassignedReason::HomeOtherOs { .. }
+        }
+    ));
+    p.home = Some(HostPath::parse(OsFamily::Posix, "/srv/a").unwrap());
+    assert_eq!(place(&p, &projects, &nobody()), suggested("a"));
+}

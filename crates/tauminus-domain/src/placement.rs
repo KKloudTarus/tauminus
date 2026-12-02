@@ -53,6 +53,7 @@ pub enum UnassignedReason {
     NoWindows,
     NoDirectory { window: u32 },
     HomeUnknown { window: u32 },
+    HomeOtherOs { window: u32 },
     BadDirectory { window: u32, error: PathError },
     Outside { window: u32 },
     Span { projects: usize },
@@ -71,6 +72,10 @@ impl fmt::Display for UnassignedReason {
                     "Window {window} starts in ~ and the home folder is unknown"
                 )
             }
+            Self::HomeOtherOs { window } => write!(
+                f,
+                "Window {window} starts in ~ and the home folder is written for another system"
+            ),
             Self::BadDirectory { window, error } => {
                 write!(f, "Window {window} has an unusable directory: {error}")
             }
@@ -111,6 +116,9 @@ fn resolve(
     };
     let parsed = match (rest, home) {
         (Some(_), None) => return Err(UnassignedReason::HomeUnknown { window }),
+        (Some(_), Some(home)) if home.family() != os => {
+            return Err(UnassignedReason::HomeOtherOs { window });
+        }
         (Some(""), Some(home)) => Ok(home.clone()),
         // `rest` starts with a separator, so the home loses its own trailing
         // one: exactly one separator joins them.
