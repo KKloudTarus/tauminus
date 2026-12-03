@@ -23,6 +23,19 @@ impl InventoryStore for Memory {
         })
     }
 }
+/// The login binding every host currently resolves to; tests edit it to repoint a host.
+#[derive(Default)]
+struct Bind(Mutex<Option<String>>);
+impl Bind {
+    fn set(&self, binding: &str) {
+        *self.0.lock().unwrap() = Some(binding.to_owned());
+    }
+}
+impl HostBindings for Bind {
+    fn current<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async { Ok(self.0.lock().unwrap().clone()) })
+    }
+}
 struct Fake {
     responses: Mutex<VecDeque<Result<ExecOutput, ExecError>>>,
     requests: Mutex<Vec<ExecRequest>>,
@@ -50,13 +63,19 @@ fn output(text: &str) -> Result<ExecOutput, ExecError> {
     })
 }
 fn setup(responses: Vec<Result<ExecOutput, ExecError>>) -> (Preflight, Arc<Fake>) {
+    let (preflight, fake, _) = setup_bound(responses);
+    (preflight, fake)
+}
+fn setup_bound(responses: Vec<Result<ExecOutput, ExecError>>) -> (Preflight, Arc<Fake>, Arc<Bind>) {
     let fake = Arc::new(Fake {
         responses: Mutex::new(responses.into()),
         requests: Mutex::new(Vec::new()),
     });
+    let bind = Arc::new(Bind::default());
     (
-        Preflight::new(fake.clone(), Arc::new(Memory::default())),
+        Preflight::new(fake.clone(), Arc::new(Memory::default()), bind.clone()),
         fake,
+        bind,
     )
 }
 fn round(shell: &str) -> Vec<Result<ExecOutput, ExecError>> {
@@ -223,7 +242,11 @@ impl HostExec for Hung {
 }
 #[tokio::test(start_paused = true)]
 async fn a_port_that_never_returns_is_still_bounded_to_fifteen_seconds_per_probe() {
-    let preflight = Preflight::new(Arc::new(Hung), Arc::new(Memory::default()));
+    let preflight = Preflight::new(
+        Arc::new(Hung),
+        Arc::new(Memory::default()),
+        Arc::new(Bind::default()),
+    );
     let result = preflight
         .preflight_run(&HostRef::Local, OsFamily::Posix, 0)
         .await
@@ -338,7 +361,8 @@ async fn rebinding_an_inventory_clears_previous_account_shell_preference() {
     let fixture = "found\tfish\t/bin/fish\t4\tunknown\tyes\n";
     let mut responses = round(fixture);
     responses.extend(round(""));
-    let (preflight, _) = setup(responses);
+    let (preflight, _, bind) = setup_bound(responses);
+    bind.set("account-a");
     preflight
         .run_bound(
             &HostRef::Local,
@@ -352,6 +376,7 @@ async fn rebinding_an_inventory_clears_previous_account_shell_preference() {
         .set_default_shell(&HostRef::Local, "/bin/fish", 2)
         .await
         .unwrap();
+    bind.set("account-b");
     let inventory = preflight
         .run_bound(
             &HostRef::Local,
@@ -436,4 +461,140 @@ async fn real_posix_version_and_auth_producers_do_not_mask_over_cap_output() {
     }
     std::fs::remove_file(program).unwrap();
     std::fs::remove_dir(directory).unwrap();
+}
+
+fn saved() -> HostRef {
+    HostRef::Saved(tauminus_domain::HostId::parse("prod").unwrap())
+}
+async fn checked_under(preflight: &Preflight, binding: &str, at: i64) -> HostInventory {
+    preflight
+        .run_bound(&saved(), OsFamily::Posix, at, Some(binding.into()))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_repointed_host_returns_no_facts_from_its_previous_endpoint() {
+    let mut responses = round("found\tfish\t/bin/fish\t4\tunknown\tyes\n");
+    responses.extend(round("found\tzsh\t/bin/zsh\t5\tunknown\tyes\n"));
+    let (preflight, _, bind) = setup_bound(responses);
+    bind.set("endpoint-a");
+    checked_under(&preflight, "endpoint-a", 1).await;
+    preflight
+        .set_default_shell(&saved(), "/bin/fish", 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        preflight
+            .inventory_get(&saved())
+            .await
+            .unwrap()
+            .default_shell
+            .as_deref(),
+        Some("/bin/fish")
+    );
+
+    bind.set("endpoint-b");
+    let cached = preflight.inventory_get(&saved()).await.unwrap();
+    assert!(
+        cached.probes.is_empty(),
+        "endpoint A tools and access facts"
+    );
+    assert!(cached.default_shell.is_none());
+    assert!(
+        preflight
+            .set_default_shell(&saved(), "/bin/fish", 3)
+            .await
+            .is_err(),
+        "a shell from endpoint A cannot be chosen for endpoint B"
+    );
+
+    let after = checked_under(&preflight, "endpoint-b", 4).await;
+    assert!(after.shell("/bin/zsh").is_some() && after.shell("/bin/fish").is_none());
+}
+
+#[tokio::test]
+async fn a_failed_lease_for_a_repointed_host_drops_the_old_endpoint_facts() {
+    let (preflight, _, bind) = setup_bound(round("found\tfish\t/bin/fish\t4\tunknown\tyes\n"));
+    bind.set("endpoint-a");
+    checked_under(&preflight, "endpoint-a", 1).await;
+    bind.set("endpoint-b");
+    let failed = preflight
+        .failed(&saved(), "connection refused", 5)
+        .await
+        .unwrap();
+    assert!(failed.default_shell.is_none());
+    for probe in &failed.probes {
+        assert_eq!(probe.status, CheckStatus::Failed);
+        assert!(
+            probe.data.is_empty(),
+            "{} kept endpoint A data",
+            probe.group
+        );
+        assert_eq!(probe.observed_ms, None);
+    }
+    assert_eq!(failed.host_binding.as_deref(), Some("endpoint-b"));
+    assert_eq!(preflight.inventory_get(&saved()).await.unwrap(), failed);
+}
+
+#[tokio::test]
+async fn a_lease_that_finishes_after_the_endpoint_was_edited_writes_nothing() {
+    let mut responses = round("found\tzsh\t/bin/zsh\t5\tunknown\tyes\n");
+    responses.extend(round("found\tfish\t/bin/fish\t4\tunknown\tyes\n"));
+    let (preflight, fake, bind) = setup_bound(responses);
+    // Endpoint A's lease is acquired, the host is repointed to B, and the
+    // refresh for B saves and gets a default before A's lease reaches the store.
+    bind.set("endpoint-b");
+    checked_under(&preflight, "endpoint-b", 2).await;
+    let chosen = preflight
+        .set_default_shell(&saved(), "/bin/zsh", 3)
+        .await
+        .unwrap();
+    let late = preflight
+        .run_bound(&saved(), OsFamily::Posix, 4, Some("endpoint-a".into()))
+        .await;
+    assert!(late.is_err(), "the old lease must be discarded");
+    assert_eq!(fake.requests.lock().unwrap().len(), 8, "no probe ran for A");
+    let now = preflight.inventory_get(&saved()).await.unwrap();
+    assert_eq!(now, chosen);
+    assert_eq!(now.default_shell.as_deref(), Some("/bin/zsh"));
+}
+
+/// Repoints the host while the first probe is running.
+struct Repoints {
+    bind: Arc<Bind>,
+}
+impl HostExec for Repoints {
+    fn run<'a>(
+        &'a self,
+        _: &'a HostRef,
+        _: ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        self.bind.set("endpoint-b");
+        Box::pin(async { output("found\tfish\t/bin/fish\t4\tunknown\tyes\n") })
+    }
+}
+#[tokio::test]
+async fn an_endpoint_edit_during_a_refresh_discards_that_refresh() {
+    let bind = Arc::new(Bind::default());
+    bind.set("endpoint-a");
+    let preflight = Preflight::new(
+        Arc::new(Repoints { bind: bind.clone() }),
+        Arc::new(Memory::default()),
+        bind.clone(),
+    );
+    let result = preflight
+        .run_bound(&saved(), OsFamily::Posix, 1, Some("endpoint-a".into()))
+        .await;
+    assert!(result.is_err());
+    assert!(
+        preflight
+            .store
+            .get(&saved())
+            .await
+            .unwrap()
+            .probes
+            .is_empty(),
+        "nothing was stored for the superseded binding"
+    );
 }

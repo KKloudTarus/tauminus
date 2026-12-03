@@ -22,24 +22,63 @@ pub trait InventoryStore: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<(), StateError>>;
 }
 
+/// Names the login a saved host would use right now. Facts are valid only for the
+/// binding they were observed under, so every read and write compares against it.
+pub trait HostBindings: Send + Sync + 'static {
+    /// `Ok(None)` for This computer. `Err` when the saved host cannot be resolved.
+    fn current<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<Option<String>, String>>;
+}
+
 pub struct Preflight {
     exec: Arc<dyn HostExec>,
     store: Arc<dyn InventoryStore>,
+    bindings: Arc<dyn HostBindings>,
     /// Serializes refresh and preference changes, so an old refresh cannot undo a choice.
     writer: tokio::sync::Mutex<()>,
 }
 
 impl Preflight {
-    pub fn new(exec: Arc<dyn HostExec>, store: Arc<dyn InventoryStore>) -> Self {
+    pub fn new(
+        exec: Arc<dyn HostExec>,
+        store: Arc<dyn InventoryStore>,
+        bindings: Arc<dyn HostBindings>,
+    ) -> Self {
         Self {
             exec,
             store,
+            bindings,
             writer: tokio::sync::Mutex::new(()),
         }
     }
 
+    /// Facts recorded for another endpoint or account are never returned.
     pub async fn inventory_get(&self, host: &HostRef) -> Result<HostInventory, StateError> {
-        self.store.get(host).await
+        let stored = self.store.get(host).await?;
+        Ok(match self.bindings.current(host).await {
+            Ok(current) => Self::bound(stored, current),
+            Err(_) => HostInventory::default(),
+        })
+    }
+
+    fn bound(stored: HostInventory, current: Option<String>) -> HostInventory {
+        if stored.host_binding == current {
+            stored
+        } else {
+            HostInventory {
+                host_binding: current,
+                ..HostInventory::default()
+            }
+        }
+    }
+
+    async fn still_current(&self, host: &HostRef, binding: Option<&str>) -> Result<(), StateError> {
+        match self.bindings.current(host).await {
+            Ok(current) if current.as_deref() == binding => Ok(()),
+            _ => Err(StateError::Invalid {
+                what: "host check",
+                why: "the saved host changed while the check ran",
+            }),
+        }
     }
 
     /// Caller supplies the transport's known family, never a shell name guessed from PATH.
@@ -72,6 +111,8 @@ impl Preflight {
         exec: &dyn HostExec,
     ) -> Result<HostInventory, StateError> {
         let _guard = self.writer.lock().await;
+        // A lease taken for an endpoint that was edited since never writes.
+        self.still_current(host, binding.as_deref()).await?;
         let mut inventory = self.store.get(host).await?;
         if inventory.host_binding != binding {
             inventory = HostInventory::default();
@@ -153,6 +194,8 @@ impl Preflight {
         {
             inventory.default_shell = None;
         }
+        self.still_current(host, inventory.host_binding.as_deref())
+            .await?;
         self.store.put(host, &inventory, checked_ms).await?;
         Ok(inventory)
     }
@@ -165,7 +208,13 @@ impl Preflight {
         checked_ms: i64,
     ) -> Result<HostInventory, StateError> {
         let _guard = self.writer.lock().await;
-        let mut inventory = self.store.get(host).await?;
+        let stored = self.store.get(host).await?;
+        let current = self.bindings.current(host).await;
+        let resolved = current.is_ok();
+        let mut inventory = match current {
+            Ok(current) => Self::bound(stored, current),
+            Err(_) => HostInventory::default(),
+        };
         for group in scripts::GROUPS {
             if let Some(probe) = inventory.probes.iter_mut().find(|p| p.group == group) {
                 probe.status = CheckStatus::Failed;
@@ -182,7 +231,10 @@ impl Preflight {
                 });
             }
         }
-        self.store.put(host, &inventory, checked_ms).await?;
+        // An unresolvable host has no binding to file the result under.
+        if resolved {
+            self.store.put(host, &inventory, checked_ms).await?;
+        }
         Ok(inventory)
     }
 
@@ -194,6 +246,8 @@ impl Preflight {
     ) -> Result<HostInventory, StateError> {
         let _guard = self.writer.lock().await;
         let mut inventory = self.store.get(host).await?;
+        self.still_current(host, inventory.host_binding.as_deref())
+            .await?;
         if inventory
             .probe("shells")
             .is_none_or(|p| p.status != CheckStatus::Found)

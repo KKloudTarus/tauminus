@@ -467,6 +467,7 @@ fn manage_projects<R: tauri::Runtime>(
                     Arc::new(tauminus_store::preflight::StateInventory::new(Arc::clone(
                         state,
                     ))),
+                    Arc::clone(&saved) as Arc<dyn tauminus_app::preflight::HostBindings>,
                 )),
                 Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,
             )

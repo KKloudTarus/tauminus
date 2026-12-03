@@ -182,6 +182,21 @@ impl HostExec for PreflightLease {
     }
 }
 
+impl crate::preflight::HostBindings for SshHosts {
+    fn current<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            match host {
+                HostRef::Local => Ok(None),
+                HostRef::Saved(id) => self
+                    .logins
+                    .login(id)
+                    .await
+                    .map(|login| Some(crate::preflight::login_binding(&login))),
+            }
+        })
+    }
+}
+
 struct NoPrompts;
 
 impl SnapshotEnv {
