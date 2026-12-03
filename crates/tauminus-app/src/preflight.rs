@@ -202,14 +202,9 @@ impl Preflight {
         Ok(inventory)
     }
 
-    /// The binding a check about to start attempts. Capture it before any await that
-    /// reaches the host and hand it to [`Self::failed`].
-    pub async fn attempted_binding(&self, host: &HostRef) -> Result<Option<String>, String> {
-        self.bindings.current(host).await
-    }
-
     /// Records transport/family-discovery failure through the same inventory path.
-    /// `attempted` is the binding the check started with. A failure for a binding the
+    /// `attempted` is the binding of the login the check resolved, taken from the same
+    /// lookup that built its lease, never from a second one. A failure for a binding the
     /// host no longer has is discarded, so it never lands on another endpoint's facts.
     /// An unresolved binding is reported in the result and never stored.
     pub async fn failed(

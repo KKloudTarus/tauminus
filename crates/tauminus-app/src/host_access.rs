@@ -133,6 +133,14 @@ struct SnapshotEnv {
     state_home: String,
 }
 
+/// Why a lease could not be taken. `binding` is that of the login the attempt resolved,
+/// or `None` when the login itself could not be resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseFailure {
+    pub binding: Option<String>,
+    pub reason: String,
+}
+
 /// One explicitly requested preflight, pinned to its authorized SSH lease.
 pub struct PreflightLease {
     host: HostRef,
@@ -196,8 +204,6 @@ impl crate::preflight::HostBindings for SshHosts {
         })
     }
 }
-
-struct NoPrompts;
 
 impl SnapshotEnv {
     fn parse(bytes: &[u8]) -> Result<Self, ExecError> {
@@ -323,26 +329,44 @@ impl SshHosts {
 
     /// A no-prompt lease held for an explicit foreground check. Background reads
     /// must keep using `live_only`. The link owner in #124 can supply this lease later.
-    pub async fn preflight_lease(&self, host: &HostRef) -> Result<PreflightLease, String> {
-        tokio::time::timeout(PROBE_TIMEOUT, self.acquire_preflight(host))
-            .await
-            .map_err(|_| "preflight lease acquisition exceeded 15 s".to_owned())?
+    ///
+    /// The saved host's login is resolved once, inside the one deadline. The binding of
+    /// that login is the only attempt identity: it comes back with the lease and with
+    /// every failure after the lookup, so no later lookup can name another endpoint.
+    pub async fn preflight_lease(&self, host: &HostRef) -> Result<PreflightLease, LeaseFailure> {
+        let seen = Mutex::new(None);
+        let outcome =
+            tokio::time::timeout(PROBE_TIMEOUT, self.acquire_preflight(host, &seen)).await;
+        let binding = seen.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match outcome {
+            Ok(Ok(lease)) => Ok(lease),
+            Ok(Err(reason)) => Err(LeaseFailure { binding, reason }),
+            Err(_) => Err(LeaseFailure {
+                binding,
+                reason: "preflight lease acquisition exceeded 15 s".to_owned(),
+            }),
+        }
     }
 
-    async fn acquire_preflight(&self, host: &HostRef) -> Result<PreflightLease, String> {
+    async fn acquire_preflight(
+        &self,
+        host: &HostRef,
+        seen: &Mutex<Option<String>>,
+    ) -> Result<PreflightLease, String> {
         let HostRef::Saved(id) = host else {
             return Err("not a saved host".to_owned());
         };
         let login = self.logins.login(id).await?;
         let binding = crate::preflight::login_binding(&login);
+        *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(binding.clone());
         let connection = self
             .connections
-            .acquire(&login, Arc::new(NoPrompts))
+            .acquire_background(&login)
             .await
             .map_err(|e| e.to_string())?;
         // The lease owns the exact connection and channel budget; no host-id
         // lookup occurs after this point, even if the saved endpoint changes.
-        let family = self.family_of(id, &connection).await?;
+        let family = self.family_of(id, &connection, OpenClass::Regular).await?;
         let slots = self.slots(id, &connection);
         Ok(PreflightLease {
             host: host.clone(),
@@ -810,7 +834,7 @@ impl HostFolders for SshHosts {
                     .connection_with(host, true)
                     .await
                     .map_err(FolderProblem::Unreachable)?;
-                self.family_of(&id, &connection)
+                self.family_of(&id, &connection, OpenClass::Regular)
                     .await
                     .map_err(FolderProblem::Unreachable)
             };

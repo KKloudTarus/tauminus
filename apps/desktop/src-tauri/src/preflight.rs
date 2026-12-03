@@ -228,8 +228,6 @@ pub(crate) async fn preflight_run(
 ) -> Result<InventoryView, CommandError> {
     let (preflight, folders) = state.ready()?;
     let host = host(host_id)?;
-    // The endpoint this check attempts, fixed before anything reaches the host.
-    let attempted = preflight.attempted_binding(&host).await;
     // Only this explicit command may acquire a no-prompt foreground lease.
     let lease = if matches!(host, HostRef::Saved(_)) {
         let access = state
@@ -238,9 +236,11 @@ pub(crate) async fn preflight_run(
             .ok_or_else(|| error("SSH access unavailable"))?;
         match access.preflight_lease(&host).await {
             Ok(lease) => Some(lease),
-            Err(reason) => {
+            Err(failure) => {
+                // The binding of the login this very attempt resolved; none when it did not.
+                let attempted = failure.binding.ok_or_else(|| failure.reason.clone());
                 return preflight
-                    .failed(&host, &reason, now(), attempted)
+                    .failed(&host, &failure.reason, now(), attempted.map(Some))
                     .await
                     .map(Into::into)
                     .map_err(error);
@@ -264,7 +264,7 @@ pub(crate) async fn preflight_run(
             Ok(family) => preflight.run_bound(&host, family, now(), None).await,
             Err(reason) => {
                 preflight
-                    .failed(&host, &reason.to_string(), now(), attempted)
+                    .failed(&host, &reason.to_string(), now(), Ok(None))
                     .await
             }
         }

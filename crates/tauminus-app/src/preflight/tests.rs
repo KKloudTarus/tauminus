@@ -858,8 +858,7 @@ async fn a_failure_for_a_superseded_endpoint_leaves_the_new_inventory_intact() {
     bind.set("endpoint-a");
     // The check for A starts: its binding is captured, then the host is repointed to B
     // and B gets a successful inventory and a chosen default.
-    let attempted = preflight.attempted_binding(&saved()).await;
-    assert_eq!(attempted, Ok(Some("endpoint-a".to_owned())));
+    let attempted = Ok(Some("endpoint-a".to_owned()));
     bind.set("endpoint-b");
     checked_under(&preflight, "endpoint-b", 2).await;
     let chosen = preflight
@@ -876,6 +875,35 @@ async fn a_failure_for_a_superseded_endpoint_leaves_the_new_inventory_intact() {
     assert!(now.probes.iter().all(|p| p.status != CheckStatus::Failed));
     assert_eq!(now.probe("shells").unwrap().observed_ms, Some(2));
     // A new default is still allowed without a recheck.
+    preflight
+        .set_default_shell(&saved(), "/bin/fish", 10)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_failure_for_b_after_an_a_to_b_to_a_edit_leaves_a_intact() {
+    let (preflight, _, bind) = setup_bound(round("found\tfish\t/bin/fish\t4\tunknown\tyes\n"));
+    bind.set("endpoint-a");
+    checked_under(&preflight, "endpoint-a", 1).await;
+    let chosen = preflight
+        .set_default_shell(&saved(), "/bin/fish", 2)
+        .await
+        .unwrap();
+    // The acquisition resolved endpoint B and failed; the host is back at A when the
+    // failure is saved. A second lookup would say "endpoint-a" and accept it.
+    let late = preflight
+        .failed(
+            &saved(),
+            "connection refused",
+            9,
+            Ok(Some("endpoint-b".into())),
+        )
+        .await;
+    assert!(late.is_err(), "B's error must not be recorded against A");
+    let now = preflight.inventory_get(&saved()).await.unwrap();
+    assert_eq!(now, chosen);
+    assert!(now.probes.iter().all(|p| p.status != CheckStatus::Failed));
     preflight
         .set_default_shell(&saved(), "/bin/fish", 10)
         .await

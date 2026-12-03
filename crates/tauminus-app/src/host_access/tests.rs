@@ -375,6 +375,8 @@ struct FakeSsh {
     prompt: StdMutex<Option<Prompt>>,
     stall_after_decline: std::sync::atomic::AtomicBool,
     answers: AtomicUsize,
+    /// Refuses every connection, as an unreachable endpoint does.
+    refuse: std::sync::atomic::AtomicBool,
 }
 
 impl SshConnector for FakeSsh {
@@ -387,8 +389,12 @@ impl SshConnector for FakeSsh {
     ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
         self.logins.fetch_add(1, Ordering::SeqCst);
         let conn = Arc::clone(&self.conn.lock().unwrap()) as Arc<dyn SshConnection>;
+        let refuse = self.refuse.load(Ordering::SeqCst);
         let prompt = self.prompt.lock().unwrap().clone();
         Box::pin(async move {
+            if refuse {
+                return Err(ConnectError::Cancelled);
+            }
             if let Some(prompt) = prompt {
                 let answer = prompter.ask(prompt).await;
                 if !matches!(answer, Answer::Cancel) {
@@ -455,6 +461,7 @@ fn rig_with(missing: bool) -> Rig {
         prompt: StdMutex::default(),
         stall_after_decline: std::sync::atomic::AtomicBool::new(false),
         answers: AtomicUsize::new(0),
+        refuse: std::sync::atomic::AtomicBool::default(),
     });
     let connections = Arc::new(Connections::new(
         Arc::clone(&connector) as Arc<dyn SshConnector>
@@ -813,11 +820,10 @@ async fn tmux_state_uses_the_exact_lease_and_its_existing_open_slots() {
 async fn tmux_state_checks_the_supplied_connections_os_instead_of_a_host_cache() {
     let r = rig();
     let host = HostId::parse("web").unwrap();
-    r.hosts
-        .families
-        .lock()
-        .unwrap()
-        .insert(host.clone(), OsFamily::Posix);
+    r.hosts.families.lock().unwrap().insert(
+        host.clone(),
+        (Arc::downgrade(&r.dyn_conn()), OsFamily::Posix),
+    );
     *r.conn.sftp.home.lock().unwrap() = "/C:/Users/ops".into();
     assert!(matches!(
         r.hosts.scan_tmux(&host, &r.dyn_conn()).await,
@@ -1663,7 +1669,7 @@ async fn explicit_preflight_pins_all_commands_to_one_lease_and_does_not_re_resol
     let _new_lease = r
         .hosts
         .connections
-        .acquire(&login("web", "web.internal"), Arc::new(NoPrompts))
+        .acquire_background(&login("web", "web.internal"))
         .await
         .unwrap();
     drop(replacement_dyn);
@@ -1688,6 +1694,7 @@ async fn explicit_preflight_lease_acquisition_has_one_deadline() {
             .preflight_lease(&r.web)
             .await
             .unwrap_err()
+            .reason
             .contains("15 s")
     );
     assert_eq!(r.connector.logins.load(Ordering::SeqCst), 0);
@@ -1709,4 +1716,57 @@ async fn cancelling_a_started_exec_ends_its_channel_once() {
     task.abort();
     let _ = task.await;
     assert_eq!(conn.kills.load(Ordering::SeqCst), 1);
+}
+
+/// The saved host is edited while a check runs: the first lookup finds endpoint B, and
+/// every later lookup finds the host back at endpoint A.
+struct FlippingLogins {
+    lookups: AtomicUsize,
+}
+impl LoginSource for FlippingLogins {
+    fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, String>> {
+        let first = self.lookups.fetch_add(1, Ordering::SeqCst) == 0;
+        let id = host.to_string();
+        Box::pin(async move { Ok(login(&id, if first { "b.internal" } else { "a.internal" })) })
+    }
+    fn live_key<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<LiveKey, String>> {
+        Box::pin(async move { self.login(host).await.map(|login| LiveKey::of(&login)) })
+    }
+}
+
+#[tokio::test]
+async fn a_failed_lease_carries_the_binding_of_the_one_login_it_resolved() {
+    let conn = Arc::new(FakeConn::default());
+    let connector = Arc::new(FakeSsh {
+        conn: StdMutex::new(conn),
+        logins: AtomicUsize::new(0),
+        prompt: StdMutex::default(),
+        stall_after_decline: std::sync::atomic::AtomicBool::new(false),
+        answers: AtomicUsize::new(0),
+        refuse: std::sync::atomic::AtomicBool::new(true),
+    });
+    let logins = Arc::new(FlippingLogins {
+        lookups: AtomicUsize::new(0),
+    });
+    let hosts = SshHosts::new(
+        Arc::clone(&logins) as Arc<dyn LoginSource>,
+        Arc::new(Connections::new(connector as Arc<dyn SshConnector>)),
+    );
+    let web = HostRef::Saved(HostId::parse("web").unwrap());
+    let failure = hosts.preflight_lease(&web).await.unwrap_err();
+    // One lookup built both the attempt and its identity: endpoint B.
+    assert_eq!(logins.lookups.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        failure.binding,
+        Some(crate::preflight::login_binding(&login("web", "b.internal")))
+    );
+    // The host is back at A by the time the failure is saved, and says so.
+    let current = crate::preflight::HostBindings::current(&hosts, &web)
+        .await
+        .unwrap();
+    assert_eq!(
+        current,
+        Some(crate::preflight::login_binding(&login("web", "a.internal")))
+    );
+    assert_ne!(current, failure.binding);
 }
