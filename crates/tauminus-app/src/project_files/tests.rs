@@ -303,6 +303,9 @@ impl ProjectFs for FakeFs {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let mut guard = state.lock().unwrap();
+            if guard.cross_device_rename && !from.contains(".tauminus-save-") {
+                return Err(FsError::CrossDevice);
+            }
             if guard.forbid_replace {
                 return Err(FsError::CannotReplace {
                     path: to.to_owned(),
@@ -677,7 +680,7 @@ async fn read_range_rejects_non_regular_file_before_opening() {
 }
 
 #[tokio::test]
-async fn cross_device_move_copies_and_preserves_source() {
+async fn cross_device_move_refuses_without_modifying_source_or_destination() {
     let (fs, state) = FakeFs::new();
     {
         let mut s = state.lock().unwrap();
@@ -685,20 +688,25 @@ async fn cross_device_move_copies_and_preserves_source() {
             .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
         s.entries.insert(
             "/srv/project/src.txt".into(),
-            (EntryKind::File, b"payload".to_vec(), Some(0o644)),
+            (EntryKind::File, b"source-bytes".to_vec(), Some(0o644)),
+        );
+        s.entries.insert(
+            "/srv/project/dst.txt".into(),
+            (EntryKind::File, b"existing-dest".to_vec(), Some(0o644)),
         );
         s.cross_device_rename = true;
     }
     let pf = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
     let err = pf
-        .rename(&scope(), "src.txt", "dst.txt", false)
+        .rename(&scope(), "src.txt", "dst.txt", true)
         .await
         .unwrap_err();
-    assert!(matches!(
-        err,
-        ProjectFilesError::Fs(FsError::CannotReplace { .. })
-    ));
+    assert!(matches!(err, ProjectFilesError::Fs(FsError::CrossDevice)));
     let s = state.lock().unwrap();
-    assert_eq!(s.entries["/srv/project/dst.txt"].1, b"payload");
-    assert_eq!(s.entries["/srv/project/src.txt"].1, b"payload");
+    assert_eq!(s.entries["/srv/project/src.txt"].1, b"source-bytes");
+    assert_eq!(s.entries["/srv/project/dst.txt"].1, b"existing-dest");
+    assert!(
+        !s.entries.keys().any(|k| k.contains(".tauminus-save-")),
+        "no staged copy should be created when refusing cross-device move"
+    );
 }

@@ -551,40 +551,9 @@ impl ProjectFiles {
 
         match outcome {
             Ok(()) => {}
-            Err(FsError::CrossDevice) if source_stat.entry.kind == EntryKind::File => {
-                // Cross-filesystem move: stage and publish the copy, then preserve
-                // the source because pathname-based removal cannot be tied to the
-                // file that was copied and would risk deleting a concurrent save.
-                let default_mode = match scope.host {
-                    HostRef::Local => 0o644,
-                    HostRef::Saved(_) => 0o600,
-                };
-                let mode = preserve_mode(
-                    existing_target.as_ref().and_then(|s| s.entry.mode),
-                    source_stat.entry.mode,
-                    default_mode,
-                );
-                let staged_name = staged_file_name(&target.file_name, self.next_nonce());
-                let staged_path = join_child(&target.parent, &staged_name);
-                fs.copy_to_staged(&from_entry.full_path, &staged_path, Some(mode))
-                    .await?;
-                let publish = if existing_target.is_some() {
-                    fs.rename_replace(&staged_path, &target.full_path).await
-                } else {
-                    fs.rename_no_replace(&staged_path, &target.full_path).await
-                };
-                if let Err(err) = publish {
-                    let _ = fs.remove_staged(&staged_path).await;
-                    return Err(err.into());
-                }
-                return Err(ProjectFilesError::Fs(FsError::CannotReplace {
-                    path: from_entry.full_path,
-                    reason: format!(
-                        "copied to {}, but preserved the source because removing it across filesystems cannot be tied to the copied file",
-                        target.full_path
-                    ),
-                }));
-            }
+            // Cross-filesystem move cannot atomically tie source removal to the
+            // copied file, so refuse before publishing to avoid overwriting the
+            // destination or deleting a concurrent save.
             Err(err) => return Err(err.into()),
         }
 

@@ -136,7 +136,7 @@ impl SftpProjectFs {
                     && listed.mode.is_none()
                     && !listed.name.contains('/')
             })
-            .map(|(index, listed)| (index, remote_join(checked, &listed.name)))
+            .map(|(index, _)| index)
             .collect::<Vec<_>>()
             .into_iter();
         let mut ahead: InFlight<(usize, String, Result<russh_sftp::protocol::Attrs, RawError>)> =
@@ -144,9 +144,10 @@ impl SftpProjectFs {
         let mut error = None;
         loop {
             while error.is_none() && ahead.len() < LIST_AHEAD {
-                let Some((index, path)) = pending.next() else {
+                let Some(index) = pending.next() else {
                     break;
                 };
+                let path = remote_join(checked, &entries[index].name);
                 let raw = Arc::clone(&self.0.raw);
                 ahead.push_back(tokio::spawn(async move {
                     let reply = raw.lstat(&path).await;

@@ -29,6 +29,8 @@ const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
 const DELETE: u32 = 0x0001_0000;
+const READ_CONTROL: u32 = 0x0002_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -39,6 +41,15 @@ const FILE_DISPOSITION_INFORMATION: u32 = 13;
 const FILE_FULL_DIR_INFO: u32 = 14;
 const FILE_FULL_DIR_RESTART_INFO: u32 = 15;
 const ERROR_NO_MORE_FILES: i32 = 18;
+const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_USER_CLASS: u32 = 1;
+const SE_FILE_OBJECT: u32 = 1;
+const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+const SE_DACL_PROTECTED: u16 = 0x1000;
+const SDDL_REVISION_1: u32 = 1;
 
 #[repr(C)]
 struct UnicodeString {
@@ -74,12 +85,62 @@ struct FileRenameInfo {
 
 #[allow(
     unsafe_code,
-    reason = "these Win32 APIs inspect an already-open handle"
+    reason = "these Win32 APIs inspect an already-open handle or free Win32 buffers"
 )]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetFinalPathNameByHandleW(handle: RawHandle, path: *mut u16, len: u32, flags: u32) -> u32;
     fn GetFileInformationByHandleEx(handle: RawHandle, class: u32, info: *mut u8, len: u32) -> i32;
+    fn GetCurrentProcess() -> RawHandle;
+    fn CloseHandle(handle: RawHandle) -> i32;
+    fn LocalFree(mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Win32 security APIs create restrictive staged DACLs and preserve target ACLs"
+)]
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(process: RawHandle, access: u32, token: *mut RawHandle) -> i32;
+    fn GetTokenInformation(
+        token: RawHandle,
+        class: u32,
+        info: *mut u8,
+        len: u32,
+        ret_len: *mut u32,
+    ) -> i32;
+    fn ConvertSidToStringSidW(sid: *const std::ffi::c_void, string_sid: *mut *mut u16) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl: *const u16,
+        revision: u32,
+        sd: *mut *mut std::ffi::c_void,
+        sd_size: *mut u32,
+    ) -> i32;
+    fn GetSecurityInfo(
+        handle: RawHandle,
+        object_type: u32,
+        info: u32,
+        owner: *mut *mut std::ffi::c_void,
+        group: *mut *mut std::ffi::c_void,
+        dacl: *mut *mut std::ffi::c_void,
+        sacl: *mut *mut std::ffi::c_void,
+        sd: *mut *mut std::ffi::c_void,
+    ) -> u32;
+    fn GetSecurityDescriptorControl(
+        sd: *const std::ffi::c_void,
+        control: *mut u16,
+        revision: *mut u32,
+    ) -> i32;
+    fn SetSecurityInfo(
+        handle: RawHandle,
+        object_type: u32,
+        info: u32,
+        owner: *mut std::ffi::c_void,
+        group: *mut std::ffi::c_void,
+        dacl: *mut std::ffi::c_void,
+        sacl: *mut std::ffi::c_void,
+    ) -> u32;
 }
 
 #[allow(
@@ -262,12 +323,22 @@ impl Located<'_> {
         Ok(file)
     }
 
-    pub(super) fn create(&self, _staged: bool) -> Result<File, FsError> {
-        self.open(
+    pub(super) fn create(&self, staged: bool) -> Result<File, FsError> {
+        let sd = if staged {
+            Some(restrictive_security_descriptor(&self.path)?)
+        } else {
+            None
+        };
+        let leaf = self.leaf.as_deref().ok_or(FsError::EscapesRoot)?;
+        relative_open_with_sd(
+            &self.parent,
+            leaf,
             GENERIC_WRITE,
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE,
             FILE_SHARE_ALL,
+            sd.as_ref().map_or(ptr::null_mut(), |guard| guard.0),
+            &self.path,
         )
     }
 
@@ -285,7 +356,15 @@ impl Located<'_> {
         let leaf = to.leaf.as_deref().ok_or(FsError::EscapesRoot)?;
         // The relative destination keeps the rename anchored to the directory
         // handle. MoveFileExW would resolve the destination again by name.
-        let source = self.open(DELETE, FILE_OPEN, 0, FILE_SHARE_ALL)?;
+        let access = if replace {
+            DELETE | READ_CONTROL | WRITE_DAC
+        } else {
+            DELETE
+        };
+        let source = self.open(access, FILE_OPEN, 0, FILE_SHARE_ALL)?;
+        if replace {
+            preserve_target_dacl(to, &source)?;
+        }
         let name = wide_name(leaf, &to.path)?;
         let name_offset = std::mem::offset_of!(FileRenameInfo, file_name);
         let name_length = name.len() * size_of::<u16>();
@@ -396,10 +475,6 @@ fn wide_name(name: &OsStr, path: &Path) -> Result<Vec<u16>, FsError> {
     Ok(wide)
 }
 
-#[allow(
-    unsafe_code,
-    reason = "NT provides the directory-relative file open and create API"
-)]
 fn relative_open(
     parent: &File,
     name: &OsStr,
@@ -407,6 +482,36 @@ fn relative_open(
     disposition: u32,
     options: u32,
     share: u32,
+    path: &Path,
+) -> Result<File, FsError> {
+    relative_open_with_sd(
+        parent,
+        name,
+        access,
+        disposition,
+        options,
+        share,
+        ptr::null_mut(),
+        path,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "maps directly to NtCreateFile's relative-open parameters"
+)]
+#[allow(
+    unsafe_code,
+    reason = "NT provides the directory-relative file open and create API"
+)]
+fn relative_open_with_sd(
+    parent: &File,
+    name: &OsStr,
+    access: u32,
+    disposition: u32,
+    options: u32,
+    share: u32,
+    security_descriptor: *mut std::ffi::c_void,
     path: &Path,
 ) -> Result<File, FsError> {
     let wide = wide_name(name, path)?;
@@ -423,7 +528,7 @@ fn relative_open(
         root_directory: parent.as_raw_handle(),
         name: &raw const name,
         attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        security_descriptor: ptr::null_mut(),
+        security_descriptor,
         security_quality_of_service: ptr::null_mut(),
     };
     let mut file = ptr::null_mut();
@@ -449,6 +554,213 @@ fn relative_open(
     // SAFETY: NtCreateFile returned success and assigned a new owned handle.
     let file = unsafe { File::from_raw_handle(file) };
     Ok(file)
+}
+
+struct LocalMem(*mut std::ffi::c_void);
+
+impl Drop for LocalMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            #[allow(unsafe_code, reason = "free Win32 LocalAlloc buffer")]
+            // SAFETY: self.0 was allocated by a Win32 API that requires LocalFree.
+            unsafe {
+                let _ = LocalFree(self.0);
+            }
+        }
+    }
+}
+
+struct OwnedWinHandle(RawHandle);
+
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            #[allow(unsafe_code, reason = "close owned Win32 token handle")]
+            // SAFETY: self.0 is an owned handle opened by OpenProcessToken.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct TokenUserHeader {
+    sid: *mut std::ffi::c_void,
+    attributes: u32,
+}
+
+fn current_user_sid(path: &Path) -> Result<String, FsError> {
+    let mut raw_token: RawHandle = ptr::null_mut();
+    #[allow(unsafe_code, reason = "query current process user SID for staged ACL")]
+    // SAFETY: GetCurrentProcess returns a pseudo-handle; raw_token receives the opened token.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token) };
+    if ok == 0 {
+        return Err(map_io(io::Error::last_os_error(), path));
+    }
+    let token = OwnedWinHandle(raw_token);
+    let mut needed = 0_u32;
+    #[allow(unsafe_code, reason = "query required buffer size for TokenUser")]
+    // SAFETY: null buffer with zero length queries the required byte size.
+    let _ = unsafe {
+        GetTokenInformation(
+            token.0,
+            TOKEN_USER_CLASS,
+            ptr::null_mut(),
+            0,
+            &raw mut needed,
+        )
+    };
+    let size_err = io::Error::last_os_error();
+    if needed == 0 && size_err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) {
+        return Err(map_io(size_err, path));
+    }
+    let mut buffer = vec![0_usize; (needed as usize).div_ceil(size_of::<usize>())];
+    #[allow(unsafe_code, reason = "read TokenUser into aligned buffer")]
+    // SAFETY: buffer is pointer-aligned and holds at least `needed` bytes.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TOKEN_USER_CLASS,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(map_io(io::Error::last_os_error(), path));
+    }
+    #[allow(unsafe_code, reason = "read TokenUser SID pointer from filled buffer")]
+    // SAFETY: GetTokenInformation succeeded and initialized a TokenUserHeader at offset 0.
+    let sid = unsafe { (*buffer.as_ptr().cast::<TokenUserHeader>()).sid };
+    let mut wide_sid: *mut u16 = ptr::null_mut();
+    #[allow(unsafe_code, reason = "format current user SID to SDDL string")]
+    // SAFETY: sid points inside `buffer` which stays alive for this call.
+    let ok = unsafe { ConvertSidToStringSidW(sid, &raw mut wide_sid) };
+    if ok == 0 {
+        return Err(map_io(io::Error::last_os_error(), path));
+    }
+    let _guard = LocalMem(wide_sid.cast());
+    let mut len = 0_usize;
+    #[allow(unsafe_code, reason = "measure NUL-terminated UTF-16 SID string")]
+    // SAFETY: ConvertSidToStringSidW returns a valid NUL-terminated UTF-16 string.
+    let slice = unsafe {
+        while *wide_sid.add(len) != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(wide_sid, len)
+    };
+    Ok(OsString::from_wide(slice).to_string_lossy().into_owned())
+}
+
+fn restrictive_security_descriptor(path: &Path) -> Result<LocalMem, FsError> {
+    let sid = current_user_sid(path)?;
+    // Protected DACL blocks inheritance from shared parent directories so staged
+    // bytes are readable and writable only by the current user until replacement.
+    let sddl = format!("D:P(A;;FA;;;{sid})\0");
+    let wide: Vec<u16> = sddl.encode_utf16().collect();
+    let mut sd: *mut std::ffi::c_void = ptr::null_mut();
+    #[allow(
+        unsafe_code,
+        reason = "build self-relative security descriptor from SDDL"
+    )]
+    // SAFETY: wide is NUL-terminated UTF-16 and sd receives a LocalAlloc descriptor.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut sd,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(map_io(io::Error::last_os_error(), path));
+    }
+    Ok(LocalMem(sd))
+}
+
+fn preserve_target_dacl(target: &Located<'_>, staged: &File) -> Result<(), FsError> {
+    let cannot_replace = |reason: String| FsError::CannotReplace {
+        path: target.path.display().to_string(),
+        reason,
+    };
+    let target_file = match target.open(
+        READ_CONTROL,
+        FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE,
+        FILE_SHARE_ALL,
+    ) {
+        Ok(file) => file,
+        Err(FsError::NotFound(_)) => return Ok(()),
+        Err(error) => {
+            return Err(cannot_replace(format!(
+                "cannot read target access restrictions: {error}"
+            )));
+        }
+    };
+    let mut dacl: *mut std::ffi::c_void = ptr::null_mut();
+    let mut sd: *mut std::ffi::c_void = ptr::null_mut();
+    #[allow(unsafe_code, reason = "read target file DACL from verified handle")]
+    // SAFETY: target_file is an open handle with READ_CONTROL; sd is freed via LocalMem.
+    let code = unsafe {
+        GetSecurityInfo(
+            target_file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut dacl,
+            ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    if code != 0 {
+        let error = io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(i32::MAX));
+        return Err(cannot_replace(format!(
+            "cannot read target access restrictions: {error}"
+        )));
+    }
+    let _sd_guard = LocalMem(sd);
+    let mut control = 0_u16;
+    let mut revision = 0_u32;
+    #[allow(unsafe_code, reason = "inspect SE_DACL_PROTECTED on target descriptor")]
+    // SAFETY: sd is a valid security descriptor returned by GetSecurityInfo.
+    let ok = unsafe { GetSecurityDescriptorControl(sd, &raw mut control, &raw mut revision) };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        return Err(cannot_replace(format!(
+            "cannot inspect target access restrictions: {error}"
+        )));
+    }
+    let info = DACL_SECURITY_INFORMATION
+        | if control & SE_DACL_PROTECTED != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+    #[allow(
+        unsafe_code,
+        reason = "apply target DACL to staged handle before replacement"
+    )]
+    // SAFETY: staged is open with WRITE_DAC and dacl points inside live `_sd_guard`.
+    let set_code = unsafe {
+        SetSecurityInfo(
+            staged.as_raw_handle(),
+            SE_FILE_OBJECT,
+            info,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
+    if set_code != 0 {
+        let error = io::Error::from_raw_os_error(i32::try_from(set_code).unwrap_or(i32::MAX));
+        return Err(cannot_replace(format!(
+            "cannot preserve target access restrictions: {error}"
+        )));
+    }
+    Ok(())
 }
 
 fn set_information(
@@ -659,6 +971,99 @@ mod tests {
         );
 
         drop(located);
+        drop(root);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn is_dacl_protected(file: &File) -> bool {
+        let mut sd: *mut std::ffi::c_void = ptr::null_mut();
+        #[allow(
+            unsafe_code,
+            reason = "inspect DACL protection flag in Windows ACL test"
+        )]
+        // SAFETY: file is an open handle with READ_CONTROL.
+        let code = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut sd,
+            )
+        };
+        assert_eq!(code, 0, "GetSecurityInfo failed: {code}");
+        let _guard = LocalMem(sd);
+        let mut control = 0_u16;
+        let mut revision = 0_u32;
+        #[allow(unsafe_code, reason = "read control bits in Windows ACL test")]
+        // SAFETY: sd is a valid security descriptor from GetSecurityInfo.
+        let ok = unsafe { GetSecurityDescriptorControl(sd, &raw mut control, &raw mut revision) };
+        assert_ne!(ok, 0);
+        control & SE_DACL_PROTECTED != 0
+    }
+
+    #[test]
+    fn staged_create_is_protected_and_replace_preserves_target_dacl() {
+        let base = std::env::temp_dir().join(format!("tauminus-win-acl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let root = Root::open(base.clone()).unwrap();
+        let dir_path = normal_path(&root.canonical);
+
+        // 1. A staged file is created with a protected DACL (does not inherit parent ACL).
+        let stage_path = dir_path.join(".secret.tauminus-save-1");
+        let staged = root.locate(&stage_path).unwrap();
+        let staged_file = staged.create(true).unwrap();
+        drop(staged_file);
+        let staged_ro = staged
+            .open(
+                READ_CONTROL,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE,
+                FILE_SHARE_ALL,
+            )
+            .unwrap();
+        assert!(
+            is_dacl_protected(&staged_ro),
+            "staged file must have a protected DACL"
+        );
+        drop(staged_ro);
+
+        // 2. Create a normal target (unprotected/inherited), then replace it with a
+        //    restrictive protected target and verify replacing preserves protection.
+        let target_path = dir_path.join("secret.txt");
+        let target = root.locate(&target_path).unwrap();
+        let target_file = target.create(true).unwrap();
+        drop(target_file);
+
+        let next_stage_path = dir_path.join(".secret.tauminus-save-2");
+        let next_stage = root.locate(&next_stage_path).unwrap();
+        let f = next_stage.create(false).unwrap();
+        drop(f);
+        // Even if the source starts unprotected, replacing a protected target
+        // preserves the target's protected DACL.
+        next_stage.rename(&target, true).unwrap();
+        let replaced_ro = target
+            .open(
+                READ_CONTROL,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE,
+                FILE_SHARE_ALL,
+            )
+            .unwrap();
+        assert!(
+            is_dacl_protected(&replaced_ro),
+            "replacing a protected target must preserve SE_DACL_PROTECTED"
+        );
+
+        drop(replaced_ro);
+        drop(next_stage);
+        drop(target);
+        drop(staged);
         drop(root);
         let _ = fs::remove_dir_all(&base);
     }
