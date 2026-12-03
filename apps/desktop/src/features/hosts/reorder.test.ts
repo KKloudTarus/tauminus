@@ -10,6 +10,7 @@ import {
   applyOrder,
   fallbackCompareHosts,
   hostDropTarget,
+  orderHosts,
   projectDropTarget,
   reorder,
   reorderAnnouncement,
@@ -111,18 +112,36 @@ describe("applyOrder", () => {
   });
 });
 
-describe("fallbackCompareHosts", () => {
-  it("sorts by label case-insensitively, breaking ties by exact label then id", () => {
-    const list = [
-      { id: "2", label: "beta" },
-      { id: "1", label: "Beta" },
+describe("fallbackCompareHosts and orderHosts", () => {
+  it("sorts unordered hosts by locale (including accented labels) with id tie-breaking", () => {
+    const accented = [
+      { id: "h-z", label: "zeta" },
+      { id: "h-d", label: "Đà Lạt" },
+      { id: "h-a", label: "alpha" },
+      { id: "h-anh", label: "Ánh" },
+    ];
+    expect(orderHosts(accented, []).map((h) => h.label)).toEqual([
+      "alpha",
+      "Ánh",
+      "Đà Lạt",
+      "zeta",
+    ]);
+    // Explicitly ordered hosts come first; the unordered tail remains locale-sorted.
+    expect(orderHosts(accented, ["h-z"]).map((h) => h.label)).toEqual([
+      "zeta",
+      "alpha",
+      "Ánh",
+      "Đà Lạt",
+    ]);
+
+    const ties = [
       { id: "4", label: "alpha" },
       { id: "3", label: "alpha" },
+      { id: "2", label: "beta" },
     ];
-    expect(list.toSorted(fallbackCompareHosts).map((h) => `${h.label}:${h.id}`)).toEqual([
+    expect(ties.toSorted(fallbackCompareHosts).map((h) => `${h.label}:${h.id}`)).toEqual([
       "alpha:3",
       "alpha:4",
-      "Beta:1",
       "beta:2",
     ]);
   });

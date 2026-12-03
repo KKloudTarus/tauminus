@@ -13,7 +13,7 @@ import { tooltipText } from "@/design/Tooltip.tsx";
 import { fakeSessionsOver } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
-import { fakeProjects } from "@/ipc/fake-projects.ts";
+import { type FakeProjects, fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import type { HostView, HostsClient, ProjectView, ProjectsClient } from "@/ipc/index.ts";
@@ -28,7 +28,7 @@ afterEach(() => {
 interface Setup {
   app: AppShell;
   hosts: HostsClient;
-  projects: ProjectsClient;
+  projects: FakeProjects;
   api: ProjectView;
   web: HostView;
 }
@@ -398,7 +398,8 @@ describe("Rail", () => {
     const { app, hosts, projects, web } = await setup();
     await hosts.saveHost({ label: "zeta", address: "zeta.test", tags: [] });
     await app.hosts.load();
-    const zeta = app.hosts.getSnapshot().view.hosts.find((h) => h.label === "zeta")!;
+    const zeta = app.hosts.getSnapshot().view.hosts.find((h) => h.label === "zeta");
+    if (!zeta) throw new Error("no zeta host");
     projects.setFolder({ host: zeta.id, path: "/srv/z-app" });
     projects.setFolder({ host: web.id, path: "/srv/ui" });
     await projects.add({ host: zeta.id, path: "/srv/z-app", name: "z-app" });

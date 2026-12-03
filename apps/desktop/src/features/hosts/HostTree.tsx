@@ -365,22 +365,33 @@ export function HostTree({
   useEffect(() => tree.onReveal((tabId) => onReveal.current(tabId)), [tree]);
 
   // After a keyboard reorder commits, keep focus on the moved row (even across virtual slices)
-  // unless the user already moved focus to another control outside the tree (such as Search).
+  // unless the user already moved focus to another row or to a control outside the tree.
+  const canRefocusMoved = (key: string): boolean => {
+    const el = box.current;
+    const active = document.activeElement;
+    if (active && active !== document.body) {
+      if (!el?.contains(active)) return false;
+      const activeRow =
+        active instanceof Element ? active.closest<HTMLElement>("[data-key]") : null;
+      if (activeRow) return activeRow.dataset["key"] === key;
+    }
+    return focusKey === undefined || focusKey === key;
+  };
   const refocusMoved = useEffectEvent(() => {
     const key = pendingFocus.current;
     if (!key) return;
     pendingFocus.current = null;
-    const el = box.current;
-    const active = document.activeElement;
-    if (active && active !== document.body && !el?.contains(active)) return;
-    const node = el?.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`);
+    if (!canRefocusMoved(key)) return;
+    const node = box.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`);
     if (node) {
       node.scrollIntoView?.({ block: "nearest" });
       node.focus();
       return;
     }
     // Outside the virtual slice: bringIntoView uses flushSync, so run it after commit.
-    queueMicrotask(() => bringIntoView(key, true));
+    queueMicrotask(() => {
+      if (canRefocusMoved(key)) bringIntoView(key, true);
+    });
   });
   useLayoutEffect(() => {
     if (movedSeq === 0) return;
@@ -512,13 +523,30 @@ export function HostTree({
   if (outside && focusAt < start) order.push({ i: focusAt, floating: offsets[focusAt] ?? 0 });
   for (let i = start; i < end; i++) order.push({ i });
   if (outside && focusAt >= end) order.push({ i: focusAt, floating: offsets[focusAt] ?? 0 });
+  // When dropping a host after an expanded host, place the 2px insertion line under
+  // the last visible row of that host's subtree (where the moved host actually lands).
+  let dropKey = drag.drop?.key;
+  const dropAfter = drag.drop?.after ?? false;
+  if (drag.drop?.after) {
+    const hostIdx = at.get(drag.drop.key);
+    const hostRow = hostIdx !== undefined ? rows[hostIdx] : undefined;
+    if (hostIdx !== undefined && hostRow?.kind === "host" && hostRow.open) {
+      let lastIdx = hostIdx;
+      for (let j = hostIdx + 1; j < rows.length; j++) {
+        if (rows[j]?.kind === "host") break;
+        lastIdx = j;
+      }
+      dropKey = rows[lastIdx]?.key ?? dropKey;
+    }
+  }
+
   const items: ReactNode[] = [];
   for (const { i, floating } of order) {
     const row = rows[i];
     if (!row) continue;
     const noteId = `${notesId}-${row.key}`;
     const dropSide: "before" | "after" | undefined =
-      drag.drop?.key === row.key ? (drag.drop.after ? "after" : "before") : undefined;
+      dropKey === row.key ? (dropAfter ? "after" : "before") : undefined;
     const common = {
       row,
       focusable: i === focusAt,

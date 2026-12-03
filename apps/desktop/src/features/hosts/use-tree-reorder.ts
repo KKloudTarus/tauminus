@@ -378,7 +378,17 @@ export function useTreeReorder(options: UseTreeReorderOptions) {
 
     const onUp = (e: PointerEvent) => {
       if (sessionRef.current !== session || e.pointerId !== session.pointerId) return;
+      if (session.active) {
+        session.lastX = e.clientX;
+        session.lastY = e.clientY;
+        hitTest(session, e.clientX, e.clientY);
+      }
       endSession(true);
+    };
+
+    const onScroll = () => {
+      if (sessionRef.current !== session || !session.active) return;
+      hitTest(session, session.lastX, session.lastY);
     };
 
     const onCancel = (e: PointerEvent) => {
@@ -397,18 +407,27 @@ export function useTreeReorder(options: UseTreeReorderOptions) {
       if (sessionRef.current === session) endSession(false);
     };
 
+    const onContextMenu = () => {
+      if (sessionRef.current === session) endSession(false);
+    };
+
+    const scroller = latest.current.scroller.current;
+    scroller?.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("blur", onBlur);
+    window.addEventListener("contextmenu", onContextMenu, true);
 
     cleanupRef.current = () => {
+      scroller?.removeEventListener("scroll", onScroll);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("contextmenu", onContextMenu, true);
     };
   };
 

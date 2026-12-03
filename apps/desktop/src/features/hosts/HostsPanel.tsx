@@ -61,7 +61,7 @@ import {
   ProjectRowMenu,
   RemoveProjectDialog,
 } from "./ProjectRowMenu.tsx";
-import { applyOrder } from "./reorder.ts";
+import { orderHosts } from "./reorder.ts";
 import { searchHosts } from "./search.ts";
 
 export { THIS_COMPUTER };
@@ -130,7 +130,7 @@ export function HostsPanel({
     () =>
       deferredQuery.trim()
         ? searchHosts(saved, deferredQuery, store.groupName).map((m) => m.host)
-        : applyOrder(saved, hostOrder),
+        : orderHosts(saved, hostOrder),
     [saved, hostOrder, deferredQuery, store],
   );
   // Each tab goes where the shell places it (rule H1), the place a

@@ -22,7 +22,7 @@ import { indexTree } from "@/features/hosts/host-tree.ts";
 import { ProjectRowMenu, RemoveProjectDialog } from "@/features/hosts/ProjectRowMenu.tsx";
 import { tabActions } from "@/features/workspace/TabActions.tsx";
 import { OsMark } from "@/features/hosts/HostTree.tsx";
-import { applyOrder } from "@/features/hosts/reorder.ts";
+import { orderHosts } from "@/features/hosts/reorder.ts";
 import type { ProjectView } from "@/ipc/index.ts";
 
 import { HostFlyout } from "./HostFlyout.tsx";
@@ -72,7 +72,7 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
       railHosts(
         hostNodes({
           local: true,
-          listed: applyOrder(saved, hostOrder),
+          listed: orderHosts(saved, hostOrder),
           saved,
           tabs: tabRefs,
           hostLabels,

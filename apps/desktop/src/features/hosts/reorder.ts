@@ -70,19 +70,46 @@ function cmpCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+const HOST_COLLATOR = new Intl.Collator(undefined);
+
 /**
- * Deterministic host fallback order matching the Rust domain (`Inventory::fallback_hosts`):
- * case-insensitive label ascending, tie-break exact label, then id.
+ * Locale-aware host fallback order for hosts with no saved order:
+ * `Intl.Collator` label order (matching `localeCompare`), tie-break by id.
  */
 export function fallbackCompareHosts(
   a: Pick<HostView, "id" | "label">,
   b: Pick<HostView, "id" | "label">,
 ): number {
-  return (
-    cmpCodeUnits(a.label.toLowerCase(), b.label.toLowerCase()) ||
-    cmpCodeUnits(a.label, b.label) ||
-    cmpCodeUnits(a.id, b.id)
-  );
+  return HOST_COLLATOR.compare(a.label, b.label) || cmpCodeUnits(a.id, b.id);
+}
+
+/**
+ * Places hosts named in `order` first (deduping and skipping unknown ids),
+ * then sorts the unordered tail using the user's locale (`Intl.Collator`).
+ */
+export function orderHosts<T extends Pick<HostView, "id" | "label">>(
+  hosts: readonly T[],
+  order: readonly string[] | undefined,
+): readonly T[] {
+  if (hosts.length <= 1) return hosts;
+  if (!order || order.length === 0) return hosts.toSorted(fallbackCompareHosts);
+  const byId = new Map<string, T>();
+  for (const host of hosts) byId.set(host.id, host);
+  const head: T[] = [];
+  const seen = new Set<string>();
+  for (const id of order) {
+    if (seen.has(id)) continue;
+    const host = byId.get(id);
+    if (!host) continue;
+    seen.add(id);
+    head.push(host);
+  }
+  const tail: T[] = [];
+  for (const host of hosts) {
+    if (!seen.has(host.id)) tail.push(host);
+  }
+  tail.sort(fallbackCompareHosts);
+  return [...head, ...tail];
 }
 
 /**

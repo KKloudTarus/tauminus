@@ -15,7 +15,7 @@ import type {
   ImportResult,
 } from "@/ipc/index.ts";
 
-import { type MoveOutcome, applyOrder } from "./reorder.ts";
+import { type MoveOutcome, orderHosts } from "./reorder.ts";
 
 export interface HostsState {
   readonly view: HostsView;
@@ -75,9 +75,9 @@ export class HostsStore {
     this.#client = client;
   }
 
-  /** Saved hosts in display order (saved `order` first, fallback tail after). O(H). */
+  /** Saved hosts in display order (saved `order` first, locale-sorted tail after). */
   orderedHosts(): readonly HostView[] {
-    return applyOrder(this.#state.view.hosts, this.#state.view.order);
+    return orderHosts(this.#state.view.hosts, this.#state.view.order);
   }
 
   subscribe = (listener: () => void): (() => void) => {
