@@ -84,38 +84,14 @@ impl fmt::Display for HostName {
     }
 }
 
-/// IPv6 literal: hex groups and colons, optionally an embedded IPv4 tail.
-/// Zone ids (`%eth0`) are rejected because `%` starts a `ProxyCommand` token.
+/// IPv6 literal, as the standard library reads one: eight groups of hex,
+/// or fewer with a single `::`, optionally ending in an embedded IPv4
+/// address. Zone ids (`%eth0`) are rejected because `%` starts a
+/// `ProxyCommand` token. O(n) in the length of `text`.
 fn parse_ipv6(text: &str) -> Result<(), NameError> {
-    let bad = || NameError::BadIpv6(text.to_owned());
-    if !text
-        .chars()
-        .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-    {
-        return Err(bad());
-    }
-    let compressions = text.matches("::").count();
-    if compressions > 1 || text.contains(":::") {
-        return Err(bad());
-    }
-    let groups: Vec<&str> = text.split(':').collect();
-    if groups.len() < 3 && compressions == 0 || groups.len() > 9 {
-        return Err(bad());
-    }
-    for (index, group) in groups.iter().enumerate() {
-        let last = index == groups.len() - 1;
-        let ipv4_tail = last && group.contains('.');
-        let valid = if ipv4_tail {
-            group.split('.').count() == 4
-                && group.split('.').all(|octet| octet.parse::<u8>().is_ok())
-        } else {
-            group.len() <= 4 && group.chars().all(|c| c.is_ascii_hexdigit())
-        };
-        if !valid {
-            return Err(bad());
-        }
-    }
-    Ok(())
+    text.parse::<std::net::Ipv6Addr>()
+        .map(|_| ())
+        .map_err(|_| NameError::BadIpv6(text.to_owned()))
 }
 
 /// A login name. Allows the characters real directories use (letters,
@@ -654,6 +630,9 @@ mod tests {
             "fe80::1",
             "2001:db8::8a2e:370:7334",
             "::ffff:192.0.2.1",
+            "1:2:3:4:5:6:7:8",
+            "FE80::1",
+            "::",
         ] {
             assert!(HostName::parse(host).is_ok(), "{host}");
         }
@@ -677,6 +656,14 @@ mod tests {
             "1::2::3",
             "12345::",
             "::ffff:300.0.0.1",
+            // Too few groups without `::`, or an empty group.
+            "1:2:3",
+            "1:2:",
+            ":1:2",
+            "1:2:3:4:5:6:7",
+            // Too many groups.
+            "1:2:3:4:5:6:7:8:9",
+            "1:2:3:4:5:6:7:8:1.2.3.4",
         ] {
             assert!(
                 HostName::parse(host).is_err(),
