@@ -28,7 +28,7 @@ use tauminus_app::ports::{
 use tauminus_store::interchange;
 
 use crate::doc::{Clash, Doc, Record, clashes, keep_legacy_fields, stamp_with};
-use crate::flat::{Flat, flatten, unflatten};
+use crate::flat::{Flat, HOST_ORDER_FIELD, HOST_ORDER_KEY, HOST_ORDER_RECORD, flatten, unflatten};
 use crate::identities;
 use crate::seal::SyncKey;
 use crate::stamp::Clock;
@@ -87,12 +87,16 @@ const SNIPPET_KINDS: [(&str, &str); 1] = [("snippets", "snippet")];
 /// hosts, the snippets.
 const PARTS: usize = 3;
 
-/// The lowest hosts version that holds `doc`'s hosts (ADR 0030): the wire's
-/// base version while no live rule has a project, the version that adds it
-/// from the first one. An older device then reads the object while it holds
-/// nothing it cannot read, and stops with a notice once it does. One pass
-/// over the live host records, O(F) for F fields.
+/// The lowest hosts version that holds the document (ADR 0030). A clear
+/// still needs the host-order version so older writers cannot delete it.
 fn hosts_wire_version(doc: &Doc) -> u32 {
+    if doc
+        .records
+        .get(HOST_ORDER_RECORD)
+        .is_some_and(Record::alive)
+    {
+        return interchange::HOSTS_WIRE_VERSION_ORDER;
+    }
     let has_project = doc
         .records
         .iter()
@@ -110,6 +114,25 @@ fn hosts_wire_version(doc: &Doc) -> u32 {
         interchange::HOSTS_WIRE_VERSION_PROJECTS
     } else {
         interchange::HOSTS_WIRE_VERSION
+    }
+}
+
+/// An empty local order omits the field on disk, but its CRDT record must
+/// stay alive. A staged nonempty order may never have reached the disk.
+fn carry_empty_host_order(flat: &mut Flat, base: &Doc, staged: Option<&Doc>) {
+    let previously_live = base
+        .records
+        .get(HOST_ORDER_RECORD)
+        .is_some_and(Record::alive);
+    let staged_empty = staged
+        .and_then(|d| d.records.get(HOST_ORDER_RECORD))
+        .filter(|r| r.alive())
+        .and_then(|r| r.fields.get(HOST_ORDER_FIELD))
+        .is_some_and(|cell| matches!(&cell.value, Value::Array(ids) if ids.is_empty()));
+    if previously_live || staged_empty {
+        flat.entry(HOST_ORDER_RECORD.to_owned()).or_insert_with(|| {
+            BTreeMap::from([(HOST_ORDER_FIELD.to_owned(), Value::Array(Vec::new()))])
+        });
     }
 }
 
@@ -506,6 +529,13 @@ impl Encoded {
 /// as every device does: the union of two devices' tags can pass 32.
 fn cut_to_limits(lists: &mut Map<String, Value>) -> Vec<String> {
     let mut cut = Vec::new();
+    let max = tauminus_domain::MAX_HOSTS;
+    if let Some(Value::Array(order)) = lists.get_mut(HOST_ORDER_KEY)
+        && order.len() > max
+    {
+        order.truncate(max);
+        cut.push(format!("Host order: kept the first {max} entries"));
+    }
     for list in ["groups", "hosts"] {
         for record in lists
             .get_mut(list)
@@ -591,6 +621,9 @@ fn lists_of(doc: &Doc) -> Result<(SyncData, Vec<tauminus_domain::Repair>, Vec<St
 /// A record's name for the user: a host's label, else its name, else its
 /// id.
 fn record_name(doc: &Doc, key: &str) -> String {
+    if key == HOST_ORDER_RECORD {
+        return "Host order".to_owned();
+    }
     let values = doc.records.get(key).map(Record::values);
     values
         .as_ref()
@@ -823,6 +856,7 @@ impl Inner {
         // so the others take it too.
         let mut saved_flat = saved.flat()?;
         keep_legacy_fields(&mut saved_flat, &merged);
+        carry_empty_host_order(&mut saved_flat, &merged, None);
         let (base, normalized) = stamp_with(merged, None, &saved_flat, &mut state.clock, now, true);
         let changed = base != state.doc;
         // An edit of this device's goes out now. A base only the others
@@ -1095,7 +1129,7 @@ impl Inner {
             return Ok(());
         };
         let (name, kinds): (&'static str, &[&str]) = match part {
-            SyncPart::Hosts => ("hosts", &["group:", "host:"]),
+            SyncPart::Hosts => ("hosts", &["group:", "host:", "order:"]),
             SyncPart::Snippets => ("snippets", &["snippet:"]),
             SyncPart::Identities => ("identities", &["identity:"]),
         };
@@ -1374,6 +1408,7 @@ fn join_docs(
     };
     let mut flat = encoded.flat()?;
     keep_legacy_fields(&mut flat, &base);
+    carry_empty_host_order(&mut flat, &state.doc, staged);
     let (mut mine, mut changed) = stamp_with(base, staged, &flat, &mut state.clock, now, !first);
     let mut found = Vec::new();
     if first {
@@ -1515,8 +1550,8 @@ fn secret(clash: &Clash) -> bool {
         && identities::SECRET_FIELDS.contains(&clash.field.as_str())
 }
 
-/// `clash` with a secret's values replaced: it is kept here and written
-/// for the others, who need only know it happened.
+/// Keeps pending wire clashes small and hides secret values.
+/// Other devices only need to know what clashed.
 fn masked(mut clash: Clash) -> Clash {
     if secret(&clash) {
         for value in [&mut clash.kept, &mut clash.lost] {
@@ -1524,8 +1559,20 @@ fn masked(mut clash: Clash) -> Clash {
                 *value = Value::from("(secret)");
             }
         }
+    } else if clash.record == HOST_ORDER_RECORD {
+        for value in [&mut clash.kept, &mut clash.lost] {
+            if let Some(order) = order_count(value) {
+                *value = Value::from(order);
+            }
+        }
     }
     clash
+}
+
+fn order_count(value: &Value) -> Option<String> {
+    let count = value.as_array()?.len();
+    let noun = if count == 1 { "host" } else { "hosts" };
+    Some(format!("{count} {noun}"))
 }
 
 fn sync_clash(doc: &Doc, clash: &Clash) -> SyncClash {
@@ -1534,6 +1581,10 @@ fn sync_clash(doc: &Doc, clash: &Clash) -> SyncClash {
     let shown = |value: &Value| {
         if secret && !value.is_null() {
             "(secret)".to_owned()
+        } else if clash.record == HOST_ORDER_RECORD
+            && let Some(order) = order_count(value)
+        {
+            order
         } else {
             shown(value)
         }

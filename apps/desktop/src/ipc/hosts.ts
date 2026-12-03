@@ -14,6 +14,7 @@ import {
   type GuardSpec,
   type GuardVerdict,
   type HostInput,
+  type HostMoveTarget,
   type HostView,
   type HostsView,
   type ImportKind,
@@ -36,6 +37,7 @@ export type {
   GuardSpec,
   GuardVerdict,
   HostInput,
+  HostMoveTarget,
   HostView,
   HostsView,
   ImportKind,
@@ -49,6 +51,7 @@ export interface HostsClient {
   saveHost(host: HostInput): Promise<HostsView>;
   duplicateHost(id: string): Promise<HostsView>;
   deleteHost(id: string): Promise<HostsView>;
+  moveHost(id: string, target: HostMoveTarget): Promise<HostsView>;
   saveGroup(group: GroupInput): Promise<HostsView>;
   deleteGroup(id: string): Promise<HostsView>;
   /** How many hosts `~/.ssh/config` names. */
@@ -90,6 +93,7 @@ export const tauriHosts: HostsClient = {
   saveHost: (host) => unwrap(commands.hostSave(host)),
   duplicateHost: (id) => unwrap(commands.hostDuplicate(id)),
   deleteHost: (id) => unwrap(commands.hostDelete(id)),
+  moveHost: (id, target) => unwrap(commands.hostMove(id, target)),
   saveGroup: (group) => unwrap(commands.groupSave(group)),
   deleteGroup: (id) => unwrap(commands.groupDelete(id)),
   configAliases: () => unwrap(commands.sshConfigAliases()),

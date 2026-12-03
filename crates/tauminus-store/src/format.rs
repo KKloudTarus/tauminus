@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The file format, versions 1 to 14. Domain types stay free of serde; these types
+//! The file format, versions 1 to 15. Domain types stay free of serde; these types
 //! translate at the boundary and validate everything they read.
 
 use std::path::PathBuf;
@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use tauminus_domain::{
     AuthMethod, Bind, BindAddress, Destination, Encoding, EnvVar, Forward, ForwardId, ForwardRule,
     Group, GroupId, GuardSettings, Hop, Host, HostId, HostName, IdentityAgent, IdentityId,
-    Inventory, Label, Origin, Pattern, ProjectId, Protocol, Route, Settings, SnippetId, Tag, Tmux,
-    TmuxSession, TriggerSetId, UserName,
+    Inventory, Label, MAX_HOSTS, Origin, Pattern, ProjectId, Protocol, Route, Settings, SnippetId,
+    Tag, Tmux, TmuxSession, TriggerSetId, UserName,
 };
 
 /// Bump when a change would make an older build misread the file. An older
@@ -23,10 +23,8 @@ use tauminus_domain::{
 /// a host signs with, and version 12 the cloud instance a host came from.
 /// Version 13 drops the AI assistant's leave: a file of version 9 to 12
 /// is read without it. Version 14 gives a forwarding rule an optional
-/// project (ADR 0010). A file of any older version reads with no project
-/// on its rules, and every save writes version 14, which an older build
-/// refuses in place.
-pub(crate) const VERSION: u32 = 14;
+/// project (ADR 0010). Version 15 adds the saved sidebar host order.
+pub(crate) const VERSION: u32 = 15;
 /// The oldest version this build reads.
 const VERSION_OLDEST: u32 = 1;
 
@@ -38,6 +36,8 @@ struct File {
     groups: Vec<GroupRecord>,
     #[serde(default)]
     hosts: Vec<HostRecord>,
+    #[serde(rename = "hostOrder", default, skip_serializing_if = "Vec::is_empty")]
+    host_order: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -227,17 +227,19 @@ pub(crate) fn to_json(inventory: &Inventory) -> Result<Vec<u8>, serde_json::Erro
     to_json_at(inventory, VERSION)
 }
 
-/// As [`to_json`], with `version` in the file. The records are the same:
-/// version 13 only dropped an optional field, so a reader of version 12
-/// reads them. A caller that writes a version below 14 must have no rule
-/// with a project, which only version 14 holds (see
-/// `interchange::hosts_wire_version`).
+/// As [`to_json`], with the version chosen by the caller. A version below
+/// 15 cannot carry host order, and one below 14 cannot carry rule projects.
 pub(crate) fn to_json_at(
     inventory: &Inventory,
     version: u32,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let file = File {
         version,
+        host_order: inventory
+            .host_order()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         groups: inventory
             .groups()
             .map(|g| GroupRecord {
@@ -273,13 +275,22 @@ pub(crate) fn to_json_at(
 }
 
 pub(crate) fn from_json(bytes: &[u8]) -> Result<Inventory, String> {
-    let (groups, hosts) = parts(bytes)?;
-    Inventory::new(groups, hosts).map_err(|e| e.to_string())
+    let Parts {
+        groups,
+        hosts,
+        order,
+    } = parts(bytes)?;
+    Inventory::new_with_order(groups, hosts, order).map_err(|e| e.to_string())
 }
 
-/// The groups and hosts a file holds, each checked on its own, before the
-/// checks across them. O(n).
-pub(crate) fn parts(bytes: &[u8]) -> Result<(Vec<Group>, Vec<Host>), String> {
+pub(crate) struct Parts {
+    pub(crate) groups: Vec<Group>,
+    pub(crate) hosts: Vec<Host>,
+    pub(crate) order: Vec<HostId>,
+}
+
+/// The records and order a file holds, checked before building the inventory. O(n).
+pub(crate) fn parts(bytes: &[u8]) -> Result<Parts, String> {
     let file: File = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if !(VERSION_OLDEST..=VERSION).contains(&file.version) {
         return Err(format!(
@@ -288,6 +299,15 @@ pub(crate) fn parts(bytes: &[u8]) -> Result<(Vec<Group>, Vec<Host>), String> {
         ));
     }
     let err = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
+    if file.host_order.len() > MAX_HOSTS {
+        return Err(format!("host order holds at most {MAX_HOSTS} ids"));
+    }
+    let order = file
+        .host_order
+        .iter()
+        .map(|id| HostId::parse(id))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| err("host order id", &e))?;
     let groups = file
         .groups
         .into_iter()
@@ -346,7 +366,11 @@ pub(crate) fn parts(bytes: &[u8]) -> Result<(Vec<Group>, Vec<Host>), String> {
             Ok(host)
         })
         .collect::<Result<Vec<_>, String>>()?;
-    Ok((groups, hosts))
+    Ok(Parts {
+        groups,
+        hosts,
+        order,
+    })
 }
 
 fn settings_record(s: &Settings) -> SettingsRecord {

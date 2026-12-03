@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use tauminus_domain::{
-    EnvVar, ForwardError, ForwardId, ForwardRule, Group, GroupId, Hop, Host, HostId, HostName,
-    HostsError, IdentityAgent, IdentityId, Inventory, Label, MAX_GROUP_DEPTH, MAX_GROUPS,
-    MAX_HOSTS, Policy, Route, Settings, SnippetId, SshTarget, TelnetTarget, TriggerSetId, UserName,
-    env_list,
+    EnvVar, ForwardError, ForwardId, ForwardRule, Group, GroupId, Hop, Host, HostId,
+    HostMoveTarget, HostName, HostsError, IdentityAgent, IdentityId, Inventory, Label,
+    MAX_GROUP_DEPTH, MAX_GROUPS, MAX_HOSTS, Policy, Route, Settings, SnippetId, SshTarget,
+    TelnetTarget, TriggerSetId, UserName, env_list,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, watch};
@@ -194,9 +194,32 @@ impl HostBook {
         &self,
         change: impl FnOnce(&mut Inventory) -> Result<(), HostsError>,
     ) -> Result<(Inventory, Inventory), HostBookError> {
+        self.edit_when(|inventory| change(inventory).map(|()| true))
+            .await
+    }
+
+    /// Moves a host relative to an anchor in the current inventory. An
+    /// unchanged order leaves the saved file and revision alone.
+    pub async fn move_host(
+        &self,
+        id: &HostId,
+        target: &HostMoveTarget,
+    ) -> Result<Inventory, HostBookError> {
+        Ok(self
+            .edit_when(|inventory| Ok(inventory.move_host(id, target)))
+            .await?
+            .1)
+    }
+
+    async fn edit_when(
+        &self,
+        change: impl FnOnce(&mut Inventory) -> Result<bool, HostsError>,
+    ) -> Result<(Inventory, Inventory), HostBookError> {
         let mut current = self.inventory.lock().await;
         let mut next = current.clone();
-        change(&mut next)?;
+        if !change(&mut next)? {
+            return Ok((current.clone(), next));
+        }
         match self.store.save(&next).await {
             Ok(()) => {}
             Err(StoreError::Conflict) => {

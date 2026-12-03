@@ -8,6 +8,8 @@
 import type { ProjectCheck, ProjectView, ProjectsClient } from "@/ipc/index.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 
+import { type MoveOutcome, reorder } from "./reorder.ts";
+
 export interface ProjectsSnapshot {
   readonly status: "loading" | "ready" | "failed";
   readonly projects: readonly ProjectView[];
@@ -33,6 +35,7 @@ export class ProjectsStore {
   readonly #listeners = new Set<() => void>();
   #snapshot: ProjectsSnapshot;
   #loads = 0;
+  #moveQueue: Promise<unknown> = Promise.resolve();
 
   constructor(client?: ProjectsClient) {
     this.#client = client;
@@ -81,6 +84,103 @@ export class ProjectsStore {
     const projects = await this.#client.remove(id);
     this.#loads++;
     this.#set({ status: "ready", projects });
+  }
+
+  /**
+   * Moves stored project `id` to 0-based `position` among its host's stored
+   * projects, serialized so rapid drags/keys stay ordered and supersede any
+   * older in-flight `load()`.
+   */
+  move(id: string, position: number): Promise<MoveOutcome | undefined> {
+    return this.#enqueueMove(async () => {
+      if (!this.#client) return undefined;
+      const before = this.#snapshot.projects.find((p) => p.id === id);
+      if (!before || before.home) return undefined;
+      const siblings = this.#storedOnHost(before.host);
+      const from = siblings.findIndex((p) => p.id === id);
+      if (from < 0 || from === position) return undefined;
+      const projects = await this.#client.move(id, position);
+      // Invalidate any older load that started before this move committed.
+      this.#loads += 1;
+      this.#set({ status: "ready", projects });
+      const updated = this.#storedOnHost(before.host);
+      const index = updated.findIndex((p) => p.id === id);
+      return index < 0 || index === from ? undefined : { index, total: updated.length };
+    });
+  }
+
+  /**
+   * Moves stored project `id` before/after `targetId` (or to position 0 after
+   * Home when `targetId === null`), resolving the numeric position against the
+   * latest snapshot inside the serialized queue so rapid drags never race.
+   */
+  moveRelative(
+    id: string,
+    targetId: string | null,
+    after: boolean,
+  ): Promise<MoveOutcome | undefined> {
+    return this.#enqueueMove(async () => {
+      if (!this.#client) return undefined;
+      const before = this.#snapshot.projects.find((p) => p.id === id);
+      if (!before || before.home) return undefined;
+      const siblings = this.#storedOnHost(before.host);
+      const from = siblings.findIndex((p) => p.id === id);
+      if (from < 0) return undefined;
+      let position: number;
+      if (targetId === null) {
+        position = 0;
+      } else {
+        const target = siblings.find((p) => p.id === targetId);
+        if (!target) return undefined;
+        const next = reorder(siblings, id, targetId, after);
+        if (next === siblings) return undefined;
+        position = next.findIndex((p) => p.id === id);
+      }
+      if (position < 0 || position === from) return undefined;
+      const projects = await this.#client.move(id, position);
+      this.#loads += 1;
+      this.#set({ status: "ready", projects });
+      const updated = this.#storedOnHost(before.host);
+      const index = updated.findIndex((p) => p.id === id);
+      return index < 0 || index === from ? undefined : { index, total: updated.length };
+    });
+  }
+
+  /**
+   * Moves stored project `id` one slot up (`-1`) or down (`1`) within its own
+   * host against the latest snapshot. Returns the new 0-based stored index and
+   * total stored projects on that host, or `undefined` on a boundary/no-op.
+   */
+  step(id: string, delta: -1 | 1): Promise<MoveOutcome | undefined> {
+    return this.#enqueueMove(async () => {
+      if (!this.#client) return undefined;
+      const current = this.#snapshot.projects.find((p) => p.id === id);
+      if (!current || current.home) return undefined;
+      const siblings = this.#storedOnHost(current.host);
+      const from = siblings.findIndex((p) => p.id === id);
+      const to = from + delta;
+      if (from < 0 || to < 0 || to >= siblings.length) return undefined;
+      const projects = await this.#client.move(id, to);
+      this.#loads += 1;
+      this.#set({ status: "ready", projects });
+      const updated = this.#storedOnHost(current.host);
+      const index = updated.findIndex((p) => p.id === id);
+      if (index < 0 || index === from) return undefined;
+      return { index, total: updated.length };
+    });
+  }
+
+  #storedOnHost(host: string | null): ProjectView[] {
+    return this.#snapshot.projects.filter((p) => p.host === host && !p.home);
+  }
+
+  #enqueueMove<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.#moveQueue.then(task, task);
+    this.#moveQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   #set(snapshot: ProjectsSnapshot): void {

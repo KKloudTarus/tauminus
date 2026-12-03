@@ -83,6 +83,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         hosts::hosts_list,
         hosts::host_save,
         hosts::host_duplicate,
+        hosts::host_move,
         hosts::host_delete,
         hosts::group_save,
         hosts::group_delete,

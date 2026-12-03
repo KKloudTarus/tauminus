@@ -91,6 +91,8 @@ export const commands = {
 	hostSave: (host: HostInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
 	/**  Copies an existing saved record without trusting settings from the view. */
 	hostDuplicate: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_duplicate", { id })),
+	/**  Moves a saved host relative to another row in the sidebar. */
+	hostMove: (id: string, target: HostMoveTarget) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_move", { id, target })),
 	hostDelete: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_delete", { id })),
 	groupSave: (group: GroupInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("group_save", { group })),
 	/**  Removes a group. Its hosts and subgroups move to its parent. */
@@ -1051,6 +1053,8 @@ export type HostInput = {
 	protocol?: ProtocolSpec,
 };
 
+export type HostMoveTarget = { kind: "afterLocal" } | { kind: "before"; id: string } | { kind: "after"; id: string };
+
 export type HostView = {
 	id: string,
 	label: string,
@@ -1084,6 +1088,7 @@ export type HostView = {
 export type HostsView = {
 	groups: GroupView[],
 	hosts: HostView[],
+	order: string[],
 };
 
 /**

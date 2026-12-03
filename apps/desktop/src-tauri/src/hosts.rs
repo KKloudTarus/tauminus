@@ -274,9 +274,19 @@ impl From<Protocol> for ProtocolSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct HostsView {
     pub(crate) groups: Vec<GroupView>,
     pub(crate) hosts: Vec<HostView>,
+    pub(crate) order: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum HostMoveTarget {
+    AfterLocal,
+    Before { id: String },
+    After { id: String },
 }
 
 #[derive(Debug, Clone, Deserialize, Type)]
@@ -349,6 +359,11 @@ fn invalid(error: impl std::fmt::Display) -> CommandError {
 fn view(inventory: &Inventory) -> HostsView {
     let me = local_user().ok().and_then(|u| UserName::parse(&u).ok());
     HostsView {
+        order: inventory
+            .host_order()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         groups: inventory
             .groups()
             .map(|g| GroupView {
@@ -359,7 +374,8 @@ fn view(inventory: &Inventory) -> HostsView {
             })
             .collect(),
         hosts: inventory
-            .hosts()
+            .fallback_hosts()
+            .into_iter()
             .map(|h| {
                 let resolved = me
                     .as_ref()
@@ -713,7 +729,7 @@ fn put_host(inventory: &mut Inventory, mut host: Host, keep: Keep) -> Result<(),
             host.startup.clone_from(&stored.startup);
         }
     }
-    inventory.put_host(host)
+    inventory.put_host_first(host)
 }
 
 fn parse_group(book: &HostBook, input: GroupInput) -> Result<Group, CommandError> {
@@ -737,6 +753,26 @@ fn parse_group(book: &HostBook, input: GroupInput) -> Result<Group, CommandError
 #[specta::specta]
 pub(crate) async fn hosts_list(hosts: State<'_, Hosts>) -> Result<HostsView, CommandError> {
     Ok(view(&hosts.book()?.snapshot().await))
+}
+
+/// Moves a saved host relative to another row in the sidebar.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn host_move(
+    hosts: State<'_, Hosts>,
+    id: String,
+    target: HostMoveTarget,
+) -> Result<HostsView, CommandError> {
+    use tauminus_domain::HostMoveTarget as Target;
+
+    let id = HostId::parse(&id).map_err(invalid)?;
+    let target = match target {
+        HostMoveTarget::AfterLocal => Target::AfterLocal,
+        HostMoveTarget::Before { id } => Target::Before(HostId::parse(&id).map_err(invalid)?),
+        HostMoveTarget::After { id } => Target::After(HostId::parse(&id).map_err(invalid)?),
+    };
+    let inventory = hosts.book()?.move_host(&id, &target).await?;
+    Ok(view(&inventory))
 }
 
 /// Adds a host, or replaces the one with the same id.

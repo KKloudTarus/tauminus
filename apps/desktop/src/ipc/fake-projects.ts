@@ -50,6 +50,8 @@ export interface FakeProjectsOptions {
   home?: string;
   /** Whether This computer writes Windows paths. */
   localWindows?: boolean;
+  /** Optional storage for persisting project order across e2e reloads. */
+  storage?: Storage;
 }
 
 const reserved = /[<>:"|?*]/u;
@@ -431,6 +433,17 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       const others = same.filter((p) => p !== project);
       others.splice(position, 0, project);
       stored = [...stored.filter((p) => p.host !== project.host), ...others];
+      if (options.storage) {
+        try {
+          const saved: Record<string, string[]> = JSON.parse(
+            options.storage.getItem("tauminus.e2e.projectOrder") ?? "{}",
+          );
+          saved[project.host ?? ""] = others.map((p) => p.path);
+          options.storage.setItem("tauminus.e2e.projectOrder", JSON.stringify(saved));
+        } catch {
+          // Ignore storage errors in tests.
+        }
+      }
       return list();
     },
     check: async (id): Promise<ProjectCheck> => {

@@ -458,4 +458,53 @@ describe("HostsPanel", () => {
     expect(app.workspace.getSnapshot().tabs.map((t) => t.id)).toEqual([tab.id]);
     host.remove();
   });
+
+  it("reorders hosts and projects, keeps new hosts after This computer, and disables reorder while searching", async () => {
+    const { app } = await setup({ alpha: true });
+    await show(app);
+    // alpha was added after web, so it sits right after This computer.
+    expect(names()).toEqual(["This computer", "Home", "alpha", "Add project", "web", "api"]);
+
+    // Alt+Down moves alpha below web, keeps focus on alpha, and announces the new position.
+    item("alpha").element().focus();
+    await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+    await expect
+      .poll(names)
+      .toEqual(["This computer", "Home", "web", "api", "alpha", "Add project"]);
+    await expect.element(item("alpha")).toHaveFocus();
+    await expect
+      .element(
+        page
+          .getByRole("tree")
+          .element()
+          .parentElement?.querySelector<HTMLElement>('[aria-live="polite"]') ?? null,
+      )
+      .toHaveTextContent("Moved alpha to position 3 of 3");
+
+    // Typing in search disables keyboard reorder.
+    const search = page.getByRole("searchbox", { name: "Search hosts" });
+    await userEvent.type(search, "a");
+    await expect.poll(names).toEqual(["alpha", "Add project"]);
+    item("alpha").element().focus();
+    await userEvent.keyboard("{Alt>}{ArrowUp}{/Alt}");
+    await userEvent.clear(search);
+    await expect
+      .poll(names)
+      .toEqual(["This computer", "Home", "web", "api", "alpha", "Add project"]);
+
+    // Saving a new host places it right after This computer.
+    await app.hosts.saveHost({ label: "zebra", address: "zebra.test" });
+    await expect
+      .poll(names)
+      .toEqual([
+        "This computer",
+        "Home",
+        "zebra",
+        "Add project",
+        "web",
+        "api",
+        "alpha",
+        "Add project",
+      ]);
+  });
 });

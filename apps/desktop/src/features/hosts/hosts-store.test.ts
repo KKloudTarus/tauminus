@@ -108,4 +108,88 @@ describe("HostsStore", () => {
     expect(notice).toMatch(/^Imported 0 hosts from a CSV file; skipped 60: h0 \(x\)/);
     expect(notice).toMatch(/h49 \(x\), and 10 more$/);
   });
+
+  it("places a newly saved host first, keeps order on edit, and reorders by target", async () => {
+    const store = new HostsStore(fakeHosts());
+    await store.load();
+    await store.saveHost({ label: "alpha", address: "alpha.test" });
+    await store.saveHost({ label: "beta", address: "beta.test" });
+    await store.saveHost({ label: "gamma", address: "gamma.test" });
+    expect(store.orderedHosts().map((h) => h.label)).toEqual(["gamma", "beta", "alpha"]);
+
+    // Editing an existing host keeps its place.
+    const beta = store.orderedHosts().find((h) => h.label === "beta")!;
+    await store.saveHost({ id: beta.id, label: "beta-2", address: "beta.test" });
+    expect(store.orderedHosts().map((h) => h.label)).toEqual(["gamma", "beta-2", "alpha"]);
+
+    // Move alpha right after This computer.
+    const alpha = store.orderedHosts().find((h) => h.label === "alpha")!;
+    expect(await store.moveHost(alpha.id, { kind: "afterLocal" })).toEqual({
+      index: 0,
+      total: 3,
+    });
+    expect(store.orderedHosts().map((h) => h.label)).toEqual(["alpha", "gamma", "beta-2"]);
+
+    // Moving alpha right after This computer again is a no-op.
+    expect(await store.moveHost(alpha.id, { kind: "afterLocal" })).toBeUndefined();
+  });
+
+  it("serializes rapid stepHost moves against the latest snapshot and recovers after failure", async () => {
+    const client = fakeHosts();
+    let failOnce = true;
+    const store = new HostsStore({
+      ...client,
+      moveHost: async (id, target) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("disk full");
+        }
+        return client.moveHost(id, target);
+      },
+    });
+    await store.load();
+    await store.saveHost({ label: "a", address: "a.test" });
+    await store.saveHost({ label: "b", address: "b.test" });
+    await store.saveHost({ label: "c", address: "c.test" });
+    // Order: [c, b, a]
+    const c = store.orderedHosts()[0]!;
+
+    await expect(store.stepHost(c.id, 1)).rejects.toThrow("disk full");
+    expect(store.orderedHosts().map((h) => h.label)).toEqual(["c", "b", "a"]);
+
+    // Two back-to-back steps move c down twice without losing the second step.
+    const [first, second] = await Promise.all([store.stepHost(c.id, 1), store.stepHost(c.id, 1)]);
+    expect(first).toEqual({ index: 1, total: 3 });
+    expect(second).toEqual({ index: 2, total: 3 });
+    expect(store.orderedHosts().map((h) => h.label)).toEqual(["b", "a", "c"]);
+    // At the bottom boundary, stepping down is a no-op.
+    expect(await store.stepHost(c.id, 1)).toBeUndefined();
+  });
+
+  it("does not overwrite a newer host move when an earlier load finishes after a slow alias probe", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "alpha", address: "alpha.test" });
+    await client.saveHost({ label: "beta", address: "beta.test" });
+
+    let releaseAliases: ((n: number) => void) | undefined;
+    const store = new HostsStore({
+      ...client,
+      configAliases: () =>
+        new Promise((resolve) => {
+          releaseAliases = resolve;
+        }),
+    });
+
+    const initialLoad = store.load();
+    // Wait for list() to settle while configAliases() is still pending.
+    await Promise.resolve();
+    const alpha = (await client.list()).hosts.find((h) => h.label === "alpha")!;
+    await store.moveHost(alpha.id, { kind: "afterLocal" });
+    expect(store.orderedHosts().map((h) => h.label)).toEqual(["alpha", "beta"]);
+
+    releaseAliases?.(5);
+    await initialLoad;
+    expect(store.orderedHosts().map((h) => h.label)).toEqual(["alpha", "beta"]);
+    expect(store.getSnapshot().configAliases).toBe(5);
+  });
 });

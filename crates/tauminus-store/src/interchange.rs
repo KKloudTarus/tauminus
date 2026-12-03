@@ -8,14 +8,15 @@
 use tauminus_domain::{Inventory, Library, Repair};
 
 /// `inventory` as the sync wire holds it, at the lowest version that holds
-/// its content (ADR 0030): [`HOSTS_WIRE_VERSION`] while no rule has a
-/// project, so a peer that reads up to version 12 accepts it, and
-/// [`HOSTS_WIRE_VERSION_PROJECTS`] from the first rule with one. O(H + G + r).
+/// its content (ADR 0030): version 12 by default, 14 with a rule project,
+/// and 15 with explicit host order. O(H + G + r).
 ///
 /// # Errors
 /// Serialization failing, which it does not for a valid inventory.
 pub fn hosts_to_json(inventory: &Inventory) -> Result<Vec<u8>, String> {
-    let version = if inventory
+    let version = if !inventory.host_order().is_empty() {
+        HOSTS_WIRE_VERSION_ORDER
+    } else if inventory
         .hosts()
         .any(|h| h.forwards.iter().any(|r| r.project.is_some()))
     {
@@ -33,8 +34,12 @@ pub fn hosts_to_json(inventory: &Inventory) -> Result<Vec<u8>, String> {
 /// A record that is not valid on its own, or more hosts or groups than
 /// the limits.
 pub fn hosts_from_json(bytes: &[u8]) -> Result<(Inventory, Vec<Repair>), String> {
-    let (groups, hosts) = crate::format::parts(bytes)?;
-    Inventory::repaired(groups, hosts).map_err(|e| e.to_string())
+    let crate::format::Parts {
+        groups,
+        hosts,
+        order,
+    } = crate::format::parts(bytes)?;
+    Inventory::repaired_with_order(groups, hosts, order).map_err(|e| e.to_string())
 }
 
 /// `library` as `snippets.json` holds it. O(total body size).
@@ -63,6 +68,8 @@ pub const HOSTS_WIRE_VERSION: u32 = 12;
 /// first record field a version 12 reader cannot read (version 14 of the
 /// file). A device on an older build stops syncing hosts and says why.
 pub const HOSTS_WIRE_VERSION_PROJECTS: u32 = 14;
+/// The hosts version of a wire object that carries explicit host order.
+pub const HOSTS_WIRE_VERSION_ORDER: u32 = 15;
 /// The newest `snippets.json` version this build reads and writes.
 pub const SNIPPETS_VERSION: u32 = crate::snippets::VERSION;
 
@@ -165,7 +172,22 @@ mod tests {
         // keeps the build's version.
         let bytes = hosts_to_json(&host_with_rule(None)).unwrap();
         assert_eq!(hosts_version(&bytes), Some(12));
-        assert_eq!(HOSTS_VERSION, 14);
+        assert_eq!(HOSTS_VERSION, 15);
+    }
+
+    #[test]
+    fn explicit_host_order_raises_the_wire_and_survives_round_trip() {
+        let mut inventory = host_with_rule(Some("web-app"));
+        inventory
+            .put_host_first(Host::new(
+                HostId::parse("z").unwrap(),
+                Label::parse("Zebra").unwrap(),
+                HostName::parse("z.test").unwrap(),
+            ))
+            .unwrap();
+        let bytes = hosts_to_json(&inventory).unwrap();
+        assert_eq!(hosts_version(&bytes), Some(15));
+        assert_eq!(hosts_from_json(&bytes).unwrap(), (inventory, vec![]));
     }
 
     #[test]

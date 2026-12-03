@@ -36,6 +36,52 @@ fn user(name: &str) -> UserName {
     UserName::parse(name).unwrap()
 }
 
+fn displayed_ids(inventory: &Inventory) -> Vec<&str> {
+    inventory
+        .ordered_hosts()
+        .iter()
+        .map(|h| h.id.as_str())
+        .collect()
+}
+
+#[test]
+fn manually_added_hosts_go_first_but_edits_and_imports_keep_order() {
+    let mut inventory =
+        Inventory::new(vec![], vec![host("Beta", None), host("alpha", None)]).unwrap();
+    assert_eq!(displayed_ids(&inventory), ["alpha", "Beta"]);
+    inventory.put_host_first(host("zulu", None)).unwrap();
+    inventory.put_host_first(host("Beta", None)).unwrap();
+    inventory.put_host(host("Abel", None)).unwrap();
+    assert_eq!(inventory.host_order(), [hid("zulu")]);
+    assert_eq!(displayed_ids(&inventory), ["zulu", "Abel", "alpha", "Beta"]);
+    inventory.remove_host(&hid("zulu")).unwrap();
+    assert_eq!(inventory.host_order(), []);
+}
+
+#[test]
+fn moving_a_host_stores_the_result_and_ignores_unknown_and_noop_moves() {
+    let mut inventory = Inventory::new_with_order(
+        vec![],
+        ["alpha", "beta", "gamma"].map(|id| host(id, None)).to_vec(),
+        ["beta", "missing", "beta"].map(hid).to_vec(),
+    )
+    .unwrap();
+    assert_eq!(inventory.host_order(), [hid("beta")]);
+    assert!(!inventory.move_host(&hid("beta"), &HostMoveTarget::AfterLocal));
+    assert!(!inventory.move_host(&hid("beta"), &HostMoveTarget::After(hid("missing"))));
+    assert!(!inventory.move_host(&hid("missing"), &HostMoveTarget::AfterLocal));
+    assert!(!inventory.move_host(&hid("beta"), &HostMoveTarget::Before(hid("beta"))));
+    assert!(inventory.move_host(&hid("beta"), &HostMoveTarget::After(hid("gamma"))));
+    assert_eq!(
+        inventory.host_order(),
+        [hid("alpha"), hid("gamma"), hid("beta")]
+    );
+    assert!(inventory.move_host(&hid("beta"), &HostMoveTarget::Before(hid("gamma"))));
+    assert_eq!(displayed_ids(&inventory), ["alpha", "beta", "gamma"]);
+    assert!(inventory.move_host(&hid("gamma"), &HostMoveTarget::AfterLocal));
+    assert_eq!(displayed_ids(&inventory), ["gamma", "alpha", "beta"]);
+}
+
 #[test]
 fn names_ids_and_tags_are_validated() {
     assert!(HostId::parse("h-1_a").is_ok());

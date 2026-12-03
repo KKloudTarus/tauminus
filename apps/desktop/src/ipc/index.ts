@@ -35,6 +35,7 @@ export {
   type GuardSpec,
   type GuardVerdict,
   type HostInput,
+  type HostMoveTarget,
   type HostView,
   type HostsClient,
   type HostsView,
@@ -239,7 +240,7 @@ export async function sessionClient(): Promise<SessionClient> {
 /** The hosts client for this build; the `e2e` build keeps hosts in memory. */
 export async function hostsClient(): Promise<HostsClient> {
   if (import.meta.env.MODE === "e2e") {
-    return (await import("./fake-hosts.ts")).fakeHosts();
+    return (await import("./fake-hosts.ts")).fakeHosts(globalThis.sessionStorage);
   }
   return (await import("./hosts.ts")).tauriHosts;
 }

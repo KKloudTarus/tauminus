@@ -1919,6 +1919,172 @@ fn newest_hosts_version(target: &Folder, key: &SyncKey, device: &str) -> u64 {
         .expect("an object of that device")
 }
 
+fn host_order(inventory: &tauminus_domain::Inventory) -> Vec<&str> {
+    inventory.host_order().iter().map(HostId::as_str).collect()
+}
+
+#[tokio::test]
+async fn host_order_syncs_then_clears_and_can_be_used_again() {
+    let (a, b, root) = pair("wire-host-order").await;
+    let target = Folder::new(root.join("target"));
+    let key = join(&target, "correct horse").unwrap();
+    a.hosts
+        .edit(|i| i.put_host(new_host("a", "Alpha", "a.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    let owner = objects(&target, &key)[0].1["device"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(newest_hosts_version(&target, &key, &owner), 12);
+    a.hosts
+        .edit(|i| i.put_host_first(new_host("b", "Beta", "b.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    assert_eq!(newest_hosts_version(&target, &key, &owner), 15);
+    assert_eq!(host_order(&b.sync().await.data.hosts), ["b"]);
+
+    a.hosts
+        .edit(|i| i.remove_host(&HostId::parse("b").unwrap()).map(drop))
+        .await
+        .unwrap();
+    a.sync().await;
+    assert_eq!(newest_hosts_version(&target, &key, &owner), 15);
+    assert_eq!(host_order(&b.sync().await.data.hosts), Vec::<&str>::new());
+
+    a.hosts
+        .edit(|i| i.put_host_first(new_host("c", "Charlie", "c.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    assert_eq!(host_order(&b.sync().await.data.hosts), ["c"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn concurrent_host_reorders_converge_and_show_compact_clashes() {
+    use tauminus_domain::HostMoveTarget;
+
+    let (a, b, root) = pair("order-clash").await;
+    a.hosts
+        .edit(|i| {
+            for id in ["a", "b", "c"] {
+                i.put_host(new_host(id, id, "host.test"))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    for (device, id) in [(&a, "b"), (&b, "c")] {
+        device
+            .hosts
+            .edit(|i| {
+                assert!(i.move_host(&HostId::parse(id).unwrap(), &HostMoveTarget::AfterLocal));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    a.sync().await;
+    let merged = b.sync().await;
+    let a_after = a.sync().await;
+    let kept = host_order(&merged.data.hosts);
+    assert!(kept == ["b", "a", "c"] || kept == ["c", "a", "b"]);
+    assert_eq!(host_order(&a_after.data.hosts), kept);
+    let clash = &merged.clashes[0];
+    assert_eq!(clash.record, "Host order");
+    assert_eq!(clash.kept, "3 hosts");
+    assert_eq!(clash.lost, "3 hosts");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn host_order_adopted_before_other_parts_keeps_the_remote_stamp_after_restart() {
+    let (a, b, root) = pair("order-adopt").await;
+    a.hosts
+        .edit(|i| i.put_host(new_host("a", "Alpha", "a.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    a.hosts
+        .edit(|i| i.put_host_first(new_host("b", "Beta", "b.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+
+    let local = SyncData {
+        hosts: b.hosts.snapshot().await,
+        snippets: b.snippets.snapshot().await,
+        identities: vec![],
+    };
+    let merged = b.remote.merge(local.clone()).await.unwrap();
+    assert!(
+        b.hosts
+            .replace_if(&local.hosts, merged.data.hosts)
+            .await
+            .unwrap()
+    );
+    b.remote.adopt(SyncPart::Hosts).await.unwrap();
+    let a_base = a
+        .remote
+        .inner
+        .load_doc(&a.remote.inner.doc_path(), "doc")
+        .unwrap()
+        .unwrap();
+    let b_base = b
+        .remote
+        .inner
+        .load_doc(&b.remote.inner.doc_path(), "doc")
+        .unwrap()
+        .unwrap();
+    let record = a_base.records.get("order:hosts").unwrap();
+    assert_eq!(b_base.records.get("order:hosts"), Some(record));
+
+    let b = restarted(b, &root, "b");
+    assert_eq!(host_order(&b.sync().await.data.hosts), ["b"]);
+    let b_base = b
+        .remote
+        .inner
+        .load_doc(&b.remote.inner.doc_path(), "doc")
+        .unwrap()
+        .unwrap();
+    assert_eq!(b_base.records.get("order:hosts"), Some(record));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_staged_host_order_not_yet_saved_is_not_treated_as_a_local_clear() {
+    let (a, b, root) = pair("order-staged").await;
+    a.hosts
+        .edit(|i| i.put_host(new_host("a", "Alpha", "a.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    a.hosts
+        .edit(|i| i.put_host_first(new_host("b", "Beta", "b.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    let local = SyncData {
+        hosts: b.hosts.snapshot().await,
+        snippets: b.snippets.snapshot().await,
+        identities: vec![],
+    };
+    assert_eq!(
+        host_order(&b.remote.merge(local).await.unwrap().data.hosts),
+        ["b"]
+    );
+    let b = restarted(b, &root, "b");
+    assert_eq!(host_order(&b.sync().await.data.hosts), ["b"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn the_hosts_wire_rises_with_the_first_rule_that_has_a_project_and_falls_back() {
     let (a, b, root) = pair("wire-project").await;
