@@ -5601,6 +5601,7 @@ dependencies = [
  "serde_json",
  "specta",
  "specta-typescript",
+ "tauminus-agents",
  "tauminus-app",
  "tauminus-cli",
  "tauminus-cloud",
