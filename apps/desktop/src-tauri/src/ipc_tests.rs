@@ -1465,7 +1465,9 @@ fn project_move_syncs_the_saved_host_order_to_the_second_devices_disk() {
     assert!(reordered.local().eq(initial.local()));
 }
 
-fn synced_project_pair() -> (
+fn synced_project_pair(
+    prefix: &str,
+) -> (
     App<tauri::test::MockRuntime>,
     Scratch,
     App<tauri::test::MockRuntime>,
@@ -1475,7 +1477,7 @@ fn synced_project_pair() -> (
     use tauminus_domain::{Host, HostId, HostName, Inventory, Label};
     use tauminus_store::JsonHostStore;
 
-    let (a, dir_a) = app_with_config("project-anchor-a", |config| {
+    let (a, dir_a) = app_with_config(&format!("{prefix}-a"), |config| {
         std::fs::create_dir_all(config).unwrap();
         let mut hosts = Inventory::default();
         hosts
@@ -1504,7 +1506,7 @@ fn synced_project_pair() -> (
         )
         .unwrap();
     });
-    let (b, dir_b) = app("project-anchor-b");
+    let (b, dir_b) = app(&format!("{prefix}-b"));
     for app in [&a, &b] {
         call(app, "vault_create", json!({"password": "vault password 1"})).unwrap();
     }
@@ -1533,7 +1535,7 @@ fn project_move_relative_resolves_anchor_after_a_concurrent_sync() {
     use tauminus_app::ports::ProjectStore;
     use tauminus_store::JsonProjectStore;
 
-    let (a, dir_a, b, _dir_b) = synced_project_pair();
+    let (a, dir_a, b, _dir_b) = synced_project_pair("project-anchor");
     let names = |result: &Value| -> Vec<String> {
         result["projects"]
             .as_array()
@@ -1611,6 +1613,58 @@ fn project_move_relative_resolves_anchor_after_a_concurrent_sync() {
     .unwrap();
     let saved_names: Vec<_> = reopened.synced().map(|p| p.name.as_str()).collect();
     assert_eq!(saved_names, ["B", "D", "A"]);
+}
+
+#[test]
+fn project_order_syncs_to_disk_after_a_host_policy_revision_advances() {
+    use tauminus_app::ports::{HostStore, ProjectStore};
+    use tauminus_domain::{HostId, PolicyRevision};
+    use tauminus_store::{JsonHostStore, JsonProjectStore};
+
+    let (a, _dir_a, b, dir_b) = synced_project_pair("project-policy-rev");
+
+    // Advance the saved host's local guard policy revision on receiving device B.
+    call(
+        &b,
+        "host_save",
+        json!({
+            "host": {
+                "id": "saved",
+                "label": "Saved host",
+                "address": "prod.internal",
+                "tags": ["prod"]
+            }
+        }),
+    )
+    .unwrap();
+    let (hosts_b, _) = tauri::async_runtime::block_on(
+        JsonHostStore::new(dir_b.0.join("config/hosts.json")).load(),
+    )
+    .unwrap();
+    assert!(
+        hosts_b
+            .policy_revision(&HostId::parse("saved").unwrap())
+            .unwrap()
+            > PolicyRevision::FIRST
+    );
+
+    // Reorder projects on device A, sync A, then sync B: B must save and adopt the new project
+    // order rather than retrying to Busy because of its device-local host policy revision.
+    call(
+        &a,
+        "project_move_relative",
+        json!({"id": "pd", "target": {"kind": "before", "id": "pa"}}),
+    )
+    .unwrap();
+    sync_now(&a);
+    sync_now(&b);
+
+    let reopened = tauri::async_runtime::block_on(
+        JsonProjectStore::new(dir_b.0.join("config/projects.json")).load(),
+    )
+    .unwrap();
+    let saved_names: Vec<_> = reopened.synced().map(|p| p.name.as_str()).collect();
+    assert_eq!(saved_names, ["D", "A", "B", "C"]);
 }
 
 #[test]

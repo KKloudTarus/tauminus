@@ -148,7 +148,7 @@ impl Syncer {
             if let Some(projects) = projects {
                 // Hold the saved host snapshot through the project save.
                 let inventory = hosts.reading().await;
-                if *inventory != merged.data.hosts {
+                if !inventory.same_lists(&merged.data.hosts) {
                     continue;
                 }
                 let expected: Vec<_> = local.projects.synced().cloned().collect();

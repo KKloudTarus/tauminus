@@ -1580,8 +1580,12 @@ fn same_lists_ignores_policy_revisions_and_nothing_else() {
     moved
         .set_policy_revision(&hid("db"), PolicyRevision::new(5).unwrap())
         .unwrap();
+    moved.raise_high_water(PolicyRevision::new(9).unwrap());
     assert_ne!(moved, plain, "equality still sees the revision");
     assert!(moved.same_lists(&plain));
+    let mut reordered = plain.clone();
+    assert!(reordered.move_host(&hid("web"), &HostMoveTarget::AfterLocal));
+    assert!(!reordered.same_lists(&plain));
     let mut edited = plain.clone();
     edited.put_host(host("new", None)).unwrap();
     assert!(!edited.same_lists(&plain));
