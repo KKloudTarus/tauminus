@@ -445,6 +445,8 @@ pub enum HostMoveTarget {
     AfterLocal,
     Before(HostId),
     After(HostId),
+    StepUp,
+    StepDown,
 }
 
 /// Every saved host and group. Ids are
@@ -747,6 +749,18 @@ impl Inventory {
                     return false;
                 }
                 at - usize::from(from < at) + usize::from(!before)
+            }
+            HostMoveTarget::StepUp => {
+                if from == 0 {
+                    return false;
+                }
+                from - 1
+            }
+            HostMoveTarget::StepDown => {
+                if from + 1 >= hosts.len() {
+                    return false;
+                }
+                from + 1
             }
         };
         match from.cmp(&to) {

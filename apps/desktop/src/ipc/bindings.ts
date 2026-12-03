@@ -100,8 +100,8 @@ export const commands = {
 	hostSave: (host: HostInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
 	/**  Copies an existing saved record without trusting settings from the view. */
 	hostDuplicate: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_duplicate", { id })),
-	/**  Moves a saved host relative to another row in the sidebar. */
-	hostMove: (id: string, target: HostMoveTarget, fallback: string[] | null) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_move", { id, target, fallback })),
+	/**  Moves a saved host relative to another row or by one step in the sidebar. */
+	hostMove: (id: string, target: HostMoveTarget, fallback: string[] | null) => typedError<HostMoveResult, CommandError>(__TAURI_INVOKE("host_move", { id, target, fallback })),
 	hostDelete: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_delete", { id })),
 	groupSave: (group: GroupInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("group_save", { group })),
 	/**  Removes a group. Its hosts and subgroups move to its parent. */
@@ -153,10 +153,11 @@ export const commands = {
 	/**  Moves a project to `position` among the projects of its own host. */
 	projectMove: (id: string, position: number) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_move", { id, position })),
 	/**
-	 *  Moves a project relative to a sibling anchor on its own host, resolved under
-	 *  the same project lock as sync saves so a concurrent sync cannot misplace it.
+	 *  Moves a project relative to a sibling anchor or direction on its own host,
+	 *  resolved under the same project lock as sync saves so a concurrent sync
+	 *  cannot misplace it.
 	 */
-	projectMoveRelative: (id: string, target: ProjectMoveTargetSpec) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_move_relative", { id, target })),
+	projectMoveRelative: (id: string, target: ProjectMoveTargetSpec) => typedError<ProjectMoveResult, CommandError>(__TAURI_INVOKE("project_move_relative", { id, target })),
 	/**  Whether the project's folder works now, and its Git root and branch. */
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
 	/**  The current workspace; empty when none was saved. */
@@ -1067,7 +1068,12 @@ export type HostInput = {
 	protocol?: ProtocolSpec,
 };
 
-export type HostMoveTarget = { kind: "afterLocal" } | { kind: "before"; id: string } | { kind: "after"; id: string };
+export type HostMoveResult = {
+	moved: boolean,
+	view: HostsView,
+};
+
+export type HostMoveTarget = { kind: "afterLocal" } | { kind: "before"; id: string } | { kind: "after"; id: string } | { kind: "stepUp" } | { kind: "stepDown" };
 
 export type HostView = {
 	id: string,
@@ -1368,8 +1374,14 @@ export type ProjectCheck = {
 	git: GitView | null,
 };
 
+/**  Outcome of a relative or keyboard project move. */
+export type ProjectMoveResult = {
+	moved: boolean,
+	projects: ProjectView[],
+};
+
 /**  Where a sidebar move places a project within its own host's list. */
-export type ProjectMoveTargetSpec = { kind: "afterHome" } | { kind: "before"; id: string } | { kind: "after"; id: string };
+export type ProjectMoveTargetSpec = { kind: "afterHome" } | { kind: "before"; id: string } | { kind: "after"; id: string } | { kind: "stepUp" } | { kind: "stepDown" };
 
 export type ProjectOriginView = { kind: "manual" } | { kind: "herdr"; space: string } | { kind: "assignSession" };
 

@@ -1236,3 +1236,37 @@ fn an_origin_is_plain_ascii_of_a_bounded_length() {
         assert_eq!(Origin::parse(bad), Err(HostsError::Origin), "{bad}");
     }
 }
+
+#[test]
+fn move_host_with_fallback_steps_up_and_down_against_current_order() {
+    let make = |id, label| {
+        Host::new(
+            hid(id),
+            Label::parse(label).unwrap(),
+            HostName::parse("host.test").unwrap(),
+        )
+    };
+    let mut inventory = Inventory::new(
+        vec![],
+        vec![
+            make("alpha", "alpha"),
+            make("anh", "Ánh"),
+            make("zeta", "zeta"),
+        ],
+    )
+    .unwrap();
+    let fallback = [hid("alpha"), hid("anh"), hid("zeta")];
+
+    assert!(!inventory.move_host_with_fallback(&hid("alpha"), HostMoveTarget::StepUp, &fallback));
+    assert!(!inventory.move_host_with_fallback(&hid("zeta"), HostMoveTarget::StepDown, &fallback));
+    assert!(inventory.move_host_with_fallback(&hid("anh"), HostMoveTarget::StepDown, &fallback));
+    assert_eq!(
+        inventory.host_order(),
+        [hid("alpha"), hid("zeta"), hid("anh")]
+    );
+    assert!(inventory.move_host_with_fallback(&hid("anh"), HostMoveTarget::StepUp, &[]));
+    assert_eq!(
+        inventory.host_order(),
+        [hid("alpha"), hid("anh"), hid("zeta")]
+    );
+}

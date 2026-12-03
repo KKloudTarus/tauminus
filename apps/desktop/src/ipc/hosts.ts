@@ -14,6 +14,7 @@ import {
   type GuardSpec,
   type GuardVerdict,
   type HostInput,
+  type HostMoveResult,
   type HostMoveTarget,
   type HostView,
   type HostsView,
@@ -37,6 +38,7 @@ export type {
   GuardSpec,
   GuardVerdict,
   HostInput,
+  HostMoveResult,
   HostMoveTarget,
   HostView,
   HostsView,
@@ -51,7 +53,11 @@ export interface HostsClient {
   saveHost(host: HostInput): Promise<HostsView>;
   duplicateHost(id: string): Promise<HostsView>;
   deleteHost(id: string): Promise<HostsView>;
-  moveHost(id: string, target: HostMoveTarget, fallback?: readonly string[]): Promise<HostsView>;
+  moveHost(
+    id: string,
+    target: HostMoveTarget,
+    fallback?: readonly string[],
+  ): Promise<HostMoveResult>;
   saveGroup(group: GroupInput): Promise<HostsView>;
   deleteGroup(id: string): Promise<HostsView>;
   /** How many hosts `~/.ssh/config` names. */

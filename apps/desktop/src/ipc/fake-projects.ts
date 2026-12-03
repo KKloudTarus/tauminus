@@ -451,20 +451,26 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       const project = find(id);
       const same = orderOf(project.host);
       const from = same.indexOf(project);
-      if (from < 0) return list();
+      if (from < 0) return { moved: false, projects: list() };
       let to: number;
       if (target.kind === "afterHome") {
-        if (project.host !== null) return list();
+        if (project.host !== null) return { moved: false, projects: list() };
         to = 0;
+      } else if (target.kind === "stepUp") {
+        if (from === 0) return { moved: false, projects: list() };
+        to = from - 1;
+      } else if (target.kind === "stepDown") {
+        if (from + 1 >= same.length) return { moved: false, projects: list() };
+        to = from + 1;
       } else if (target.id === "home") {
-        if (project.host !== null) return list();
+        if (project.host !== null) return { moved: false, projects: list() };
         to = 0;
       } else {
         const at = same.findIndex((p) => p.id === target.id);
-        if (at < 0 || at === from) return list();
+        if (at < 0 || at === from) return { moved: false, projects: list() };
         to = at - (from < at ? 1 : 0) + (target.kind === "after" ? 1 : 0);
       }
-      if (to === from) return list();
+      if (to === from) return { moved: false, projects: list() };
       const others = same.filter((p) => p !== project);
       others.splice(to, 0, project);
       stored = [...stored.filter((p) => p.host !== project.host), ...others];
@@ -479,7 +485,7 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
           // Ignore storage errors in tests.
         }
       }
-      return list();
+      return { moved: true, projects: list() };
     },
     check: async (id): Promise<ProjectCheck> => {
       const home = id === "home" ? homeView()[0] : undefined;

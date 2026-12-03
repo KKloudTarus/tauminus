@@ -237,4 +237,74 @@ describe("ProjectsStore", () => {
         .map((p) => p.name),
     ).toEqual(["D", "B", "C", "A"]);
   });
+
+  it("sends stepUp direction through IPC so a peer moving B to first makes Alt+Up a no-op instead of moving B down", async () => {
+    const client = fakeProjects({
+      home: "/home/me",
+      folders: [
+        { host: "web", path: "/srv/a" },
+        { host: "web", path: "/srv/b" },
+        { host: "web", path: "/srv/c" },
+        { host: "web", path: "/srv/d" },
+      ],
+      hosts: () => ["web"],
+    });
+    const { added: a } = await client.add({ host: "web", path: "/srv/a", name: "A" });
+    const { added: b } = await client.add({ host: "web", path: "/srv/b", name: "B" });
+    await client.add({ host: "web", path: "/srv/c", name: "C" });
+    const { added: d } = await client.add({ host: "web", path: "/srv/d", name: "D" });
+
+    const targets: unknown[] = [];
+    const store = new ProjectsStore({
+      ...client,
+      moveRelative: async (id, target) => {
+        targets.push(target);
+        return client.moveRelative(id, target);
+      },
+    });
+    await store.load();
+    // Stale sidebar shows [A, B, C, D]; peer moves A to the end -> [B, C, D, A].
+    await client.moveRelative(a.id, { kind: "after", id: d.id });
+
+    // Alt+Up on B sends { kind: "stepUp" }, sees B is already first, returns undefined (no false move).
+    const outcome = await store.step(b.id, -1);
+    expect(targets).toEqual([{ kind: "stepUp" }]);
+    expect(outcome).toBeUndefined();
+    expect(
+      store
+        .getSnapshot()
+        .projects.filter((p) => p.host === "web")
+        .map((p) => p.name),
+    ).toEqual(["B", "C", "D", "A"]);
+  });
+
+  it("returns undefined (no false announcement) when a dropped anchor was deleted by a peer", async () => {
+    const client = fakeProjects({
+      home: "/home/me",
+      folders: [
+        { host: "web", path: "/srv/a" },
+        { host: "web", path: "/srv/b" },
+        { host: "web", path: "/srv/c" },
+      ],
+      hosts: () => ["web"],
+    });
+    const { added: a } = await client.add({ host: "web", path: "/srv/a", name: "A" });
+    await client.add({ host: "web", path: "/srv/b", name: "B" });
+    const { added: c } = await client.add({ host: "web", path: "/srv/c", name: "C" });
+
+    const store = new ProjectsStore(client);
+    await store.load();
+    // Peer deletes C behind the sidebar snapshot [A, B, C].
+    await client.remove(c.id);
+
+    // Dragging A after deleted C refreshes snapshot to [A, B] but returns undefined.
+    const outcome = await store.moveRelative(a.id, c.id, true);
+    expect(outcome).toBeUndefined();
+    expect(
+      store
+        .getSnapshot()
+        .projects.filter((p) => p.host === "web")
+        .map((p) => p.name),
+    ).toEqual(["A", "B"]);
+  });
 });

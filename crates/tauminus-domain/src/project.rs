@@ -186,6 +186,10 @@ pub enum ProjectMoveTarget {
     Before(ProjectId),
     /// Immediately after this sibling project on the same host.
     After(ProjectId),
+    /// One slot earlier among its host's projects, resolved against current state.
+    StepUp,
+    /// One slot later among its host's projects, resolved against current state.
+    StepDown,
 }
 
 /// The stored projects. Keeps the limits, one id each, one folder once per
@@ -492,6 +496,18 @@ impl ProjectList {
                     at - usize::from(from < at)
                         + usize::from(matches!(target, ProjectMoveTarget::After(_)))
                 }
+            }
+            ProjectMoveTarget::StepUp => {
+                if from == 0 {
+                    return Ok(false);
+                }
+                from - 1
+            }
+            ProjectMoveTarget::StepDown => {
+                if from + 1 >= block.len() {
+                    return Ok(false);
+                }
+                from + 1
             }
         };
         if from == to {

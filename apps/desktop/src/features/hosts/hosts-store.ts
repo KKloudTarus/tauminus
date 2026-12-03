@@ -151,40 +151,34 @@ export class HostsStore {
    */
   moveHost(id: string, target: HostMoveTarget): Promise<MoveOutcome | undefined> {
     return this.#enqueueMove(async () => {
-      const before = this.orderedHosts().map((h) => h.id);
-      const next = await this.#client.moveHost(id, target, before);
-      this.#setView(next);
+      const fallback = this.orderedHosts().map((h) => h.id);
+      const result = await this.#client.moveHost(id, target, fallback);
+      this.#setView(result.view);
+      if (!result.moved) return undefined;
       const updated = this.orderedHosts();
-      const changed =
-        before.length !== updated.length || before.some((item, i) => item !== updated[i]?.id);
-      if (!changed) return undefined;
       const index = updated.findIndex((h) => h.id === id);
       return index < 0 ? undefined : { index, total: updated.length };
     });
   }
 
   /**
-   * Moves saved host `id` one slot up (`-1`) or down (`1`) against the latest
-   * snapshot, serialized so rapid keyboard presses do not race. Returns the
-   * new 0-based index among saved hosts and total saved hosts, or `undefined`
-   * when already at the boundary or unchanged.
+   * Moves saved host `id` one slot up (`-1`) or down (`1`), sending the
+   * direction through IPC so the backend resolves the adjacent host under the
+   * inventory lock. Returns the new 0-based index among saved hosts and total
+   * saved hosts, or `undefined` when already at the boundary or unchanged.
    */
   stepHost(id: string, delta: -1 | 1): Promise<MoveOutcome | undefined> {
     return this.#enqueueMove(async () => {
       const ordered = this.orderedHosts();
-      const before = ordered.map((h) => h.id);
-      const from = ordered.findIndex((h) => h.id === id);
-      if (from < 0) return undefined;
-      const neighbor = ordered[from + delta];
-      if (!neighbor) return undefined;
-      const target: HostMoveTarget =
-        delta < 0 ? { kind: "before", id: neighbor.id } : { kind: "after", id: neighbor.id };
-      const next = await this.#client.moveHost(id, target, before);
-      this.#setView(next);
+      if (!ordered.some((h) => h.id === id)) return undefined;
+      const fallback = ordered.map((h) => h.id);
+      const target: HostMoveTarget = delta < 0 ? { kind: "stepUp" } : { kind: "stepDown" };
+      const result = await this.#client.moveHost(id, target, fallback);
+      this.#setView(result.view);
+      if (!result.moved) return undefined;
       const updated = this.orderedHosts();
       const index = updated.findIndex((h) => h.id === id);
-      if (index < 0 || index === from) return undefined;
-      return { index, total: updated.length };
+      return index < 0 ? undefined : { index, total: updated.length };
     });
   }
 

@@ -675,6 +675,12 @@ function StatefulTree({
       if (from > 0) {
         nextSaved = [saved[from]!, ...saved.slice(0, from), ...saved.slice(from + 1)];
       }
+    } else if (target.kind === "stepUp" || target.kind === "stepDown") {
+      const from = saved.findIndex((h) => h.id === id);
+      const neighbor = saved[from + (target.kind === "stepUp" ? -1 : 1)];
+      if (from >= 0 && neighbor) {
+        nextSaved = [...reorder(saved, id, neighbor.id, target.kind === "stepDown")];
+      }
     } else {
       nextSaved = [...reorder(saved, id, target.id, target.kind === "after")];
     }

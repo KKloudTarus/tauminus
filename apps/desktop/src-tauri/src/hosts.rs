@@ -288,6 +288,15 @@ pub(crate) enum HostMoveTarget {
     AfterLocal,
     Before { id: String },
     After { id: String },
+    StepUp,
+    StepDown,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostMoveResult {
+    pub(crate) moved: bool,
+    pub(crate) view: HostsView,
 }
 
 #[derive(Debug, Clone, Deserialize, Type)]
@@ -756,7 +765,7 @@ pub(crate) async fn hosts_list(hosts: State<'_, Hosts>) -> Result<HostsView, Com
     Ok(view(&hosts.book()?.snapshot().await))
 }
 
-/// Moves a saved host relative to another row in the sidebar.
+/// Moves a saved host relative to another row or by one step in the sidebar.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn host_move(
@@ -764,7 +773,7 @@ pub(crate) async fn host_move(
     id: String,
     target: HostMoveTarget,
     fallback: Option<Vec<String>>,
-) -> Result<HostsView, CommandError> {
+) -> Result<HostMoveResult, CommandError> {
     use tauminus_domain::HostMoveTarget as Target;
 
     let id = HostId::parse(&id).map_err(invalid)?;
@@ -772,6 +781,8 @@ pub(crate) async fn host_move(
         HostMoveTarget::AfterLocal => Target::AfterLocal,
         HostMoveTarget::Before { id } => Target::Before(HostId::parse(&id).map_err(invalid)?),
         HostMoveTarget::After { id } => Target::After(HostId::parse(&id).map_err(invalid)?),
+        HostMoveTarget::StepUp => Target::StepUp,
+        HostMoveTarget::StepDown => Target::StepDown,
     };
     let fallback = fallback.unwrap_or_default();
     if fallback.len() > MAX_HOSTS {
@@ -784,11 +795,14 @@ pub(crate) async fn host_move(
         .map(|id| HostId::parse(id))
         .collect::<Result<Vec<_>, _>>()
         .map_err(invalid)?;
-    let inventory = hosts
+    let (inventory, moved) = hosts
         .book()?
         .move_host_with_fallback(&id, target, &fallback)
         .await?;
-    Ok(view(&inventory))
+    Ok(HostMoveResult {
+        moved,
+        view: view(&inventory),
+    })
 }
 
 /// Adds a host, or replaces the one with the same id.

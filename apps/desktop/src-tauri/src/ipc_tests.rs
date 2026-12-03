@@ -207,20 +207,32 @@ fn host_moves_use_anchors_and_keep_the_order_after_reopening_the_file() {
     let move_host =
         |id: &Value, target| call(&app, "host_move", json!({"id": id, "target": target}));
     let before = move_host(a, json!({"kind": "before", "id": b})).unwrap();
-    assert_eq!(before["order"], json!([g, a, b]));
+    assert_eq!(before["moved"], json!(true));
+    assert_eq!(before["view"]["order"], json!([g, a, b]));
     let after = move_host(g, json!({"kind": "after", "id": b})).unwrap();
-    assert_eq!(after["order"], json!([a, b, g]));
+    assert_eq!(after["moved"], json!(true));
+    assert_eq!(after["view"]["order"], json!([a, b, g]));
     let first = move_host(b, json!({"kind": "afterLocal"})).unwrap();
-    assert_eq!(first["order"], json!([b, a, g]));
-    assert_eq!(move_host(b, json!({"kind": "afterLocal"})).unwrap(), first);
-    assert_eq!(
-        move_host(a, json!({"kind": "before", "id": "missing"})).unwrap(),
-        first
-    );
-    assert_eq!(
-        move_host(&json!("missing"), json!({"kind": "afterLocal"})).unwrap(),
-        first
-    );
+    assert_eq!(first["moved"], json!(true));
+    assert_eq!(first["view"]["order"], json!([b, a, g]));
+    let noop_first = move_host(b, json!({"kind": "afterLocal"})).unwrap();
+    assert_eq!(noop_first["moved"], json!(false));
+    assert_eq!(noop_first["view"], first["view"]);
+    let noop_step_up = move_host(b, json!({"kind": "stepUp"})).unwrap();
+    assert_eq!(noop_step_up["moved"], json!(false));
+    assert_eq!(noop_step_up["view"], first["view"]);
+    let stepped_down = move_host(b, json!({"kind": "stepDown"})).unwrap();
+    assert_eq!(stepped_down["moved"], json!(true));
+    assert_eq!(stepped_down["view"]["order"], json!([a, b, g]));
+    let stepped_up = move_host(b, json!({"kind": "stepUp"})).unwrap();
+    assert_eq!(stepped_up["moved"], json!(true));
+    assert_eq!(stepped_up["view"]["order"], json!([b, a, g]));
+    let missing_anchor = move_host(a, json!({"kind": "before", "id": "missing"})).unwrap();
+    assert_eq!(missing_anchor["moved"], json!(false));
+    assert_eq!(missing_anchor["view"], first["view"]);
+    let missing_host = move_host(&json!("missing"), json!({"kind": "afterLocal"})).unwrap();
+    assert_eq!(missing_host["moved"], json!(false));
+    assert_eq!(missing_host["view"], first["view"]);
     assert_eq!(
         move_host(&json!("invalid id"), json!({"kind": "afterLocal"})).unwrap_err()["code"],
         "invalid_argument"
@@ -234,7 +246,7 @@ fn host_moves_use_anchors_and_keep_the_order_after_reopening_the_file() {
         tauri::async_runtime::block_on(hosts.book().unwrap().import(&source)).unwrap();
     assert_eq!(imported.added.len(), 2);
     let after_import = call(&app, "hosts_list", json!({})).unwrap();
-    assert_eq!(after_import["order"], first["order"]);
+    assert_eq!(after_import["order"], first["view"]["order"]);
     assert_eq!(after_import["hosts"].as_array().unwrap().len(), 5);
     let store = tauminus_store::JsonHostStore::new(dir.0.join("config/hosts.json"));
     let reopened = tauri::async_runtime::block_on(store.load()).unwrap();
@@ -243,7 +255,7 @@ fn host_moves_use_anchors_and_keep_the_order_after_reopening_the_file() {
         .iter()
         .map(ToString::to_string)
         .collect();
-    assert_eq!(json!(order), first["order"]);
+    assert_eq!(json!(order), first["view"]["order"]);
 }
 
 #[test]
@@ -289,7 +301,8 @@ fn moving_an_accented_host_uses_the_frontends_fallback_order() {
         "invalid_argument"
     );
     let moved = move_host(json!(["alpha", "anh", "zeta"])).unwrap();
-    assert_eq!(moved["order"], json!(["alpha", "zeta", "anh"]));
+    assert_eq!(moved["moved"], json!(true));
+    assert_eq!(moved["view"]["order"], json!(["alpha", "zeta", "anh"]));
 
     let store = JsonHostStore::new(dir.0.join("config/hosts.json"));
     let reopened = tauri::async_runtime::block_on(store.load()).unwrap();
@@ -1344,11 +1357,15 @@ fn project_move_syncs_the_saved_host_order_to_the_second_devices_disk() {
     assert!(reordered.local().eq(initial.local()));
 }
 
-#[test]
-fn project_move_relative_resolves_anchor_after_a_concurrent_sync() {
-    use tauminus_app::ports::{HostStore, ProjectStore};
+fn synced_project_pair() -> (
+    App<tauri::test::MockRuntime>,
+    Scratch,
+    App<tauri::test::MockRuntime>,
+    Scratch,
+) {
+    use tauminus_app::ports::HostStore;
     use tauminus_domain::{Host, HostId, HostName, Inventory, Label};
-    use tauminus_store::{JsonHostStore, JsonProjectStore};
+    use tauminus_store::JsonHostStore;
 
     let (a, dir_a) = app_with_config("project-anchor-a", |config| {
         std::fs::create_dir_all(config).unwrap();
@@ -1379,7 +1396,7 @@ fn project_move_relative_resolves_anchor_after_a_concurrent_sync() {
         )
         .unwrap();
     });
-    let (b, _dir_b) = app("project-anchor-b");
+    let (b, dir_b) = app("project-anchor-b");
     for app in [&a, &b] {
         call(app, "vault_create", json!({"password": "vault password 1"})).unwrap();
     }
@@ -1400,6 +1417,24 @@ fn project_move_relative_resolves_anchor_after_a_concurrent_sync() {
     )
     .unwrap();
     sync_now(&b);
+    (a, dir_a, b, dir_b)
+}
+
+#[test]
+fn project_move_relative_resolves_anchor_after_a_concurrent_sync() {
+    use tauminus_app::ports::ProjectStore;
+    use tauminus_store::JsonProjectStore;
+
+    let (a, dir_a, b, _dir_b) = synced_project_pair();
+    let names = |result: &Value| -> Vec<String> {
+        result["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["host"].as_str() == Some("saved"))
+            .map(|p| p["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
 
     // Peer B moves D to the front (D, A, B, C) and syncs to A before A's sidebar refreshes.
     call(
@@ -1419,21 +1454,55 @@ fn project_move_relative_resolves_anchor_after_a_concurrent_sync() {
         json!({"id": "pa", "target": {"kind": "after", "id": "pc"}}),
     )
     .unwrap();
-    let names: Vec<_> = moved
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|p| p["host"].as_str() == Some("saved"))
-        .map(|p| p["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["D", "B", "C", "A"]);
+    assert_eq!(moved["moved"], json!(true));
+    assert_eq!(names(&moved), ["D", "B", "C", "A"]);
+
+    // Peer B moves D after C (so order becomes [B, C, D, A]) and syncs to A.
+    call(
+        &b,
+        "project_move_relative",
+        json!({"id": "pd", "target": {"kind": "after", "id": "pc"}}),
+    )
+    .unwrap();
+    call(
+        &b,
+        "project_move_relative",
+        json!({"id": "pa", "target": {"kind": "after", "id": "pd"}}),
+    )
+    .unwrap();
+    sync_now(&b);
+    sync_now(&a);
+
+    // Pressing Alt+Up on B sends {kind: "stepUp"} rather than a stale neighbor anchor.
+    // Because B is already first after sync, the backend reports moved: false and keeps [B, C, D, A].
+    let stepped = call(
+        &a,
+        "project_move_relative",
+        json!({"id": "pb", "target": {"kind": "stepUp"}}),
+    )
+    .unwrap();
+    assert_eq!(stepped["moved"], json!(false));
+    assert_eq!(names(&stepped), ["B", "C", "D", "A"]);
+
+    // Peer B deletes C and syncs to A; dragging A after deleted C skips the move with moved: false.
+    call(&b, "project_remove", json!({"id": "pc"})).unwrap();
+    sync_now(&b);
+    sync_now(&a);
+    let skipped = call(
+        &a,
+        "project_move_relative",
+        json!({"id": "pa", "target": {"kind": "after", "id": "pc"}}),
+    )
+    .unwrap();
+    assert_eq!(skipped["moved"], json!(false));
+    assert_eq!(names(&skipped), ["B", "D", "A"]);
 
     let reopened = tauri::async_runtime::block_on(
         JsonProjectStore::new(dir_a.0.join("config/projects.json")).load(),
     )
     .unwrap();
     let saved_names: Vec<_> = reopened.synced().map(|p| p.name.as_str()).collect();
-    assert_eq!(saved_names, ["D", "B", "C", "A"]);
+    assert_eq!(saved_names, ["B", "D", "A"]);
 }
 
 #[test]

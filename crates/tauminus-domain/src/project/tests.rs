@@ -603,3 +603,37 @@ fn depth_counts_names_below_the_root() {
     assert_eq!(win(r"\\srv\share").unwrap().depth(), 0);
     assert_eq!(win(r"\\srv\share\x\y").unwrap().depth(), 2);
 }
+
+#[test]
+fn move_relative_steps_up_and_down_against_current_host_order() {
+    let web = saved("web");
+    let mut list = ProjectList::default();
+    add(&mut list, "a", &web, "/a").unwrap();
+    add(&mut list, "b", &web, "/b").unwrap();
+    add(&mut list, "c", &web, "/c").unwrap();
+
+    assert_eq!(
+        list.move_relative(&pid("a"), &ProjectMoveTarget::StepUp),
+        Ok(false)
+    );
+    assert_eq!(
+        list.move_relative(&pid("c"), &ProjectMoveTarget::StepDown),
+        Ok(false)
+    );
+    assert_eq!(
+        list.move_relative(&pid("b"), &ProjectMoveTarget::StepUp),
+        Ok(true)
+    );
+    assert_eq!(
+        order(&list, &web),
+        [("b".into(), 0), ("a".into(), 1), ("c".into(), 2)]
+    );
+    assert_eq!(
+        list.move_relative(&pid("b"), &ProjectMoveTarget::StepDown),
+        Ok(true)
+    );
+    assert_eq!(
+        order(&list, &web),
+        [("a".into(), 0), ("b".into(), 1), ("c".into(), 2)]
+    );
+}

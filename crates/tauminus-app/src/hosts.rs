@@ -205,20 +205,28 @@ impl HostBook {
         id: &HostId,
         target: &HostMoveTarget,
     ) -> Result<Inventory, HostBookError> {
-        self.move_host_with_fallback(id, target.clone(), &[]).await
+        Ok(self
+            .move_host_with_fallback(id, target.clone(), &[])
+            .await?
+            .0)
     }
 
-    /// Moves a host using the display's fallback order under the inventory lock.
+    /// Moves a host using the display's fallback order under the inventory lock,
+    /// returning the resulting inventory and whether the order actually changed.
     pub async fn move_host_with_fallback(
         &self,
         id: &HostId,
         target: HostMoveTarget,
         fallback: &[HostId],
-    ) -> Result<Inventory, HostBookError> {
-        Ok(self
-            .edit_when(|inventory| Ok(inventory.move_host_with_fallback(id, target, fallback)))
-            .await?
-            .1)
+    ) -> Result<(Inventory, bool), HostBookError> {
+        let mut moved = false;
+        let (_, after) = self
+            .edit_when(|inventory| {
+                moved = inventory.move_host_with_fallback(id, target, fallback);
+                Ok(moved)
+            })
+            .await?;
+        Ok((after, moved))
     }
 
     async fn edit_when(

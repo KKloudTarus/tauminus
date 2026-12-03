@@ -123,20 +123,17 @@ export class ProjectsStore {
       if (!this.#client) return undefined;
       const before = this.#snapshot.projects.find((p) => p.id === id);
       if (!before || before.home) return undefined;
-      const beforeIds = this.#storedOnHost(before.host).map((p) => p.id);
       const target: ProjectMoveTarget =
         targetId === null
           ? { kind: "afterHome" }
           : after
             ? { kind: "after", id: targetId }
             : { kind: "before", id: targetId };
-      const projects = await this.#client.moveRelative(id, target);
+      const result = await this.#client.moveRelative(id, target);
       this.#loads += 1;
-      this.#set({ status: "ready", projects });
+      this.#set({ status: "ready", projects: result.projects });
+      if (!result.moved) return undefined;
       const updated = this.#storedOnHost(before.host);
-      const changed =
-        beforeIds.length !== updated.length || beforeIds.some((item, i) => item !== updated[i]?.id);
-      if (!changed) return undefined;
       const index = updated.findIndex((p) => p.id === id);
       return index < 0 ? undefined : { index, total: updated.length };
     });
@@ -144,28 +141,20 @@ export class ProjectsStore {
 
   /**
    * Moves stored project `id` one slot up (`-1`) or down (`1`) within its own
-   * host against the latest snapshot, sending the neighbor anchor to the
-   * backend so a concurrent sync cannot misplace the move.
+   * host, sending the direction through IPC so the backend resolves the
+   * adjacent sibling under the same lock that commits sync updates.
    */
   step(id: string, delta: -1 | 1): Promise<MoveOutcome | undefined> {
     return this.#enqueueMove(async () => {
       if (!this.#client) return undefined;
       const current = this.#snapshot.projects.find((p) => p.id === id);
       if (!current || current.home) return undefined;
-      const siblings = this.#storedOnHost(current.host);
-      const beforeIds = siblings.map((p) => p.id);
-      const from = siblings.findIndex((p) => p.id === id);
-      const neighbor = siblings[from + delta];
-      if (from < 0 || !neighbor) return undefined;
-      const target: ProjectMoveTarget =
-        delta < 0 ? { kind: "before", id: neighbor.id } : { kind: "after", id: neighbor.id };
-      const projects = await this.#client.moveRelative(id, target);
+      const target: ProjectMoveTarget = delta < 0 ? { kind: "stepUp" } : { kind: "stepDown" };
+      const result = await this.#client.moveRelative(id, target);
       this.#loads += 1;
-      this.#set({ status: "ready", projects });
+      this.#set({ status: "ready", projects: result.projects });
+      if (!result.moved) return undefined;
       const updated = this.#storedOnHost(current.host);
-      const changed =
-        beforeIds.length !== updated.length || beforeIds.some((item, i) => item !== updated[i]?.id);
-      if (!changed) return undefined;
       const index = updated.findIndex((p) => p.id === id);
       return index < 0 ? undefined : { index, total: updated.length };
     });

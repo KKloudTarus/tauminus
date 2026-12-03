@@ -223,4 +223,38 @@ describe("HostsStore", () => {
     expect(store.orderedHosts().map((h) => h.label)).toEqual(["alpha", "zeta", "Ánh"]);
     expect(seenFallbacks[0]).toHaveLength(3);
   });
+
+  it("sends stepUp direction through IPC and returns undefined when a peer already moved the host to first or deleted an anchor", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "D", address: "d.test" });
+    await client.saveHost({ label: "C", address: "c.test" });
+    await client.saveHost({ label: "B", address: "b.test" });
+    await client.saveHost({ label: "A", address: "a.test" });
+
+    const targets: unknown[] = [];
+    const store = new HostsStore({
+      ...client,
+      moveHost: async (id, target, fallback) => {
+        targets.push(target);
+        return client.moveHost(id, target, fallback);
+      },
+    });
+    await store.load();
+    const [a, b, c, d] = store.orderedHosts();
+    if (!a || !b || !c || !d) throw new Error("expected 4 hosts");
+    expect([a.label, b.label, c.label, d.label]).toEqual(["A", "B", "C", "D"]);
+
+    // Peer moves A to the end -> [B, C, D, A] behind stale sidebar [A, B, C, D].
+    await client.moveHost(a.id, { kind: "after", id: d.id });
+    const stepOutcome = await store.stepHost(b.id, -1);
+    expect(targets).toEqual([{ kind: "stepUp" }]);
+    expect(stepOutcome).toBeUndefined();
+    expect(store.orderedHosts().map((h) => h.label)).toEqual(["B", "C", "D", "A"]);
+
+    // Peer deletes C behind the sidebar snapshot; dragging A after C skips the move with undefined.
+    await client.deleteHost(c.id);
+    const dropOutcome = await store.moveHost(a.id, { kind: "after", id: c.id });
+    expect(dropOutcome).toBeUndefined();
+    expect(store.orderedHosts().map((h) => h.label)).toEqual(["B", "D", "A"]);
+  });
 });
