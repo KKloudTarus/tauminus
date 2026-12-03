@@ -153,7 +153,7 @@ impl Projects {
         })
     }
 
-    fn snapshot(&self) -> Arc<ProjectList> {
+    pub(crate) fn snapshot(&self) -> Arc<ProjectList> {
         Arc::clone(
             &self
                 .published
@@ -165,6 +165,32 @@ impl Projects {
     /// Bumped on every change to the list.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.revision.subscribe()
+    }
+
+    /// Saves the merged projects if the synced list still matches what was
+    /// read, keeping any changes to This computer.
+    ///
+    /// # Errors
+    /// An invalid list or a store failure.
+    pub async fn replace_synced_if(
+        &self,
+        expected_synced: &[Project],
+        merged_synced: Vec<Project>,
+    ) -> Result<bool, ProjectsError> {
+        let mut current = self.list.lock().await;
+        if !current.synced().eq(expected_synced) {
+            return Ok(false);
+        }
+        let mut next = current.clone();
+        next.replace_synced(merged_synced)?;
+        if next == *current {
+            return Ok(true);
+        }
+        match self.save(&mut current, &next).await {
+            Ok(()) => Ok(true),
+            Err(ProjectsError::Store(StoreError::Conflict)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Home first, then the stored projects by host and order.
@@ -376,21 +402,30 @@ impl Projects {
         let mut current = self.list.lock().await;
         let mut next = current.clone();
         change(&mut next)?;
-        match self.store.save(&next).await {
+        self.save(&mut current, &next).await?;
+        Ok(next)
+    }
+
+    async fn save(
+        &self,
+        current: &mut ProjectList,
+        next: &ProjectList,
+    ) -> Result<(), ProjectsError> {
+        match self.store.save(next).await {
             Ok(()) => {}
             Err(StoreError::Conflict) => {
                 // Take the other window's list, so the next try builds on it.
                 *current = self.store.load().await?;
-                self.publish(&current);
+                self.publish(current);
                 self.revision.send_modify(|r| *r += 1);
                 return Err(StoreError::Conflict.into());
             }
             Err(e) => return Err(e.into()),
         }
-        *current = next.clone();
-        self.publish(&current);
+        current.clone_from(next);
+        self.publish(current);
         self.revision.send_modify(|r| *r += 1);
-        Ok(next)
+        Ok(())
     }
 
     fn publish(&self, list: &ProjectList) {

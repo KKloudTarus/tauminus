@@ -19,6 +19,7 @@ const ENV: &str = "env";
 pub(crate) const HOST_ORDER_KEY: &str = "hostOrder";
 pub(crate) const HOST_ORDER_RECORD: &str = "order:hosts";
 pub(crate) const HOST_ORDER_FIELD: &str = "hosts";
+pub(crate) const PROJECT_KINDS: [(&str, &str); 1] = [("projects", "project")];
 
 /// The records of a `hosts.json` (`groups`, `hosts`) or `snippets.json`
 /// (`snippets`) document, flat. O(n).

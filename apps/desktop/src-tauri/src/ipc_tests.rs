@@ -24,11 +24,19 @@ impl Drop for Scratch {
 }
 
 fn app(name: &str) -> (App<tauri::test::MockRuntime>, Scratch) {
+    app_with_config(name, |_| {})
+}
+
+fn app_with_config(
+    name: &str,
+    seed: impl FnOnce(&std::path::Path),
+) -> (App<tauri::test::MockRuntime>, Scratch) {
     let dir = std::env::temp_dir().join(format!("tauminus-ipc-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     // A home whose ssh config names nothing, so no `ssh -G` runs.
     std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
+    seed(&dir.join("config"));
     let app = mock_builder()
         .invoke_handler(specta_builder().invoke_handler())
         .build(mock_context(noop_assets()))
@@ -1188,6 +1196,96 @@ fn project_move_keeps_the_order_after_reopening_the_file() {
     let reopened = tauri::async_runtime::block_on(store.load()).unwrap();
     let reopened_ids: Vec<_> = reopened.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(reopened_ids, [beta_id, alpha_id]);
+}
+
+#[test]
+fn project_move_syncs_the_saved_host_order_to_the_second_devices_disk() {
+    use tauminus_app::ports::{HostStore, ProjectStore};
+    use tauminus_domain::{Host, HostId, HostName, Inventory, Label};
+    use tauminus_store::{JsonHostStore, JsonProjectStore};
+
+    let (a, dir_a) = app_with_config("project-sync-a", |config| {
+        std::fs::create_dir_all(config).unwrap();
+        let mut hosts = Inventory::default();
+        hosts
+            .put_host(Host::new(
+                HostId::parse("saved").unwrap(),
+                Label::parse("Saved host").unwrap(),
+                HostName::parse("db.internal").unwrap(),
+            ))
+            .unwrap();
+        let store = JsonHostStore::new(config.join("hosts.json"));
+        tauri::async_runtime::block_on(async {
+            store.load().await.unwrap();
+            store.save(&hosts).await.unwrap();
+        });
+        let projects: Vec<_> = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .zip(0..)
+            .map(|(id, order)| {
+                json!({"id": id, "name": id, "path": format!("/work/{id}"), "host": "saved",
+                    "origin": {"kind": "manual"}, "order": order})
+            })
+            .collect();
+        std::fs::write(
+            config.join("projects.json"),
+            serde_json::to_vec(&json!({"version": 1, "projects": projects})).unwrap(),
+        )
+        .unwrap();
+    });
+    let (b, dir_b) = app("project-sync-b");
+    for (app, dir, name) in [(&a, &dir_a, "A only"), (&b, &dir_b, "B only")] {
+        let path = dir.0.join("home/device-only");
+        std::fs::create_dir_all(&path).unwrap();
+        call(
+            app,
+            "project_add",
+            json!({"input": {"host": null, "path": path.to_str().unwrap(), "name": name}}),
+        )
+        .unwrap();
+        call(app, "vault_create", json!({"password": "vault password 1"})).unwrap();
+    }
+    let shared = dir_a.0.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let target = json!({"kind": "folder", "address": shared.to_str().unwrap()});
+    call(
+        &a,
+        "sync_create",
+        json!({"target": target, "passphrase": PASSPHRASE}),
+    )
+    .unwrap();
+    sync_now(&a);
+    call(
+        &b,
+        "sync_join",
+        json!({"target": target, "passphrase": PASSPHRASE}),
+    )
+    .unwrap();
+    sync_now(&b);
+
+    let read_b = || {
+        let store = JsonProjectStore::new(dir_b.0.join("config/projects.json"));
+        tauri::async_runtime::block_on(store.load()).unwrap()
+    };
+    let initial = read_b();
+    assert!(
+        initial
+            .synced()
+            .map(|p| p.id.as_str())
+            .eq(["alpha", "beta", "gamma"])
+    );
+    assert!(initial.local().map(|p| p.name.as_str()).eq(["B only"]));
+    call(&a, "project_move", json!({"id": "gamma", "position": 0})).unwrap();
+    sync_now(&a);
+    sync_now(&b);
+    let reordered = read_b();
+    assert!(
+        reordered
+            .synced()
+            .map(|p| p.id.as_str())
+            .eq(["gamma", "alpha", "beta"])
+    );
+    assert!(reordered.local().eq(initial.local()));
 }
 
 #[test]

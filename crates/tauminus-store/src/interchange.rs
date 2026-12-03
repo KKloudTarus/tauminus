@@ -5,7 +5,7 @@
 //! field by field: one form, so a merged list is read back by the same
 //! checks a saved one is.
 
-use tauminus_domain::{Inventory, Library, Repair};
+use tauminus_domain::{Inventory, Library, ProjectList, Repair};
 
 /// `inventory` as the sync wire holds it, at the lowest version that holds
 /// its content (ADR 0030): version 12 by default, 14 with a rule project,
@@ -58,6 +58,23 @@ pub fn snippets_from_json(bytes: &[u8]) -> Result<Library, String> {
     crate::snippets::from_json(bytes)
 }
 
+/// The saved-host section of `projects.json`.
+///
+/// # Errors
+/// Serialization failing.
+pub fn projects_to_json(list: &ProjectList) -> Result<Vec<u8>, String> {
+    crate::projects::synced_to_json(list).map_err(|e| e.to_string())
+}
+
+/// Reads saved-host projects and normalizes their order per host.
+///
+/// # Errors
+/// An invalid project, a local project, an unsupported version, or a list
+/// exceeding the domain limits.
+pub fn projects_from_json(bytes: &[u8]) -> Result<ProjectList, String> {
+    crate::projects::synced_from_json(bytes)
+}
+
 /// The newest `hosts.json` version this build reads and writes on disk.
 pub const HOSTS_VERSION: u32 = crate::format::VERSION;
 /// The hosts version written to other devices: the last one a build from
@@ -72,6 +89,8 @@ pub const HOSTS_WIRE_VERSION_PROJECTS: u32 = 14;
 pub const HOSTS_WIRE_VERSION_ORDER: u32 = 15;
 /// The newest `snippets.json` version this build reads and writes.
 pub const SNIPPETS_VERSION: u32 = crate::snippets::VERSION;
+/// The newest project document version this build reads and writes.
+pub const PROJECTS_VERSION: u32 = crate::projects::VERSION;
 
 /// The file version a reader of [`hosts_to_json`] must know.
 #[must_use]
@@ -258,4 +277,21 @@ mod tests {
         );
         assert_eq!(repaired, inventory);
     }
+}
+#[test]
+fn project_interchange_filters_local_entries_and_repairs_order() {
+    let local = br#"{"version":1,"local":[{"id":"local","path":"/local","name":"Local","origin":{"kind":"manual"},"order":0}],"projects":[{"id":"beta","host":"saved","path":"/beta","name":"Beta","origin":{"kind":"manual"},"order":12},{"id":"alpha","host":"saved","path":"/alpha","name":"Alpha","origin":{"kind":"manual"},"order":3}]}"#;
+    assert!(projects_from_json(local).is_err());
+    let list = crate::projects::from_json(local).unwrap();
+    let encoded = projects_to_json(&list).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    assert!(json.get("local").is_none());
+    let decoded = projects_from_json(&encoded).unwrap();
+    assert!(decoded.local().next().is_none());
+    assert!(
+        decoded
+            .synced()
+            .map(|p| (p.id.as_str(), p.order))
+            .eq([("alpha", 0), ("beta", 1)])
+    );
 }
