@@ -288,6 +288,23 @@ const INDEPENDENT_SHELLS: [&str; 23] = [
     "nu", "elvish", "xonsh", "ash", "busybox", "yash", "posh", "es", "rc", "scsh", "pwsh",
 ];
 
+/// Programs a shells file may list that exit at once or never read a command. Written
+/// here and not taken from the production predicate; the probe must not report them.
+#[cfg(unix)]
+const EXITS_AT_ONCE: [&str; 11] = [
+    "false",
+    "true",
+    "nologin",
+    "git-shell",
+    "scponly",
+    "rssh",
+    "sync",
+    "halt",
+    "poweroff",
+    "reboot",
+    "shutdown",
+];
+
 /// Shells that answer no `--version`, as stubs and as real programs: they reject it.
 #[cfg(unix)]
 const NO_VERSION: [&str; 2] = ["dash", "ash"];
@@ -352,6 +369,27 @@ fn the_shell_comparison_fails_on_dropped_versions_and_omitted_shells() {
 #[cfg(unix)]
 #[tokio::test]
 async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
+    live_shell_comparison("/etc/shells").await;
+}
+
+/// The same comparison with a shells file that lists programs which exit at once. The
+/// probe reads the path given here instead of /etc/shells (the script text is replaced,
+/// so production keeps no test seam), and the test's own expectation omits them.
+#[cfg(unix)]
+#[tokio::test]
+async fn live_shell_probe_omits_non_interactive_entries_of_a_shells_file() {
+    let file = std::env::temp_dir().join(format!("tauminus-etc-shells-{}", std::process::id()));
+    std::fs::write(
+        &file,
+        "/bin/bash\n/usr/sbin/nologin\n/bin/false\n/usr/bin/git-shell\n/bin/sync\n/bin/true\n",
+    )
+    .unwrap();
+    live_shell_comparison(file.to_str().unwrap()).await;
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[cfg(unix)]
+async fn live_shell_comparison(shells_file: &str) {
     async fn sh(script: &str, arg: &str) -> Option<String> {
         let out = tokio::process::Command::new("sh")
             .args(["-c", script, "sh", arg])
@@ -376,7 +414,7 @@ async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
     };
     let mut candidates: Vec<String> = vec![account_shell];
     candidates.extend(known_shell_names().map(String::from));
-    if let Ok(list) = std::fs::read_to_string("/etc/shells") {
+    if let Ok(list) = std::fs::read_to_string(shells_file) {
         candidates.extend(
             list.lines()
                 .filter(|l| l.starts_with('/'))
@@ -393,7 +431,12 @@ async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
             use std::os::unix::fs::PermissionsExt;
             m.is_file() && m.permissions().mode() & 0o111 != 0
         });
-        if !path.starts_with('/') || !executable || expected.contains_key(&path) {
+        let name = path.rsplit('/').next().unwrap_or("");
+        if !path.starts_with('/')
+            || !executable
+            || expected.contains_key(&path)
+            || EXITS_AT_ONCE.contains(&name)
+        {
             continue;
         }
         // The test's own rule: every installed shell it knows by name is asked for
@@ -421,8 +464,9 @@ async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
     assert!(!expected.is_empty(), "this machine has no shell at all");
 
     let argv = scripts::argv(OsFamily::Posix, "shells");
+    let script = argv[2].replace("/etc/shells", shells_file);
     let output = tokio::process::Command::new(&argv[0])
-        .args(&argv[1..])
+        .args(["-c", &script])
         .output()
         .await
         .unwrap();
@@ -435,6 +479,13 @@ async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
         .collect();
     let differences = shell_differences(&expected, &actual);
     assert!(differences.is_empty(), "{differences:#?}");
+    for path in actual.keys() {
+        let name = path.rsplit('/').next().unwrap_or("");
+        assert!(
+            !EXITS_AT_ONCE.contains(&name),
+            "{path} cannot host a terminal"
+        );
+    }
 }
 
 #[cfg(windows)]
