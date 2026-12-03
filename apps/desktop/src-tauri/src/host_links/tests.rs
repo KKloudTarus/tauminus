@@ -158,6 +158,115 @@ fn restoring_a_tmux_tab_requires_the_hosts_tabs_setting() {
     assert_eq!(error["code"], "unsupported", "{error}");
 }
 
+struct TrustFixture(String);
+
+impl Prompter for TrustFixture {
+    fn ask(&self, prompt: Prompt) -> BoxFuture<'_, Answer> {
+        Box::pin(async move {
+            match prompt {
+                Prompt::UnknownHostKey { fingerprint, .. } if fingerprint == self.0 => {
+                    Answer::TrustHostKey { remember: false }
+                }
+                _ => Answer::Cancel,
+            }
+        })
+    }
+}
+
+#[test]
+#[ignore = "needs the isolated OpenSSH host snapshot fixture"]
+fn a_saved_link_reports_the_openssh_fixture_snapshot() {
+    use tauminus_app::host_links::{HerdrScan, JournalCursor, TmuxSessionScan};
+
+    let get = |key| std::env::var(key).expect("isolated OpenSSH fixture parameter");
+    let port = get("TAUMINUS_SNAPSHOT_PORT").parse::<u16>().unwrap();
+    let key = get("TAUMINUS_SNAPSHOT_KEY");
+    let fingerprint = get("TAUMINUS_SNAPSHOT_FINGERPRINT");
+    let expected = get("TAUMINUS_SNAPSHOT_EXPECTED");
+    let (app, _scratch) = app("real-link-snapshot");
+    let inventory = call(
+        &app,
+        "host_save",
+        json!({
+            "host": {
+                "label": "snapshot fixture",
+                "address": "127.0.0.1",
+                "settings": {
+                    "user": "root", "port": port,
+                    "identityFiles": [key], "identitiesOnly": true
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let host = HostId::parse(inventory["hosts"][0]["id"].as_str().unwrap()).unwrap();
+    let links = app.state::<Arc<SavedLinks>>();
+    let links = links.links().unwrap();
+    let mut status = links.status(&host);
+    let result = tauri::async_runtime::block_on(async {
+        assert!(
+            links
+                .reconnect(&host, Arc::new(TrustFixture(fingerprint)))
+                .await
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            status.wait_for(|status| {
+                matches!(
+                    status,
+                    LinkStatus::Connected(_)
+                        | LinkStatus::StateUnavailable(_)
+                        | LinkStatus::NeedsAttention { .. }
+                        | LinkStatus::Unreachable { .. }
+                )
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone()
+    });
+    match (&*expected, result) {
+        ("absent", LinkStatus::Connected(snapshot)) => {
+            assert_eq!(snapshot.tmux, TmuxSessionScan::NotRunning);
+            assert_eq!(snapshot.herdr, HerdrScan::Absent);
+            assert_eq!(snapshot.journal, None);
+        }
+        ("present", LinkStatus::Connected(snapshot)) => {
+            assert!(
+                matches!(&snapshot.tmux, TmuxSessionScan::Sessions(sessions) if sessions.len() == 1)
+            );
+            assert!(
+                matches!(&snapshot.herdr, HerdrScan::Running { version, sessions }
+                if version == "0.1.22" && sessions.len() == 1
+                    && sessions[0].name.as_deref() == Some("snapshot-fixture"))
+            );
+            let offset = get("TAUMINUS_SNAPSHOT_OFFSET").parse().unwrap();
+            assert_eq!(
+                snapshot.journal,
+                Some(JournalCursor {
+                    generation: 3,
+                    created_ms: 1000,
+                    offset
+                })
+            );
+        }
+        ("journal-failed", LinkStatus::StateUnavailable(state)) => {
+            assert!(state.tmux.is_some());
+            assert!(state.reason.contains("journal"), "{state:?}");
+        }
+        ("herdr-failed", LinkStatus::StateUnavailable(state)) => {
+            assert!(state.tmux.is_some());
+            assert!(state.reason.contains("Herdr"), "{state:?}");
+        }
+        ("tmux-failed", LinkStatus::StateUnavailable(state)) => {
+            assert!(state.tmux.is_none());
+            assert!(state.reason.contains("tmux"), "{state:?}");
+        }
+        (expected, status) => panic!("expected {expected} snapshot, got {status:?}"),
+    }
+}
+
 #[test]
 fn releasing_an_old_status_subscription_keeps_the_new_one() {
     let (app, _scratch) = app("link-status-release");

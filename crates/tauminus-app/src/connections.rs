@@ -46,19 +46,21 @@ pub struct Login {
 }
 
 #[derive(Debug, Clone)]
-struct SignInSource {
+pub(crate) struct SignInSource {
     changes: watch::Receiver<u64>,
     stable: bool,
 }
 
 impl SignInSource {
-    fn approval(changes: watch::Receiver<u64>) -> Self {
+    pub(crate) fn approval(changes: watch::Receiver<u64>) -> Self {
         let stable = changes.borrow().is_multiple_of(2);
         Self { changes, stable }
     }
 }
 
-fn sign_in_guards(sources: &[SignInSource]) -> Result<Vec<watch::Ref<'_, u64>>, ConnectError> {
+pub(crate) fn sign_in_guards(
+    sources: &[SignInSource],
+) -> Result<Vec<watch::Ref<'_, u64>>, ConnectError> {
     sources
         .iter()
         .map(|source| {

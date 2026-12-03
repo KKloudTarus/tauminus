@@ -221,6 +221,20 @@ impl SshConnection for Connection {
         Box::pin(tunnel::start(self.lease(), forward))
     }
 
+    fn open_streamlocal<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
+        Box::pin(async move {
+            let channel = self
+                .last()
+                .channel_open_direct_streamlocal(path)
+                .await
+                .map_err(protocol)?;
+            Ok(bridge::spawn(channel, self.lease(), Encoding::Utf8))
+        })
+    }
+
     fn open_sftp(&self) -> BoxFuture<'_, Result<Arc<dyn SftpPort>, ConnectError>> {
         Box::pin(async move {
             let sftp = crate::sftp::open(self.lease()).await?;

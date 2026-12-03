@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::Serialize;
 use specta::Type;
 use tauminus_app::host_links::{
-    HostLinks, IncompleteState, LinkFailure, LinkSource, LinkStatus, TmuxSessionScan,
+    CheckedSnapshot, HostLinks, HostSnapshot, IncompleteState, LinkFailure, LinkSource, LinkStatus,
 };
 use tauminus_app::ports::{BoxFuture, SshConnection};
 use tauminus_app::vault::{Vault, VaultError};
@@ -165,10 +165,10 @@ impl LinkSource for SavedSource {
         &'a self,
         host: &'a HostId,
         connection: &'a Arc<dyn SshConnection>,
-    ) -> BoxFuture<'a, Result<(), IncompleteState>> {
+    ) -> BoxFuture<'a, Result<CheckedSnapshot, String>> {
         Box::pin(async move {
             let Some(access) = &self.access else {
-                return Err("Remote session scanning is unavailable".to_owned().into());
+                return Err("Remote session scanning is unavailable".into());
             };
             let identity = self
                 .hosts
@@ -187,39 +187,35 @@ impl LinkSource for SavedSource {
                 .await
                 .map_err(|error| error.message)?;
             if !current() {
-                return Err("Saved host authorization changed during refresh"
-                    .to_owned()
-                    .into());
+                return Err("Saved host authorization changed during refresh".into());
             }
             let tmux = access
                 .scan_tmux(host, connection)
                 .await
                 .map_err(|error| format!("Could not read tmux session state: {error}"))?;
+            if !current() {
+                return Err("Saved host authorization changed during refresh".into());
+            }
+            let additional = access.scan_snapshot_sources(host, connection).await;
             self.gate
                 .check_in(&self.hosts, host)
                 .await
                 .map_err(|error| error.message)?;
             if !current() {
-                return Err("Saved host authorization changed during refresh"
-                    .to_owned()
-                    .into());
+                return Err("Saved host authorization changed during refresh".into());
             }
-            let tmux_status = match &tmux {
-                TmuxSessionScan::NotInstalled => {
-                    "Tmux is not installed or is unavailable on PATH".to_owned()
-                }
-                TmuxSessionScan::NotRunning => "No default tmux server is running".to_owned(),
-                TmuxSessionScan::Sessions(sessions) => format!(
-                    "Read the default tmux server's session identities ({})",
-                    sessions.len()
-                ),
+            let result = match additional {
+                Ok((herdr, journal)) => Ok(HostSnapshot {
+                    tmux,
+                    herdr,
+                    journal,
+                }),
+                Err(error) => Err(IncompleteState {
+                    reason: error.to_string(),
+                    tmux: Some(Arc::new(tmux)),
+                }),
             };
-            Err(IncompleteState {
-                reason: format!(
-                    "{tmux_status}. Herdr sessions and the agent journal position are unavailable."
-                ),
-                tmux: Some(Arc::new(tmux)),
-            })
+            Ok(CheckedSnapshot::new(result, revisions))
         })
     }
 }
@@ -362,7 +358,7 @@ impl From<LinkStatus> for LinkView {
             LinkStatus::Idle => Self::Idle,
             LinkStatus::Connecting => Self::Connecting,
             LinkStatus::Syncing => Self::Syncing,
-            LinkStatus::Connected => Self::Connected,
+            LinkStatus::Connected(_) => Self::Connected,
             LinkStatus::StateUnavailable(state) => Self::StateUnavailable {
                 reason: state.reason,
             },

@@ -3,8 +3,8 @@
 
 //! Supervision of a saved SSH host's shared transport.
 
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap};
 use std::future::{Future, pending};
 use std::hash::BuildHasher as _;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,7 +15,7 @@ use tauminus_domain::{HostId, SessionKey};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::connections::{BackgroundLoginError, Connections, Login};
+use crate::connections::{BackgroundLoginError, Connections, Login, SignInSource, sign_in_guards};
 use crate::ports::{BoxFuture, Clock as _, ConnectError, Prompter, SshConnection, SystemClock};
 
 const FIRST_DATA: Duration = Duration::from_secs(60);
@@ -36,6 +36,62 @@ pub enum TmuxSessionScan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HerdrSession {
+    pub key: SessionKey,
+    pub created_ms: u64,
+    pub name: Option<String>,
+    pub cwd: Option<String>,
+    pub labels: BTreeMap<String, String>,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HerdrScan {
+    Absent,
+    Running {
+        version: String,
+        sessions: Vec<HerdrSession>,
+    },
+}
+
+/// Upper bound of complete journal records at the time of the refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalCursor {
+    pub generation: u64,
+    pub created_ms: u64,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSnapshot {
+    pub tmux: TmuxSessionScan,
+    pub herdr: HerdrScan,
+    pub journal: Option<JournalCursor>,
+}
+
+/// The snapshot result and authorization revisions captured for its read.
+#[derive(Debug)]
+pub struct CheckedSnapshot {
+    result: Result<HostSnapshot, IncompleteState>,
+    authorizations: Vec<SignInSource>,
+}
+
+impl CheckedSnapshot {
+    pub fn new(
+        result: Result<HostSnapshot, IncompleteState>,
+        authorizations: impl IntoIterator<Item = watch::Receiver<u64>>,
+    ) -> Self {
+        Self {
+            result,
+            authorizations: authorizations
+                .into_iter()
+                .map(SignInSource::approval)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncompleteState {
     pub reason: String,
     pub tmux: Option<Arc<TmuxSessionScan>>,
@@ -52,7 +108,7 @@ pub enum LinkStatus {
     Idle,
     Connecting,
     Syncing,
-    Connected,
+    Connected(Arc<HostSnapshot>),
     StateUnavailable(IncompleteState),
     Reconnecting {
         attempt: u32,
@@ -119,14 +175,14 @@ pub trait LinkSource: Send + Sync + 'static {
 
     fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, LinkFailure>>;
 
-    /// Reads and publishes fresh remote state over `connection`. An
+    /// Reads fresh remote state over `connection`. An
     /// unavailable source returns its reason. This operation is read-only
     /// on the host and never replays earlier calls.
     fn refresh<'a>(
         &'a self,
         host: &'a HostId,
         connection: &'a Arc<dyn SshConnection>,
-    ) -> BoxFuture<'a, Result<(), IncompleteState>>;
+    ) -> BoxFuture<'a, Result<CheckedSnapshot, String>>;
 }
 
 pub(crate) struct AuthorizationEdit(watch::Sender<u64>);
@@ -301,7 +357,7 @@ impl HostLinks {
 
 enum Progress {
     Dialed(Result<Arc<dyn SshConnection>, LinkFailure>),
-    Refreshed(Result<(), IncompleteState>),
+    Refreshed(Result<CheckedSnapshot, String>),
     Retry,
 }
 
@@ -378,10 +434,25 @@ impl Worker {
                             self.work = Box::pin(pending());
                             let _revision = revisions.borrow();
                             if matches!(revisions.has_changed(), Ok(false)) {
-                                self.status.send_replace(match result {
-                                    Ok(()) => LinkStatus::Connected,
-                                    Err(state) => LinkStatus::StateUnavailable(state),
-                                });
+                                match result {
+                                    Ok(checked) => {
+                                        if let Ok(_approval) = sign_in_guards(&checked.authorizations)
+                                            && self.lease.as_ref().is_some_and(|lease| lease.is_open())
+                                        {
+                                            self.status.send_replace(match checked.result {
+                                                Ok(snapshot) => LinkStatus::Connected(Arc::new(snapshot)),
+                                                Err(state) => LinkStatus::StateUnavailable(state),
+                                            });
+                                        } else {
+                                            self.status.send_replace(LinkStatus::StateUnavailable(
+                                                "The host link or its authorization changed during refresh".to_owned().into(),
+                                            ));
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        self.status.send_replace(LinkStatus::StateUnavailable(reason.into()));
+                                    }
+                                }
                             }
                         },
                         Progress::Retry => self.begin(None),
@@ -489,9 +560,7 @@ impl Worker {
                 timeout(FIRST_DATA, source.refresh(&host, &lease))
                     .await
                     .unwrap_or_else(|_| {
-                        Err("Current host state did not arrive within 60 seconds"
-                            .to_owned()
-                            .into())
+                        Err("Current host state did not arrive within 60 seconds".into())
                     }),
             )
         });

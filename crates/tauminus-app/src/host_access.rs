@@ -44,6 +44,7 @@ use std::time::Duration;
 use tauminus_domain::{HostId, HostPath, HostRef, OsFamily, UserName};
 
 use crate::connections::{Connections, LiveKey, Login};
+use crate::host_links::{HerdrScan, JournalCursor};
 use crate::hosts::HostBook;
 use crate::ports::{
     BoxFuture, ConnectError, ControlChannel, EntryKind, ExecError, ExecOutput, ExecRequest,
@@ -122,6 +123,53 @@ impl LoginSource for BookLogins {
     }
 }
 
+struct SnapshotEnv {
+    home: String,
+    uid: u32,
+    runtime_dir: Option<String>,
+    config_home: String,
+    state_home: String,
+}
+
+impl SnapshotEnv {
+    fn parse(bytes: &[u8]) -> Result<Self, ExecError> {
+        let unavailable =
+            || ExecError::Spawn("Could not determine the saved host's state paths".into());
+        let text = std::str::from_utf8(bytes).map_err(|_| unavailable())?;
+        let [home, runtime, config, state, uid] = text
+            .split('\0')
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| unavailable())?;
+        let path = |value: &str| {
+            if value.is_empty() {
+                Ok(None)
+            } else if value.starts_with('/')
+                && value.len() <= 4096
+                && !value.chars().any(char::is_control)
+            {
+                Ok(Some(value.to_owned()))
+            } else {
+                Err(unavailable())
+            }
+        };
+        let home = path(home)?.ok_or_else(unavailable)?;
+        let uid = uid
+            .strip_suffix('\n')
+            .and_then(|text| text.parse().ok())
+            .ok_or_else(unavailable)?;
+        Ok(Self {
+            runtime_dir: path(runtime)?,
+            config_home: path(config)?
+                .unwrap_or_else(|| format!("{}/.config", home.trim_end_matches('/'))),
+            state_home: path(state)?
+                .unwrap_or_else(|| format!("{}/.local/state", home.trim_end_matches('/'))),
+            home,
+            uid,
+        })
+    }
+}
+
 /// Runs argvs and looks at folders on saved hosts. Answers
 /// [`ExecError::Unreachable`] and [`FolderProblem::Unreachable`] for This
 /// computer: the router never sends it there.
@@ -146,6 +194,63 @@ impl SshHosts {
             families: Mutex::default(),
             opens: Mutex::default(),
         }
+    }
+
+    /// Reads the default Herdr inventory and journal cursor on the same lease.
+    pub async fn scan_snapshot_sources(
+        &self,
+        host: &HostId,
+        connection: &Arc<dyn SshConnection>,
+    ) -> Result<(HerdrScan, Option<JournalCursor>), ExecError> {
+        let read = async {
+            let slots = self.slots(host, connection);
+            let sftp = open_sftp(&slots, OpenClass::Regular, connection)
+                .await
+                .map_err(ExecError::Unreachable)?;
+            let home = sftp
+                .canonicalize(".")
+                .await
+                .map_err(|e| ExecError::Unreachable(e.to_string()))?;
+            if family_of_login_dir(&home) == OsFamily::Windows {
+                return Err(ExecError::Spawn(
+                    "Herdr and journal snapshots are unavailable on Windows hosts".into(),
+                ));
+            }
+            let request = ExecRequest::new(vec![
+                "sh".into(),
+                "-c".into(),
+                r#"printf '%s\000' "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"; id -ru"#.into(),
+            ]);
+            let output = run_command(
+                &slots,
+                OpenClass::Regular,
+                connection,
+                &remote_command(&request),
+                16_400,
+                PROBE_TIMEOUT,
+            )
+            .await?;
+            if output.code != Some(0) || output.truncated {
+                return Err(ExecError::Spawn(
+                    "Could not determine the saved host's state paths".into(),
+                ));
+            }
+            let env = SnapshotEnv::parse(&output.stdout)?;
+            let herdr = herdr_scan::scan_herdr(host, connection, &slots, sftp.as_ref(), &env)
+                .await
+                .map_err(|e| {
+                    ExecError::Spawn(format!("Could not read Herdr session state: {e}"))
+                })?;
+            let journal = journal_scan::scan_journal(sftp.as_ref(), &env)
+                .await
+                .map_err(|e| {
+                    ExecError::Spawn(format!("Could not read the agent journal cursor: {e}"))
+                })?;
+            Ok((herdr, journal))
+        };
+        tokio::time::timeout(PROBE_TIMEOUT, read)
+            .await
+            .unwrap_or(Err(ExecError::TimedOut))
     }
 
     async fn connection(&self, host: &HostRef) -> Result<(HostId, Arc<dyn SshConnection>), String> {
@@ -670,5 +775,7 @@ impl<L: HostFolders, S: HostFolders> HostFolders for Routed<L, S> {
 #[cfg(test)]
 mod tests;
 
+mod herdr_scan;
+mod journal_scan;
 mod tmux_scan;
 pub(crate) use tmux_scan::verified_tmux_attach;
