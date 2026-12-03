@@ -28,7 +28,6 @@
 
 import {
   type KeyboardEvent,
-  type MouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
