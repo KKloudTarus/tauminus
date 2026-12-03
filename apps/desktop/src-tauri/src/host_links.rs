@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::Serialize;
 use specta::Type;
 use tauminus_app::host_links::{
-    CheckedSnapshot, HostLinks, HostSnapshot, IncompleteState, LinkFailure, LinkSource, LinkStatus,
+    CheckedSnapshot, HerdrScan, HostLinks, HostSnapshot, IncompleteState, JournalCursor,
+    LinkFailure, LinkSource, LinkStatus, TmuxSessionScan,
 };
-use tauminus_app::ports::{BoxFuture, SshConnection};
+use tauminus_app::ports::{BoxFuture, ExecError, SshConnection};
 use tauminus_app::vault::{Vault, VaultError};
 use tauminus_app::{Connections, HostBook, Login, LoginError, SshHosts};
 use tauminus_domain::reconnect::Failure;
@@ -204,19 +205,28 @@ impl LinkSource for SavedSource {
             if !current() {
                 return Err("Saved host authorization changed during refresh".into());
             }
-            let result = match additional {
-                Ok((herdr, journal)) => Ok(HostSnapshot {
-                    tmux,
-                    herdr,
-                    journal,
-                }),
-                Err(error) => Err(IncompleteState {
-                    reason: error.to_string(),
-                    tmux: Some(Arc::new(tmux)),
-                }),
-            };
+            let result = snapshot_result(tmux, additional);
             Ok(CheckedSnapshot::new(result, revisions))
         })
+    }
+}
+
+/// A failed Herdr or journal read keeps the tmux part and says why the rest
+/// is missing. An absent Herdr or journal is a complete snapshot.
+fn snapshot_result(
+    tmux: TmuxSessionScan,
+    additional: Result<(HerdrScan, Option<JournalCursor>), ExecError>,
+) -> Result<HostSnapshot, IncompleteState> {
+    match additional {
+        Ok((herdr, journal)) => Ok(HostSnapshot {
+            tmux,
+            herdr,
+            journal,
+        }),
+        Err(error) => Err(IncompleteState {
+            reason: error.to_string(),
+            tmux: Some(Arc::new(tmux)),
+        }),
     }
 }
 

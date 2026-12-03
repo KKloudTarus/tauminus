@@ -406,3 +406,22 @@ fn saved_source_watches_transport_settings_even_during_admission() {
         assert_eq!(connector.0.load(Ordering::Relaxed), 1);
     });
 }
+
+#[test]
+fn a_failed_herdr_or_journal_read_is_incomplete_but_an_absence_is_complete() {
+    let absent =
+        snapshot_result(TmuxSessionScan::NotRunning, Ok((HerdrScan::Absent, None))).unwrap();
+    assert_eq!(absent.herdr, HerdrScan::Absent);
+    assert_eq!(absent.journal, None);
+    assert_eq!(absent.tmux, TmuxSessionScan::NotRunning);
+
+    let state = snapshot_result(
+        TmuxSessionScan::NotRunning,
+        Err(ExecError::Spawn(
+            "Could not read Herdr session state".into(),
+        )),
+    )
+    .unwrap_err();
+    assert!(state.reason.contains("Could not read Herdr session state"));
+    assert_eq!(state.tmux.as_deref(), Some(&TmuxSessionScan::NotRunning));
+}

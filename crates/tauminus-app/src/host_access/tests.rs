@@ -11,12 +11,19 @@ use tokio::sync::{mpsc, watch};
 use crate::fakes::login;
 use crate::ports::{
     Answer, ConnectError, ControlChannel, Download, ForwardHandle, HostStore, ProjectStore, Prompt,
-    Prompter, RemoteEntry, SftpPort, SshConnector, StoreError, TerminalInput, TerminalStream,
-    Terminator, TransferProgress, TunnelError, Upload,
+    Prompter, RemoteEntry, RemoteMetadata, SftpPort, SshConnector, StoreError, TerminalInput,
+    TerminalStream, Terminator, TransferProgress, TunnelError, Upload,
 };
 use crate::projects::Projects;
 
 use super::*;
+
+/// What the fake server answers when asked for a path's raw attributes.
+#[derive(Clone, Copy)]
+enum Attributes {
+    Present(RemoteMetadata),
+    Denied,
+}
 
 /// What the fake server answers for a path.
 type Stat = Result<EntryKind, &'static str>;
@@ -25,6 +32,8 @@ type Stat = Result<EntryKind, &'static str>;
 struct FakeSftp {
     home: StdMutex<String>,
     stats: StdMutex<BTreeMap<String, Stat>>,
+    /// Raw attributes by path; a path not listed is explicitly missing.
+    attributes: StdMutex<BTreeMap<String, Attributes>>,
     lists: StdMutex<BTreeMap<String, &'static str>>,
     stat_calls: StdMutex<Vec<String>>,
     canonicalized: AtomicUsize,
@@ -59,6 +68,19 @@ impl SftpPort for FakeSftp {
                 Some(Ok(kind)) => Ok(entry(kind)),
                 Some(Err(why)) => Err(SftpError::Server(why.to_owned())),
                 None => Err(SftpError::Server("No such file".to_owned())),
+            }
+        })
+    }
+    fn snapshot_metadata<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RemoteMetadata>, SftpError>> {
+        let found = self.attributes.lock().unwrap().get(path).copied();
+        Box::pin(async move {
+            match found {
+                None => Ok(None),
+                Some(Attributes::Present(entry)) => Ok(Some(entry)),
+                Some(Attributes::Denied) => Err(SftpError::Server("permission denied".into())),
             }
         })
     }
@@ -175,6 +197,11 @@ struct FakeConn {
     dispatch_pending: std::sync::atomic::AtomicBool,
     /// False once the connection has ended: the pool logs in again.
     ended: std::sync::atomic::AtomicBool,
+    /// What a Unix socket opened on the server answers, request by request.
+    /// `None` refuses the open.
+    socket_replies: StdMutex<Option<Vec<&'static [u8]>>>,
+    /// Paths of the Unix sockets opened.
+    sockets: Arc<StdMutex<Vec<String>>>,
 }
 
 impl FakeConn {
@@ -299,6 +326,36 @@ impl SshConnection for FakeConn {
             }
             Ok(Box::new(channel) as Box<dyn ControlChannel>)
         })
+    }
+    fn open_streamlocal<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
+        self.sockets.lock().unwrap().push(path.to_owned());
+        let Some(replies) = self.socket_replies.lock().unwrap().clone() else {
+            return Box::pin(async { Err(ConnectError::Protocol("connection refused".into())) });
+        };
+        let (input, mut requests) = mpsc::channel::<TerminalInput>(4);
+        let (outputs, events) = mpsc::channel(4);
+        tokio::spawn(async move {
+            for reply in replies {
+                if requests.recv().await.is_none()
+                    || outputs
+                        .send(TerminalEvent::Output(reply.to_vec()))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let stream = TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Killer(Arc::clone(&self.kills))),
+        };
+        Box::pin(async move { Ok(stream) })
     }
     fn open_sftp(&self) -> BoxFuture<'_, Result<Arc<dyn SftpPort>, ConnectError>> {
         let sftp = Arc::clone(&self.sftp) as Arc<dyn SftpPort>;
@@ -793,6 +850,154 @@ async fn dropping_a_tmux_state_read_terminates_the_owned_channel() {
     .await
     .unwrap();
     assert_eq!(r.conn.kills.load(Ordering::SeqCst), 1);
+}
+
+/// The state-path probe prints four `\0`-ended values, then `id -ru`.
+const STATE_PATHS: &str = concat!("/home/ops\0/run/user/1000\0\0\0", "1000\n");
+const HERDR_SOCKET: &str = "/run/user/1000/herdr-core/default.sock";
+const JOURNAL: &str = "/home/ops/.local/state/tauminus/agents/events.jsonl";
+
+fn attributes(kind: EntryKind, owner: u32, mode: u32) -> Attributes {
+    Attributes::Present(RemoteMetadata {
+        kind,
+        mode: Some(mode),
+        owner: Some(owner),
+        len: None,
+    })
+}
+
+impl Rig {
+    /// The host answers the state-path probe, as `id -ru` ends it.
+    fn state_paths(&self) {
+        self.reply("XDG_RUNTIME_DIR", Reply::Out(STATE_PATHS, 0));
+    }
+
+    /// The directories above the Herdr socket exist and are private.
+    fn herdr_directories(&self) {
+        let mut files = self.conn.sftp.attributes.lock().unwrap();
+        for (path, owner, mode) in [
+            ("/", 0, 0o40_755),
+            ("/run", 0, 0o40_755),
+            ("/run/user", 0, 0o40_755),
+            ("/run/user/1000", 1000, 0o40_700),
+            ("/run/user/1000/herdr-core", 1000, 0o40_700),
+        ] {
+            files.insert(path.into(), attributes(EntryKind::Dir, owner, mode));
+        }
+    }
+
+    fn herdr_socket(&self) {
+        self.conn.sftp.attributes.lock().unwrap().insert(
+            HERDR_SOCKET.into(),
+            attributes(EntryKind::Other, 1000, 0o140_600),
+        );
+    }
+
+    async fn sources(&self) -> Result<(HerdrScan, Option<JournalCursor>), ExecError> {
+        let host = HostId::parse("web").unwrap();
+        self.hosts
+            .scan_snapshot_sources(&host, &self.dyn_conn())
+            .await
+    }
+}
+
+#[tokio::test]
+async fn snapshot_sources_with_nothing_installed_are_absent_not_failed() {
+    let r = rig();
+    r.state_paths();
+    r.conn
+        .sftp
+        .attributes
+        .lock()
+        .unwrap()
+        .insert("/".into(), attributes(EntryKind::Dir, 0, 0o40_755));
+    let (herdr, journal) = r.sources().await.unwrap();
+    assert_eq!(herdr, HerdrScan::Absent);
+    assert_eq!(journal, None);
+    assert!(r.conn.sockets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn snapshot_sources_report_a_running_core_through_the_unix_socket() {
+    let r = rig();
+    r.state_paths();
+    r.herdr_directories();
+    r.herdr_socket();
+    *r.conn.socket_replies.lock().unwrap() = Some(vec![
+        br#"{"jsonrpc":"2.0","id":1,"result":{"generation":1,"version":"0.1.22","framed":false,"core":{"id":"c1"}}}
+"#,
+        br#"{"jsonrpc":"2.0","id":2,"result":{"terminals":[{"address":"t3","created_ms":9,"name":null,"cwd":"/","labels":{},"state":"live"}]}}
+"#,
+    ]);
+    let (herdr, journal) = r.sources().await.unwrap();
+    let HerdrScan::Running { version, sessions } = herdr else {
+        panic!("expected a running core");
+    };
+    assert_eq!(version, "0.1.22");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].key.runtime_id.as_str(), "t3");
+    assert_eq!(journal, None);
+    assert_eq!(*r.conn.sockets.lock().unwrap(), [HERDR_SOCKET]);
+}
+
+#[tokio::test]
+async fn a_stale_herdr_socket_fails_the_read_instead_of_reporting_absence() {
+    let r = rig();
+    r.state_paths();
+    r.herdr_directories();
+    r.herdr_socket();
+    let error = r.sources().await.unwrap_err();
+    assert!(
+        matches!(&error, ExecError::Spawn(reason)
+            if reason.contains("Start core in the Herdr tab, or remove the stale socket")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_denied_metadata_read_or_a_failed_path_probe_is_a_failed_read() {
+    let r = rig();
+    r.state_paths();
+    r.herdr_directories();
+    r.conn
+        .sftp
+        .attributes
+        .lock()
+        .unwrap()
+        .insert("/run/user/1000/herdr-core".into(), Attributes::Denied);
+    assert!(matches!(r.sources().await, Err(ExecError::Spawn(_))));
+
+    // Herdr is absent, but the journal cannot be told apart from absent.
+    let r = rig();
+    r.state_paths();
+    r.herdr_directories();
+    r.conn
+        .sftp
+        .attributes
+        .lock()
+        .unwrap()
+        .insert(JOURNAL.into(), Attributes::Denied);
+    assert!(matches!(
+        r.sources().await,
+        Err(ExecError::Spawn(reason)) if reason.contains("agent journal")
+    ));
+
+    let r = rig();
+    // A probe that fails after printing well-formed paths is still a failed read.
+    r.herdr_directories();
+    r.reply("XDG_RUNTIME_DIR", Reply::Out(STATE_PATHS, 1));
+    assert!(matches!(r.sources().await, Err(ExecError::Spawn(_))));
+}
+
+#[tokio::test]
+async fn snapshot_sources_refuse_a_windows_host_before_running_anything() {
+    let r = rig();
+    *r.conn.sftp.home.lock().unwrap() = "/C:/Users/ops".into();
+    assert!(matches!(
+        r.sources().await,
+        Err(ExecError::Spawn(reason)) if reason.contains("Windows")
+    ));
+    assert!(r.conn.commands.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
