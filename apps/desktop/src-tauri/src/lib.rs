@@ -11,6 +11,7 @@ mod drops;
 mod files;
 mod fill;
 mod forwards;
+mod git;
 mod history;
 mod host_links;
 mod host_opens;
@@ -116,6 +117,11 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         projects::project_check,
         projects::project_forge,
         projects::forge_avatar,
+        git::git_status,
+        git::git_diff,
+        git::git_stage,
+        git::git_unstage,
+        git::git_commit,
         workspaces::workspace_load,
         workspaces::workspace_save,
         workspaces::workspace_import_legacy,
@@ -401,9 +407,10 @@ fn manage_layouts<R: tauri::Runtime>(app: &tauri::App<R>) {
     });
 }
 
-/// The projects, in `projects.json`. They need the saved hosts to tell a
-/// project whose host is gone, so a damaged `hosts.json` leaves them
-/// unavailable too. A damaged `projects.json` is kept as it is.
+/// The projects, in `projects.json`, and their Git changes. They need the
+/// saved hosts to tell a project whose host is gone, so a damaged
+/// `hosts.json` leaves them unavailable too. A damaged `projects.json` is
+/// kept as it is.
 fn manage_projects<R: tauri::Runtime>(
     app: &tauri::App<R>,
     config_dir: &std::path::Path,
@@ -414,9 +421,9 @@ fn manage_projects<R: tauri::Runtime>(
     let hosts = match &*app.state::<hosts::Hosts>() {
         hosts::Hosts::Ready(book) => Arc::clone(book),
         hosts::Hosts::Unavailable(reason) => {
-            app.manage(projects::ProjectsState::Unavailable(format!(
-                "the saved hosts could not be read: {reason}"
-            )));
+            let reason = format!("the saved hosts could not be read: {reason}");
+            app.manage(git::GitState::Unavailable(reason.clone()));
+            app.manage(projects::ProjectsState::Unavailable(reason));
             return None;
         }
     };
@@ -448,21 +455,31 @@ fn manage_projects<R: tauri::Runtime>(
         local: Arc::new(LocalHost::new()),
         saved: Arc::clone(&saved),
     });
+    let exec = Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostExec>;
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
-        Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,
-        access as Arc<dyn tauminus_app::ports::HostExec>,
+        access as Arc<dyn tauminus_app::ports::HostFolders>,
+        Arc::clone(&exec),
         hosts,
         home,
     ));
-    app.manage(match opened {
-        Ok(projects) => projects::ProjectsState::Ready(Arc::new(projects)),
+    match opened {
+        Ok(projects) => {
+            let projects = Arc::new(projects);
+            let book = Arc::clone(&projects);
+            let find: tauminus_app::FindProject = Arc::new(move |id| book.find(id));
+            app.manage(git::GitState::Ready(Arc::new(
+                tauminus_app::GitChanges::new(exec, find),
+            )));
+            app.manage(projects::ProjectsState::Ready(projects));
+        }
         Err(e) => {
             // Keep the file as it is; saving now would destroy it.
             tracing::error!(error = %e, "saved projects unavailable");
-            projects::ProjectsState::Unavailable(e.to_string())
+            app.manage(git::GitState::Unavailable(e.to_string()));
+            app.manage(projects::ProjectsState::Unavailable(e.to_string()));
         }
-    });
+    }
     Some(saved)
 }
 

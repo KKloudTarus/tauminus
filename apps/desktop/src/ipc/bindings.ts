@@ -176,6 +176,25 @@ export const commands = {
 	 *  webview never contacts the forge.
 	 */
 	forgeAvatar: (owner: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("forge_avatar", { owner })),
+	/**
+	 *  The branch and changed files of the project's repository. Only reads:
+	 *  no lock is taken and no program the repository names is run.
+	 */
+	gitStatus: (project: string) => typedError<GitStatusView, CommandError>(__TAURI_INVOKE("git_status", { project })),
+	/**
+	 *  The diff of one file against HEAD, staged and unstaged together. An
+	 *  untracked file shows as new. Only reads, as `git_status`.
+	 */
+	gitDiff: (project: string, path: string, untracked: boolean) => typedError<FileDiffView, CommandError>(__TAURI_INVOKE("git_diff", { project, path, untracked })),
+	/**  Stages the files as they are in the working tree, deletions included. */
+	gitStage: (project: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { project, paths })),
+	/**  Takes the files out of the index; the working tree is kept. */
+	gitUnstage: (project: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { project, paths })),
+	/**
+	 *  Commits what is staged. Refused with nothing staged or no message. The
+	 *  repository's hooks run, as in a terminal.
+	 */
+	gitCommit: (project: string, message: string) => typedError<null, CommandError>(__TAURI_INVOKE("git_commit", { project, message })),
 	/**  The current workspace; empty when none was saved. */
 	workspaceLoad: () => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_load")),
 	/**
@@ -659,6 +678,8 @@ export type ChallengeFieldSpec = {
 
 export type ChangeSpec = { kind: "mkdir"; path: string } | { kind: "removeFile"; path: string } | { kind: "removeDir"; path: string } | { kind: "rename"; from: string; to: string } | { kind: "chmod"; path: string; mode: number };
 
+export type ChangeStateView = "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflicted";
+
 export type ClashView = {
 	record: string,
 	field: string,
@@ -733,6 +754,17 @@ export type CloudSkipped = {
 export type CommandError = {
 	code: ErrorCode,
 	message: string,
+};
+
+export type DiffLineView = {
+	kind: LineKindView,
+	/**  Line number in the old file; `null` for an added line. */
+	old: number | null,
+	/**  Line number in the new file; `null` for a removed line. */
+	new: number | null,
+	text: string,
+	/**  The line has no newline at its end. */
+	noNewline: boolean,
 };
 
 /**  Which way an offer's files go. */
@@ -868,6 +900,13 @@ export type FailedTabView = {
 	kept: boolean,
 };
 
+/**  The diff of one file against HEAD. */
+export type FileDiffView = { kind: "text"; hunks: HunkView[]; added: number; removed: number } | 
+/**  Git found the file binary; no bytes are sent. */
+{ kind: "binary" } | 
+/**  Over 2 MiB: only the counts show, `null` when Git gave none. */
+{ kind: "tooLarge"; added: number | null; removed: number | null };
+
 /**  What a pane may offer at a password prompt. */
 export type FillOfferView = {
 	/**  The identity's name; `null` while the vault is locked. */
@@ -982,6 +1021,38 @@ export type ForwardState = {
 	exposed: boolean,
 	/**  An Apply is under way. */
 	applying: boolean,
+};
+
+export type GitBranchView = {
+	/**  `null` on a detached HEAD. */
+	head: string | null,
+	/**  `null` before the first commit. */
+	oid: string | null,
+	upstream: string | null,
+	ahead: number,
+	behind: number,
+};
+
+/**
+ *  One changed file, staged or not. A file changed on both sides is two
+ *  entries.
+ */
+export type GitEntryView = {
+	/**  From the repository root, `/` between names. */
+	path: string,
+	state: ChangeStateView,
+	staged: boolean,
+	/**  The old path of a staged rename or copy. */
+	source: string | null,
+};
+
+export type GitStatusView = {
+	branch: GitBranchView,
+	entries: GitEntryView[],
+	/**  More than 20 000 entries: the rest are not listed. */
+	truncated: boolean,
+	/**  Entries left out because their path is not UTF-8. */
+	skipped: number,
 };
 
 export type GitView = {
@@ -1166,6 +1237,16 @@ export type HostsView = {
 	order: string[],
 };
 
+export type HunkView = {
+	oldStart: number,
+	oldCount: number,
+	newStart: number,
+	newCount: number,
+	/**  The text after the second `@@`, often the enclosing function. */
+	section: string,
+	lines: DiffLineView[],
+};
+
 /**
  *  An edit. Secrets are write-only: leave one out to keep it, send "" to
  *  remove it. `generate` makes a new key in place of `private_key`.
@@ -1279,6 +1360,8 @@ export type LegacySkipView = {
 	workspace: string,
 	why: string,
 };
+
+export type LineKindView = "context" | "added" | "removed";
 
 export type LinkView = { kind: "idle" } | { kind: "connecting" } | { kind: "syncing" } | { kind: "connected" } | { kind: "stateUnavailable"; reason: string } | { kind: "reconnecting"; attempt: number; retryAtMs: number | null } | { kind: "needsAttention"; reason: string; retryAtMs: number | null } | { kind: "unreachable"; sinceMs: number | null; reason: string } | { kind: "disabled" } | { kind: "removed" };
 

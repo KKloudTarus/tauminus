@@ -128,6 +128,20 @@ export {
   tauriProjects,
 } from "./projects.ts";
 export {
+  type ChangeStateView,
+  type DiffLineView,
+  type FileDiffView,
+  type GitBranchView,
+  type GitClient,
+  type GitEntryView,
+  type GitStatusView,
+  type HunkView,
+  type LineKindView,
+  GIT_REFRESH_DEBOUNCE_MS,
+  MAX_COMMIT_MESSAGE_BYTES,
+  tauriGit,
+} from "./git.ts";
+export {
   type LegacyImportView,
   type LoadedWorkspaceView,
   type PaneLaunchSpec,
