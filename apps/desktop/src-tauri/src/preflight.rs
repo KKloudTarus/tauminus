@@ -228,6 +228,8 @@ pub(crate) async fn preflight_run(
 ) -> Result<InventoryView, CommandError> {
     let (preflight, folders) = state.ready()?;
     let host = host(host_id)?;
+    // The endpoint this check attempts, fixed before anything reaches the host.
+    let attempted = preflight.attempted_binding(&host).await;
     // Only this explicit command may acquire a no-prompt foreground lease.
     let lease = if matches!(host, HostRef::Saved(_)) {
         let access = state
@@ -238,7 +240,7 @@ pub(crate) async fn preflight_run(
             Ok(lease) => Some(lease),
             Err(reason) => {
                 return preflight
-                    .failed(&host, &reason, now())
+                    .failed(&host, &reason, now(), attempted)
                     .await
                     .map(Into::into)
                     .map_err(error);
@@ -260,7 +262,11 @@ pub(crate) async fn preflight_run(
     } else {
         match folders.family_live(&host).await {
             Ok(family) => preflight.run_bound(&host, family, now(), None).await,
-            Err(reason) => preflight.failed(&host, &reason.to_string(), now()).await,
+            Err(reason) => {
+                preflight
+                    .failed(&host, &reason.to_string(), now(), attempted)
+                    .await
+            }
         }
     };
     result.map(Into::into).map_err(error)

@@ -402,7 +402,7 @@ async fn transport_failure_is_persisted_without_erasing_last_success_or_preferen
         .await
         .unwrap();
     let failed = preflight
-        .failed(&HostRef::Local, "not connected", 20)
+        .failed(&HostRef::Local, "not connected", 20, Ok(None))
         .await
         .unwrap();
     assert_eq!(
@@ -521,7 +521,12 @@ async fn a_failed_lease_for_a_repointed_host_drops_the_old_endpoint_facts() {
     checked_under(&preflight, "endpoint-a", 1).await;
     bind.set("endpoint-b");
     let failed = preflight
-        .failed(&saved(), "connection refused", 5)
+        .failed(
+            &saved(),
+            "connection refused",
+            5,
+            Ok(Some("endpoint-b".into())),
+        )
         .await
         .unwrap();
     assert!(failed.default_shell.is_none());
@@ -707,4 +712,36 @@ async fn the_windows_helper_stops_a_newline_free_producer_at_its_limit() {
         text.ends_with(&format!("\u{1f}{}\u{1f}", scripts::OVER_CAP)),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn a_failure_for_a_superseded_endpoint_leaves_the_new_inventory_intact() {
+    let mut responses = round("found\tfish\t/bin/fish\t4\tunknown\tyes\n");
+    responses.extend(round("found\tzsh\t/bin/zsh\t5\tunknown\tyes\n"));
+    let (preflight, _, bind) = setup_bound(responses);
+    bind.set("endpoint-a");
+    // The check for A starts: its binding is captured, then the host is repointed to B
+    // and B gets a successful inventory and a chosen default.
+    let attempted = preflight.attempted_binding(&saved()).await;
+    assert_eq!(attempted, Ok(Some("endpoint-a".to_owned())));
+    bind.set("endpoint-b");
+    checked_under(&preflight, "endpoint-b", 2).await;
+    let chosen = preflight
+        .set_default_shell(&saved(), "/bin/fish", 3)
+        .await
+        .unwrap();
+    // A's connection then fails.
+    let late = preflight
+        .failed(&saved(), "connection refused", 9, attempted)
+        .await;
+    assert!(late.is_err(), "A's error must not be recorded under B");
+    let now = preflight.inventory_get(&saved()).await.unwrap();
+    assert_eq!(now, chosen);
+    assert!(now.probes.iter().all(|p| p.status != CheckStatus::Failed));
+    assert_eq!(now.probe("shells").unwrap().observed_ms, Some(2));
+    // A new default is still allowed without a recheck.
+    preflight
+        .set_default_shell(&saved(), "/bin/fish", 10)
+        .await
+        .unwrap();
 }

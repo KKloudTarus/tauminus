@@ -202,19 +202,31 @@ impl Preflight {
         Ok(inventory)
     }
 
+    /// The binding a check about to start attempts. Capture it before any await that
+    /// reaches the host and hand it to [`Self::failed`].
+    pub async fn attempted_binding(&self, host: &HostRef) -> Result<Option<String>, String> {
+        self.bindings.current(host).await
+    }
+
     /// Records transport/family-discovery failure through the same inventory path.
+    /// `attempted` is the binding the check started with. A failure for a binding the
+    /// host no longer has is discarded, so it never lands on another endpoint's facts.
+    /// An unresolved binding is reported in the result and never stored.
     pub async fn failed(
         &self,
         host: &HostRef,
         reason: &str,
         checked_ms: i64,
+        attempted: Result<Option<String>, String>,
     ) -> Result<HostInventory, StateError> {
         let _guard = self.writer.lock().await;
         let stored = self.store.get(host).await?;
-        let current = self.bindings.current(host).await;
-        let resolved = current.is_ok();
-        let mut inventory = match current {
-            Ok(current) => Self::bound(stored, current),
+        let resolved = attempted.is_ok();
+        let mut inventory = match attempted {
+            Ok(attempted) => {
+                self.still_current(host, attempted.as_deref()).await?;
+                Self::bound(stored, attempted)
+            }
             Err(_) => HostInventory::default(),
         };
         for group in scripts::GROUPS {
