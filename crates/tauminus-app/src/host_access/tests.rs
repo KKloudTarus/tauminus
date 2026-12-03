@@ -1695,6 +1695,7 @@ async fn explicit_preflight_lease_acquisition_has_one_deadline() {
             .await
             .unwrap_err()
             .reason
+            .message()
             .contains("15 s")
     );
     assert_eq!(r.connector.logins.load(Ordering::SeqCst), 0);

@@ -10,18 +10,21 @@ use std::sync::Arc;
 use tauminus_domain::preflight::{CheckStatus, Discovery, HostInventory, ProbeResult, SignIn};
 use tauminus_domain::{HostRef, OsFamily};
 
+mod outcome;
 mod scripts;
+
+pub use outcome::Reason;
+use outcome::{Parsed, merge_probe};
 
 /// Facts one probe group may hold. The shells group lists every candidate name and every
 /// absolute /etc/shells entry by path, so 22 names can each appear under two paths.
 pub const MAX_RECORDS: usize = 64;
 
 /// The account database had no entry: the login shell is only the unverified `$SHELL`.
-pub const ACCOUNT_MISSING: &str = "no account entry: the login shell is unverified";
+pub const ACCOUNT_MISSING: &str = Reason::AccountMissing.message();
 
-const ACCOUNT_CAP: &str = "account lookup output exceeded the capture limit";
-
-const TOOL_CAP: &str = "tool output exceeded the capture limit";
+#[cfg(test)]
+const TOOL_CAP: &str = Reason::ToolOverflow.message();
 
 pub trait InventoryStore: Send + Sync + 'static {
     fn get<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<HostInventory, StateError>>;
@@ -137,9 +140,7 @@ impl Preflight {
                 let result = ProbeResult {
                     group: group.to_owned(),
                     status: CheckStatus::Unsupported,
-                    reason: Some(
-                        "SSH execution on a Windows login shell is not supported".to_owned(),
-                    ),
+                    reason: Some(Reason::WindowsSsh.message().to_owned()),
                     checked_ms,
                     observed_ms: inventory.probe(group).and_then(|p| p.observed_ms),
                     data: inventory
@@ -157,51 +158,25 @@ impl Preflight {
                 tokio::time::timeout(EXEC_TIMEOUT, exec.run(host, request)).await
             };
             let parsed = match checked {
-                Err(_) => Err("probe exceeded 15 s".to_owned()),
-                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err(Reason::Timeout),
+                Ok(Err(e)) => Err(match e {
+                    crate::ports::ExecError::TimedOut => Reason::Timeout,
+                    crate::ports::ExecError::Unreachable(_) => Reason::Unreachable,
+                    crate::ports::ExecError::Spawn(_) => Reason::NotStarted,
+                }),
                 Ok(Ok(output)) if output.truncated || output.stdout.len() > EXEC_OUTPUT => {
-                    Err("probe output exceeded 1 MiB".to_owned())
+                    Err(Reason::Overflow)
                 }
-                Ok(Ok(output)) if output.code != Some(0) => {
-                    Err(format!("probe exited with {:?}", output.code))
-                }
-                Ok(Ok(output)) => parse(group, &output.stdout),
+                Ok(Ok(output)) if output.code != Some(0) => Err(Reason::ProbeExited),
+                Ok(Ok(output)) => parse_reason(group, &output.stdout),
             };
             let previous = inventory.probes.iter().position(|p| p.group == group);
-            let parsed = parsed.map(|(status, reason, mut data)| {
-                // An unverified fallback never replaces a login shell verified before.
-                if reason.as_deref() == Some(ACCOUNT_MISSING)
-                    && let Some(i) = previous
-                {
-                    for shell in &mut data {
-                        shell.login = inventory.probes[i]
-                            .data
-                            .iter()
-                            .any(|old| old.path == shell.path && old.login);
-                    }
-                }
-                (status, reason, data)
-            });
-            let result = match parsed {
-                Ok((status, reason, data)) => ProbeResult {
-                    group: group.to_owned(),
-                    status,
-                    reason,
-                    data,
-                    checked_ms,
-                    observed_ms: Some(checked_ms),
-                },
-                Err(reason) => ProbeResult {
-                    group: group.to_owned(),
-                    status: CheckStatus::Failed,
-                    reason: Some(reason),
-                    checked_ms,
-                    observed_ms: previous.and_then(|i| inventory.probes[i].observed_ms),
-                    data: previous
-                        .map(|i| inventory.probes[i].data.clone())
-                        .unwrap_or_default(),
-                },
-            };
+            let result = merge_probe(
+                group,
+                previous.map(|i| &inventory.probes[i]),
+                parsed,
+                checked_ms,
+            );
             if let Some(i) = previous {
                 inventory.probes[i] = result;
             } else {
@@ -211,7 +186,7 @@ impl Preflight {
         // A failed shell check keeps the preference and last known data. A successful
         // check that proves it absent clears the preference for the next terminal.
         if let Some(shells) = inventory.probe("shells")
-            && shells.status != CheckStatus::Failed
+            && matches!(shells.status, CheckStatus::Found | CheckStatus::NotFound)
             && inventory
                 .default_shell
                 .as_ref()
@@ -233,7 +208,7 @@ impl Preflight {
     pub async fn failed(
         &self,
         host: &HostRef,
-        reason: &str,
+        reason: Reason,
         checked_ms: i64,
         attempted: Result<Option<String>, String>,
     ) -> Result<HostInventory, StateError> {
@@ -250,13 +225,13 @@ impl Preflight {
         for group in scripts::GROUPS {
             if let Some(probe) = inventory.probes.iter_mut().find(|p| p.group == group) {
                 probe.status = CheckStatus::Failed;
-                probe.reason = Some(reason.to_owned());
+                probe.reason = Some(reason.message().to_owned());
                 probe.checked_ms = checked_ms;
             } else {
                 inventory.probes.push(ProbeResult {
                     group: group.to_owned(),
                     status: CheckStatus::Failed,
-                    reason: Some(reason.to_owned()),
+                    reason: Some(reason.message().to_owned()),
                     checked_ms,
                     observed_ms: None,
                     data: Vec::new(),
@@ -305,12 +280,12 @@ impl Preflight {
 /// What the account lookup outcome of the shells probe means: `Ok(true)` when there is no
 /// entry (the login shell is unverified), `Ok(false)` for a verified entry, and an error when
 /// the lookup failed or overflowed, which fails the group.
-fn account_outcome(outcome: &str) -> Result<bool, String> {
+fn account_outcome(outcome: &str) -> Result<bool, Reason> {
     match outcome {
         "found" => Ok(false),
         "missing" => Ok(true),
-        "overflow" => Err(ACCOUNT_CAP.to_owned()),
-        _ => Err("the account lookup failed".to_owned()),
+        "overflow" => Err(Reason::AccountOverflow),
+        _ => Err(Reason::AccountFailed),
     }
 }
 
@@ -322,39 +297,29 @@ fn trailer_status(text: &str) -> Option<&str> {
 }
 
 /// Why a tool did not run to an answer: output over the cap, the deadline, a file type
-/// or path the launcher refuses, or a process that did not start. An exit code is not one.
-fn launch_failure(status: &str) -> Option<String> {
+/// or path the launcher refuses, a policy refusal, or a process that did not start. An exit
+/// code is not one.
+fn launch_failure(status: &str) -> Option<Reason> {
     match status {
-        scripts::OVER_CAP => Some(TOOL_CAP.to_owned()),
-        "timed-out" => Some("tool did not answer within the 10 s deadline".to_owned()),
-        "not-runnable" => Some("tool cannot be run: unsupported file type or path".to_owned()),
-        "spawn-failed" => Some("tool could not be started".to_owned()),
-        "blocked-by-policy" => Some(
-            "the PowerShell execution policy does not allow running this script shim".to_owned(),
-        ),
+        scripts::OVER_CAP => Some(Reason::ToolOverflow),
+        "timed-out" => Some(Reason::ToolTimeout),
+        "not-runnable" => Some(Reason::NotRunnable),
+        "spawn-failed" => Some(Reason::NotStarted),
+        "blocked-by-policy" => Some(Reason::PolicyRefused),
         _ => None,
     }
 }
 
 /// The version text of a record's fourth field. A trailer `\u{1f}status\u{1f}` carries the
 /// exit status of the version command.
-fn version_of(field: Option<&str>) -> Result<&str, String> {
+fn version_of(field: Option<&str>) -> Result<&str, Reason> {
     let Some((version, status)) = field.and_then(|field| field.rsplit_once('\u{1f}')) else {
         return Ok(field.unwrap_or(""));
     };
     if !status.is_empty() {
-        return Err("invalid version status".to_owned());
+        return Err(Reason::BadRecord);
     }
-    let (version, status) = version
-        .rsplit_once('\u{1f}')
-        .ok_or("invalid version status")?;
-    if status == "blocked-by-policy" {
-        // PowerShell's own refusal, in its own words.
-        let said: String = version.trim().chars().take(200).collect();
-        return Err(format!(
-            "the PowerShell execution policy does not allow running this script shim: {said}"
-        ));
-    }
+    let (version, status) = version.rsplit_once('\u{1f}').ok_or(Reason::BadRecord)?;
     if let Some(why) = launch_failure(status) {
         return Err(why);
     }
@@ -364,24 +329,21 @@ fn version_of(field: Option<&str>) -> Result<&str, String> {
         return Ok(if code == "0" { version.trim() } else { "" });
     }
     if status != "0" {
-        return Err(format!("version check exited with {status}"));
+        return Err(Reason::VersionFailed);
     }
     Ok(version.trim())
 }
 
-/// Fixed scripts emit tab-separated records; arbitrary CLI output is confined to
-/// a single sanitized version field. Unexpected output fails closed.
-fn parse(
-    group: &str,
-    bytes: &[u8],
-) -> Result<(CheckStatus, Option<String>, Vec<Discovery>), String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "probe output is not UTF-8")?;
+/// Reads one probe group's output into facts. Every string that survives went through the
+/// filters of the `outcome` module; nothing else of the output is kept.
+fn parse_reason(group: &str, bytes: &[u8]) -> Result<Parsed, Reason> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Reason::NotUtf8)?;
     let mut records = Vec::new();
-    let mut unsupported = None;
+    let mut unsupported = false;
     let mut account_missing = false;
     for line in text.lines() {
-        if let Some(reason) = line.strip_prefix("unsupported\t") {
-            unsupported = Some(reason.to_owned());
+        if line.starts_with("unsupported\t") {
+            unsupported = true;
             continue;
         }
         let fields: Vec<_> = line.split('\t').collect();
@@ -394,30 +356,17 @@ fn parse(
             let fact = records
                 .iter_mut()
                 .find(|d: &&mut Discovery| d.name == fields[1])
-                .ok_or("auth before executable")?;
+                .ok_or(Reason::BadRecord)?;
             let auth = fields[2];
             if let Some(status) = trailer_status(auth)
                 && let Some(why) = launch_failure(status)
             {
                 return Err(why);
             }
-            fact.signed_in = if auth.contains("Not logged in")
-                || auth.contains("\"loggedIn\":false")
-                || auth.contains("\"loggedIn\": false")
-            {
-                SignIn::SignedOut
-            } else if auth.contains("Logged in")
-                || auth.contains("\"loggedIn\":true")
-                || auth.contains("\"loggedIn\": true")
-            {
-                SignIn::SignedIn
-            } else {
-                SignIn::Unknown
-            };
+            fact.signed_in = sign_in_of(auth);
             continue;
         }
         let version = version_of(fields.get(3).copied())?;
-
         if fields.len() != 6
             || fields[0] != "found"
             || fields[1].is_empty()
@@ -425,58 +374,111 @@ fn parse(
             || fields.iter().any(|f| f.len() > 4096)
             || records.len() >= MAX_RECORDS
         {
-            return Err("invalid probe record".to_owned());
+            return Err(Reason::BadRecord);
         }
         if group == "shells" && !tauminus_domain::preflight::can_host_terminal(fields[2]) {
             // Listed by the host, but not a shell a terminal can run.
             continue;
         }
-        let signed_in = match fields[4] {
-            "yes" => SignIn::SignedIn,
-            "no" => SignIn::SignedOut,
-            "unknown" => SignIn::Unknown,
-            _ => return Err("invalid sign-in state".to_owned()),
-        };
-        let login = match fields[5] {
-            "yes" => true,
-            "no" => false,
-            _ => return Err("invalid login-shell state".to_owned()),
-        };
-        records.push(Discovery {
-            name: fields[1].to_owned(),
-            path: fields[2].to_owned(),
-            version: (!version.is_empty()).then(|| version.to_owned()),
-            signed_in,
-            login,
-            args: if group == "shells"
-                && !fields[2].to_ascii_lowercase().ends_with(".exe")
-                && !scripts::NO_LOGIN_FLAG.contains(&fields[1])
-            {
-                vec!["-l".to_owned()]
-            } else {
-                Vec::new()
-            },
+        records.push(record_of(group, &fields, version)?);
+    }
+    if unsupported {
+        return Ok(Parsed {
+            status: CheckStatus::Unsupported,
+            note: None,
+            data: records,
         });
     }
-    if let Some(reason) = unsupported {
-        return Ok((CheckStatus::Unsupported, Some(reason), records));
-    }
     if records.is_empty() && matches!(group, "os" | "access") {
-        return Err("required host facts were not reported".to_owned());
+        return Err(Reason::FactsMissing);
     }
-    if records.is_empty() {
-        Ok((
-            CheckStatus::NotFound,
-            Some("not installed".to_owned()),
-            records,
-        ))
+    Ok(if records.is_empty() {
+        Parsed {
+            status: CheckStatus::NotFound,
+            note: Some(Reason::NotInstalled),
+            data: records,
+        }
     } else {
-        Ok((
-            CheckStatus::Found,
-            account_missing.then(|| ACCOUNT_MISSING.to_owned()),
-            records,
-        ))
+        Parsed {
+            status: CheckStatus::Found,
+            note: account_missing.then_some(Reason::AccountMissing),
+            data: records,
+        }
+    })
+}
+
+fn sign_in_of(auth: &str) -> SignIn {
+    if auth.contains("Not logged in")
+        || auth.contains("\"loggedIn\":false")
+        || auth.contains("\"loggedIn\": false")
+    {
+        SignIn::SignedOut
+    } else if auth.contains("Logged in")
+        || auth.contains("\"loggedIn\":true")
+        || auth.contains("\"loggedIn\": true")
+    {
+        SignIn::SignedIn
+    } else {
+        SignIn::Unknown
     }
+}
+
+/// One `found` record as a fact: a label for the name, a path or label for the path field,
+/// a version token for the version.
+fn record_of(group: &str, fields: &[&str], version: &str) -> Result<Discovery, Reason> {
+    let signed_in = match fields[4] {
+        "yes" => SignIn::SignedIn,
+        "no" => SignIn::SignedOut,
+        "unknown" => SignIn::Unknown,
+        _ => return Err(Reason::BadState),
+    };
+    let login = match fields[5] {
+        "yes" => true,
+        "no" => false,
+        _ => return Err(Reason::BadState),
+    };
+    let name = outcome::label(fields[1]).ok_or(Reason::BadRecord)?;
+    // The os and access groups keep an architecture, a user id or a root flag in the path
+    // field; every other group keeps the path of a program.
+    let path = if matches!(group, "os" | "access") {
+        outcome::label(fields[2])
+    } else {
+        outcome::tool_path(fields[2])
+    }
+    .ok_or(Reason::BadRecord)?;
+    let version = if group == "access" {
+        outcome::numbers(version)
+    } else {
+        outcome::version(version)
+    };
+    let args = if group == "shells"
+        && !path.to_ascii_lowercase().ends_with(".exe")
+        && !scripts::NO_LOGIN_FLAG.contains(&name.as_str())
+    {
+        vec!["-l".to_owned()]
+    } else {
+        Vec::new()
+    };
+    Ok(Discovery {
+        name,
+        path,
+        version,
+        signed_in,
+        login,
+        args,
+    })
+}
+
+/// Fixed scripts emit tab-separated records; arbitrary CLI output is reduced to a version
+/// token. Unexpected output fails closed. The reason is the message of a closed code.
+#[cfg(test)]
+fn parse(
+    group: &str,
+    bytes: &[u8],
+) -> Result<(CheckStatus, Option<String>, Vec<Discovery>), String> {
+    parse_reason(group, bytes)
+        .map(|p| (p.status, p.note.map(|r| r.message().to_owned()), p.data))
+        .map_err(|r| r.message().to_owned())
 }
 
 #[cfg(test)]

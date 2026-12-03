@@ -138,7 +138,8 @@ struct SnapshotEnv {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseFailure {
     pub binding: Option<String>,
-    pub reason: String,
+    /// A code with a fixed message: nothing the host or the connection said is kept.
+    pub reason: crate::preflight::Reason,
 }
 
 /// One explicitly requested preflight, pinned to its authorized SSH lease.
@@ -343,7 +344,7 @@ impl SshHosts {
             Ok(Err(reason)) => Err(LeaseFailure { binding, reason }),
             Err(_) => Err(LeaseFailure {
                 binding,
-                reason: "preflight lease acquisition exceeded 15 s".to_owned(),
+                reason: crate::preflight::Reason::LeaseTimeout,
             }),
         }
     }
@@ -352,21 +353,28 @@ impl SshHosts {
         &self,
         host: &HostRef,
         seen: &Mutex<Option<String>>,
-    ) -> Result<PreflightLease, String> {
+    ) -> Result<PreflightLease, crate::preflight::Reason> {
         let HostRef::Saved(id) = host else {
-            return Err("not a saved host".to_owned());
+            return Err(crate::preflight::Reason::NotConnected);
         };
-        let login = self.logins.login(id).await?;
+        let login = self
+            .logins
+            .login(id)
+            .await
+            .map_err(|_| crate::preflight::Reason::Unreachable)?;
         let binding = crate::preflight::login_binding(&login);
         *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(binding.clone());
         let connection = self
             .connections
             .acquire_background(&login)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| crate::preflight::Reason::ConnectFailed)?;
         // The lease owns the exact connection and channel budget; no host-id
         // lookup occurs after this point, even if the saved endpoint changes.
-        let family = self.family_of(id, &connection, OpenClass::Regular).await?;
+        let family = self
+            .family_of(id, &connection, OpenClass::Regular)
+            .await
+            .map_err(|_| crate::preflight::Reason::ConnectFailed)?;
         let slots = self.slots(id, &connection);
         Ok(PreflightLease {
             host: host.clone(),

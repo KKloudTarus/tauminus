@@ -263,8 +263,9 @@ function Native($path, $arguments) {
   } else {
     $process.WaitForExit()
     $status = "$($process.ExitCode)"
-    # PowerShell's own refusal to run a script, in its own words: the execution policy.
-    if ($extension -eq '.ps1' -and $status -ne '0' -and $text -match 'running scripts is disabled|not digitally signed|UnauthorizedAccess|PSSecurityException') {
+    # Only PowerShell's own security exception, raised before the script body ran, counts
+    # as a policy refusal. Any other failure of the shim stays an ordinary failed check.
+    if ($extension -eq '.ps1' -and $status -ne '0' -and $text -match 'PSSecurityException') {
       $status = 'blocked-by-policy'
     }
   }

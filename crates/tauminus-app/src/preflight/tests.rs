@@ -184,7 +184,7 @@ async fn failure_keeps_last_known_facts_and_default_shell_but_refuses_new_choice
         result.shell("/bin/fish").is_some(),
         "cached choice remains launchable"
     );
-    assert!(shell.reason.as_ref().unwrap().contains("time"));
+    assert_eq!(shell.reason.as_deref(), Some(Reason::Timeout.message()));
     assert_eq!(shell.data, selected.probe("shells").unwrap().data);
     assert_eq!(result.default_shell.as_deref(), Some("/bin/fish"));
     assert!(
@@ -226,9 +226,15 @@ fn malformed_probe_output_is_failed_and_unsupported_has_a_reason() {
     for bytes in [b"banner".as_slice(), b"found\tx\t\t1\tunknown\tno", &[255]] {
         assert!(parse("shells", bytes).is_err());
     }
-    let result = parse("runtimes", b"unsupported\tno read-only session API\n").unwrap();
+    // What a host wrote after `unsupported` is never kept: the reason is a fixed message.
+    let hostile = b"unsupported\ttoken=abc\n";
+    let result = parse("runtimes", hostile).unwrap();
     assert_eq!(result.0, CheckStatus::Unsupported);
-    assert_eq!(result.1.as_deref(), Some("no read-only session API"));
+    let merged = merge_probe("runtimes", None, parse_reason("runtimes", hostile), 1);
+    assert_eq!(
+        merged.reason.as_deref(),
+        Some(Reason::Unsupported.message())
+    );
 }
 
 struct Hung;
@@ -273,6 +279,26 @@ async fn remote_windows_is_unsupported_and_runs_no_guessed_login_shell_command()
             .iter()
             .all(|p| p.status == CheckStatus::Unsupported && p.reason.is_some())
     );
+}
+
+/// The version the inventory may keep from a tool's output, by the test's own rule: the
+/// first run of letters, digits, dots, hyphens and plus signs that starts with a digit
+/// (after an optional `v`), cut at 64 characters. Written here, not taken from the probe.
+fn independent_version(text: &str) -> Option<String> {
+    let mut run = String::new();
+    let mut found = None;
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+' {
+            run.push(c);
+            continue;
+        }
+        let word = run.strip_prefix('v').unwrap_or(&run);
+        if found.is_none() && word.starts_with(|d: char| d.is_ascii_digit()) {
+            found = Some(word.chars().take(64).collect::<String>());
+        }
+        run.clear();
+    }
+    found
 }
 
 /// What the test itself found: installed shell path to version, `None` when the shell
@@ -486,7 +512,9 @@ async fn live_shell_comparison(shells_file: &str) {
                 .replace(['\t', '\r', '\n'], " ")
                 .trim()
                 .to_owned();
-            (out.status.success() && !text.is_empty()).then_some(text)
+            (out.status.success() && !text.is_empty())
+                .then(|| independent_version(&text))
+                .flatten()
         } else {
             None
         };
@@ -591,7 +619,7 @@ async fn transport_failure_is_persisted_without_erasing_last_success_or_preferen
         .await
         .unwrap();
     let failed = preflight
-        .failed(&HostRef::Local, "not connected", 20, Ok(None))
+        .failed(&HostRef::Local, Reason::NotConnected, 20, Ok(None))
         .await
         .unwrap();
     assert_eq!(
@@ -712,7 +740,7 @@ async fn a_failed_lease_for_a_repointed_host_drops_the_old_endpoint_facts() {
     let failed = preflight
         .failed(
             &saved(),
-            "connection refused",
+            Reason::ConnectFailed,
             5,
             Ok(Some("endpoint-b".into())),
         )
@@ -920,7 +948,7 @@ async fn a_failure_for_a_superseded_endpoint_leaves_the_new_inventory_intact() {
         .unwrap();
     // A's connection then fails.
     let late = preflight
-        .failed(&saved(), "connection refused", 9, attempted)
+        .failed(&saved(), Reason::ConnectFailed, 9, attempted)
         .await;
     assert!(late.is_err(), "A's error must not be recorded under B");
     let now = preflight.inventory_get(&saved()).await.unwrap();
@@ -948,7 +976,7 @@ async fn a_failure_for_b_after_an_a_to_b_to_a_edit_leaves_a_intact() {
     let late = preflight
         .failed(
             &saved(),
-            "connection refused",
+            Reason::ConnectFailed,
             9,
             Ok(Some("endpoint-b".into())),
         )
@@ -995,7 +1023,7 @@ fn expected_from_raw() -> Shells {
     RAW_MACHINE
         .iter()
         .map(|(path, raw)| {
-            let version = raw.map(|text| text.replace(['\t', '\r', '\n'], " ").trim().to_owned());
+            let version = raw.and_then(independent_version);
             ((*path).to_owned(), version)
         })
         .collect()
@@ -1112,7 +1140,9 @@ async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_version
             .to_owned();
         expected.insert(
             path.to_ascii_lowercase(),
-            (!version.is_empty()).then_some(version),
+            (!version.is_empty())
+                .then(|| independent_version(&version))
+                .flatten(),
         );
     }
     assert!(!expected.is_empty(), "this machine has no shell at all");
@@ -1213,7 +1243,7 @@ async fn the_probe_reports_every_path_only_shell_with_the_version_it_answers() {
             .iter()
             .find(|s| s.path.starts_with(&prefix) && s.name == name)
             .unwrap_or_else(|| panic!("{name} was not discovered"));
-        let expected = (!NO_VERSION.contains(&name)).then(|| format!("{name} 9.9"));
+        let expected = (!NO_VERSION.contains(&name)).then(|| "9.9".to_owned());
         assert_eq!(found.version, expected, "{name}");
         let login_flag = if ["elvish", "scsh"].contains(&name) {
             Vec::new()
@@ -1709,7 +1739,11 @@ fn a_tool_with_several_installed_forms_is_chosen_by_a_fixed_preference() {
     assert!(!script.contains(" -ExecutionPolicy "));
     assert!(!script.contains("Get-ExecutionPolicy"));
     assert!(script.contains("'blocked-by-policy'"));
-    assert!(script.contains("running scripts is disabled|not digitally signed"));
+    // Only PowerShell's own security exception counts as a policy refusal. A shim that
+    // fails with UnauthorizedAccess while reading its own files is an ordinary failure.
+    assert!(script.contains("$text -match 'PSSecurityException'"));
+    assert!(!script.contains("UnauthorizedAccess"));
+    assert!(!script.contains("running scripts is disabled"));
     // PowerShell on another system runs a native program by its extensionless path.
     // and only for an existing, extensionless, executable file: x.txt is not runnable.
     assert!(script.contains(
@@ -1719,11 +1753,11 @@ fn a_tool_with_several_installed_forms_is_chosen_by_a_fixed_preference() {
 }
 
 #[test]
-fn a_policy_that_refuses_scripts_fails_the_group_with_its_reason() {
-    let record = "found\tgemini\tC:\\g.ps1\tFile g.ps1 cannot be loaded because running scripts is disabled \u{1f}blocked-by-policy\u{1f}\tunknown\tno\n";
+fn a_policy_that_refuses_scripts_fails_the_group_with_a_fixed_reason() {
+    let record = "found\tgemini\tC:\\g.ps1\tFile g.ps1 cannot be loaded token=abc \u{1f}blocked-by-policy\u{1f}\tunknown\tno\n";
     let error = parse("gemini", record.as_bytes()).unwrap_err();
-    assert!(error.contains("execution policy"), "{error}");
-    assert!(error.contains("running scripts is disabled"), "{error}");
+    assert_eq!(error, Reason::PolicyRefused.message());
+    assert!(!error.contains("token"), "{error}");
 }
 
 /// Windows only: an npm install gives gemini.ps1 and gemini.cmd side by side. The probe
@@ -1763,7 +1797,283 @@ async fn a_windows_install_with_ps1_and_cmd_shims_reports_the_cmd_version() {
     );
     let (status, _, found) = parse("gemini", &output.stdout).unwrap();
     assert_eq!(status, CheckStatus::Found);
-    assert_eq!(found[0].version.as_deref(), Some("gemini 9.9"));
+    assert_eq!(found[0].version.as_deref(), Some("9.9"));
     assert!(found[0].path.to_ascii_lowercase().ends_with("gemini.cmd"));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn fact(
+    name: &str,
+    path: &str,
+    version: Option<&str>,
+    signed_in: SignIn,
+    login: bool,
+) -> Discovery {
+    Discovery {
+        name: name.into(),
+        path: path.into(),
+        version: version.map(Into::into),
+        signed_in,
+        login,
+        args: Vec::new(),
+    }
+}
+
+fn verified(group: &str, data: Vec<Discovery>) -> ProbeResult {
+    ProbeResult {
+        group: group.into(),
+        status: CheckStatus::Found,
+        reason: None,
+        checked_ms: 10,
+        observed_ms: Some(10),
+        data,
+    }
+}
+
+/// The merge rule for an inconclusive observation, one cell per outcome and fact kind:
+/// only a conclusive check (found, or confirmed absent) may drop or replace a verified fact.
+/// One verified fact set per probe group, for the merge-rule tests.
+fn known(group: &str) -> Vec<Discovery> {
+    match group {
+        "shells" => vec![
+            fact("zsh", "/opt/x/zsh", Some("5.9"), SignIn::Unknown, true),
+            fact("bash", "/bin/bash", Some("5.2"), SignIn::Unknown, false),
+        ],
+        "claude" | "codex" | "opencode" | "gemini" => {
+            vec![fact(
+                group,
+                "/usr/bin/tool",
+                Some("1.0"),
+                SignIn::SignedIn,
+                false,
+            )]
+        }
+        "runtimes" => vec![fact(
+            "tmux",
+            "/usr/bin/tmux",
+            Some("3.4"),
+            SignIn::Unknown,
+            false,
+        )],
+        "access" => vec![fact("dev", "1000", Some("1000 4"), SignIn::Unknown, false)],
+        _ => vec![fact(
+            "Linux",
+            "x86_64",
+            Some("6.8.0"),
+            SignIn::Unknown,
+            false,
+        )],
+    }
+}
+
+#[test]
+fn an_inconclusive_observation_never_drops_or_replaces_a_verified_fact() {
+    for group in scripts::GROUPS {
+        let before = verified(group, known(group));
+        // Inconclusive: failed, overflow, timeout, a missing account, an unsupported check.
+        for (label, outcome) in [
+            ("failed", Err(Reason::BadRecord)),
+            ("overflow", Err(Reason::Overflow)),
+            ("tool overflow", Err(Reason::ToolOverflow)),
+            ("timeout", Err(Reason::Timeout)),
+            ("account failed", Err(Reason::AccountFailed)),
+            ("account overflow", Err(Reason::AccountOverflow)),
+            (
+                "unsupported",
+                Ok(Parsed {
+                    status: CheckStatus::Unsupported,
+                    note: None,
+                    data: Vec::new(),
+                }),
+            ),
+        ] {
+            let after = merge_probe(group, Some(&before), outcome, 20);
+            assert_eq!(
+                after.data, before.data,
+                "{group} {label}: verified facts kept"
+            );
+            assert_eq!(
+                after.observed_ms,
+                Some(10),
+                "{group} {label}: old observation time"
+            );
+            assert_eq!(after.checked_ms, 20, "{group} {label}");
+            assert_ne!(after.status, CheckStatus::Found, "{group} {label}");
+        }
+        // Found: replaced, with a version or sign-in the check could not read kept.
+        let mut fresh = known(group);
+        for f in &mut fresh {
+            f.version = None;
+            f.signed_in = SignIn::Unknown;
+        }
+        let found = Parsed {
+            status: CheckStatus::Found,
+            note: None,
+            data: fresh,
+        };
+        let after = merge_probe(group, Some(&before), Ok(found), 20);
+        assert_eq!(
+            after.data, before.data,
+            "{group} found: unreadable parts kept"
+        );
+        assert_eq!(after.observed_ms, Some(20), "{group} found");
+        let changed = Parsed {
+            status: CheckStatus::Found,
+            note: None,
+            data: vec![fact(
+                "new",
+                "/usr/local/bin/new",
+                Some("9.9"),
+                SignIn::SignedOut,
+                false,
+            )],
+        };
+        let after = merge_probe(group, Some(&before), Ok(changed), 20);
+        assert_eq!(after.data.len(), 1, "{group} found: replaced");
+        // Confirmed absent by a clean check: dropped.
+        let absent = Parsed {
+            status: CheckStatus::NotFound,
+            note: Some(Reason::NotInstalled),
+            data: Vec::new(),
+        };
+        let after = merge_probe(group, Some(&before), Ok(absent), 20);
+        assert!(after.data.is_empty(), "{group} absent");
+        assert_eq!(after.status, CheckStatus::NotFound);
+    }
+    // The login shell: an unverified lookup keeps the verified one, even unlisted now.
+    let before = verified("shells", known("shells"));
+    let missing = Parsed {
+        status: CheckStatus::Found,
+        note: Some(Reason::AccountMissing),
+        data: vec![fact(
+            "bash",
+            "/bin/bash",
+            Some("5.2"),
+            SignIn::Unknown,
+            false,
+        )],
+    };
+    let after = merge_probe("shells", Some(&before), Ok(missing), 20);
+    let login: Vec<_> = after
+        .data
+        .iter()
+        .filter(|s| s.login)
+        .map(|s| s.path.as_str())
+        .collect();
+    assert_eq!(login, ["/opt/x/zsh"]);
+    assert_eq!(
+        after.reason.as_deref(),
+        Some(Reason::AccountMissing.message())
+    );
+}
+
+#[tokio::test]
+async fn an_unverified_login_lookup_keeps_the_shell_the_next_terminal_starts() {
+    let verified_round = "account\tfound\tdev:x:1:1::/h:/opt/x/zsh\nfound\tzsh\t/opt/x/zsh\tzsh 5.9\tunknown\tyes\nfound\tbash\t/bin/bash\tbash 5\tunknown\tno\n";
+    let missing_round = "account\tmissing\t\nfound\tbash\t/bin/bash\tbash 5\tunknown\tno\n";
+    let mut responses = round(verified_round);
+    responses.extend(round(missing_round));
+    let (preflight, _) = setup(responses);
+    let before = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
+        .await
+        .unwrap();
+    let choice = before.default_launch().map(|s| s.path.clone());
+    assert_eq!(choice.as_deref(), Some("/opt/x/zsh"));
+    let after = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 2)
+        .await
+        .unwrap();
+    assert!(
+        after.shell("/opt/x/zsh").is_some(),
+        "the original path stays in the inventory"
+    );
+    assert_eq!(after.default_launch().map(|s| s.path.clone()), choice);
+}
+
+/// Reasons are a closed set: every message is fixed, and none could carry host text.
+#[test]
+fn every_reason_is_a_fixed_message() {
+    let mut seen = std::collections::BTreeSet::new();
+    for reason in Reason::ALL {
+        let message = reason.message();
+        assert!(message.len() < 100 && message.is_ascii(), "{message}");
+        assert!(!message.contains(['\n', '\u{1b}', '=']), "{message}");
+        assert!(seen.insert(message), "duplicate {message}");
+    }
+}
+
+/// Output a hostile program or host could print, through every probe group: none of it may
+/// reach the persisted inventory, which is also what Settings and Host tools show.
+#[tokio::test]
+async fn hostile_output_never_reaches_the_inventory() {
+    let secret = "token=abc";
+    let big = "x".repeat(10_000);
+    let bidi = "evil\u{202e}gpj.exe";
+    let payloads: Vec<String> = vec![
+        "found\t\u{1b}[31mred\t/bin/x\t\u{1b}[2J1.0\tunknown\tno\n".to_owned(),
+        format!("found\tcodex\t/bin/codex\t{secret} Failed: boom 2.0 {big}\tunknown\tno\n"),
+        format!(
+            "found\tcodex\t/bin/codex\t1.0\u{1f}0\u{1f}\tunknown\tno\nauth\tcodex\t{secret} Failed: x \u{1f}1\u{1f}\n"
+        ),
+        format!("found\t{bidi}\t/bin/{bidi}\t1.0\tunknown\tno\n"),
+        format!("found\tbash\t/bin/bash\t1.0\tunknown\tno\nunsupported\t{secret}\n"),
+        format!("found\tuser\t{secret}\t1 2\tunknown\tno\n"),
+        format!("account\tfailed\t{secret}\n"),
+        format!("found\tfish\t/bin/fish\t{big}\u{1f}7\u{1f}\tunknown\tno\n"),
+        format!("found\tgemini\tC:\\g.ps1\t{secret}\u{1f}blocked-by-policy\u{1f}\tunknown\tno\n"),
+        format!("{secret}\nFailed: pretend\n"),
+        // Valid name and path, hostile version text: only a version token may stay.
+        format!("found\tbash\t/bin/bash\t\u{1b}[31m{secret} Failed: 1.0 {bidi}\tunknown\tno\n"),
+        format!("found\tLinux\tx86_64\t{secret}\nFailed: 6.1\u{202e}\tunknown\tno\n"),
+        format!(
+            "found\tcodex\t/bin/codex\t{} 1.0\tunknown\tno\n",
+            "a".repeat(3000)
+        ),
+        format!("found\ttmux\t/usr/bin/tmux\ttmux {secret}\u{1f}soft-3\u{1f}\tunknown\tno\n"),
+    ];
+    let allowed: std::collections::BTreeSet<_> = Reason::ALL.iter().map(|r| r.message()).collect();
+    for payload in payloads {
+        let responses = (0..8).map(|_| output(&payload)).collect();
+        let (preflight, _) = setup(responses);
+        let inventory = preflight
+            .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
+            .await
+            .unwrap();
+        for probe in &inventory.probes {
+            if let Some(reason) = &probe.reason {
+                assert!(
+                    allowed.contains(reason.as_str()),
+                    "free-text reason {reason:?}"
+                );
+            }
+            for d in &probe.data {
+                for text in [Some(&d.name), Some(&d.path), d.version.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    assert!(text.chars().count() <= 512, "{} is too long", probe.group);
+                    assert!(
+                        !text.chars().any(|c| c.is_control()
+                            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+                        "{}: {text:?}",
+                        probe.group
+                    );
+                    assert!(
+                        !text.contains(secret) && !text.contains("Failed:"),
+                        "{text:?}"
+                    );
+                }
+                if let Some(version) = &d.version {
+                    assert!(version.chars().count() <= 64, "{version}");
+                    assert!(
+                        version
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c)),
+                        "{version}"
+                    );
+                }
+            }
+        }
+    }
 }

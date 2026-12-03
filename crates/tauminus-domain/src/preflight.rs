@@ -98,6 +98,17 @@ impl HostInventory {
             })
     }
 
+    /// The shell a terminal starts when none is asked for: the chosen default when it is
+    /// still a launch shell, else the login shell, else the first one listed.
+    pub fn default_launch(&self) -> Option<&Discovery> {
+        let shells = self.launch_shells();
+        self.default_shell
+            .as_deref()
+            .and_then(|path| shells.iter().copied().find(|s| s.path == path))
+            .or_else(|| shells.iter().copied().find(|s| s.login))
+            .or_else(|| shells.first().copied())
+    }
+
     pub fn shell(&self, path: &str) -> Option<&Discovery> {
         self.launch_shells()
             .into_iter()
@@ -120,13 +131,10 @@ impl HostInventory {
         let Some(tmux) = probe.data.iter().find(|d| d.name == "tmux") else {
             return Self::capability(false, false, "tmux is not installed");
         };
-        let version = tmux
-            .version
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .strip_prefix("tmux ")
-            .unwrap_or("");
+        // The inventory keeps the bare version token ("3.4"); an inventory written before
+        // that kept the whole "tmux 3.4" output, and still reads.
+        let version = tmux.version.as_deref().unwrap_or("").trim();
+        let version = version.strip_prefix("tmux ").unwrap_or(version);
         let Some(version) = crate::TmuxVersion::parse(version) else {
             return Self::capability(false, false, "tmux version check is unavailable");
         };

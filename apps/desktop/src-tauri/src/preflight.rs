@@ -6,7 +6,10 @@ use crate::ipc::{CommandError, ErrorCode};
 use serde::Serialize;
 use specta::Type;
 use std::sync::Arc;
-use tauminus_app::{ports::HostFolders, preflight::Preflight};
+use tauminus_app::{
+    ports::HostFolders,
+    preflight::{Preflight, Reason},
+};
 use tauminus_domain::{
     HostId, HostRef,
     preflight::{CheckStatus, Discovery, HostInventory, SignIn},
@@ -58,11 +61,7 @@ pub(crate) fn local_choice<'a>(
             .map_or(LocalChoice::Refused, LocalChoice::Shell);
     }
     inventory
-        .default_shell
-        .as_deref()
-        .and_then(|path| shells.iter().copied().find(|s| s.path == path))
-        .or_else(|| shells.iter().copied().find(|s| s.login))
-        .or_else(|| shells.first().copied())
+        .default_launch()
         .map_or(LocalChoice::Native, LocalChoice::Shell)
 }
 
@@ -248,9 +247,11 @@ pub(crate) async fn preflight_run(
             Ok(lease) => Some(lease),
             Err(failure) => {
                 // The binding of the login this very attempt resolved; none when it did not.
-                let attempted = failure.binding.ok_or_else(|| failure.reason.clone());
+                let attempted = failure
+                    .binding
+                    .ok_or_else(|| failure.reason.message().to_owned());
                 return preflight
-                    .failed(&host, &failure.reason, now(), attempted.map(Some))
+                    .failed(&host, failure.reason, now(), attempted.map(Some))
                     .await
                     .map(Into::into)
                     .map_err(error);
@@ -272,9 +273,9 @@ pub(crate) async fn preflight_run(
     } else {
         match folders.family_live(&host).await {
             Ok(family) => preflight.run_bound(&host, family, now(), None).await,
-            Err(reason) => {
+            Err(_) => {
                 preflight
-                    .failed(&host, &reason.to_string(), now(), Ok(None))
+                    .failed(&host, Reason::Unreachable, now(), Ok(None))
                     .await
             }
         }
