@@ -2333,7 +2333,7 @@ async fn host_order_syncs_then_clears_and_can_be_used_again() {
         .await
         .unwrap();
     a.sync().await;
-    assert_eq!(newest_hosts_version(&target, &key, &owner), 15);
+    assert_eq!(newest_hosts_version(&target, &key, &owner), 16);
     assert_eq!(host_order(&b.sync().await.data.hosts), ["b"]);
 
     a.hosts
@@ -2341,7 +2341,7 @@ async fn host_order_syncs_then_clears_and_can_be_used_again() {
         .await
         .unwrap();
     a.sync().await;
-    assert_eq!(newest_hosts_version(&target, &key, &owner), 15);
+    assert_eq!(newest_hosts_version(&target, &key, &owner), 16);
     assert_eq!(host_order(&b.sync().await.data.hosts), Vec::<&str>::new());
 
     a.hosts

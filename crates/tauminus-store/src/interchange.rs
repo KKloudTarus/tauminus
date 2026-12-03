@@ -9,7 +9,7 @@ use tauminus_domain::{Inventory, Library, ProjectList, Repair};
 
 /// `inventory` as the sync wire holds it, at the lowest version that holds
 /// its content (ADR 0030): version 12 by default, 14 with a rule project,
-/// and 15 with explicit host order. O(H + G + r).
+/// and 16 with explicit host order. O(H + G + r).
 ///
 /// # Errors
 /// Serialization failing, which it does not for a valid inventory.
@@ -34,10 +34,12 @@ pub fn hosts_to_json(inventory: &Inventory) -> Result<Vec<u8>, String> {
 /// A record that is not valid on its own, or more hosts or groups than
 /// the limits.
 pub fn hosts_from_json(bytes: &[u8]) -> Result<(Inventory, Vec<Repair>), String> {
+    // A wire object holds no policy revision; each device numbers its own.
     let crate::format::Parts {
         groups,
         hosts,
         order,
+        ..
     } = crate::format::parts(bytes)?;
     Inventory::repaired_with_order(groups, hosts, order).map_err(|e| e.to_string())
 }
@@ -86,7 +88,7 @@ pub const HOSTS_WIRE_VERSION: u32 = 12;
 /// file). A device on an older build stops syncing hosts and says why.
 pub const HOSTS_WIRE_VERSION_PROJECTS: u32 = 14;
 /// The hosts version of a wire object that carries explicit host order.
-pub const HOSTS_WIRE_VERSION_ORDER: u32 = 15;
+pub const HOSTS_WIRE_VERSION_ORDER: u32 = 16;
 /// The newest `snippets.json` version this build reads and writes.
 pub const SNIPPETS_VERSION: u32 = crate::snippets::VERSION;
 /// The newest project document version this build reads and writes.
@@ -147,6 +149,27 @@ mod tests {
         assert_eq!(snippets_from_json(&bytes).unwrap(), library);
     }
 
+    /// Each device numbers its own policies: the wire carries no revision,
+    /// and a list read from it has every host at the first.
+    #[test]
+    fn the_wire_carries_no_policy_revision() {
+        let mut inventory = host_with_rule(None);
+        let id = HostId::parse("h1").unwrap();
+        let revision = tauminus_domain::PolicyRevision::new(9).unwrap();
+        inventory.set_policy_revision(&id, revision).unwrap();
+        let bytes = hosts_to_json(&inventory).unwrap();
+        assert!(
+            !String::from_utf8(bytes.clone())
+                .unwrap()
+                .contains("policyRevision")
+        );
+        let (read, _) = hosts_from_json(&bytes).unwrap();
+        assert_eq!(
+            read.policy_revision(&id).unwrap(),
+            tauminus_domain::PolicyRevision::FIRST
+        );
+    }
+
     fn host_with_rule(project: Option<&str>) -> Inventory {
         use tauminus_domain::{
             Bind, BindAddress, Destination, Forward, ForwardId, ForwardRule, ProjectId,
@@ -191,7 +214,7 @@ mod tests {
         // keeps the build's version.
         let bytes = hosts_to_json(&host_with_rule(None)).unwrap();
         assert_eq!(hosts_version(&bytes), Some(12));
-        assert_eq!(HOSTS_VERSION, 15);
+        assert_eq!(HOSTS_VERSION, 16);
     }
 
     #[test]
@@ -205,7 +228,7 @@ mod tests {
             ))
             .unwrap();
         let bytes = hosts_to_json(&inventory).unwrap();
-        assert_eq!(hosts_version(&bytes), Some(15));
+        assert_eq!(hosts_version(&bytes), Some(16));
         assert_eq!(hosts_from_json(&bytes).unwrap(), (inventory, vec![]));
     }
 

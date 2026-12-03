@@ -249,7 +249,7 @@ fn host_moves_use_anchors_and_keep_the_order_after_reopening_the_file() {
     assert_eq!(after_import["order"], first["view"]["order"]);
     assert_eq!(after_import["hosts"].as_array().unwrap().len(), 5);
     let store = tauminus_store::JsonHostStore::new(dir.0.join("config/hosts.json"));
-    let reopened = tauri::async_runtime::block_on(store.load()).unwrap();
+    let (reopened, _) = tauri::async_runtime::block_on(store.load()).unwrap();
     let order: Vec<_> = reopened
         .host_order()
         .iter()
@@ -276,8 +276,8 @@ fn moving_an_accented_host_uses_the_frontends_fallback_order() {
         let inventory = Inventory::new(vec![], hosts.to_vec()).unwrap();
         let store = JsonHostStore::new(config.join("hosts.json"));
         tauri::async_runtime::block_on(async {
-            store.load().await.unwrap();
-            store.save(&inventory).await.unwrap();
+            let (_, version) = store.load().await.unwrap();
+            store.save(&inventory, version).await.unwrap();
         });
     });
 
@@ -305,7 +305,7 @@ fn moving_an_accented_host_uses_the_frontends_fallback_order() {
     assert_eq!(moved["view"]["order"], json!(["alpha", "zeta", "anh"]));
 
     let store = JsonHostStore::new(dir.0.join("config/hosts.json"));
-    let reopened = tauri::async_runtime::block_on(store.load()).unwrap();
+    let (reopened, _) = tauri::async_runtime::block_on(store.load()).unwrap();
     assert!(
         reopened
             .host_order()
@@ -1285,8 +1285,8 @@ fn project_move_syncs_the_saved_host_order_to_the_second_devices_disk() {
             .unwrap();
         let store = JsonHostStore::new(config.join("hosts.json"));
         tauri::async_runtime::block_on(async {
-            store.load().await.unwrap();
-            store.save(&hosts).await.unwrap();
+            let (_, version) = store.load().await.unwrap();
+            store.save(&hosts, version).await.unwrap();
         });
         let projects: Vec<_> = ["alpha", "beta", "gamma"]
             .into_iter()
@@ -1379,8 +1379,8 @@ fn synced_project_pair() -> (
             .unwrap();
         let store = JsonHostStore::new(config.join("hosts.json"));
         tauri::async_runtime::block_on(async {
-            store.load().await.unwrap();
-            store.save(&hosts).await.unwrap();
+            let (_, version) = store.load().await.unwrap();
+            store.save(&hosts, version).await.unwrap();
         });
         let projects: Vec<_> = [("pa", "A"), ("pb", "B"), ("pc", "C"), ("pd", "D")]
             .into_iter()
