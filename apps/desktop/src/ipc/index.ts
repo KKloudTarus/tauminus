@@ -481,8 +481,8 @@ export async function tmuxClient(): Promise<TmuxClient> {
 
 export { type PreflightClient, type InventoryView, tauriPreflight } from "./preflight.ts";
 
-/** Explicit environment checks; browser fixtures do not contact a host. */
+/** Explicit environment checks; the `e2e` build keeps an in-memory inventory. */
 export async function preflightClient(): Promise<PreflightClient | undefined> {
-  if (import.meta.env.MODE === "e2e") return undefined;
+  if (import.meta.env.MODE === "e2e") return (await import("./fake-preflight.ts")).fakePreflight();
   return (await import("./preflight.ts")).tauriPreflight();
 }
