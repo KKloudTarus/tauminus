@@ -298,10 +298,10 @@ fn independent_version(tool: &str, text: &str) -> Option<String> {
     let tool = tool.trim_end_matches(".exe");
     for line in text.lines() {
         let line = line.trim();
-        if tool == "cmd" {
-            if let Some(rest) = line.strip_prefix("Microsoft Windows [Version ") {
-                return rest.strip_suffix(']').map(str::to_owned);
-            }
+        if tool == "cmd"
+            && let Some(rest) = line.strip_prefix("Microsoft Windows [Version ")
+        {
+            return rest.strip_suffix(']').map(str::to_owned);
         }
         let dotted = line.contains('.') && line.chars().all(|c| c.is_ascii_digit() || c == '.');
         if matches!(tool, "nu" | "elvish" | "powershell") && dotted {
@@ -2291,7 +2291,7 @@ fn a_version_is_read_only_from_a_recognized_banner_line() {
     for warning in [
         format!("warning: key {credential} expired"),
         format!("{credential} is deprecated"),
-        format!("{credential}"),
+        credential.to_string(),
         format!("9.9.9.9 token={credential}"),
     ] {
         let output = format!("{warning}\u{1e}GNU bash, version 5.2.21(1)-release (x86_64)");

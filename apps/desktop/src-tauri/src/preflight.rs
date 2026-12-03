@@ -361,6 +361,31 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), tauminus_app::ports::FolderProblem>> {
             Box::pin(async { Ok(()) })
         }
+        fn home<'a>(
+            &'a self,
+            _: &'a HostRef,
+        ) -> BoxFuture<'a, Result<tauminus_domain::HostPath, tauminus_app::ports::FolderProblem>>
+        {
+            Box::pin(async {
+                Err(tauminus_app::ports::FolderProblem::Unreadable(
+                    "no folders in this test".into(),
+                ))
+            })
+        }
+        fn list<'a>(
+            &'a self,
+            _: &'a HostRef,
+            _: &'a tauminus_domain::HostPath,
+        ) -> BoxFuture<
+            'a,
+            Result<tauminus_app::ports::FolderScan, tauminus_app::ports::FolderProblem>,
+        > {
+            Box::pin(async {
+                Err(tauminus_app::ports::FolderProblem::Unreadable(
+                    "no folders in this test".into(),
+                ))
+            })
+        }
     }
     struct Bound(Option<String>);
     impl HostBindings for Bound {
