@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use rand::{TryRng as _, rngs::SysRng};
 use russh_sftp::protocol::OpenFlags;
 use tauminus_app::ports::{
     BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, ProjectStage,
@@ -17,6 +18,9 @@ use super::{
 
 #[cfg(test)]
 mod tests;
+
+const PRIVATE_STAGE_MODE: u32 = 0o600;
+const CLEANUP_TOKEN_LEN: usize = 32;
 
 /// The filesystem operations used by the project tree and editor over SFTP.
 ///
@@ -265,7 +269,7 @@ impl SftpProjectFs {
         self.create_file(
             path,
             FileAttributes {
-                permissions: Some(0o600),
+                permissions: Some(PRIVATE_STAGE_MODE),
                 ..FileAttributes::default()
             },
         )
@@ -312,7 +316,7 @@ impl SftpProjectFs {
         }
     }
 
-    async fn write_chunks(&self, path: &str, handle: &str, data: &[u8]) -> Result<(), FsError> {
+    async fn write_chunks(&self, path: &str, handle: &str, data: &[u8]) -> Result<u64, FsError> {
         let chunk_len = self.0.write_len as usize;
         for (index, chunk) in data.chunks(chunk_len).enumerate() {
             self.0
@@ -321,7 +325,7 @@ impl SftpProjectFs {
                 .await
                 .map_err(|error| self.raw_error(path, error))?;
         }
-        Ok(())
+        Ok(data.len() as u64)
     }
 
     async fn copy_chunks(
@@ -330,7 +334,7 @@ impl SftpProjectFs {
         source: &str,
         to: &str,
         dest: &str,
-    ) -> Result<(), FsError> {
+    ) -> Result<u64, FsError> {
         let count = MAX_CHUNK.min(self.0.read_len).min(self.0.write_len);
         let mut offset = 0_u64;
         while let Some(chunk) = self.read_chunk(from, source, offset, count).await? {
@@ -344,45 +348,37 @@ impl SftpProjectFs {
                 .map_err(|error| self.raw_error(to, error))?;
             offset = next;
         }
-        Ok(())
+        Ok(offset)
     }
 
-    async fn staged_stat(
-        &self,
-        path: &str,
-        handle: &str,
-        mode: Option<u32>,
-    ) -> Result<FsStat, FsError> {
-        let raw = &self.0.raw;
+    async fn staged_stat(&self, path: &str, handle: &str) -> Result<FsStat, FsError> {
         if self.0.fsync {
-            raw.fsync(handle)
+            self.0
+                .raw
+                .fsync(handle)
                 .await
                 .map_err(|error| self.raw_error(path, error))?;
         }
-        if let Some(mode) = mode {
-            let attrs = FileAttributes {
-                permissions: Some(mode & 0o777),
-                ..FileAttributes::default()
-            };
-            raw.fsetstat(handle, attrs)
-                .await
-                .map_err(|error| self.raw_error(path, error))?;
-        }
-        let attrs = raw
-            .fstat(handle)
-            .await
-            .map_err(|error| self.raw_error(path, error))?
-            .attrs;
-        Ok(fs_stat(path, &attrs))
+        self.file_stat(path, handle).await
     }
 
-    async fn new_stage(&self, path: String) -> Result<Box<SftpStage>, FsError> {
+    async fn new_stage(
+        &self,
+        path: String,
+        desired_mode: Option<u32>,
+    ) -> Result<Box<SftpStage>, FsError> {
         let handle = self.open_staged(&path).await?;
         Ok(Box::new(SftpStage {
             fs: self.clone(),
             path,
-            handle: Some(handle),
-            stat: None,
+            desired_mode: desired_mode.map(|mode| mode & 0o777),
+            pending: StageCleanup {
+                handle: Some(handle),
+                stat: None,
+                written_bytes: None,
+                mode: PRIVATE_STAGE_MODE,
+                alternate_mode: None,
+            },
         }))
     }
 
@@ -395,30 +391,21 @@ impl SftpProjectFs {
             .map_err(|error| self.raw_error(path, error))
     }
 
-    async fn replace(
-        &self,
-        from: &str,
-        to: &str,
-        expected: Option<(PublishTarget, &FsStat)>,
-    ) -> Result<(), FsError> {
-        let cannot_replace = |reason: &str| FsError::CannotReplace {
-            path: to.to_owned(),
-            reason: reason.into(),
-        };
+    fn ensure_replace_supported(&self, to: &str) -> Result<(), FsError> {
         if !self.0.posix_rename {
             return Err(cannot_replace(
+                to,
                 "server does not support posix-rename@openssh.com",
             ));
         }
-        // Only staged publication needs to observe the destination last.
-        let staged = if let Some((_, stat)) = expected {
-            Some(self.verify_stage(from, stat).await?)
-        } else {
-            None
-        };
+        Ok(())
+    }
+
+    async fn replace(&self, from: &str, to: &str) -> Result<(), FsError> {
+        self.ensure_replace_supported(to)?;
         let target = match self.0.raw.lstat(to).await {
             Ok(target) => target.attrs,
-            Err(error) if expected.is_none() && has_status(&error, StatusCode::NoSuchFile) => {
+            Err(error) if has_status(&error, StatusCode::NoSuchFile) => {
                 return self
                     .0
                     .raw
@@ -429,35 +416,11 @@ impl SftpProjectFs {
             }
             Err(error) => return Err(self.raw_error(to, error)),
         };
-        let kind = super::kind(&target);
-        if let (Some((expected, _)), Some(staged)) = (expected, &staged) {
-            if kind != expected.kind {
-                return Err(cannot_replace("target type changed before replacement"));
-            }
-            if kind == EntryKind::File {
-                let mode = target.permissions.map(|mode| mode & 0o777);
-                let staged_mode = staged.permissions.map(|mode| mode & 0o777);
-                if mode.is_none() || mode != expected.mode || mode != staged_mode {
-                    return Err(cannot_replace(
-                        "target permissions changed before replacement",
-                    ));
-                }
-            }
-        }
-        if kind == EntryKind::Dir {
+        if super::kind(&target) == EntryKind::Dir {
             return Err(FsError::NotAFile(to.to_owned()));
         }
-        let source = match staged {
-            Some(staged) => staged,
-            None => self.replacement_source(from).await?,
-        };
-        if source.uid.is_none()
-            || source.uid != target.uid
-            || source.gid.is_none()
-            || source.gid != target.gid
-        {
-            return Err(cannot_replace("owner or group differs or is unavailable"));
-        }
+        let source = self.replacement_source(from).await?;
+        check_replacement_owner(&source, &target, to)?;
         self.0
             .posix_rename(from, to)
             .await
@@ -478,74 +441,307 @@ impl SftpProjectFs {
         Ok(current)
     }
 
+    async fn set_stage_mode(&self, path: &str, mode: u32) -> Result<(), FsError> {
+        self.0
+            .raw
+            .setstat(
+                path,
+                FileAttributes {
+                    permissions: Some(mode),
+                    ..FileAttributes::default()
+                },
+            )
+            .await
+            .map(drop)
+            .map_err(|error| self.raw_error(path, error))
+    }
+
+    async fn write_cleanup_token(&self, handle: &str, offset: u64) -> Option<CleanupToken> {
+        let expected_size = offset.checked_add(CLEANUP_TOKEN_LEN as u64)?;
+        let mut bytes = [0_u8; CLEANUP_TOKEN_LEN];
+        SysRng.try_fill_bytes(&mut bytes).ok()?;
+        self.0
+            .raw
+            .write(handle, offset, bytes.to_vec())
+            .await
+            .ok()?;
+        Some(CleanupToken {
+            offset,
+            expected_size,
+            bytes,
+        })
+    }
+
+    async fn matches_cleanup_token(
+        &self,
+        path: &str,
+        token: &CleanupToken,
+    ) -> Result<bool, FsError> {
+        // The caller verified the pathname with LSTAT. This check also works
+        // when the server refuses FSTAT on read handles.
+        let handle = self
+            .open_file(path, OpenFlags::READ, FileAttributes::default())
+            .await?;
+        let opened = Box::new(SftpRead {
+            fs: self.clone(),
+            path: path.to_owned(),
+            handle: Some(handle),
+        });
+        let result = self
+            .read_chunks(
+                path,
+                opened.handle()?,
+                token.offset,
+                (CLEANUP_TOKEN_LEN + 1) as u64,
+            )
+            .await;
+        let closed = opened.close().await;
+        result.and_then(|bytes| closed.map(|()| bytes == token.bytes))
+    }
+
+    async fn verify_stage_for_cleanup(
+        &self,
+        path: &str,
+        pending: StageCleanup,
+        current: &FsStat,
+        cleanup_token: Option<&CleanupToken>,
+    ) -> Result<(), FsError> {
+        let unverified = || cannot_replace(path, "staged file could not be verified for cleanup");
+        if current.entry.kind != EntryKind::File {
+            return Err(unverified());
+        }
+        if let Some(mut stat) = pending.stat {
+            if pending.alternate_mode.is_some() && current.entry.mode == pending.alternate_mode {
+                stat.entry.mode = pending.alternate_mode;
+            }
+            return if stat.known_size.is_some() && stat.entry.mode.is_some() && stat == *current {
+                Ok(())
+            } else {
+                Err(unverified())
+            };
+        }
+        let token = cleanup_token.ok_or_else(unverified)?;
+        if current.known_size != Some(token.expected_size)
+            || current.entry.mode.map(|mode| mode & 0o777) != Some(pending.mode)
+            || !self
+                .matches_cleanup_token(path, token)
+                .await
+                .map_err(|_| unverified())?
+            || fs_stat(
+                path,
+                &self
+                    .replacement_source(path)
+                    .await
+                    .map_err(|_| unverified())?,
+            ) != *current
+        {
+            return Err(unverified());
+        }
+        Ok(())
+    }
+
+    // A successful removal can still carry a failed permission rollback.
     async fn cleanup_stage(
         &self,
         path: &str,
-        handle: Option<String>,
-        stat: Option<FsStat>,
-    ) -> Result<(), FsError> {
-        let mut stat = stat;
-        if let Some(handle) = handle {
-            if stat.is_none() {
-                stat = self.file_stat(path, &handle).await.ok();
+        mut pending: StageCleanup,
+    ) -> Result<Option<FsError>, FsError> {
+        let mut cleanup_token = None;
+        if let Some(handle) = pending.handle.take() {
+            if pending.stat.is_none() {
+                pending.stat = self.file_stat(path, &handle).await.ok();
+            }
+            if pending.stat.is_none()
+                && let Some(written_bytes) = pending.written_bytes
+            {
+                // Mark the open file regardless of what now occupies its pathname.
+                cleanup_token = self.write_cleanup_token(&handle, written_bytes).await;
             }
             let _ = self.close(path, handle).await;
         }
-        let Some(stat) = stat else {
-            return Ok(());
+        let checked = self.checked_entry(path).await?;
+        let current = match self.replacement_source(&checked).await {
+            Ok(current) => fs_stat(&checked, &current),
+            Err(FsError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
         };
-        let path = self.checked_entry(path).await?;
-        self.verify_stage(&path, &stat).await?;
-        self.0
-            .raw
-            .remove(&path)
-            .await
-            .map(drop)
-            .map_err(|error| self.raw_error(&path, error))
+        let needs_rollback = pending
+            .alternate_mode
+            .is_some_and(|mode| mode != PRIVATE_STAGE_MODE && current.entry.mode == Some(mode));
+        self.verify_stage_for_cleanup(&checked, pending, &current, cleanup_token.as_ref())
+            .await?;
+        let rollback = if needs_rollback {
+            let rollback = self
+                .set_stage_mode(&checked, PRIVATE_STAGE_MODE)
+                .await
+                .err();
+            let mut expected = current;
+            if rollback.is_none() {
+                expected.entry.mode = Some(PRIVATE_STAGE_MODE);
+            }
+            match self.replacement_source(&checked).await {
+                Ok(attrs) if fs_stat(&checked, &attrs) == expected => {}
+                Ok(_) => {
+                    let reason = rollback.as_ref().map_or_else(
+                        || "staged file metadata changed after permission rollback; permissions may remain widened".to_owned(),
+                        |error| format!("staged file metadata changed; permissions may remain widened after rollback failed: {error}"),
+                    );
+                    return Err(cannot_replace(&checked, &reason));
+                }
+                Err(FsError::NotFound(_)) => return Ok(rollback),
+                Err(error) => return Err(error),
+            }
+            rollback
+        } else {
+            None
+        };
+        match self.0.raw.remove(&checked).await {
+            Ok(_) => Ok(rollback),
+            Err(error) if has_status(&error, StatusCode::NoSuchFile) => Ok(rollback),
+            Err(error) => {
+                let error = self.raw_error(&checked, error);
+                if let Some(rollback) = rollback {
+                    return Err(FsError::Io(format!(
+                        "{checked}: remove failed: {error}; permissions may remain widened after rollback failed: {rollback}"
+                    )));
+                }
+                Err(error)
+            }
+        }
     }
+}
+
+fn cannot_replace(path: &str, reason: &str) -> FsError {
+    FsError::CannotReplace {
+        path: path.to_owned(),
+        reason: reason.into(),
+    }
+}
+
+fn check_replacement_owner(
+    source: &FileAttributes,
+    target: &FileAttributes,
+    path: &str,
+) -> Result<(), FsError> {
+    if source.uid.is_none()
+        || source.uid != target.uid
+        || source.gid.is_none()
+        || source.gid != target.gid
+    {
+        return Err(cannot_replace(
+            path,
+            "owner or group differs or is unavailable",
+        ));
+    }
+    Ok(())
+}
+
+struct CleanupToken {
+    offset: u64,
+    expected_size: u64,
+    bytes: [u8; CLEANUP_TOKEN_LEN],
+}
+
+#[derive(Clone)]
+struct StageCleanup {
+    handle: Option<String>,
+    stat: Option<FsStat>,
+    written_bytes: Option<u64>,
+    mode: u32,
+    alternate_mode: Option<u32>,
 }
 
 struct SftpStage {
     fs: SftpProjectFs,
     path: String,
-    handle: Option<String>,
-    stat: Option<FsStat>,
+    desired_mode: Option<u32>,
+    pending: StageCleanup,
 }
 
 impl SftpStage {
     fn handle(&self) -> &str {
-        self.handle
+        self.pending
+            .handle
             .as_deref()
             .expect("unsealed stage owns the open handle")
     }
 
-    async fn seal(
-        &mut self,
-        written: Result<(), FsError>,
-        mode: Option<u32>,
-    ) -> Result<(), FsError> {
+    async fn seal(&mut self, written: Result<(), FsError>) -> Result<(), FsError> {
         let result = async {
             written?;
-            self.stat = Some(self.fs.staged_stat(&self.path, self.handle(), mode).await?);
+            self.pending.stat = Some(self.fs.staged_stat(&self.path, self.handle()).await?);
             let closed = self.fs.close(&self.path, self.handle().to_owned()).await;
-            self.handle.take();
+            self.pending.handle.take();
             closed
         }
         .await;
-        if result.is_err() {
-            let _ = self.cleanup().await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(primary) => Err(self.cleanup_after_error(primary).await),
         }
+    }
+
+    async fn cleanup(&mut self) -> Result<Option<FsError>, FsError> {
+        let result = self
+            .fs
+            .cleanup_stage(&self.path, self.pending.clone())
+            .await;
+        self.pending.handle.take();
+        self.pending.stat.take();
+        self.pending.written_bytes.take();
+        self.pending.alternate_mode = None;
         result
     }
 
-    async fn cleanup(&mut self) -> Result<(), FsError> {
-        let result = self
-            .fs
-            .cleanup_stage(&self.path, self.handle.clone(), self.stat.clone())
-            .await;
-        self.handle.take();
-        self.stat.take();
-        result
+    async fn cleanup_after_error(&mut self, mut primary: FsError) -> FsError {
+        let details = match self.cleanup().await {
+            Ok(None) => return primary,
+            Ok(Some(rollback)) => format!(
+                "; permission rollback failed before removing the staged file at {}: {rollback}",
+                self.path
+            ),
+            Err(cleanup) => format!("; staged file may remain at {}: {cleanup}", self.path),
+        };
+        match &mut primary {
+            FsError::CannotReplace { reason, .. }
+            | FsError::NotFound(reason)
+            | FsError::PermissionDenied(reason)
+            | FsError::AlreadyExists(reason)
+            | FsError::NotADirectory(reason)
+            | FsError::NotAFile(reason)
+            | FsError::Disconnected(reason)
+            | FsError::Io(reason) => reason.push_str(&details),
+            _ => return FsError::Io(format!("{primary}{details}")),
+        }
+        primary
+    }
+
+    async fn check_publish_replace(
+        &self,
+        from: &str,
+        to: &str,
+        expected: PublishTarget,
+    ) -> Result<(), FsError> {
+        self.fs.ensure_replace_supported(to)?;
+        let source = self.fs.verify_stage(from, self.stat()).await?;
+        let target = self.fs.replacement_source(to).await?;
+        let kind = super::kind(&target);
+        if kind != expected.kind {
+            return Err(cannot_replace(to, "target type changed before replacement"));
+        }
+        if kind == EntryKind::File {
+            let mode = target.permissions.map(|mode| mode & 0o777);
+            if mode.is_none() || mode != expected.mode || mode != self.desired_mode {
+                return Err(cannot_replace(
+                    to,
+                    "target permissions changed before replacement",
+                ));
+            }
+        }
+        if kind == EntryKind::Dir {
+            return Err(FsError::NotAFile(to.to_owned()));
+        }
+        check_replacement_owner(&source, &target, to)
     }
 
     fn publish(
@@ -558,43 +754,53 @@ impl SftpStage {
             let result = async {
                 let from = self.fs.checked_entry(&self.path).await?;
                 let to = self.fs.checked_entry(&to).await?;
+                let replace = expected.is_some();
                 if let Some(expected) = expected {
-                    self.fs
-                        .replace(&from, &to, Some((expected, self.stat())))
-                        .await
+                    self.check_publish_replace(&from, &to, expected).await?;
                 } else {
                     self.fs.ensure_absent(&to).await?;
                     self.fs.verify_stage(&from, self.stat()).await?;
-                    match self.fs.0.raw.rename(&from, &to).await {
-                        Ok(_) => Ok(()),
-                        Err(error) => Err(self.fs.create_error(&to, error).await),
-                    }
                 }
+                if let Some(mode) = self.desired_mode
+                    && self.stat().entry.mode != Some(mode)
+                {
+                    self.pending.alternate_mode = Some(mode);
+                    self.fs.set_stage_mode(&from, mode).await?;
+                }
+                let renamed = if replace {
+                    self.fs.0.posix_rename(&from, &to).await
+                } else {
+                    self.fs.0.raw.rename(&from, &to).await.map(drop)
+                };
+                if let Err(error) = renamed {
+                    return Err(if replace {
+                        self.fs.raw_error(&to, error)
+                    } else {
+                        self.fs.create_error(&to, error).await
+                    });
+                }
+                Ok(())
             }
             .await;
-            if result.is_ok() {
-                self.stat.take();
-            } else {
-                let _ = self.cleanup().await;
+            match result {
+                Ok(()) => {
+                    self.pending.stat.take();
+                    Ok(())
+                }
+                Err(primary) => Err(self.cleanup_after_error(primary).await),
             }
-            result
         })
     }
 }
 
 impl Drop for SftpStage {
     fn drop(&mut self) {
-        if (self.handle.is_some() || self.stat.is_some())
+        if (self.pending.handle.is_some() || self.pending.stat.is_some())
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            let (fs, path, handle, stat) = (
-                self.fs.clone(),
-                self.path.clone(),
-                self.handle.take(),
-                self.stat.take(),
-            );
+            let (fs, path, pending) = (self.fs.clone(), self.path.clone(), self.pending.clone());
             runtime.spawn(async move {
-                let _ = fs.cleanup_stage(&path, handle, stat).await;
+                let _ = fs.cleanup_stage(&path, pending).await;
             });
         }
     }
@@ -602,7 +808,10 @@ impl Drop for SftpStage {
 
 impl ProjectStage for SftpStage {
     fn stat(&self) -> &FsStat {
-        self.stat.as_ref().expect("sealed stage has metadata")
+        self.pending
+            .stat
+            .as_ref()
+            .expect("sealed stage has metadata")
     }
 
     fn publish_replace(
@@ -618,7 +827,7 @@ impl ProjectStage for SftpStage {
     }
 
     fn discard(mut self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
-        Box::pin(async move { self.cleanup().await })
+        Box::pin(async move { self.cleanup().await.map(drop) })
     }
 }
 
@@ -822,9 +1031,12 @@ impl ProjectFs for SftpProjectFs {
         mode: Option<u32>,
     ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
         Box::pin(async move {
-            let mut stage = self.new_stage(self.checked_entry(path).await?).await?;
+            let mut stage = self
+                .new_stage(self.checked_entry(path).await?, mode)
+                .await?;
             let written = self.write_chunks(&stage.path, stage.handle(), data).await;
-            stage.seal(written, mode).await?;
+            stage.pending.written_bytes = written.as_ref().ok().copied();
+            stage.seal(written.map(drop)).await?;
             Ok(stage as Box<dyn ProjectStage>)
         })
     }
@@ -838,12 +1050,13 @@ impl ProjectFs for SftpProjectFs {
         Box::pin(async move {
             let to = self.checked_entry(to).await?;
             let source = Box::new(self.open_regular(from, OpenFlags::READ).await?);
-            let mut stage = self.new_stage(to).await?;
+            let mut stage = self.new_stage(to, mode).await?;
             let copied = self
                 .copy_chunks(&source.path, source.handle()?, &stage.path, stage.handle())
                 .await;
+            stage.pending.written_bytes = copied.as_ref().ok().copied();
             let source_closed = source.close().await;
-            stage.seal(copied.and(source_closed), mode).await?;
+            stage.seal(copied.and(source_closed)).await?;
             Ok(stage as Box<dyn ProjectStage>)
         })
     }
@@ -872,7 +1085,7 @@ impl ProjectFs for SftpProjectFs {
         Box::pin(async move {
             let from = self.checked_entry(from).await?;
             let to = self.checked_entry(to).await?;
-            self.replace(&from, &to, None).await
+            self.replace(&from, &to).await
         })
     }
 

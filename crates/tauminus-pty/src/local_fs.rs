@@ -382,25 +382,12 @@ fn relative_path<'a>(
     Ok(relative)
 }
 
-#[cfg_attr(
-    not(unix),
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "Unix applies POSIX permissions and can fail with I/O errors"
-    )
-)]
+#[cfg(unix)]
 fn apply_mode(file: &File, mode: Option<u32>, path: &Path) -> Result<(), FsError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let bits =
-            mode.unwrap_or_else(|| platform::local_umask().map_or(0o600, |mask| 0o644 & !mask));
-        file.set_permissions(std::fs::Permissions::from_mode(bits & 0o777))
-            .map_err(|e| map_io(e, path))?;
-    }
-    #[cfg(not(unix))]
-    let _ = (file, mode, path);
-    Ok(())
+    use std::os::unix::fs::PermissionsExt as _;
+    let bits = mode.unwrap_or_else(|| platform::local_umask().map_or(0o600, |mask| 0o644 & !mask));
+    file.set_permissions(std::fs::Permissions::from_mode(bits & 0o777))
+        .map_err(|error| map_io(error, path))
 }
 
 fn write_staged_file(
@@ -409,12 +396,16 @@ fn write_staged_file(
     mode: Option<u32>,
     write: impl FnOnce(&mut File) -> Result<(), FsError>,
 ) -> Result<Box<dyn ProjectStage>, FsError> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let mut file = staged.create(true)?;
     #[cfg(unix)]
     let identity = platform::stage_identity(&file, staged.path())?;
     let result = (|| {
+        // Even an umask that strips owner bits leaves the stage at 0600.
+        #[cfg(unix)]
+        apply_mode(&file, Some(0o600), staged.path())?;
         write(&mut file)?;
-        apply_mode(&file, mode, staged.path())?;
         file.sync_all()
             .map_err(|error| map_io(error, staged.path()))?;
         let meta = file
@@ -429,6 +420,8 @@ fn write_staged_file(
             file,
             #[cfg(unix)]
             identity,
+            #[cfg(unix)]
+            desired_mode: mode,
             stat,
             finished: false,
         })),
@@ -448,6 +441,8 @@ struct LocalStage {
     file: File,
     #[cfg(unix)]
     identity: platform::StageIdentity,
+    #[cfg(unix)]
+    desired_mode: Option<u32>,
     stat: FsStat,
     finished: bool,
 }
@@ -470,10 +465,24 @@ impl LocalStage {
                 let source_stat = staged.verify_stage(&self.file, self.identity)?;
                 if let RenameMode::PublishReplace(expected) = mode {
                     let target_stat = target.lstat()?;
-                    check_publish_target(&source_stat, &target_stat, expected, target.path())?;
+                    check_publish_target(self.desired_mode, &target_stat, expected, target.path())?;
                     check_replacement(&source_stat, &target_stat, target.path())?;
+                } else if matches!(mode, RenameMode::NoReplace) {
+                    match target.lstat() {
+                        Ok(_) => {
+                            return Err(FsError::AlreadyExists(
+                                target.path().display().to_string(),
+                            ));
+                        }
+                        Err(FsError::NotFound(_)) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
-                staged.rename(&target, mode)?;
+                apply_mode(&self.file, self.desired_mode, staged.path())?;
+                if let Err(error) = staged.rename(&target, mode) {
+                    let _ = apply_mode(&self.file, Some(0o600), staged.path());
+                    return Err(error);
+                }
             }
             #[cfg(windows)]
             target.publish_stage(&self.file, mode)?;
@@ -562,7 +571,7 @@ fn check_replacement(source: &FsStat, target: &FsStat, to: &Path) -> Result<(), 
 
 #[cfg(unix)]
 fn check_publish_target(
-    source: &FsStat,
+    desired_mode: Option<u32>,
     target: &FsStat,
     expected: PublishTarget,
     path: &Path,
@@ -576,8 +585,8 @@ fn check_publish_target(
     }
     if expected.kind == EntryKind::File {
         let target_mode = target.entry.mode.map(|mode| mode & 0o777);
-        let source_mode = source.entry.mode.map(|mode| mode & 0o777);
-        if target_mode.is_none() || target_mode != expected.mode || target_mode != source_mode {
+        let desired_mode = desired_mode.map(|mode| mode & 0o777);
+        if target_mode.is_none() || target_mode != expected.mode || target_mode != desired_mode {
             return Err(cannot_replace(
                 "target permissions changed before replacement",
             ));
@@ -914,21 +923,30 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn copy_refuses_permissions_tightened_during_staging() {
+        use std::fs::File;
         use std::os::unix::fs::PermissionsExt as _;
 
-        use tauminus_app::ports::FsError;
-        use tauminus_app::project_files::contract::project_files_for_test;
-        use tauminus_app::project_files::{ProjectFilesError, ProjectScope};
-        use tauminus_domain::HostRef;
+        use tauminus_app::ports::{EntryKind, FsError, PublishTarget};
 
         let root = temp_dir("copy-mode-change");
+        let source = root.join("source.txt");
         let target = root.join("target.txt");
-        std::fs::write(root.join("source.txt"), b"source").unwrap();
+        let staged = root.join("staged.txt");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&target, b"original").unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let fs = Arc::new(LocalProjectFs {
             after_copy: Some(|source| {
+                assert_eq!(
+                    std::fs::metadata(source.with_file_name("staged.txt"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
                 std::fs::set_permissions(
                     source.with_file_name("target.txt"),
                     std::fs::Permissions::from_mode(0o600),
@@ -936,21 +954,37 @@ mod tests {
                 .unwrap();
             }),
             ..LocalProjectFs::new()
-        });
-        let scope = ProjectScope {
-            host: HostRef::Local,
-            root: HostPath::parse(fs.family(), root.to_str().unwrap()).unwrap(),
-        };
-        let result = project_files_for_test(fs)
-            .copy(&scope, "source.txt", "target.txt", true)
+        })
+        .bind_root(root.to_str().unwrap())
+        .await
+        .unwrap();
+        let stage = fs
+            .copy_to_staged(
+                source.to_str().unwrap(),
+                staged.to_str().unwrap(),
+                Some(0o644),
+            )
+            .await
+            .unwrap();
+        let staged_file = File::open(&staged).unwrap();
+        let staged_mode = || staged_file.metadata().unwrap().permissions().mode() & 0o777;
+        let mode_before_publish = staged_mode();
+        let result = stage
+            .publish_replace(
+                target.to_str().unwrap(),
+                PublishTarget {
+                    kind: EntryKind::File,
+                    mode: Some(0o644),
+                },
+            )
             .await;
         assert!(
-            matches!(
-                result,
-                Err(ProjectFilesError::Fs(FsError::CannotReplace { .. }))
-            ),
+            matches!(result, Err(FsError::CannotReplace { .. })),
             "{result:?}"
         );
+        assert!(!staged.exists());
+        assert_eq!(mode_before_publish, 0o600);
+        assert_eq!(staged_mode(), 0o600);
         assert_eq!(std::fs::read(&target).unwrap(), b"original");
         assert_eq!(
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,

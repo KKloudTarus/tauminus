@@ -60,6 +60,8 @@ struct FakeFsState {
     connection: FakeConnection,
     tighten_on_stage: Option<String>,
     contents_on_stage: Option<(String, Vec<u8>)>,
+    discard_error: Option<FsError>,
+    family: Option<OsFamily>,
     /// Recorded sequence of staged writes and renames.
     ops: Vec<String>,
 }
@@ -180,7 +182,7 @@ impl ProjectFs for FakeFs {
     }
 
     fn family(&self) -> OsFamily {
-        OsFamily::Posix
+        self.state.lock().unwrap().family.unwrap_or(OsFamily::Posix)
     }
 
     fn canonicalize<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<String, FsError>> {
@@ -330,7 +332,12 @@ impl ProjectFs for FakeFs {
                 },
                 path: staged_path.to_owned(),
                 stat: FsStat {
-                    entry: Self::entry_for(staged_path, EntryKind::File, len, mode),
+                    entry: Self::entry_for(
+                        staged_path,
+                        EntryKind::File,
+                        len,
+                        (guard.family != Some(OsFamily::Windows)).then_some(0o600),
+                    ),
                     known_size: Some(len),
                     hard_links: Some(1),
                 },
@@ -364,7 +371,12 @@ impl ProjectFs for FakeFs {
                 },
                 path: staged_to.to_owned(),
                 stat: FsStat {
-                    entry: Self::entry_for(staged_to, EntryKind::File, len, mode),
+                    entry: Self::entry_for(
+                        staged_to,
+                        EntryKind::File,
+                        len,
+                        (guard.family != Some(OsFamily::Windows)).then_some(0o600),
+                    ),
                     known_size: Some(len),
                     hard_links: Some(1),
                 },
@@ -488,12 +500,14 @@ impl ProjectStage for FakeStage {
 
     fn discard(self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
         Box::pin(async move {
-            self.fs
-                .state
-                .lock()
-                .unwrap()
-                .ops
-                .push("discard_stage".into());
+            let error = {
+                let mut state = self.fs.state.lock().unwrap();
+                state.ops.push("discard_stage".into());
+                state.discard_error.take()
+            };
+            if let Some(error) = error {
+                return Err(error);
+            }
             drop(self);
             Ok(())
         })
@@ -667,6 +681,86 @@ async fn private_key_symlink_name_blocks_content_access() {
 }
 
 #[tokio::test]
+async fn write_reports_the_staged_path_when_discard_fails() {
+    let (pf, state) = disconnecting_project_files();
+    {
+        let mut state = state.lock().unwrap();
+        state.contents_on_stage = Some(("/srv/project/target.txt".into(), b"binary\0".to_vec()));
+        state.discard_error = Some(FsError::Io("remove refused".into()));
+    }
+    let error = pf
+        .write(&scope(), "target.txt", "updated", WriteOptions::default())
+        .await
+        .unwrap_err()
+        .to_string();
+    let state = state.lock().unwrap();
+    let path = state
+        .ops
+        .iter()
+        .find_map(|op| op.strip_prefix("write_staged:"))
+        .unwrap();
+    assert!(
+        error.contains(&ProjectFilesError::BinaryFile.to_string()),
+        "{error}"
+    );
+    assert!(
+        error.contains(path) && error.contains("remove refused"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn new_local_write_reports_unknown_umask_mode_after_post_stat_failure() {
+    let (pf, _) = disconnecting_project_files();
+    let outcome = pf
+        .write(&scope(), "new.txt", "new", WriteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(outcome.entry.mode, None);
+}
+
+#[tokio::test]
+async fn windows_write_and_copy_report_no_posix_mode_after_post_stat_failure() {
+    for copy in [false, true] {
+        let (fs, state) = FakeFs::new();
+        {
+            let mut state = state.lock().unwrap();
+            state.family = Some(OsFamily::Windows);
+            state.connection = FakeConnection::DisconnectAfterMutation;
+            state
+                .entries
+                .insert(r"C:\project".into(), (EntryKind::Dir, Vec::new(), None));
+            state.entries.insert(
+                r"C:\project\source.txt".into(),
+                (EntryKind::File, b"source".to_vec(), None),
+            );
+            state.entries.insert(
+                r"C:\project\target.txt".into(),
+                (EntryKind::File, b"target".to_vec(), None),
+            );
+        }
+        let project = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+        let scope = ProjectScope {
+            host: HostRef::Local,
+            root: HostPath::parse(OsFamily::Windows, "C:/project").unwrap(),
+        };
+        let entry = if copy {
+            project
+                .copy(&scope, "source.txt", "target.txt", true)
+                .await
+                .unwrap()
+        } else {
+            project
+                .write(&scope, "target.txt", "text", WriteOptions::default())
+                .await
+                .unwrap()
+                .entry
+        };
+        assert_eq!(entry.mode, None);
+    }
+}
+
+#[tokio::test]
 async fn write_discards_the_stage_when_the_target_becomes_uneditable() {
     let target = "/srv/project/target.txt";
     for (contents, expected) in [
@@ -768,6 +862,20 @@ async fn range_read_refuses_a_file_that_changed_during_the_read() {
         pf.read_range(&scope(), "target.txt", 1, 2).await,
         Err(ProjectFilesError::Fs(FsError::Io(message))) if message == "file changed during range read"
     ));
+}
+
+#[tokio::test]
+async fn write_returns_published_mode_after_post_mutation_disconnect() {
+    let (pf, state) = disconnecting_project_files();
+    let outcome = pf
+        .write(&scope(), "target.txt", "updated", WriteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(outcome.entry.mode, Some(0o644));
+    assert_eq!(
+        state.lock().unwrap().entries["/srv/project/target.txt"].1,
+        b"updated"
+    );
 }
 
 #[tokio::test]

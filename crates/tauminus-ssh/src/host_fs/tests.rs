@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use tauminus_app::host_links::{CheckedSnapshot, HostLinks, LinkFailure, LinkSource};
 use tauminus_app::ports::{
     ConnectError, Credentials, ForwardHandle, ScriptOutcome, SftpPort, SshConnector,
     TerminalStream, TunnelError,
@@ -13,7 +14,7 @@ use tauminus_domain::{
     UserName,
 };
 use tauminus_pty::LocalProjectFs;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::sftp::{Sftp, SftpProjectFs, idle_test_peer};
 use tokio::time::advance;
@@ -23,6 +24,7 @@ use super::*;
 #[derive(Default)]
 struct Logins {
     locked: AtomicBool,
+    after_lookup: Option<Box<dyn Fn(Login) -> Login + Send + Sync>>,
 }
 
 impl Logins {
@@ -33,13 +35,12 @@ impl Logins {
             22,
         )
         .unwrap();
-        Login {
-            host: host.clone(),
-            target: SshTarget::new(endpoint, vec![], Route::Direct, AuthOptions::default())
-                .unwrap(),
-            identity: None,
-            credentials: Arc::default(),
-        }
+        Login::new(
+            host.clone(),
+            SshTarget::new(endpoint, vec![], Route::Direct, AuthOptions::default()).unwrap(),
+            None,
+            Arc::default(),
+        )
     }
 }
 
@@ -49,13 +50,120 @@ impl LoginSource for Logins {
             if self.locked.load(Ordering::SeqCst) {
                 return Err("the vault is locked".into());
             }
-            Ok(Self::configured_login(host))
+            let login = Self::configured_login(host);
+            Ok(match &self.after_lookup {
+                Some(hook) => hook(login),
+                None => login,
+            })
         })
     }
 
     fn live_key<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<LiveKey, String>> {
         Box::pin(async move { Ok(LiveKey::of(&Self::configured_login(host))) })
     }
+}
+
+struct UnusedLinkSource;
+
+impl LinkSource for UnusedLinkSource {
+    fn revisions(&self, _: &HostId) -> watch::Receiver<u64> {
+        watch::channel(0).1
+    }
+
+    fn login<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<Login, LinkFailure>> {
+        panic!("retirement must not look up a login")
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        _: &'a HostId,
+        _: &'a Arc<dyn SshConnection>,
+    ) -> BoxFuture<'a, Result<CheckedSnapshot, String>> {
+        panic!("retirement must not refresh a snapshot")
+    }
+}
+
+#[tokio::test]
+async fn sftp_fallback_refuses_a_login_resolved_after_host_retirement() {
+    let (mut hosts, connector, _, host) = setup();
+    let links = HostLinks::new(Arc::clone(&hosts.connections), Arc::new(UnusedLinkSource));
+    hosts.logins = Arc::new(Logins {
+        after_lookup: Some(Box::new(move |login| {
+            links.remove(&login.host);
+            login
+        })),
+        ..Logins::default()
+    });
+    assert_eq!(
+        hosts.open(&host).await.err(),
+        Some(FsError::Disconnected(
+            ConnectError::HostDisabled.to_string()
+        ))
+    );
+    assert_eq!(connector.logins.load(Ordering::SeqCst), 0);
+    assert_eq!(connector.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn sftp_fallback_refuses_a_login_whose_review_was_revoked() {
+    let (mut hosts, connector, _, host) = setup();
+    let (review, revision) = watch::channel(0);
+    hosts.logins = Arc::new(Logins {
+        after_lookup: Some(Box::new(move |login| {
+            let login = login.with_sign_in_sources([revision.clone()]);
+            review.send_replace(2);
+            login
+        })),
+        ..Logins::default()
+    });
+    assert_eq!(
+        hosts.open(&host).await.err(),
+        Some(FsError::Disconnected(
+            ConnectError::LoginChanged.to_string()
+        ))
+    );
+    assert_eq!(connector.logins.load(Ordering::SeqCst), 0);
+    assert_eq!(connector.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn sftp_fallback_drops_an_in_flight_login_when_review_changes() {
+    let (review, revision) = watch::channel(0);
+    let logins = Arc::new(Logins {
+        after_lookup: Some(Box::new(move |login| {
+            login.with_sign_in_sources([revision.clone()])
+        })),
+        ..Logins::default()
+    });
+    let dialed = Arc::new(Notify::new());
+    let connector = Arc::new(Connector {
+        dialed: Some(Arc::clone(&dialed)),
+        ..Connector::default()
+    });
+    let connections = Arc::new(Connections::new(connector.clone()));
+    let hosts = SshHostFs::new(Arc::new(LocalProjectFs::new()), logins, connections);
+    let id = HostId::parse("host").unwrap();
+    let host = HostRef::Saved(id.clone());
+    let mut opened = hosts.open(&host);
+    tokio::select! {
+        () = dialed.notified() => {}
+        _ = &mut opened => panic!("the connection completed before the review changed"),
+    }
+    review.send_replace(2);
+    assert_eq!(
+        opened.await.err(),
+        Some(FsError::Disconnected(
+            ConnectError::LoginChanged.to_string()
+        ))
+    );
+    assert_eq!(connector.logins.load(Ordering::SeqCst), 1);
+    assert_eq!(connector.opens.load(Ordering::SeqCst), 0);
+    assert!(
+        hosts
+            .connections
+            .live(&Logins::configured_login(&id))
+            .is_none()
+    );
 }
 
 #[derive(Default)]
@@ -65,6 +173,7 @@ struct Connector {
     opens: Arc<AtomicUsize>,
     last_closed: Mutex<Option<watch::Sender<bool>>>,
     channel: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    dialed: Option<Arc<Notify>>,
 }
 
 impl SshConnector for Connector {
@@ -84,6 +193,10 @@ impl SshConnector for Connector {
                 .await;
             assert!(matches!(answer, Answer::Cancel));
             self.logins.fetch_add(1, Ordering::SeqCst);
+            if let Some(dialed) = &self.dialed {
+                dialed.notify_one();
+                std::future::pending::<()>().await;
+            }
             if self.interactive.load(Ordering::SeqCst) {
                 return Err(ConnectError::Cancelled);
             }

@@ -24,10 +24,10 @@ use std::task::{Context, Poll};
 
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as RawError;
-use russh_sftp::protocol::{FileAttributes, StatusCode};
+use russh_sftp::protocol::{FileAttributes, FileType, StatusCode};
 use tauminus_app::ports::{
-    BoxFuture, ConnectError, Download, EntryKind, HostCopy, RemoteEntry, RemoteRead, RemoteWrite,
-    SftpError, SftpPort, TransferJob, TransferProgress, Upload,
+    BoxFuture, ConnectError, Download, EntryKind, HostCopy, RemoteEntry, RemoteMetadata,
+    RemoteRead, RemoteWrite, SftpError, SftpPort, TransferJob, TransferProgress, Upload,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
@@ -35,10 +35,11 @@ use tokio::sync::watch;
 use crate::connection::Connection;
 use crate::protocol;
 
-/// Most entries one listing keeps.
+/// Most names one listing examines, excluding the first "." and "..".
 pub(crate) const MAX_ENTRIES: usize = 100_000;
-/// Most bytes of names one listing keeps, and the longest name kept.
+/// Most bytes of names one listing examines, with the same exclusions.
 const MAX_NAME_BYTES: usize = 32 * 1024 * 1024;
+/// Longest name kept in a listing.
 const MAX_NAME: usize = 4096;
 /// Replies in a row with no entries before a listing gives up: a server
 /// that never says it is done must not keep it going.
@@ -84,8 +85,10 @@ struct MonitoredStream<S> {
 }
 
 // russh-sftp decodes NAME strings lossily. Record only replies whose decoded
-// filenames cannot be used directly. An empty vector rejects the whole reply.
-type InvalidNames = Arc<Mutex<HashMap<u32, Vec<bool>>>>;
+// filenames cannot be used directly. Each invalid name carries its original
+// byte length. An empty vector rejects the whole reply.
+type NameLengths = Vec<Option<u32>>;
+type InvalidNames = Arc<Mutex<HashMap<u32, NameLengths>>>;
 const MAX_NAME_PACKET: usize = 32 * 1024 * 1024;
 const MAX_INVALID_REPLIES: usize = 256;
 const MAX_INVALID_FLAGS: usize = 4 * 1024 * 1024;
@@ -161,12 +164,14 @@ impl NamePackets {
             invalid_name_flags(body)
         };
         match flags {
-            Some(flags) if !flags.iter().any(|&flag| flag) => Ok(()),
+            Some(flags) if flags.iter().all(Option::is_none) => Ok(()),
             flags => {
                 let flags = flags.unwrap_or_default();
                 let mut pending = self.invalid.lock().map_err(|_| invalid_name_stream())?;
                 let total = pending.values().map(Vec::len).sum::<usize>();
-                if pending.len() >= MAX_INVALID_REPLIES || total + flags.len() > MAX_INVALID_FLAGS {
+                if pending.len() >= MAX_INVALID_REPLIES
+                    || (total + flags.len()) * size_of::<Option<u32>>() > MAX_INVALID_FLAGS
+                {
                     // Closing the session preserves fail-closed behavior even if
                     // invalid replies arrive faster than callers consume them.
                     return Err(invalid_name_stream());
@@ -194,14 +199,16 @@ fn wire_string<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
     bytes.split_off(..count)
 }
 
-fn invalid_name_flags(mut bytes: &[u8]) -> Option<Vec<bool>> {
+fn invalid_name_flags(mut bytes: &[u8]) -> Option<NameLengths> {
     let count = wire_u32(&mut bytes)? as usize;
     if count > bytes.len() / 12 {
         return None;
     }
     let mut invalid = Vec::with_capacity(count);
     for _ in 0..count {
-        invalid.push(std::str::from_utf8(wire_string(&mut bytes)?).is_err());
+        let name = wire_string(&mut bytes)?;
+        let len = u32::try_from(name.len()).ok()?;
+        invalid.push(std::str::from_utf8(name).is_err().then_some(len));
         wire_string(&mut bytes)?; // longname is display-only
         let flags = wire_u32(&mut bytes)?;
         let fixed = (flags & 0x0b).count_ones() * 8 + (flags & 0x04).count_ones() * 4;
@@ -217,8 +224,8 @@ fn invalid_name_flags(mut bytes: &[u8]) -> Option<Vec<bool>> {
     bytes.is_empty().then_some(invalid)
 }
 
-fn invalid_wire_name(flags: Option<&[bool]>, index: usize) -> bool {
-    flags.is_some_and(|flags| flags.get(index).copied().unwrap_or(true))
+fn invalid_wire_name(flags: Option<&[Option<u32>]>, index: usize) -> bool {
+    flags.is_some_and(|flags| flags.get(index).is_none_or(Option::is_some))
 }
 
 impl<S> Drop for MonitoredStream<S> {
@@ -344,6 +351,20 @@ pub(crate) fn kind(attrs: &FileAttributes) -> EntryKind {
     }
 }
 
+fn snapshot_metadata(attrs: &FileAttributes) -> RemoteMetadata {
+    RemoteMetadata {
+        kind: match attrs.file_type() {
+            FileType::Dir => EntryKind::Dir,
+            FileType::File => EntryKind::File,
+            FileType::Symlink => EntryKind::Link,
+            FileType::Other => EntryKind::Other,
+        },
+        mode: attrs.permissions,
+        owner: attrs.uid,
+        len: attrs.size,
+    }
+}
+
 pub(crate) fn entry(name: String, attrs: &FileAttributes) -> RemoteEntry {
     RemoteEntry {
         name,
@@ -463,7 +484,7 @@ impl Sftp {
         self.closed_tx.send_replace(true);
     }
 
-    pub(crate) fn take_invalid_names(&self, id: u32) -> Option<Vec<bool>> {
+    fn take_invalid_names(&self, id: u32) -> Option<NameLengths> {
         self.invalid_names
             .lock()
             .map_or_else(|_| Some(Vec::new()), |mut invalid| invalid.remove(&id))
@@ -480,9 +501,11 @@ impl Sftp {
     /// the requests in flight may have reached the server in a different order.
     async fn read_entries(&self, handle: &str) -> Result<Vec<RemoteEntry>, ListError> {
         let mut entries = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = 0usize;
         let mut empty = 0;
-        let mut seen = 0;
+        let mut seen = 0usize;
+        let mut seen_dot = false;
+        let mut seen_dotdot = false;
         let mut ahead: InFlight<Result<russh_sftp::protocol::Name, RawError>> = InFlight::new();
         let ask = || {
             let raw = Arc::clone(&self.raw);
@@ -516,31 +539,34 @@ impl Sftp {
                 }
                 Ok(name) => {
                     empty = 0;
-                    // Every name counts, shown or skipped, so a server
-                    // sending only skipped ones still reaches the end.
-                    seen += name.files.len();
-                    if seen > 2 * MAX_ENTRIES {
-                        outcome = Err(ListError::TooMany);
-                        ended = true;
-                        continue;
-                    }
                     for (index, file) in name.files.into_iter().enumerate() {
-                        if invalid_wire_name(invalid.as_deref(), index)
-                            || file.filename.contains(['/', '\0'])
-                            || file.filename == "."
-                            || file.filename == ".."
-                        {
+                        let invalid_utf8 = invalid_wire_name(invalid.as_deref(), index);
+                        if !invalid_utf8 && file.filename == "." && !seen_dot {
+                            seen_dot = true;
                             continue;
                         }
-                        // A name no file system uses is not shown.
-                        if file.filename.len() > MAX_NAME {
+                        if !invalid_utf8 && file.filename == ".." && !seen_dotdot {
+                            seen_dotdot = true;
                             continue;
                         }
-                        bytes += file.filename.len();
-                        if entries.len() == MAX_ENTRIES || bytes > MAX_NAME_BYTES {
+                        seen += 1;
+                        let wire_len = invalid
+                            .as_ref()
+                            .and_then(|flags| flags.get(index).copied().flatten())
+                            .map_or(file.filename.len(), |len| len as usize);
+                        bytes = bytes.saturating_add(wire_len);
+                        if seen > MAX_ENTRIES || bytes > MAX_NAME_BYTES {
                             outcome = Err(ListError::TooMany);
                             ended = true;
                             break;
+                        }
+                        if invalid_utf8
+                            || file.filename.contains(['/', '\0'])
+                            || file.filename == "."
+                            || file.filename == ".."
+                            || file.filename.len() > MAX_NAME
+                        {
+                            continue;
                         }
                         entries.push(listed_entry(file));
                     }
@@ -592,6 +618,21 @@ impl Sftp {
 impl SftpPort for Sftp {
     fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, SftpError>> {
         Box::pin(async move { self.list_dir(dir).await.map_err(Into::into) })
+    }
+
+    fn snapshot_metadata<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RemoteMetadata>, SftpError>> {
+        Box::pin(async move {
+            match self.raw.lstat(path).await {
+                Ok(attributes) => Ok(Some(snapshot_metadata(&attributes.attrs))),
+                Err(RawError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                    Ok(None)
+                }
+                Err(error) => Err(server_error(error)),
+            }
+        })
     }
 
     fn stat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<RemoteEntry, SftpError>> {

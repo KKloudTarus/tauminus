@@ -509,12 +509,6 @@ impl Located<'_> {
                     format!("cannot read target access restrictions: {error}"),
                 )
             })?;
-            dacl.apply(source).map_err(|error| {
-                cannot_replace(
-                    &self.path,
-                    format!("cannot preserve target access restrictions: {error}"),
-                )
-            })?;
             Some(dacl)
         } else {
             None
@@ -522,11 +516,28 @@ impl Located<'_> {
         #[cfg(test)]
         before_commit();
         self.verify_publish_target(&target, info.identity(), kind, dacl.as_ref(), &owner_group)?;
+        let private_dacl = if let Some(dacl) = &dacl {
+            let private = Dacl::read(source).ok();
+            dacl.apply(source).map_err(|error| {
+                cannot_replace(
+                    &self.path,
+                    format!("cannot preserve target access restrictions: {error}"),
+                )
+            })?;
+            private
+        } else {
+            None
+        };
         let result = self.rename_handle(
             source,
             FILE_RENAME_INFORMATION_EX,
             FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
         );
+        if result.is_err()
+            && let Some(private) = &private_dacl
+        {
+            let _ = private.apply(source);
+        }
         // Keep the original destination handle alive through the rename.
         drop(target);
         result
@@ -1525,11 +1536,24 @@ mod tests {
 
         let sid = current_user_sid(&base).unwrap();
         let protected = format!("D:P(A;;FA;;;{sid})");
+        let target_handle = target
+            .open(READ_CONTROL | WRITE_DAC, FILE_OPEN, 0, FILE_SHARE_ALL)
+            .unwrap();
+        let mut original = Dacl::read(&target_handle).unwrap();
+        original.protected = false;
+        original.apply(&target_handle).unwrap();
+        assert!(!Dacl::read(&target_handle).unwrap().protected);
+        drop(target_handle);
+        let private = Dacl::read(&stage_file).unwrap();
+        assert!(private.protected);
         let RenameMode::PublishReplace(expected_target) = PUBLISH_FILE else {
             unreachable!()
         };
         let result = target.publish(&stage_file, expected_target, || {
             change(target.path(), &protected);
+            let current = Dacl::read(&stage_file).unwrap();
+            assert_eq!(private.protected, current.protected);
+            assert_eq!(private.bytes(), current.bytes());
         });
         discard_stage(&stage_file, staged.path()).unwrap();
         drop(stage_file);
@@ -1578,7 +1602,11 @@ mod tests {
         let staged = root.locate(&sub.join("staged.txt")).unwrap();
         let mut stage_file = staged.create(true).unwrap();
         stage_file.write_all(b"replacement").unwrap();
+        let private = Dacl::read(&stage_file).unwrap();
         let result = target.publish_stage(&stage_file, PUBLISH_FILE);
+        let after = Dacl::read(&stage_file).unwrap();
+        let restored_private =
+            after.protected == private.protected && after.bytes() == private.bytes();
         discard_stage(&stage_file, staged.path()).unwrap();
         drop(stage_file);
         let stage_stat = staged.lstat();
@@ -1598,6 +1626,10 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
 
         assert!(result.is_err());
+        assert!(
+            restored_private,
+            "the failed rename changed the staged DACL"
+        );
         assert!(
             matches!(stage_stat, Err(FsError::NotFound(_))),
             "staged file remains: {stage_stat:?}"

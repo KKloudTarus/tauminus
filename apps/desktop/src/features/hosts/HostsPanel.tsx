@@ -8,6 +8,7 @@
 // branches from the tree state, so a collapse here closes no tab.
 
 import {
+  type ComponentProps,
   type ReactNode,
   useDeferredValue,
   useEffect,
@@ -42,6 +43,7 @@ import { useKeymap } from "@/app/use-keymap.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 import type {
   HostView,
+  LinkView,
   IdentityView,
   ProjectView,
   SnippetView,
@@ -54,6 +56,7 @@ import { type Editing, EditorDialog } from "./HostEditor.tsx";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
 import type { HostNode } from "./host-tree.ts";
 import { HostTree } from "./HostTree.tsx";
+import { HostLinkStatus, useHostLink } from "./HostLinkStatus.tsx";
 import { messageOf } from "./hosts-store.ts";
 import { ImportMenu } from "./ImportMenu.tsx";
 import {
@@ -196,7 +199,7 @@ export function HostsPanel({
     if (shell.newTerminalIn(project).ok) onDone();
   };
 
-  const hostMenuEntries = (host: HostNode): MenuEntry[] => {
+  const hostMenuEntries = (host: HostNode, link?: LinkView): MenuEntry[] => {
     const view = host.saved;
     const openSettings = () =>
       shell.settings.controller.open({
@@ -240,7 +243,21 @@ export function HostsPanel({
             );
         },
       },
-      { label: "Disable host", icon: <Power />, reason: "Available with host management" },
+      {
+        label: link?.kind === "disabled" ? "Enable host" : "Disable host",
+        icon: <Power />,
+        ...(shell.hostLinks && view.protocol === "ssh"
+          ? {
+              run: () => {
+                void shell.hostLinks
+                  ?.disable(view.id, link?.kind !== "disabled")
+                  .catch((error: unknown) =>
+                    store.notify(`Could not change ${view.label}: ${messageOf(error)}`),
+                  );
+              },
+            }
+          : { reason: "Available for saved SSH hosts" }),
+      },
       {
         label: "Delete host…",
         icon: <Trash />,
@@ -248,7 +265,12 @@ export function HostsPanel({
         reason: "Available with the delete host dialog",
       },
       "sep",
-      { label: "Connect", run: () => onConnect(view) },
+      {
+        label: "Connect",
+        ...(link?.kind === "disabled"
+          ? { reason: "This host is disabled" }
+          : { run: () => onConnect(view) }),
+      },
     );
     if (onFiles && view.protocol !== "telnet") {
       entries.push({ label: "Files", run: () => onFiles(view) });
@@ -291,7 +313,6 @@ export function HostsPanel({
 
   // O(H log H), once per Enter.
   const bestMatch = (text: string) => searchHosts(saved, text, store.groupName)[0]?.host;
-  const empty = state.status === "ready" && saved.length === 0 && state.view.groups.length === 0;
 
   return (
     <aside
@@ -419,7 +440,18 @@ export function HostsPanel({
         onNewTerminal={newTerminal}
         onRevealStart={() => setQuery("")}
         onRevealMissed={() => store.notify(NO_TAB_ROW)}
-        renderHostMenu={(host, props) => <Menu {...props} items={hostMenuEntries(host)} />}
+        renderHostMenu={(host, props) => (
+          <HostMenu shell={shell} host={host} items={hostMenuEntries} menu={props} />
+        )}
+        renderHostStatus={(host, descriptionId) =>
+          shell.hostLinks && host.saved?.protocol === "ssh" ? (
+            <HostLinkStatus
+              client={shell.hostLinks}
+              id={host.saved.id}
+              descriptionId={descriptionId}
+            />
+          ) : undefined
+        }
         renderProjectMenu={(project, host, props) => (
           <ProjectRowMenu
             key={project.id}
@@ -478,11 +510,6 @@ export function HostsPanel({
             : undefined
         }
       />
-      {empty && !query.trim() && (
-        <div className="px-1.5 pb-2">
-          <FirstRun shell={shell} onAdd={() => setEditing({ kind: "host", host: undefined })} />
-        </div>
-      )}
       <div className="flex shrink-0 items-center gap-0.5 border-t border-line p-1.5">
         {footer}
         <span className="flex-1" />
@@ -550,39 +577,20 @@ export function HostsPanel({
   );
 }
 
-function FirstRun({ shell, onAdd }: { shell: AppShell; onAdd: () => void }) {
-  const store = shell.hosts;
-  const { configAliases } = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const [error, setError] = useState<string | undefined>();
-  return (
-    <div className="m-1 rounded-xl border border-dashed border-line-strong p-4">
-      <p className="mb-1 font-semibold">No saved hosts yet.</p>
-      <p className="mb-3 text-xs text-muted">Save a host once, then connect with one click.</p>
-      {configAliases > 0 && (
-        <Button
-          variant="primary"
-          className="mb-2 w-full"
-          onClick={() => {
-            store.importConfig().catch((e: unknown) => setError(String(e)));
-          }}
-        >
-          Import {configAliases} {configAliases === 1 ? "host" : "hosts"} from ~/.ssh/config
-        </Button>
-      )}
-      {configAliases > 0 && (
-        <p className="mb-3 text-xs text-faint">
-          Each host is read with ssh -G, as ssh itself would: Match exec lines in your config run
-          too.
-        </p>
-      )}
-      <Button className="w-full" onClick={onAdd}>
-        Add a host
-      </Button>
-      {error && (
-        <p role="alert" className="mt-2 text-error">
-          {error}
-        </p>
-      )}
-    </div>
+function HostMenu({
+  shell,
+  host,
+  items,
+  menu,
+}: {
+  shell: AppShell;
+  host: HostNode;
+  items: (host: HostNode, link?: LinkView) => MenuEntry[];
+  menu: Omit<ComponentProps<typeof Menu>, "items">;
+}) {
+  const link = useHostLink(
+    shell.hostLinks,
+    host.saved?.protocol === "ssh" ? host.saved.id : undefined,
   );
+  return <Menu {...menu} items={items(host, link)} />;
 }

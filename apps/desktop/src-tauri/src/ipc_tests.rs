@@ -11,11 +11,11 @@ use serde_json::{Value, json};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
 use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop_assets};
 use tauri::webview::InvokeRequest;
-use tauri::{App, WebviewWindowBuilder};
+use tauri::{App, Manager as _, WebviewWindow, WebviewWindowBuilder};
 
 use crate::{Paths, install, specta_builder};
 
-struct Scratch(std::path::PathBuf);
+pub(crate) struct Scratch(std::path::PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -23,7 +23,7 @@ impl Drop for Scratch {
     }
 }
 
-fn app(name: &str) -> (App<tauri::test::MockRuntime>, Scratch) {
+pub(crate) fn app(name: &str) -> (App<tauri::test::MockRuntime>, Scratch) {
     app_with_config(name, |_| {})
 }
 
@@ -86,15 +86,27 @@ fn consent(app: &App<tauri::test::MockRuntime>) -> Arc<TestConsent> {
     Arc::clone(&*tauri::Manager::state::<Arc<TestConsent>>(app))
 }
 
-fn call(app: &App<tauri::test::MockRuntime>, cmd: &str, args: Value) -> Result<Value, Value> {
+pub(crate) fn call(
+    app: &App<tauri::test::MockRuntime>,
+    cmd: &str,
+    args: Value,
+) -> Result<Value, Value> {
     let webview = match tauri::Manager::get_webview_window(app, "main") {
         Some(webview) => webview,
         None => WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
             .build()
             .unwrap(),
     };
+    call_from(&webview, cmd, args)
+}
+
+fn call_from(
+    webview: &WebviewWindow<tauri::test::MockRuntime>,
+    cmd: &str,
+    args: Value,
+) -> Result<Value, Value> {
     get_ipc_response(
-        &webview,
+        webview,
         InvokeRequest {
             cmd: cmd.into(),
             callback: CallbackFn(0),
@@ -113,6 +125,103 @@ fn call(app: &App<tauri::test::MockRuntime>, cmd: &str, args: Value) -> Result<V
         },
     )
     .map(|body| body.deserialize::<Value>().unwrap())
+}
+
+#[test]
+fn pending_saved_host_commands_share_admission_and_settle_without_a_prompt() {
+    use crate::host_opens::PendingOpens;
+    use std::time::{Duration, Instant};
+
+    let (app, _dir) = app("pending-host-open");
+    let inserted = call(
+        &app,
+        "host_save",
+        json!({"host": {"label": "db", "address": "db.invalid"}}),
+    )
+    .unwrap();
+    let id = inserted["hosts"][0]["id"].as_str().unwrap();
+    let host = tauminus_domain::HostId::parse(id).unwrap();
+    let connections = app.state::<Arc<tauminus_app::Connections>>();
+    let webview = app.get_webview_window("main").unwrap();
+    let mut full = tauri::async_runtime::block_on(async {
+        let mut permits = Vec::new();
+        for _ in 0..6 {
+            permits.push(connections.reserve_dial(&host).await.unwrap());
+        }
+        permits
+    });
+    let opens = app.state::<PendingOpens>();
+    let begin = |kind| {
+        let id = call(&app, "host_open_begin", json!({"hostId": id, "kind": kind})).unwrap();
+        serde_json::from_value::<u32>(id).unwrap()
+    };
+    let shell_args = |attempt| {
+        json!({
+            "id": id, "attempt": attempt, "size": {"cols": 80, "rows": 24},
+            "onOutput": "__CHANNEL__:1", "onExit": "__CHANNEL__:2", "onPrompt": "__CHANNEL__:3"
+        })
+    };
+    let wait_for_claim = |ticket| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !opens.is_claimed(ticket) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        opens.is_claimed(ticket)
+    };
+    let before_invoke = begin("shell");
+    assert_eq!(
+        call(&app, "host_open_cancel", json!({"attempt": before_invoke})),
+        Ok(json!(true))
+    );
+    let cancelled = call(&app, "host_connect", shell_args(before_invoke)).unwrap_err();
+    assert_eq!(cancelled["code"], "cancelled");
+
+    let seventh = begin("shell");
+    let result = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| call_from(&webview, "host_connect", shell_args(seventh)));
+        let claimed = wait_for_claim(seventh);
+        let cancelled = call(&app, "host_open_cancel", json!({"attempt": seventh}));
+        if !claimed || cancelled != Ok(json!(true)) {
+            opens.cancel_all();
+        }
+        assert!(claimed, "shell must be waiting in the backend");
+        assert_eq!(cancelled, Ok(json!(true)));
+        waiter.join().unwrap()
+    })
+    .unwrap_err();
+    assert_eq!(result["code"], "cancelled");
+
+    let next = begin("tmux");
+    let result = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            call_from(
+                &webview,
+                "tmux_open",
+                json!({
+                    "id": id, "attempt": next, "size": {"cols": 80, "rows": 24},
+                    "onTopology": "__CHANNEL__:4", "onPrompt": "__CHANNEL__:5"
+                }),
+            )
+        });
+        let claimed = wait_for_claim(next);
+        let removed = call(&app, "host_delete", json!({"id": id}));
+        drop(full.pop());
+        assert!(claimed, "tmux must be waiting in the same backend queue");
+        assert!(removed.is_ok());
+        waiter.join().unwrap()
+    })
+    .unwrap_err();
+    assert!(
+        matches!(
+            result["code"].as_str(),
+            Some("not_allowed" | "invalid_argument")
+        ),
+        "deletion rejects the old admission or the lookup before it: {result}"
+    );
+    assert_eq!(
+        call(&app, "host_open_cancel", json!({"attempt": next})),
+        Ok(json!(false))
+    );
 }
 
 #[test]
@@ -143,6 +252,15 @@ fn hosts_commands_run_against_the_managed_state() {
 
     let imported = call(&app, "hosts_import_ssh_config", json!({})).unwrap();
     assert_eq!(imported["added"], 0);
+    assert!(
+        call(
+            &app,
+            "link_disable",
+            json!({"id": host_id, "disabled": true})
+        )
+        .is_ok()
+    );
+    assert!(call(&app, "link_wake", json!({})).is_ok());
     let after = call(&app, "host_delete", json!({"id": host_id})).unwrap();
     assert_eq!(after["hosts"], json!([]));
     assert!(call(&app, "group_delete", json!({"id": group_id})).is_ok());
@@ -1122,6 +1240,23 @@ fn settings_commands_run_against_the_managed_state() {
     );
 }
 
+/// Recent projects reach `state.db` through the managed state, newest
+/// first; an id the store would not take is refused before it is written.
+#[test]
+fn recent_projects_round_trip_through_state_db() {
+    let (app, _dir) = app("recents");
+    assert_eq!(call(&app, "recent_projects", json!({})).unwrap(), json!([]));
+    for project in ["api", "web", "api", "home"] {
+        call(&app, "recent_project_note", json!({"project": project})).unwrap();
+    }
+    assert_eq!(
+        call(&app, "recent_projects", json!({})).unwrap(),
+        json!(["api", "web"])
+    );
+    let refused = call(&app, "recent_project_note", json!({"project": "../etc"})).unwrap_err();
+    assert_eq!(refused["code"], "invalid_argument");
+}
+
 /// First launch in an empty config directory, through the real composition
 /// root and the real adapters. Nothing is faked: `state.db` is a SQLite file,
 /// the other two are the JSON stores' files. ADR 0042 keeps the ADR 0005
@@ -1226,22 +1361,24 @@ fn ssh_project_folder_is_resolved_from_the_selected_saved_host() {
     .unwrap();
     let app = projects_with(&dir.0, None);
     let projects = tauri::Manager::state::<crate::projects::ProjectsState>(&app);
-    let login = |host: &str| tauminus_app::Login {
-        host: HostId::parse(host).unwrap(),
-        target: SshTarget::new(
-            Endpoint::new(
-                UserName::parse("ops").unwrap(),
-                HostName::parse("host.test").unwrap(),
-                22,
+    let login = |host: &str| {
+        tauminus_app::Login::new(
+            HostId::parse(host).unwrap(),
+            SshTarget::new(
+                Endpoint::new(
+                    UserName::parse("ops").unwrap(),
+                    HostName::parse("host.test").unwrap(),
+                    22,
+                )
+                .unwrap(),
+                vec![],
+                Route::Direct,
+                AuthOptions::default(),
             )
             .unwrap(),
-            vec![],
-            Route::Direct,
-            AuthOptions::default(),
+            None,
+            Arc::default(),
         )
-        .unwrap(),
-        identity: None,
-        credentials: Arc::default(),
     };
     let web = login("web");
     let in_project = |saved, id| crate::ssh::login_in_project(&projects, saved, id);
@@ -2014,6 +2151,96 @@ fn a_project_finds_a_live_connection_without_the_vault() {
             key.identity.unwrap().to_string(),
             identity.as_str().unwrap()
         );
+    });
+}
+
+#[test]
+fn a_project_fallback_login_is_invalidated_by_a_new_sync_review() {
+    use tauminus_app::ports::{
+        Answer, BoxFuture, ConnectError, Credentials, Prompt, Prompter, ScriptOutcome,
+        SshConnection, SshConnector, SyncData,
+    };
+    use tauminus_app::{BookLogins, Connections, LoginSource};
+    use tauminus_domain::{HostId, SshTarget};
+
+    struct NoDial;
+
+    impl Prompter for NoDial {
+        fn ask(&self, _: Prompt) -> BoxFuture<'_, Answer> {
+            panic!("review must stop the login before prompting")
+        }
+    }
+
+    impl SshConnector for NoDial {
+        fn connection<'a>(
+            &'a self,
+            _: &'a SshTarget,
+            _: Arc<dyn Prompter>,
+            _: Arc<Credentials>,
+            _: bool,
+        ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
+            Box::pin(async { Err(ConnectError::Cancelled) })
+        }
+
+        fn run_script<'a>(
+            &'a self,
+            _: &'a SshTarget,
+            _: Arc<dyn Prompter>,
+            _: Arc<Credentials>,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<ScriptOutcome, ConnectError>> {
+            panic!("review must stop the login before running a script")
+        }
+    }
+
+    let (app, dir) = app("gated-fallback-review");
+    call(
+        &app,
+        "host_save",
+        json!({"host": {"label": "db", "address": "db.internal"}}),
+    )
+    .unwrap();
+    let listed = call(&app, "hosts_list", json!({})).unwrap();
+    let host = HostId::parse(listed["hosts"][0]["id"].as_str().unwrap()).unwrap();
+    let hosts = app.state::<crate::hosts::Hosts>();
+    let book = match &*hosts {
+        crate::hosts::Hosts::Ready(book) => Arc::clone(book),
+        crate::hosts::Hosts::Unavailable(why) => panic!("{why}"),
+    };
+    let vault = Arc::clone(&app.state::<Arc<tauminus_app::vault::Vault>>());
+    tauri::async_runtime::block_on(async {
+        let trust = Arc::new(
+            tauminus_app::trust::Trust::open(Arc::new(tauminus_store::JsonTrustStore::new(
+                dir.0.join("fallback-review.json"),
+            )))
+            .await
+            .unwrap(),
+        );
+        let gated = crate::projects::GatedLogins {
+            logins: BookLogins {
+                book: Arc::clone(&book),
+                vault: Arc::clone(&vault),
+                local_user: Some(tauminus_domain::UserName::parse("me").unwrap()),
+            },
+            gate: crate::sync::Gate::new(Ok(Arc::clone(&trust)), None, vault),
+        };
+        let login = gated.login(&host).await.unwrap();
+        let before = SyncData::default();
+        let after = SyncData {
+            hosts: book.snapshot().await,
+            ..SyncData::default()
+        };
+        let prints = tauminus_app::trust::Prints::new();
+        trust
+            .note((&before, &prints), (&after, &prints))
+            .await
+            .unwrap();
+        assert!(matches!(
+            Connections::new(Arc::new(NoDial))
+                .acquire(&login, Arc::new(NoDial))
+                .await,
+            Err(ConnectError::LoginChanged)
+        ));
     });
 }
 

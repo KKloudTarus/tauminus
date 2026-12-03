@@ -558,7 +558,11 @@ fn stream_bytes(channel: &Channel<OutputChunk>, bytes: &[u8]) -> Result<(), Comm
     reason = "used directly as a `Result::map_err` callback"
 )]
 fn fs_error(error: ProjectFilesError) -> CommandError {
-    let code = match &error {
+    CommandError::new(fs_error_code(&error), error.to_string())
+}
+
+fn fs_error_code(error: &ProjectFilesError) -> ErrorCode {
+    match error {
         ProjectFilesError::EscapesRoot
         | ProjectFilesError::InvalidPath(_)
         | ProjectFilesError::InvalidName(_)
@@ -568,6 +572,7 @@ fn fs_error(error: ProjectFilesError) -> CommandError {
             ErrorCode::LimitReached
         }
         ProjectFilesError::PrivateKey | ProjectFilesError::BinaryFile => ErrorCode::NotAllowed,
+        ProjectFilesError::CleanupFailed { primary, .. } => fs_error_code(primary),
         ProjectFilesError::Fs(fs) => match fs {
             FsError::NotFound(_) => ErrorCode::NotFound,
             FsError::PermissionDenied(_) => ErrorCode::NotAllowed,
@@ -580,6 +585,5 @@ fn fs_error(error: ProjectFilesError) -> CommandError {
             FsError::Disconnected(_) => ErrorCode::ConnectFailed,
             FsError::CrossDevice | FsError::Io(_) => ErrorCode::Internal,
         },
-    };
-    CommandError::new(code, error.to_string())
+    }
 }

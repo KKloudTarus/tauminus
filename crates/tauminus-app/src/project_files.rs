@@ -26,8 +26,8 @@ use thiserror::Error;
 use zeroize::Zeroize as _;
 
 use crate::ports::{
-    EntryKind, FileCodec, FsError, FsStat, HostFs, ProjectFs, ProjectReadHandle, PublishTarget,
-    RemoteEntry,
+    EntryKind, FileCodec, FsError, FsStat, HostFs, ProjectFs, ProjectReadHandle, ProjectStage,
+    PublishTarget, RemoteEntry,
 };
 
 /// Identifies the project root and host that confines a file operation.
@@ -59,6 +59,13 @@ pub enum ProjectFilesError {
     IsADirectory,
     #[error(transparent)]
     Fs(FsError),
+    #[error("{primary}; staged file may remain at {staged_path}: {cleanup}")]
+    CleanupFailed {
+        #[source]
+        primary: Box<Self>,
+        staged_path: String,
+        cleanup: FsError,
+    },
 }
 
 impl From<FsError> for ProjectFilesError {
@@ -473,11 +480,9 @@ impl ProjectFiles {
         let staged_path = join_child(&target.parent, &staged_name);
 
         let stage = fs.write_staged(&staged_path, &encoded, mode).await?;
-        let staged_mode = stage.stat().entry.mode;
         if let Some(stat) = &existing {
-            if let Err(error) = ensure_editable_target(fs.as_ref(), &target, &original).await {
-                let _ = stage.discard().await;
-                return Err(error);
+            if let Err(primary) = ensure_editable_target(fs.as_ref(), &target, &original).await {
+                return Err(discard_after_error(stage, staged_path, primary).await);
             }
             stage
                 .publish_replace(&target.full_path, publish_target(stat))
@@ -497,7 +502,9 @@ impl ProjectFiles {
                 kind: EntryKind::File,
                 size: bytes_written,
                 modified: None,
-                mode: staged_mode,
+                mode: mode
+                    .filter(|_| fs.family() != OsFamily::Windows)
+                    .map(|mode| mode & 0o777),
                 uid: None,
                 gid: None,
                 owner: None,
@@ -675,6 +682,7 @@ impl ProjectFiles {
             Ok(stat) => stat.entry,
             Err(_) => RemoteEntry {
                 name: target.file_name,
+                mode: (fs.family() != OsFamily::Windows).then_some(mode & 0o777),
                 ..staged_entry
             },
         };
@@ -697,6 +705,21 @@ enum OpenContent {
     Metadata(MetadataReason),
     Range,
     Editable(Vec<u8>),
+}
+
+async fn discard_after_error(
+    stage: Box<dyn ProjectStage>,
+    staged_path: String,
+    primary: ProjectFilesError,
+) -> ProjectFilesError {
+    match stage.discard().await {
+        Ok(()) => primary,
+        Err(cleanup) => ProjectFilesError::CleanupFailed {
+            primary: Box::new(primary),
+            staged_path,
+            cleanup,
+        },
+    }
 }
 
 async fn ensure_editable_target(

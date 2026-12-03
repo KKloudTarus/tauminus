@@ -12,6 +12,7 @@ use tauminus_app::project_files::contract::run_project_fs_contract;
 use tauminus_app::project_files::{ProjectFiles, ProjectFilesError, ProjectScope, WriteOptions};
 use tauminus_domain::project_files::FileEncoding;
 use tauminus_domain::{HostPath, HostRef};
+use tokio::sync::Notify;
 
 use super::*;
 use crate::sftp::POSIX_RENAME;
@@ -75,9 +76,10 @@ async fn copy_refuses_permissions_tightened_during_staging() {
     let mut peer = Peer::new(true, false);
     peer.original();
     peer.files
-        .insert("/project/source".into(), Node::new(0o100_644));
+        .insert("/project/source".into(), Node::new(0o100_600));
     peer.files.get_mut("/project/source").unwrap().data = b"source bytes".to_vec();
     peer.tighten_on_write = Some("/project/original");
+    let mode_changes = Arc::clone(&peer.mode_changes);
     let fs = Arc::new(connect(peer).await);
     let project = ProjectFiles::new(Arc::new(Files(Arc::clone(&fs))), Arc::new(Utf8));
 
@@ -94,6 +96,7 @@ async fn copy_refuses_permissions_tightened_during_staging() {
         Some(0o600)
     );
     assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+    assert!(mode_changes.lock().unwrap().is_empty());
     assert!(
         fs.list("/project")
             .await
@@ -225,7 +228,8 @@ async fn staged_identity_change_refuses_publication_of_write_or_copy() {
                     }
                 )
                 .await,
-            Err(FsError::CannotReplace { .. })
+            Err(FsError::CannotReplace { reason, .. })
+                if reason.contains(&format!("staged file may remain at {staged}"))
         ));
         assert_eq!(read_file(&fs, target).await, b"original bytes");
         assert_eq!(read_file(&fs, staged).await, b"foreign file");
@@ -264,22 +268,382 @@ async fn staged_writes_and_copies_sync_on_the_open_handle_when_advertised() {
     let syncs = Arc::clone(&peer.syncs);
     let fs = connect(peer).await;
     let source = "/project/source";
-    let staged = fs.write_staged(source, b"contents", None).await.unwrap();
-    assert_eq!(staged.stat().entry.mode, Some(0o600));
-    assert_eq!(syncs.load(Ordering::Relaxed), 1);
-    let stat = fs
-        .copy_to_staged(source, "/project/copy", Some(0o7640))
+    let staged = fs
+        .write_staged("/project/staged", b"contents", Some(0o640))
         .await
         .unwrap();
-    assert_eq!(stat.stat().entry.mode, Some(0o640));
+    assert_eq!(staged.stat().entry.mode, Some(0o600));
+    assert_eq!(syncs.load(Ordering::Relaxed), 1);
+    staged.publish_no_replace(source).await.unwrap();
+    assert_eq!(fs.lstat(source).await.unwrap().entry.mode, Some(0o640));
+    let stage = fs
+        .copy_to_staged(source, "/project/staged", Some(0o7640))
+        .await
+        .unwrap();
+    assert_eq!(stage.stat().entry.mode, Some(0o600));
+    assert_eq!(
+        fs.lstat("/project/staged").await.unwrap().entry.mode,
+        Some(0o600)
+    );
     assert_eq!(syncs.load(Ordering::Relaxed), 2);
+    stage.publish_no_replace("/project/copy").await.unwrap();
+    assert_eq!(
+        fs.lstat("/project/copy").await.unwrap().entry.mode,
+        Some(0o640)
+    );
+}
+
+#[tokio::test]
+async fn cleanup_uses_a_token_when_fstat_is_rejected_after_write_or_copy() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    peer.failure = Some(PeerFailure::StageFstatPermanent);
+    let fs = connect(peer).await;
+    let stage = "/project/staged";
+    let original = "/project/original";
+
+    assert!(matches!(
+        fs.write_staged(stage, b"bytes", Some(0o644)).await,
+        Err(FsError::PermissionDenied(_))
+    ));
+    assert!(matches!(fs.lstat(stage).await, Err(FsError::NotFound(_))));
+    assert!(matches!(
+        fs.copy_to_staged(original, stage, Some(0o644)).await,
+        Err(FsError::PermissionDenied(_))
+    ));
+    assert!(matches!(fs.lstat(stage).await, Err(FsError::NotFound(_))));
+    assert_eq!(read_file(&fs, original).await, b"original bytes");
+}
+
+#[tokio::test]
+async fn cleanup_reports_unverified_stage_and_preserves_foreign_file() {
+    let mut peer = Peer::new(true, false);
+    peer.failure = Some(PeerFailure::StageFstatWithReplacement);
+    let fs = connect(peer).await;
+    let stage = "/project/staged";
+    let Err(error) = fs.write_staged(stage, b"bytes", None).await else {
+        panic!("expected FSTAT to fail");
+    };
+
+    assert!(matches!(error, FsError::PermissionDenied(_)));
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("staged file may remain at {stage}")),
+        "{error}"
+    );
+    assert_eq!(read_file(&fs, stage).await, b"other");
+    assert_eq!(fs.lstat(stage).await.unwrap().entry.mode, Some(0o600));
+}
+
+#[tokio::test]
+async fn cleanup_token_stays_on_the_open_file_when_the_path_is_replaced() {
+    let stage = "/project/staged";
+    let mut peer = Peer::new(true, false);
+    peer.failure = Some(PeerFailure::StageFstatWithMatchingReplacement);
+    let remove_calls = Arc::clone(&peer.remove_calls);
+    let fs = connect(peer).await;
+    let Err(error) = fs.write_staged(stage, b"bytes", None).await else {
+        panic!("expected FSTAT to fail");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("staged file may remain at {stage}")),
+        "{error}"
+    );
+    let stat = fs.lstat(stage).await.unwrap();
+    assert_eq!(stat.entry.mode, Some(0o600));
+    assert_eq!(stat.entry.uid, Some(1000));
+    assert_eq!(stat.entry.gid, Some(1001));
+    assert_eq!(stat.entry.modified, Some(12));
+    assert_eq!(read_file(&fs, stage).await, b"bytes");
+    assert_eq!(
+        fs.lstat("/project/retired-stage").await.unwrap().known_size,
+        Some(5 + 32)
+    );
+    assert_eq!(remove_calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn cleanup_reports_the_stage_when_lstat_remove_or_the_write_fails() {
+    let staged = "/project/staged";
+    for failure in [
+        PeerFailure::StageLstat,
+        PeerFailure::StageRemove,
+        PeerFailure::StageTokenWrite,
+        PeerFailure::PartialWrite,
+    ] {
+        let mut peer = Peer::new(true, false);
+        let partial = failure == PeerFailure::PartialWrite;
+        let token_written = matches!(failure, PeerFailure::StageLstat | PeerFailure::StageRemove);
+        peer.failure = Some(failure);
+        let fs = connect(peer).await;
+        let total = if partial {
+            fs.0.write_len as usize + 1
+        } else {
+            5
+        };
+        let data = vec![b'a'; total];
+        let Err(error) = fs.write_staged(staged, &data, None).await else {
+            panic!("expected staging to fail");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("staged file may remain at {staged}")),
+            "{error}"
+        );
+        // STAT is available even when LSTAT is denied.
+        let stat = fs.stat(staged).await.unwrap();
+        assert_eq!(stat.entry.mode, Some(0o600));
+        assert_eq!(
+            stat.known_size,
+            Some(if partial {
+                u64::from(fs.0.write_len)
+            } else {
+                total as u64 + if token_written { 32 } else { 0 }
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn cleanup_preserves_a_replacement_after_permission_rollback() {
+    let mut peer = Peer::new(true, false);
+    peer.failure = Some(PeerFailure::RenameRollbackWithReplacement);
+    let remove_calls = Arc::clone(&peer.remove_calls);
+    let fs = connect(peer).await;
+    let staged = "/project/staged";
+    let stage = fs
+        .write_staged(staged, b"staged", Some(0o644))
+        .await
+        .unwrap();
+    let error = stage
+        .publish_no_replace("/project/new")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!("staged file may remain at {staged}")),
+        "{error}"
+    );
+    assert_eq!(remove_calls.load(Ordering::Relaxed), 0);
+    let stat = fs.lstat(staged).await.unwrap();
+    assert_eq!(stat.entry.mode, Some(0o600));
+    assert_eq!(stat.entry.uid, Some(2000));
+    assert_eq!(read_file(&fs, staged).await, b"foreign");
+}
+
+#[tokio::test]
+async fn failed_rename_reports_failed_rollback_and_remove() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    peer.failure = Some(PeerFailure::RenameRollbackRemove);
+    let fs = connect(peer).await;
+    let staged = "/project/staged";
+    let stage = fs
+        .write_staged(staged, b"staged", Some(0o644))
+        .await
+        .unwrap();
+    let error = stage
+        .publish_replace(
+            "/project/original",
+            PublishTarget {
+                kind: EntryKind::File,
+                mode: Some(0o644),
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(staged)
+            && error.contains("rollback")
+            && error.contains("permissions may remain widened"),
+        "{error}"
+    );
+    assert_eq!(fs.lstat(staged).await.unwrap().entry.mode, Some(0o644));
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+}
+
+#[tokio::test]
+async fn failed_rename_reports_failed_rollback_when_remove_succeeds() {
+    let mut peer = Peer::new(true, false);
+    peer.failure = Some(PeerFailure::RenameRollback);
+    let fs = connect(peer).await;
+    let staged = "/project/staged";
+    let stage = fs
+        .write_staged(staged, b"staged", Some(0o644))
+        .await
+        .unwrap();
+    let error = stage
+        .publish_no_replace("/project/new")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("rollback") && error.contains(staged),
+        "{error}"
+    );
+    assert!(matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn failed_rename_leaves_a_replacement_at_the_staged_path_untouched() {
+    for replace in [false, true] {
+        let mut peer = Peer::new(true, false);
+        if replace {
+            peer.original();
+        }
+        peer.failure = Some(PeerFailure::RenameWithReplacement);
+        let mode_changes = Arc::clone(&peer.mode_changes);
+        let fs = connect(peer).await;
+        let staged = "/project/staged";
+        let target = "/project/original";
+        let stage = fs
+            .write_staged(staged, b"staged", Some(0o644))
+            .await
+            .unwrap();
+        let result = if replace {
+            stage
+                .publish_replace(
+                    target,
+                    PublishTarget {
+                        kind: EntryKind::File,
+                        mode: Some(0o644),
+                    },
+                )
+                .await
+        } else {
+            stage.publish_no_replace(target).await
+        };
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("staged file may remain at {staged}")),
+            "{error}"
+        );
+        assert_eq!(*mode_changes.lock().unwrap(), [0o644]);
+        let stat = fs.lstat(staged).await.unwrap();
+        assert_eq!(stat.entry.mode, Some(0o644));
+        assert_eq!(stat.entry.uid, Some(2000));
+        assert_eq!(read_file(&fs, staged).await, b"staged");
+    }
+}
+
+#[tokio::test]
+async fn cleanup_does_not_remove_when_the_server_ignores_rollback() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    peer.failure = Some(PeerFailure::RenameIgnoredRollback);
+    let remove_calls = Arc::clone(&peer.remove_calls);
+    let fs = connect(peer).await;
+    let staged = "/project/staged";
+    let stage = fs
+        .write_staged(staged, b"staged", Some(0o644))
+        .await
+        .unwrap();
+    let error = stage
+        .publish_replace(
+            "/project/original",
+            PublishTarget {
+                kind: EntryKind::File,
+                mode: Some(0o644),
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(staged) && error.contains("permissions may remain widened"),
+        "{error}"
+    );
+    assert_eq!(fs.lstat(staged).await.unwrap().entry.mode, Some(0o644));
+    assert_eq!(remove_calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_publish_reverts_the_mode_and_cleans_up_the_stage() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    let applied = Arc::new(Notify::new());
+    let release_ack = Arc::new(Notify::new());
+    peer.pause_setstat = Some((Arc::clone(&applied), Arc::clone(&release_ack)));
+    let removed = Arc::clone(&peer.removed);
+    let mode_changes = Arc::clone(&peer.mode_changes);
+    let fs = connect(peer).await;
+    let staged = "/project/staged";
+    let stage = fs
+        .write_staged(staged, b"staged", Some(0o644))
+        .await
+        .unwrap();
+    let mut publish = stage.publish_replace(
+        "/project/original",
+        PublishTarget {
+            kind: EntryKind::File,
+            mode: Some(0o644),
+        },
+    );
+    tokio::select! {
+        () = applied.notified() => {}
+        result = &mut publish => panic!("publish completed before SETSTAT was acknowledged: {result:?}"),
+    }
+    drop(publish);
+    release_ack.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(1), removed.notified())
+        .await
+        .unwrap();
+    assert_eq!(*mode_changes.lock().unwrap(), [0o644, 0o600]);
+    assert!(matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))));
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+}
+
+#[tokio::test]
+async fn failed_publish_restores_private_permissions_before_cleanup() {
+    for replace in [false, true] {
+        let mut peer = Peer::new(true, false);
+        if replace {
+            peer.original();
+        }
+        peer.failure = Some(PeerFailure::Rename);
+        let mode_changes = Arc::clone(&peer.mode_changes);
+        let fs = connect(peer).await;
+        let staged = "/project/staged";
+        let target = "/project/original";
+        let stage = fs
+            .write_staged(staged, b"staged", Some(0o644))
+            .await
+            .unwrap();
+        let result = if replace {
+            stage
+                .publish_replace(
+                    target,
+                    PublishTarget {
+                        kind: EntryKind::File,
+                        mode: Some(0o644),
+                    },
+                )
+                .await
+        } else {
+            stage.publish_no_replace(target).await
+        };
+        assert!(
+            matches!(result, Err(FsError::PermissionDenied(_))),
+            "{result:?}"
+        );
+        assert_eq!(*mode_changes.lock().unwrap(), [0o644, 0o600]);
+        assert!(matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))));
+        if replace {
+            assert_eq!(read_file(&fs, target).await, b"original bytes");
+        }
+    }
 }
 
 #[tokio::test]
 async fn failed_write_and_copy_close_and_remove_staged_files() {
     let mut peer = Peer::new(true, true);
     peer.original();
-    peer.fail_write = true;
+    peer.failure = Some(PeerFailure::Write);
     let fs = connect(peer).await;
     let stage = "/project/staged";
     assert!(fs.write_staged(stage, b"bytes", None).await.is_err());
@@ -331,6 +695,124 @@ async fn listing_keeps_numeric_ids_and_names_and_maps_sftp_statuses() {
         fs.list("/restricted").await,
         Err(FsError::PermissionDenied(_))
     ));
+}
+
+#[tokio::test]
+async fn listing_counts_invalid_utf8_names_toward_entry_limit() {
+    let fs = connect_listing_peer(3, "", true, 0, false).await;
+    assert_eq!(fs.list("/project").await.unwrap(), [] as [RemoteEntry; 0]);
+
+    let fs = connect_listing_peer(100_001, "", true, 0, false).await;
+    assert!(matches!(
+        fs.list("/project").await,
+        Err(FsError::TooManyEntries(100_000))
+    ));
+}
+
+#[tokio::test]
+async fn listing_counts_invalid_utf8_names_toward_byte_limit() {
+    // Each name has a one-byte invalid marker and five digits before the padding.
+    let padding = "a".repeat(1018);
+    let fs = connect_listing_peer(32 * 1024, &padding, true, 0, false).await;
+    assert_eq!(fs.list("/project").await.unwrap(), [] as [RemoteEntry; 0]);
+    let fs = connect_listing_peer(32 * 1024, &padding, true, 0, true).await;
+    assert!(matches!(
+        fs.list("/project").await,
+        Err(FsError::TooManyEntries(100_000))
+    ));
+}
+
+#[tokio::test]
+async fn listing_exempts_only_one_dot_and_dotdot_at_entry_limit() {
+    let fs = connect_listing_peer(100_000, "", false, 1, false).await;
+    assert_eq!(fs.list("/project").await.unwrap().len(), 100_000);
+
+    let fs = connect_listing_peer(100_000, "", false, 2, false).await;
+    assert!(matches!(
+        fs.list("/project").await,
+        Err(FsError::TooManyEntries(100_000))
+    ));
+}
+
+async fn connect_listing_peer(
+    count: usize,
+    padding: &str,
+    invalid_utf8: bool,
+    dots: usize,
+    extra_last_byte: bool,
+) -> SftpProjectFs {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let padding = padding.to_owned();
+    let (client, mut server) = tokio::io::duplex(128 * 1024);
+    tokio::spawn(async move {
+        let mut index = 0;
+        let mut dots = dots;
+        while let Ok(len) = server.read_u32().await {
+            let mut request = vec![0; len as usize];
+            server.read_exact(&mut request).await.unwrap();
+            let request = Packet::try_from(&mut bytes::Bytes::from(request)).unwrap();
+            let mut invalid_names = false;
+            let reply = match request {
+                Packet::Init(_) => Packet::Version(Version::new()),
+                Packet::OpenDir(request) => Packet::Handle(Handle {
+                    id: request.id,
+                    handle: "listing".into(),
+                }),
+                Packet::ReadDir(request) if dots > 0 => {
+                    dots -= 1;
+                    Packet::Name(Name {
+                        id: request.id,
+                        files: if dots == 0 {
+                            vec![File::dummy("."), File::dummy("..")]
+                        } else {
+                            vec![File::dummy(".")]
+                        },
+                    })
+                }
+                Packet::ReadDir(request) if index < count => {
+                    let end = (index + 128).min(count);
+                    invalid_names = invalid_utf8;
+                    let marker = if invalid_names { "~" } else { "" };
+                    let files = (index..end)
+                        .map(|i| File {
+                            filename: format!(
+                                "{marker}{i:05}{padding}{}",
+                                if extra_last_byte && i + 1 == count {
+                                    "a"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            longname: String::new(),
+                            attrs: Node::new(0o100_600).stat(request.id).attrs,
+                        })
+                        .collect();
+                    index = end;
+                    Packet::Name(Name {
+                        id: request.id,
+                        files,
+                    })
+                }
+                Packet::ReadDir(request) => Packet::error(request.id, StatusCode::Eof),
+                Packet::Close(request) => Packet::Status(ok(request.id)),
+                other => panic!("unexpected listing request: {other:?}"),
+            };
+            let mut wire = bytes::Bytes::try_from(reply).unwrap().to_vec();
+            if invalid_names {
+                // Skip the header, request ID and count. The marker occurs only in filenames.
+                for byte in &mut wire[13..] {
+                    if *byte == b'~' {
+                        *byte = 0xff;
+                    }
+                }
+            }
+            if server.write_all(&wire).await.is_err() {
+                break;
+            }
+        }
+    });
+    SftpProjectFs::new(Sftp::from_stream(client, None).await.unwrap())
 }
 
 #[tokio::test]
@@ -478,6 +960,7 @@ impl Node {
                 permissions: Some(mode),
                 uid: Some(1000),
                 gid: Some(1001),
+                mtime: Some(10),
                 ..FileAttributes::default()
             },
             data: Vec::new(),
@@ -497,13 +980,35 @@ enum OpenHandle {
     Dir(Option<Vec<File>>),
 }
 
+#[derive(PartialEq, Eq)]
+enum PeerFailure {
+    Write,
+    Rename,
+    RenameWithReplacement,
+    StageFstatWithReplacement,
+    StageFstatWithMatchingReplacement,
+    StageFstatPermanent,
+    StageLstat,
+    StageRemove,
+    StageTokenWrite,
+    PartialWrite,
+    RenameRollback,
+    RenameRollbackRemove,
+    RenameRollbackWithReplacement,
+    RenameIgnoredRollback,
+}
+
 struct Peer {
     files: HashMap<String, Node>,
     handles: HashMap<String, OpenHandle>,
     posix_rename: bool,
     fsync: bool,
     syncs: Arc<AtomicUsize>,
-    fail_write: bool,
+    failure: Option<PeerFailure>,
+    mode_changes: Arc<std::sync::Mutex<Vec<u32>>>,
+    pause_setstat: Option<(Arc<Notify>, Arc<Notify>)>,
+    removed: Arc<Notify>,
+    remove_calls: Arc<AtomicUsize>,
     tighten_on_write: Option<&'static str>,
     lstat_status: Option<StatusCode>,
     failed_closes: Option<Arc<AtomicUsize>>,
@@ -523,7 +1028,11 @@ impl Peer {
             posix_rename,
             fsync,
             syncs: Arc::default(),
-            fail_write: false,
+            failure: None,
+            mode_changes: Arc::default(),
+            pause_setstat: None,
+            removed: Arc::default(),
+            remove_calls: Arc::default(),
             tighten_on_write: None,
             lstat_status: None,
             failed_closes: None,
@@ -566,6 +1075,27 @@ impl Peer {
         let node = self.files.remove(from).ok_or(StatusCode::NoSuchFile)?;
         self.files.insert(to, node);
         Ok(())
+    }
+
+    fn check_rename(&mut self, from: &str) -> Result<(), StatusReply> {
+        match self.failure {
+            Some(PeerFailure::RenameWithReplacement) => {
+                let mut foreign = Node::new(0o100_644);
+                foreign.attrs.uid = Some(2000);
+                foreign.attrs.mtime = Some(11);
+                foreign.data = b"staged".to_vec();
+                self.files.insert(from.to_owned(), foreign);
+                Err(StatusCode::PermissionDenied.into())
+            }
+            Some(
+                PeerFailure::Rename
+                | PeerFailure::RenameRollback
+                | PeerFailure::RenameRollbackRemove
+                | PeerFailure::RenameRollbackWithReplacement
+                | PeerFailure::RenameIgnoredRollback,
+            ) => Err(StatusCode::PermissionDenied.into()),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -637,7 +1167,17 @@ impl Handler for Peer {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
+        let closed = self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
+        if let OpenHandle::File(path, flags) = closed
+            && flags.contains(OpenFlags::WRITE)
+            && self.failure == Some(PeerFailure::StageFstatWithReplacement)
+        {
+            let original = self.existing(&path)?;
+            let mut foreign = Node::new(0o100_600);
+            foreign.data = b"other".to_vec();
+            foreign.attrs.mtime = original.attrs.mtime;
+            self.files.insert(path, foreign);
+        }
         if let Some(failed_closes) = &self.failed_closes {
             failed_closes.fetch_add(1, Ordering::Relaxed);
             return Err(StatusCode::Failure.into());
@@ -673,14 +1213,21 @@ impl Handler for Peer {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
-        if self.fail_write {
+        if self.failure == Some(PeerFailure::Write)
+            || (matches!(
+                self.failure,
+                Some(PeerFailure::PartialWrite | PeerFailure::StageTokenWrite)
+            ) && offset > 0)
+        {
             return Err(StatusCode::Failure.into());
         }
         let path = self.file_handle(&handle, OpenFlags::WRITE)?.to_owned();
         let node = self.files.get_mut(&path).unwrap();
         assert_eq!(offset, node.data.len() as u64);
         node.data.extend(data);
+        node.attrs.mtime = Some(11);
         if let Some(target) = self.tighten_on_write.take() {
+            assert_eq!(node.attrs.permissions.map(|mode| mode & 0o777), Some(0o600));
             self.files.get_mut(target).unwrap().attrs.permissions = Some(0o100_600);
         }
         Ok(ok(id))
@@ -700,6 +1247,9 @@ impl Handler for Peer {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        if self.failure == Some(PeerFailure::StageLstat) && path == "/project/staged" {
+            return Err(StatusCode::PermissionDenied.into());
+        }
         if let Some(status) = self.lstat_status {
             return Err(status.into());
         }
@@ -710,9 +1260,39 @@ impl Handler for Peer {
     }
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
-        Ok(self
-            .existing(self.file_handle(&handle, OpenFlags::empty())?)?
-            .stat(id))
+        let path = self.file_handle(&handle, OpenFlags::empty())?.to_owned();
+        if let Ok(writable) = self.file_handle(&handle, OpenFlags::WRITE) {
+            if self.failure == Some(PeerFailure::StageFstatWithMatchingReplacement)
+                && writable == "/project/staged"
+                && !self.existing(&path)?.data.is_empty()
+            {
+                let mut foreign = Node::new(0o100_600);
+                foreign.attrs.mtime = Some(12);
+                foreign.data.clone_from(&self.existing(&path)?.data);
+                let retired = "/project/retired-stage".to_owned();
+                self.move_node(&path, retired.clone())?;
+                self.files.insert(path.clone(), foreign);
+                self.handles
+                    .insert(handle, OpenHandle::File(retired, OpenFlags::WRITE));
+                return Err(StatusCode::PermissionDenied.into());
+            }
+            let reject = match self.failure {
+                Some(PeerFailure::StageFstatPermanent) => true,
+                Some(
+                    PeerFailure::StageFstatWithReplacement
+                    | PeerFailure::StageFstatWithMatchingReplacement
+                    | PeerFailure::StageLstat
+                    | PeerFailure::StageRemove
+                    | PeerFailure::StageTokenWrite
+                    | PeerFailure::PartialWrite,
+                ) => !self.existing(&path)?.data.is_empty(),
+                _ => false,
+            };
+            if reject {
+                return Err(StatusCode::PermissionDenied.into());
+            }
+        }
+        Ok(self.existing(&path)?.stat(id))
     }
 
     async fn setstat(
@@ -721,8 +1301,30 @@ impl Handler for Peer {
         path: String,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        if attrs.permissions == Some(0o600) {
+            match self.failure {
+                Some(PeerFailure::RenameRollback | PeerFailure::RenameRollbackRemove) => {
+                    return Err(StatusCode::PermissionDenied.into());
+                }
+                Some(PeerFailure::RenameIgnoredRollback) => return Ok(ok(id)),
+                _ => {}
+            }
+        }
         let node = self.files.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
+        self.mode_changes.lock().unwrap().extend(attrs.permissions);
         node.attrs.permissions = attrs.permissions.map(|mode| 0o100_000 | mode);
+        if self.failure == Some(PeerFailure::RenameRollbackWithReplacement)
+            && attrs.permissions == Some(0o600)
+        {
+            let mut foreign = Node::new(0o100_600);
+            foreign.attrs.uid = Some(2000);
+            foreign.data = b"foreign".to_vec();
+            self.files.insert(path, foreign);
+        }
+        if let Some((applied, release_ack)) = self.pause_setstat.take() {
+            applied.notify_one();
+            release_ack.notified().await;
+        }
         Ok(ok(id))
     }
 
@@ -734,6 +1336,7 @@ impl Handler for Peer {
     ) -> Result<Status, Self::Error> {
         let path = self.file_handle(&handle, OpenFlags::WRITE)?.to_owned();
         let mode = attrs.permissions.unwrap();
+        self.mode_changes.lock().unwrap().push(mode);
         assert_eq!(mode & !0o777, 0);
         let node = self.files.get_mut(&path).unwrap();
         node.attrs.permissions = Some(0o100_000 | mode);
@@ -798,6 +1401,13 @@ impl Handler for Peer {
     }
 
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+        self.remove_calls.fetch_add(1, Ordering::Relaxed);
+        if matches!(
+            self.failure,
+            Some(PeerFailure::StageRemove | PeerFailure::RenameRollbackRemove)
+        ) {
+            return Err(StatusCode::PermissionDenied.into());
+        }
         // A staged file must be closed before it is removed, including on failure.
         assert!(
             !self
@@ -806,10 +1416,12 @@ impl Handler for Peer {
                 .any(|h| matches!(h, OpenHandle::File(name, _) if *name == path))
         );
         self.files.remove(&path).ok_or(StatusCode::NoSuchFile)?;
+        self.removed.notify_one();
         Ok(ok(id))
     }
 
     async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, Self::Error> {
+        self.check_rename(&from)?;
         if self.files.contains_key(&to) {
             return Err(StatusCode::Failure.into());
         }
@@ -828,6 +1440,7 @@ impl Handler for Peer {
             POSIX_RENAME if self.posix_rename => {
                 let from = take_string(&mut data);
                 let to = take_string(&mut data);
+                self.check_rename(&from)?;
                 self.move_node(&from, to)?;
             }
             russh_sftp::extensions::FSYNC if self.fsync => {

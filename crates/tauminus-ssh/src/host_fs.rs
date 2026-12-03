@@ -68,12 +68,17 @@ impl SshHostFs {
     }
 
     async fn open_saved(&self, id: &HostId) -> Result<Arc<dyn ProjectFs>, FsError> {
+        let admitted = self.connections.host_epoch(id);
         let key = self
             .logins
             .live_key(id)
             .await
             .map_err(FsError::Disconnected)?;
-        let connection = if let Some(live) = self.connections.live_by(&key) {
+        let connection = if let Some(live) = self
+            .connections
+            .authorized_live_by(&key, admitted)
+            .map_err(|error| FsError::Disconnected(error.to_string()))?
+        {
             live
         } else {
             let login = self.logins.login(id).await.map_err(|error| {
@@ -84,7 +89,7 @@ impl SshHostFs {
                 }
             })?;
             self.connections
-                .acquire(&login, Arc::new(NoPrompts))
+                .acquire_in_epoch(&login, Arc::new(NoPrompts), admitted)
                 .await
                 .map_err(|error| match error {
                     ConnectError::Cancelled => connect_first(),

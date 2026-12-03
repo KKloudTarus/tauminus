@@ -15,9 +15,11 @@ import {
   forwardsClient,
   historyClient,
   hostsClient,
+  hostLinksClient,
   layoutClient,
   linkOpener,
   projectsClient,
+  recentsClient,
   zmodemClient,
   recordingsClient,
   serialClient,
@@ -59,10 +61,12 @@ const storage = await openSettingsStorage(safeLocalStorage(), settingsStore);
 const shell = new AppShell({
   sessions: await sessionClient(),
   hosts: await hostsClient(),
+  hostLinks: await hostLinksClient(),
   vault: await vaultClient(),
   history: await historyClient(),
   projects: await projectsClient(),
   layout: await layoutClient(),
+  recents: await recentsClient(),
   forwards: await forwardsClient((host, rule) => ruleLabel(host, rule), {
     list: (host) => shell.hosts.getSnapshot().view.hosts.find((h) => h.id === host)?.forwards ?? [],
     save: (host, forwards) => saveRules(host, forwards),
@@ -91,8 +95,9 @@ const shell = new AppShell({
 // The theme and the other appearance settings apply before the first paint.
 await shell.settings.load();
 // The old saved workspaces move into `state.db` once. Then the tabs the
-// backend kept open again, unless the person chose a new terminal at
-// launch, and every change to them is saved.
+// backend kept open again and every change to them is saved. When the
+// person chose a new terminal at launch, one opens instead and the kept
+// tabs wait for Restore session on Start.
 const workspaces = await workspacesClient();
 void importLegacyWorkspaces(safeLocalStorage(), workspaces).then((notice) => {
   if (notice) shell.hosts.notify(notice);

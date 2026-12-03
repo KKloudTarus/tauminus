@@ -263,7 +263,7 @@ describe("This computer and the Home project", () => {
     ]);
   });
 
-  it("says which tabs that did not load are kept and which the next save drops", async () => {
+  it("says which tabs that did not load are kept, and saves nothing while the store would drop one", async () => {
     const pane = { kind: "pane", launch: { kind: "local" } };
     localStorage.setItem(
       KEPT,
@@ -292,19 +292,20 @@ describe("This computer and the Home project", () => {
       ["blank", false],
       ["empty", false],
     ]);
+    const before = structuredClone(store.saved);
     const app = shell();
     await app.restoreWorkspace(store);
     expect(app.hosts.getSnapshot().notice).toBe(
       "Restored tabs: 1 tab did not load and is kept as saved; " +
-        "2 tabs could not be kept and will be dropped on the next save",
+        "2 tabs could not be kept by the store and stay as saved. " +
+        "Tabs in this window are not saved, so the kept ones stay as they are",
     );
+    // The next save would drop the two rows the store refuses, so none is made.
     newLocalTerminalKey(app);
     await settle();
-    expect(store.saved?.tabs.map((t) => t.id)).toEqual([
-      app.workspace.getSnapshot().tabs[0]?.id,
-      app.workspace.activeTab?.id,
-      "kindless",
-    ]);
+    expect(store.saves).toBe(0);
+    expect(store.saved).toEqual(before);
+    expect(store.saved?.tabs.map((t) => t.id)).toEqual(["good", "kindless", "blank", "empty"]);
   });
 
   it("a Home tab on a saved host with an unreadable tree fails once and saving goes on", async () => {
@@ -357,7 +358,7 @@ describe("This computer and the Home project", () => {
     expect(saved[2]?.tree).toBe("not a tree");
   });
 
-  it("a loaded tab whose tree does not read holds a placeholder and turns saving off", async () => {
+  it("a loaded tab whose tree does not read opens no placeholder and turns saving off", async () => {
     localStorage.setItem(
       KEPT,
       JSON.stringify({
@@ -371,7 +372,10 @@ describe("This computer and the Home project", () => {
     const store = fakeWorkspace({ storage: localStorage });
     const app = shell();
     await app.restoreWorkspace(store);
-    expect(focusedSpec(app)).toMatchObject({ kind: "unavailable" });
+    // Nothing usable opened: the placeholder gives way to a terminal, and
+    // Start says the workspace was not opened, with Restore to try again.
+    expect(focusedSpec(app)).toEqual({ kind: "local", project: "home" });
+    expect(app.start.getSnapshot().restore.kind).toBe("unusable");
     expect(app.hosts.getSnapshot().notice).toMatch(
       /^Restored tabs: 1 tab could not be read\. .*not saved/u,
     );
@@ -391,14 +395,13 @@ describe("This computer and the Home project", () => {
     const rows = app.hosts.getSnapshot().view.hosts;
     expect(rows.map((h) => h.label)).toEqual(["router"]);
 
-    // A lost link to the saved host reconnects; This computer's shell ends
-    // and offers nothing to reconnect.
+    // A lost Telnet link offers a retry; This computer's shell ends.
     app.connectHost(rows[0]!);
     const remote = app.workspace.terminal(app.workspace.activeTab!.focused)!;
     await show(app);
     await vi.waitFor(() => expect(remote.getStatus().kind).toBe("running"));
     remote.type("drop\r");
-    await vi.waitFor(() => expect(remote.getStatus().kind).toBe("reconnecting"));
+    await vi.waitFor(() => expect(remote.getStatus().kind).toBe("failed"));
 
     await app.newLocalTerminal();
     const local = app.workspace.terminal(app.workspace.activeTab!.focused)!;
@@ -408,7 +411,6 @@ describe("This computer and the Home project", () => {
     local.type("drop\r");
     await vi.waitFor(() => expect(local.getStatus().kind).toBe("exited"));
     expect(view.container.textContent).toContain("Process exited");
-    expect(view.container.querySelector("[data-testid=reconnecting]")).toBeNull();
     expect(
       [...view.container.querySelectorAll("button")].filter((b) =>
         /reconnect|retry|try again/iu.test(b.textContent ?? ""),
