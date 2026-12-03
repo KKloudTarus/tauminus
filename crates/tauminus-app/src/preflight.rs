@@ -12,6 +12,10 @@ use tauminus_domain::{HostRef, OsFamily};
 
 mod scripts;
 
+/// Facts one probe group may hold. The shells group lists every candidate name and every
+/// absolute /etc/shells entry by path, so 22 names can each appear under two paths.
+pub const MAX_RECORDS: usize = 64;
+
 const TOOL_CAP: &str = "tool output exceeded the capture limit";
 
 pub trait InventoryStore: Send + Sync + 'static {
@@ -273,6 +277,32 @@ impl Preflight {
     }
 }
 
+/// The version text of a record's fourth field. A trailer `\u{1f}status\u{1f}` carries the
+/// exit status of the version command.
+fn version_of(field: Option<&str>) -> Result<&str, String> {
+    let Some((version, status)) = field.and_then(|field| field.rsplit_once('\u{1f}')) else {
+        return Ok(field.unwrap_or(""));
+    };
+    if !status.is_empty() {
+        return Err("invalid version status".to_owned());
+    }
+    let (version, status) = version
+        .rsplit_once('\u{1f}')
+        .ok_or("invalid version status")?;
+    if status == scripts::OVER_CAP {
+        return Err(TOOL_CAP.to_owned());
+    }
+    if let Some(code) = status.strip_prefix("soft-") {
+        // A shell that may reject the flag: a nonzero exit means it has no version
+        // command, which is not a failure. Overflow was judged above.
+        return Ok(if code == "0" { version.trim() } else { "" });
+    }
+    if status != "0" {
+        return Err(format!("version check exited with {status}"));
+    }
+    Ok(version.trim())
+}
+
 /// Fixed scripts emit tab-separated records; arbitrary CLI output is confined to
 /// a single sanitized version field. Unexpected output fails closed.
 fn parse(
@@ -312,32 +342,14 @@ fn parse(
             };
             continue;
         }
-        let version = if let Some((version, status)) =
-            fields.get(3).and_then(|field| field.rsplit_once('\u{1f}'))
-        {
-            if !status.is_empty() {
-                return Err("invalid version status".to_owned());
-            }
-            let (version, status) = version
-                .rsplit_once('\u{1f}')
-                .ok_or("invalid version status")?;
-            if status == scripts::OVER_CAP {
-                return Err(TOOL_CAP.to_owned());
-            }
-            if status != "0" {
-                return Err(format!("version check exited with {status}"));
-            }
-            version.trim()
-        } else {
-            fields.get(3).copied().unwrap_or("")
-        };
+        let version = version_of(fields.get(3).copied())?;
 
         if fields.len() != 6
             || fields[0] != "found"
             || fields[1].is_empty()
             || fields[2].is_empty()
             || fields.iter().any(|f| f.len() > 4096)
-            || records.len() >= 32
+            || records.len() >= MAX_RECORDS
         {
             return Err("invalid probe record".to_owned());
         }
@@ -358,7 +370,10 @@ fn parse(
             version: (!version.is_empty()).then(|| version.to_owned()),
             signed_in,
             login,
-            args: if group == "shells" && !fields[2].to_ascii_lowercase().ends_with(".exe") {
+            args: if group == "shells"
+                && !fields[2].to_ascii_lowercase().ends_with(".exe")
+                && !scripts::NO_LOGIN_FLAG.contains(&fields[1])
+            {
                 vec!["-l".to_owned()]
             } else {
                 Vec::new()

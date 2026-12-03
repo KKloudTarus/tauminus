@@ -279,12 +279,25 @@ async fn remote_windows_is_unsupported_and_runs_no_guessed_login_shell_command()
 /// has no version command. Nothing here calls the production script or parser.
 type Shells = std::collections::BTreeMap<String, Option<String>>;
 
-/// The shells the test knows by name, written here and not taken from the probe.
+/// The shells the test knows by name, from shells(5) and the usual packages, written here
+/// and not taken from the probe. `busybox` is a multi-call binary and not a shell; the
+/// test never expects it (the production list says why).
 #[cfg(unix)]
-const KNOWN_SHELLS: [&str; 14] = [
-    "sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "csh", "tcsh", "rbash", "nu", "elvish",
-    "xonsh", "pwsh",
+const INDEPENDENT_SHELLS: [&str; 23] = [
+    "sh", "bash", "dash", "ksh", "mksh", "pdksh", "oksh", "zsh", "fish", "csh", "tcsh", "rbash",
+    "nu", "elvish", "xonsh", "ash", "busybox", "yash", "posh", "es", "rc", "scsh", "pwsh",
 ];
+
+/// Shells that answer no `--version`, as stubs and as real programs: they reject it.
+#[cfg(unix)]
+const NO_VERSION: [&str; 2] = ["dash", "ash"];
+
+#[cfg(unix)]
+fn known_shell_names() -> impl Iterator<Item = &'static str> {
+    INDEPENDENT_SHELLS
+        .into_iter()
+        .filter(|name| *name != "busybox")
+}
 
 /// Why `actual` differs from `expected`: shells omitted, shells invented, versions dropped
 /// or different. Empty when they match.
@@ -362,7 +375,7 @@ async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
         std::env::var("SHELL").unwrap_or_default()
     };
     let mut candidates: Vec<String> = vec![account_shell];
-    candidates.extend(scripts::POSIX_SHELLS.map(|(name, _)| name.to_owned()));
+    candidates.extend(known_shell_names().map(String::from));
     if let Ok(list) = std::fs::read_to_string("/etc/shells") {
         candidates.extend(
             list.lines()
@@ -387,7 +400,7 @@ async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
         // `--version` with stdin closed, and a version counts when it exits 0 with text.
         // Other programs listed in /etc/shells (tmux, nologin) get none.
         let base = path.rsplit('/').next().unwrap_or("");
-        let version = if KNOWN_SHELLS.contains(&base) {
+        let version = if known_shell_names().any(|name| name == base) {
             let out = tokio::process::Command::new(&path)
                 .arg("--version")
                 .stdin(std::process::Stdio::null())
@@ -1047,28 +1060,39 @@ async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_version
     assert!(differences.is_empty(), "{differences:#?}");
 }
 
-/// Runs the real shells probe with a PATH of stub shells, one for every name the probe can
-/// discover. A stub answers `--version` with `<name> 9.9` and refuses anything else, as a
-/// dash does for everything. The probe must report the version of every stub that has one.
+/// A PATH-only layout: one stub for every shell name the test knows, none of them the
+/// login shell or listed in /etc/shells. The real probe must report every stub, with the
+/// version it answers.
 #[cfg(unix)]
-#[tokio::test]
-async fn the_probe_asks_every_discoverable_shell_for_its_version() {
+fn stub_shells(dir: &std::path::Path, extra: &[(&str, &str)]) {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("tauminus-shell-stubs-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    for (name, _) in scripts::POSIX_SHELLS {
-        let body = if name == "dash" {
+    fn write_exec(dir: &std::path::Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    for name in known_shell_names() {
+        let body = if NO_VERSION.contains(&name) {
             "#!/bin/sh\nexit 2\n".to_owned()
         } else {
             format!(
                 "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{name} 9.9'; else exit 2; fi\n"
             )
         };
-        let path = dir.join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(dir, name, &body);
     }
+    for (name, body) in extra {
+        write_exec(dir, name, body);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_probe_reports_every_path_only_shell_with_the_version_it_answers() {
+    let dir = std::env::temp_dir().join(format!("tauminus-shell-stubs-{}", std::process::id()));
+    stub_shells(&dir, &[]);
     let argv = scripts::argv(OsFamily::Posix, "shells");
     let output = tokio::process::Command::new("/bin/sh")
         .args(&argv[1..])
@@ -1083,13 +1107,135 @@ async fn the_probe_asks_every_discoverable_shell_for_its_version() {
     );
     let (_, _, shells) = parse("shells", &output.stdout).unwrap();
     let prefix = dir.to_string_lossy().into_owned();
-    for (name, _) in scripts::POSIX_SHELLS {
+    for name in known_shell_names() {
         let found = shells
             .iter()
             .find(|s| s.path.starts_with(&prefix) && s.name == name)
             .unwrap_or_else(|| panic!("{name} was not discovered"));
-        let expected = (name != "dash").then(|| format!("{name} 9.9"));
+        let expected = (!NO_VERSION.contains(&name)).then(|| format!("{name} 9.9"));
         assert_eq!(found.version, expected, "{name}");
+        let login_flag = if ["elvish", "scsh"].contains(&name) {
+            Vec::new()
+        } else {
+            vec!["-l".to_owned()]
+        };
+        assert_eq!(found.args, login_flag, "{name}");
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn every_independently_known_shell_is_in_the_probe_list_or_justified() {
+    for name in known_shell_names() {
+        assert!(
+            scripts::POSIX_SHELLS.contains(&name),
+            "{name} is not discovered"
+        );
+    }
+    // The one exclusion, justified at the constant: not a shell.
+    assert!(!scripts::POSIX_SHELLS.contains(&"busybox"));
+}
+
+/// Runs the real script like `HostExec` does: its stdout is cut at the cap and flagged.
+#[cfg(unix)]
+struct ScriptExec {
+    path: String,
+}
+#[cfg(unix)]
+impl HostExec for ScriptExec {
+    fn run<'a>(
+        &'a self,
+        _: &'a HostRef,
+        request: ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
+            let out = tokio::process::Command::new("/bin/sh")
+                .args(&request.argv[1..])
+                .env("PATH", &self.path)
+                .output()
+                .await
+                .map_err(|e| ExecError::Spawn(e.to_string()))?;
+            let truncated = out.stdout.len() > request.max_output;
+            let mut stdout = out.stdout;
+            stdout.truncate(request.max_output);
+            Ok(ExecOutput {
+                code: out.status.code(),
+                stdout,
+                truncated,
+            })
+        })
+    }
+}
+
+/// For every command of the POSIX probe whose output is read or judged, a producer that
+/// writes over the cap and then exits 0, and then nonzero. The group must fail with the
+/// cap reason, never report Found.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_oversized_producer_fails_its_group_whatever_its_exit_status() {
+    let flood = "head -c 1100000 /dev/zero | tr '\\0' x";
+    for (stub, group) in [
+        ("tcsh", "shells"),
+        ("bash", "shells"),
+        ("codex", "codex"),
+        ("tmux", "runtimes"),
+    ] {
+        for exit in [0, 3] {
+            let dir = std::env::temp_dir().join(format!(
+                "tauminus-flood-{}-{stub}-{exit}",
+                std::process::id()
+            ));
+            stub_shells(
+                &dir,
+                &[(stub, &format!("#!/bin/sh\n{flood}\nexit {exit}\n"))],
+            );
+            let exec = Arc::new(ScriptExec {
+                path: format!("{}:/usr/bin:/bin", dir.display()),
+            });
+            let preflight =
+                Preflight::new(exec, Arc::new(Memory::default()), Arc::new(Bind::default()));
+            let result = preflight
+                .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
+                .await
+                .unwrap();
+            let probe = result.probe(group).unwrap();
+            assert_eq!(probe.status, CheckStatus::Failed, "{stub} exit {exit}");
+            assert_eq!(
+                probe.reason.as_deref(),
+                Some("probe output exceeded 1 MiB"),
+                "{stub} exit {exit}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// The account entry is bounded to 4 KiB before it exists in memory: a getent that writes
+/// over the cap neither fills the script's memory nor names the login shell.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_oversized_account_entry_is_bounded_and_ignored() {
+    let dir = std::env::temp_dir().join(format!("tauminus-getent-{}", std::process::id()));
+    stub_shells(
+        &dir,
+        &[(
+            "getent",
+            "#!/bin/sh\nhead -c 1100000 /dev/zero | tr '\\0' x\nexit 0\n",
+        )],
+    );
+    let argv = scripts::argv(OsFamily::Posix, "shells");
+    let output = tokio::process::Command::new("/bin/sh")
+        .args(&argv[1..])
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("SHELL", "")
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.len() < EXEC_OUTPUT);
+    let (status, _, shells) = parse("shells", &output.stdout).unwrap();
+    assert_eq!(status, CheckStatus::Found);
+    assert!(shells.iter().all(|s| !s.login), "login shell from garbage");
     std::fs::remove_dir_all(&dir).unwrap();
 }

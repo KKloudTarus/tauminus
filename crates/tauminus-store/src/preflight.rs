@@ -106,7 +106,9 @@ fn decode(payload: &str) -> Result<HostInventory, StateError> {
     }
     let mut probes = Vec::new();
     for p in document.probes {
-        if p.data.len() > 32 || probes.iter().any(|old: &ProbeResult| old.group == p.group) {
+        if p.data.len() > tauminus_app::preflight::MAX_RECORDS
+            || probes.iter().any(|old: &ProbeResult| old.group == p.group)
+        {
             return Err(invalid());
         }
         let status = match p.status.as_str() {

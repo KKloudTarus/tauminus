@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Scripts contain no host-supplied text. Never run hc: it can start Herdr Core.
+use std::borrow::Cow;
 use tauminus_domain::OsFamily;
 
 pub(super) const GROUPS: [&str; 8] = [
@@ -29,7 +30,10 @@ found() { printf 'found\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5"; }
 emit() {
   printf 'found\t%s\t%s\t' "$1" "$2"
   if [ -n "$3" ]; then
-    (set +e; "$2" "$3" 2>&1 </dev/null; printf '\037%s\037' "$?") | tr '\t\r\n' '   '
+    # The version command runs once, through the stream HostExec counts: output over the
+    # cap fails the group before the exit status is read. A soft shell (5th argument) may
+    # reject the flag, so its status is marked and the parser decides after the cap check.
+    (set +e; "$2" "$3" 2>&1 </dev/null; s=$?; [ "${5:-}" != soft ] || s=soft-$s; printf '\037%s\037' "$s") | tr '\t\r\n' '   '
   fi
   printf '\tunknown\t%s\n' "$4"
 }
@@ -51,21 +55,62 @@ discover() {
 "#;
 
 fn posix(group: &str) -> String {
-    let body = match group {
-        "os" => r#"os=$(uname -s); arch=$(uname -m); found "$os" "$arch" "$(uname -r)" unknown no"#,
+    let body: Cow<str> = match group {
+        "os" => r#"os=$(uname -s); arch=$(uname -m); found "$os" "$arch" "$(uname -r)" unknown no"#.into(),
         "access" => {
             r#"uid=$(id -u); user=$(id -un); groups=$(id -G); found "$user" "$uid" "$groups" unknown no
 root=no; [ "$uid" != 0 ] || root=yes
 found root "$root" '' unknown no"#
+            .into()
         }
-        "shells" => {
-            r#"login=${SHELL:-}
-# Read the account database when available; SHELL is only a fallback.
+        "shells" => shells_body(),
+        "claude" => "discover claude --version".into(),
+        "codex" => "discover codex --version".into(),
+        "opencode" => "discover opencode --version".into(),
+        "gemini" => "discover gemini --version".into(),
+        "runtimes" => "discover tmux -V\ndiscover herdr-core --version".into(),
+        _ => unreachable!("fixed probe group"),
+    };
+    format!("{POSIX}\n{body}\n")
+}
+
+/// Every shell name the POSIX probe looks up on PATH, in one place. The login shell and
+/// the absolute entries of /etc/shells are discovered on top of these.
+///
+/// Excluded on purpose: `busybox` is a multi-call binary, not a shell (its shells are the
+/// `sh` and `ash` names it is linked as, which are listed). `nologin`, `false` and `tmux`
+/// can appear in /etc/shells; they are shells only by that file's say, so they are listed
+/// without a version and no flag is run on them.
+pub(super) const POSIX_SHELLS: [&str; 22] = [
+    "sh", "bash", "dash", "ksh", "mksh", "pdksh", "oksh", "zsh", "fish", "csh", "tcsh", "rbash",
+    "nu", "elvish", "xonsh", "ash", "yash", "posh", "es", "rc", "scsh", "pwsh",
+];
+
+/// Shells whose `--version` is known to exit 0 everywhere they exist. Every other name of
+/// [`POSIX_SHELLS`] is asked too, but may reject the flag (dash and ash have no version
+/// command, sh may be dash, csh may be BSD csh), so its status is judged afterwards.
+pub(super) const HARD_VERSION_SHELLS: [&str; 4] = ["bash", "zsh", "fish", "pwsh"];
+
+/// Shells that take no `-l` login flag as a terminal argument: elvish has no such option
+/// and in scsh `-l` loads a file.
+pub(super) const NO_LOGIN_FLAG: [&str; 2] = ["elvish", "scsh"];
+
+fn shells_body() -> Cow<'static, str> {
+    let soft: Vec<_> = POSIX_SHELLS
+        .iter()
+        .filter(|name| !HARD_VERSION_SHELLS.contains(name))
+        .copied()
+        .collect();
+    let template = r#"login=${SHELL:-}
+# Read the account database when available; SHELL is only a fallback. The entry is
+# bounded to 4 KiB before it exists in memory, and an oversized one is ignored.
 if command -v getent >/dev/null 2>&1; then
-  account=$(getent passwd "$(id -u)") || account=
+  account=$(getent passwd "$(id -u)" | dd bs=1 count=4096 2>/dev/null) || account=
+  [ ${#account} -lt 4096 ] || account=
   [ -z "$account" ] || login=${account##*:}
 elif command -v dscl >/dev/null 2>&1; then
-  account=$(dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null) || account=
+  account=$(dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null | dd bs=1 count=4096 2>/dev/null) || account=
+  [ ${#account} -lt 4096 ] || account=
   [ -z "$account" ] || login=${account#UserShell: }
 fi
 seen='|'
@@ -78,55 +123,25 @@ shell() {
   case "$seen" in *"|$path|"*) return 0;; esac
   seen="$seen$path|"
   is_login=no; [ "$path" != "$login" ] || is_login=yes
-  flag=
+  flag=; kind=
   case "${path##*/}" in
-    bash|zsh|fish|pwsh) flag=--version;;
-    # These answer --version on some builds and reject it on others (sh may be dash,
-    # csh may be BSD csh, ksh may be mksh). Ask once with the output discarded and
-    # report a version only when the shell exits 0. dash never has one: it rejects
-    # every option it does not know, so its version stays empty by design.
-    sh|dash|ksh|csh|tcsh|rbash|nu|elvish|xonsh)
-      if ("$path" --version >/dev/null 2>&1 </dev/null); then flag=--version; fi;;
+    @HARD@) flag=--version;;
+    @SOFT@) flag=--version; kind=soft;;
   esac
-  emit "${path##*/}" "$path" "$flag" "$is_login"
+  emit "${path##*/}" "$path" "$flag" "$is_login" "$kind"
 }
-for name in "$login" sh bash zsh fish dash ksh csh tcsh rbash nu elvish xonsh pwsh; do shell "$name"; done
+for name in "$login" @NAMES@; do shell "$name"; done
 if [ -r /etc/shells ]; then
   while IFS= read -r name; do
     case "$name" in /*) shell "$name";; esac
   done < /etc/shells
-fi"#
-        }
-        "claude" => "discover claude --version",
-        "codex" => "discover codex --version",
-        "opencode" => "discover opencode --version",
-        "gemini" => "discover gemini --version",
-        "runtimes" => "discover tmux -V\ndiscover herdr-core --version",
-        _ => unreachable!("fixed probe group"),
-    };
-    format!("{POSIX}\n{body}\n")
+fi"#;
+    template
+        .replace("@HARD@", &HARD_VERSION_SHELLS.join("|"))
+        .replace("@SOFT@", &soft.join("|"))
+        .replace("@NAMES@", &POSIX_SHELLS.join(" "))
+        .into()
 }
-
-/// Every shell the POSIX probe can discover by name, and whether it asks for a version:
-/// `true` always, `false` only when the shell itself accepts `--version` (see the script).
-/// Entries of `/etc/shells` with another name are listed without a version: the probe
-/// does not run an unknown program with a flag.
-#[cfg(test)]
-pub(super) const POSIX_SHELLS: [(&str, bool); 13] = [
-    ("sh", false),
-    ("bash", true),
-    ("zsh", true),
-    ("fish", true),
-    ("dash", false),
-    ("ksh", false),
-    ("csh", false),
-    ("tcsh", false),
-    ("rbash", false),
-    ("nu", false),
-    ("elvish", false),
-    ("xonsh", false),
-    ("pwsh", true),
-];
 
 /// The status a Windows script reports for a tool that wrote more than the script's
 /// 4000-byte limit (stdout and stderr together). Probe fields hold 4096 bytes at most,
