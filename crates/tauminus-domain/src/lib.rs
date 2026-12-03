@@ -11,6 +11,7 @@ pub mod agent_status;
 mod flow;
 pub mod forge;
 mod forward;
+mod git_status;
 mod guard;
 mod history;
 mod hosts;
@@ -48,6 +49,11 @@ pub use forward::{
     Bind, BindAddress, Destination, Exposure, Forward, ForwardError, ForwardKind, ForwardRule,
     MAX_FORWARDS, MAX_PROCESS_NAME, PortConflict, PortOwner, ProcessName, SUGGESTED_PORTS,
     ServiceState, clean_text, suggest_port, suggestion_window,
+};
+pub use git_status::{
+    ChangeState, DiffError, DiffLine, FileDiff, GitBranch, GitEntry, GitStatus, GitStatusError,
+    Hunk, LineKind, MAX_DIFF_BYTES, MAX_STATUS_BYTES, MAX_STATUS_ENTRIES, parse_diff,
+    parse_numstat, parse_status,
 };
 pub use guard::{
     CheckFailure, Decision, DenyReason, Finding, GuardSettings, MAX_LINE, MAX_PATTERNS,
