@@ -186,8 +186,16 @@ function Native($path, $arguments) {
     if (!$file) { $file = 'cmd.exe' }
     $line = '/d /s /c ' + [char]34 + (Quote $path) + ' ' + $parts + [char]34
   } elseif ($extension -eq '.ps1') {
+    # No policy bypass: a script found on PATH must not override the policy the
+    # user set. A policy that refuses scripts is reported as such.
+    $policy = "$(Get-ExecutionPolicy)"
+    if ($policy -eq 'Restricted' -or $policy -eq 'AllSigned') {
+      return "$unit" + 'blocked-by-policy' + "$unit"
+    }
     $file = 'powershell.exe'
     $line = '-NoLogo -NoProfile -NonInteractive -File ' + (Quote $path) + ' ' + $parts
+  } elseif ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
+    # PowerShell on Linux or macOS runs a native program by its extensionless path.
   } else {
     return "$unit" + 'not-runnable' + "$unit"
   }
@@ -239,7 +247,15 @@ function Emit($name, $path, $arguments, $login = 'no') {
   [Console]::WriteLine("`tunknown`t$login")
 }
 function Discover($name, $flag) {
-  $command = Get-Command $name -CommandType Application,ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
+  # Every match, then one by a fixed preference: a real executable, then the command
+  # shims, and a PowerShell script last because an execution policy may refuse it while a
+  # .cmd shim of the same package still runs.
+  $all = @(Get-Command $name -All -CommandType Application,ExternalScript -ErrorAction SilentlyContinue)
+  $command = $null
+  foreach ($wanted in @('.exe','.com','.cmd','.bat','.ps1')) {
+    $command = $all | Where-Object { [System.IO.Path]::GetExtension($_.Source).ToLowerInvariant() -eq $wanted } | Select-Object -First 1
+    if ($command) { break }
+  }
   if (!$command) { return }
   $path = $command.Source
   Emit $name $path @($flag)

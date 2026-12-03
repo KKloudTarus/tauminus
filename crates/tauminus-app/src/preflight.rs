@@ -298,6 +298,9 @@ fn launch_failure(status: &str) -> Option<String> {
         "timed-out" => Some("tool did not answer within the 10 s deadline".to_owned()),
         "not-runnable" => Some("tool cannot be run: unsupported file type or path".to_owned()),
         "spawn-failed" => Some("tool could not be started".to_owned()),
+        "blocked-by-policy" => Some(
+            "the PowerShell execution policy does not allow running this script shim".to_owned(),
+        ),
         _ => None,
     }
 }

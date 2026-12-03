@@ -840,7 +840,7 @@ async fn the_windows_helper_stops_a_newline_free_producer_at_its_limit() {
         return;
     };
     let script = format!(
-        "{}\n$r = Native '{shell}' @('-NoLogo','-NoProfile','-Command','[Console]::Out.Write([string]::new([char]120,3000000)); Start-Sleep 30')\n[Console]::Write($r)\n",
+        "{}\n$r = Native ((Get-Command '{shell}' -CommandType Application | Select-Object -First 1).Source) @('-NoLogo','-NoProfile','-Command','[Console]::Out.Write([string]::new([char]120,3000000)); Start-Sleep 30')\n[Console]::Write($r)\n",
         scripts::windows_prelude()
     );
     let started = std::time::Instant::now();
@@ -1515,4 +1515,70 @@ async fn the_windows_launcher_refuses_unknown_types_and_unsafe_shim_paths() {
         2,
         "{text}"
     );
+}
+
+#[test]
+fn a_tool_with_several_installed_forms_is_chosen_by_a_fixed_preference() {
+    let script = scripts::windows("gemini");
+    assert!(script.contains("Get-Command $name -All -CommandType Application,ExternalScript"));
+    let order = ["'.exe'", "'.com'", "'.cmd'", "'.bat'", "'.ps1'"];
+    let list = script
+        .lines()
+        .find(|line| line.contains("foreach ($wanted in @("))
+        .expect("the preference loop");
+    let positions: Vec<_> = order
+        .iter()
+        .map(|ext| list.find(ext).expect("extension"))
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{list}");
+    // A script is never run with a bypassed policy; a refusing policy is reported.
+    assert!(!script.contains(" -ExecutionPolicy "));
+    assert!(script.contains("'blocked-by-policy'"));
+    // PowerShell on another system runs a native program by its extensionless path.
+    assert!(script.contains("$PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows"));
+}
+
+#[test]
+fn a_policy_that_refuses_scripts_fails_the_group_with_its_reason() {
+    let record = "found\tgemini\tC:\\g.ps1\t\u{1f}blocked-by-policy\u{1f}\tunknown\tno\n";
+    assert!(
+        parse("gemini", record.as_bytes())
+            .unwrap_err()
+            .contains("execution policy")
+    );
+}
+
+/// Windows only: an npm install gives gemini.ps1 and gemini.cmd side by side. The probe
+/// must pick the .cmd shim and report its version, whatever the execution policy says of
+/// scripts. No other platform runs it, and no Windows host has run it for this change.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_windows_install_with_ps1_and_cmd_shims_reports_the_cmd_version() {
+    let dir = std::env::temp_dir().join(format!("tauminus-shims-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("gemini.cmd"), "@echo off\r\necho gemini 9.9\r\n").unwrap();
+    std::fs::write(dir.join("gemini.ps1"), "Write-Output 'ps1 shim ran'\r\n").unwrap();
+    let argv = scripts::argv(OsFamily::Windows, "gemini");
+    let path = format!(
+        "{};{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("PATH", path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (status, _, found) = parse("gemini", &output.stdout).unwrap();
+    assert_eq!(status, CheckStatus::Found);
+    assert_eq!(found[0].version.as_deref(), Some("gemini 9.9"));
+    assert!(found[0].path.to_ascii_lowercase().ends_with("gemini.cmd"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
