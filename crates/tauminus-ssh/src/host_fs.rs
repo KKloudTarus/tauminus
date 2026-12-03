@@ -104,6 +104,7 @@ impl SshHostFs {
         }
         if let Some(session) = cached.as_mut()
             && Arc::ptr_eq(&session.connection, &connection)
+            && session.fs.is_open()
             && session.last_used.elapsed() < IDLE_TIMEOUT
         {
             session.last_used = Instant::now();
@@ -114,13 +115,14 @@ impl SshHostFs {
             .open_project_fs()
             .await
             .map_err(|error| FsError::Disconnected(error.to_string()))?;
-        if !connection.is_open() {
+        if !connection.is_open() || !fs.is_open() {
             return Err(FsError::Disconnected(id.to_string()));
         }
         let last_used = Instant::now();
         let eviction = tokio::spawn(evict(
             Arc::downgrade(&slot),
             Arc::clone(&connection),
+            fs.closed(),
             last_used + IDLE_TIMEOUT,
         ))
         .abort_handle();
@@ -149,11 +151,17 @@ impl HostFs for SshHostFs {
     }
 }
 
-async fn evict(slot: Weak<HostSlot>, connection: Arc<dyn SshConnection>, mut deadline: Instant) {
+async fn evict(
+    slot: Weak<HostSlot>,
+    connection: Arc<dyn SshConnection>,
+    mut fs_closed: BoxFuture<'static, ()>,
+    mut deadline: Instant,
+) {
     let mut closed = connection.closed();
     loop {
         let disconnected = tokio::select! {
             () = &mut closed => true,
+            () = &mut fs_closed => true,
             () = sleep_until(deadline) => false,
         };
         let Some(slot) = slot.upgrade() else { return };

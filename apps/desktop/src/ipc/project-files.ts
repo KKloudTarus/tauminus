@@ -119,6 +119,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<ErrorCode>([
   "unsupported_platform",
   "already_exists",
   "cannot_replace",
+  "stale",
   "internal",
 ]);
 
@@ -133,7 +134,7 @@ function isCommandError(error: unknown): error is CommandError {
   return typeof code === "string" && isErrorCode(code) && typeof message === "string";
 }
 
-function asciiJsonHeader(value: unknown): string {
+export function asciiJsonHeader(value: unknown): string {
   // HTTP headers must be ASCII; escape non-ASCII characters as JSON `\uXXXX`
   // so Unicode file paths survive header transport and decode natively in serde_json.
   return JSON.stringify(value).replaceAll(/[^\x20-\x7E]/g, (ch) => {
@@ -142,37 +143,66 @@ function asciiJsonHeader(value: unknown): string {
   });
 }
 
-function createByteCollector(): {
+const BYTE_COLLECTION_TIMEOUT_MS = 30_000;
+
+export function createByteCollector(): {
   channel: Channel<ArrayBuffer>;
-  collect(expectedBytes: number): Promise<Uint8Array>;
+  collect(expectedBytes: number | null): Promise<Uint8Array>;
+  dispose(): void;
 } {
   const chunks: Uint8Array[] = [];
   let received = 0;
-  let target: number | null = null;
-  let resolveWait: (() => void) | null = null;
-
-  const channel = new Channel<ArrayBuffer>();
-  channel.onmessage = (buf) => {
-    const view = new Uint8Array(buf);
-    chunks.push(view);
-    received += view.byteLength;
-    if (target !== null && received >= target && resolveWait !== null) {
-      const done = resolveWait;
-      resolveWait = null;
-      done();
-    }
-  };
+  let onProgress: (() => void) | undefined;
+  const channel = new Channel<ArrayBuffer>((buffer) => {
+    if (buffer.byteLength === 0) return;
+    chunks.push(new Uint8Array(buffer));
+    received += buffer.byteLength;
+    onProgress?.();
+  });
+  function dispose() {
+    channel.onmessage = () => {};
+    onProgress = undefined;
+    chunks.length = 0;
+  }
 
   return {
     channel,
-    async collect(expectedBytes: number): Promise<Uint8Array> {
-      if (received < expectedBytes) {
-        target = expectedBytes;
-        await new Promise<void>((resolve) => {
-          resolveWait = resolve;
-        });
+    dispose,
+    async collect(expectedBytes) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        if (expectedBytes === null || !Number.isSafeInteger(expectedBytes) || expectedBytes < 0) {
+          throw new Error("Invalid project file byte count");
+        }
+        if (received < expectedBytes) {
+          await new Promise<void>((resolve, reject) => {
+            function armTimeout() {
+              clearTimeout(timer);
+              timer = setTimeout(
+                () => reject(new Error("Project file byte channel timed out")),
+                BYTE_COLLECTION_TIMEOUT_MS,
+              );
+            }
+            onProgress = () => {
+              if (received > expectedBytes) {
+                reject(new Error("Project file byte channel overrun"));
+              } else if (received === expectedBytes) {
+                resolve();
+              } else {
+                armTimeout();
+              }
+            };
+            armTimeout();
+          });
+        }
+        if (received > expectedBytes) {
+          throw new Error("Project file byte channel overrun");
+        }
+        return concatChunks(chunks);
+      } finally {
+        clearTimeout(timer);
+        dispose();
       }
-      return concatChunks(chunks);
     },
   };
 }
@@ -184,22 +214,30 @@ export const tauriProjectFiles: ProjectFilesClient = {
   stat: (projectId, path) => unwrap(commands.fsStat(projectId, path)),
   read: async (projectId, path, encoding) => {
     const collector = createByteCollector();
-    const meta = await unwrap(
-      commands.fsRead(projectId, path, encoding ?? null, collector.channel),
-    );
-    if (meta.kind === "text") {
-      const bytes = await collector.collect(meta.byteLength ?? 0);
-      return { ...meta, bytes };
+    try {
+      const meta = await unwrap(
+        commands.fsRead(projectId, path, encoding ?? null, collector.channel),
+      );
+      if (meta.kind === "text") {
+        const bytes = await collector.collect(meta.byteLength);
+        return { ...meta, bytes };
+      }
+      return meta;
+    } finally {
+      collector.dispose();
     }
-    return meta;
   },
   readRange: async (projectId, path, offset, length) => {
     const collector = createByteCollector();
-    const meta = await unwrap(
-      commands.fsReadRange(projectId, path, offset, length, collector.channel),
-    );
-    const bytes = await collector.collect(meta.length ?? 0);
-    return { ...meta, bytes };
+    try {
+      const meta = await unwrap(
+        commands.fsReadRange(projectId, path, offset, length, collector.channel),
+      );
+      const bytes = await collector.collect(meta.length);
+      return { ...meta, bytes };
+    } finally {
+      collector.dispose();
+    }
   },
   write: async (projectId, path, text, options) => {
     const bytes = textEncoder.encode(text);

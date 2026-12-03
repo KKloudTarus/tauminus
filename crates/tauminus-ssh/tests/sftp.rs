@@ -126,6 +126,51 @@ async fn project_fs_contract_against_openssh() {
     run_project_fs_contract(fs, root, Some("outside-link")).await;
 }
 
+#[tokio::test]
+async fn project_listing_preserves_the_valid_replacement_character_filename() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    use tauminus_app::WriteOptions;
+    use tauminus_app::project_files::contract::project_files_for_test;
+
+    let Some(setup) = setup().await else { return };
+    let fs = setup.connection.open_project_fs().await.unwrap();
+    let root = setup.scratch.path("project");
+    std::fs::create_dir(&root).unwrap();
+    let invalid = root.join(OsStr::from_bytes(b"note-\xff.txt"));
+    let valid = root.join("note-\u{FFFD}.txt");
+    std::fs::write(&invalid, b"invalid-utf8").unwrap();
+    std::fs::write(&valid, b"valid-replacement").unwrap();
+    let root = HostPath::parse(fs.family(), root.to_str().unwrap()).unwrap();
+    let files = project_files_for_test(Arc::clone(&fs));
+    let scope = tauminus_app::ProjectScope {
+        host: tauminus_domain::HostRef::Local,
+        root,
+    };
+    let listing = files.list(&scope, "").await.unwrap();
+    assert_eq!(listing.entries.len(), 1);
+    let name = &listing.entries[0].raw_name;
+    assert_eq!(name, "note-\u{FFFD}.txt");
+    files
+        .write(&scope, name, "updated", WriteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(valid).unwrap(), b"updated");
+    assert_eq!(std::fs::read(&invalid).unwrap(), b"invalid-utf8");
+
+    let link = setup.scratch.path("project/invalid-link");
+    std::os::unix::fs::symlink(invalid, &link).unwrap();
+    let link = link.to_str().unwrap();
+    assert!(matches!(
+        fs.canonicalize(link).await,
+        Err(tauminus_app::ports::FsError::Io(message)) if message == "remote path is not valid UTF-8"
+    ));
+    assert!(matches!(
+        setup.sftp.canonicalize(link).await,
+        Err(SftpError::Server(message)) if message == "remote path is not valid UTF-8"
+    ));
+}
+
 /// Writes `size` bytes no two MiB of which are alike, so a block copied to
 /// the wrong place changes the checksum.
 async fn write_pattern(path: &Path, size: usize) {

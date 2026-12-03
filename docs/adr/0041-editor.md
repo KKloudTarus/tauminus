@@ -182,8 +182,7 @@ the numbers. The requirements served are `11-R4` (no Delete), `11-R16`
   question. A file never replaces a folder, and a folder never merges into
   one. Replace does not use the editor's save path, which encodes a text
   snapshot and stops at 10 MB. It acts on the source file. A move renames it
-  onto the target. A copy, or a move across file systems, stages a copy of its
-  bytes and renames that.
+  onto the target. A copy stages the source bytes and renames the staged file.
   - Move on one host renames the source onto the target without reading it:
     `posix-rename@openssh.com` on SFTP, `rename` on the local file system. No
     staged copy exists and no size limit applies. The file put in place is the
@@ -194,7 +193,8 @@ the numbers. The requirements served are `11-R4` (no Delete), `11-R16`
     file put in place is the staged file. Binary files and files over 10 MB
     copy this way. The target's mode is kept, and a new file takes the
     source's, both without setuid, setgid or sticky bits. A local move across
-    file systems copies like this, then removes the source after the rename.
+    file systems returns `CrossDevice` before publication because the move
+    requires atomic source removal and destination replacement.
   - The operation fails with `CannotReplace` and leaves the source and the
     target untouched when, on SFTP, the server does not offer
     `posix-rename@openssh.com`, or when the file being put in place has an
@@ -232,6 +232,12 @@ the numbers. The requirements served are `11-R4` (no Delete), `11-R16`
   Its contents never leave the backend.
 - A read of a file the user cannot read fails with the host's message. It is
   not shown as empty.
+
+Project file reads use the same application IPC boundary as terminal output.
+`Channel<OutputChunk>` sends file bytes as `InvokeResponseBody::Raw` and
+the frontend receives them as `ArrayBuffer` chunks. The `fs_write` command
+accepts file bytes as `InvokeBody::Raw`. Tauri 2 handles the internal webview
+framing, including direct delivery for chunks smaller than 1 KiB.
 
 ### Encodings and line endings
 
@@ -273,10 +279,12 @@ arrive during a write coalesce into one more write of the latest text.
 | 3 | Conflict check against the baseline (next section). It records the identity it observed: size, modification time, mode and hash. | Conflict, edits kept, Reload, Compare or Overwrite. A target that vanished since step 2 goes to Recreate. |
 | 4 | Create `.<name>.tauminus-save-<random>` in the target's folder with `EXCL`, mode 0600. Write in chunks. Ask the server to flush (`fsync@openssh.com`) when it offers it. Set the target's mode on the handle, without setuid, setgid or sticky, as an upload does (ADR 0010). Close. | Remove the staged file, report Not saved. If the connection is gone the removal cannot run: see disconnect below. |
 | 5 | Eligibility, second check: same policy version as step 2. Then the content recheck: `stat` of the target, a read of it and its SHA-256, then `stat` again. Size, modification time and hash must equal the baseline in force (see Conflicts: the last confirmed one, or the one the user approved with Overwrite). Mode is not compared. | Remove the staged file. Conflict if the target differs or changed during the read, Recreate if it is gone. Not saved on a policy change. |
-| 6 | Replace: `posix-rename@openssh.com` on SFTP, `rename` on the local file system. | `CannotReplace` (below), or the host's error with the original untouched. |
+| 6 | Recheck that the existing destination is an editable regular file. Verify its kind and applicable ownership, hard-link and access restrictions, then replace using `renameat` on POSIX, `FileRenameInformationEx` with `FILE_RENAME_POSIX_SEMANTICS` on Windows, or `posix-rename@openssh.com` on SFTP. | Remove the staged file if the editability check fails and report the reason. The replacement can also fail with `CannotReplace` (below), `NotFound` if the destination is already gone when first checked, or the host's error. |
 | 7 | `stat` the target, record the new baseline (size, time and mode from that `stat`, hash from the bytes written), show Saved with the time. | The write is done. A failed `stat` keeps the old baseline, so the next save reports a conflict instead of overwriting blindly. |
 
-Step 5 is the last act before the rename. Nothing is staged or read after it.
+Step 5 is the last baseline comparison before the rename. With the staged
+file complete, step 6 rechecks editability and verifies destination metadata
+before committing it.
 Saved shows only after step 6 returns success. A reply lost in step 6 is
 covered under disconnect.
 
@@ -298,8 +306,11 @@ refuses server names ending in `.tauminus-part`. A name with
   target's, since a rename would change who owns the path. In a save that file
   is the staged file. In the tree's move it is the source (see the tree
   section);
-- on This computer (Unix), the target has more than one hard link, since a
-  rename would detach the others.
+- on This computer, the target has more than one hard link, since a rename
+  would detach the others;
+- the pre-commit check detects a change in the destination's kind or access
+  restrictions, or Windows cannot perform the extended rename with the
+  verified destination handle open.
 
 The original and the unsaved edits both survive, the staged file is removed,
 and **Save as** is offered. Remote hard links, ACLs and extended attributes
@@ -391,21 +402,43 @@ The options:
   again after the dialog, step 5 raises a new conflict and the user chooses
   again. Success sets a new baseline.
 
-One window remains. It runs from the end of the recheck in step 5 (the
-second `stat`) to the moment the server applies the rename in step 6. That is
-about one round trip to the host, 20 to 200 ms in this ADR's workload, and
-microseconds to milliseconds locally. A writer that lands inside it is replaced. It goes unseen when the
-recheck has already read the bytes it changed, or when the change keeps the
-size and the one-second time the second `stat` compared. SFTP
-version 3 has no conditional rename, no compare-and-swap and no portable
-lock, so the check and the rename cannot be made one step over SFTP. The
-recheck sits last and the staged file is complete before it, so the window
-does not grow with the file's size.
+A conflict can go undetected between the final baseline comparison in step 5
+and the rename in step 6. The final editability check can refuse newly
+ineligible content. A concurrent edit that leaves the file eligible can still
+be replaced. SFTP version 3 has no conditional rename, no compare-and-swap
+and no portable lock, so the checks and the rename cannot be made one step
+over SFTP.
 
 If the rename lands over a newer edit, the user sees Saved. The other
 writer's change is gone from the file, and no copy of the replaced file is
 kept, because keeping one by renaming it away first would leave a moment with
 no file. This residual risk is accepted.
+
+The same check-to-rename window applies to a change in permissions or DACL,
+a type swap, or removal. Unix and SFTP compare the current destination kind
+and regular-file mode with the values used for staging. Windows reads the
+current DACL at publication, applies it to the staged file, and verifies the
+destination's identity and DACL again while holding the original handle.
+Changes observed in those pre-commit checks return `CannotReplace` or
+`NotFound`. In particular, a change during staging that disagrees with the
+saved kind or mode is refused before publication.
+
+POSIX `renameat`, Windows `FileRenameInformationEx` with
+`FILE_RENAME_POSIX_SEMANTICS`, and SFTP v3 `posix-rename@openssh.com` commit
+against a destination name. They cannot make the rename conditional on the
+checked destination handle or permissions. On Windows, denying delete sharing
+on the held handle would also block the replacement. A concurrent change inside
+the final syscall or SFTP round-trip window by any actor with permission to
+modify the destination or its containing directory (including another account
+in a shared writable directory on a local or remote host) remains an accepted
+residual risk.
+
+SFTP v3 provides no inode or stable file ID and no handle-bound rename or
+remove. `SftpStage` compares the staged file's size, mode, uid, gid and mtime
+before sending `posix-rename@openssh.com`, a no-replace rename, or `remove`.
+A substitution with identical metadata by an actor with write access to the
+containing directory remains an accepted protocol limitation alongside the
+SFTP v3 path-binding limitation described above.
 
 ### Disconnect and restart
 

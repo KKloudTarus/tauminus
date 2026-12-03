@@ -11,11 +11,11 @@ use std::path::{Component, Path, PathBuf};
 use nix::dir::Dir;
 use nix::errno::Errno;
 use nix::fcntl::{self, AtFlags, OFlag};
-use nix::sys::stat::{FileStat, Mode, SFlag, fstatat, mkdirat};
+use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use tauminus_app::ports::{EntryKind, FsError, FsStat, RemoteEntry};
 
-use super::{RenameMode, map_io, read_listing, relative_path};
+use super::{RenameMode, map_io, read_listing, relative_path, stage_changed, utf8_name};
 
 #[derive(Debug)]
 pub(super) struct Root {
@@ -28,6 +28,13 @@ pub(super) struct Located {
     parent: File,
     leaf: OsString,
     path: PathBuf,
+}
+
+pub(super) type StageIdentity = (nix::libc::dev_t, nix::libc::ino_t);
+
+pub(super) fn stage_identity(file: &File, path: &Path) -> Result<StageIdentity, FsError> {
+    let stat = fstat(file.as_raw_fd()).map_err(|_| stage_changed(path))?;
+    Ok((stat.st_dev, stat.st_ino))
 }
 
 const DIR_FLAGS: OFlag = OFlag::O_DIRECTORY.union(OFlag::O_NOFOLLOW);
@@ -209,7 +216,35 @@ impl Located {
         self.open(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL, mode)
     }
 
-    pub(super) fn remove(&self) -> Result<(), FsError> {
+    pub(super) fn verify_stage(
+        &self,
+        file: &File,
+        identity: StageIdentity,
+    ) -> Result<FsStat, FsError> {
+        let fd = self.parent.as_raw_fd();
+        let held = stage_identity(file, &self.path)?;
+        let named = fstatat(
+            Some(fd),
+            self.leaf.as_os_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .map_err(|_| stage_changed(&self.path))?;
+        if held != identity || (named.st_dev, named.st_ino) != identity {
+            return Err(stage_changed(&self.path));
+        }
+        stat_from_metadata(&named, &self.leaf, &self.path)
+    }
+
+    pub(super) fn discard_stage(
+        &self,
+        file: &File,
+        identity: StageIdentity,
+    ) -> Result<(), FsError> {
+        self.verify_stage(file, identity)?;
+        self.remove()
+    }
+
+    fn remove(&self) -> Result<(), FsError> {
         unlinkat(
             Some(self.parent.as_raw_fd()),
             self.leaf.as_os_str(),
@@ -280,11 +315,15 @@ fn map_errno(error: Errno, path: &Path) -> FsError {
 fn stat_at(parent: RawFd, leaf: &OsStr, name: &OsStr, path: &Path) -> Result<FsStat, FsError> {
     let metadata = fstatat(Some(parent), leaf, AtFlags::AT_SYMLINK_NOFOLLOW)
         .map_err(|error| map_errno(error, path))?;
+    stat_from_metadata(&metadata, name, path)
+}
+
+fn stat_from_metadata(metadata: &FileStat, name: &OsStr, path: &Path) -> Result<FsStat, FsError> {
     let size = unsigned(metadata.st_size);
     Ok(FsStat {
         entry: RemoteEntry {
-            name: name.to_string_lossy().into_owned(),
-            kind: file_kind(&metadata),
+            name: utf8_name(name, path)?.to_owned(),
+            kind: file_kind(metadata),
             size: size.unwrap_or(0),
             modified: unsigned(metadata.st_mtime),
             mode: Some(mode_bits(metadata.st_mode & 0o7777)),
@@ -367,4 +406,16 @@ fn rename_exclusive(from_fd: RawFd, from: &OsStr, to_fd: RawFd, to: &OsStr) -> n
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn rename_exclusive(_: RawFd, _: &OsStr, _: RawFd, _: &OsStr) -> nix::Result<()> {
     Err(Errno::ENOSYS)
+}
+
+pub(super) fn local_umask() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        status
+            .lines()
+            .find_map(|line| u32::from_str_radix(line.strip_prefix("Umask:")?.trim(), 8).ok())
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }

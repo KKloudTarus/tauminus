@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use tauminus_app::ports::{
-    BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, RemoteEntry,
+    BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, ProjectStage,
+    PublishTarget, RemoteEntry,
 };
 use tauminus_domain::OsFamily;
 use tauminus_domain::project_files::{LIST_MAX_ENTRIES, LIST_MAX_NAME_BYTES};
@@ -40,24 +41,30 @@ use platform::{Located, Root};
 enum RenameMode {
     NoReplace,
     Replace,
-    PublishReplace,
+    PublishReplace(PublishTarget),
 }
 
 /// Local filesystem adapter for This computer.
 #[derive(Debug, Default)]
 pub struct LocalProjectFs {
     root: Option<Arc<Root>>,
+    #[cfg(all(test, unix))]
+    after_copy: Option<fn(&Path)>,
 }
 
 impl LocalProjectFs {
     #[must_use]
     pub const fn new() -> Self {
-        Self { root: None }
+        Self {
+            root: None,
+            #[cfg(all(test, unix))]
+            after_copy: None,
+        }
     }
 
     fn rooted<T: Send + 'static>(
         &self,
-        work: impl FnOnce(&Root) -> Result<T, FsError> + Send + 'static,
+        work: impl FnOnce(&Arc<Root>) -> Result<T, FsError> + Send + 'static,
     ) -> BoxFuture<'static, Result<T, FsError>> {
         let root = self.root.clone();
         Box::pin(async move {
@@ -76,15 +83,19 @@ impl LocalProjectFs {
         self.rooted(move |root| {
             let from = root.locate(&from)?;
             let to = root.locate(&to)?;
-            if !matches!(mode, RenameMode::NoReplace) {
-                let source = from.lstat()?;
+            #[cfg(unix)]
+            let mode = if matches!(mode, RenameMode::Replace) {
                 match to.lstat() {
-                    Ok(target) => check_replacement(&source, &target, to.path())?,
-                    // The destination disappeared after the app decided to replace it.
-                    Err(FsError::NotFound(_)) => return from.rename(&to, RenameMode::NoReplace),
+                    Ok(target) => {
+                        check_replacement(&from.lstat()?, &target, to.path())?;
+                        mode
+                    }
+                    Err(FsError::NotFound(_)) => RenameMode::NoReplace,
                     Err(error) => return Err(error),
                 }
-            }
+            } else {
+                mode
+            };
             from.rename(&to, mode)
         })
     }
@@ -100,6 +111,8 @@ impl ProjectFs for LocalProjectFs {
             let root = run_blocking(move || Root::open(root)).await?;
             Ok(Arc::new(Self {
                 root: Some(Arc::new(root)),
+                #[cfg(all(test, unix))]
+                after_copy: self.after_copy,
             }) as Arc<dyn ProjectFs>)
         })
     }
@@ -165,12 +178,12 @@ impl ProjectFs for LocalProjectFs {
         staged_path: &'a str,
         data: &'a [u8],
         mode: Option<u32>,
-    ) -> BoxFuture<'a, Result<FsStat, FsError>> {
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
         let staged = PathBuf::from(staged_path);
         let data = data.to_vec();
         self.rooted(move |root| {
             let staged = root.locate(&staged)?;
-            write_staged_file(&staged, mode, |file| {
+            write_staged_file(root, &staged, mode, |file| {
                 file.write_all(&data)
                     .map_err(|error| map_io(error, staged.path()))
             })
@@ -182,19 +195,25 @@ impl ProjectFs for LocalProjectFs {
         from: &'a str,
         staged_to: &'a str,
         mode: Option<u32>,
-    ) -> BoxFuture<'a, Result<FsStat, FsError>> {
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
         let from = PathBuf::from(from);
         let staged = PathBuf::from(staged_to);
+        #[cfg(all(test, unix))]
+        let after_copy = self.after_copy;
         self.rooted(move |root| {
             let mut source = root.locate(&from)?.open_regular(false)?;
             let staged = root.locate(&staged)?;
-            write_staged_file(&staged, mode, |file| {
+            write_staged_file(root, &staged, mode, |file| {
                 let mut buf = vec![0; COPY_CHUNK];
                 loop {
                     let count = source
                         .read(&mut buf)
                         .map_err(|error| map_io(error, &from))?;
                     if count == 0 {
+                        #[cfg(all(test, unix))]
+                        if let Some(hook) = after_copy {
+                            hook(&from);
+                        }
                         return Ok(());
                     }
                     file.write_all(&buf[..count])
@@ -202,16 +221,6 @@ impl ProjectFs for LocalProjectFs {
                 }
             })
         })
-    }
-
-    fn remove_staged<'a>(&'a self, staged_path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
-        let staged = PathBuf::from(staged_path);
-        self.rooted(
-            move |root| match root.locate(&staged).and_then(|path| path.remove()) {
-                Err(FsError::NotFound(_)) => Ok(()),
-                result => result,
-            },
-        )
     }
 
     fn rename_no_replace<'a>(
@@ -228,14 +237,6 @@ impl ProjectFs for LocalProjectFs {
         to: &'a str,
     ) -> BoxFuture<'a, Result<(), FsError>> {
         self.rename(from, to, RenameMode::Replace)
-    }
-
-    fn publish_replace<'a>(
-        &'a self,
-        staged_path: &'a str,
-        to: &'a str,
-    ) -> BoxFuture<'a, Result<(), FsError>> {
-        self.rename(staged_path, to, RenameMode::PublishReplace)
     }
 
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
@@ -264,7 +265,7 @@ impl ProjectReadHandle for LocalRead {
                     .lock()
                     .map_err(|error| FsError::Io(error.to_string()))?;
                 let meta = file.metadata().map_err(|error| map_io(error, &path))?;
-                Ok(meta_to_stat(&path, &meta))
+                meta_to_stat(&path, &meta)
             })
             .await
         })
@@ -335,19 +336,19 @@ fn read_listing<N: AsRef<OsStr>>(
         if raw == "." || raw == ".." {
             continue;
         }
-        let name = raw.to_string_lossy();
-        if name.len() > MAX_LIST_NAME {
-            continue;
-        }
+        let len = raw.as_encoded_bytes().len();
         seen += 1;
-        name_bytes += name.len();
+        name_bytes += len;
         if seen > LIST_MAX_ENTRIES || name_bytes > LIST_MAX_NAME_BYTES {
             return Err(FsError::TooManyEntries(LIST_MAX_ENTRIES));
         }
+        let Some(name) = raw.to_str().filter(|_| len <= MAX_LIST_NAME) else {
+            continue;
+        };
         match stat(raw) {
             Ok(meta) => entries.push(meta.entry),
             Err(FsError::PermissionDenied(_)) => entries.push(RemoteEntry {
-                name: name.into_owned(),
+                name: name.to_owned(),
                 kind: EntryKind::NoAccess,
                 size: 0,
                 modified: None,
@@ -390,8 +391,10 @@ fn relative_path<'a>(
 )]
 fn apply_mode(file: &File, mode: Option<u32>, path: &Path) -> Result<(), FsError> {
     #[cfg(unix)]
-    if let Some(bits) = mode {
+    {
         use std::os::unix::fs::PermissionsExt as _;
+        let bits =
+            mode.unwrap_or_else(|| platform::local_umask().map_or(0o600, |mask| 0o644 & !mask));
         file.set_permissions(std::fs::Permissions::from_mode(bits & 0o777))
             .map_err(|e| map_io(e, path))?;
     }
@@ -401,11 +404,14 @@ fn apply_mode(file: &File, mode: Option<u32>, path: &Path) -> Result<(), FsError
 }
 
 fn write_staged_file(
+    root: &Arc<Root>,
     staged: &Located,
     mode: Option<u32>,
     write: impl FnOnce(&mut File) -> Result<(), FsError>,
-) -> Result<FsStat, FsError> {
+) -> Result<Box<dyn ProjectStage>, FsError> {
     let mut file = staged.create(true)?;
+    #[cfg(unix)]
+    let identity = platform::stage_identity(&file, staged.path())?;
     let result = (|| {
         write(&mut file)?;
         apply_mode(&file, mode, staged.path())?;
@@ -414,15 +420,127 @@ fn write_staged_file(
         let meta = file
             .metadata()
             .map_err(|error| map_io(error, staged.path()))?;
-        Ok(meta_to_stat(staged.path(), &meta))
+        meta_to_stat(staged.path(), &meta)
     })();
-    if result.is_err() {
-        drop(file);
-        let _ = staged.remove();
+    match result {
+        Ok(stat) => Ok(Box::new(LocalStage {
+            root: Arc::clone(root),
+            path: staged.path().to_owned(),
+            file,
+            #[cfg(unix)]
+            identity,
+            stat,
+            finished: false,
+        })),
+        Err(error) => {
+            #[cfg(unix)]
+            let _ = staged.discard_stage(&file, identity);
+            #[cfg(windows)]
+            let _ = staged.discard_stage(&file);
+            Err(error)
+        }
     }
-    result
 }
 
+struct LocalStage {
+    root: Arc<Root>,
+    path: PathBuf,
+    file: File,
+    #[cfg(unix)]
+    identity: platform::StageIdentity,
+    stat: FsStat,
+    finished: bool,
+}
+
+impl LocalStage {
+    fn publish(
+        mut self: Box<Self>,
+        to: &str,
+        mode: RenameMode,
+    ) -> BoxFuture<'static, Result<(), FsError>> {
+        let to = PathBuf::from(to);
+        run_blocking_future(move || {
+            let target = self.root.locate(&to)?;
+            #[cfg(unix)]
+            {
+                let staged = self
+                    .root
+                    .locate(&self.path)
+                    .map_err(|_| stage_changed(&self.path))?;
+                let source_stat = staged.verify_stage(&self.file, self.identity)?;
+                if let RenameMode::PublishReplace(expected) = mode {
+                    let target_stat = target.lstat()?;
+                    check_publish_target(&source_stat, &target_stat, expected, target.path())?;
+                    check_replacement(&source_stat, &target_stat, target.path())?;
+                }
+                staged.rename(&target, mode)?;
+            }
+            #[cfg(windows)]
+            target.publish_stage(&self.file, mode)?;
+            self.finished = true;
+            Ok(())
+        })
+    }
+
+    fn cleanup(&self) -> Result<(), FsError> {
+        #[cfg(unix)]
+        return self
+            .root
+            .locate(&self.path)?
+            .discard_stage(&self.file, self.identity);
+        #[cfg(windows)]
+        platform::discard_stage(&self.file, &self.path)
+    }
+}
+
+impl Drop for LocalStage {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.cleanup();
+        }
+    }
+}
+
+impl ProjectStage for LocalStage {
+    fn stat(&self) -> &FsStat {
+        &self.stat
+    }
+
+    fn publish_replace(
+        self: Box<Self>,
+        to: &str,
+        expected: PublishTarget,
+    ) -> BoxFuture<'static, Result<(), FsError>> {
+        self.publish(to, RenameMode::PublishReplace(expected))
+    }
+
+    fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>> {
+        self.publish(to, RenameMode::NoReplace)
+    }
+
+    fn discard(mut self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
+        run_blocking_future(move || {
+            self.finished = true;
+            self.cleanup()
+        })
+    }
+}
+
+fn run_blocking_future<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, FsError> + Send + 'static,
+) -> BoxFuture<'static, Result<T, FsError>> {
+    Box::pin(run_blocking(work))
+}
+
+#[cfg(unix)]
+fn stage_changed(path: &Path) -> FsError {
+    FsError::CannotReplace {
+        path: path.display().to_string(),
+        reason: "staged file changed before publication".into(),
+    }
+}
+
+#[cfg(unix)]
 fn check_replacement(source: &FsStat, target: &FsStat, to: &Path) -> Result<(), FsError> {
     let cannot_replace = |reason: &str| FsError::CannotReplace {
         path: to.display().to_string(),
@@ -442,16 +560,44 @@ fn check_replacement(source: &FsStat, target: &FsStat, to: &Path) -> Result<(), 
     Ok(())
 }
 
-fn meta_to_stat(path: &Path, meta: &Metadata) -> FsStat {
-    let name = path.file_name().map_or_else(
-        || path.to_string_lossy().into_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    FsStat {
-        entry: meta_to_entry(name, meta),
+#[cfg(unix)]
+fn check_publish_target(
+    source: &FsStat,
+    target: &FsStat,
+    expected: PublishTarget,
+    path: &Path,
+) -> Result<(), FsError> {
+    let cannot_replace = |reason: &str| FsError::CannotReplace {
+        path: path.display().to_string(),
+        reason: reason.into(),
+    };
+    if target.entry.kind != expected.kind {
+        return Err(cannot_replace("target type changed before replacement"));
+    }
+    if expected.kind == EntryKind::File {
+        let target_mode = target.entry.mode.map(|mode| mode & 0o777);
+        let source_mode = source.entry.mode.map(|mode| mode & 0o777);
+        if target_mode.is_none() || target_mode != expected.mode || target_mode != source_mode {
+            return Err(cannot_replace(
+                "target permissions changed before replacement",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn utf8_name<'a>(name: &'a OsStr, path: &Path) -> Result<&'a str, FsError> {
+    name.to_str()
+        .ok_or_else(|| FsError::Io(format!("{}: filename is not valid UTF-8", path.display())))
+}
+
+fn meta_to_stat(path: &Path, meta: &Metadata) -> Result<FsStat, FsError> {
+    let name = utf8_name(path.file_name().unwrap_or(path.as_os_str()), path)?;
+    Ok(FsStat {
+        entry: meta_to_entry(name.to_owned(), meta),
         known_size: Some(meta.len()),
         hard_links: hard_links_of(meta),
-    }
+    })
 }
 
 fn meta_to_entry(name: String, meta: &Metadata) -> RemoteEntry {
@@ -551,7 +697,7 @@ mod tests {
 
     use super::LocalProjectFs;
 
-    fn temp_dir(label: &str) -> std::path::PathBuf {
+    pub(super) fn temp_dir(label: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -606,6 +752,253 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(dest_dir.join("marker")).unwrap(), b"source");
         drop(fs);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listing_marks_children_without_search_access() {
+        use std::os::unix::fs::PermissionsExt as _;
+        #[allow(
+            unsafe_code,
+            reason = "nix builds without its user feature in this crate"
+        )]
+        // SAFETY: geteuid takes no arguments and has no memory safety preconditions.
+        let uid = unsafe { nix::libc::geteuid() };
+        if uid == 0 {
+            return;
+        }
+        let root = temp_dir("no-search");
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("child"), b"contents").unwrap();
+        let fs = Arc::new(LocalProjectFs::new())
+            .bind_root(root.to_str().unwrap())
+            .await
+            .unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let result = fs.list(sub.to_str().unwrap()).await;
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let entries = result.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "child");
+        assert_eq!(entries[0].kind, tauminus_app::ports::EntryKind::NoAccess);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn writing_a_new_local_file_respects_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tauminus_app::project_files::contract::project_files_for_test;
+        use tauminus_app::{ProjectScope, WriteOptions};
+        use tauminus_domain::{HostRef, OsFamily};
+        let root = temp_dir("write-umask");
+        let files = project_files_for_test(Arc::new(LocalProjectFs::new()));
+        let scope = ProjectScope {
+            host: HostRef::Local,
+            root: HostPath::parse(OsFamily::Posix, root.to_str().unwrap()).unwrap(),
+        };
+        files
+            .write(&scope, "new", "content", WriteOptions::default())
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(root.join("new"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        std::fs::remove_dir_all(root).unwrap();
+        #[cfg(target_os = "linux")]
+        let expected = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    u32::from_str_radix(line.strip_prefix("Umask:")?.trim(), 8).ok()
+                })
+            })
+            .map_or(0o600, |mask| 0o644 & !mask);
+        #[cfg(not(target_os = "linux"))]
+        let expected = 0o600;
+        assert_eq!(mode, expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn swapped_stage_is_neither_published_nor_removed() {
+        use tauminus_app::ports::{EntryKind, FsError, PublishTarget};
+        let root = temp_dir("swapped-stage");
+        let fs = Arc::new(LocalProjectFs::new())
+            .bind_root(root.to_str().unwrap())
+            .await
+            .unwrap();
+        let target = root.join("target");
+        let source = root.join("source");
+        let staged = root.join("staged");
+        std::fs::write(&target, b"original").unwrap();
+        std::fs::write(&source, b"source").unwrap();
+        let target_path = target.to_str().unwrap();
+        let staged_path = staged.to_str().unwrap();
+        for copy in [false, true] {
+            let stage = if copy {
+                fs.copy_to_staged(source.to_str().unwrap(), staged_path, None)
+                    .await
+                    .unwrap()
+            } else {
+                fs.write_staged(staged_path, b"staged", None).await.unwrap()
+            };
+            assert_eq!(std::fs::read(&target).unwrap(), b"original");
+            std::fs::rename(&staged, root.join("retired")).unwrap();
+            std::fs::write(&staged, b"foreign").unwrap();
+            let expected = PublishTarget {
+                kind: EntryKind::File,
+                mode: fs.lstat(target_path).await.unwrap().entry.mode,
+            };
+            assert!(matches!(
+                stage.publish_replace(target_path, expected).await,
+                Err(FsError::CannotReplace { .. })
+            ));
+            assert_eq!(std::fs::read(&target).unwrap(), b"original");
+            assert_eq!(std::fs::read(&staged).unwrap(), b"foreign");
+            std::fs::remove_file(&staged).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publish_refuses_permissions_tightened_after_staging() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tauminus_app::ports::FsError;
+
+        let root = temp_dir("publish-mode-change");
+        let path = root.to_str().unwrap();
+        let fs = Arc::new(LocalProjectFs::new())
+            .bind_root(path)
+            .await
+            .unwrap();
+        let target = root.join("target.txt");
+        let staged = root.join("staged.txt");
+        let staged_path = staged.to_str().unwrap();
+        let target_path = target.to_str().unwrap();
+        std::fs::write(&target, b"original").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let stage = fs
+            .write_staged(staged_path, b"staged", Some(0o644))
+            .await
+            .unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let result = stage
+            .publish_replace(
+                target_path,
+                tauminus_app::ports::PublishTarget {
+                    kind: tauminus_app::ports::EntryKind::File,
+                    mode: Some(0o644),
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(FsError::CannotReplace { .. })),
+            "{result:?}"
+        );
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_refuses_permissions_tightened_during_staging() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use tauminus_app::ports::FsError;
+        use tauminus_app::project_files::contract::project_files_for_test;
+        use tauminus_app::project_files::{ProjectFilesError, ProjectScope};
+        use tauminus_domain::HostRef;
+
+        let root = temp_dir("copy-mode-change");
+        let target = root.join("target.txt");
+        std::fs::write(root.join("source.txt"), b"source").unwrap();
+        std::fs::write(&target, b"original").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let fs = Arc::new(LocalProjectFs {
+            after_copy: Some(|source| {
+                std::fs::set_permissions(
+                    source.with_file_name("target.txt"),
+                    std::fs::Permissions::from_mode(0o600),
+                )
+                .unwrap();
+            }),
+            ..LocalProjectFs::new()
+        });
+        let scope = ProjectScope {
+            host: HostRef::Local,
+            root: HostPath::parse(fs.family(), root.to_str().unwrap()).unwrap(),
+        };
+        let result = project_files_for_test(fs)
+            .copy(&scope, "source.txt", "target.txt", true)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(ProjectFilesError::Fs(FsError::CannotReplace { .. }))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listing_never_returns_a_lossy_filename() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        use tauminus_app::project_files::contract::project_files_for_test;
+        use tauminus_app::project_files::{ProjectScope, WriteOptions};
+        use tauminus_domain::HostRef;
+
+        let root = temp_dir("non-utf8-listing");
+        let invalid = root.join(OsStr::from_bytes(b"note-\xff.txt"));
+        let valid_name = "note-\u{FFFD}.txt";
+        let valid = root.join(valid_name);
+        std::fs::write(&invalid, b"non-UTF-8 name").unwrap();
+        std::fs::write(&valid, b"UTF-8 name").unwrap();
+
+        let fs = Arc::new(LocalProjectFs::new());
+        let path = root.to_str().unwrap();
+        let scope = ProjectScope {
+            host: HostRef::Local,
+            root: HostPath::parse(fs.family(), path).unwrap(),
+        };
+        let bound = Arc::clone(&fs).bind_root(path).await.unwrap();
+        let entries = bound.list(path).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, valid_name);
+
+        let project = project_files_for_test(fs);
+        let listing = project.list(&scope, path).await.unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        let raw_name = &listing.entries[0].raw_name;
+        assert_eq!(raw_name, valid_name);
+        project
+            .write(&scope, raw_name, "edited", WriteOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&valid).unwrap(), b"edited");
+        assert_eq!(std::fs::read(&invalid).unwrap(), b"non-UTF-8 name");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

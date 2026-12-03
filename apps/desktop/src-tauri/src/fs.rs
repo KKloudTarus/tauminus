@@ -17,7 +17,7 @@ use tauminus_app::{
     RangeOutcome, ReadOutcome, WriteOptions, WriteOutcome,
 };
 use tauminus_domain::ProjectId;
-use tauminus_domain::project_files::{FileEncoding, LineEnding, SizeClass};
+use tauminus_domain::project_files::{FileEncoding, LineEnding, MAX_EDIT_BYTES, SizeClass};
 use tauri::State;
 use tauri::ipc::{Channel, InvokeBody, Request};
 
@@ -30,6 +30,7 @@ const CHANNEL_CHUNK: usize = 64 * 1024;
 
 /// Header carrying UTF-8 JSON metadata for raw-binary `fs_write` requests.
 pub(crate) const FS_WRITE_META_HEADER: &str = "x-tauminus-fs-write";
+const MAX_WRITE_META_BYTES: usize = 16 * 1024;
 
 /// Strict file codec backed by `tauminus-charset`, keeping `encoding_rs`
 /// confined to that adapter crate (`deny.toml`).
@@ -390,6 +391,12 @@ pub(crate) async fn fs_write(
                 format!("missing {FS_WRITE_META_HEADER} header"),
             )
         })?;
+    if raw_meta.len() > MAX_WRITE_META_BYTES {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            format!("{FS_WRITE_META_HEADER} header exceeds {MAX_WRITE_META_BYTES} bytes"),
+        ));
+    }
     let meta: FsWriteMeta = serde_json::from_str(raw_meta).map_err(|e| {
         CommandError::new(
             ErrorCode::InvalidArgument,
@@ -405,6 +412,12 @@ pub(crate) async fn fs_write(
             ));
         }
     };
+    if bytes.len() as u64 > MAX_EDIT_BYTES * 3 {
+        return Err(CommandError::new(
+            ErrorCode::LimitReached,
+            "fs_write body exceeds the raw byte limit",
+        ));
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| {
         CommandError::new(
             ErrorCode::InvalidArgument,

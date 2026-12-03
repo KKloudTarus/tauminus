@@ -9,9 +9,10 @@
 //! canonical root before any I/O; file tree operations include create, rename,
 //! move and copy, and deliberately expose no delete operation (`11-R4`).
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tauminus_domain::project_files::{
@@ -22,9 +23,11 @@ use tauminus_domain::project_files::{
 };
 use tauminus_domain::{HostPath, HostRef, OsFamily, PathError};
 use thiserror::Error;
+use zeroize::Zeroize as _;
 
 use crate::ports::{
-    EntryKind, FileCodec, FsError, HostFs, ProjectFs, ProjectReadHandle, RemoteEntry,
+    EntryKind, FileCodec, FsError, FsStat, HostFs, ProjectFs, ProjectReadHandle, PublishTarget,
+    RemoteEntry,
 };
 
 /// Identifies the project root and host that confines a file operation.
@@ -209,24 +212,15 @@ impl std::fmt::Debug for ProjectFiles {
 impl ProjectFiles {
     #[must_use]
     pub fn new(hosts: Arc<dyn HostFs>, codec: Arc<dyn FileCodec>) -> Self {
-        let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| {
-            d.as_secs()
-                .wrapping_mul(1_000_000_000)
-                .wrapping_add(u64::from(d.subsec_nanos()))
-        });
         Self {
             hosts,
             codec,
-            nonce: AtomicU64::new(seed ^ 0x9E37_79B9_7F4A_7C15),
+            nonce: AtomicU64::new(0),
         }
     }
 
     fn next_nonce(&self) -> u64 {
-        // SplitMix64 mixing so consecutive staged names are unpredictable and unique.
-        let mut x = self.nonce.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        x ^ (x >> 31)
+        RandomState::new().hash_one(self.nonce.fetch_add(1, Ordering::Relaxed))
     }
 
     async fn open_root(
@@ -308,7 +302,7 @@ impl ProjectFiles {
         forced_encoding: Option<FileEncoding>,
     ) -> Result<ReadOutcome, ProjectFilesError> {
         let fs = self.open_root(scope).await?;
-        let (_, resolved) = confine_existing(fs.as_ref(), &scope.root, path).await?;
+        let (original, resolved) = confine_existing(fs.as_ref(), &scope.root, path).await?;
         let stat = fs.stat(resolved.as_str()).await?;
         if stat.entry.kind != EntryKind::File {
             return Ok(ReadOutcome::MetadataOnly {
@@ -317,7 +311,14 @@ impl ProjectFiles {
             });
         }
         let handle = fs.open_read(resolved.as_str()).await?;
-        let result = self.read_open(handle.as_ref(), forced_encoding).await;
+        let result = self
+            .read_open(
+                handle.as_ref(),
+                original.file_name(),
+                resolved.file_name(),
+                forced_encoding,
+            )
+            .await;
         let closed = handle.close().await;
         result.and_then(|outcome| closed.map(|()| outcome).map_err(Into::into))
     }
@@ -325,9 +326,11 @@ impl ProjectFiles {
     async fn read_open(
         &self,
         handle: &dyn ProjectReadHandle,
+        original: Option<&str>,
+        resolved: Option<&str>,
         forced_encoding: Option<FileEncoding>,
     ) -> Result<ReadOutcome, ProjectFilesError> {
-        let (entry, content) = classify_open_file(handle).await?;
+        let (entry, content) = classify_open_file(handle, original, resolved).await?;
         let bytes = match content {
             OpenContent::Metadata(reason) => {
                 return Ok(ReadOutcome::MetadataOnly { entry, reason });
@@ -367,7 +370,7 @@ impl ProjectFiles {
         len: u64,
     ) -> Result<RangeOutcome, ProjectFilesError> {
         let fs = self.open_root(scope).await?;
-        let (_, resolved) = confine_existing(fs.as_ref(), &scope.root, path).await?;
+        let (original, resolved) = confine_existing(fs.as_ref(), &scope.root, path).await?;
         let pre_stat = fs.stat(resolved.as_str()).await?;
         if pre_stat.entry.kind == EntryKind::Dir {
             return Err(ProjectFilesError::IsADirectory);
@@ -378,7 +381,14 @@ impl ProjectFiles {
             )));
         }
         let handle = fs.open_read(resolved.as_str()).await?;
-        let result = range_open(handle.as_ref(), offset, len).await;
+        let result = range_open(
+            handle.as_ref(),
+            original.file_name(),
+            resolved.file_name(),
+            offset,
+            len,
+        )
+        .await;
         let closed = handle.close().await;
         result.and_then(|outcome| closed.map(|()| outcome).map_err(Into::into))
     }
@@ -403,6 +413,7 @@ impl ProjectFiles {
 
         let fs = self.open_root(scope).await?;
         let mut target = confine_target(fs.as_ref(), &scope.root, path).await?;
+        let original = target.file_name.clone();
 
         let mut existing = match fs.lstat(&target.full_path).await {
             Ok(stat) => Some(stat),
@@ -438,29 +449,41 @@ impl ProjectFiles {
                     target.full_path.clone(),
                 )));
             }
+            ensure_editable_target(fs.as_ref(), &target, &original).await?;
             fs.probe_writable(&target.full_path).await?;
         }
 
-        let default_mode = match scope.host {
-            HostRef::Local => 0o644,
-            HostRef::Saved(_) => 0o600,
+        let mode = match (&scope.host, &existing) {
+            (HostRef::Local, None) => None,
+            (host, target) => {
+                let default = if matches!(host, HostRef::Local) {
+                    0o644
+                } else {
+                    0o600
+                };
+                Some(preserve_mode(
+                    target.as_ref().and_then(|s| s.entry.mode),
+                    None,
+                    default,
+                ))
+            }
         };
-        let target_mode = existing.as_ref().and_then(|s| s.entry.mode);
-        let mode = preserve_mode(target_mode, None, default_mode);
 
         let staged_name = staged_file_name(&target.file_name, self.next_nonce());
         let staged_path = join_child(&target.parent, &staged_name);
 
-        let _staged_stat = fs.write_staged(&staged_path, &encoded, Some(mode)).await?;
-
-        let publish = if existing.is_some() {
-            fs.publish_replace(&staged_path, &target.full_path).await
+        let stage = fs.write_staged(&staged_path, &encoded, mode).await?;
+        let staged_mode = stage.stat().entry.mode;
+        if let Some(stat) = &existing {
+            if let Err(error) = ensure_editable_target(fs.as_ref(), &target, &original).await {
+                let _ = stage.discard().await;
+                return Err(error);
+            }
+            stage
+                .publish_replace(&target.full_path, publish_target(stat))
+                .await?;
         } else {
-            fs.rename_no_replace(&staged_path, &target.full_path).await
-        };
-        if let Err(err) = publish {
-            let _ = fs.remove_staged(&staged_path).await;
-            return Err(err.into());
+            stage.publish_no_replace(&target.full_path).await?;
         }
 
         let sha256 = sha256_hex(&encoded);
@@ -474,7 +497,7 @@ impl ProjectFiles {
                 kind: EntryKind::File,
                 size: bytes_written,
                 modified: None,
-                mode: Some(mode),
+                mode: staged_mode,
                 uid: None,
                 gid: None,
                 owner: None,
@@ -635,28 +658,38 @@ impl ProjectFiles {
         let staged_name = staged_file_name(&target.file_name, self.next_nonce());
         let staged_path = join_child(&target.parent, &staged_name);
 
-        let staged_stat = fs
+        let stage = fs
             .copy_to_staged(from_resolved.as_str(), &staged_path, Some(mode))
             .await?;
 
-        let publish = if existing_target.is_some() {
-            fs.publish_replace(&staged_path, &target.full_path).await
+        let staged_entry = stage.stat().entry.clone();
+        if let Some(stat) = &existing_target {
+            stage
+                .publish_replace(&target.full_path, publish_target(stat))
+                .await?;
         } else {
-            fs.rename_no_replace(&staged_path, &target.full_path).await
-        };
-        if let Err(err) = publish {
-            let _ = fs.remove_staged(&staged_path).await;
-            return Err(err.into());
+            stage.publish_no_replace(&target.full_path).await?;
         }
 
         let entry = match fs.stat(&target.full_path).await {
             Ok(stat) => stat.entry,
             Err(_) => RemoteEntry {
                 name: target.file_name,
-                ..staged_stat.entry
+                ..staged_entry
             },
         };
         Ok(FsEntry::from_remote(entry))
+    }
+}
+
+fn publish_target(stat: &FsStat) -> PublishTarget {
+    PublishTarget {
+        kind: stat.entry.kind,
+        mode: stat
+            .entry
+            .mode
+            .filter(|_| stat.entry.kind == EntryKind::File)
+            .map(|mode| mode & 0o777),
     }
 }
 
@@ -666,8 +699,35 @@ enum OpenContent {
     Editable(Vec<u8>),
 }
 
+async fn ensure_editable_target(
+    fs: &dyn ProjectFs,
+    target: &ConfinedTarget,
+    original: &str,
+) -> Result<(), ProjectFilesError> {
+    if is_private_key(original, &[]) || is_private_key(&target.file_name, &[]) {
+        return Err(ProjectFilesError::PrivateKey);
+    }
+    let handle = fs.open_read(&target.full_path).await?;
+    let classified =
+        classify_open_file(handle.as_ref(), Some(original), Some(&target.file_name)).await;
+    let closed = handle.close().await;
+    match classified?.1 {
+        OpenContent::Metadata(MetadataReason::PrivateKey) => Err(ProjectFilesError::PrivateKey),
+        OpenContent::Metadata(MetadataReason::Binary) => Err(ProjectFilesError::BinaryFile),
+        OpenContent::Metadata(MetadataReason::TooLarge) | OpenContent::Range => {
+            Err(ProjectFilesError::TooLargeToEdit)
+        }
+        OpenContent::Metadata(MetadataReason::NotRegularFile) => {
+            Err(FsError::NotAFile(target.full_path.clone()).into())
+        }
+        OpenContent::Editable(_) => Ok(closed?),
+    }
+}
+
 async fn classify_open_file(
     handle: &dyn ProjectReadHandle,
+    original: Option<&str>,
+    resolved: Option<&str>,
 ) -> Result<(FsEntry, OpenContent), FsError> {
     let stat = handle.stat().await?;
     let mut entry = FsEntry::from_remote(stat.entry);
@@ -679,7 +739,11 @@ async fn classify_open_file(
         .ok_or_else(|| FsError::Io("file size is unknown".into()))?;
     entry.size = size;
     entry.size_class = Some(classify_size(size));
-    if is_private_key(&entry.raw_name, &[]) {
+    if [original, resolved, Some(entry.raw_name.as_str())]
+        .into_iter()
+        .flatten()
+        .any(|name| is_private_key(name, &[]))
+    {
         return Ok((entry, OpenContent::Metadata(MetadataReason::PrivateKey)));
     }
     if size > MAX_READ_ONLY_BYTES {
@@ -694,11 +758,16 @@ async fn classify_open_file(
     } else {
         BINARY_WINDOW as u64
     };
-    let bytes = handle.read_at(0, limit).await?;
+    let mut bytes = handle.read_at(0, limit).await?;
     if is_private_key(&entry.raw_name, &bytes) {
+        bytes.zeroize();
         return Ok((entry, OpenContent::Metadata(MetadataReason::PrivateKey)));
     }
-    let whole = editable && bytes.len() as u64 <= MAX_EDIT_BYTES;
+    let bytes_read = bytes.len() as u64;
+    let whole = editable && bytes_read <= MAX_EDIT_BYTES;
+    if whole && bytes_read != size {
+        return Err(FsError::Io("file size changed during read".into()));
+    }
     if if whole {
         is_binary_whole(&bytes)
     } else {
@@ -707,16 +776,15 @@ async fn classify_open_file(
         return Ok((entry, OpenContent::Metadata(MetadataReason::Binary)));
     }
     if whole {
-        entry.size = bytes.len() as u64;
         return Ok((entry, OpenContent::Editable(bytes)));
     }
     if editable {
-        let refreshed = handle
-            .stat()
-            .await?
+        let refreshed = handle.stat().await?;
+        let refreshed_size = refreshed
             .known_size
             .ok_or_else(|| FsError::Io("file size is unknown".into()))?;
-        entry.size = refreshed.max(bytes.len() as u64);
+        entry.size = refreshed_size.max(bytes_read);
+        entry.modified = refreshed.entry.modified;
         entry.size_class = Some(classify_size(entry.size));
         if entry.size > MAX_READ_ONLY_BYTES {
             return Ok((entry, OpenContent::Metadata(MetadataReason::TooLarge)));
@@ -727,13 +795,13 @@ async fn classify_open_file(
 
 async fn range_open(
     handle: &dyn ProjectReadHandle,
+    original: Option<&str>,
+    resolved: Option<&str>,
     offset: u64,
     len: u64,
 ) -> Result<RangeOutcome, ProjectFilesError> {
-    let (entry, content) = classify_open_file(handle).await?;
-    let count = len
-        .clamp(1, RANGE_BYTES)
-        .min(entry.size.saturating_sub(offset));
+    let (entry, content) = classify_open_file(handle, original, resolved).await?;
+    let count = len.min(RANGE_BYTES).min(entry.size.saturating_sub(offset));
     let bytes = match content {
         OpenContent::Metadata(reason) => {
             return Err(match reason {
@@ -749,7 +817,14 @@ async fn range_open(
             data[start..start + count].to_vec()
         }
         OpenContent::Range if count == 0 => Vec::new(),
-        OpenContent::Range => handle.read_at(offset, count).await?,
+        OpenContent::Range => {
+            let bytes = handle.read_at(offset, count).await?;
+            let after = handle.stat().await?;
+            if after.known_size != Some(entry.size) || after.entry.modified != entry.modified {
+                return Err(FsError::Io("file changed during range read".into()).into());
+            }
+            bytes
+        }
     };
     let eof =
         offset.saturating_add(bytes.len() as u64) >= entry.size || (bytes.len() as u64) < count;
@@ -792,7 +867,7 @@ async fn confine_existing(
     if !resolved.within(&canonical_root) {
         return Err(ProjectFilesError::EscapesRoot);
     }
-    Ok((canonical_root, resolved))
+    Ok((lexical, resolved))
 }
 
 async fn confine_target(

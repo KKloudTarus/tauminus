@@ -10,7 +10,7 @@ use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, RawHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 
-use tauminus_app::ports::{FsError, FsStat, RemoteEntry};
+use tauminus_app::ports::{EntryKind, FsError, FsStat, PublishTarget, RemoteEntry};
 
 use super::{RenameMode, map_io, meta_to_stat, read_listing, relative_path};
 
@@ -37,6 +37,13 @@ const GENERIC_WRITE: u32 = 0x4000_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_DONT_REPARSE: u32 = 0x1000;
 const FILE_RENAME_INFORMATION: u32 = 10;
+const FILE_RENAME_INFORMATION_EX: u32 = 65;
+const FILE_RENAME_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+const FILE_RENAME_POSIX_SEMANTICS: u32 = 0x0000_0002;
+const STATUS_INVALID_INFO_CLASS: i32 = i32::from_ne_bytes(0xC000_0003_u32.to_ne_bytes());
+const STATUS_INVALID_PARAMETER: i32 = i32::from_ne_bytes(0xC000_000D_u32.to_ne_bytes());
+const STATUS_NOT_SUPPORTED: i32 = i32::from_ne_bytes(0xC000_00BB_u32.to_ne_bytes());
+const FILE_STANDARD_INFO_CLASS: u32 = 1;
 const FILE_DISPOSITION_INFORMATION: u32 = 13;
 const FILE_FULL_DIR_INFO: u32 = 14;
 const FILE_FULL_DIR_RESTART_INFO: u32 = 15;
@@ -45,6 +52,8 @@ const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_USER_CLASS: u32 = 1;
 const SE_FILE_OBJECT: u32 = 1;
+const OWNER_SECURITY_INFORMATION: u32 = 1;
+const GROUP_SECURITY_INFORMATION: u32 = 2;
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
 const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
@@ -77,10 +86,55 @@ struct IoStatus {
 
 #[repr(C)]
 struct FileRenameInfo {
-    replace: u32,
+    // BOOLEAN ReplaceIfExists for the old class, ULONG Flags for the Ex class.
+    flags: u32,
     root_directory: RawHandle,
     name_length: u32,
     file_name: [u16; 1],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ByHandleFileInformation {
+    attributes: u32,
+    creation_time: [u32; 2],
+    last_access_time: [u32; 2],
+    last_write_time: [u32; 2],
+    volume_serial: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+impl ByHandleFileInformation {
+    fn identity(&self) -> (u32, u32, u32) {
+        (
+            self.volume_serial,
+            self.file_index_high,
+            self.file_index_low,
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct FileStandardInfo {
+    allocation_size: i64,
+    end_of_file: i64,
+    number_of_links: u32,
+    delete_pending: u8,
+    directory: u8,
+}
+
+#[repr(C)]
+struct Acl {
+    revision: u8,
+    reserved: u8,
+    size: u16,
+    ace_count: u16,
+    reserved2: u16,
 }
 
 #[allow(
@@ -90,6 +144,7 @@ struct FileRenameInfo {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetFinalPathNameByHandleW(handle: RawHandle, path: *mut u16, len: u32, flags: u32) -> u32;
+    fn GetFileInformationByHandle(handle: RawHandle, info: *mut ByHandleFileInformation) -> i32;
     fn GetFileInformationByHandleEx(handle: RawHandle, class: u32, info: *mut u8, len: u32) -> i32;
     fn GetCurrentProcess() -> RawHandle;
     fn CloseHandle(handle: RawHandle) -> i32;
@@ -117,6 +172,7 @@ unsafe extern "system" {
         sd: *mut *mut std::ffi::c_void,
         sd_size: *mut u32,
     ) -> i32;
+    fn EqualSid(left: *const std::ffi::c_void, right: *const std::ffi::c_void) -> i32;
     fn GetSecurityInfo(
         handle: RawHandle,
         object_type: u32,
@@ -316,7 +372,7 @@ impl Located<'_> {
         let access = if write { GENERIC_WRITE } else { GENERIC_READ };
         let file = self.open(access, FILE_OPEN, FILE_NON_DIRECTORY_FILE, FILE_SHARE_ALL)?;
         let stat = file_stat(&file, &self.path)?;
-        if stat.entry.kind != tauminus_app::ports::EntryKind::File {
+        if stat.entry.kind != EntryKind::File {
             return Err(FsError::NotAFile(self.path.display().to_string()));
         }
         self.root.verified_path(&file, &self.path)?;
@@ -333,7 +389,11 @@ impl Located<'_> {
         relative_open_with_sd(
             &self.parent,
             leaf,
-            GENERIC_WRITE,
+            if staged {
+                GENERIC_WRITE | DELETE | WRITE_DAC | READ_CONTROL
+            } else {
+                GENERIC_WRITE
+            },
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE,
             FILE_SHARE_ALL,
@@ -342,35 +402,197 @@ impl Located<'_> {
         )
     }
 
-    pub(super) fn remove(&self) -> Result<(), FsError> {
-        let file = self.open(DELETE, FILE_OPEN, FILE_NON_DIRECTORY_FILE, FILE_SHARE_ALL)?;
-        set_information(&file, &1_u8, 1, FILE_DISPOSITION_INFORMATION, &self.path)
-    }
-
     pub(super) fn mkdir(&self) -> Result<(), FsError> {
         self.open(0, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_SHARE_ALL)
             .map(drop)
     }
 
+    pub(super) fn discard_stage(&self, file: &File) -> Result<(), FsError> {
+        discard_stage(file, &self.path)
+    }
+
     pub(super) fn rename(&self, to: &Self, mode: RenameMode) -> Result<(), FsError> {
-        let leaf = to.leaf.as_deref().ok_or(FsError::EscapesRoot)?;
-        // The relative destination keeps the rename anchored to the directory
-        // handle. MoveFileExW would resolve the destination again by name.
-        let publishing = matches!(mode, RenameMode::PublishReplace);
-        let access = if publishing {
-            DELETE | READ_CONTROL | WRITE_DAC
+        if matches!(mode, RenameMode::Replace) {
+            match to.open_publish_target() {
+                Ok(target) => {
+                    let source = self
+                        .open(DELETE | READ_CONTROL, FILE_OPEN, 0, FILE_SHARE_ALL)
+                        .map_err(|error| {
+                            cannot_replace(&to.path, format!("cannot verify source: {error}"))
+                        })?;
+                    let source_kind = file_stat(&source, &self.path)?.entry.kind;
+                    let target_kind = file_stat(&target, &to.path)?.entry.kind;
+                    if source_kind == EntryKind::Dir || target_kind == EntryKind::Dir {
+                        return Err(cannot_replace(
+                            &to.path,
+                            "atomic replacement requires non-directory entries",
+                        ));
+                    }
+                    check_links(&source, source_kind, &to.path)?;
+                    check_links(&target, target_kind, &to.path)?;
+                    checked_owner_group(&source, &target, &to.path)?;
+                    drop(target);
+                    return to.rename_handle(
+                        &source,
+                        FILE_RENAME_INFORMATION,
+                        FILE_RENAME_REPLACE_IF_EXISTS,
+                    );
+                }
+                Err(FsError::NotFound(_)) => {}
+                Err(error) => {
+                    return Err(cannot_replace(
+                        &to.path,
+                        format!("cannot verify target: {error}"),
+                    ));
+                }
+            }
+        }
+        let source = self.open(DELETE, FILE_OPEN, 0, FILE_SHARE_ALL)?;
+        to.rename_handle(&source, FILE_RENAME_INFORMATION, 0)
+    }
+
+    pub(super) fn publish_stage(&self, source: &File, mode: RenameMode) -> Result<(), FsError> {
+        if let RenameMode::PublishReplace(expected) = mode {
+            self.publish(
+                source,
+                expected,
+                #[cfg(test)]
+                || {},
+            )
         } else {
-            DELETE
+            self.rename_handle(source, FILE_RENAME_INFORMATION, 0)
+        }
+    }
+
+    fn publish(
+        &self,
+        source: &File,
+        expected: PublishTarget,
+        #[cfg(test)] before_commit: impl FnOnce(),
+    ) -> Result<(), FsError> {
+        let target = self.open_publish_target().map_err(|error| {
+            if matches!(error, FsError::NotFound(_)) {
+                error
+            } else {
+                cannot_replace(
+                    &self.path,
+                    format!("cannot open target for replacement: {error}"),
+                )
+            }
+        })?;
+        let kind = file_stat(&target, &self.path)
+            .map_err(|error| cannot_replace(&self.path, format!("cannot verify target: {error}")))?
+            .entry
+            .kind;
+        if kind != expected.kind {
+            return Err(cannot_replace(
+                &self.path,
+                "target type changed before replacement",
+            ));
+        }
+        if kind == EntryKind::Dir {
+            return Err(cannot_replace(
+                &self.path,
+                "atomic replacement requires non-directory entries",
+            ));
+        }
+        let info = handle_information(&target).map_err(|error| {
+            cannot_replace(&self.path, format!("cannot verify target: {error}"))
+        })?;
+        check_links(source, EntryKind::File, &self.path)?;
+        check_links(&target, kind, &self.path)?;
+        let owner_group = checked_owner_group(source, &target, &self.path)?;
+        let dacl = if kind == EntryKind::File {
+            let dacl = Dacl::read(&target).map_err(|error| {
+                cannot_replace(
+                    &self.path,
+                    format!("cannot read target access restrictions: {error}"),
+                )
+            })?;
+            dacl.apply(source).map_err(|error| {
+                cannot_replace(
+                    &self.path,
+                    format!("cannot preserve target access restrictions: {error}"),
+                )
+            })?;
+            Some(dacl)
+        } else {
+            None
         };
-        let source = self.open(access, FILE_OPEN, 0, FILE_SHARE_ALL)?;
-        let name = wide_name(leaf, &to.path)?;
+        #[cfg(test)]
+        before_commit();
+        self.verify_publish_target(&target, info.identity(), kind, dacl.as_ref(), &owner_group)?;
+        let result = self.rename_handle(
+            source,
+            FILE_RENAME_INFORMATION_EX,
+            FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+        );
+        // Keep the original destination handle alive through the rename.
+        drop(target);
+        result
+    }
+
+    fn open_publish_target(&self) -> Result<File, FsError> {
+        self.open(
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            0,
+            FILE_SHARE_ALL,
+        )
+    }
+
+    fn verify_publish_target(
+        &self,
+        target: &File,
+        identity: (u32, u32, u32),
+        kind: EntryKind,
+        dacl: Option<&Dacl>,
+        owner_group: &OwnerGroup,
+    ) -> Result<(), FsError> {
+        let changed = || cannot_replace(&self.path, "target changed before replacement");
+        let standard = standard_information(target).map_err(|_| changed())?;
+        if standard.delete_pending != 0
+            || (kind == EntryKind::File && standard.number_of_links != 1)
+        {
+            return Err(changed());
+        }
+
+        // Reopen through the pinned parent. Aliases can spell the same file differently.
+        let current = self.open_publish_target().map_err(|_| changed())?;
+        let info = handle_information(&current).map_err(|_| changed())?;
+        if info.identity() != identity
+            || (kind == EntryKind::File && info.number_of_links != 1)
+            || file_stat(&current, &self.path)
+                .map_err(|_| changed())?
+                .entry
+                .kind
+                != kind
+        {
+            return Err(changed());
+        }
+        let current_owner_group = OwnerGroup::read(&current).map_err(|_| changed())?;
+        if !owner_group.matches(&current_owner_group) {
+            return Err(changed());
+        }
+        if let Some(dacl) = dacl {
+            let current_dacl = Dacl::read(&current).map_err(|_| changed())?;
+            if current_dacl.protected != dacl.protected || current_dacl.bytes() != dacl.bytes() {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+
+    fn rename_handle(&self, source: &File, class: u32, flags: u32) -> Result<(), FsError> {
+        let leaf = self.leaf.as_deref().ok_or(FsError::EscapesRoot)?;
+        let name = wide_name(leaf, &self.path)?;
         let name_offset = std::mem::offset_of!(FileRenameInfo, file_name);
         let name_length = name.len() * size_of::<u16>();
         let len = (name_offset + name_length).max(size_of::<FileRenameInfo>());
         let mut storage = vec![0_usize; len.div_ceil(size_of::<usize>())];
         let info = FileRenameInfo {
-            replace: u32::from(!matches!(mode, RenameMode::NoReplace)),
-            root_directory: to.parent.as_raw_handle(),
+            flags,
+            root_directory: self.parent.as_raw_handle(),
             name_length: u32::try_from(name_length)
                 .map_err(|error| FsError::Io(error.to_string()))?,
             file_name: [0],
@@ -389,19 +611,7 @@ impl Located<'_> {
             buffer
         };
         let len = u32::try_from(len).map_err(|error| FsError::Io(error.to_string()))?;
-        let dacl = if publishing {
-            preserve_target_dacl(to, &source)
-        } else {
-            Ok(())
-        };
-        let result = dacl.and_then(|()| {
-            set_information(&source, buffer, len, FILE_RENAME_INFORMATION, &to.path)
-        });
-        if publishing && result.is_err() {
-            // The destination DACL may prevent reopening the staged file for deletion.
-            let _ = set_information(&source, &1_u8, 1, FILE_DISPOSITION_INFORMATION, &self.path);
-        }
-        result
+        set_information(source, buffer, len, class, &self.path)
     }
 
     fn open(
@@ -426,7 +636,7 @@ impl Located<'_> {
 
 fn file_stat(file: &File, path: &Path) -> Result<FsStat, FsError> {
     let metadata = file.metadata().map_err(|error| map_io(error, path))?;
-    Ok(meta_to_stat(path, &metadata))
+    meta_to_stat(path, &metadata)
 }
 
 pub(super) fn is_reparse(metadata: &Metadata) -> bool {
@@ -687,93 +897,221 @@ fn security_descriptor(sddl: &str, path: &Path) -> Result<LocalMem, FsError> {
     Ok(LocalMem(sd))
 }
 
-fn preserve_target_dacl(target: &Located<'_>, staged: &File) -> Result<(), FsError> {
-    let cannot_replace = |reason: String| FsError::CannotReplace {
-        path: target.path.display().to_string(),
-        reason,
-    };
-    let target_file = match target.open(READ_CONTROL, FILE_OPEN, 0, FILE_SHARE_ALL) {
-        Ok(file) => file,
-        Err(FsError::NotFound(_)) => return Ok(()),
-        Err(error) => {
-            return Err(cannot_replace(format!(
-                "cannot read target access restrictions: {error}"
-            )));
-        }
-    };
-    // The destination may have changed since the caller checked its kind.
-    let metadata = target_file
-        .metadata()
-        .map_err(|error| cannot_replace(format!("cannot verify target file: {error}")))?;
-    if is_reparse(&metadata) {
-        return Ok(());
+fn cannot_replace(path: &Path, reason: impl Into<String>) -> FsError {
+    FsError::CannotReplace {
+        path: path.display().to_string(),
+        reason: reason.into(),
     }
-    if !metadata.is_file() {
-        return Err(cannot_replace("target is no longer a regular file".into()));
-    }
-    let mut dacl: *mut std::ffi::c_void = ptr::null_mut();
-    let mut sd: *mut std::ffi::c_void = ptr::null_mut();
-    #[allow(unsafe_code, reason = "read target file DACL from verified handle")]
-    // SAFETY: target_file is an open handle with READ_CONTROL; sd is freed via LocalMem.
-    let code = unsafe {
-        GetSecurityInfo(
-            target_file.as_raw_handle(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &raw mut dacl,
-            ptr::null_mut(),
-            &raw mut sd,
-        )
-    };
-    if code != 0 {
-        let error = io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(i32::MAX));
-        return Err(cannot_replace(format!(
-            "cannot read target access restrictions: {error}"
-        )));
-    }
-    let _sd_guard = LocalMem(sd);
-    let mut control = 0_u16;
-    let mut revision = 0_u32;
-    #[allow(unsafe_code, reason = "inspect SE_DACL_PROTECTED on target descriptor")]
-    // SAFETY: sd is a valid security descriptor returned by GetSecurityInfo.
-    let ok = unsafe { GetSecurityDescriptorControl(sd, &raw mut control, &raw mut revision) };
-    if ok == 0 {
-        let error = io::Error::last_os_error();
-        return Err(cannot_replace(format!(
-            "cannot inspect target access restrictions: {error}"
-        )));
-    }
-    let info = DACL_SECURITY_INFORMATION
-        | if control & SE_DACL_PROTECTED != 0 {
-            PROTECTED_DACL_SECURITY_INFORMATION
-        } else {
-            UNPROTECTED_DACL_SECURITY_INFORMATION
-        };
+}
+
+fn handle_information(file: &File) -> io::Result<ByHandleFileInformation> {
+    let mut info = ByHandleFileInformation::default();
     #[allow(
         unsafe_code,
-        reason = "apply target DACL to staged handle before replacement"
+        reason = "read the opened object's file identity and link count"
     )]
-    // SAFETY: staged is open with WRITE_DAC and dacl points inside live `_sd_guard`.
-    let set_code = unsafe {
-        SetSecurityInfo(
-            staged.as_raw_handle(),
-            SE_FILE_OBJECT,
-            info,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            dacl,
-            ptr::null_mut(),
+    // SAFETY: file is live and info matches the BY_HANDLE_FILE_INFORMATION layout.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+fn standard_information(file: &File) -> io::Result<FileStandardInfo> {
+    let mut info = FileStandardInfo::default();
+    let len = u32::try_from(size_of::<FileStandardInfo>()).map_err(io::Error::other)?;
+    #[allow(
+        unsafe_code,
+        reason = "inspect deletion status and link count on the held handle"
+    )]
+    // SAFETY: file is live and info is a writable FILE_STANDARD_INFO record of size len.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_STANDARD_INFO_CLASS,
+            (&raw mut info).cast(),
+            len,
         )
     };
-    if set_code != 0 {
-        let error = io::Error::from_raw_os_error(i32::try_from(set_code).unwrap_or(i32::MAX));
-        return Err(cannot_replace(format!(
-            "cannot preserve target access restrictions: {error}"
-        )));
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+pub(super) fn discard_stage(file: &File, path: &Path) -> Result<(), FsError> {
+    set_information(file, &1_u8, 1, FILE_DISPOSITION_INFORMATION, path)
+}
+
+fn check_links(file: &File, kind: EntryKind, path: &Path) -> Result<(), FsError> {
+    if kind == EntryKind::File
+        && handle_information(file)
+            .map_err(|error| cannot_replace(path, format!("cannot verify hard links: {error}")))?
+            .number_of_links
+            > 1
+    {
+        return Err(cannot_replace(path, "file has multiple hard links"));
     }
     Ok(())
+}
+
+fn checked_owner_group(source: &File, target: &File, path: &Path) -> Result<OwnerGroup, FsError> {
+    let rejected = || cannot_replace(path, "owner or group differs or is unavailable");
+    let source = OwnerGroup::read(source).map_err(|_| rejected())?;
+    let target = OwnerGroup::read(target).map_err(|_| rejected())?;
+    if !source.matches(&target) {
+        return Err(rejected());
+    }
+    Ok(target)
+}
+
+struct OwnerGroup {
+    _descriptor: LocalMem,
+    owner: *mut std::ffi::c_void,
+    group: *mut std::ffi::c_void,
+}
+
+impl OwnerGroup {
+    fn read(file: &File) -> io::Result<Self> {
+        let (mut owner, mut group, mut sd) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        #[allow(
+            unsafe_code,
+            reason = "read owner and group SIDs from a live file handle"
+        )]
+        // SAFETY: The output pointers refer to valid storage; the returned
+        // descriptor owns the SIDs and remains alive with this structure.
+        let code = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+                &raw mut owner,
+                &raw mut group,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut sd,
+            )
+        };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(
+                i32::try_from(code).unwrap_or(i32::MAX),
+            ));
+        }
+        let descriptor = LocalMem(sd);
+        if owner.is_null() || group.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing owner or group SID",
+            ));
+        }
+        Ok(Self {
+            _descriptor: descriptor,
+            owner,
+            group,
+        })
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        #[allow(unsafe_code, reason = "compare SIDs held by live security descriptors")]
+        // SAFETY: Both pairs are non-null SIDs owned by the live descriptors.
+        unsafe {
+            EqualSid(self.owner, other.owner) != 0 && EqualSid(self.group, other.group) != 0
+        }
+    }
+}
+
+struct Dacl {
+    _descriptor: LocalMem,
+    acl: *mut std::ffi::c_void,
+    protected: bool,
+}
+
+impl Dacl {
+    fn read(file: &File) -> io::Result<Self> {
+        let mut acl = ptr::null_mut();
+        let mut sd = ptr::null_mut();
+        #[allow(
+            unsafe_code,
+            reason = "read target DACL from a handle with READ_CONTROL"
+        )]
+        // SAFETY: file is live and the ACL is owned by the returned security descriptor.
+        let code = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut acl,
+                ptr::null_mut(),
+                &raw mut sd,
+            )
+        };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(
+                i32::try_from(code).unwrap_or(i32::MAX),
+            ));
+        }
+        let descriptor = LocalMem(sd);
+        let mut control = 0;
+        let mut revision = 0;
+        #[allow(unsafe_code, reason = "inspect SE_DACL_PROTECTED on target descriptor")]
+        // SAFETY: sd is a live security descriptor returned by GetSecurityInfo.
+        let ok = unsafe { GetSecurityDescriptorControl(sd, &raw mut control, &raw mut revision) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            _descriptor: descriptor,
+            acl,
+            protected: control & SE_DACL_PROTECTED != 0,
+        })
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        if self.acl.is_null() {
+            return None;
+        }
+        #[allow(unsafe_code, reason = "compare the ACL bytes returned by Windows")]
+        // SAFETY: the descriptor owns a valid ACL of AclSize bytes for the life of self.
+        let bytes = unsafe {
+            let len = usize::from((*self.acl.cast::<Acl>()).size);
+            std::slice::from_raw_parts(self.acl.cast::<u8>(), len)
+        };
+        Some(bytes)
+    }
+
+    fn apply(&self, staged: &File) -> io::Result<()> {
+        let info = DACL_SECURITY_INFORMATION
+            | if self.protected {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+        #[allow(
+            unsafe_code,
+            reason = "copy the observed target DACL to the staged handle"
+        )]
+        // SAFETY: staged is live with WRITE_DAC and self holds the ACL's descriptor.
+        let code = unsafe {
+            SetSecurityInfo(
+                staged.as_raw_handle(),
+                SE_FILE_OBJECT,
+                info,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                self.acl,
+                ptr::null_mut(),
+            )
+        };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(
+                i32::try_from(code).unwrap_or(i32::MAX),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn set_information(
@@ -792,6 +1130,17 @@ fn set_information(
     // the information class and keep it live for the synchronous request.
     let status =
         unsafe { NtSetInformationFile(file.as_raw_handle(), &raw mut io, buffer, len, class) };
+    if class == FILE_RENAME_INFORMATION_EX
+        && matches!(
+            status,
+            STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED | STATUS_INVALID_INFO_CLASS
+        )
+    {
+        return Err(cannot_replace(
+            path,
+            "filesystem does not support replacement with an open target handle",
+        ));
+    }
     check_status(status, path)
 }
 
@@ -950,6 +1299,11 @@ fn normal_path(path: &Path) -> PathBuf {
 mod tests {
     use std::io::Write as _;
 
+    const PUBLISH_FILE: RenameMode = RenameMode::PublishReplace(PublishTarget {
+        kind: EntryKind::File,
+        mode: None,
+    });
+
     use super::*;
 
     #[test]
@@ -980,10 +1334,7 @@ mod tests {
         let canonical_no_prefix = normal_path(&root.canonical);
         let case_variant = canonical_no_prefix.join("src").join("main.rs");
         let located = root.locate(&case_variant).unwrap();
-        assert_eq!(
-            located.lstat().unwrap().entry.kind,
-            tauminus_app::ports::EntryKind::File
-        );
+        assert_eq!(located.lstat().unwrap().entry.kind, EntryKind::File);
 
         drop(located);
         drop(root);
@@ -1071,6 +1422,135 @@ mod tests {
     }
 
     #[test]
+    fn both_replacement_modes_refuse_a_hard_linked_target() {
+        let base = super::super::tests::temp_dir("windows-hard-links");
+        let root = Root::open(base.clone()).unwrap();
+        let source = root.locate(&base.join("source")).unwrap();
+        let target = root.locate(&base.join("target")).unwrap();
+        let stage = source.create(true).unwrap();
+        fs::write(target.path(), b"original").unwrap();
+        fs::hard_link(target.path(), base.join("alias")).unwrap();
+        assert!(matches!(
+            source.rename(&target, RenameMode::Replace),
+            Err(FsError::CannotReplace { .. })
+        ));
+        assert!(matches!(
+            target.publish_stage(&stage, PUBLISH_FILE),
+            Err(FsError::CannotReplace { .. })
+        ));
+        assert_eq!(fs::read(target.path()).unwrap(), b"original");
+        let source_owner = OwnerGroup::read(&stage).unwrap();
+        let target_owner = OwnerGroup::read(&target.open_publish_target().unwrap()).unwrap();
+        assert!(source_owner.matches(&target_owner));
+        drop(stage);
+        drop(source);
+        drop(target);
+        drop(root);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn publish_refuses_a_replaced_destination_before_commit() {
+        assert_publish_refuses_target_change(
+            "replaced",
+            |target, protected| {
+                let retired = target.with_file_name("retired.txt");
+                fs::rename(target, &retired).unwrap();
+                fs::write(target, b"new destination").unwrap();
+                set_test_dacl(target, protected);
+            },
+            b"new destination",
+        );
+    }
+
+    #[test]
+    fn publish_refuses_a_dacl_tightened_before_commit() {
+        assert_publish_refuses_target_change("tightened", set_test_dacl, b"original");
+    }
+
+    #[test]
+    fn publish_verification_accepts_a_non_ascii_case_variant() {
+        let base =
+            std::env::temp_dir().join(format!("tauminus-win-publish-case-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let root = Root::open(base.clone()).unwrap();
+        let original = root.locate(&base.join("café.txt")).unwrap();
+        drop(original.create(false).unwrap());
+
+        let held = original.open_publish_target().unwrap();
+        let info = handle_information(&held).unwrap();
+        let dacl = Dacl::read(&held).unwrap();
+        let alias = root.locate(&base.join("CAFÉ.TXT")).unwrap();
+        assert!(!same_windows_path(
+            &final_path(&held).unwrap(),
+            alias.path()
+        ));
+        alias
+            .verify_publish_target(
+                &held,
+                info.identity(),
+                EntryKind::File,
+                Some(&dacl),
+                &OwnerGroup::read(&held).unwrap(),
+            )
+            .unwrap();
+
+        drop(alias);
+        drop(held);
+        drop(original);
+        drop(root);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    fn assert_publish_refuses_target_change(
+        label: &str,
+        change: impl FnOnce(&Path, &str),
+        expected: &[u8],
+    ) {
+        let base = std::env::temp_dir().join(format!(
+            "tauminus-win-publish-{label}-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let root = Root::open(base.clone()).unwrap();
+        let target = root.locate(&base.join("target.txt")).unwrap();
+        let staged = root.locate(&base.join("staged.txt")).unwrap();
+        target
+            .create(false)
+            .unwrap()
+            .write_all(b"original")
+            .unwrap();
+        let mut stage_file = staged.create(true).unwrap();
+        stage_file.write_all(b"staged").unwrap();
+
+        let sid = current_user_sid(&base).unwrap();
+        let protected = format!("D:P(A;;FA;;;{sid})");
+        let RenameMode::PublishReplace(expected_target) = PUBLISH_FILE else {
+            unreachable!()
+        };
+        let result = target.publish(&stage_file, expected_target, || {
+            change(target.path(), &protected);
+        });
+        discard_stage(&stage_file, staged.path()).unwrap();
+        drop(stage_file);
+        assert!(
+            matches!(result, Err(FsError::CannotReplace { .. })),
+            "{result:?}"
+        );
+        assert!(matches!(staged.lstat(), Err(FsError::NotFound(_))));
+        assert_eq!(fs::read(target.path()).unwrap(), expected);
+        assert!(is_dacl_protected(
+            &target
+                .open(READ_CONTROL, FILE_OPEN, 0, FILE_SHARE_ALL)
+                .unwrap()
+        ));
+        drop(staged);
+        drop(target);
+        drop(root);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn failed_publish_removes_stage_after_dacl_denies_delete() {
         let base =
             std::env::temp_dir().join(format!("tauminus-win-publish-acl-{}", std::process::id()));
@@ -1096,12 +1576,11 @@ mod tests {
         let sub = normal_path(&root.canonical).join("sub");
         let target = root.locate(&sub.join("target.txt")).unwrap();
         let staged = root.locate(&sub.join("staged.txt")).unwrap();
-        staged
-            .create(true)
-            .unwrap()
-            .write_all(b"replacement")
-            .unwrap();
-        let result = staged.rename(&target, RenameMode::PublishReplace);
+        let mut stage_file = staged.create(true).unwrap();
+        stage_file.write_all(b"replacement").unwrap();
+        let result = target.publish_stage(&stage_file, PUBLISH_FILE);
+        discard_stage(&stage_file, staged.path()).unwrap();
+        drop(stage_file);
         let stage_stat = staged.lstat();
         let target_bytes = fs::read(&target_path);
         drop(locked_target);
@@ -1193,36 +1672,25 @@ mod tests {
         );
         drop(staged_ro);
 
-        // 2. Create a normal target (unprotected/inherited), then replace it with a
-        //    restrictive protected target and verify replacing preserves protection.
+        // 2. Read the target's protected DACL before replacing it.
         let target_path = dir_path.join("secret.txt");
         let target = root.locate(&target_path).unwrap();
-        let target_file = target.create(true).unwrap();
-        drop(target_file);
+        drop(target.create(true).unwrap());
+        let original_dacl = Dacl::read(&target.open_publish_target().unwrap()).unwrap();
+        assert!(original_dacl.protected);
+        assert!(original_dacl.bytes().is_some());
 
         let next_stage_path = dir_path.join(".secret.tauminus-save-2");
         let next_stage = root.locate(&next_stage_path).unwrap();
-        let f = next_stage.create(false).unwrap();
-        drop(f);
-        // Even if the source starts unprotected, replacing a protected target
-        // preserves the target's protected DACL.
-        next_stage
-            .rename(&target, RenameMode::PublishReplace)
+        let next_stage_file = next_stage.create(true).unwrap();
+        target
+            .publish_stage(&next_stage_file, PUBLISH_FILE)
             .unwrap();
-        let replaced_ro = target
-            .open(
-                READ_CONTROL,
-                FILE_OPEN,
-                FILE_NON_DIRECTORY_FILE,
-                FILE_SHARE_ALL,
-            )
-            .unwrap();
-        assert!(
-            is_dacl_protected(&replaced_ro),
-            "replacing a protected target must preserve SE_DACL_PROTECTED"
-        );
+        drop(next_stage_file);
+        let published_dacl = Dacl::read(&target.open_publish_target().unwrap()).unwrap();
+        assert_eq!(published_dacl.protected, original_dacl.protected);
+        assert_eq!(published_dacl.bytes(), original_dacl.bytes());
 
-        drop(replaced_ro);
         drop(next_stage);
         drop(target);
         drop(staged);

@@ -9,6 +9,7 @@ import type {
   FsReadResult,
   FsWriteOptions,
   FsWriteView,
+  MetadataReasonSpec,
   ProjectFilesClient,
 } from "./project-files.ts";
 import { SessionCommandError } from "./sessions.ts";
@@ -19,6 +20,86 @@ interface FakeNode {
 }
 
 const encoder = new TextEncoder();
+
+const MAX_EDIT_BYTES = 10 * 1024 * 1024;
+const MAX_READ_BYTES = 100 * 1024 * 1024;
+const RANGE_BYTES = 1024 * 1024;
+
+function requireParent(tree: ReadonlyMap<string, FakeNode>, key: string) {
+  const parent = key.slice(0, Math.max(0, key.lastIndexOf("/")));
+  const dir = tree.get(parent);
+  if (!dir) {
+    throw new SessionCommandError({
+      code: "not_found",
+      message: "Parent directory does not exist",
+    });
+  }
+  if (dir.kind !== "dir") {
+    throw new SessionCommandError({
+      code: "invalid_argument",
+      message: "Parent is not a directory",
+    });
+  }
+}
+
+function requireReplaceable(
+  existing: FakeNode | undefined,
+  kind: FakeNode["kind"],
+  replace: boolean,
+) {
+  if (!existing) return;
+  if (existing.kind === "dir" || kind === "dir") {
+    throw new SessionCommandError({
+      code: "invalid_argument",
+      message: "Cannot replace or merge a directory",
+    });
+  }
+  if (!replace) {
+    throw new SessionCommandError({
+      code: "already_exists",
+      message: "Destination already exists",
+    });
+  }
+}
+
+function metadataReason(name: string, node: FakeNode): MetadataReasonSpec | null {
+  if (node.kind !== "file") return "notRegularFile";
+  if (
+    /^(?:id_(?:rsa|dsa|ecdsa(?:_sk)?|ed25519(?:_sk)?)|identity)$/i.test(name) ||
+    /\.(?:key|ppk|p12|pfx)$/i.test(name)
+  )
+    return "privateKey";
+  const { bytes } = node;
+  if (bytes.length > MAX_READ_BYTES) return "tooLarge";
+  const utf16le = bytes[0] === 0xff && bytes[1] === 0xfe;
+  const utf16be = bytes[0] === 0xfe && bytes[1] === 0xff;
+  const decoder = new TextDecoder(utf16le ? "utf-16le" : utf16be ? "utf-16be" : "utf-8");
+  const first = decoder
+    .decode(bytes.subarray(0, 512))
+    .split(/[\r\n]/)
+    .map((line) => line.trim())
+    .find((line) => line !== "" && !line.startsWith("#"));
+  if (
+    first &&
+    (/^-----BEGIN .*PRIVATE KEY/.test(first) ||
+      first.startsWith("PuTTY-User-Key-File-") ||
+      first.startsWith("AGE-SECRET-KEY-"))
+  ) {
+    return "privateKey";
+  }
+  const sniff = bytes.length > MAX_EDIT_BYTES ? bytes.subarray(0, 8192) : bytes;
+  return !utf16le && !utf16be && sniff.includes(0) ? "binary" : null;
+}
+
+function rejectContent(reason: MetadataReasonSpec): never {
+  const code =
+    reason === "tooLarge"
+      ? "limit_reached"
+      : reason === "notRegularFile"
+        ? "invalid_argument"
+        : "not_allowed";
+  throw new SessionCommandError({ code, message: `Cannot read project file: ${reason}` });
+}
 
 function normalize(path: string): string {
   const parts = path.split("/").filter((p) => p.length > 0 && p !== ".");
@@ -44,7 +125,14 @@ function entryView(path: string, node: FakeNode): FsEntryView {
     gid: null,
     owner: null,
     group: null,
-    sizeClass: node.kind === "file" ? "editable" : null,
+    sizeClass:
+      node.kind === "dir"
+        ? null
+        : node.bytes.length > MAX_READ_BYTES
+          ? "metadataOnly"
+          : node.bytes.length > MAX_EDIT_BYTES
+            ? "readOnlyRange"
+            : "editable",
   };
 }
 
@@ -91,12 +179,15 @@ export class FakeProjectFilesClient implements ProjectFilesClient {
     const key = normalize(path);
     const node = this.tree(projectId).get(key);
     if (!node) throw new SessionCommandError({ code: "not_found", message: `not found: ${path}` });
-    if (node.kind !== "file") {
-      return { kind: "metadataOnly", entry: entryView(key, node), reason: "notRegularFile" };
+    const entry = entryView(key, node);
+    const reason = metadataReason(entry.rawName, node);
+    if (reason) return { kind: "metadataOnly", entry, reason };
+    if (entry.sizeClass === "readOnlyRange") {
+      return { kind: "readOnlyRange", entry, rangeSize: RANGE_BYTES };
     }
     return {
       kind: "text",
-      entry: entryView(key, node),
+      entry,
       bytes: new Uint8Array(node.bytes),
       encoding: encoding ?? "UTF-8",
       bom: false,
@@ -116,9 +207,20 @@ export class FakeProjectFilesClient implements ProjectFilesClient {
     const key = normalize(path);
     const node = this.tree(projectId).get(key);
     if (!node) throw new SessionCommandError({ code: "not_found", message: `not found: ${path}` });
-    const slice = node.bytes.slice(offset, offset + length);
+    const entry = entryView(key, node);
+    const reason = metadataReason(entry.rawName, node);
+    if (reason) rejectContent(reason);
+    if (
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      !Number.isSafeInteger(length) ||
+      length < 0
+    ) {
+      throw new SessionCommandError({ code: "invalid_argument", message: "Invalid file range" });
+    }
+    const slice = node.bytes.slice(offset, offset + Math.min(length, RANGE_BYTES));
     return {
-      entry: entryView(key, node),
+      entry,
       offset,
       length: slice.byteLength,
       eof: offset + slice.byteLength >= node.bytes.byteLength,
@@ -134,8 +236,13 @@ export class FakeProjectFilesClient implements ProjectFilesClient {
   ): Promise<FsWriteView> {
     const key = normalize(path);
     const t = this.tree(projectId);
-    if (t.has(key) && options?.replace === false) {
-      throw new SessionCommandError({ code: "already_exists", message: `already exists: ${path}` });
+    requireParent(t, key);
+    const existing = t.get(key);
+    requireReplaceable(existing, "file", options?.replace ?? true);
+    if (existing) {
+      const reason = metadataReason(entryView(key, existing).rawName, existing);
+      if (reason) rejectContent(reason);
+      if (existing.bytes.length > MAX_EDIT_BYTES) rejectContent("tooLarge");
     }
     const bytes = encoder.encode(text);
     const node: FakeNode = { kind: "file", bytes };
@@ -146,6 +253,7 @@ export class FakeProjectFilesClient implements ProjectFilesClient {
   async create(projectId: string, path: string, kind: CreateKindSpec): Promise<FsEntryView> {
     const key = normalize(path);
     const t = this.tree(projectId);
+    requireParent(t, key);
     if (t.has(key)) {
       throw new SessionCommandError({ code: "already_exists", message: `already exists: ${path}` });
     }
@@ -165,8 +273,26 @@ export class FakeProjectFilesClient implements ProjectFilesClient {
     const t = this.tree(projectId);
     const node = t.get(src);
     if (!node) throw new SessionCommandError({ code: "not_found", message: `not found: ${from}` });
-    if (t.has(dst) && !replace) {
-      throw new SessionCommandError({ code: "already_exists", message: `already exists: ${to}` });
+    requireParent(t, dst);
+    requireReplaceable(t.get(dst), node.kind, replace);
+    const prefix = `${src}/`;
+    if (src === "" || dst.startsWith(prefix)) {
+      throw new SessionCommandError({
+        code: "invalid_argument",
+        message: "Cannot move a directory into itself",
+      });
+    }
+    if (node.kind === "dir") {
+      const children = new Map<string, FakeNode>();
+      for (const [path, child] of t) {
+        if (path.startsWith(prefix)) {
+          children.set(path, child);
+        }
+      }
+      for (const [path, child] of children) {
+        t.delete(path);
+        t.set(`${dst}/${path.slice(prefix.length)}`, child);
+      }
     }
     t.delete(src);
     t.set(dst, node);
@@ -179,9 +305,11 @@ export class FakeProjectFilesClient implements ProjectFilesClient {
     const t = this.tree(projectId);
     const node = t.get(src);
     if (!node) throw new SessionCommandError({ code: "not_found", message: `not found: ${from}` });
-    if (t.has(dst) && !replace) {
-      throw new SessionCommandError({ code: "already_exists", message: `already exists: ${to}` });
+    requireParent(t, dst);
+    if (node.kind === "dir" || src === dst) {
+      throw new SessionCommandError({ code: "invalid_argument", message: "Invalid copy source" });
     }
+    requireReplaceable(t.get(dst), node.kind, replace);
     const copied: FakeNode = { kind: node.kind, bytes: new Uint8Array(node.bytes) };
     t.set(dst, copied);
     return entryView(dst, copied);

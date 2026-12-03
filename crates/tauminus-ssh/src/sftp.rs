@@ -16,8 +16,11 @@ mod transfer;
 
 pub use project_fs::SftpProjectFs;
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as RawError;
@@ -26,7 +29,7 @@ use tauminus_app::ports::{
     BoxFuture, ConnectError, Download, EntryKind, HostCopy, RemoteEntry, RemoteRead, RemoteWrite,
     SftpError, SftpPort, TransferJob, TransferProgress, Upload,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 
 use crate::connection::Connection;
@@ -61,6 +64,9 @@ const POSIX_RENAME: &str = "posix-rename@openssh.com";
 #[derive(Clone)]
 pub(crate) struct Sftp {
     raw: Arc<RawSftpSession>,
+    invalid_names: InvalidNames,
+    closed_tx: watch::Sender<bool>,
+    closed_rx: watch::Receiver<bool>,
     posix_rename: bool,
     fsync: bool,
     /// The read and write sizes the server allows, at most [`MAX_CHUNK`].
@@ -69,6 +75,214 @@ pub(crate) struct Sftp {
     /// Transfers running on this session, for [`transfer::Pace`].
     active: Arc<std::sync::atomic::AtomicUsize>,
     _connection: Option<Arc<Connection>>,
+}
+
+struct MonitoredStream<S> {
+    stream: S,
+    closed: watch::Sender<bool>,
+    names: NamePackets,
+}
+
+// russh-sftp decodes NAME strings lossily. Record only replies whose decoded
+// filenames cannot be used directly. An empty vector rejects the whole reply.
+type InvalidNames = Arc<Mutex<HashMap<u32, Vec<bool>>>>;
+const MAX_NAME_PACKET: usize = 32 * 1024 * 1024;
+const MAX_INVALID_REPLIES: usize = 256;
+const MAX_INVALID_FLAGS: usize = 4 * 1024 * 1024;
+
+struct NamePackets {
+    invalid: InvalidNames,
+    header: [u8; 5],
+    header_len: usize,
+    remaining: usize,
+    capture: usize,
+    oversized: bool,
+    payload: Vec<u8>,
+}
+
+impl NamePackets {
+    fn new(invalid: InvalidNames) -> Self {
+        Self {
+            invalid,
+            header: [0; 5],
+            header_len: 0,
+            remaining: 0,
+            capture: 0,
+            oversized: false,
+            payload: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            if self.header_len < self.header.len() {
+                let count = bytes.len().min(self.header.len() - self.header_len);
+                let (header, tail) = bytes.split_at(count);
+                self.header[self.header_len..self.header_len + count].copy_from_slice(header);
+                self.header_len += count;
+                bytes = tail;
+                if self.header_len < self.header.len() {
+                    break;
+                }
+                let length = u32::from_be_bytes(self.header[..4].try_into().expect("length prefix"))
+                    as usize;
+                self.remaining = length.checked_sub(1).ok_or_else(invalid_name_stream)?;
+                self.oversized = length > MAX_NAME_PACKET;
+                self.capture = if self.header[4] == 104 {
+                    if self.oversized { 4 } else { self.remaining }
+                } else {
+                    0
+                };
+            }
+            let count = bytes.len().min(self.remaining);
+            let (body, tail) = bytes.split_at(count);
+            let capture = count.min(self.capture);
+            self.payload.extend_from_slice(&body[..capture]);
+            self.capture -= capture;
+            self.remaining -= count;
+            bytes = tail;
+            if self.remaining == 0 {
+                if self.header[4] == 104 {
+                    self.finish()?;
+                }
+                self.header_len = 0;
+                self.payload.clear();
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> io::Result<()> {
+        let mut body = self.payload.as_slice();
+        let id = wire_u32(&mut body).ok_or_else(invalid_name_stream)?;
+        let flags = if self.oversized {
+            None
+        } else {
+            invalid_name_flags(body)
+        };
+        match flags {
+            Some(flags) if !flags.iter().any(|&flag| flag) => Ok(()),
+            flags => {
+                let flags = flags.unwrap_or_default();
+                let mut pending = self.invalid.lock().map_err(|_| invalid_name_stream())?;
+                let total = pending.values().map(Vec::len).sum::<usize>();
+                if pending.len() >= MAX_INVALID_REPLIES || total + flags.len() > MAX_INVALID_FLAGS {
+                    // Closing the session preserves fail-closed behavior even if
+                    // invalid replies arrive faster than callers consume them.
+                    return Err(invalid_name_stream());
+                }
+                pending
+                    .entry(id)
+                    .and_modify(|previous| *previous = Vec::new())
+                    .or_insert(flags);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn invalid_name_stream() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "cannot validate SFTP names")
+}
+
+fn wire_u32(bytes: &mut &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(*bytes.split_off(..4)?.first_chunk()?))
+}
+
+fn wire_string<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let count = wire_u32(bytes)? as usize;
+    bytes.split_off(..count)
+}
+
+fn invalid_name_flags(mut bytes: &[u8]) -> Option<Vec<bool>> {
+    let count = wire_u32(&mut bytes)? as usize;
+    if count > bytes.len() / 12 {
+        return None;
+    }
+    let mut invalid = Vec::with_capacity(count);
+    for _ in 0..count {
+        invalid.push(std::str::from_utf8(wire_string(&mut bytes)?).is_err());
+        wire_string(&mut bytes)?; // longname is display-only
+        let flags = wire_u32(&mut bytes)?;
+        let fixed = (flags & 0x0b).count_ones() * 8 + (flags & 0x04).count_ones() * 4;
+        bytes.split_off(..fixed as usize)?;
+        if flags & 0x8000_0000 != 0 {
+            let extended = wire_u32(&mut bytes)?;
+            for _ in 0..extended {
+                wire_string(&mut bytes)?;
+                wire_string(&mut bytes)?;
+            }
+        }
+    }
+    bytes.is_empty().then_some(invalid)
+}
+
+fn invalid_wire_name(flags: Option<&[bool]>, index: usize) -> bool {
+    flags.is_some_and(|flags| flags.get(index).copied().unwrap_or(true))
+}
+
+impl<S> Drop for MonitoredStream<S> {
+    fn drop(&mut self) {
+        self.closed.send_replace(true);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for MonitoredStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let can_read = buf.remaining() > 0;
+        let filled = buf.filled().len();
+        let result = Pin::new(&mut this.stream).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(())))
+            && let Err(error) = this.names.feed(&buf.filled()[filled..])
+        {
+            this.closed.send_replace(true);
+            return Poll::Ready(Err(error));
+        }
+        if matches!(result, Poll::Ready(Err(_)))
+            || (matches!(result, Poll::Ready(Ok(()))) && can_read && buf.filled().len() == filled)
+        {
+            this.closed.send_replace(true);
+        }
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for MonitoredStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.stream).poll_write(cx, buf);
+        if matches!(result, Poll::Ready(Err(_))) {
+            this.closed.send_replace(true);
+        }
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.stream).poll_flush(cx);
+        if matches!(result, Poll::Ready(Err(_))) {
+            this.closed.send_replace(true);
+        }
+        result
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.stream).poll_shutdown(cx);
+        if result.is_ready() {
+            this.closed.send_replace(true);
+        }
+        result
+    }
 }
 
 impl std::fmt::Debug for Sftp {
@@ -189,13 +403,20 @@ impl From<ListError> for SftpError {
 }
 
 impl Sftp {
-    async fn from_stream(
+    pub(crate) async fn from_stream(
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         connection: Option<Arc<Connection>>,
     ) -> Result<Self, ConnectError> {
         let config = russh_sftp::client::Config {
             request_timeout_secs: REQUEST_TIMEOUT,
             ..russh_sftp::client::Config::default()
+        };
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let invalid_names = Arc::new(Mutex::new(HashMap::new()));
+        let stream = MonitoredStream {
+            stream,
+            closed: closed_tx.clone(),
+            names: NamePackets::new(Arc::clone(&invalid_names)),
         };
         let mut raw = RawSftpSession::new_with_config(stream, config);
         let version = raw.init().await.map_err(|e| sftp_protocol(&e))?;
@@ -215,6 +436,9 @@ impl Sftp {
         }
         Ok(Self {
             raw: Arc::new(raw),
+            invalid_names,
+            closed_tx,
+            closed_rx,
             posix_rename: has(POSIX_RENAME, "1"),
             fsync: has(russh_sftp::extensions::FSYNC, "1"),
             read_len: read_len.max(MIN_CHUNK),
@@ -222,6 +446,27 @@ impl Sftp {
             active: Arc::default(),
             _connection: connection,
         })
+    }
+
+    fn is_open(&self) -> bool {
+        !*self.closed_rx.borrow()
+    }
+
+    fn closed(&self) -> BoxFuture<'static, ()> {
+        let mut closed = self.closed_rx.clone();
+        Box::pin(async move {
+            let _ = closed.wait_for(|closed| *closed).await;
+        })
+    }
+
+    fn mark_closed(&self) {
+        self.closed_tx.send_replace(true);
+    }
+
+    pub(crate) fn take_invalid_names(&self, id: u32) -> Option<Vec<bool>> {
+        self.invalid_names
+            .lock()
+            .map_or_else(|_| Some(Vec::new()), |mut invalid| invalid.remove(&id))
     }
 
     async fn list_dir(&self, dir: &str) -> Result<Vec<RemoteEntry>, ListError> {
@@ -254,6 +499,10 @@ impl Sftp {
                 break;
             };
             let reply = next.await.map_err(|_| ListError::Closed)?;
+            let invalid = reply
+                .as_ref()
+                .ok()
+                .and_then(|name| self.take_invalid_names(name.id));
             if outcome.is_err() {
                 continue;
             }
@@ -275,8 +524,12 @@ impl Sftp {
                         ended = true;
                         continue;
                     }
-                    for file in name.files {
-                        if file.filename == "." || file.filename == ".." {
+                    for (index, file) in name.files.into_iter().enumerate() {
+                        if invalid_wire_name(invalid.as_deref(), index)
+                            || file.filename.contains(['/', '\0'])
+                            || file.filename == "."
+                            || file.filename == ".."
+                        {
                             continue;
                         }
                         // A name no file system uses is not shown.
@@ -348,6 +601,9 @@ impl SftpPort for Sftp {
     fn canonicalize<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<String, SftpError>> {
         Box::pin(async move {
             let name = self.raw.realpath(path).await.map_err(server_error)?;
+            if invalid_wire_name(self.take_invalid_names(name.id).as_deref(), 0) {
+                return Err(SftpError::Server("remote path is not valid UTF-8".into()));
+            }
             name.files
                 .into_iter()
                 .next()
@@ -446,6 +702,21 @@ impl SftpPort for Sftp {
 
 /// Requests in flight, answered in the order they went out.
 type InFlight<T> = VecDeque<tokio::task::JoinHandle<T>>;
+
+#[cfg(test)]
+pub(crate) async fn idle_test_peer(mut stream: tokio::io::DuplexStream) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // Accept SSH_FXP_INIT and respond with SSH_FXP_VERSION (SFTP v3).
+    let mut init = [0; 9];
+    stream.read_exact(&mut init).await.unwrap();
+    assert_eq!(init, [0, 0, 0, 5, 1, 0, 0, 0, 3]);
+    stream
+        .write_all(&[0, 0, 0, 5, 2, 0, 0, 0, 3])
+        .await
+        .unwrap();
+    let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+}
 
 #[cfg(test)]
 mod tests {

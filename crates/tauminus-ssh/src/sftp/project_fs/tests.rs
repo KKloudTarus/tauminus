@@ -17,6 +17,108 @@ use super::*;
 use crate::sftp::POSIX_RENAME;
 
 #[tokio::test]
+async fn publish_refuses_permissions_tightened_after_staging() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    let fs = connect(peer).await;
+    let staged = "/project/staged";
+    let target = "/project/original";
+    let stage = fs
+        .write_staged(staged, b"staged", Some(0o644))
+        .await
+        .unwrap();
+    fs.0.raw
+        .setstat(
+            target,
+            FileAttributes {
+                permissions: Some(0o600),
+                ..FileAttributes::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let result = stage
+        .publish_replace(
+            target,
+            PublishTarget {
+                kind: EntryKind::File,
+                mode: Some(0o644),
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(FsError::CannotReplace { .. })),
+        "{result:?}"
+    );
+    assert!(matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))));
+    assert_eq!(fs.lstat(target).await.unwrap().entry.mode, Some(0o600));
+    assert_eq!(read_file(&fs, target).await, b"original bytes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn sftp_filesystem_reports_idle_channel_eof() {
+    let (client, server) = tokio::io::duplex(1024);
+    let peer = tokio::spawn(crate::sftp::idle_test_peer(server));
+    let fs = SftpProjectFs::new(Sftp::from_stream(client, None).await.unwrap());
+    // Keep the observation independent of filesystem requests.
+    peer.abort();
+    let _ = peer.await;
+    tokio::time::timeout(std::time::Duration::from_secs(1), fs.closed())
+        .await
+        .expect("idle SFTP filesystem did not report EOF");
+    assert!(!fs.is_open());
+}
+
+#[tokio::test]
+async fn copy_refuses_permissions_tightened_during_staging() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    peer.files
+        .insert("/project/source".into(), Node::new(0o100_644));
+    peer.files.get_mut("/project/source").unwrap().data = b"source bytes".to_vec();
+    peer.tighten_on_write = Some("/project/original");
+    let fs = Arc::new(connect(peer).await);
+    let project = ProjectFiles::new(Arc::new(Files(Arc::clone(&fs))), Arc::new(Utf8));
+
+    let result = project.copy(&scope(), "source", "original", true).await;
+    assert!(
+        matches!(
+            result,
+            Err(ProjectFilesError::Fs(FsError::CannotReplace { .. }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs.lstat("/project/original").await.unwrap().entry.mode,
+        Some(0o600)
+    );
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+    assert!(
+        fs.list("/project")
+            .await
+            .unwrap()
+            .iter()
+            .all(|entry| !entry.name.contains(".tauminus-save-"))
+    );
+}
+
+#[tokio::test]
+async fn disconnected_status_invalidates_the_open_sftp_stream() {
+    for status in [StatusCode::NoConnection, StatusCode::ConnectionLost] {
+        let mut peer = Peer::new(true, false);
+        peer.lstat_status = Some(status);
+        let fs = connect(peer).await;
+        assert!(fs.is_open());
+        assert!(matches!(
+            fs.lstat("/project").await,
+            Err(FsError::Disconnected(_))
+        ));
+        assert!(!fs.is_open());
+    }
+}
+
+#[tokio::test]
 async fn shared_project_fs_contract() {
     let fs = connect(Peer::new(true, true)).await;
     let root = HostPath::parse(OsFamily::Posix, "/project").unwrap();
@@ -74,16 +176,85 @@ async fn replace_refuses_different_owner_or_group() {
         original.attrs.uid = Some(uid);
         original.attrs.gid = Some(gid);
         let fs = connect(peer).await;
-        fs.write_staged("/project/staged", b"new", Some(0o4640))
+        let _stage = fs
+            .write_staged("/project/staged", b"new", Some(0o4640))
             .await
             .unwrap();
         assert!(matches!(
             fs.rename_replace("/project/staged", "/project/original").await,
             Err(FsError::CannotReplace { path, reason })
-                if path == "/project/original" && reason == "owner or group differs from target"
+                if path == "/project/original" && reason == "owner or group differs or is unavailable"
         ));
         assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
         assert_eq!(read_file(&fs, "/project/staged").await, b"new");
+    }
+}
+
+#[tokio::test]
+async fn staged_identity_change_refuses_publication_of_write_or_copy() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    let fs = connect(peer).await;
+    let target = "/project/original";
+    let staged = "/project/staged";
+    for copy in [false, true] {
+        let stage = if copy {
+            fs.copy_to_staged(target, staged, Some(0o644))
+                .await
+                .unwrap()
+        } else {
+            fs.write_staged(staged, b"staged", Some(0o644))
+                .await
+                .unwrap()
+        };
+        assert_eq!(read_file(&fs, target).await, b"original bytes");
+        fs.rename_no_replace(staged, "/project/retired")
+            .await
+            .unwrap();
+        let foreign = fs
+            .write_staged(staged, b"foreign file", Some(0o644))
+            .await
+            .unwrap();
+        assert!(matches!(
+            stage
+                .publish_replace(
+                    target,
+                    PublishTarget {
+                        kind: EntryKind::File,
+                        mode: Some(0o644)
+                    }
+                )
+                .await,
+            Err(FsError::CannotReplace { .. })
+        ));
+        assert_eq!(read_file(&fs, target).await, b"original bytes");
+        assert_eq!(read_file(&fs, staged).await, b"foreign file");
+        foreign.discard().await.unwrap();
+        fs.0.raw.remove("/project/retired").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn replace_refuses_missing_owner_or_group() {
+    for (uid, gid) in [(None, Some(1001)), (Some(1000), None)] {
+        let mut peer = Peer::new(true, false);
+        let original = peer.original();
+        original.attrs.uid = uid;
+        original.attrs.gid = gid;
+        let fs = connect(peer).await;
+        let staged = fs
+            .write_staged("/project/staged", b"new", Some(0o644))
+            .await
+            .unwrap();
+        let expected = PublishTarget {
+            kind: EntryKind::File,
+            mode: Some(0o644),
+        };
+        assert!(matches!(
+            staged.publish_replace("/project/original", expected).await,
+            Err(FsError::CannotReplace { reason, .. }) if reason == "owner or group differs or is unavailable"
+        ));
+        assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
     }
 }
 
@@ -93,14 +264,14 @@ async fn staged_writes_and_copies_sync_on_the_open_handle_when_advertised() {
     let syncs = Arc::clone(&peer.syncs);
     let fs = connect(peer).await;
     let source = "/project/source";
-    let stat = fs.write_staged(source, b"contents", None).await.unwrap();
-    assert_eq!(stat.entry.mode, Some(0o600));
+    let staged = fs.write_staged(source, b"contents", None).await.unwrap();
+    assert_eq!(staged.stat().entry.mode, Some(0o600));
     assert_eq!(syncs.load(Ordering::Relaxed), 1);
     let stat = fs
         .copy_to_staged(source, "/project/copy", Some(0o7640))
         .await
         .unwrap();
-    assert_eq!(stat.entry.mode, Some(0o640));
+    assert_eq!(stat.stat().entry.mode, Some(0o640));
     assert_eq!(syncs.load(Ordering::Relaxed), 2);
 }
 
@@ -333,6 +504,8 @@ struct Peer {
     fsync: bool,
     syncs: Arc<AtomicUsize>,
     fail_write: bool,
+    tighten_on_write: Option<&'static str>,
+    lstat_status: Option<StatusCode>,
     failed_closes: Option<Arc<AtomicUsize>>,
     reads: Arc<AtomicUsize>,
     read_opens: Arc<AtomicUsize>,
@@ -351,6 +524,8 @@ impl Peer {
             fsync,
             syncs: Arc::default(),
             fail_write: false,
+            tighten_on_write: None,
+            lstat_status: None,
             failed_closes: None,
             reads: Arc::default(),
             read_opens: Arc::default(),
@@ -505,6 +680,9 @@ impl Handler for Peer {
         let node = self.files.get_mut(&path).unwrap();
         assert_eq!(offset, node.data.len() as u64);
         node.data.extend(data);
+        if let Some(target) = self.tighten_on_write.take() {
+            self.files.get_mut(target).unwrap().attrs.permissions = Some(0o100_600);
+        }
         Ok(ok(id))
     }
 
@@ -522,6 +700,9 @@ impl Handler for Peer {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        if let Some(status) = self.lstat_status {
+            return Err(status.into());
+        }
         if path == "/project/denied" {
             return Err(StatusCode::PermissionDenied.into());
         }
@@ -532,6 +713,17 @@ impl Handler for Peer {
         Ok(self
             .existing(self.file_handle(&handle, OpenFlags::empty())?)?
             .stat(id))
+    }
+
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let node = self.files.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
+        node.attrs.permissions = attrs.permissions.map(|mode| 0o100_000 | mode);
+        Ok(ok(id))
     }
 
     async fn fsetstat(

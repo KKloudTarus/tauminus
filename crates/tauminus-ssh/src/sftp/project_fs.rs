@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use russh_sftp::protocol::OpenFlags;
 use tauminus_app::ports::{
-    BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, RemoteEntry, SftpError,
+    BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, ProjectStage,
+    PublishTarget, RemoteEntry, SftpError,
 };
 use tauminus_domain::{HostPath, OsFamily, remote_join};
 
@@ -36,13 +37,28 @@ impl SftpProjectFs {
         Self(Arc::new(sftp), None)
     }
 
+    fn raw_error(&self, path: &str, error: RawError) -> FsError {
+        self.observe_error(map_raw_error(path, error))
+    }
+
+    fn observe_error(&self, error: FsError) -> FsError {
+        if matches!(error, FsError::Disconnected(_)) {
+            self.0.mark_closed();
+        }
+        error
+    }
+
     async fn realpath(&self, path: &str) -> Result<String, FsError> {
-        self.0
+        let name = self
+            .0
             .raw
             .realpath(path)
             .await
-            .map_err(|error| fs_error(path, error))?
-            .files
+            .map_err(|error| self.raw_error(path, error))?;
+        if super::invalid_wire_name(self.0.take_invalid_names(name.id).as_deref(), 0) {
+            return Err(FsError::Io("remote path is not valid UTF-8".into()));
+        }
+        name.files
             .into_iter()
             .next()
             .map(|file| file.filename)
@@ -91,7 +107,7 @@ impl SftpProjectFs {
             .raw
             .fstat(handle)
             .await
-            .map_err(|error| fs_error(path, error))?
+            .map_err(|error| self.raw_error(path, error))?
             .attrs;
         Ok(fs_stat(path, &attrs))
     }
@@ -103,7 +119,7 @@ impl SftpProjectFs {
             .raw
             .stat(&path)
             .await
-            .map_err(|error| fs_error(&path, error))?
+            .map_err(|error| self.raw_error(&path, error))?
             .attrs;
         if entry(base_name(&path).to_owned(), &pre).kind != EntryKind::File {
             return Err(FsError::NotAFile(path));
@@ -159,7 +175,7 @@ impl SftpProjectFs {
             };
             let (index, path, reply) = next
                 .await
-                .map_err(|_| FsError::Disconnected(dir.to_owned()))?;
+                .map_err(|_| self.observe_error(FsError::Disconnected(dir.to_owned())))?;
             if error.is_some() {
                 continue;
             }
@@ -175,7 +191,7 @@ impl SftpProjectFs {
                     entries[index].kind = EntryKind::NoAccess;
                 }
                 Err(raw) if has_status(&raw, StatusCode::NoSuchFile) => {}
-                Err(raw) => error = Some(fs_error(&path, raw)),
+                Err(raw) => error = Some(self.raw_error(&path, raw)),
             }
         }
         error.map_or(Ok(()), Err)
@@ -192,7 +208,7 @@ impl SftpProjectFs {
             .open(path, flags, attrs)
             .await
             .map(|h| h.handle)
-            .map_err(|error| fs_error(path, error))
+            .map_err(|error| self.raw_error(path, error))
     }
 
     async fn close(&self, path: &str, handle: String) -> Result<(), FsError> {
@@ -201,7 +217,7 @@ impl SftpProjectFs {
             .close(handle)
             .await
             .map(drop)
-            .map_err(|error| fs_error(path, error))
+            .map_err(|error| self.raw_error(path, error))
     }
 
     async fn read_chunk(
@@ -217,7 +233,7 @@ impl SftpProjectFs {
             }
             Ok(_) => Err(FsError::Io(format!("invalid SFTP read length for {path}"))),
             Err(error) if is_eof(&error) => Ok(None),
-            Err(error) => Err(fs_error(path, error)),
+            Err(error) => Err(self.raw_error(path, error)),
         }
     }
 
@@ -274,18 +290,25 @@ impl SftpProjectFs {
 
     async fn create_error(&self, path: &str, error: RawError) -> FsError {
         // Version 3 has no dedicated "already exists" status.
-        if has_status(&error, StatusCode::Failure) && self.0.raw.lstat(path).await.is_ok() {
-            FsError::AlreadyExists(path.to_owned())
-        } else {
-            fs_error(path, error)
+        if has_status(&error, StatusCode::Failure) {
+            match self.0.raw.lstat(path).await {
+                Ok(_) => return FsError::AlreadyExists(path.to_owned()),
+                Err(probe) => {
+                    let probe = self.raw_error(path, probe);
+                    if matches!(probe, FsError::Disconnected(_)) {
+                        return probe;
+                    }
+                }
+            }
         }
+        self.raw_error(path, error)
     }
 
     async fn ensure_absent(&self, path: &str) -> Result<(), FsError> {
         match self.0.raw.lstat(path).await {
             Ok(_) => Err(FsError::AlreadyExists(path.to_owned())),
             Err(error) if has_status(&error, StatusCode::NoSuchFile) => Ok(()),
-            Err(error) => Err(fs_error(path, error)),
+            Err(error) => Err(self.raw_error(path, error)),
         }
     }
 
@@ -296,7 +319,7 @@ impl SftpProjectFs {
                 .raw
                 .write(handle, (index * chunk_len) as u64, chunk.to_vec())
                 .await
-                .map_err(|error| fs_error(path, error))?;
+                .map_err(|error| self.raw_error(path, error))?;
         }
         Ok(())
     }
@@ -318,7 +341,7 @@ impl SftpProjectFs {
                 .raw
                 .write(dest, offset, chunk)
                 .await
-                .map_err(|error| fs_error(to, error))?;
+                .map_err(|error| self.raw_error(to, error))?;
             offset = next;
         }
         Ok(())
@@ -334,7 +357,7 @@ impl SftpProjectFs {
         if self.0.fsync {
             raw.fsync(handle)
                 .await
-                .map_err(|error| fs_error(path, error))?;
+                .map_err(|error| self.raw_error(path, error))?;
         }
         if let Some(mode) = mode {
             let attrs = FileAttributes {
@@ -343,36 +366,41 @@ impl SftpProjectFs {
             };
             raw.fsetstat(handle, attrs)
                 .await
-                .map_err(|error| fs_error(path, error))?;
+                .map_err(|error| self.raw_error(path, error))?;
         }
         let attrs = raw
             .fstat(handle)
             .await
-            .map_err(|error| fs_error(path, error))?
+            .map_err(|error| self.raw_error(path, error))?
             .attrs;
         Ok(fs_stat(path, &attrs))
     }
 
-    async fn finish_staged(
-        &self,
-        path: &str,
-        handle: String,
-        written: Result<(), FsError>,
-        mode: Option<u32>,
-    ) -> Result<FsStat, FsError> {
-        let result = match written {
-            Ok(()) => self.staged_stat(path, &handle, mode).await,
-            Err(error) => Err(error),
-        };
-        let closed = self.close(path, handle).await;
-        let result = result.and_then(|stat| closed.map(|()| stat));
-        if result.is_err() {
-            let _ = self.remove_staged(path).await;
-        }
-        result
+    async fn new_stage(&self, path: String) -> Result<Box<SftpStage>, FsError> {
+        let handle = self.open_staged(&path).await?;
+        Ok(Box::new(SftpStage {
+            fs: self.clone(),
+            path,
+            handle: Some(handle),
+            stat: None,
+        }))
     }
 
-    async fn replace(&self, from: &str, to: &str) -> Result<(), FsError> {
+    async fn replacement_source(&self, path: &str) -> Result<FileAttributes, FsError> {
+        self.0
+            .raw
+            .lstat(path)
+            .await
+            .map(|reply| reply.attrs)
+            .map_err(|error| self.raw_error(path, error))
+    }
+
+    async fn replace(
+        &self,
+        from: &str,
+        to: &str,
+        expected: Option<(PublishTarget, &FsStat)>,
+    ) -> Result<(), FsError> {
         let cannot_replace = |reason: &str| FsError::CannotReplace {
             path: to.to_owned(),
             reason: reason.into(),
@@ -382,38 +410,215 @@ impl SftpProjectFs {
                 "server does not support posix-rename@openssh.com",
             ));
         }
-        match self.0.raw.lstat(to).await {
-            Ok(target) => {
-                if entry(base_name(to).to_owned(), &target.attrs).kind == EntryKind::Dir {
-                    return Err(FsError::NotAFile(to.to_owned()));
-                }
-                let source = self
+        // Only staged publication needs to observe the destination last.
+        let staged = if let Some((_, stat)) = expected {
+            Some(self.verify_stage(from, stat).await?)
+        } else {
+            None
+        };
+        let target = match self.0.raw.lstat(to).await {
+            Ok(target) => target.attrs,
+            Err(error) if expected.is_none() && has_status(&error, StatusCode::NoSuchFile) => {
+                return self
                     .0
                     .raw
-                    .lstat(from)
+                    .rename(from, to)
                     .await
-                    .map_err(|error| fs_error(from, error))?;
-                let differs =
-                    |a: Option<u32>, b: Option<u32>| a.zip(b).is_some_and(|(a, b)| a != b);
-                if differs(source.attrs.uid, target.attrs.uid)
-                    || differs(source.attrs.gid, target.attrs.gid)
-                {
-                    return Err(cannot_replace("owner or group differs from target"));
-                }
-                self.0
-                    .posix_rename(from, to)
-                    .await
-                    .map_err(|error| fs_error(to, error))
+                    .map(drop)
+                    .map_err(|error| self.raw_error(to, error));
             }
-            Err(error) if has_status(&error, StatusCode::NoSuchFile) => self
-                .0
-                .raw
-                .rename(from, to)
-                .await
-                .map(|_| ())
-                .map_err(|error| fs_error(to, error)),
-            Err(error) => Err(fs_error(to, error)),
+            Err(error) => return Err(self.raw_error(to, error)),
+        };
+        let kind = super::kind(&target);
+        if let (Some((expected, _)), Some(staged)) = (expected, &staged) {
+            if kind != expected.kind {
+                return Err(cannot_replace("target type changed before replacement"));
+            }
+            if kind == EntryKind::File {
+                let mode = target.permissions.map(|mode| mode & 0o777);
+                let staged_mode = staged.permissions.map(|mode| mode & 0o777);
+                if mode.is_none() || mode != expected.mode || mode != staged_mode {
+                    return Err(cannot_replace(
+                        "target permissions changed before replacement",
+                    ));
+                }
+            }
         }
+        if kind == EntryKind::Dir {
+            return Err(FsError::NotAFile(to.to_owned()));
+        }
+        let source = match staged {
+            Some(staged) => staged,
+            None => self.replacement_source(from).await?,
+        };
+        if source.uid.is_none()
+            || source.uid != target.uid
+            || source.gid.is_none()
+            || source.gid != target.gid
+        {
+            return Err(cannot_replace("owner or group differs or is unavailable"));
+        }
+        self.0
+            .posix_rename(from, to)
+            .await
+            .map_err(|error| self.raw_error(to, error))
+    }
+    async fn verify_stage(&self, path: &str, staged: &FsStat) -> Result<FileAttributes, FsError> {
+        let changed = || FsError::CannotReplace {
+            path: path.to_owned(),
+            reason: "staged file changed before publication".into(),
+        };
+        let current = self.replacement_source(path).await.map_err(|_| changed())?;
+        if staged.known_size.is_none()
+            || staged.entry.mode.is_none()
+            || fs_stat(path, &current) != *staged
+        {
+            return Err(changed());
+        }
+        Ok(current)
+    }
+
+    async fn cleanup_stage(
+        &self,
+        path: &str,
+        handle: Option<String>,
+        stat: Option<FsStat>,
+    ) -> Result<(), FsError> {
+        let mut stat = stat;
+        if let Some(handle) = handle {
+            if stat.is_none() {
+                stat = self.file_stat(path, &handle).await.ok();
+            }
+            let _ = self.close(path, handle).await;
+        }
+        let Some(stat) = stat else {
+            return Ok(());
+        };
+        let path = self.checked_entry(path).await?;
+        self.verify_stage(&path, &stat).await?;
+        self.0
+            .raw
+            .remove(&path)
+            .await
+            .map(drop)
+            .map_err(|error| self.raw_error(&path, error))
+    }
+}
+
+struct SftpStage {
+    fs: SftpProjectFs,
+    path: String,
+    handle: Option<String>,
+    stat: Option<FsStat>,
+}
+
+impl SftpStage {
+    fn handle(&self) -> &str {
+        self.handle
+            .as_deref()
+            .expect("unsealed stage owns the open handle")
+    }
+
+    async fn seal(
+        &mut self,
+        written: Result<(), FsError>,
+        mode: Option<u32>,
+    ) -> Result<(), FsError> {
+        let result = async {
+            written?;
+            self.stat = Some(self.fs.staged_stat(&self.path, self.handle(), mode).await?);
+            let closed = self.fs.close(&self.path, self.handle().to_owned()).await;
+            self.handle.take();
+            closed
+        }
+        .await;
+        if result.is_err() {
+            let _ = self.cleanup().await;
+        }
+        result
+    }
+
+    async fn cleanup(&mut self) -> Result<(), FsError> {
+        let result = self
+            .fs
+            .cleanup_stage(&self.path, self.handle.clone(), self.stat.clone())
+            .await;
+        self.handle.take();
+        self.stat.take();
+        result
+    }
+
+    fn publish(
+        mut self: Box<Self>,
+        to: &str,
+        expected: Option<PublishTarget>,
+    ) -> BoxFuture<'static, Result<(), FsError>> {
+        let to = to.to_owned();
+        Box::pin(async move {
+            let result = async {
+                let from = self.fs.checked_entry(&self.path).await?;
+                let to = self.fs.checked_entry(&to).await?;
+                if let Some(expected) = expected {
+                    self.fs
+                        .replace(&from, &to, Some((expected, self.stat())))
+                        .await
+                } else {
+                    self.fs.ensure_absent(&to).await?;
+                    self.fs.verify_stage(&from, self.stat()).await?;
+                    match self.fs.0.raw.rename(&from, &to).await {
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(self.fs.create_error(&to, error).await),
+                    }
+                }
+            }
+            .await;
+            if result.is_ok() {
+                self.stat.take();
+            } else {
+                let _ = self.cleanup().await;
+            }
+            result
+        })
+    }
+}
+
+impl Drop for SftpStage {
+    fn drop(&mut self) {
+        if (self.handle.is_some() || self.stat.is_some())
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let (fs, path, handle, stat) = (
+                self.fs.clone(),
+                self.path.clone(),
+                self.handle.take(),
+                self.stat.take(),
+            );
+            runtime.spawn(async move {
+                let _ = fs.cleanup_stage(&path, handle, stat).await;
+            });
+        }
+    }
+}
+
+impl ProjectStage for SftpStage {
+    fn stat(&self) -> &FsStat {
+        self.stat.as_ref().expect("sealed stage has metadata")
+    }
+
+    fn publish_replace(
+        self: Box<Self>,
+        to: &str,
+        expected: PublishTarget,
+    ) -> BoxFuture<'static, Result<(), FsError>> {
+        self.publish(to, Some(expected))
+    }
+
+    fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>> {
+        self.publish(to, None)
+    }
+
+    fn discard(mut self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
+        Box::pin(async move { self.cleanup().await })
     }
 }
 
@@ -477,7 +682,7 @@ fn has_status(error: &RawError, code: StatusCode) -> bool {
     matches!(error, RawError::Status(status) if status.status_code == code)
 }
 
-fn fs_error(path: &str, error: RawError) -> FsError {
+fn map_raw_error(path: &str, error: RawError) -> FsError {
     if let RawError::Status(status) = &error {
         match status.status_code {
             StatusCode::NoSuchFile => return FsError::NotFound(path.to_owned()),
@@ -508,6 +713,14 @@ fn fs_stat(path: &str, attrs: &FileAttributes) -> FsStat {
 }
 
 impl ProjectFs for SftpProjectFs {
+    fn is_open(&self) -> bool {
+        self.0.is_open()
+    }
+
+    fn closed(&self) -> BoxFuture<'static, ()> {
+        self.0.closed()
+    }
+
     fn bind_root(
         self: Arc<Self>,
         root: &str,
@@ -547,7 +760,7 @@ impl ProjectFs for SftpProjectFs {
                 .raw
                 .stat(&checked)
                 .await
-                .map_err(|error| fs_error(path, error))?
+                .map_err(|error| self.raw_error(path, error))?
                 .attrs;
             Ok(fs_stat(path, &attrs))
         })
@@ -561,7 +774,7 @@ impl ProjectFs for SftpProjectFs {
                 .raw
                 .lstat(&checked)
                 .await
-                .map_err(|error| fs_error(path, error))?
+                .map_err(|error| self.raw_error(path, error))?
                 .attrs;
             Ok(fs_stat(path, &attrs))
         })
@@ -575,8 +788,8 @@ impl ProjectFs for SftpProjectFs {
                 .list_dir(&checked)
                 .await
                 .map_err(|error| match error {
-                    ListError::Raw(error) => fs_error(dir, error),
-                    error => mapped_error(dir, error.into()),
+                    ListError::Raw(error) => self.raw_error(dir, error),
+                    error => self.observe_error(mapped_error(dir, error.into())),
                 })?;
             self.resolve_missing_kinds(dir, &checked, &mut entries)
                 .await?;
@@ -607,12 +820,12 @@ impl ProjectFs for SftpProjectFs {
         path: &'a str,
         data: &'a [u8],
         mode: Option<u32>,
-    ) -> BoxFuture<'a, Result<FsStat, FsError>> {
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
         Box::pin(async move {
-            let path = self.checked_entry(path).await?;
-            let handle = self.open_staged(&path).await?;
-            let written = self.write_chunks(&path, &handle, data).await;
-            self.finish_staged(&path, handle, written, mode).await
+            let mut stage = self.new_stage(self.checked_entry(path).await?).await?;
+            let written = self.write_chunks(&stage.path, stage.handle(), data).await;
+            stage.seal(written, mode).await?;
+            Ok(stage as Box<dyn ProjectStage>)
         })
     }
 
@@ -621,28 +834,17 @@ impl ProjectFs for SftpProjectFs {
         from: &'a str,
         to: &'a str,
         mode: Option<u32>,
-    ) -> BoxFuture<'a, Result<FsStat, FsError>> {
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
         Box::pin(async move {
             let to = self.checked_entry(to).await?;
             let source = Box::new(self.open_regular(from, OpenFlags::READ).await?);
-            let dest = self.open_staged(&to).await?;
+            let mut stage = self.new_stage(to).await?;
             let copied = self
-                .copy_chunks(&source.path, source.handle()?, &to, &dest)
+                .copy_chunks(&source.path, source.handle()?, &stage.path, stage.handle())
                 .await;
             let source_closed = source.close().await;
-            self.finish_staged(&to, dest, copied.and(source_closed), mode)
-                .await
-        })
-    }
-
-    fn remove_staged<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
-        Box::pin(async move {
-            let path = &self.checked_entry(path).await?;
-            match self.0.raw.remove(path).await {
-                Ok(_) => Ok(()),
-                Err(error) if has_status(&error, StatusCode::NoSuchFile) => Ok(()),
-                Err(error) => Err(fs_error(path, error)),
-            }
+            stage.seal(copied.and(source_closed), mode).await?;
+            Ok(stage as Box<dyn ProjectStage>)
         })
     }
 
@@ -670,7 +872,7 @@ impl ProjectFs for SftpProjectFs {
         Box::pin(async move {
             let from = self.checked_entry(from).await?;
             let to = self.checked_entry(to).await?;
-            self.replace(&from, &to).await
+            self.replace(&from, &to, None).await
         })
     }
 

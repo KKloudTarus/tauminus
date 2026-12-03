@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
 use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop_assets};
 use tauri::webview::InvokeRequest;
 use tauri::{App, WebviewWindowBuilder};
@@ -31,13 +31,21 @@ fn app_with_config(
     name: &str,
     seed: impl FnOnce(&std::path::Path),
 ) -> (App<tauri::test::MockRuntime>, Scratch) {
+    app_with_builder(name, seed, mock_builder())
+}
+
+fn app_with_builder(
+    name: &str,
+    seed: impl FnOnce(&std::path::Path),
+    builder: tauri::Builder<tauri::test::MockRuntime>,
+) -> (App<tauri::test::MockRuntime>, Scratch) {
     let dir = std::env::temp_dir().join(format!("tauminus-ipc-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     // A home whose ssh config names nothing, so no `ssh -G` runs.
     std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
     seed(&dir.join("config"));
-    let app = mock_builder()
+    let app = builder
         .invoke_handler(specta_builder().invoke_handler())
         .build(mock_context(noop_assets()))
         .unwrap();
@@ -2009,7 +2017,11 @@ fn a_project_finds_a_live_connection_without_the_vault() {
     });
 }
 
-fn call_fs_write_raw(app: &App<tauri::test::MockRuntime>, meta: &Value, body: Vec<u8>) -> Value {
+fn call_fs_write(
+    app: &App<tauri::test::MockRuntime>,
+    meta: &Value,
+    body: InvokeBody,
+) -> Result<Value, Value> {
     let webview = tauri::Manager::get_webview_window(app, "main").unwrap();
     let mut headers = tauri::http::HeaderMap::new();
     headers.insert(
@@ -2029,19 +2041,88 @@ fn call_fs_write_raw(app: &App<tauri::test::MockRuntime>, meta: &Value, body: Ve
             }
             .parse()
             .unwrap(),
-            body: InvokeBody::Raw(body),
+            body,
             headers,
             invoke_key: INVOKE_KEY.to_string(),
         },
     )
-    .unwrap()
-    .deserialize()
-    .unwrap()
+    .map(|body| body.deserialize().unwrap())
+}
+
+fn assert_project_file_payloads(
+    app: &App<tauri::test::MockRuntime>,
+    project_id: &str,
+    captured: &std::sync::Mutex<Vec<(u32, Vec<u8>)>>,
+) {
+    // Write raw UTF-8 bytes via InvokeBody::Raw (never JSON).
+    let meta = json!({
+        "projectId": project_id,
+        "path": "hello.txt",
+        "encoding": "UTF-8",
+        "bom": false,
+        "lineEnding": "crlf",
+        "replace": true
+    });
+    let write_res = call_fs_write(app, &meta, InvokeBody::Raw(b"first\nsecond".to_vec())).unwrap();
+    assert_eq!(write_res["bytesWritten"], json!(13.0));
+
+    let json_write_err =
+        call_fs_write(app, &meta, InvokeBody::Json(json!({ "data": "bad" }))).unwrap_err();
+    assert_eq!(json_write_err["code"], "invalid_argument");
+    assert!(
+        json_write_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("requires a raw binary body")
+    );
+
+    let mut oversized = meta.clone();
+    oversized["path"] = json!("x".repeat(16 * 1024));
+    let header_err = call_fs_write(app, &oversized, InvokeBody::Raw(Vec::new())).unwrap_err();
+    assert_eq!(header_err["code"], "invalid_argument");
+    assert!(
+        header_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("header exceeds")
+    );
+
+    let body_err = call_fs_write(
+        app,
+        &meta,
+        InvokeBody::Raw(vec![0xff; 30 * 1024 * 1024 + 1]),
+    )
+    .unwrap_err();
+    assert_eq!(body_err["code"], "limit_reached");
+
+    let read = call(app, "fs_read", json!({
+        "projectId": project_id, "path": "hello.txt", "encoding": null, "onData": "__CHANNEL__:11"
+    })).unwrap();
+    assert_eq!(read["kind"], "text");
+    assert_eq!(read["byteLength"], json!(12.0));
+    let range = call(app, "fs_read_range", json!({
+        "projectId": project_id, "path": "hello.txt", "offset": 5, "length": 2, "onData": "__CHANNEL__:12"
+    })).unwrap();
+    assert_eq!(range["length"], json!(2.0));
+    assert_eq!(range["eof"], false);
+    assert_eq!(
+        *captured.lock().unwrap(),
+        [(11, b"first\nsecond".to_vec()), (12, b"\r\n".to_vec())]
+    );
 }
 
 #[test]
 fn fs_commands_list_read_write_and_confine_paths_over_raw_ipc() {
-    let (app, dir) = app("fs-commands");
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let streamed = Arc::clone(&captured);
+    let builder = mock_builder().channel_interceptor(move |_, CallbackFn(id), _, body| {
+        let InvokeResponseBody::Raw(bytes) = body else {
+            panic!("expected raw project file bytes");
+        };
+        streamed.lock().unwrap().push((id, bytes.clone()));
+        true
+    });
+    let (app, dir) = app_with_builder("fs-commands", |_| {}, builder);
     let project_root = dir.0.join("project");
     std::fs::create_dir_all(&project_root).unwrap();
     let added = call(
@@ -2074,24 +2155,7 @@ fn fs_commands_list_read_write_and_confine_paths_over_raw_ipc() {
     )
     .unwrap();
 
-    // Write raw UTF-8 bytes via InvokeBody::Raw (never JSON).
-    let write_res = call_fs_write_raw(
-        &app,
-        &json!({
-            "projectId": project_id,
-            "path": "hello.txt",
-            "encoding": "UTF-8",
-            "bom": false,
-            "lineEnding": "crlf",
-            "replace": true
-        }),
-        b"first\nsecond".to_vec(),
-    );
-    assert_eq!(write_res["bytesWritten"], json!(13.0));
-
-    // Reject JSON body on fs_write.
-    let json_write_err = call(&app, "fs_write", json!({ "data": "bad" })).unwrap_err();
-    assert_eq!(json_write_err["code"], "invalid_argument");
+    assert_project_file_payloads(&app, &project_id, &captured);
 
     // List root: folders sort before files, no staged file left behind.
     let listed = call(

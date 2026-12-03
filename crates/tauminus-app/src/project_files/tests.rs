@@ -11,7 +11,7 @@ use tauminus_domain::{HostPath, HostRef, OsFamily};
 
 use crate::ports::{
     BoxFuture, DecodedFileText, EntryKind, FileCodec, FsError, FsStat, HostFs, ProjectFs,
-    ProjectReadHandle, RemoteEntry,
+    ProjectReadHandle, ProjectStage, PublishTarget, RemoteEntry,
 };
 use crate::project_files::{
     CreateKind, FsEntry, MetadataReason, ProjectFiles, ProjectFilesError, ProjectScope,
@@ -45,6 +45,8 @@ struct FakeFsState {
     /// Optional simulated reported size (for the 100 MiB boundary test
     /// without allocating 100 MiB in RAM).
     reported_size: HashMap<String, u64>,
+    modified_on_range_read: Option<u64>,
+    size_on_read: Option<u64>,
     /// Symlink map: `link_path` -> `canonical_target`.
     symlinks: HashMap<String, String>,
     /// Entries returned by `list(dir)` verbatim (for `NoAccess` / hostile names).
@@ -56,8 +58,23 @@ struct FakeFsState {
     /// If true, the next non-staged `rename_no_replace` returns `CrossDevice`.
     cross_device_rename: bool,
     connection: FakeConnection,
+    tighten_on_stage: Option<String>,
+    contents_on_stage: Option<(String, Vec<u8>)>,
     /// Recorded sequence of staged writes and renames.
     ops: Vec<String>,
+}
+
+impl FakeFsState {
+    fn finish_staging(&mut self) {
+        if let Some((path, contents)) = self.contents_on_stage.take() {
+            self.entries.get_mut(&path).unwrap().1 = contents;
+        }
+        if let Some(path) = self.tighten_on_stage.take() {
+            self.symlinks.remove(&path);
+            self.entries
+                .insert(path, (EntryKind::File, b"original".to_vec(), Some(0o600)));
+        }
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -111,6 +128,7 @@ impl FakeFs {
         from: &'a str,
         to: &'a str,
         operation: &'static str,
+        expected: Option<PublishTarget>,
     ) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             let mut guard = self.state.lock().unwrap();
@@ -125,6 +143,23 @@ impl FakeFs {
             }
             if guard.fail_rename {
                 return Err(FsError::Io("simulated rename failure".into()));
+            }
+            if let Some(expected) = expected {
+                let (kind, actual_mode) = if guard.symlinks.contains_key(to) {
+                    (EntryKind::Link, None)
+                } else {
+                    let (kind, _, mode) = guard
+                        .entries
+                        .get(to)
+                        .ok_or_else(|| FsError::NotFound(to.to_owned()))?;
+                    (*kind, mode.map(|mode| mode & 0o777))
+                };
+                if kind != expected.kind || actual_mode != expected.mode {
+                    return Err(FsError::CannotReplace {
+                        path: to.to_owned(),
+                        reason: "target changed before replacement".into(),
+                    });
+                }
             }
             let item = guard
                 .entries
@@ -259,8 +294,13 @@ impl ProjectFs for FakeFs {
                 .ops
                 .push(format!("open_read:{path}"));
             let stat = self.stat(path).await?;
-            let data = self.state.lock().unwrap().entries[path].1.clone();
-            Ok(Box::new(FakeRead { stat, data }) as Box<dyn ProjectReadHandle>)
+            let state = self.state.lock().unwrap();
+            Ok(Box::new(FakeRead {
+                stat: Mutex::new(stat),
+                data: state.entries[path].1.clone(),
+                modified_on_range_read: state.modified_on_range_read,
+                size_on_read: state.size_on_read,
+            }) as Box<dyn ProjectReadHandle>)
         })
     }
 
@@ -273,7 +313,7 @@ impl ProjectFs for FakeFs {
         staged_path: &'a str,
         data: &'a [u8],
         mode: Option<u32>,
-    ) -> BoxFuture<'a, Result<FsStat, FsError>> {
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
         let state = Arc::clone(&self.state);
         let data = data.to_vec();
         Box::pin(async move {
@@ -283,11 +323,19 @@ impl ProjectFs for FakeFs {
             guard
                 .entries
                 .insert(staged_path.to_owned(), (EntryKind::File, data, mode));
-            Ok(FsStat {
-                entry: Self::entry_for(staged_path, EntryKind::File, len, mode),
-                known_size: Some(len),
-                hard_links: Some(1),
-            })
+            guard.finish_staging();
+            Ok(Box::new(FakeStage {
+                fs: FakeFs {
+                    state: Arc::clone(&state),
+                },
+                path: staged_path.to_owned(),
+                stat: FsStat {
+                    entry: Self::entry_for(staged_path, EntryKind::File, len, mode),
+                    known_size: Some(len),
+                    hard_links: Some(1),
+                },
+                published: false,
+            }) as Box<dyn ProjectStage>)
         })
     }
 
@@ -296,7 +344,7 @@ impl ProjectFs for FakeFs {
         from: &'a str,
         staged_to: &'a str,
         mode: Option<u32>,
-    ) -> BoxFuture<'a, Result<FsStat, FsError>> {
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let mut guard = state.lock().unwrap();
@@ -309,21 +357,19 @@ impl ProjectFs for FakeFs {
             guard
                 .entries
                 .insert(staged_to.to_owned(), (EntryKind::File, data, mode));
-            Ok(FsStat {
-                entry: Self::entry_for(staged_to, EntryKind::File, len, mode),
-                known_size: Some(len),
-                hard_links: Some(1),
-            })
-        })
-    }
-
-    fn remove_staged<'a>(&'a self, staged_path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
-        let state = Arc::clone(&self.state);
-        Box::pin(async move {
-            let mut guard = state.lock().unwrap();
-            guard.ops.push(format!("remove_staged:{staged_path}"));
-            guard.entries.remove(staged_path);
-            Ok(())
+            guard.finish_staging();
+            Ok(Box::new(FakeStage {
+                fs: FakeFs {
+                    state: Arc::clone(&state),
+                },
+                path: staged_to.to_owned(),
+                stat: FsStat {
+                    entry: Self::entry_for(staged_to, EntryKind::File, len, mode),
+                    known_size: Some(len),
+                    hard_links: Some(1),
+                },
+                published: false,
+            }) as Box<dyn ProjectStage>)
         })
     }
 
@@ -357,15 +403,7 @@ impl ProjectFs for FakeFs {
         from: &'a str,
         to: &'a str,
     ) -> BoxFuture<'a, Result<(), FsError>> {
-        self.replace(from, to, "rename_replace")
-    }
-
-    fn publish_replace<'a>(
-        &'a self,
-        from: &'a str,
-        to: &'a str,
-    ) -> BoxFuture<'a, Result<(), FsError>> {
-        self.replace(from, to, "publish_replace")
+        self.replace(from, to, "rename_replace", None)
     }
 
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
@@ -399,18 +437,91 @@ impl ProjectFs for FakeFs {
     }
 }
 
-struct FakeRead {
+struct FakeStage {
+    fs: FakeFs,
+    path: String,
     stat: FsStat,
+    published: bool,
+}
+
+impl Drop for FakeStage {
+    fn drop(&mut self) {
+        if !self.published {
+            let mut state = self.fs.state.lock().unwrap();
+            state.ops.push(format!("remove_staged:{}", self.path));
+            state.entries.remove(&self.path);
+        }
+    }
+}
+
+impl ProjectStage for FakeStage {
+    fn stat(&self) -> &FsStat {
+        &self.stat
+    }
+
+    fn publish_replace(
+        mut self: Box<Self>,
+        to: &str,
+        expected: PublishTarget,
+    ) -> BoxFuture<'static, Result<(), FsError>> {
+        let to = to.to_owned();
+        Box::pin(async move {
+            self.fs
+                .replace(&self.path, &to, "publish_replace", Some(expected))
+                .await?;
+            self.published = true;
+            Ok(())
+        })
+    }
+
+    fn publish_no_replace(
+        mut self: Box<Self>,
+        to: &str,
+    ) -> BoxFuture<'static, Result<(), FsError>> {
+        let to = to.to_owned();
+        Box::pin(async move {
+            self.fs.rename_no_replace(&self.path, &to).await?;
+            self.published = true;
+            Ok(())
+        })
+    }
+
+    fn discard(self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
+        Box::pin(async move {
+            self.fs
+                .state
+                .lock()
+                .unwrap()
+                .ops
+                .push("discard_stage".into());
+            drop(self);
+            Ok(())
+        })
+    }
+}
+
+struct FakeRead {
+    stat: Mutex<FsStat>,
     data: Vec<u8>,
+    modified_on_range_read: Option<u64>,
+    size_on_read: Option<u64>,
 }
 
 impl ProjectReadHandle for FakeRead {
     fn stat(&self) -> BoxFuture<'_, Result<FsStat, FsError>> {
-        Box::pin(async { Ok(self.stat.clone()) })
+        Box::pin(async { Ok(self.stat.lock().unwrap().clone()) })
     }
 
     fn read_at(&self, offset: u64, len: u64) -> BoxFuture<'_, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
+            if let Some(size) = self.size_on_read {
+                self.stat.lock().unwrap().known_size = Some(size);
+            }
+            if offset > 0
+                && let Some(modified) = self.modified_on_range_read
+            {
+                self.stat.lock().unwrap().entry.modified = Some(modified);
+            }
             let start = usize::try_from(offset)
                 .unwrap_or(self.data.len())
                 .min(self.data.len());
@@ -492,6 +603,171 @@ fn disconnecting_project_files() -> (ProjectFiles, Arc<Mutex<FakeFsState>>) {
         ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec)),
         state,
     )
+}
+
+#[tokio::test]
+async fn write_requires_an_editable_existing_target() {
+    let (pf, state) = disconnecting_project_files();
+    let cases = [
+        ("identity.txt", b"AGE-SECRET-KEY-1XYZ\n".as_slice(), None),
+        ("binary.txt", b"binary\0", None),
+        ("large.txt", b"text", Some(MAX_EDIT_BYTES + 1)),
+        ("huge.txt", b"text", Some(MAX_READ_ONLY_BYTES + 1)),
+    ];
+    for (name, bytes, size) in cases {
+        let path = format!("/srv/project/{name}");
+        {
+            let mut state = state.lock().unwrap();
+            state
+                .entries
+                .insert(path.clone(), (EntryKind::File, bytes.to_vec(), Some(0o644)));
+            if let Some(size) = size {
+                state.reported_size.insert(path.clone(), size);
+            }
+        }
+        let err = pf
+            .write(&scope(), name, "updated", WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            match name {
+                "identity.txt" => matches!(err, ProjectFilesError::PrivateKey),
+                "binary.txt" => matches!(err, ProjectFilesError::BinaryFile),
+                _ => matches!(err, ProjectFilesError::TooLargeToEdit),
+            },
+            "{err:?}"
+        );
+        assert_eq!(state.lock().unwrap().entries[&path].1, bytes);
+    }
+}
+
+#[tokio::test]
+async fn private_key_symlink_name_blocks_content_access() {
+    let (pf, state) = disconnecting_project_files();
+    state.lock().unwrap().symlinks.insert(
+        "/srv/project/id_ed25519".into(),
+        "/srv/project/target.txt".into(),
+    );
+    assert!(matches!(
+        pf.read(&scope(), "id_ed25519", None).await.unwrap(),
+        ReadOutcome::MetadataOnly {
+            reason: MetadataReason::PrivateKey,
+            ..
+        }
+    ));
+    assert!(matches!(
+        pf.read_range(&scope(), "id_ed25519", 0, 1).await,
+        Err(ProjectFilesError::PrivateKey)
+    ));
+    assert!(matches!(
+        pf.write(&scope(), "id_ed25519", "updated", WriteOptions::default())
+            .await,
+        Err(ProjectFilesError::PrivateKey)
+    ));
+}
+
+#[tokio::test]
+async fn write_discards_the_stage_when_the_target_becomes_uneditable() {
+    let target = "/srv/project/target.txt";
+    for (contents, expected) in [
+        (b"binary\0".to_vec(), ProjectFilesError::BinaryFile),
+        (
+            b"AGE-SECRET-KEY-1XYZ\n".to_vec(),
+            ProjectFilesError::PrivateKey,
+        ),
+        (
+            vec![b'a'; usize::try_from(MAX_EDIT_BYTES + 1).unwrap()],
+            ProjectFilesError::TooLargeToEdit,
+        ),
+    ] {
+        let (pf, state) = disconnecting_project_files();
+        state.lock().unwrap().contents_on_stage = Some((target.into(), contents.clone()));
+        let result = pf
+            .write(&scope(), "target.txt", "updated", WriteOptions::default())
+            .await;
+        assert_eq!(result.unwrap_err(), expected);
+        let state = state.lock().unwrap();
+        assert_eq!(state.entries[target].1, contents);
+        assert!(state.ops.iter().any(|op| op == "discard_stage"));
+        assert!(
+            state
+                .ops
+                .iter()
+                .all(|op| !op.starts_with("publish_replace:"))
+        );
+        assert!(
+            state
+                .entries
+                .keys()
+                .all(|path| !path.contains(".tauminus-save-"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_grows_past_the_edit_limit_uses_its_larger_read_tier() {
+    let target = "/srv/project/target.txt";
+    for size in [MAX_EDIT_BYTES + 1, MAX_READ_ONLY_BYTES + 1] {
+        let (pf, state) = disconnecting_project_files();
+        {
+            let mut state = state.lock().unwrap();
+            state.reported_size.insert(target.into(), MAX_EDIT_BYTES);
+            state.entries.get_mut(target).unwrap().1 =
+                vec![b'a'; usize::try_from(MAX_EDIT_BYTES + 1).unwrap()];
+            state.size_on_read = Some(size);
+        }
+        let outcome = pf.read(&scope(), "target.txt", None).await.unwrap();
+        match outcome {
+            ReadOutcome::ReadOnlyRange { entry, .. } if size <= MAX_READ_ONLY_BYTES => {
+                assert_eq!(entry.size, size);
+            }
+            ReadOutcome::MetadataOnly {
+                entry,
+                reason: MetadataReason::TooLarge,
+            } if size > MAX_READ_ONLY_BYTES => {
+                assert_eq!(entry.size, size);
+            }
+            other => panic!("unexpected read outcome: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn whole_read_requires_agreement_with_handle_size() {
+    let (pf, state) = disconnecting_project_files();
+    state
+        .lock()
+        .unwrap()
+        .reported_size
+        .insert("/srv/project/target.txt".into(), 25);
+    assert!(matches!(
+        pf.read(&scope(), "target.txt", None).await,
+        Err(ProjectFilesError::Fs(FsError::Io(message))) if message == "file size changed during read"
+    ));
+}
+
+#[tokio::test]
+async fn zero_length_range_returns_no_bytes_before_eof() {
+    let (pf, _) = disconnecting_project_files();
+    let result = pf.read_range(&scope(), "target.txt", 1, 0).await.unwrap();
+    assert_eq!(result.bytes, [] as [u8; 0]);
+    assert!(!result.eof);
+}
+
+#[tokio::test]
+async fn range_read_refuses_a_file_that_changed_during_the_read() {
+    let (pf, state) = disconnecting_project_files();
+    {
+        let mut state = state.lock().unwrap();
+        state
+            .reported_size
+            .insert("/srv/project/target.txt".into(), MAX_EDIT_BYTES + 1);
+        state.modified_on_range_read = Some(1_700_000_001);
+    }
+    assert!(matches!(
+        pf.read_range(&scope(), "target.txt", 1, 2).await,
+        Err(ProjectFilesError::Fs(FsError::Io(message))) if message == "file changed during range read"
+    ));
 }
 
 #[tokio::test]
@@ -724,9 +1000,11 @@ async fn write_stages_first_and_cleans_up_on_cannot_replace_or_failure() {
     .unwrap();
     {
         let s = state.lock().unwrap();
-        assert_eq!(s.ops.len(), 2);
-        assert!(s.ops[0].starts_with("write_staged:/srv/project/.app.rs.tauminus-save-"));
-        assert!(s.ops[1].starts_with("publish_replace:/srv/project/.app.rs.tauminus-save-"));
+        assert_eq!(s.ops.len(), 4);
+        assert_eq!(s.ops[0], "open_read:/srv/project/app.rs");
+        assert!(s.ops[1].starts_with("write_staged:/srv/project/.app.rs.tauminus-save-"));
+        assert_eq!(s.ops[2], "open_read:/srv/project/app.rs");
+        assert!(s.ops[3].starts_with("publish_replace:/srv/project/.app.rs.tauminus-save-"));
         assert_eq!(s.entries["/srv/project/app.rs"].1, b"updated");
     }
 
@@ -859,7 +1137,7 @@ async fn editor_save_through_link_preserves_link_and_referent_mode() {
     assert_eq!(bytes, b"new");
     assert_eq!(*mode, Some(0o640));
     assert!(
-        s.ops[0].starts_with("write_staged:/srv/project/sub/"),
+        s.ops[1].starts_with("write_staged:/srv/project/sub/"),
         "{:?}",
         s.ops
     );
@@ -917,4 +1195,58 @@ async fn cross_device_move_refuses_without_modifying_source_or_destination() {
         !s.entries.keys().any(|k| k.contains(".tauminus-save-")),
         "no staged copy should be created when refusing cross-device move"
     );
+}
+
+#[tokio::test]
+async fn publication_refuses_destination_changes_during_staging() {
+    for (copy, initial_link) in [(true, false), (false, false), (true, true)] {
+        let (fs, state) = FakeFs::new();
+        let target = "/srv/project/target.txt";
+        {
+            let mut s = state.lock().unwrap();
+            s.entries
+                .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+            s.entries.insert(
+                "/srv/project/source.txt".into(),
+                (EntryKind::File, b"source".to_vec(), Some(0o644)),
+            );
+            if initial_link {
+                s.symlinks
+                    .insert(target.into(), "/srv/project/source.txt".into());
+            } else {
+                s.entries.insert(
+                    target.into(),
+                    (EntryKind::File, b"original".to_vec(), Some(0o644)),
+                );
+            }
+            s.tighten_on_stage = Some(target.into());
+        }
+        let pf = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+        let result = if copy {
+            pf.copy(&scope(), "source.txt", "target.txt", true)
+                .await
+                .map(drop)
+        } else {
+            pf.write(&scope(), "target.txt", "edited", WriteOptions::default())
+                .await
+                .map(drop)
+        };
+        assert!(
+            matches!(
+                result,
+                Err(ProjectFilesError::Fs(FsError::CannotReplace { .. }))
+            ),
+            "{result:?}"
+        );
+        let s = state.lock().unwrap();
+        assert_eq!(
+            s.entries[target],
+            (EntryKind::File, b"original".to_vec(), Some(0o600))
+        );
+        assert!(
+            s.entries
+                .keys()
+                .all(|path| !path.contains(".tauminus-save-"))
+        );
+    }
 }

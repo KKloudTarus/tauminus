@@ -1526,7 +1526,8 @@ pub enum FsError {
     #[error("not a regular file: {0}")]
     NotAFile(String),
     /// The transport or filesystem cannot replace the destination atomically
-    /// without removing it first or changing ownership / detaching hard links.
+    /// without removing it first or changing ownership, access restrictions,
+    /// or hard links.
     #[error("cannot replace {path}: {reason}")]
     CannotReplace { path: String, reason: String },
     #[error("the directory has more than {0} entries")]
@@ -1539,13 +1540,29 @@ pub enum FsError {
     Io(String),
 }
 
+/// Destination metadata used to select the staged file's permissions.
+#[derive(Debug, Clone, Copy)]
+pub struct PublishTarget {
+    pub kind: EntryKind,
+    /// Ordinary Unix permission bits for a regular file, when available.
+    pub mode: Option<u32>,
+}
+
 /// Unified host filesystem port implemented by the local filesystem adapter
 /// (`tauminus-pty`) and the SFTP adapter (`tauminus-ssh`).
 ///
 /// One shared contract test suite runs against both implementations (ADR 0041,
-/// ADR 0010). No public delete operation exists: [`ProjectFs::remove_staged`]
-/// is used strictly for cleaning up failed staged writes/copies.
+/// ADR 0010). Cleanup is available only through an owned staged file.
 pub trait ProjectFs: Send + Sync + 'static {
+    /// Whether this filesystem session can still be reused.
+    fn is_open(&self) -> bool {
+        true
+    }
+    /// Resolves when a filesystem session can no longer be reused.
+    fn closed(&self) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+
     /// Opens a project root for one operation. Local adapters hold a directory
     /// handle; remote adapters enforce confinement to the resolved root per call.
     fn bind_root(self: Arc<Self>, root: &str)
@@ -1571,28 +1588,22 @@ pub trait ProjectFs: Send + Sync + 'static {
     /// Checks write permission on an existing file by opening it for write
     /// without truncation and closing it (ADR 0041 step 2).
     fn probe_writable<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
-    /// Creates `staged_path` with `O_CREAT | O_EXCL` and mode `0600`, writes
-    /// `data`, flushes to disk (`fsync` / `fsync@openssh.com` when supported),
-    /// applies `mode & 0o777` if provided, and returns the staged file's stat.
-    /// On failure, removes `staged_path` before returning `Err`.
+    /// Exclusively creates a private stage, writes and flushes its contents,
+    /// applies the requested permissions, and returns the owned stage.
     fn write_staged<'a>(
         &'a self,
         staged_path: &'a str,
         data: &'a [u8],
         mode: Option<u32>,
-    ) -> BoxFuture<'a, Result<FsStat, FsError>>;
-    /// Streams `from` in 256 KiB chunks into `staged_to` (`EXCL`, mode 0600),
-    /// flushes, sets `mode & 0o777` if provided, and returns the staged file's
-    /// stat. On failure, removes `staged_to` before returning `Err`.
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>>;
+    /// Streams the source into an exclusively created private stage and
+    /// returns its owned handle after flushing and applying permissions.
     fn copy_to_staged<'a>(
         &'a self,
         from: &'a str,
         staged_to: &'a str,
         mode: Option<u32>,
-    ) -> BoxFuture<'a, Result<FsStat, FsError>>;
-    /// Removes a staged temporary file created by [`Self::write_staged`] or
-    /// [`Self::copy_to_staged`]. Missing file is ignored (`Ok(())`).
-    fn remove_staged<'a>(&'a self, staged_path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>>;
     /// Renames `from` to `to`, failing with [`FsError::AlreadyExists`] if `to`
     /// already exists.
     fn rename_no_replace<'a>(
@@ -1603,28 +1614,34 @@ pub trait ProjectFs: Send + Sync + 'static {
     /// Atomically renames `from` onto `to`, replacing an existing file only
     /// when the transport supports atomic replace without deleting `to` first
     /// (`posix-rename@openssh.com` on SFTP, `rename` locally), owner/group ids
-    /// match when reported, and a local Unix target has at most one hard link.
+    /// match, and a local regular-file target has at most one hard link.
     /// Otherwise returns [`FsError::CannotReplace`] with `to` untouched.
     fn rename_replace<'a>(
         &'a self,
         from: &'a str,
         to: &'a str,
     ) -> BoxFuture<'a, Result<(), FsError>>;
-    /// Publishes a staged write or copy over an existing file. Transports may
-    /// preserve destination access restrictions on the staged file.
-    fn publish_replace<'a>(
-        &'a self,
-        staged_path: &'a str,
-        to: &'a str,
-    ) -> BoxFuture<'a, Result<(), FsError>> {
-        self.rename_replace(staged_path, to)
-    }
     /// Creates a single new directory, failing with [`FsError::AlreadyExists`]
     /// if it already exists.
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
     /// Creates a single new empty regular file with `O_CREAT | O_EXCL`,
     /// failing with [`FsError::AlreadyExists`] if it already exists.
     fn create_empty_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
+}
+
+/// An owned stage that verifies its identity before publication or cleanup.
+/// Dropping an unpublished stage attempts to clean it up.
+pub trait ProjectStage: Send + Sync + 'static {
+    fn stat(&self) -> &FsStat;
+    /// Replace an existing destination if it still meets the publication policy.
+    fn publish_replace(
+        self: Box<Self>,
+        to: &str,
+        expected: PublishTarget,
+    ) -> BoxFuture<'static, Result<(), FsError>>;
+    /// Publish only if the destination is absent.
+    fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>>;
+    fn discard(self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>>;
 }
 
 /// One open file, used for both policy checks and the resulting content.

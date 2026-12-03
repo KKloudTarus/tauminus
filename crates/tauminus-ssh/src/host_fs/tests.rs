@@ -14,6 +14,8 @@ use tauminus_domain::{
 };
 use tauminus_pty::LocalProjectFs;
 use tokio::sync::watch;
+
+use crate::sftp::{Sftp, SftpProjectFs, idle_test_peer};
 use tokio::time::advance;
 
 use super::*;
@@ -62,6 +64,7 @@ struct Connector {
     interactive: AtomicBool,
     opens: Arc<AtomicUsize>,
     last_closed: Mutex<Option<watch::Sender<bool>>>,
+    channel: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl SshConnector for Connector {
@@ -89,6 +92,7 @@ impl SshConnector for Connector {
             Ok(Arc::new(Connection {
                 closed: rx,
                 opens: Arc::clone(&self.opens),
+                channel: Arc::clone(&self.channel),
             }) as Arc<dyn SshConnection>)
         })
     }
@@ -106,6 +110,7 @@ impl SshConnector for Connector {
 
 struct Connection {
     closed: watch::Receiver<bool>,
+    channel: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     opens: Arc<AtomicUsize>,
 }
 
@@ -138,7 +143,12 @@ impl SshConnection for Connection {
 
     fn open_project_fs(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, ConnectError>> {
         self.opens.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(Arc::new(LocalProjectFs::new()) as Arc<dyn ProjectFs>) })
+        Box::pin(async move {
+            let (client, peer) = tokio::io::duplex(1024);
+            *self.channel.lock().unwrap() = Some(tokio::spawn(idle_test_peer(peer)));
+            let fs = SftpProjectFs::new(Sftp::from_stream(client, None).await?);
+            Ok(Arc::new(fs) as Arc<dyn ProjectFs>)
+        })
     }
 
     fn is_open(&self) -> bool {
@@ -151,6 +161,54 @@ impl SshConnection for Connection {
             let _ = closed.wait_for(|closed| *closed).await;
         })
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sftp_channel_close_evicts_session_without_closing_ssh() {
+    exercise_channel_close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_does_not_reuse_a_closed_sftp_channel_before_eviction() {
+    exercise_channel_close(false).await;
+}
+
+async fn exercise_channel_close(wait_for_eviction: bool) {
+    let (hosts, connector, _, host) = setup();
+    let HostRef::Saved(id) = &host else {
+        panic!("expected saved host")
+    };
+    let shared = hosts
+        .connections
+        .acquire(&Logins::configured_login(id), Arc::new(NoPrompts))
+        .await
+        .unwrap();
+    let first = hosts.open(&host).await.unwrap();
+    let retired = Arc::downgrade(&first);
+    let slot = Arc::clone(&hosts.hosts.lock().unwrap()[id]);
+    if !wait_for_eviction {
+        // Force this request to exercise the cache-hit check without help from eviction.
+        slot.lock().await.as_ref().unwrap().eviction.abort();
+    }
+    let peer = connector.channel.lock().unwrap().take().unwrap();
+    peer.abort();
+    let _ = peer.await;
+    tokio::time::timeout(Duration::from_secs(1), first.closed())
+        .await
+        .unwrap();
+    assert!(!first.is_open());
+    drop(first);
+    if wait_for_eviction {
+        tokio::task::yield_now().await;
+        assert!(retired.upgrade().is_none());
+    } else {
+        assert!(retired.upgrade().is_some());
+    }
+    let next = hosts.open(&host).await.unwrap();
+    assert!(!Weak::ptr_eq(&retired, &Arc::downgrade(&next)));
+    assert!(shared.is_open());
+    assert_eq!(connector.logins.load(Ordering::SeqCst), 1);
+    assert_eq!(connector.opens.load(Ordering::SeqCst), 2);
 }
 
 fn setup() -> (SshHostFs, Arc<Connector>, Arc<dyn ProjectFs>, HostRef) {
