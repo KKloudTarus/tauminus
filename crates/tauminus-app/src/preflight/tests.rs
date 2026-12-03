@@ -1140,7 +1140,7 @@ fn every_independently_known_shell_is_in_the_probe_list_or_justified() {
 /// Runs the real script like `HostExec` does: its stdout is cut at the cap and flagged.
 #[cfg(unix)]
 struct ScriptExec {
-    path: String,
+    path: Mutex<String>,
 }
 #[cfg(unix)]
 impl HostExec for ScriptExec {
@@ -1149,10 +1149,11 @@ impl HostExec for ScriptExec {
         _: &'a HostRef,
         request: ExecRequest,
     ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        let path = self.path.lock().unwrap().clone();
         Box::pin(async move {
             let out = tokio::process::Command::new("/bin/sh")
                 .args(&request.argv[1..])
-                .env("PATH", &self.path)
+                .env("PATH", path)
                 .output()
                 .await
                 .map_err(|e| ExecError::Spawn(e.to_string()))?;
@@ -1191,7 +1192,7 @@ async fn an_oversized_producer_fails_its_group_whatever_its_exit_status() {
                 &[(stub, &format!("#!/bin/sh\n{flood}\nexit {exit}\n"))],
             );
             let exec = Arc::new(ScriptExec {
-                path: format!("{}:/usr/bin:/bin", dir.display()),
+                path: Mutex::new(format!("{}:/usr/bin:/bin", dir.display())),
             });
             let preflight =
                 Preflight::new(exec, Arc::new(Memory::default()), Arc::new(Bind::default()));
@@ -1211,33 +1212,51 @@ async fn an_oversized_producer_fails_its_group_whatever_its_exit_status() {
     }
 }
 
-/// The account entry is bounded to 4 KiB before it exists in memory: a getent that writes
-/// over the cap neither fills the script's memory nor names the login shell.
+/// An account entry over the cap fails the shells group like any other over-cap output.
+/// The last successful facts and their time stay, and the login shell is not replaced by
+/// a fallback.
 #[cfg(unix)]
 #[tokio::test]
-async fn an_oversized_account_entry_is_bounded_and_ignored() {
-    let dir = std::env::temp_dir().join(format!("tauminus-getent-{}", std::process::id()));
+async fn an_oversized_account_entry_fails_the_group_and_keeps_the_last_facts() {
+    let clean = std::env::temp_dir().join(format!("tauminus-getent-ok-{}", std::process::id()));
+    let flood = std::env::temp_dir().join(format!("tauminus-getent-{}", std::process::id()));
+    stub_shells(&clean, &[]);
     stub_shells(
-        &dir,
+        &flood,
         &[(
             "getent",
             "#!/bin/sh\nhead -c 1100000 /dev/zero | tr '\\0' x\nexit 0\n",
         )],
     );
-    let argv = scripts::argv(OsFamily::Posix, "shells");
-    let output = tokio::process::Command::new("/bin/sh")
-        .args(&argv[1..])
-        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
-        .env("SHELL", "")
-        .output()
+    let exec = Arc::new(ScriptExec {
+        path: Mutex::new(format!("{}:/usr/bin:/bin", clean.display())),
+    });
+    let preflight = Preflight::new(
+        exec.clone(),
+        Arc::new(Memory::default()),
+        Arc::new(Bind::default()),
+    );
+    let before = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 10)
         .await
         .unwrap();
-    assert!(output.status.success());
-    assert!(output.stdout.len() < EXEC_OUTPUT);
-    let (status, _, shells) = parse("shells", &output.stdout).unwrap();
-    assert_eq!(status, CheckStatus::Found);
-    assert!(shells.iter().all(|s| !s.login), "login shell from garbage");
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(before.probe("shells").unwrap().status, CheckStatus::Found);
+    *exec.path.lock().unwrap() = format!("{}:/usr/bin:/bin", flood.display());
+    let after = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 20)
+        .await
+        .unwrap();
+    let shells = after.probe("shells").unwrap();
+    assert_eq!(shells.status, CheckStatus::Failed);
+    assert_eq!(
+        shells.reason.as_deref(),
+        Some("probe output exceeded 1 MiB")
+    );
+    assert_eq!(shells.data, before.probe("shells").unwrap().data);
+    assert_eq!(shells.observed_ms, Some(10));
+    assert_eq!(shells.checked_ms, 20);
+    std::fs::remove_dir_all(&clean).unwrap();
+    std::fs::remove_dir_all(&flood).unwrap();
 }
 
 const NON_INTERACTIVE_REPORT: &str = "found\tbash\t/bin/bash\tbash 5\tunknown\tyes\nfound\tfalse\t/bin/false\t\tunknown\tno\nfound\tnologin\t/usr/sbin/nologin\t\tunknown\tno\nfound\tgit-shell\t/usr/bin/git-shell\t\tunknown\tno\n";

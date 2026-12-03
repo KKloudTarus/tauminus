@@ -101,18 +101,22 @@ fn shells_body() -> Cow<'static, str> {
         .filter(|name| !HARD_VERSION_SHELLS.contains(name))
         .copied()
         .collect();
-    let template = r#"login=${SHELL:-}
-# Read the account database when available; SHELL is only a fallback. The entry is
-# bounded to 4 KiB before it exists in memory, and an oversized one is ignored.
+    let template = r#"login=${SHELL:-}; account=
+# Read the account database when available; SHELL is only a fallback. The entry is not
+# truncated: it is printed as an account record, so HostExec counts every byte and an
+# entry over the cap fails the group instead of silently changing the login shell. The
+# pattern removal that finds the login shell runs only on an ordinary entry: it is
+# quadratic in some shells, and an oversized entry fails the group anyway.
 if command -v getent >/dev/null 2>&1; then
-  account=$(getent passwd "$(id -u)" | dd bs=1 count=4096 2>/dev/null) || account=
-  [ ${#account} -lt 4096 ] || account=
-  [ -z "$account" ] || login=${account##*:}
+  account=$(getent passwd "$(id -u)") || account=
+  if [ -n "$account" ] && [ ${#account} -le 4096 ]; then login=${account##*:}; fi
 elif command -v dscl >/dev/null 2>&1; then
-  account=$(dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null | dd bs=1 count=4096 2>/dev/null) || account=
-  [ ${#account} -lt 4096 ] || account=
-  [ -z "$account" ] || login=${account#UserShell: }
+  account=$(dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null) || account=
+  if [ -n "$account" ] && [ ${#account} -le 4096 ]; then login=${account#UserShell: }; fi
 fi
+printf 'account\t'
+printf '%s' "${account:-}" | tr '\t\r\n' '   '
+printf '\n'
 seen='|'
 shell() {
   name=$1

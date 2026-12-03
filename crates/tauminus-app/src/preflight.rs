@@ -324,6 +324,10 @@ fn parse(
             continue;
         }
         let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() == 2 && fields[0] == "account" {
+            // The account entry, printed so its bytes are counted. Not a fact.
+            continue;
+        }
         if fields.len() == 3 && fields[0] == "auth" {
             let fact = records
                 .iter_mut()
