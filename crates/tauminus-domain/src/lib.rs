@@ -16,6 +16,7 @@ mod forward;
 mod guard;
 mod history;
 mod hosts;
+pub mod inspector;
 mod keys;
 pub mod link;
 mod mosh;
