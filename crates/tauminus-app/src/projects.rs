@@ -600,7 +600,7 @@ pub enum ForgeLookup {
 }
 
 /// Inherited variables that move git's repository, config or helpers.
-const GIT_SCRUB: &[&str] = &[
+pub(crate) const GIT_SCRUB: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -619,7 +619,7 @@ const GIT_SCRUB: &[&str] = &[
 
 /// A root as git prints it. On a Windows family, git built for MSYS or
 /// Cygwin prints `/c/Work/x` for `C:\Work\x`.
-fn parse_root(family: OsFamily, text: &str) -> Option<HostPath> {
+pub(crate) fn parse_root(family: OsFamily, text: &str) -> Option<HostPath> {
     if family == OsFamily::Windows {
         let b = text.as_bytes();
         if b.len() >= 2

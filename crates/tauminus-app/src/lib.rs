@@ -17,6 +17,7 @@ mod fakes;
 mod files;
 mod fill;
 mod forwards;
+mod git_changes;
 pub mod history;
 mod host_access;
 pub mod host_links;
@@ -52,6 +53,9 @@ pub use fill::{Fill, FillError, Offer};
 pub use forwards::{
     CheckError, Failure, Forwards, HostMark, Phase, PreviewSource, PreviewSourceError, RuleSource,
     RuleState, StartError, Ticket,
+};
+pub use git_changes::{
+    FindProject, GitChanges, GitError, MAX_MESSAGE, REFRESH_DEBOUNCE, RefreshDebounce, STDERR_CAP,
 };
 pub use host_access::{BookLogins, LoginSource, Routed, SshHosts};
 pub use hosts::{Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, Reading};
