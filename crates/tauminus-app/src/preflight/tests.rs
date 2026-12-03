@@ -277,6 +277,7 @@ async fn remote_windows_is_unsupported_and_runs_no_guessed_login_shell_command()
 
 /// The same check runs on all three CI platforms. Compare discovered executable
 /// versions to a direct argv invocation, including paths containing spaces.
+#[cfg(windows)]
 #[tokio::test]
 async fn real_shell_probe_matches_direct_executable_versions() {
     let family = if cfg!(windows) {
@@ -328,6 +329,141 @@ async fn real_shell_probe_matches_direct_executable_versions() {
         let normalized = String::from_utf8_lossy(&manual.stdout).replace(['\t', '\r', '\n'], " ");
         assert_eq!(version.trim(), normalized.trim(), "{}", shell.path);
     }
+}
+
+/// What the test itself found: installed shell path to version, `None` when the shell
+/// has no version command. Nothing here calls the production script or parser.
+type Shells = std::collections::BTreeMap<String, Option<String>>;
+
+/// Why `actual` differs from `expected`: shells omitted, shells invented, versions dropped
+/// or different. Empty when they match.
+fn shell_differences(expected: &Shells, actual: &Shells) -> Vec<String> {
+    let mut found = Vec::new();
+    for (path, version) in expected {
+        match actual.get(path) {
+            None => found.push(format!("omitted installed shell {path}")),
+            Some(got) if got != version => {
+                found.push(format!(
+                    "{path}: expected {version:?}, probe reported {got:?}"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for path in actual.keys().filter(|p| !expected.contains_key(*p)) {
+        found.push(format!("reported {path}, which is not an installed shell"));
+    }
+    found
+}
+
+#[test]
+fn the_shell_comparison_fails_on_dropped_versions_and_omitted_shells() {
+    let expected: Shells = [
+        (
+            "/bin/bash".to_owned(),
+            Some("GNU bash, version 5".to_owned()),
+        ),
+        ("/bin/dash".to_owned(), None),
+    ]
+    .into();
+    assert_eq!(
+        shell_differences(&expected, &expected),
+        Vec::<String>::new()
+    );
+    let mut dropped = expected.clone();
+    dropped.insert("/bin/bash".into(), None);
+    assert_eq!(shell_differences(&expected, &dropped).len(), 1);
+    let mut omitted = expected.clone();
+    omitted.remove("/bin/dash");
+    assert_eq!(shell_differences(&expected, &omitted).len(), 1);
+    let mut invented = expected.clone();
+    invented.insert("/bin/ghost".into(), None);
+    assert_eq!(shell_differences(&expected, &invented).len(), 1);
+}
+
+/// Linux and macOS: the expected shells come from `command -v` and `--version` run here,
+/// the candidate list of the probe (login shell, a fixed list, /etc/shells) rewritten
+/// independently. Windows keeps the fixture test above; its live check is the one under
+/// `cfg(windows)`.
+#[cfg(unix)]
+#[tokio::test]
+async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
+    async fn sh(script: &str, arg: &str) -> Option<String> {
+        let out = tokio::process::Command::new("sh")
+            .args(["-c", script, "sh", arg])
+            .output()
+            .await
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+    let uid = sh("id -u", "").await.unwrap();
+    let account = sh("getent passwd \"$1\"", &uid).await.unwrap_or_default();
+    let account_shell = account.rsplit(':').next().unwrap_or("").to_owned();
+    let mut candidates: Vec<String> = vec![account_shell];
+    candidates.extend(
+        [
+            "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "pwsh",
+        ]
+        .map(String::from),
+    );
+    if let Ok(list) = std::fs::read_to_string("/etc/shells") {
+        candidates.extend(
+            list.lines()
+                .filter(|l| l.starts_with('/'))
+                .map(String::from),
+        );
+    }
+    let mut expected = Shells::new();
+    for candidate in candidates.into_iter().filter(|c| !c.is_empty()) {
+        let Some(path) = sh("command -v \"$1\"", &candidate).await else {
+            continue;
+        };
+        let meta = std::fs::metadata(&path);
+        let executable = meta.is_ok_and(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.is_file() && m.permissions().mode() & 0o111 != 0
+        });
+        if !path.starts_with('/') || !executable || expected.contains_key(&path) {
+            continue;
+        }
+        let base = path.rsplit('/').next().unwrap_or("");
+        let version = if ["bash", "zsh", "fish", "pwsh"].contains(&base) {
+            let out = tokio::process::Command::new(&path)
+                .arg("--version")
+                .output()
+                .await
+                .unwrap();
+            let both = [out.stdout, out.stderr].concat();
+            Some(
+                String::from_utf8_lossy(&both)
+                    .replace(['\t', '\r', '\n'], " ")
+                    .trim()
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        expected.insert(path, version);
+    }
+    assert!(!expected.is_empty(), "this machine has no shell at all");
+
+    let argv = scripts::argv(OsFamily::Posix, "shells");
+    let output = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let (status, _, shells) = parse("shells", &output.stdout).unwrap();
+    assert_eq!(status, CheckStatus::Found);
+    let actual: Shells = shells
+        .into_iter()
+        .map(|s| (s.path, s.version.map(|v| v.trim().to_owned())))
+        .collect();
+    let differences = shell_differences(&expected, &actual);
+    assert!(differences.is_empty(), "{differences:#?}");
 }
 
 #[cfg(windows)]
