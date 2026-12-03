@@ -368,6 +368,15 @@ impl ProjectFiles {
     ) -> Result<RangeOutcome, ProjectFilesError> {
         let fs = self.open_root(scope).await?;
         let (_, resolved) = confine_existing(fs.as_ref(), &scope.root, path).await?;
+        let pre_stat = fs.stat(resolved.as_str()).await?;
+        if pre_stat.entry.kind == EntryKind::Dir {
+            return Err(ProjectFilesError::IsADirectory);
+        }
+        if pre_stat.entry.kind != EntryKind::File {
+            return Err(ProjectFilesError::Fs(FsError::NotAFile(
+                resolved.as_str().to_owned(),
+            )));
+        }
         let handle = fs.open_read(resolved.as_str()).await?;
         let result = range_open(handle.as_ref(), offset, len).await;
         let closed = handle.close().await;
@@ -543,7 +552,9 @@ impl ProjectFiles {
         match outcome {
             Ok(()) => {}
             Err(FsError::CrossDevice) if source_stat.entry.kind == EntryKind::File => {
-                // Local move across filesystems: stage copy, rename over, then remove source.
+                // Cross-filesystem move: stage and publish the copy, then preserve
+                // the source because pathname-based removal cannot be tied to the
+                // file that was copied and would risk deleting a concurrent save.
                 let default_mode = match scope.host {
                     HostRef::Local => 0o644,
                     HostRef::Saved(_) => 0o600,
@@ -566,7 +577,13 @@ impl ProjectFiles {
                     let _ = fs.remove_staged(&staged_path).await;
                     return Err(err.into());
                 }
-                fs.remove_staged(&from_entry.full_path).await?;
+                return Err(ProjectFilesError::Fs(FsError::CannotReplace {
+                    path: from_entry.full_path,
+                    reason: format!(
+                        "copied to {}, but preserved the source because removing it across filesystems cannot be tied to the copied file",
+                        target.full_path
+                    ),
+                }));
             }
             Err(err) => return Err(err.into()),
         }

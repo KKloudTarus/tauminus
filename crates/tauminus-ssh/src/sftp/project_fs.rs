@@ -10,15 +10,12 @@ use tauminus_app::ports::{
 use tauminus_domain::{HostPath, OsFamily, remote_join};
 
 use super::{
-    FileAttributes, ListError, MAX_CHUNK, RawError, Sftp, StatusCode, base_name, entry, is_eof,
-    server_error,
+    FileAttributes, InFlight, LIST_AHEAD, ListError, MAX_CHUNK, RawError, Sftp, StatusCode,
+    base_name, entry, is_eof, server_error,
 };
 
 #[cfg(test)]
 mod tests;
-
-/// Caps serial fallback `lstat` probes when a server omits permissions in `READDIR`.
-const LIST_LSTAT_LIMIT: usize = 512;
 
 /// The filesystem operations used by the project tree and editor over SFTP.
 ///
@@ -101,6 +98,16 @@ impl SftpProjectFs {
 
     async fn open_regular(&self, path: &str, flags: OpenFlags) -> Result<SftpRead, FsError> {
         let path = self.checked_existing(path).await?;
+        let pre = self
+            .0
+            .raw
+            .stat(&path)
+            .await
+            .map_err(|error| fs_error(&path, error))?
+            .attrs;
+        if entry(base_name(&path).to_owned(), &pre).kind != EntryKind::File {
+            return Err(FsError::NotAFile(path));
+        }
         let handle = self
             .open_file(&path, flags, FileAttributes::default())
             .await?;
@@ -113,6 +120,64 @@ impl SftpProjectFs {
             return Err(FsError::NotAFile(opened.path.clone()));
         }
         Ok(opened)
+    }
+
+    async fn resolve_missing_kinds(
+        &self,
+        dir: &str,
+        checked: &str,
+        entries: &mut [RemoteEntry],
+    ) -> Result<(), FsError> {
+        let mut pending = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, listed)| {
+                listed.kind == EntryKind::Other
+                    && listed.mode.is_none()
+                    && !listed.name.contains('/')
+            })
+            .map(|(index, listed)| (index, remote_join(checked, &listed.name)))
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut ahead: InFlight<(usize, String, Result<russh_sftp::protocol::Attrs, RawError>)> =
+            InFlight::new();
+        let mut error = None;
+        loop {
+            while error.is_none() && ahead.len() < LIST_AHEAD {
+                let Some((index, path)) = pending.next() else {
+                    break;
+                };
+                let raw = Arc::clone(&self.0.raw);
+                ahead.push_back(tokio::spawn(async move {
+                    let reply = raw.lstat(&path).await;
+                    (index, path, reply)
+                }));
+            }
+            let Some(next) = ahead.pop_front() else {
+                break;
+            };
+            let (index, path, reply) = next
+                .await
+                .map_err(|_| FsError::Disconnected(dir.to_owned()))?;
+            if error.is_some() {
+                continue;
+            }
+            match reply {
+                Ok(stat) => {
+                    let listed = &mut entries[index];
+                    let mut metadata = entry(listed.name.clone(), &stat.attrs);
+                    metadata.owner = metadata.owner.or(listed.owner.take());
+                    metadata.group = metadata.group.or(listed.group.take());
+                    *listed = metadata;
+                }
+                Err(raw) if has_status(&raw, StatusCode::PermissionDenied) => {
+                    entries[index].kind = EntryKind::NoAccess;
+                }
+                Err(raw) if has_status(&raw, StatusCode::NoSuchFile) => {}
+                Err(raw) => error = Some(fs_error(&path, raw)),
+            }
+        }
+        error.map_or(Ok(()), Err)
     }
 
     async fn open_file(
@@ -512,32 +577,8 @@ impl ProjectFs for SftpProjectFs {
                     ListError::Raw(error) => fs_error(dir, error),
                     error => mapped_error(dir, error.into()),
                 })?;
-            let mut probed = 0;
-            for listed in &mut entries {
-                if probed >= LIST_LSTAT_LIMIT {
-                    break;
-                }
-                if listed.kind == EntryKind::Other
-                    && listed.mode.is_none()
-                    && !listed.name.contains('/')
-                {
-                    probed += 1;
-                    let path = remote_join(&checked, &listed.name);
-                    match self.0.raw.lstat(&path).await {
-                        Ok(stat) => {
-                            let mut metadata = entry(listed.name.clone(), &stat.attrs);
-                            metadata.owner = metadata.owner.or(listed.owner.take());
-                            metadata.group = metadata.group.or(listed.group.take());
-                            *listed = metadata;
-                        }
-                        Err(error) if has_status(&error, StatusCode::PermissionDenied) => {
-                            listed.kind = EntryKind::NoAccess;
-                        }
-                        Err(error) if has_status(&error, StatusCode::NoSuchFile) => {}
-                        Err(error) => return Err(fs_error(&path, error)),
-                    }
-                }
-            }
+            self.resolve_missing_kinds(dir, &checked, &mut entries)
+                .await?;
             Ok(entries)
         })
     }

@@ -52,6 +52,8 @@ struct FakeFsState {
     forbid_replace: bool,
     /// If true, `rename_replace` fails with a generic I/O error.
     fail_rename: bool,
+    /// If true, the next non-staged `rename_no_replace` returns `CrossDevice`.
+    cross_device_rename: bool,
     /// Recorded sequence of staged writes and renames.
     ops: Vec<String>,
 }
@@ -195,6 +197,11 @@ impl ProjectFs for FakeFs {
         path: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn ProjectReadHandle>, FsError>> {
         Box::pin(async move {
+            self.state
+                .lock()
+                .unwrap()
+                .ops
+                .push(format!("open_read:{path}"));
             let stat = self.stat(path).await?;
             let data = self.state.lock().unwrap().entries[path].1.clone();
             Ok(Box::new(FakeRead { stat, data }) as Box<dyn ProjectReadHandle>)
@@ -272,6 +279,9 @@ impl ProjectFs for FakeFs {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let mut guard = state.lock().unwrap();
+            if guard.cross_device_rename && !from.contains(".tauminus-save-") {
+                return Err(FsError::CrossDevice);
+            }
             if guard.entries.contains_key(to) {
                 return Err(FsError::AlreadyExists(to.to_owned()));
             }
@@ -642,4 +652,53 @@ async fn editor_save_through_link_preserves_link_and_referent_mode() {
         "{:?}",
         s.ops
     );
+}
+
+#[tokio::test]
+async fn read_range_rejects_non_regular_file_before_opening() {
+    let (fs, state) = FakeFs::new();
+    {
+        let mut s = state.lock().unwrap();
+        s.entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        s.entries.insert(
+            "/srv/project/pipe".into(),
+            (EntryKind::Other, Vec::new(), None),
+        );
+    }
+    let pf = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+    let err = pf.read_range(&scope(), "pipe", 0, 16).await.unwrap_err();
+    assert!(matches!(err, ProjectFilesError::Fs(FsError::NotAFile(_))));
+    let ops = &state.lock().unwrap().ops;
+    assert!(
+        !ops.iter().any(|op| op.starts_with("open_read:")),
+        "non-regular file must not be opened before type check: {ops:?}"
+    );
+}
+
+#[tokio::test]
+async fn cross_device_move_copies_and_preserves_source() {
+    let (fs, state) = FakeFs::new();
+    {
+        let mut s = state.lock().unwrap();
+        s.entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        s.entries.insert(
+            "/srv/project/src.txt".into(),
+            (EntryKind::File, b"payload".to_vec(), Some(0o644)),
+        );
+        s.cross_device_rename = true;
+    }
+    let pf = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+    let err = pf
+        .rename(&scope(), "src.txt", "dst.txt", false)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ProjectFilesError::Fs(FsError::CannotReplace { .. })
+    ));
+    let s = state.lock().unwrap();
+    assert_eq!(s.entries["/srv/project/dst.txt"].1, b"payload");
+    assert_eq!(s.entries["/srv/project/src.txt"].1, b"payload");
 }

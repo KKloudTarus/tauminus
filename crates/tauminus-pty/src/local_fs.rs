@@ -648,4 +648,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root_dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn passes_shared_project_fs_contract_through_a_windows_junction() {
+        let fixture = temp_dir("junction-contract");
+        let real_root = fixture.join("real");
+        let junction = fixture.join("link");
+        std::fs::create_dir(&real_root).unwrap();
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                real_root.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed: {status}");
+
+        let fs = Arc::new(LocalProjectFs::new());
+        let root_str = junction.to_string_lossy().into_owned();
+        let root_host = HostPath::parse(fs.family(), &root_str).unwrap();
+
+        run_project_fs_contract(fs, root_host, None).await;
+
+        let _ = std::fs::remove_dir(&junction);
+        let _ = std::fs::remove_dir_all(&fixture);
+    }
 }
