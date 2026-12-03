@@ -279,6 +279,13 @@ async fn remote_windows_is_unsupported_and_runs_no_guessed_login_shell_command()
 /// has no version command. Nothing here calls the production script or parser.
 type Shells = std::collections::BTreeMap<String, Option<String>>;
 
+/// The shells the test knows by name, written here and not taken from the probe.
+#[cfg(unix)]
+const KNOWN_SHELLS: [&str; 14] = [
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "csh", "tcsh", "rbash", "nu", "elvish",
+    "xonsh", "pwsh",
+];
+
 /// Why `actual` differs from `expected`: shells omitted, shells invented, versions dropped
 /// or different. Empty when they match.
 fn shell_differences(expected: &Shells, actual: &Shells) -> Vec<String> {
@@ -355,12 +362,7 @@ async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
         std::env::var("SHELL").unwrap_or_default()
     };
     let mut candidates: Vec<String> = vec![account_shell];
-    candidates.extend(
-        [
-            "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "pwsh",
-        ]
-        .map(String::from),
-    );
+    candidates.extend(scripts::POSIX_SHELLS.map(|(name, _)| name.to_owned()));
     if let Ok(list) = std::fs::read_to_string("/etc/shells") {
         candidates.extend(
             list.lines()
@@ -381,20 +383,23 @@ async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
         if !path.starts_with('/') || !executable || expected.contains_key(&path) {
             continue;
         }
+        // The test's own rule: every installed shell it knows by name is asked for
+        // `--version` with stdin closed, and a version counts when it exits 0 with text.
+        // Other programs listed in /etc/shells (tmux, nologin) get none.
         let base = path.rsplit('/').next().unwrap_or("");
-        let version = if ["bash", "zsh", "fish", "pwsh"].contains(&base) {
+        let version = if KNOWN_SHELLS.contains(&base) {
             let out = tokio::process::Command::new(&path)
                 .arg("--version")
+                .stdin(std::process::Stdio::null())
                 .output()
                 .await
                 .unwrap();
-            let both = [out.stdout, out.stderr].concat();
-            Some(
-                String::from_utf8_lossy(&both)
-                    .replace(['\t', '\r', '\n'], " ")
-                    .trim()
-                    .to_owned(),
-            )
+            let both = [out.stdout.clone(), out.stderr.clone()].concat();
+            let text = String::from_utf8_lossy(&both)
+                .replace(['\t', '\r', '\n'], " ")
+                .trim()
+                .to_owned();
+            (out.status.success() && !text.is_empty()).then_some(text)
         } else {
             None
         };
@@ -866,10 +871,29 @@ async fn a_failure_for_b_after_an_a_to_b_to_a_edit_leaves_a_intact() {
 /// The machine the fixture test describes, as the raw inputs a person would collect:
 /// installed shell, and what its version command printed (`None` when it has none).
 /// The expected set below is derived from these and from nothing the probe printed.
-const RAW_MACHINE: [(&str, Option<&str>); 3] = [
+const RAW_MACHINE: [(&str, Option<&str>); 13] = [
+    ("/bin/sh", None),
     ("/bin/bash", Some("GNU bash, version 5.2.21(1)-release\n")),
     ("/bin/dash", None),
+    ("/usr/bin/zsh", Some("zsh 5.9 (x86_64-ubuntu-linux-gnu)\n")),
     ("/usr/bin/fish", Some("fish, version 4.0.2\n")),
+    (
+        "/usr/bin/ksh",
+        Some("  version         sh (AT&T Research) 93u+m/1.0.8\n"),
+    ),
+    (
+        "/bin/csh",
+        Some("tcsh 6.24.10 (Astron) 2023-03-14 (x86_64-unknown-linux)\n"),
+    ),
+    (
+        "/bin/tcsh",
+        Some("tcsh 6.24.10 (Astron) 2023-03-14 (x86_64-unknown-linux)\n"),
+    ),
+    ("/bin/rbash", Some("GNU bash, version 5.2.21(1)-release\n")),
+    ("/usr/bin/nu", Some("0.99.1\n")),
+    ("/usr/bin/elvish", Some("0.21.0\n")),
+    ("/usr/bin/xonsh", Some("xonsh/0.18.4\n")),
+    ("/usr/bin/pwsh", Some("PowerShell 7.4.5\n")),
 ];
 
 fn expected_from_raw() -> Shells {
@@ -912,11 +936,23 @@ fn fixture_shells_match_the_raw_inputs_and_fail_when_the_probe_drops_data() {
         shell_differences(&expected, &reported(&probe_text(&RAW_MACHINE))),
         Vec::<String>::new()
     );
-    // A probe that drops every version.
+    // A probe that drops the version of any one shell, or of every shell.
+    for dropped in RAW_MACHINE.iter().filter(|(_, raw)| raw.is_some()) {
+        let machine: Vec<_> = RAW_MACHINE
+            .iter()
+            .map(|(p, raw)| (*p, if p == &dropped.0 { None } else { *raw }))
+            .collect();
+        assert_eq!(
+            shell_differences(&expected, &reported(&probe_text(&machine))).len(),
+            1,
+            "{}",
+            dropped.0
+        );
+    }
     let versionless: Vec<_> = RAW_MACHINE.iter().map(|(p, _)| (*p, None)).collect();
     assert_eq!(
         shell_differences(&expected, &reported(&probe_text(&versionless))).len(),
-        2
+        RAW_MACHINE.iter().filter(|(_, raw)| raw.is_some()).count()
     );
     // A probe that omits an installed shell.
     let missing = &RAW_MACHINE[1..];
@@ -1009,4 +1045,51 @@ async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_version
         .collect();
     let differences = shell_differences(&expected, &actual);
     assert!(differences.is_empty(), "{differences:#?}");
+}
+
+/// Runs the real shells probe with a PATH of stub shells, one for every name the probe can
+/// discover. A stub answers `--version` with `<name> 9.9` and refuses anything else, as a
+/// dash does for everything. The probe must report the version of every stub that has one.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_probe_asks_every_discoverable_shell_for_its_version() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("tauminus-shell-stubs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, _) in scripts::POSIX_SHELLS {
+        let body = if name == "dash" {
+            "#!/bin/sh\nexit 2\n".to_owned()
+        } else {
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{name} 9.9'; else exit 2; fi\n"
+            )
+        };
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let argv = scripts::argv(OsFamily::Posix, "shells");
+    let output = tokio::process::Command::new("/bin/sh")
+        .args(&argv[1..])
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, _, shells) = parse("shells", &output.stdout).unwrap();
+    let prefix = dir.to_string_lossy().into_owned();
+    for (name, _) in scripts::POSIX_SHELLS {
+        let found = shells
+            .iter()
+            .find(|s| s.path.starts_with(&prefix) && s.name == name)
+            .unwrap_or_else(|| panic!("{name} was not discovered"));
+        let expected = (name != "dash").then(|| format!("{name} 9.9"));
+        assert_eq!(found.version, expected, "{name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

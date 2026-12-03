@@ -29,7 +29,7 @@ found() { printf 'found\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5"; }
 emit() {
   printf 'found\t%s\t%s\t' "$1" "$2"
   if [ -n "$3" ]; then
-    (set +e; "$2" "$3" 2>&1; printf '\037%s\037' "$?") | tr '\t\r\n' '   '
+    (set +e; "$2" "$3" 2>&1 </dev/null; printf '\037%s\037' "$?") | tr '\t\r\n' '   '
   fi
   printf '\tunknown\t%s\n' "$4"
 }
@@ -79,10 +79,18 @@ shell() {
   seen="$seen$path|"
   is_login=no; [ "$path" != "$login" ] || is_login=yes
   flag=
-  case "${path##*/}" in bash|zsh|fish|pwsh) flag=--version;; esac
+  case "${path##*/}" in
+    bash|zsh|fish|pwsh) flag=--version;;
+    # These answer --version on some builds and reject it on others (sh may be dash,
+    # csh may be BSD csh, ksh may be mksh). Ask once with the output discarded and
+    # report a version only when the shell exits 0. dash never has one: it rejects
+    # every option it does not know, so its version stays empty by design.
+    sh|dash|ksh|csh|tcsh|rbash|nu|elvish|xonsh)
+      if ("$path" --version >/dev/null 2>&1 </dev/null); then flag=--version; fi;;
+  esac
   emit "${path##*/}" "$path" "$flag" "$is_login"
 }
-for name in "$login" sh bash zsh fish dash ksh csh tcsh pwsh; do shell "$name"; done
+for name in "$login" sh bash zsh fish dash ksh csh tcsh rbash nu elvish xonsh pwsh; do shell "$name"; done
 if [ -r /etc/shells ]; then
   while IFS= read -r name; do
     case "$name" in /*) shell "$name";; esac
@@ -98,6 +106,27 @@ fi"#
     };
     format!("{POSIX}\n{body}\n")
 }
+
+/// Every shell the POSIX probe can discover by name, and whether it asks for a version:
+/// `true` always, `false` only when the shell itself accepts `--version` (see the script).
+/// Entries of `/etc/shells` with another name are listed without a version: the probe
+/// does not run an unknown program with a flag.
+#[cfg(test)]
+pub(super) const POSIX_SHELLS: [(&str, bool); 13] = [
+    ("sh", false),
+    ("bash", true),
+    ("zsh", true),
+    ("fish", true),
+    ("dash", false),
+    ("ksh", false),
+    ("csh", false),
+    ("tcsh", false),
+    ("rbash", false),
+    ("nu", false),
+    ("elvish", false),
+    ("xonsh", false),
+    ("pwsh", true),
+];
 
 /// The status a Windows script reports for a tool that wrote more than the script's
 /// 4000-byte limit (stdout and stderr together). Probe fields hold 4096 bytes at most,
