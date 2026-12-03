@@ -12,6 +12,8 @@ use tauminus_domain::{HostRef, OsFamily};
 
 mod scripts;
 
+const TOOL_CAP: &str = "tool output exceeded the capture limit";
+
 pub trait InventoryStore: Send + Sync + 'static {
     fn get<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<HostInventory, StateError>>;
     fn put<'a>(
@@ -285,6 +287,9 @@ fn parse(
                 .find(|d: &&mut Discovery| d.name == fields[1])
                 .ok_or("auth before executable")?;
             let auth = fields[2];
+            if auth.ends_with(&format!("\u{1f}{}\u{1f}", scripts::OVER_CAP)) {
+                return Err(TOOL_CAP.to_owned());
+            }
             fact.signed_in = if auth.contains("Not logged in")
                 || auth.contains("\"loggedIn\":false")
                 || auth.contains("\"loggedIn\": false")
@@ -309,6 +314,9 @@ fn parse(
             let (version, status) = version
                 .rsplit_once('\u{1f}')
                 .ok_or("invalid version status")?;
+            if status == scripts::OVER_CAP {
+                return Err(TOOL_CAP.to_owned());
+            }
             if status != "0" {
                 return Err(format!("version check exited with {status}"));
             }

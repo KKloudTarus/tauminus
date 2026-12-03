@@ -4,6 +4,7 @@ use super::*;
 use crate::ports::{ExecError, ExecOutput};
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::Duration;
 
 #[derive(Default)]
 struct Memory(Mutex<HostInventory>);
@@ -596,5 +597,114 @@ async fn an_endpoint_edit_during_a_refresh_discards_that_refresh() {
             .probes
             .is_empty(),
         "nothing was stored for the superseded binding"
+    );
+}
+
+#[test]
+fn windows_scripts_bound_native_bytes_before_any_line_parsing() {
+    for group in scripts::GROUPS {
+        let script = scripts::windows(group);
+        // A native command piped into a cmdlet is line-buffered by PowerShell first.
+        for forbidden in ["2>&1", "| ForEach-Object { [Console]::Write"] {
+            assert!(!script.contains(forbidden), "{group}: {forbidden}");
+        }
+        for required in [
+            "Process]::Start",
+            "BaseStream",
+            "ReadAsync",
+            "WaitAny",
+            "$limit = 4000",
+            "$process.Kill()",
+            "'over-cap'",
+        ] {
+            assert!(script.contains(required), "{group}: {required}");
+        }
+        // Every native call goes through the bounded reader.
+        assert!(!script.contains("& $path"), "{group}");
+    }
+}
+
+#[test]
+fn a_tool_over_the_capture_limit_fails_the_group_instead_of_reporting_a_version() {
+    let over = scripts::OVER_CAP;
+    let version = format!(
+        "found\tcodex\tC:\\codex.exe\t{}\u{1f}{over}\u{1f}\tunknown\tno\n",
+        "x".repeat(4000)
+    );
+    assert_eq!(parse("codex", version.as_bytes()).unwrap_err(), TOOL_CAP);
+    let auth = format!(
+        "found\tcodex\tC:\\codex.exe\t1\u{1f}0\u{1f}\tunknown\tno\nauth\tcodex\t{}\u{1f}{over}\u{1f}\n",
+        "x".repeat(4000)
+    );
+    assert_eq!(parse("codex", auth.as_bytes()).unwrap_err(), TOOL_CAP);
+}
+
+#[tokio::test]
+async fn an_over_cap_report_from_a_windows_host_is_failed_with_its_reason() {
+    let report = format!(
+        "found\tcodex\tC:\\codex.exe\t{}\u{1f}over-cap\u{1f}\tunknown\tno\n",
+        "x".repeat(4000)
+    );
+    let mut responses = round("");
+    responses[4] = output(&report);
+    let (preflight, _) = setup(responses);
+    let result = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Windows, 1)
+        .await
+        .unwrap();
+    let probe = result.probe("codex").unwrap();
+    assert_eq!(probe.status, CheckStatus::Failed);
+    assert_eq!(probe.reason.as_deref(), Some(TOOL_CAP));
+}
+
+/// Runs the real helper when a PowerShell is installed; on a machine without one the
+/// regression above is structural only. The producer is PowerShell itself, which
+/// writes megabytes and no newline.
+#[tokio::test]
+async fn the_windows_helper_stops_a_newline_free_producer_at_its_limit() {
+    let mut found = None;
+    for name in ["pwsh", "powershell"] {
+        let probe = tokio::process::Command::new(name)
+            .args(["-NoLogo", "-NoProfile", "-Command", "exit 0"])
+            .output()
+            .await;
+        if probe.is_ok_and(|out| out.status.success()) {
+            found = Some(name);
+            break;
+        }
+    }
+    let Some(shell) = found else {
+        return;
+    };
+    let script = format!(
+        "{}\n$r = Native '{shell}' @('-NoLogo','-NoProfile','-Command','[Console]::Out.Write([string]::new([char]120,3000000)); Start-Sleep 30')\n[Console]::Write($r)\n",
+        scripts::windows_prelude()
+    );
+    let started = std::time::Instant::now();
+    let out = tokio::process::Command::new(shell)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "waited for the producer"
+    );
+    assert!(text.len() < 4200, "{} bytes reached the caller", text.len());
+    assert!(
+        text.ends_with(&format!("\u{1f}{}\u{1f}", scripts::OVER_CAP)),
+        "{text}"
     );
 }

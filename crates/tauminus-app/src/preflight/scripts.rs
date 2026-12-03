@@ -99,17 +99,66 @@ fi"#
     format!("{POSIX}\n{body}\n")
 }
 
+/// The status a Windows script reports for a tool that wrote more than the script's
+/// 4000-byte limit (stdout and stderr together). Probe fields hold 4096 bytes at most,
+/// so such a tool cannot yield a record.
+///
+/// Windows PowerShell splits native output into lines before any pipeline stage sees
+/// it, so a tool printing past the cap without a newline would be buffered whole.
+/// `Native` reads the raw pipes in blocks and stops the tool at the limit, before any
+/// text is parsed.
+pub(super) const OVER_CAP: &str = "over-cap";
+
 const WINDOWS: &str = r#"$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 function Clean($value) { "$value" -replace '[\t\r\n]', ' ' }
 function Found($name, $path, $version, $signed = 'unknown', $login = 'no') {
   [Console]::WriteLine("found`t$name`t$path`t$version`t$signed`t$login")
 }
+function Quote($value) { [string][char]34 + ("$value" -replace [string][char]34, ('\' + [char]34)) + [char]34 }
+function Native($path, $arguments) {
+  $limit = 4000
+  $unit = [char]31
+  try {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $path
+    $info.Arguments = (@($arguments) | ForEach-Object { Quote $_ }) -join ' '
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($info)
+  } catch { return "$unit" + 'spawn-failed' + "$unit" }
+  $stream = @($process.StandardOutput.BaseStream, $process.StandardError.BaseStream)
+  $buffer = @((New-Object byte[] 4096), (New-Object byte[] 4096))
+  $pending = @($stream[0].ReadAsync($buffer[0], 0, 4096), $stream[1].ReadAsync($buffer[1], 0, 4096))
+  $captured = New-Object System.IO.MemoryStream
+  $over = $false
+  while (-not $over) {
+    $live = @(0, 1 | Where-Object { $null -ne $pending[$_] })
+    if ($live.Count -eq 0) { break }
+    $tasks = [System.Threading.Tasks.Task[]]@($live | ForEach-Object { $pending[$_] })
+    $i = $live[[System.Threading.Tasks.Task]::WaitAny($tasks)]
+    $count = $pending[$i].Result
+    if ($count -le 0) { $pending[$i] = $null; continue }
+    $room = [int]($limit - $captured.Length)
+    if ($count -gt $room) { $captured.Write($buffer[$i], 0, $room); $over = $true; break }
+    $captured.Write($buffer[$i], 0, $count)
+    $pending[$i] = $stream[$i].ReadAsync($buffer[$i], 0, 4096)
+  }
+  $text = Clean ([System.Text.Encoding]::UTF8.GetString($captured.ToArray()))
+  if ($over) {
+    try { $process.Kill() } catch { }
+    $status = 'over-cap'
+  } else {
+    $process.WaitForExit()
+    $status = "$($process.ExitCode)"
+  }
+  return $text + ' ' + $unit + $status + $unit
+}
 function Emit($name, $path, $arguments, $login = 'no') {
   [Console]::Write("found`t$name`t$path`t")
-  $ErrorActionPreference = 'Continue'
-  & $path @arguments 2>&1 | ForEach-Object { [Console]::Write((Clean $_) + ' ') }
-  [Console]::Write([char]31 + "$LASTEXITCODE" + [char]31)
+  [Console]::Write((Native $path $arguments))
   [Console]::WriteLine("`tunknown`t$login")
 }
 function Discover($name, $flag) {
@@ -119,15 +168,20 @@ function Discover($name, $flag) {
   Emit $name $path @($flag)
   if ($name -in @('claude','codex')) {
     [Console]::Write("auth`t$name`t")
-    $ErrorActionPreference = 'Continue'
-    if ($name -eq 'claude') { & $path auth status --json 2>&1 | ForEach-Object { [Console]::Write((Clean $_) + ' ') } }
-    else { & $path login status 2>&1 | ForEach-Object { [Console]::Write((Clean $_) + ' ') } }
+    if ($name -eq 'claude') { [Console]::Write((Native $path @('auth','status','--json'))) }
+    else { [Console]::Write((Native $path @('login','status'))) }
     [Console]::WriteLine()
   }
 }
 "#;
 
-fn windows(group: &str) -> String {
+/// The helper functions every Windows script starts with.
+#[cfg(test)]
+pub(super) fn windows_prelude() -> &'static str {
+    WINDOWS
+}
+
+pub(super) fn windows(group: &str) -> String {
     let body = match group {
         "os" => {
             "Found Windows $env:PROCESSOR_ARCHITECTURE ([Environment]::OSVersion.Version.ToString())"
