@@ -456,6 +456,7 @@ export class TerminalController {
     });
     this.terminal.onBinary((data) => {
       if (!this.#inputLocked()) {
+        this.#used = true;
         this.#input.push({ kind: "bytes", data: binaryStringToBytes(data) });
       }
     });
@@ -757,9 +758,21 @@ export class TerminalController {
     );
   }
 
+  /**
+   * Whether anything was typed, pasted or interrupted in this pane: keys,
+   * snippets, broadcast, mouse reports. Answers xterm.js gives to a
+   * program's queries do not count. A pane nobody used can close without
+   * losing anything the person did.
+   */
+  get used(): boolean {
+    return this.#used;
+  }
+  #used = false;
+
   /** Ctrl+C at once, ahead of input the prod guard holds for a check. */
   interrupt(): void {
     if (this.#inputLocked()) return;
+    this.#used = true;
     if (this.#guard) {
       this.#guard.interrupt();
     } else {
@@ -775,6 +788,7 @@ export class TerminalController {
    */
   type(data: string): void {
     if (this.#inputLocked()) return;
+    if (!TERMINAL_REPLY.test(data)) this.#used = true;
     // Broadcast keys and snippets type on the line as the user's own do.
     this.#noteTyping(data);
     this.#checkFill();
@@ -851,6 +865,7 @@ export class TerminalController {
     if (this.#fill?.kind !== "offer" || prompt === undefined || prompt.key !== this.#offered) {
       return "none";
     }
+    this.#used = true;
     const seen = this.#parsedBytes;
     try {
       await new Promise<void>((resolve, reject) =>

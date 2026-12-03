@@ -13,6 +13,7 @@ import type { SerialClient } from "./serial.ts";
 import type { ProjectsClient } from "./projects.ts";
 import type { WorkspacesClient } from "./workspaces.ts";
 import type { LayoutClient } from "./layout.ts";
+import type { RecentsClient } from "./recents.ts";
 import type { SnippetsClient } from "./snippets.ts";
 import type { TriggersClient } from "./triggers.ts";
 import type { HistoryClient } from "./history.ts";
@@ -143,6 +144,7 @@ export {
   MAX_FLIPPED,
   tauriLayout,
 } from "./layout.ts";
+export { type RecentsClient, tauriRecents } from "./recents.ts";
 export {
   type SkippedView,
   type SnippetInput,
@@ -404,6 +406,17 @@ export async function layoutClient(): Promise<LayoutClient> {
     return (await import("./fake-layout.ts")).fakeLayout({ storage: sessionStorage });
   }
   return (await import("./layout.ts")).tauriLayout;
+}
+
+/**
+ * The projects used last on this device; the `e2e` build keeps them in
+ * session storage, so a reload finds them as a restart does.
+ */
+export async function recentsClient(): Promise<RecentsClient> {
+  if (import.meta.env.MODE === "e2e") {
+    return (await import("./fake-recents.ts")).fakeRecents({ storage: sessionStorage });
+  }
+  return (await import("./recents.ts")).tauriRecents;
 }
 
 /**
