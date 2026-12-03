@@ -690,7 +690,9 @@ impl ProjectFs for SftpProjectFs {
             let path = &self.checked_entry(path).await?;
             self.ensure_absent(path).await?;
             let handle = self.create_file(path, FileAttributes::default()).await?;
-            self.close(path, handle).await
+            // The server already acknowledged creation with the exclusive open.
+            let _ = self.close(path, handle).await;
+            Ok(())
         })
     }
 }

@@ -266,20 +266,15 @@ pub fn is_private_key(name: &str, head: &[u8]) -> bool {
         return true;
     }
     let header = decode_key_header(&head[..head.len().min(512)]);
-    let mut lines = header.split(['\r', '\n']).map(str::trim);
-    let first = lines.next().unwrap_or_default();
-    if (first.starts_with("-----BEGIN ") && first.contains("PRIVATE KEY"))
+    // A header can follow blank lines or comments, such as those from age-keygen.
+    let first = header
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or_default();
+    (first.starts_with("-----BEGIN ") && first.contains("PRIVATE KEY"))
         || first.starts_with("PuTTY-User-Key-File-")
         || first.starts_with("AGE-SECRET-KEY-")
-    {
-        return true;
-    }
-
-    // age-keygen puts creation and public-key comments before the identity.
-    std::iter::once(first)
-        .chain(lines)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .is_some_and(|line| line.starts_with("AGE-SECRET-KEY-1"))
 }
 
 fn decode_key_header(head: &[u8]) -> std::borrow::Cow<'_, str> {
@@ -290,18 +285,15 @@ fn decode_key_header(head: &[u8]) -> std::borrow::Cow<'_, str> {
         return decode_utf16_header(rest, u16::from_be_bytes).into();
     }
     let slice = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
-    // A bounded prefix can end in the middle of a UTF-8 character.
-    match std::str::from_utf8(slice) {
-        Ok(text) => text.into(),
-        Err(error) => std::str::from_utf8(&slice[..error.valid_up_to()])
-            .unwrap_or_default()
-            .into(),
-    }
+    // Legacy-encoded comments can precede an ASCII key header.
+    String::from_utf8_lossy(slice)
 }
 
 fn decode_utf16_header(bytes: &[u8], decode: fn([u8; 2]) -> u16) -> String {
     let units = bytes.as_chunks::<2>().0.iter().copied().map(decode);
-    char::decode_utf16(units).map_while(Result::ok).collect()
+    char::decode_utf16(units)
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 fn is_private_key_name(name: &str) -> bool {
@@ -585,6 +577,39 @@ mod tests {
         ] {
             let mut bytes = bom.to_vec();
             bytes.extend(identity.encode_utf16().flat_map(encode));
+            assert!(is_private_key("identity.txt", &bytes));
+        }
+    }
+
+    #[test]
+    fn private_key_headers_are_detected_after_windows_1252_comments() {
+        for marker in [
+            "AGE-SECRET-KEY-1EXAMPLE",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+            "PuTTY-User-Key-File-3: ssh-ed25519",
+        ] {
+            let mut bytes = b"\r\n \t# created: caf\xe9\r\n# public key: age1example\n\n".to_vec();
+            bytes.extend_from_slice(marker.as_bytes());
+            assert!(is_private_key("identity.txt", &bytes), "{marker}");
+        }
+    }
+
+    #[test]
+    fn utf16_key_headers_are_detected_after_invalid_comment_units() {
+        for (bom, encode) in [
+            ([0xFF, 0xFE], u16::to_le_bytes as fn(u16) -> [u8; 2]),
+            ([0xFE, 0xFF], u16::to_be_bytes),
+        ] {
+            let mut bytes = bom.to_vec();
+            bytes.extend("# comment ".encode_utf16().flat_map(encode));
+            bytes.extend(encode(0xD800));
+            bytes.extend(
+                "\nAGE-SECRET-KEY-1EXAMPLE\n"
+                    .encode_utf16()
+                    .flat_map(encode),
+            );
             assert!(is_private_key("identity.txt", &bytes));
         }
     }

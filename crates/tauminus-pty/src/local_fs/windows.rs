@@ -699,6 +699,12 @@ fn preserve_target_dacl(target: &Located<'_>, staged: &File) -> Result<(), FsErr
             )));
         }
     };
+    // The destination may have changed since the caller checked its kind.
+    let stat = file_stat(&target_file, &target.path)
+        .map_err(|error| cannot_replace(format!("cannot verify target file: {error}")))?;
+    if stat.entry.kind != tauminus_app::ports::EntryKind::File {
+        return Err(cannot_replace("target is no longer a regular file".into()));
+    }
     let mut dacl: *mut std::ffi::c_void = ptr::null_mut();
     let mut sd: *mut std::ffi::c_void = ptr::null_mut();
     #[allow(unsafe_code, reason = "read target file DACL from verified handle")]

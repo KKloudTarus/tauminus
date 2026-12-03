@@ -345,10 +345,24 @@ impl ProjectFs for FakeFs {
                 .entries
                 .remove(from)
                 .ok_or_else(|| FsError::NotFound(from.to_owned()))?;
+            guard.symlinks.remove(to);
             guard.entries.insert(to.to_owned(), item);
             guard.ops.push(format!("rename_replace:{from}->{to}"));
             guard.connection.finish_mutation();
             Ok(())
+        })
+    }
+
+    fn publish_replace<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            if self.lstat(to).await?.entry.kind != EntryKind::File {
+                return Err(FsError::NotAFile(to.to_owned()));
+            }
+            self.rename_replace(from, to).await
         })
     }
 
@@ -426,7 +440,7 @@ fn scope() -> ProjectScope {
 }
 
 #[tokio::test]
-async fn age_identity_with_comment_header_is_metadata_only_for_both_reads() {
+async fn age_identity_with_windows_1252_comment_header_is_blocked_by_both_reads() {
     let (fs, state) = FakeFs::new();
     {
         let mut s = state.lock().unwrap();
@@ -436,7 +450,7 @@ async fn age_identity_with_comment_header_is_metadata_only_for_both_reads() {
             "/srv/project/identity.txt".into(),
             (
                 EntryKind::File,
-                b"# created: 2026-12-01T12:00:00Z\n# public key: age1example\nAGE-SECRET-KEY-1EXAMPLE\n"
+                b"# created: caf\xe9\n# public key: age1example\nAGE-SECRET-KEY-1EXAMPLE\n"
                     .to_vec(),
                 Some(0o600),
             ),
@@ -552,6 +566,38 @@ async fn copy_returns_staged_metadata_after_post_mutation_disconnect() {
     let s = state.lock().unwrap();
     assert_eq!(s.entries["/srv/project/source.txt"].1, b"source");
     assert_eq!(s.entries["/srv/project/target.txt"].1, b"source");
+}
+
+#[tokio::test]
+async fn copy_over_symlink_uses_source_mode_and_keeps_referent() {
+    let (fs, state) = FakeFs::new();
+    {
+        let mut s = state.lock().unwrap();
+        s.entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        s.entries.insert(
+            "/srv/project/source.txt".into(),
+            (EntryKind::File, b"source".to_vec(), Some(0o600)),
+        );
+        s.entries.insert(
+            "/srv/project/referent.txt".into(),
+            (EntryKind::File, b"referent".to_vec(), Some(0o644)),
+        );
+        s.symlinks.insert(
+            "/srv/project/target.txt".into(),
+            "/srv/project/referent.txt".into(),
+        );
+    }
+    let pf = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+    pf.copy(&scope(), "source.txt", "target.txt", true)
+        .await
+        .unwrap();
+
+    let s = state.lock().unwrap();
+    let (_, bytes, staged_mode) = &s.entries["/srv/project/target.txt"];
+    assert_eq!(*staged_mode, Some(0o600));
+    assert_eq!(bytes, b"source");
+    assert_eq!(s.entries["/srv/project/referent.txt"].1, b"referent");
 }
 
 #[tokio::test]

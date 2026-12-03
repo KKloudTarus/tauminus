@@ -24,6 +24,22 @@ async fn shared_project_fs_contract() {
 }
 
 #[tokio::test]
+async fn acknowledged_empty_create_succeeds_when_close_fails() {
+    let mut peer = Peer::new(true, false);
+    let failed_closes = Arc::new(AtomicUsize::new(0));
+    peer.failed_closes = Some(Arc::clone(&failed_closes));
+    let fs = connect(peer).await;
+    let path = "/project/created.txt";
+
+    fs.create_empty_file(path).await.unwrap();
+
+    assert_eq!(failed_closes.load(Ordering::Relaxed), 1);
+    let created = fs.lstat(path).await.unwrap();
+    assert_eq!(created.entry.kind, EntryKind::File);
+    assert_eq!(created.known_size, Some(0));
+}
+
+#[tokio::test]
 async fn missing_posix_rename_keeps_original_and_project_write_cleans_stage() {
     let mut peer = Peer::new(false, false);
     peer.original();
@@ -104,6 +120,24 @@ async fn failed_write_and_copy_close_and_remove_staged_files() {
     );
     assert!(matches!(fs.lstat(stage).await, Err(FsError::NotFound(_))));
     assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+}
+
+#[tokio::test]
+async fn failed_close_still_rejects_unpublished_writes_and_copies() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    peer.failed_closes = Some(Arc::new(AtomicUsize::new(0)));
+    let fs = connect(peer).await;
+    let stage = "/project/staged";
+
+    assert!(fs.write_staged(stage, b"bytes", None).await.is_err());
+    assert!(matches!(fs.lstat(stage).await, Err(FsError::NotFound(_))));
+    assert!(
+        fs.copy_to_staged("/project/original", stage, None)
+            .await
+            .is_err()
+    );
+    assert!(matches!(fs.lstat(stage).await, Err(FsError::NotFound(_))));
 }
 
 #[tokio::test]
@@ -299,6 +333,7 @@ struct Peer {
     fsync: bool,
     syncs: Arc<AtomicUsize>,
     fail_write: bool,
+    failed_closes: Option<Arc<AtomicUsize>>,
     reads: Arc<AtomicUsize>,
     read_opens: Arc<AtomicUsize>,
 }
@@ -316,6 +351,7 @@ impl Peer {
             fsync,
             syncs: Arc::default(),
             fail_write: false,
+            failed_closes: None,
             reads: Arc::default(),
             read_opens: Arc::default(),
         }
@@ -427,6 +463,10 @@ impl Handler for Peer {
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
         self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
+        if let Some(failed_closes) = &self.failed_closes {
+            failed_closes.fetch_add(1, Ordering::Relaxed);
+            return Err(StatusCode::Failure.into());
+        }
         Ok(ok(id))
     }
 

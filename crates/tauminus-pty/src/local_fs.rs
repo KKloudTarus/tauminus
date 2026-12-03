@@ -609,6 +609,43 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_over_symlink_publishes_with_source_mode() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        use tauminus_app::project_files::ProjectScope;
+        use tauminus_app::project_files::contract::project_files_for_test;
+        use tauminus_domain::HostRef;
+
+        let root = temp_dir("copy-over-symlink");
+        let source = root.join("source.txt");
+        let target = root.join("target.txt");
+        let referent = root.join("referent.txt");
+        std::fs::write(&source, b"source contents").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&referent, b"referent contents").unwrap();
+        symlink("referent.txt", &target).unwrap();
+
+        let fs = Arc::new(LocalProjectFs::new());
+        let scope = ProjectScope {
+            host: HostRef::Local,
+            root: HostPath::parse(fs.family(), root.to_str().unwrap()).unwrap(),
+        };
+        let project = project_files_for_test(fs);
+        project
+            .copy(&scope, "source.txt", "target.txt", true)
+            .await
+            .unwrap();
+
+        let published = std::fs::symlink_metadata(&target).unwrap();
+        assert!(published.is_file());
+        assert_eq!(published.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&target).unwrap(), b"source contents");
+        assert_eq!(std::fs::read(&referent).unwrap(), b"referent contents");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[tokio::test]
     async fn bound_root_preserves_the_selected_directory_identity() {
         let fixture = temp_dir("root-identity");
