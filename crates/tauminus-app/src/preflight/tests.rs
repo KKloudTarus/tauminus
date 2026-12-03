@@ -1325,3 +1325,122 @@ async fn a_non_interactive_entry_cannot_be_saved_as_the_default_shell() {
             .is_ok()
     );
 }
+
+#[test]
+fn every_windows_tool_launch_goes_through_one_launcher_that_knows_command_shims() {
+    for group in scripts::GROUPS {
+        let script = scripts::windows(group);
+        // One launcher: the only place a process is started, and the only quoting.
+        assert_eq!(script.matches("Process]::Start").count(), 1, "{group}");
+        assert_eq!(script.matches("& $path").count(), 0, "{group}");
+        // Each extension has its branch, and the shim branch goes through cmd.exe /d /s /c.
+        for branch in [
+            "$extension -eq '.exe'",
+            "$extension -eq '.com'",
+            "$extension -eq '.cmd'",
+            "$extension -eq '.bat'",
+            "$extension -eq '.ps1'",
+            "'/d /s /c '",
+            "$env:ComSpec",
+            "-NoLogo -NoProfile -NonInteractive -File ",
+        ] {
+            assert!(script.contains(branch), "{group}: {branch}");
+        }
+        // Any other file type is reported as not runnable, and a path cmd.exe would expand
+        // is refused instead of quoted.
+        assert!(script.contains("'not-runnable'"), "{group}");
+        assert!(script.contains("-match '[%\\r\\n]'"), "{group}");
+        // The cap and the deadline apply to every branch: they sit in the shared read loop.
+        for bound in [
+            "$limit = 4000",
+            "WaitAny($tasks, $left)",
+            "$deadline",
+            "'timed-out'",
+            "'over-cap'",
+            "$process.Kill()",
+        ] {
+            assert!(script.contains(bound), "{group}: {bound}");
+        }
+        // The argument vector is fixed: only literal arrays reach the launcher, and the
+        // one environment value used is the interpreter's own path.
+        assert_eq!(
+            script.matches("$env:").count(),
+            script.matches("$env:ComSpec").count()
+                + script.matches("$env:PROCESSOR_ARCHITECTURE").count()
+                + script.matches("$env:COMSPEC").count(),
+            "{group}"
+        );
+    }
+    let gemini = scripts::windows("gemini");
+    assert!(gemini.contains("Discover gemini --version"));
+    assert!(gemini.contains("-CommandType Application,ExternalScript"));
+}
+
+#[test]
+fn a_launcher_refusal_deadline_or_spawn_failure_fails_the_group() {
+    let record =
+        |status: &str| format!("found\tgemini\tC:\\g.cmd\t\u{1f}{status}\u{1f}\tunknown\tno\n");
+    for (status, reason) in [
+        (
+            "not-runnable",
+            "tool cannot be run: unsupported file type or path",
+        ),
+        ("timed-out", "tool did not answer within the 10 s deadline"),
+        ("spawn-failed", "tool could not be started"),
+        ("over-cap", TOOL_CAP),
+    ] {
+        assert_eq!(
+            parse("gemini", record(status).as_bytes()).unwrap_err(),
+            reason
+        );
+    }
+    let auth = "found\tcodex\tC:\\c.cmd\t1\u{1f}0\u{1f}\tunknown\tno\nauth\tcodex\t\u{1f}timed-out\u{1f}\n";
+    assert_eq!(
+        parse("codex", auth.as_bytes()).unwrap_err(),
+        "tool did not answer within the 10 s deadline"
+    );
+    // A signed-out CLI exits nonzero and is not a launch failure.
+    let out = "found\tcodex\tC:\\c.cmd\t1\u{1f}0\u{1f}\tunknown\tno\nauth\tcodex\tNot logged in \u{1f}1\u{1f}\n";
+    assert!(parse("codex", out.as_bytes()).is_ok());
+}
+
+/// With a PowerShell on PATH, runs the real launcher on paths it must refuse. No Windows
+/// host runs it; the cmd.exe branch is checked structurally above.
+#[tokio::test]
+async fn the_windows_launcher_refuses_unknown_types_and_unsafe_shim_paths() {
+    let mut found = None;
+    for name in ["pwsh", "powershell"] {
+        let probe = tokio::process::Command::new(name)
+            .args(["-NoLogo", "-NoProfile", "-Command", "exit 0"])
+            .output()
+            .await;
+        if probe.is_ok_and(|out| out.status.success()) {
+            found = Some(name);
+            break;
+        }
+    }
+    let Some(shell) = found else {
+        return;
+    };
+    let script = format!(
+        "{}\n[Console]::Write((Native 'x.txt' @('--version')))\n[Console]::Write((Native 'C:\\tmp\\%PATH%.cmd' @('--version')))\n",
+        scripts::windows_prelude()
+    );
+    let out = tokio::process::Command::new(shell)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        text.matches("\u{1f}not-runnable\u{1f}").count(),
+        2,
+        "{text}"
+    );
+}

@@ -158,6 +158,7 @@ fi"#;
 pub(super) const OVER_CAP: &str = "over-cap";
 
 const WINDOWS: &str = r#"$ErrorActionPreference = 'Stop'
+$deadline = [DateTime]::UtcNow.AddSeconds(10)
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 function Clean($value) { "$value" -replace '[\t\r\n]', ' ' }
 function Found($name, $path, $version, $signed = 'unknown', $login = 'no') {
@@ -167,10 +168,32 @@ function Quote($value) { [string][char]34 + ("$value" -replace [string][char]34,
 function Native($path, $arguments) {
   $limit = 4000
   $unit = [char]31
+  # The one launcher of every tool. The resolved path decides how it starts; the argument
+  # vector is always one of the fixed arrays of this script, never text from the host.
+  $extension = [System.IO.Path]::GetExtension("$path").ToLowerInvariant()
+  $parts = (@($arguments) | ForEach-Object { Quote $_ }) -join ' '
+  $file = $path
+  $line = $parts
+  if ($extension -eq '.exe' -or $extension -eq '.com') {
+  } elseif ($extension -eq '.cmd' -or $extension -eq '.bat') {
+    # A shim such as an npm gemini.cmd cannot start without cmd.exe. A path that cmd.exe
+    # would expand or split is refused rather than quoted.
+    if ("$path" -match '[%\r\n]' -or "$path".Contains([string][char]34)) {
+      return "$unit" + 'not-runnable' + "$unit"
+    }
+    $file = $env:ComSpec
+    if (!$file) { $file = 'cmd.exe' }
+    $line = '/d /s /c ' + [char]34 + (Quote $path) + ' ' + $parts + [char]34
+  } elseif ($extension -eq '.ps1') {
+    $file = 'powershell.exe'
+    $line = '-NoLogo -NoProfile -NonInteractive -File ' + (Quote $path) + ' ' + $parts
+  } else {
+    return "$unit" + 'not-runnable' + "$unit"
+  }
   try {
     $info = New-Object System.Diagnostics.ProcessStartInfo
-    $info.FileName = $path
-    $info.Arguments = (@($arguments) | ForEach-Object { Quote $_ }) -join ' '
+    $info.FileName = $file
+    $info.Arguments = $line
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -182,11 +205,16 @@ function Native($path, $arguments) {
   $pending = @($stream[0].ReadAsync($buffer[0], 0, 4096), $stream[1].ReadAsync($buffer[1], 0, 4096))
   $captured = New-Object System.IO.MemoryStream
   $over = $false
+  $late = $false
   while (-not $over) {
     $live = @(0, 1 | Where-Object { $null -ne $pending[$_] })
     if ($live.Count -eq 0) { break }
     $tasks = [System.Threading.Tasks.Task[]]@($live | ForEach-Object { $pending[$_] })
-    $i = $live[[System.Threading.Tasks.Task]::WaitAny($tasks)]
+    # One deadline for every tool of the script, inside HostExec's own 15 s.
+    $left = [int][Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+    $slot = [System.Threading.Tasks.Task]::WaitAny($tasks, $left)
+    if ($slot -lt 0) { $late = $true; break }
+    $i = $live[$slot]
     $count = $pending[$i].Result
     if ($count -le 0) { $pending[$i] = $null; continue }
     $room = [int]($limit - $captured.Length)
@@ -195,9 +223,9 @@ function Native($path, $arguments) {
     $pending[$i] = $stream[$i].ReadAsync($buffer[$i], 0, 4096)
   }
   $text = Clean ([System.Text.Encoding]::UTF8.GetString($captured.ToArray()))
-  if ($over) {
+  if ($over -or $late) {
     try { $process.Kill() } catch { }
-    $status = 'over-cap'
+    if ($over) { $status = 'over-cap' } else { $status = 'timed-out' }
   } else {
     $process.WaitForExit()
     $status = "$($process.ExitCode)"
@@ -210,7 +238,7 @@ function Emit($name, $path, $arguments, $login = 'no') {
   [Console]::WriteLine("`tunknown`t$login")
 }
 function Discover($name, $flag) {
-  $command = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  $command = Get-Command $name -CommandType Application,ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
   if (!$command) { return }
   $path = $command.Source
   Emit $name $path @($flag)

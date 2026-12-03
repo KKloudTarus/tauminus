@@ -283,6 +283,25 @@ impl Preflight {
     }
 }
 
+/// The status a trailer `text\u{1f}status\u{1f}` carries, when the text has one.
+fn trailer_status(text: &str) -> Option<&str> {
+    text.strip_suffix('\u{1f}')?
+        .rsplit_once('\u{1f}')
+        .map(|(_, status)| status)
+}
+
+/// Why a tool did not run to an answer: output over the cap, the deadline, a file type
+/// or path the launcher refuses, or a process that did not start. An exit code is not one.
+fn launch_failure(status: &str) -> Option<String> {
+    match status {
+        scripts::OVER_CAP => Some(TOOL_CAP.to_owned()),
+        "timed-out" => Some("tool did not answer within the 10 s deadline".to_owned()),
+        "not-runnable" => Some("tool cannot be run: unsupported file type or path".to_owned()),
+        "spawn-failed" => Some("tool could not be started".to_owned()),
+        _ => None,
+    }
+}
+
 /// The version text of a record's fourth field. A trailer `\u{1f}status\u{1f}` carries the
 /// exit status of the version command.
 fn version_of(field: Option<&str>) -> Result<&str, String> {
@@ -295,8 +314,8 @@ fn version_of(field: Option<&str>) -> Result<&str, String> {
     let (version, status) = version
         .rsplit_once('\u{1f}')
         .ok_or("invalid version status")?;
-    if status == scripts::OVER_CAP {
-        return Err(TOOL_CAP.to_owned());
+    if let Some(why) = launch_failure(status) {
+        return Err(why);
     }
     if let Some(code) = status.strip_prefix("soft-") {
         // A shell that may reject the flag: a nonzero exit means it has no version
@@ -334,8 +353,10 @@ fn parse(
                 .find(|d: &&mut Discovery| d.name == fields[1])
                 .ok_or("auth before executable")?;
             let auth = fields[2];
-            if auth.ends_with(&format!("\u{1f}{}\u{1f}", scripts::OVER_CAP)) {
-                return Err(TOOL_CAP.to_owned());
+            if let Some(status) = trailer_status(auth)
+                && let Some(why) = launch_failure(status)
+            {
+                return Err(why);
             }
             fact.signed_in = if auth.contains("Not logged in")
                 || auth.contains("\"loggedIn\":false")
