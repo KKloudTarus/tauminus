@@ -46,7 +46,7 @@ export function Root({ shell }: { shell: AppShell }) {
   const active = tabs.find((tab) => tab.id === activeTabId);
   // The compiler caches a call on `workspace` that no hook reads, so the focused pane is read through the store.
   const focusedSpec = useSyncExternalStore(workspace.subscribe, () => workspace.focusedSpec());
-  const { sidebar, addingHost, navSheet, maximized, pickedProject, pickedHost } =
+  const { sidebar, inspectorWidth, addingHost, navSheet, maximized, pickedProject, pickedHost } =
     useSyncExternalStore(shell.subscribe, shell.getState);
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const startOpen = useSyncExternalStore(
@@ -123,6 +123,8 @@ export function Root({ shell }: { shell: AppShell }) {
         status={statusHostOf(focusedSpec)}
         sidebarLayout={sidebar}
         onSidebarLayoutChange={(next) => shell.setSidebar(next)}
+        inspectorWidth={inspectorWidth}
+        onInspectorWidthChange={(width) => shell.setInspectorWidth(width)}
         treeHeld={addingHost}
         navSheet={navSheet}
         onNavSheetChange={(open) => shell.setNavSheet(open)}

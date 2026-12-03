@@ -102,7 +102,7 @@ import type {
 } from "@/ipc/index.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 
-import type { FrameMode } from "./frame.ts";
+import { type FrameMode, INSPECTOR_WIDTH, clampInspector } from "./frame.ts";
 import { CommandRegistry, registerCommands } from "./commands.ts";
 import { LegacyBridge } from "./legacy-bridge.ts";
 import { SettingsHub } from "@/features/settings-dialog/hub.ts";
@@ -147,6 +147,8 @@ interface ShellState {
   tabLauncher: TabLauncher | undefined;
   /** The sidebar's form and the tree's width, saved per device in `state.db`. */
   sidebar: SidebarLayout;
+  /** The Inspector's width, saved per device in `state.db`. */
+  inspectorWidth: number;
   /** The layout the frame is in; a narrow window shows the rail and the tree as a sheet. */
   frameMode: FrameMode;
   /** Whether the narrow window's tree sheet is open. Never saved. */
@@ -432,6 +434,7 @@ export class AppShell {
       paletteScope: "all",
       tabLauncher: undefined,
       sidebar: legacySidebar(options.storage),
+      inspectorWidth: INSPECTOR_WIDTH,
       frameMode: "wide",
       navSheet: false,
       addingHost: false,
@@ -732,6 +735,10 @@ export class AppShell {
   /** The sidebar a save is writing, and the one to write after it. */
   #sidebarSaving: Promise<void> | undefined;
   #sidebarNext: SidebarLayout | undefined;
+  /** As for the sidebar: a change the user made wins over a late load, and saves run one at a time. */
+  #inspectorTouched = false;
+  #inspectorSaving: Promise<void> | undefined;
+  #inspectorNext: number | undefined;
   /** The pane that fills the maximised tab: focus on another pane restores the tab. */
   #maximizedPane: PaneId | undefined;
   /** Broadcast panes the maximised tab hid while their source was typed into. */
@@ -2444,6 +2451,74 @@ export class AppShell {
         this.#sidebarNext = undefined;
         if (next) this.#saveSidebar(next);
       });
+  }
+
+  /**
+   * Loads this device's Inspector width from `state.db`. A device with none
+   * keeps the default. A change the user made while it loaded wins. A failed
+   * load keeps the default and says why.
+   */
+  async loadInspector(): Promise<void> {
+    if (!this.#layout) return;
+    let saved: { width?: unknown } | null;
+    try {
+      saved = await this.#layout.inspector();
+    } catch (error) {
+      this.hosts.notify(`The Inspector layout could not be read: ${messageOf(error)}`);
+      return;
+    }
+    if (this.#inspectorTouched || typeof saved?.width !== "number") return;
+    this.#set({ ...this.#state, inspectorWidth: clampInspector(saved.width) });
+  }
+
+  /**
+   * Sets the Inspector's width, clamped to 200 to 460 px, and saves it for
+   * this device. O(1); saves run one at a time and only the latest waiting
+   * one is written.
+   */
+  setInspectorWidth(width: number): void {
+    const next = clampInspector(width);
+    this.#inspectorTouched = true;
+    if (this.#state.inspectorWidth === next) return;
+    this.#set({ ...this.#state, inspectorWidth: next });
+    this.#saveInspector(next);
+  }
+
+  #saveInspector(width: number): void {
+    const layout = this.#layout;
+    if (!layout) return;
+    if (this.#inspectorSaving) {
+      this.#inspectorNext = width;
+      return;
+    }
+    this.#inspectorSaving = layout
+      .saveInspector({ width })
+      .catch((error: unknown) => {
+        this.hosts.notify(`The Inspector layout could not be saved: ${messageOf(error)}`);
+      })
+      .finally(() => {
+        this.#inspectorSaving = undefined;
+        const next = this.#inspectorNext;
+        this.#inspectorNext = undefined;
+        if (next !== undefined) this.#saveInspector(next);
+      });
+  }
+
+  /**
+   * Reset layout (spec 7.5-R2): the sidebar back to the tree at its default
+   * width, the Inspector at its default width, every split of every tab
+   * even, and a maximised pane back among its tab's. Sizes only: every tab
+   * and session stays, and so do the open branches of the tree. A toast says
+   * what was reset. O(n) in the panes of all tabs.
+   */
+  resetLayout(): void {
+    this.setSidebar(DEFAULT_SIDEBAR);
+    this.setInspectorWidth(INSPECTOR_WIDTH);
+    this.workspace.balanceAll();
+    if (this.#state.maximized !== undefined) this.#set({ ...this.#state, maximized: undefined });
+    this.#toast(
+      "Layout reset: the sidebar, the Inspector and every split are back to their default sizes. Your tabs stay open.",
+    );
   }
 
   /** The frame's layout changed. A sheet that no longer applies closes. */
