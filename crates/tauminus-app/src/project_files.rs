@@ -454,7 +454,7 @@ impl ProjectFiles {
         let _staged_stat = fs.write_staged(&staged_path, &encoded, Some(mode)).await?;
 
         let publish = if existing.is_some() {
-            fs.rename_replace(&staged_path, &target.full_path).await
+            fs.publish_replace(&staged_path, &target.full_path).await
         } else {
             fs.rename_no_replace(&staged_path, &target.full_path).await
         };
@@ -498,12 +498,31 @@ impl ProjectFiles {
     ) -> Result<FsEntry, ProjectFilesError> {
         let fs = self.open_root(scope).await?;
         let target = confine_target(fs.as_ref(), &scope.root, path).await?;
-        match kind {
-            CreateKind::File => fs.create_empty_file(&target.full_path).await?,
-            CreateKind::Dir => fs.mkdir(&target.full_path).await?,
-        }
-        let stat = fs.stat(&target.full_path).await?;
-        Ok(FsEntry::from_remote(stat.entry))
+        let kind = match kind {
+            CreateKind::File => {
+                fs.create_empty_file(&target.full_path).await?;
+                EntryKind::File
+            }
+            CreateKind::Dir => {
+                fs.mkdir(&target.full_path).await?;
+                EntryKind::Dir
+            }
+        };
+        let entry = match fs.stat(&target.full_path).await {
+            Ok(stat) => stat.entry,
+            Err(_) => RemoteEntry {
+                name: target.file_name,
+                kind,
+                size: 0,
+                modified: None,
+                mode: None,
+                uid: None,
+                gid: None,
+                owner: None,
+                group: None,
+            },
+        };
+        Ok(FsEntry::from_remote(entry))
     }
 
     /// Renames or moves an entry inside the project root.
@@ -557,8 +576,14 @@ impl ProjectFiles {
             Err(err) => return Err(err.into()),
         }
 
-        let stat = fs.lstat(&target.full_path).await?;
-        Ok(FsEntry::from_remote(stat.entry))
+        let entry = match fs.lstat(&target.full_path).await {
+            Ok(stat) => stat.entry,
+            Err(_) => RemoteEntry {
+                name: target.file_name,
+                ..source_stat.entry
+            },
+        };
+        Ok(FsEntry::from_remote(entry))
     }
 
     /// Copies a regular file inside the project root by staging a 256 KiB
@@ -610,11 +635,12 @@ impl ProjectFiles {
         let staged_name = staged_file_name(&target.file_name, self.next_nonce());
         let staged_path = join_child(&target.parent, &staged_name);
 
-        fs.copy_to_staged(from_resolved.as_str(), &staged_path, Some(mode))
+        let staged_stat = fs
+            .copy_to_staged(from_resolved.as_str(), &staged_path, Some(mode))
             .await?;
 
         let publish = if existing_target.is_some() {
-            fs.rename_replace(&staged_path, &target.full_path).await
+            fs.publish_replace(&staged_path, &target.full_path).await
         } else {
             fs.rename_no_replace(&staged_path, &target.full_path).await
         };
@@ -623,8 +649,14 @@ impl ProjectFiles {
             return Err(err.into());
         }
 
-        let stat = fs.stat(&target.full_path).await?;
-        Ok(FsEntry::from_remote(stat.entry))
+        let entry = match fs.stat(&target.full_path).await {
+            Ok(stat) => stat.entry,
+            Err(_) => RemoteEntry {
+                name: target.file_name,
+                ..staged_stat.entry
+            },
+        };
+        Ok(FsEntry::from_remote(entry))
     }
 }
 

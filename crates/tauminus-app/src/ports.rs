@@ -1610,6 +1610,15 @@ pub trait ProjectFs: Send + Sync + 'static {
         from: &'a str,
         to: &'a str,
     ) -> BoxFuture<'a, Result<(), FsError>>;
+    /// Publishes a staged write or copy over an existing file. Transports may
+    /// preserve destination access restrictions on the staged file.
+    fn publish_replace<'a>(
+        &'a self,
+        staged_path: &'a str,
+        to: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        self.rename_replace(staged_path, to)
+    }
     /// Creates a single new directory, failing with [`FsError::AlreadyExists`]
     /// if it already exists.
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;

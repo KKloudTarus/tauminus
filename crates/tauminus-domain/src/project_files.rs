@@ -258,63 +258,50 @@ pub fn is_binary_prefix(bytes: &[u8]) -> bool {
     !has_utf16_bom(window) && memchr::memchr(0, window).is_some()
 }
 
-/// True when the file's name or first line marks a private key whose bytes
-/// must never leave the backend (ADR 0041). O(1), checking at most 512 bytes.
+/// True when the file's name or bounded header marks a private key whose bytes
+/// must never leave the backend (ADR 0041). Checks at most 512 bytes.
 #[must_use]
 pub fn is_private_key(name: &str, head: &[u8]) -> bool {
     if is_private_key_name(name) {
         return true;
     }
-    let first_line = first_text_line(head);
-    let Some(first_line) = first_line else {
-        return false;
-    };
-    let trimmed = first_line.trim();
-    if trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY") {
+    let header = decode_key_header(&head[..head.len().min(512)]);
+    let mut lines = header.split(['\r', '\n']).map(str::trim);
+    let first = lines.next().unwrap_or_default();
+    if (first.starts_with("-----BEGIN ") && first.contains("PRIVATE KEY"))
+        || first.starts_with("PuTTY-User-Key-File-")
+        || first.starts_with("AGE-SECRET-KEY-")
+    {
         return true;
     }
-    if trimmed.starts_with("PuTTY-User-Key-File-") || trimmed.starts_with("AGE-SECRET-KEY-") {
-        return true;
-    }
-    false
+
+    // age-keygen puts creation and public-key comments before the identity.
+    std::iter::once(first)
+        .chain(lines)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .is_some_and(|line| line.starts_with("AGE-SECRET-KEY-1"))
 }
 
-fn first_text_line(head: &[u8]) -> Option<String> {
+fn decode_key_header(head: &[u8]) -> std::borrow::Cow<'_, str> {
     if let Some(rest) = head.strip_prefix(&[0xFF, 0xFE]) {
-        return decode_utf16_first_line(rest, true);
+        return decode_utf16_header(rest, u16::from_le_bytes).into();
     }
     if let Some(rest) = head.strip_prefix(&[0xFE, 0xFF]) {
-        return decode_utf16_first_line(rest, false);
+        return decode_utf16_header(rest, u16::from_be_bytes).into();
     }
     let slice = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
-    let prefix = &slice[..slice.len().min(512)];
-    let line_end = prefix
-        .iter()
-        .position(|&b| b == b'\n' || b == b'\r')
-        .unwrap_or(prefix.len());
-    std::str::from_utf8(&prefix[..line_end])
-        .ok()
-        .map(str::to_owned)
+    // A bounded prefix can end in the middle of a UTF-8 character.
+    match std::str::from_utf8(slice) {
+        Ok(text) => text.into(),
+        Err(error) => std::str::from_utf8(&slice[..error.valid_up_to()])
+            .unwrap_or_default()
+            .into(),
+    }
 }
 
-fn decode_utf16_first_line(bytes: &[u8], little_endian: bool) -> Option<String> {
-    let prefix = &bytes[..bytes.len().min(512)];
-    let units = prefix.as_chunks::<2>().0.iter().map(|&[a, b]| {
-        if little_endian {
-            u16::from_le_bytes([a, b])
-        } else {
-            u16::from_be_bytes([a, b])
-        }
-    });
-    let mut out = String::new();
-    for ch in char::decode_utf16(units) {
-        let ch = ch.ok()?;
-        if ch == '\n' || ch == '\r' {
-            break;
-        }
-        out.push(ch);
-    }
-    Some(out)
+fn decode_utf16_header(bytes: &[u8], decode: fn([u8; 2]) -> u16) -> String {
+    let units = bytes.as_chunks::<2>().0.iter().copied().map(decode);
+    char::decode_utf16(units).map_while(Result::ok).collect()
 }
 
 fn is_private_key_name(name: &str) -> bool {
@@ -583,6 +570,33 @@ mod tests {
         }
         assert!(is_private_key("secret.txt", &utf16le_key));
         assert!(!is_private_key("README.md", b"# Hello\n"));
+    }
+
+    #[test]
+    fn age_identity_is_detected_after_comments_with_or_without_bom() {
+        let identity = "# created: 2026-12-01T12:00:00Z\r\n# public key: age1example\r\n\r\nAGE-SECRET-KEY-1EXAMPLE\r\n";
+        assert!(is_private_key("identity.txt", identity.as_bytes()));
+        let utf8_bom = [b"\xEF\xBB\xBF".as_slice(), identity.as_bytes()].concat();
+        assert!(is_private_key("identity.txt", &utf8_bom));
+
+        for (bom, encode) in [
+            ([0xFF, 0xFE], u16::to_le_bytes as fn(u16) -> [u8; 2]),
+            ([0xFE, 0xFF], u16::to_be_bytes),
+        ] {
+            let mut bytes = bom.to_vec();
+            bytes.extend(identity.encode_utf16().flat_map(encode));
+            assert!(is_private_key("identity.txt", &bytes));
+        }
+    }
+
+    #[test]
+    fn age_identity_sniff_stops_at_the_first_non_comment_line_and_window() {
+        assert!(!is_private_key(
+            "identity.txt",
+            b"# example\nOrdinary text\nAGE-SECRET-KEY-1EXAMPLE\n"
+        ));
+        let long_header = format!("# {}\nAGE-SECRET-KEY-1EXAMPLE\n", " ".repeat(512));
+        assert!(!is_private_key("identity.txt", long_header.as_bytes()));
     }
 
     #[test]

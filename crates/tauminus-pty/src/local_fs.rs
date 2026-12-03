@@ -36,6 +36,13 @@ mod platform;
 
 use platform::{Located, Root};
 
+#[derive(Clone, Copy)]
+enum RenameMode {
+    NoReplace,
+    Replace,
+    PublishReplace,
+}
+
 /// Local filesystem adapter for This computer.
 #[derive(Debug, Default)]
 pub struct LocalProjectFs {
@@ -56,6 +63,29 @@ impl LocalProjectFs {
         Box::pin(async move {
             let root = root.ok_or_else(|| FsError::Io("local project root is not open".into()))?;
             run_blocking(move || work(&root)).await
+        })
+    }
+
+    fn rename(
+        &self,
+        from: &str,
+        to: &str,
+        mode: RenameMode,
+    ) -> BoxFuture<'static, Result<(), FsError>> {
+        let (from, to) = (PathBuf::from(from), PathBuf::from(to));
+        self.rooted(move |root| {
+            let from = root.locate(&from)?;
+            let to = root.locate(&to)?;
+            if !matches!(mode, RenameMode::NoReplace) {
+                let source = from.lstat()?;
+                match to.lstat() {
+                    Ok(target) => check_replacement(&source, &target, to.path())?,
+                    // The destination disappeared after the app decided to replace it.
+                    Err(FsError::NotFound(_)) => return from.rename(&to, RenameMode::NoReplace),
+                    Err(error) => return Err(error),
+                }
+            }
+            from.rename(&to, mode)
         })
     }
 }
@@ -189,8 +219,7 @@ impl ProjectFs for LocalProjectFs {
         from: &'a str,
         to: &'a str,
     ) -> BoxFuture<'a, Result<(), FsError>> {
-        let (from, to) = (PathBuf::from(from), PathBuf::from(to));
-        self.rooted(move |root| root.locate(&from)?.rename(&root.locate(&to)?, false))
+        self.rename(from, to, RenameMode::NoReplace)
     }
 
     fn rename_replace<'a>(
@@ -198,19 +227,15 @@ impl ProjectFs for LocalProjectFs {
         from: &'a str,
         to: &'a str,
     ) -> BoxFuture<'a, Result<(), FsError>> {
-        let (from, to) = (PathBuf::from(from), PathBuf::from(to));
-        self.rooted(move |root| {
-            let from = root.locate(&from)?;
-            let to = root.locate(&to)?;
-            let source = from.lstat()?;
-            match to.lstat() {
-                Ok(target) => check_replacement(&source, &target, to.path())?,
-                // The destination disappeared after the app decided to replace it.
-                Err(FsError::NotFound(_)) => return from.rename(&to, false),
-                Err(error) => return Err(error),
-            }
-            from.rename(&to, true)
-        })
+        self.rename(from, to, RenameMode::Replace)
+    }
+
+    fn publish_replace<'a>(
+        &'a self,
+        staged_path: &'a str,
+        to: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        self.rename(staged_path, to, RenameMode::PublishReplace)
     }
 
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {

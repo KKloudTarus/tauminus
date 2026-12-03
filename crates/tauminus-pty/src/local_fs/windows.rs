@@ -12,7 +12,7 @@ use std::ptr;
 
 use tauminus_app::ports::{FsError, FsStat, RemoteEntry};
 
-use super::{map_io, meta_to_stat, read_listing, relative_path};
+use super::{RenameMode, map_io, meta_to_stat, read_listing, relative_path};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -352,17 +352,18 @@ impl Located<'_> {
             .map(drop)
     }
 
-    pub(super) fn rename(&self, to: &Self, replace: bool) -> Result<(), FsError> {
+    pub(super) fn rename(&self, to: &Self, mode: RenameMode) -> Result<(), FsError> {
         let leaf = to.leaf.as_deref().ok_or(FsError::EscapesRoot)?;
         // The relative destination keeps the rename anchored to the directory
         // handle. MoveFileExW would resolve the destination again by name.
-        let access = if replace {
+        let publishing = matches!(mode, RenameMode::PublishReplace);
+        let access = if publishing {
             DELETE | READ_CONTROL | WRITE_DAC
         } else {
             DELETE
         };
         let source = self.open(access, FILE_OPEN, 0, FILE_SHARE_ALL)?;
-        if replace {
+        if publishing {
             preserve_target_dacl(to, &source)?;
         }
         let name = wide_name(leaf, &to.path)?;
@@ -371,7 +372,7 @@ impl Located<'_> {
         let len = (name_offset + name_length).max(size_of::<FileRenameInfo>());
         let mut storage = vec![0_usize; len.div_ceil(size_of::<usize>())];
         let info = FileRenameInfo {
-            replace: u32::from(replace),
+            replace: u32::from(!matches!(mode, RenameMode::NoReplace)),
             root_directory: to.parent.as_raw_handle(),
             name_length: u32::try_from(name_length)
                 .map_err(|error| FsError::Io(error.to_string()))?,
@@ -1006,6 +1007,45 @@ mod tests {
     }
 
     #[test]
+    fn failed_ordinary_replace_keeps_source_dacl_protected() {
+        let base =
+            std::env::temp_dir().join(format!("tauminus-win-rename-acl-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let root = Root::open(base.clone()).unwrap();
+        let dir = normal_path(&root.canonical);
+        let source = root.locate(&dir.join("source.txt")).unwrap();
+        let target = root.locate(&dir.join("target.txt")).unwrap();
+
+        drop(source.create(true).unwrap());
+        drop(target.create(false).unwrap());
+        let locked_target = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(target.path())
+            .unwrap();
+        let open_source = || {
+            source
+                .open(
+                    READ_CONTROL,
+                    FILE_OPEN,
+                    FILE_NON_DIRECTORY_FILE,
+                    FILE_SHARE_ALL,
+                )
+                .unwrap()
+        };
+        assert!(!is_dacl_protected(&locked_target));
+        assert!(is_dacl_protected(&open_source()));
+        assert!(source.rename(&target, RenameMode::Replace).is_err());
+        assert!(is_dacl_protected(&open_source()));
+
+        drop(locked_target);
+        drop(target);
+        drop(source);
+        drop(root);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn staged_create_is_protected_and_replace_preserves_target_dacl() {
         let base = std::env::temp_dir().join(format!("tauminus-win-acl-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -1046,7 +1086,9 @@ mod tests {
         drop(f);
         // Even if the source starts unprotected, replacing a protected target
         // preserves the target's protected DACL.
-        next_stage.rename(&target, true).unwrap();
+        next_stage
+            .rename(&target, RenameMode::PublishReplace)
+            .unwrap();
         let replaced_ro = target
             .open(
                 READ_CONTROL,

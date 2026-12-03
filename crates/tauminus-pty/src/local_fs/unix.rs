@@ -15,7 +15,7 @@ use nix::sys::stat::{FileStat, Mode, SFlag, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use tauminus_app::ports::{EntryKind, FsError, FsStat, RemoteEntry};
 
-use super::{map_io, read_listing, relative_path};
+use super::{RenameMode, map_io, read_listing, relative_path};
 
 #[derive(Debug)]
 pub(super) struct Root {
@@ -227,10 +227,10 @@ impl Located {
         .map_err(|error| map_errno(error, &self.path))
     }
 
-    pub(super) fn rename(&self, to: &Self, replace: bool) -> Result<(), FsError> {
+    pub(super) fn rename(&self, to: &Self, mode: RenameMode) -> Result<(), FsError> {
         let from_fd = self.parent.as_raw_fd();
         let to_fd = to.parent.as_raw_fd();
-        if replace {
+        if !matches!(mode, RenameMode::NoReplace) {
             return fcntl::renameat(
                 Some(from_fd),
                 self.leaf.as_os_str(),

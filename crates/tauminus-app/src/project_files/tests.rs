@@ -14,7 +14,8 @@ use crate::ports::{
     ProjectReadHandle, RemoteEntry,
 };
 use crate::project_files::{
-    MetadataReason, ProjectFiles, ProjectFilesError, ProjectScope, ReadOutcome, WriteOptions,
+    CreateKind, FsEntry, MetadataReason, ProjectFiles, ProjectFilesError, ProjectScope,
+    ReadOutcome, WriteOptions,
 };
 
 struct TestCodec;
@@ -54,8 +55,25 @@ struct FakeFsState {
     fail_rename: bool,
     /// If true, the next non-staged `rename_no_replace` returns `CrossDevice`.
     cross_device_rename: bool,
+    connection: FakeConnection,
     /// Recorded sequence of staged writes and renames.
     ops: Vec<String>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum FakeConnection {
+    #[default]
+    Connected,
+    DisconnectAfterMutation,
+    Disconnected,
+}
+
+impl FakeConnection {
+    fn finish_mutation(&mut self) {
+        if *self == Self::DisconnectAfterMutation {
+            *self = Self::Disconnected;
+        }
+    }
 }
 
 struct FakeFs {
@@ -116,6 +134,9 @@ impl ProjectFs for FakeFs {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let guard = state.lock().unwrap();
+            if guard.connection == FakeConnection::Disconnected {
+                return Err(FsError::Disconnected("simulated connection loss".into()));
+            }
             let resolved = guard.symlinks.get(path).map_or(path, String::as_str);
             let (kind, data, mode) = guard
                 .entries
@@ -138,6 +159,9 @@ impl ProjectFs for FakeFs {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let guard = state.lock().unwrap();
+            if guard.connection == FakeConnection::Disconnected {
+                return Err(FsError::Disconnected("simulated connection loss".into()));
+            }
             if guard.symlinks.contains_key(path) {
                 return Ok(FsStat {
                     entry: Self::entry_for(path, EntryKind::Link, 0, Some(0o777)),
@@ -291,6 +315,7 @@ impl ProjectFs for FakeFs {
                 .ok_or_else(|| FsError::NotFound(from.to_owned()))?;
             guard.entries.insert(to.to_owned(), item);
             guard.ops.push(format!("rename_no_replace:{from}->{to}"));
+            guard.connection.finish_mutation();
             Ok(())
         })
     }
@@ -322,6 +347,7 @@ impl ProjectFs for FakeFs {
                 .ok_or_else(|| FsError::NotFound(from.to_owned()))?;
             guard.entries.insert(to.to_owned(), item);
             guard.ops.push(format!("rename_replace:{from}->{to}"));
+            guard.connection.finish_mutation();
             Ok(())
         })
     }
@@ -336,6 +362,7 @@ impl ProjectFs for FakeFs {
             guard
                 .entries
                 .insert(path.to_owned(), (EntryKind::Dir, Vec::new(), Some(0o755)));
+            guard.connection.finish_mutation();
             Ok(())
         })
     }
@@ -350,6 +377,7 @@ impl ProjectFs for FakeFs {
             guard
                 .entries
                 .insert(path.to_owned(), (EntryKind::File, Vec::new(), Some(0o644)));
+            guard.connection.finish_mutation();
             Ok(())
         })
     }
@@ -395,6 +423,135 @@ fn scope() -> ProjectScope {
         host: HostRef::Local,
         root: HostPath::parse(OsFamily::Posix, "/srv/project").unwrap(),
     }
+}
+
+#[tokio::test]
+async fn age_identity_with_comment_header_is_metadata_only_for_both_reads() {
+    let (fs, state) = FakeFs::new();
+    {
+        let mut s = state.lock().unwrap();
+        s.entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        s.entries.insert(
+            "/srv/project/identity.txt".into(),
+            (
+                EntryKind::File,
+                b"# created: 2026-12-01T12:00:00Z\n# public key: age1example\nAGE-SECRET-KEY-1EXAMPLE\n"
+                    .to_vec(),
+                Some(0o600),
+            ),
+        );
+    }
+    let pf = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+    assert!(matches!(
+        pf.read(&scope(), "identity.txt", None).await.unwrap(),
+        ReadOutcome::MetadataOnly {
+            reason: MetadataReason::PrivateKey,
+            ..
+        }
+    ));
+    assert!(matches!(
+        pf.read_range(&scope(), "identity.txt", 0, 64).await,
+        Err(ProjectFilesError::PrivateKey)
+    ));
+}
+
+fn disconnecting_project_files() -> (ProjectFiles, Arc<Mutex<FakeFsState>>) {
+    let (fs, state) = FakeFs::new();
+    {
+        let mut s = state.lock().unwrap();
+        s.entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        s.entries.insert(
+            "/srv/project/source.txt".into(),
+            (EntryKind::File, b"source".to_vec(), Some(0o640)),
+        );
+        s.entries.insert(
+            "/srv/project/target.txt".into(),
+            (EntryKind::File, b"target bytes".to_vec(), Some(0o644)),
+        );
+        s.connection = FakeConnection::DisconnectAfterMutation;
+    }
+    (
+        ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec)),
+        state,
+    )
+}
+
+#[tokio::test]
+async fn create_returns_known_metadata_after_post_mutation_disconnect() {
+    for (kind, entry_kind) in [
+        (CreateKind::File, EntryKind::File),
+        (CreateKind::Dir, EntryKind::Dir),
+    ] {
+        let (pf, state) = disconnecting_project_files();
+        let entry = pf.create(&scope(), "new", kind).await.unwrap();
+        assert_eq!(
+            entry,
+            FsEntry::from_remote(RemoteEntry {
+                name: "new".into(),
+                kind: entry_kind,
+                size: 0,
+                modified: None,
+                mode: None,
+                uid: None,
+                gid: None,
+                owner: None,
+                group: None,
+            })
+        );
+        assert_eq!(
+            state.lock().unwrap().entries["/srv/project/new"].0,
+            entry_kind
+        );
+    }
+}
+
+#[tokio::test]
+async fn rename_returns_source_metadata_after_post_mutation_disconnect() {
+    let (pf, state) = disconnecting_project_files();
+    let entry = pf
+        .rename(&scope(), "source.txt", "target.txt", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        entry,
+        FsEntry::from_remote(FakeFs::entry_for(
+            "target.txt",
+            EntryKind::File,
+            6,
+            Some(0o640)
+        ))
+    );
+    let s = state.lock().unwrap();
+    assert!(!s.entries.contains_key("/srv/project/source.txt"));
+    assert_eq!(s.entries["/srv/project/target.txt"].1, b"source");
+}
+
+#[tokio::test]
+async fn copy_returns_staged_metadata_after_post_mutation_disconnect() {
+    let (pf, state) = disconnecting_project_files();
+    state
+        .lock()
+        .unwrap()
+        .reported_size
+        .insert("/srv/project/source.txt".into(), 10);
+    let entry = pf
+        .copy(&scope(), "source.txt", "target.txt", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        entry,
+        FsEntry::from_remote(FakeFs::entry_for(
+            "target.txt",
+            EntryKind::File,
+            6,
+            Some(0o644)
+        ))
+    );
+    let s = state.lock().unwrap();
+    assert_eq!(s.entries["/srv/project/source.txt"].1, b"source");
+    assert_eq!(s.entries["/srv/project/target.txt"].1, b"source");
 }
 
 #[tokio::test]
