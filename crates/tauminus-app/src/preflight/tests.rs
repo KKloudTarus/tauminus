@@ -1268,46 +1268,67 @@ async fn an_oversized_producer_fails_its_group_whatever_its_exit_status() {
 /// a fallback.
 #[cfg(unix)]
 #[tokio::test]
-async fn an_oversized_account_entry_fails_the_group_and_keeps_the_last_facts() {
+async fn an_oversized_account_entry_fails_the_group_whatever_the_exit_and_keeps_the_last_facts() {
     let clean = std::env::temp_dir().join(format!("tauminus-getent-ok-{}", std::process::id()));
-    let flood = std::env::temp_dir().join(format!("tauminus-getent-{}", std::process::id()));
     stub_shells(&clean, &[]);
-    stub_shells(
-        &flood,
-        &[(
-            "getent",
-            "#!/bin/sh\nhead -c 1100000 /dev/zero | tr '\\0' x\nexit 0\n",
-        )],
-    );
+    for exit in [0, 3] {
+        let flood =
+            std::env::temp_dir().join(format!("tauminus-getent-{}-{exit}", std::process::id()));
+        stub_shells(
+            &flood,
+            &[(
+                "getent",
+                &format!("#!/bin/sh\nhead -c 1100000 /dev/zero | tr '\\0' x\nexit {exit}\n"),
+            )],
+        );
+        let exec = Arc::new(ScriptExec {
+            path: Mutex::new(format!("{}:/usr/bin:/bin", clean.display())),
+        });
+        let preflight = Preflight::new(
+            exec.clone(),
+            Arc::new(Memory::default()),
+            Arc::new(Bind::default()),
+        );
+        let before = preflight
+            .preflight_run(&HostRef::Local, OsFamily::Posix, 10)
+            .await
+            .unwrap();
+        assert_eq!(before.probe("shells").unwrap().status, CheckStatus::Found);
+        *exec.path.lock().unwrap() = format!("{}:/usr/bin:/bin", flood.display());
+        let after = preflight
+            .preflight_run(&HostRef::Local, OsFamily::Posix, 20)
+            .await
+            .unwrap();
+        let shells = after.probe("shells").unwrap();
+        assert_eq!(shells.status, CheckStatus::Failed, "exit {exit}");
+        assert_eq!(
+            shells.reason.as_deref(),
+            Some("probe output exceeded 1 MiB"),
+            "exit {exit}"
+        );
+        assert_eq!(
+            shells.data,
+            before.probe("shells").unwrap().data,
+            "exit {exit}"
+        );
+        assert_eq!(shells.observed_ms, Some(10), "exit {exit}");
+        assert_eq!(shells.checked_ms, 20, "exit {exit}");
+        std::fs::remove_dir_all(&flood).unwrap();
+    }
+    // A getent that fails without a flood only means there is no entry: not a failure.
+    let quiet = std::env::temp_dir().join(format!("tauminus-getent-quiet-{}", std::process::id()));
+    stub_shells(&quiet, &[("getent", "#!/bin/sh\nexit 2\n")]);
     let exec = Arc::new(ScriptExec {
-        path: Mutex::new(format!("{}:/usr/bin:/bin", clean.display())),
+        path: Mutex::new(format!("{}:/usr/bin:/bin", quiet.display())),
     });
-    let preflight = Preflight::new(
-        exec.clone(),
-        Arc::new(Memory::default()),
-        Arc::new(Bind::default()),
-    );
-    let before = preflight
-        .preflight_run(&HostRef::Local, OsFamily::Posix, 10)
+    let preflight = Preflight::new(exec, Arc::new(Memory::default()), Arc::new(Bind::default()));
+    let result = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
         .await
         .unwrap();
-    assert_eq!(before.probe("shells").unwrap().status, CheckStatus::Found);
-    *exec.path.lock().unwrap() = format!("{}:/usr/bin:/bin", flood.display());
-    let after = preflight
-        .preflight_run(&HostRef::Local, OsFamily::Posix, 20)
-        .await
-        .unwrap();
-    let shells = after.probe("shells").unwrap();
-    assert_eq!(shells.status, CheckStatus::Failed);
-    assert_eq!(
-        shells.reason.as_deref(),
-        Some("probe output exceeded 1 MiB")
-    );
-    assert_eq!(shells.data, before.probe("shells").unwrap().data);
-    assert_eq!(shells.observed_ms, Some(10));
-    assert_eq!(shells.checked_ms, 20);
+    assert_eq!(result.probe("shells").unwrap().status, CheckStatus::Found);
+    std::fs::remove_dir_all(&quiet).unwrap();
     std::fs::remove_dir_all(&clean).unwrap();
-    std::fs::remove_dir_all(&flood).unwrap();
 }
 
 const NON_INTERACTIVE_REPORT: &str = "found\tbash\t/bin/bash\tbash 5\tunknown\tyes\nfound\tfalse\t/bin/false\t\tunknown\tno\nfound\tnologin\t/usr/sbin/nologin\t\tunknown\tno\nfound\tgit-shell\t/usr/bin/git-shell\t\tunknown\tno\n";

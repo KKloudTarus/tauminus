@@ -102,20 +102,21 @@ fn shells_body() -> Cow<'static, str> {
         .copied()
         .collect();
     let template = r#"login=${SHELL:-}; account=
-# Read the account database when available; SHELL is only a fallback. The entry is not
-# truncated: it is printed as an account record, so HostExec counts every byte and an
-# entry over the cap fails the group instead of silently changing the login shell. The
-# pattern removal that finds the login shell runs only on an ordinary entry: it is
-# quadratic in some shells, and an oversized entry fails the group anyway.
+# The account database entry reaches the output twice. Once as an account record through
+# the counted stream, with its exit status after it: an entry over the cap fails the group
+# whatever the status, and a nonzero status without overflow only means there is no entry.
+# Once, bounded to 4097 bytes by dd before it exists in memory, to find the login shell
+# to look up. dd reads the pipe byte by byte, so an oversized entry is never held whole.
+printf 'account\t'
 if command -v getent >/dev/null 2>&1; then
-  account=$(getent passwd "$(id -u)") || account=
+  (set +e; getent passwd "$(id -u)" 2>&1 </dev/null; s=$?; printf '\037%s\037' "$s") | tr '\t\r\n' '   '
+  account=$(getent passwd "$(id -u)" 2>/dev/null </dev/null | dd bs=1 count=4097 2>/dev/null)
   if [ -n "$account" ] && [ ${#account} -le 4096 ]; then login=${account##*:}; fi
 elif command -v dscl >/dev/null 2>&1; then
-  account=$(dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null) || account=
+  (set +e; dscl . -read "/Users/$(id -un)" UserShell 2>&1 </dev/null; s=$?; printf '\037%s\037' "$s") | tr '\t\r\n' '   '
+  account=$(dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null </dev/null | dd bs=1 count=4097 2>/dev/null)
   if [ -n "$account" ] && [ ${#account} -le 4096 ]; then login=${account#UserShell: }; fi
 fi
-printf 'account\t'
-printf '%s' "${account:-}" | tr '\t\r\n' '   '
 printf '\n'
 seen='|'
 shell() {
