@@ -2008,3 +2008,132 @@ fn a_project_finds_a_live_connection_without_the_vault() {
         );
     });
 }
+
+fn call_fs_write_raw(app: &App<tauri::test::MockRuntime>, meta: &Value, body: Vec<u8>) -> Value {
+    let webview = tauri::Manager::get_webview_window(app, "main").unwrap();
+    let mut headers = tauri::http::HeaderMap::new();
+    headers.insert(
+        crate::fs::FS_WRITE_META_HEADER,
+        tauri::http::HeaderValue::from_str(&meta.to_string()).unwrap(),
+    );
+    get_ipc_response(
+        &webview,
+        InvokeRequest {
+            cmd: "fs_write".into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
+            body: InvokeBody::Raw(body),
+            headers,
+            invoke_key: INVOKE_KEY.to_string(),
+        },
+    )
+    .unwrap()
+    .deserialize()
+    .unwrap()
+}
+
+#[test]
+fn fs_commands_list_read_write_and_confine_paths_over_raw_ipc() {
+    let (app, dir) = app("fs-commands");
+    let project_root = dir.0.join("project");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let added = call(
+        &app,
+        "project_add",
+        json!({
+            "input": {
+                "host": null,
+                "path": project_root.to_string_lossy(),
+                "name": "demo",
+                "origin": "manual"
+            }
+        }),
+    )
+    .unwrap();
+    let project_id = added["added"]["id"].as_str().unwrap().to_owned();
+
+    let created_dir = call(
+        &app,
+        "fs_create",
+        json!({ "projectId": project_id, "path": "docs", "kind": "dir" }),
+    )
+    .unwrap();
+    assert_eq!(created_dir["kind"], "dir");
+
+    call(
+        &app,
+        "fs_create",
+        json!({ "projectId": project_id, "path": "hello.txt", "kind": "file" }),
+    )
+    .unwrap();
+
+    // Write raw UTF-8 bytes via InvokeBody::Raw (never JSON).
+    let write_res = call_fs_write_raw(
+        &app,
+        &json!({
+            "projectId": project_id,
+            "path": "hello.txt",
+            "encoding": "UTF-8",
+            "bom": false,
+            "lineEnding": "crlf",
+            "replace": true
+        }),
+        b"first\nsecond".to_vec(),
+    );
+    assert_eq!(write_res["bytesWritten"], json!(13.0));
+
+    // Reject JSON body on fs_write.
+    let json_write_err = call(&app, "fs_write", json!({ "data": "bad" })).unwrap_err();
+    assert_eq!(json_write_err["code"], "invalid_argument");
+
+    // List root: folders sort before files, no staged file left behind.
+    let listed = call(
+        &app,
+        "fs_list",
+        json!({ "projectId": project_id, "path": "" }),
+    )
+    .unwrap();
+    let entries = listed["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["name"], "docs");
+    assert_eq!(entries[0]["kind"], "dir");
+    assert_eq!(entries[1]["name"], "hello.txt");
+    assert_eq!(entries[1]["kind"], "file");
+
+    call(
+        &app,
+        "fs_copy",
+        json!({ "projectId": project_id, "from": "hello.txt", "to": "docs/copy.txt", "replace": false }),
+    )
+    .unwrap();
+    let stat = call(
+        &app,
+        "fs_stat",
+        json!({ "projectId": project_id, "path": "docs/copy.txt" }),
+    )
+    .unwrap();
+    assert_eq!(stat["size"], json!(13.0));
+
+    call(
+        &app,
+        "fs_rename",
+        json!({ "projectId": project_id, "from": "docs/copy.txt", "to": "docs/moved.txt", "replace": false }),
+    )
+    .unwrap();
+
+    // Path escape is rejected.
+    let escape = call(
+        &app,
+        "fs_stat",
+        json!({ "projectId": project_id, "path": "../home/.ssh/config" }),
+    )
+    .unwrap_err();
+    assert_eq!(escape["code"], "invalid_argument");
+}

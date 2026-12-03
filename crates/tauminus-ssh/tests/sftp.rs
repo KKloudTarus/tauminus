@@ -18,7 +18,8 @@ use tauminus_app::ports::{
     Download, EntryKind, SftpError, SftpPort, SshConnection, SshConnector, TransferJob,
     TransferProgress, Upload,
 };
-use tauminus_domain::Route;
+use tauminus_app::project_files::contract::run_project_fs_contract;
+use tauminus_domain::{HostPath, Route};
 use tauminus_ssh::{AgentSource, HostKeyStore, RusshConnector};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
@@ -30,7 +31,7 @@ struct Setup {
     scratch: Scratch,
     connector: RusshConnector,
     target: tauminus_domain::SshTarget,
-    _connection: Arc<dyn SshConnection>,
+    connection: Arc<dyn SshConnection>,
     sftp: Arc<dyn SftpPort>,
 }
 
@@ -107,9 +108,22 @@ async fn setup_with(subsystem: &str) -> Option<Setup> {
         scratch,
         connector,
         target,
-        _connection: connection,
+        connection,
         sftp,
     })
+}
+
+#[tokio::test]
+async fn project_fs_contract_against_openssh() {
+    let Some(setup) = setup().await else { return };
+    let fs = setup.connection.open_project_fs().await.unwrap();
+    let root = setup.scratch.path("project");
+    let outside = setup.scratch.path("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(&outside, b"outside the project").unwrap();
+    std::os::unix::fs::symlink(outside, root.join("outside-link")).unwrap();
+    let root = HostPath::parse(fs.family(), root.to_str().unwrap()).unwrap();
+    run_project_fs_contract(fs, root, Some("outside-link")).await;
 }
 
 /// Writes `size` bytes no two MiB of which are alike, so a block copied to

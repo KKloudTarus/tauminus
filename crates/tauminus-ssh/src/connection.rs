@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak};
 use russh::Disconnect;
 use russh::client::Handle;
 use tauminus_app::ports::{
-    BoxFuture, ConnectError, ControlChannel, ForwardHandle, SftpPort, SshConnection,
+    BoxFuture, ConnectError, ControlChannel, ForwardHandle, ProjectFs, SftpPort, SshConnection,
     TerminalStream, TunnelError,
 };
 use tauminus_domain::{Encoding, Forward, HostPath, SessionOptions, TerminalSize};
@@ -220,6 +220,13 @@ impl SshConnection for Connection {
         Box::pin(async move {
             let sftp = crate::sftp::open(self.lease()).await?;
             Ok(Arc::new(sftp) as Arc<dyn SftpPort>)
+        })
+    }
+
+    fn open_project_fs(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, ConnectError>> {
+        Box::pin(async move {
+            let sftp = crate::sftp::open(self.lease()).await?;
+            Ok(Arc::new(crate::SftpProjectFs::new(sftp)) as Arc<dyn ProjectFs>)
         })
     }
 

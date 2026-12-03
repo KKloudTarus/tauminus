@@ -5,6 +5,7 @@
 // anywhere else, so every IPC call goes through a typed port here.
 import type { TextClipboard } from "./clipboard.ts";
 import type { FilesClient } from "./files.ts";
+import type { ProjectFilesClient } from "./project-files.ts";
 import type { FakeRules, ForwardsClient } from "./forwards.ts";
 import type { PreviewClient } from "./preview.ts";
 import type { FakeRule } from "./fake-preview.ts";
@@ -62,6 +63,22 @@ export {
   toSpec as settingToSpec,
 } from "./settings.ts";
 export type { UpdatesClient, UpdateView } from "./updates.ts";
+export {
+  type CreateKindSpec,
+  type FsEntryView,
+  type FsListingView,
+  type FsRangeResult,
+  type FsRangeView,
+  type FsReadResult,
+  type FsReadView,
+  type FsWriteOptions,
+  type FsWriteView,
+  type LineEndingSpec,
+  type MetadataReasonSpec,
+  type ProjectFilesClient,
+  type SizeClassSpec,
+  tauriProjectFiles,
+} from "./project-files.ts";
 export {
   type ChangeSpec,
   type DroppedFiles,
@@ -408,6 +425,15 @@ export async function filesClient(): Promise<FilesClient> {
     return (await import("./fake-files.ts")).fakeFiles();
   }
   return (await import("./files.ts")).tauriFiles;
+}
+
+/** Project-scoped files (local FS and SFTP); the `e2e` build uses an in-memory fake. */
+export async function projectFilesClient(): Promise<ProjectFilesClient> {
+  if (import.meta.env.MODE === "e2e") {
+    const { FakeProjectFilesClient } = await import("./fake-project-files.ts");
+    return new FakeProjectFilesClient();
+  }
+  return (await import("./project-files.ts")).tauriProjectFiles;
 }
 
 /**

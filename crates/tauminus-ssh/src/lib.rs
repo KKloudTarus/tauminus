@@ -15,6 +15,7 @@ mod bridge;
 mod config;
 mod connection;
 mod forward;
+mod host_fs;
 mod host_keys;
 pub mod known_hosts;
 mod pipe;
@@ -50,9 +51,11 @@ use tokio::sync::{Notify, watch};
 
 pub use auth::AgentSource;
 pub use config::OpenSshConfig;
+pub use host_fs::SshHostFs;
 pub use host_keys::HostKeyStore;
 pub use ports::OsPorts;
 pub use preview::start_local_preview;
+pub use sftp::SftpProjectFs;
 
 use crate::connection::{Alarm, Connection};
 use crate::known_hosts::KnownHosts;

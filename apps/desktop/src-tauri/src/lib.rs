@@ -11,6 +11,7 @@ mod drops;
 mod files;
 mod fill;
 mod forwards;
+mod fs;
 mod history;
 mod hosts;
 mod import;
@@ -43,8 +44,8 @@ use tauminus_app::{
     HostBook, LocalShells, SessionConfig, SessionManager, SnippetBook, SshSessions, TriggerBook,
 };
 use tauminus_domain::{HostPath, OsFamily};
-use tauminus_pty::{LocalHost, NativePtyLauncher, NativeShellFinder};
-use tauminus_ssh::{AgentSource, HostKeyStore, OpenSshConfig, RusshConnector};
+use tauminus_pty::{LocalHost, LocalProjectFs, NativePtyLauncher, NativeShellFinder};
+use tauminus_ssh::{AgentSource, HostKeyStore, OpenSshConfig, RusshConnector, SshHostFs};
 use tauminus_store::vault::VaultFile;
 use tauminus_store::{
     FileHistoryBackend, FileVaultBackend, JsonHostStore, JsonProjectStore, JsonSnippetStore,
@@ -213,6 +214,14 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         settings::settings_reset_group,
         settings::settings_import_legacy,
         settings::settings_settled,
+        fs::fs_list,
+        fs::fs_stat,
+        fs::fs_read,
+        fs::fs_read_range,
+        fs::fs_write,
+        fs::fs_create,
+        fs::fs_rename,
+        fs::fs_copy,
     ])
 }
 
@@ -384,6 +393,28 @@ fn manage_layouts<R: tauri::Runtime>(app: &tauri::App<R>) {
 /// The projects, in `projects.json`. They need the saved hosts to tell a
 /// project whose host is gone, so a damaged `hosts.json` leaves them
 /// unavailable too. A damaged `projects.json` is kept as it is.
+struct LocalOnlyHostFs(Arc<dyn tauminus_app::ports::ProjectFs>);
+
+impl tauminus_app::ports::HostFs for LocalOnlyHostFs {
+    fn open<'a>(
+        &'a self,
+        host: &'a tauminus_domain::HostRef,
+    ) -> tauminus_app::ports::BoxFuture<
+        'a,
+        Result<Arc<dyn tauminus_app::ports::ProjectFs>, tauminus_app::ports::FsError>,
+    > {
+        let local = Arc::clone(&self.0);
+        Box::pin(async move {
+            match host {
+                tauminus_domain::HostRef::Local => Ok(local),
+                tauminus_domain::HostRef::Saved(id) => {
+                    Err(tauminus_app::ports::FsError::Disconnected(id.to_string()))
+                }
+            }
+        })
+    }
+}
+
 fn manage_projects<R: tauri::Runtime>(
     app: &tauri::App<R>,
     config_dir: &std::path::Path,
@@ -396,6 +427,10 @@ fn manage_projects<R: tauri::Runtime>(
         hosts::Hosts::Unavailable(reason) => {
             app.manage(projects::ProjectsState::Unavailable(format!(
                 "the saved hosts could not be read: {reason}"
+            )));
+            app.manage(Arc::new(tauminus_app::ProjectFiles::new(
+                Arc::new(LocalOnlyHostFs(Arc::new(LocalProjectFs::new()))),
+                Arc::new(fs::CharsetFileCodec),
             )));
             return;
         }
@@ -422,6 +457,15 @@ fn manage_projects<R: tauri::Runtime>(
         },
         gate: app.state::<sync::Gate>().inner().clone(),
     });
+    let host_fs = Arc::new(SshHostFs::new(
+        Arc::new(LocalProjectFs::new()),
+        Arc::clone(&logins) as Arc<dyn tauminus_app::LoginSource>,
+        Arc::clone(&connections),
+    ));
+    app.manage(Arc::new(tauminus_app::ProjectFiles::new(
+        host_fs,
+        Arc::new(fs::CharsetFileCodec),
+    )));
     let access = Arc::new(tauminus_app::Routed {
         local: Arc::new(LocalHost::new()),
         saved: Arc::new(tauminus_app::SshHosts::new(logins, connections)),

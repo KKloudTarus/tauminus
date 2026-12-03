@@ -38,6 +38,10 @@ fn entry(kind: EntryKind) -> RemoteEntry {
         size: 0,
         modified: None,
         mode: None,
+        uid: None,
+        gid: None,
+        owner: None,
+        group: None,
     }
 }
 

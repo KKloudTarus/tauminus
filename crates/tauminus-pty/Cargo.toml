@@ -23,6 +23,7 @@ tracing.workspace = true
 nix = { version = "0.28", default-features = false, features = ["fs", "signal"] }
 
 [dev-dependencies]
+tauminus-app = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
 
 [lints]

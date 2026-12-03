@@ -541,6 +541,15 @@ pub trait SshConnection: Send + Sync + 'static {
     /// Starts the SFTP subsystem on a channel of its own.
     fn open_sftp(&self) -> BoxFuture<'_, Result<Arc<dyn SftpPort>, ConnectError>>;
 
+    /// Starts an SFTP session for project file browsing and editing (ADR 0010, ADR 0041).
+    fn open_project_fs(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, ConnectError>> {
+        Box::pin(async {
+            Err(ConnectError::Protocol(
+                "project files are not supported on this connection".into(),
+            ))
+        })
+    }
+
     /// False once the session has ended.
     fn is_open(&self) -> bool;
 
@@ -1022,20 +1031,23 @@ pub trait SshConfigSource: Send + Sync + 'static {
     }
 }
 
-/// What a directory entry on the server is.
+/// What a directory entry on a host is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     File,
     Dir,
     Link,
     Other,
+    /// The entry exists in a listing but its metadata could not be read due
+    /// to missing permissions (ADR 0041, spec 11-R2).
+    NoAccess,
 }
 
-/// One entry of a remote directory, as the server describes it.
+/// One entry of a directory, as the host describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEntry {
-    /// As the server sent it: check it with `tauminus_domain::local_name`
-    /// before it names anything on this machine.
+    /// As the host sent it: check it with `tauminus_domain::local_name`
+    /// before it names anything on this machine, and sanitize before display.
     pub name: String,
     pub kind: EntryKind,
     pub size: u64,
@@ -1043,6 +1055,14 @@ pub struct RemoteEntry {
     pub modified: Option<u64>,
     /// Permission bits, as `chmod` takes them.
     pub mode: Option<u32>,
+    /// Numeric owner user id when the host provides it (ADR 0041).
+    pub uid: Option<u32>,
+    /// Numeric owner group id when the host provides it (ADR 0041).
+    pub gid: Option<u32>,
+    /// Owner user name when the host's listing provides it.
+    pub owner: Option<String>,
+    /// Owner group name when the host's listing provides it.
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -1477,4 +1497,149 @@ pub trait HostFolders: Send + Sync + 'static {
         host: &'a HostRef,
         path: &'a tauminus_domain::HostPath,
     ) -> BoxFuture<'a, Result<(), FolderProblem>>;
+}
+
+/// Metadata for a single path, returned by [`ProjectFs::stat`] and [`ProjectFs::lstat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsStat {
+    pub entry: RemoteEntry,
+    /// Hard-link count when reported by the OS (Unix local FS); a target with
+    /// more than one hard link returns [`FsError::CannotReplace`] on replace.
+    pub hard_links: Option<u64>,
+}
+
+/// Distinct errors returned by [`ProjectFs`] and [`HostFs`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum FsError {
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    #[error("already exists: {0}")]
+    AlreadyExists(String),
+    #[error("not a directory: {0}")]
+    NotADirectory(String),
+    #[error("not a regular file: {0}")]
+    NotAFile(String),
+    /// The transport or filesystem cannot replace the destination atomically
+    /// without removing it first or changing ownership / detaching hard links.
+    #[error("cannot replace {path}: {reason}")]
+    CannotReplace { path: String, reason: String },
+    #[error("the directory has more than {0} entries")]
+    TooManyEntries(usize),
+    #[error("the host is not connected: {0}")]
+    Disconnected(String),
+    #[error("cross-device rename required")]
+    CrossDevice,
+    #[error("{0}")]
+    Io(String),
+}
+
+/// Unified host filesystem port implemented by the local filesystem adapter
+/// (`tauminus-pty`) and the SFTP adapter (`tauminus-ssh`).
+///
+/// One shared contract test suite runs against both implementations (ADR 0041,
+/// ADR 0010). No public delete operation exists: [`ProjectFs::remove_staged`]
+/// is used strictly for cleaning up failed staged writes/copies.
+pub trait ProjectFs: Send + Sync + 'static {
+    /// How this host spells and compares paths.
+    fn family(&self) -> tauminus_domain::OsFamily;
+    /// Resolves `path` to its canonical absolute path (`canonicalize` locally,
+    /// `realpath` on SFTP).
+    fn canonicalize<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<String, FsError>>;
+    /// Follows symbolic links.
+    fn stat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<FsStat, FsError>>;
+    /// Does not follow symbolic links.
+    fn lstat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<FsStat, FsError>>;
+    /// Lists a directory without `.` and `..`, capped at 100 000 entries and
+    /// 32 MiB of names (ADR 0010). Entries whose metadata cannot be read due
+    /// to missing permissions are returned as [`EntryKind::NoAccess`].
+    fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, FsError>>;
+    /// Reads up to `len` bytes starting at `offset`; returns fewer bytes only
+    /// at end of file.
+    fn read_range<'a>(
+        &'a self,
+        path: &'a str,
+        offset: u64,
+        len: u64,
+    ) -> BoxFuture<'a, Result<Vec<u8>, FsError>>;
+    /// Checks write permission on an existing file by opening it for write
+    /// without truncation and closing it (ADR 0041 step 2).
+    fn probe_writable<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
+    /// Creates `staged_path` with `O_CREAT | O_EXCL` and mode `0600`, writes
+    /// `data`, flushes to disk (`fsync` / `fsync@openssh.com` when supported),
+    /// applies `mode & 0o777` if provided, and returns the staged file's stat.
+    /// On failure, removes `staged_path` before returning `Err`.
+    fn write_staged<'a>(
+        &'a self,
+        staged_path: &'a str,
+        data: &'a [u8],
+        mode: Option<u32>,
+    ) -> BoxFuture<'a, Result<FsStat, FsError>>;
+    /// Streams `from` in 256 KiB chunks into `staged_to` (`EXCL`, mode 0600),
+    /// flushes, sets `mode & 0o777` if provided, and returns the staged file's
+    /// stat. On failure, removes `staged_to` before returning `Err`.
+    fn copy_to_staged<'a>(
+        &'a self,
+        from: &'a str,
+        staged_to: &'a str,
+        mode: Option<u32>,
+    ) -> BoxFuture<'a, Result<FsStat, FsError>>;
+    /// Removes a staged temporary file created by [`Self::write_staged`] or
+    /// [`Self::copy_to_staged`]. Missing file is ignored (`Ok(())`).
+    fn remove_staged<'a>(&'a self, staged_path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
+    /// Renames `from` to `to`, failing with [`FsError::AlreadyExists`] if `to`
+    /// already exists.
+    fn rename_no_replace<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>>;
+    /// Atomically renames `from` onto `to`, replacing an existing file only
+    /// when the transport supports atomic replace without deleting `to` first
+    /// (`posix-rename@openssh.com` on SFTP, `rename` locally), owner/group ids
+    /// match when reported, and a local Unix target has at most one hard link.
+    /// Otherwise returns [`FsError::CannotReplace`] with `to` untouched.
+    fn rename_replace<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>>;
+    /// Creates a single new directory, failing with [`FsError::AlreadyExists`]
+    /// if it already exists.
+    fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
+    /// Creates a single new empty regular file with `O_CREAT | O_EXCL`,
+    /// failing with [`FsError::AlreadyExists`] if it already exists.
+    fn create_empty_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
+}
+
+/// Resolves a [`HostRef`] to its [`ProjectFs`] handle (local filesystem for
+/// This computer, cached SFTP session on the shared connection for saved hosts).
+pub trait HostFs: Send + Sync + 'static {
+    fn open<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<Arc<dyn ProjectFs>, FsError>>;
+}
+
+/// Decoded editor text returned by [`FileCodec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedFileText {
+    pub text: String,
+    pub encoding: tauminus_domain::project_files::FileEncoding,
+    pub bom: bool,
+}
+
+/// Strict file encoding/decoding port backed by `tauminus-charset` so
+/// `encoding_rs` stays confined to that adapter crate (`deny.toml`).
+pub trait FileCodec: Send + Sync + 'static {
+    fn decode(
+        &self,
+        bytes: &[u8],
+        forced: Option<tauminus_domain::project_files::FileEncoding>,
+    ) -> Result<DecodedFileText, String>;
+
+    fn encode(
+        &self,
+        text: &str,
+        encoding: tauminus_domain::project_files::FileEncoding,
+        bom: bool,
+    ) -> Result<Vec<u8>, String>;
 }

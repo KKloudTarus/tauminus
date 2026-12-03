@@ -11,7 +11,10 @@
 //! and only `SSH_FX_EOF` ends a file. Every name and size the server sends
 //! is data: the rules for what may become a local file are in the domain.
 
+mod project_fs;
 mod transfer;
+
+pub use project_fs::SftpProjectFs;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -23,6 +26,7 @@ use tauminus_app::ports::{
     BoxFuture, ConnectError, Download, EntryKind, HostCopy, RemoteEntry, RemoteRead, RemoteWrite,
     SftpError, SftpPort, TransferJob, TransferProgress, Upload,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
 use crate::connection::Connection;
@@ -58,12 +62,13 @@ const POSIX_RENAME: &str = "posix-rename@openssh.com";
 pub(crate) struct Sftp {
     raw: Arc<RawSftpSession>,
     posix_rename: bool,
-    /// The read and write sizes the server allows, at most [`CHUNK`].
+    fsync: bool,
+    /// The read and write sizes the server allows, at most [`MAX_CHUNK`].
     read_len: u32,
     write_len: u32,
     /// Transfers running on this session, for [`transfer::Pace`].
     active: Arc<std::sync::atomic::AtomicUsize>,
-    _connection: Arc<Connection>,
+    _connection: Option<Arc<Connection>>,
 }
 
 impl std::fmt::Debug for Sftp {
@@ -82,33 +87,7 @@ pub(crate) async fn open(connection: Arc<Connection>) -> Result<Sftp, ConnectErr
         .request_subsystem(true, "sftp")
         .await
         .map_err(protocol)?;
-    let config = russh_sftp::client::Config {
-        request_timeout_secs: REQUEST_TIMEOUT,
-        ..russh_sftp::client::Config::default()
-    };
-    let mut raw = RawSftpSession::new_with_config(channel.into_stream(), config);
-    let version = raw.init().await.map_err(|e| sftp_protocol(&e))?;
-    let has = |name: &str, value: &str| version.extensions.get(name).is_some_and(|v| v == value);
-    let (mut read_len, mut write_len) = (CHUNK, CHUNK);
-    if has(russh_sftp::extensions::LIMITS, "1") {
-        let limits = raw.limits().await.map_err(|e| sftp_protocol(&e))?;
-        let cap = |limit: u64| u32::try_from(limit).unwrap_or(MAX_CHUNK).min(MAX_CHUNK);
-        if limits.max_read_len > 0 {
-            read_len = cap(limits.max_read_len);
-        }
-        if limits.max_write_len > 0 {
-            write_len = cap(limits.max_write_len);
-        }
-        raw.set_limits(limits.into());
-    }
-    Ok(Sftp {
-        raw: Arc::new(raw),
-        posix_rename: has(POSIX_RENAME, "1"),
-        read_len: read_len.max(MIN_CHUNK),
-        write_len: write_len.max(MIN_CHUNK),
-        active: Arc::default(),
-        _connection: connection,
-    })
+    Sftp::from_stream(channel.into_stream(), Some(connection)).await
 }
 
 fn sftp_protocol(error: &RawError) -> ConnectError {
@@ -158,7 +137,24 @@ pub(crate) fn entry(name: String, attrs: &FileAttributes) -> RemoteEntry {
         size: attrs.size.unwrap_or(0),
         modified: attrs.mtime.map(u64::from),
         mode: attrs.permissions.map(|p| p & 0o7777),
+        uid: attrs.uid,
+        gid: attrs.gid,
+        owner: attrs.user.clone(),
+        group: attrs.group.clone(),
     }
+}
+
+fn listed_entry(file: russh_sftp::protocol::File) -> RemoteEntry {
+    let mut entry = entry(file.filename, &file.attrs);
+    // The v3 attributes have numeric ids. OpenSSH puts the names in ls -l fields.
+    let mut fields = file.longname.split_ascii_whitespace().skip(2);
+    let owner = fields.next();
+    let group = fields.next();
+    if let (Some(owner), Some(group)) = (owner, group) {
+        entry.owner.get_or_insert_with(|| owner.to_owned());
+        entry.group.get_or_insert_with(|| group.to_owned());
+    }
+    entry
 }
 
 /// The last component of a remote path.
@@ -174,17 +170,70 @@ fn ssh_string(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(text.as_bytes());
 }
 
+enum ListError {
+    Raw(RawError),
+    Closed,
+    TooMany,
+    NeverEnded,
+}
+
+impl From<ListError> for SftpError {
+    fn from(error: ListError) -> Self {
+        match error {
+            ListError::Raw(error) => server_error(error),
+            ListError::Closed => Self::Closed,
+            ListError::TooMany => Self::TooMany(MAX_ENTRIES),
+            ListError::NeverEnded => Self::Server("the listing never ended".into()),
+        }
+    }
+}
+
 impl Sftp {
-    async fn list_dir(&self, dir: &str) -> Result<Vec<RemoteEntry>, SftpError> {
-        let handle = self.raw.opendir(dir).await.map_err(server_error)?.handle;
+    async fn from_stream(
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        connection: Option<Arc<Connection>>,
+    ) -> Result<Self, ConnectError> {
+        let config = russh_sftp::client::Config {
+            request_timeout_secs: REQUEST_TIMEOUT,
+            ..russh_sftp::client::Config::default()
+        };
+        let mut raw = RawSftpSession::new_with_config(stream, config);
+        let version = raw.init().await.map_err(|e| sftp_protocol(&e))?;
+        let has =
+            |name: &str, value: &str| version.extensions.get(name).is_some_and(|v| v == value);
+        let (mut read_len, mut write_len) = (CHUNK, CHUNK);
+        if has(russh_sftp::extensions::LIMITS, "1") {
+            let limits = raw.limits().await.map_err(|e| sftp_protocol(&e))?;
+            let cap = |limit: u64| u32::try_from(limit).unwrap_or(MAX_CHUNK).min(MAX_CHUNK);
+            if limits.max_read_len > 0 {
+                read_len = cap(limits.max_read_len);
+            }
+            if limits.max_write_len > 0 {
+                write_len = cap(limits.max_write_len);
+            }
+            raw.set_limits(limits.into());
+        }
+        Ok(Self {
+            raw: Arc::new(raw),
+            posix_rename: has(POSIX_RENAME, "1"),
+            fsync: has(russh_sftp::extensions::FSYNC, "1"),
+            read_len: read_len.max(MIN_CHUNK),
+            write_len: write_len.max(MIN_CHUNK),
+            active: Arc::default(),
+            _connection: connection,
+        })
+    }
+
+    async fn list_dir(&self, dir: &str) -> Result<Vec<RemoteEntry>, ListError> {
+        let handle = self.raw.opendir(dir).await.map_err(ListError::Raw)?.handle;
         let result = self.read_entries(&handle).await;
         let _ = self.raw.close(handle).await;
         result
     }
 
-    /// Keeps [`LIST_AHEAD`] READDIR requests going on `handle`, taking the
-    /// replies in order; once one says the end, the rest are drained.
-    async fn read_entries(&self, handle: &str) -> Result<Vec<RemoteEntry>, SftpError> {
+    /// Stops sending READDIR at EOF, but collects any remaining name batches:
+    /// the requests in flight may have reached the server in a different order.
+    async fn read_entries(&self, handle: &str) -> Result<Vec<RemoteEntry>, ListError> {
         let mut entries = Vec::new();
         let mut bytes = 0;
         let mut empty = 0;
@@ -204,15 +253,15 @@ impl Sftp {
             let Some(next) = ahead.pop_front() else {
                 break;
             };
-            let reply = next.await.map_err(|_| SftpError::Closed)?;
-            if ended || outcome.is_err() {
+            let reply = next.await.map_err(|_| ListError::Closed)?;
+            if outcome.is_err() {
                 continue;
             }
             match reply {
                 Ok(name) if name.files.is_empty() => {
                     empty += 1;
-                    if empty == MAX_EMPTY_BATCHES {
-                        outcome = Err(SftpError::Server("the listing never ended".into()));
+                    if !ended && empty == MAX_EMPTY_BATCHES {
+                        outcome = Err(ListError::NeverEnded);
                         ended = true;
                     }
                 }
@@ -222,7 +271,7 @@ impl Sftp {
                     // sending only skipped ones still reaches the end.
                     seen += name.files.len();
                     if seen > 2 * MAX_ENTRIES {
-                        outcome = Err(SftpError::TooMany(MAX_ENTRIES));
+                        outcome = Err(ListError::TooMany);
                         ended = true;
                         continue;
                     }
@@ -236,16 +285,17 @@ impl Sftp {
                         }
                         bytes += file.filename.len();
                         if entries.len() == MAX_ENTRIES || bytes > MAX_NAME_BYTES {
-                            outcome = Err(SftpError::TooMany(MAX_ENTRIES));
+                            outcome = Err(ListError::TooMany);
                             ended = true;
                             break;
                         }
-                        entries.push(entry(file.filename, &file.attrs));
+                        entries.push(listed_entry(file));
                     }
                 }
                 Err(error) if is_eof(&error) => ended = true,
+                Err(_) if ended => {}
                 Err(error) => {
-                    outcome = Err(server_error(error));
+                    outcome = Err(ListError::Raw(error));
                     ended = true;
                 }
             }
@@ -260,21 +310,7 @@ impl Sftp {
 
     async fn rename_over(&self, from: &str, to: &str) -> Result<(), SftpError> {
         if self.posix_rename {
-            let mut data = Vec::with_capacity(from.len() + to.len() + 8);
-            ssh_string(&mut data, from);
-            ssh_string(&mut data, to);
-            match self.raw.extended(POSIX_RENAME, data).await {
-                Ok(russh_sftp::protocol::Packet::Status(status))
-                    if status.status_code == StatusCode::Ok =>
-                {
-                    return Ok(());
-                }
-                Ok(russh_sftp::protocol::Packet::Status(status)) => {
-                    return Err(server_error(RawError::Status(status)));
-                }
-                Ok(_) => return Err(SftpError::Closed),
-                Err(error) => return Err(server_error(error)),
-            }
+            return self.posix_rename(from, to).await.map_err(server_error);
         }
         // SFTP 3's rename refuses an existing target: remove it first.
         if self.raw.lstat(to).await.is_ok() {
@@ -283,11 +319,26 @@ impl Sftp {
         self.raw.rename(from, to).await.map_err(server_error)?;
         Ok(())
     }
+
+    async fn posix_rename(&self, from: &str, to: &str) -> Result<(), RawError> {
+        use russh_sftp::protocol::Packet;
+
+        let mut data = Vec::with_capacity(from.len() + to.len() + 8);
+        ssh_string(&mut data, from);
+        ssh_string(&mut data, to);
+        match self.raw.extended(POSIX_RENAME, data).await? {
+            Packet::Status(status) if status.status_code == StatusCode::Ok => Ok(()),
+            Packet::Status(status) => Err(RawError::Status(status)),
+            _ => Err(RawError::UnexpectedBehavior(
+                "expected a rename status".into(),
+            )),
+        }
+    }
 }
 
 impl SftpPort for Sftp {
     fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, SftpError>> {
-        Box::pin(self.list_dir(dir))
+        Box::pin(async move { self.list_dir(dir).await.map_err(Into::into) })
     }
 
     fn stat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<RemoteEntry, SftpError>> {
