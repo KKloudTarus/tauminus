@@ -275,62 +275,6 @@ async fn remote_windows_is_unsupported_and_runs_no_guessed_login_shell_command()
     );
 }
 
-/// The same check runs on all three CI platforms. Compare discovered executable
-/// versions to a direct argv invocation, including paths containing spaces.
-#[cfg(windows)]
-#[tokio::test]
-async fn real_shell_probe_matches_direct_executable_versions() {
-    let family = if cfg!(windows) {
-        OsFamily::Windows
-    } else {
-        OsFamily::Posix
-    };
-    let argv = scripts::argv(family, "shells");
-    let output = tokio::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let (status, _, shells) = parse("shells", &output.stdout).unwrap();
-    assert_eq!(status, CheckStatus::Found);
-    for shell in shells {
-        assert!(
-            std::path::Path::new(&shell.path).is_file(),
-            "{}",
-            shell.path
-        );
-        let Some(version) = shell.version else {
-            continue;
-        };
-        let mut command = tokio::process::Command::new(&shell.path);
-        match shell.name.as_str() {
-            "cmd.exe" => {
-                command.args(["/d", "/c", "ver"]);
-            }
-            "powershell.exe" => {
-                command.args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "$PSVersionTable.PSVersion.ToString()",
-                ]);
-            }
-            _ => {
-                command.arg("--version");
-            }
-        }
-        let manual = command.output().await.unwrap();
-        assert!(manual.status.success());
-        let normalized = String::from_utf8_lossy(&manual.stdout).replace(['\t', '\r', '\n'], " ");
-        assert_eq!(version.trim(), normalized.trim(), "{}", shell.path);
-    }
-}
-
 /// What the test itself found: installed shell path to version, `None` when the shell
 /// has no version command. Nothing here calls the production script or parser.
 type Shells = std::collections::BTreeMap<String, Option<String>>;
@@ -398,9 +342,18 @@ async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
+    // The account shell, looked up the way the platform keeps it: getent on Linux,
+    // dscl on macOS, $SHELL only when neither exists. It may sit outside PATH and
+    // /etc/shells, and then it still counts as installed.
     let uid = sh("id -u", "").await.unwrap();
-    let account = sh("getent passwd \"$1\"", &uid).await.unwrap_or_default();
-    let account_shell = account.rsplit(':').next().unwrap_or("").to_owned();
+    let user = sh("id -un", "").await.unwrap();
+    let account_shell = if let Some(entry) = sh("getent passwd \"$1\"", &uid).await {
+        entry.rsplit(':').next().unwrap_or("").to_owned()
+    } else if let Some(entry) = sh("dscl . -read \"/Users/$1\" UserShell", &user).await {
+        entry.trim_start_matches("UserShell:").trim().to_owned()
+    } else {
+        std::env::var("SHELL").unwrap_or_default()
+    };
     let mut candidates: Vec<String> = vec![account_shell];
     candidates.extend(
         [
@@ -908,4 +861,152 @@ async fn a_failure_for_b_after_an_a_to_b_to_a_edit_leaves_a_intact() {
         .set_default_shell(&saved(), "/bin/fish", 10)
         .await
         .unwrap();
+}
+
+/// The machine the fixture test describes, as the raw inputs a person would collect:
+/// installed shell, and what its version command printed (`None` when it has none).
+/// The expected set below is derived from these and from nothing the probe printed.
+const RAW_MACHINE: [(&str, Option<&str>); 3] = [
+    ("/bin/bash", Some("GNU bash, version 5.2.21(1)-release\n")),
+    ("/bin/dash", None),
+    ("/usr/bin/fish", Some("fish, version 4.0.2\n")),
+];
+
+fn expected_from_raw() -> Shells {
+    RAW_MACHINE
+        .iter()
+        .map(|(path, raw)| {
+            let version = raw.map(|text| text.replace(['\t', '\r', '\n'], " ").trim().to_owned());
+            ((*path).to_owned(), version)
+        })
+        .collect()
+}
+
+/// What the probe printed for that machine, one record per shell.
+fn probe_text(machine: &[(&str, Option<&str>)]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for (path, raw) in machine {
+        let name = path.rsplit('/').next().unwrap();
+        let version = raw.map_or(String::new(), |out| {
+            format!("{}\u{1f}0\u{1f}", out.replace('\n', " "))
+        });
+        writeln!(text, "found\t{name}\t{path}\t{version}\tunknown\tno").unwrap();
+    }
+    text
+}
+
+fn reported(text: &str) -> Shells {
+    let (status, _, shells) = parse("shells", text.as_bytes()).unwrap();
+    assert_eq!(status, CheckStatus::Found);
+    shells
+        .into_iter()
+        .map(|s| (s.path, s.version.map(|v| v.trim().to_owned())))
+        .collect()
+}
+
+#[test]
+fn fixture_shells_match_the_raw_inputs_and_fail_when_the_probe_drops_data() {
+    let expected = expected_from_raw();
+    assert_eq!(
+        shell_differences(&expected, &reported(&probe_text(&RAW_MACHINE))),
+        Vec::<String>::new()
+    );
+    // A probe that drops every version.
+    let versionless: Vec<_> = RAW_MACHINE.iter().map(|(p, _)| (*p, None)).collect();
+    assert_eq!(
+        shell_differences(&expected, &reported(&probe_text(&versionless))).len(),
+        2
+    );
+    // A probe that omits an installed shell.
+    let missing = &RAW_MACHINE[1..];
+    assert_eq!(
+        shell_differences(&expected, &reported(&probe_text(missing))).len(),
+        1
+    );
+}
+
+/// Windows: the expected shells come from `where.exe` and each shell's own version
+/// command run here, with the exclusions of the probe (the `WindowsApps` stubs and the
+/// WSL launcher) written out again. Paths compare without case. Not run on this
+/// machine's CI lane unless it is a Windows one.
+#[cfg(windows)]
+#[tokio::test]
+async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_versions() {
+    let mut expected = Shells::new();
+    for name in [
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "bash.exe",
+        "zsh.exe",
+        "fish.exe",
+    ] {
+        let listed = tokio::process::Command::new("where.exe")
+            .arg(name)
+            .output()
+            .await
+            .unwrap();
+        let listing = String::from_utf8_lossy(&listed.stdout).into_owned();
+        let Some(path) = listing.lines().map(str::trim).find(|path| {
+            let lower = path.to_ascii_lowercase();
+            let store_stub = lower.contains("\\appdata\\local\\microsoft\\windowsapps\\");
+            let wsl_launcher = name == "bash.exe" && lower.ends_with("\\system32\\bash.exe");
+            !path.is_empty() && !store_stub && !wsl_launcher
+        }) else {
+            continue;
+        };
+        let mut command = tokio::process::Command::new(path);
+        match name {
+            "cmd.exe" => {
+                command.args(["/d", "/c", "ver"]);
+            }
+            "powershell.exe" => {
+                command.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$PSVersionTable.PSVersion.ToString()",
+                ]);
+            }
+            _ => {
+                command.arg("--version");
+            }
+        }
+        let out = command.output().await.unwrap();
+        let both = [out.stdout, out.stderr].concat();
+        let version = String::from_utf8_lossy(&both)
+            .replace(['\t', '\r', '\n'], " ")
+            .trim()
+            .to_owned();
+        expected.insert(
+            path.to_ascii_lowercase(),
+            (!version.is_empty()).then_some(version),
+        );
+    }
+    assert!(!expected.is_empty(), "this machine has no shell at all");
+    let argv = scripts::argv(OsFamily::Windows, "shells");
+    let output = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (status, _, shells) = parse("shells", &output.stdout).unwrap();
+    assert_eq!(status, CheckStatus::Found);
+    let actual: Shells = shells
+        .into_iter()
+        .map(|s| {
+            (
+                s.path.to_ascii_lowercase(),
+                s.version.map(|v| v.trim().to_owned()),
+            )
+        })
+        .collect();
+    let differences = shell_differences(&expected, &actual);
+    assert!(differences.is_empty(), "{differences:#?}");
 }
