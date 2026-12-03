@@ -17,6 +17,9 @@ use super::{
 #[cfg(test)]
 mod tests;
 
+/// Caps serial fallback `lstat` probes when a server omits permissions in `READDIR`.
+const LIST_LSTAT_LIMIT: usize = 512;
+
 /// The filesystem operations used by the project tree and editor over SFTP.
 ///
 /// ADR 0041 section 3 accepts same-user symlink swaps on SFTP v3. REALPATH
@@ -72,7 +75,10 @@ impl SftpProjectFs {
         if input == root.canonical || input == root.original {
             return self.checked_existing(path).await;
         }
-        let (parent, name) = path.rsplit_once('/').ok_or(FsError::EscapesRoot)?;
+        let (parent, name) = input
+            .as_str()
+            .rsplit_once('/')
+            .ok_or(FsError::EscapesRoot)?;
         if name.is_empty() || name == "." || name == ".." {
             return Err(FsError::EscapesRoot);
         }
@@ -312,6 +318,9 @@ impl SftpProjectFs {
         }
         match self.0.raw.lstat(to).await {
             Ok(target) => {
+                if entry(base_name(to).to_owned(), &target.attrs).kind == EntryKind::Dir {
+                    return Err(FsError::NotAFile(to.to_owned()));
+                }
                 let source = self
                     .0
                     .raw
@@ -325,14 +334,20 @@ impl SftpProjectFs {
                 {
                     return Err(cannot_replace("owner or group differs from target"));
                 }
+                self.0
+                    .posix_rename(from, to)
+                    .await
+                    .map_err(|error| fs_error(to, error))
             }
-            Err(error) if has_status(&error, StatusCode::NoSuchFile) => {}
-            Err(error) => return Err(fs_error(to, error)),
+            Err(error) if has_status(&error, StatusCode::NoSuchFile) => self
+                .0
+                .raw
+                .rename(from, to)
+                .await
+                .map(|_| ())
+                .map_err(|error| fs_error(to, error)),
+            Err(error) => Err(fs_error(to, error)),
         }
-        self.0
-            .posix_rename(from, to)
-            .await
-            .map_err(|error| fs_error(to, error))
     }
 }
 
@@ -497,12 +512,16 @@ impl ProjectFs for SftpProjectFs {
                     ListError::Raw(error) => fs_error(dir, error),
                     error => mapped_error(dir, error.into()),
                 })?;
-            // At most one lookup per entry within the READDIR bounds.
+            let mut probed = 0;
             for listed in &mut entries {
+                if probed >= LIST_LSTAT_LIMIT {
+                    break;
+                }
                 if listed.kind == EntryKind::Other
                     && listed.mode.is_none()
                     && !listed.name.contains('/')
                 {
+                    probed += 1;
                     let path = remote_join(&checked, &listed.name);
                     match self.0.raw.lstat(&path).await {
                         Ok(stat) => {

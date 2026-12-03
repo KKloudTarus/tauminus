@@ -137,7 +137,7 @@ impl Root {
         for part in canonical.components() {
             current.push(part);
             if matches!(part, Component::RootDir | Component::Normal(_)) {
-                ancestry.push(lock_directory(&current)?);
+                ancestry.push(lock_directory(&current, current == canonical)?);
             }
         }
         let directory = ancestry.pop().ok_or(FsError::EscapesRoot)?;
@@ -349,9 +349,13 @@ pub(super) fn is_reparse(metadata: &Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-fn lock_directory(path: &Path) -> Result<File, FsError> {
+fn lock_directory(path: &Path, list: bool) -> Result<File, FsError> {
+    let mut access = FILE_READ_ATTRIBUTES | FILE_TRAVERSE;
+    if list {
+        access |= FILE_LIST_DIRECTORY;
+    }
     let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_LIST_DIRECTORY)
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
@@ -369,10 +373,16 @@ fn check_directory(file: &File, path: &Path) -> Result<(), FsError> {
         return Err(FsError::NotADirectory(path.display().to_string()));
     }
     let actual = final_path(file).map_err(|error| map_io(error, path))?;
-    if actual != path {
+    if !same_windows_path(&actual, path) {
         return Err(FsError::EscapesRoot);
     }
     Ok(())
+}
+
+fn same_windows_path(left: &Path, right: &Path) -> bool {
+    left.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
 }
 
 fn wide_name(name: &OsStr, path: &Path) -> Result<Vec<u16>, FsError> {
@@ -476,6 +486,7 @@ struct DirectoryNames<'a> {
     buffer: Vec<u64>,
     offset: Option<usize>,
     restart: bool,
+    done: bool,
 }
 
 impl<'a> DirectoryNames<'a> {
@@ -486,6 +497,7 @@ impl<'a> DirectoryNames<'a> {
             buffer: vec![0; 8192],
             offset: None,
             restart: true,
+            done: false,
         }
     }
 }
@@ -496,6 +508,9 @@ impl Iterator for DirectoryNames<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         const NAME_LENGTH: usize = 60;
         const NAME: usize = 68;
+        if self.done {
+            return None;
+        }
         let capacity = self.buffer.len() * size_of::<u64>();
         if self.offset.is_none() {
             let class = if std::mem::take(&mut self.restart) {
@@ -518,6 +533,7 @@ impl Iterator for DirectoryNames<'_> {
                 )
             };
             if found == 0 {
+                self.done = true;
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
                     return None;
@@ -536,6 +552,7 @@ impl Iterator for DirectoryNames<'_> {
         let bytes =
             unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), capacity) };
         let Some(record) = bytes.get(offset..) else {
+            self.done = true;
             return Some(Err(invalid()));
         };
         let word = |at| {
@@ -547,12 +564,15 @@ impl Iterator for DirectoryNames<'_> {
         let next = word(0).and_then(|size| usize::try_from(size).ok());
         let name_len = word(NAME_LENGTH).and_then(|size| usize::try_from(size).ok());
         let (Some(next), Some(name_len)) = (next, name_len) else {
+            self.done = true;
             return Some(Err(invalid()));
         };
         let Some(name) = record.get(NAME..).and_then(|space| space.get(..name_len)) else {
+            self.done = true;
             return Some(Err(invalid()));
         };
         if name_len % 2 != 0 || (next != 0 && (next < NAME + name_len || next >= record.len())) {
+            self.done = true;
             return Some(Err(invalid()));
         }
         self.offset = (next != 0).then_some(offset + next);
@@ -592,11 +612,54 @@ fn final_path(file: &File) -> io::Result<PathBuf> {
 
 fn normal_path(path: &Path) -> PathBuf {
     let name = path.as_os_str().to_string_lossy();
-    if let Some(rest) = name.strip_prefix(r"\\\\?\\UNC\\") {
-        return PathBuf::from(format!(r"\\\\{rest}"));
+    if let Some(rest) = name.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
     }
     PathBuf::from(
-        name.strip_prefix(r"\\\\?\\")
+        name.strip_prefix(r"\\?\")
             .map_or_else(|| path.as_os_str(), OsStr::new),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_path_strips_verbatim_prefixes() {
+        assert_eq!(
+            normal_path(Path::new(r"\\?\C:\Users\dev\proj")),
+            PathBuf::from(r"C:\Users\dev\proj")
+        );
+        assert_eq!(
+            normal_path(Path::new(r"\\?\UNC\server\share\proj")),
+            PathBuf::from(r"\\server\share\proj")
+        );
+        assert_eq!(
+            normal_path(Path::new(r"C:\Users\dev\proj")),
+            PathBuf::from(r"C:\Users\dev\proj")
+        );
+    }
+
+    #[test]
+    fn bound_root_accepts_canonical_and_case_variant_subdirs() {
+        let base = std::env::temp_dir().join(format!("tauminus-win-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sub = base.join("Src");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("main.rs"), "fn main() {}").unwrap();
+
+        let root = Root::open(base.clone()).unwrap();
+        let canonical_no_prefix = normal_path(&root.canonical);
+        let case_variant = canonical_no_prefix.join("src").join("main.rs");
+        let located = root.locate(&case_variant).unwrap();
+        assert_eq!(
+            located.lstat().unwrap().entry.kind,
+            tauminus_app::ports::EntryKind::File
+        );
+
+        drop(located);
+        drop(root);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

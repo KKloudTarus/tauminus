@@ -239,12 +239,18 @@ impl Located {
             )
             .map_err(|error| map_errno(error, &to.path));
         }
-        rename_exclusive(from_fd, &self.leaf, to_fd, &to.leaf).map_err(|error| match error {
-            Errno::ENOSYS | Errno::EINVAL | Errno::EOPNOTSUPP => FsError::CannotReplace {
-                path: to.path.display().to_string(),
-                reason: "filesystem does not support atomic no-replace rename".into(),
-            },
-            error => map_errno(error, &to.path),
+        rename_exclusive(from_fd, &self.leaf, to_fd, &to.leaf).map_err(|error| {
+            let unsupported = matches!(error, Errno::ENOSYS | Errno::EOPNOTSUPP);
+            #[cfg(target_os = "macos")]
+            let unsupported = unsupported || error == Errno::ENOTSUP;
+            if unsupported {
+                FsError::CannotReplace {
+                    path: to.path.display().to_string(),
+                    reason: "filesystem does not support atomic no-replace rename".into(),
+                }
+            } else {
+                map_errno(error, &to.path)
+            }
         })
     }
 }

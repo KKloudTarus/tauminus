@@ -77,7 +77,7 @@ impl SshHostFs {
             live
         } else {
             let login = self.logins.login(id).await.map_err(|error| {
-                if error == tauminus_app::vault::VaultError::Locked.to_string() {
+                if error.contains(&tauminus_app::vault::VaultError::Locked.to_string()) {
                     connect_first()
                 } else {
                     FsError::Disconnected(error)
