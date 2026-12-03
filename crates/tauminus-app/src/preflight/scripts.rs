@@ -1,0 +1,160 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Scripts contain no host-supplied text. Never run hc: it can start Herdr Core.
+use tauminus_domain::OsFamily;
+
+pub(super) const GROUPS: [&str; 8] = [
+    "os", "shells", "access", "claude", "codex", "opencode", "gemini", "runtimes",
+];
+
+pub(super) fn argv(family: OsFamily, group: &str) -> Vec<String> {
+    match family {
+        OsFamily::Posix => vec!["sh".into(), "-c".into(), posix(group)],
+        OsFamily::Windows => vec![
+            "powershell.exe".into(),
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            windows(group),
+        ],
+    }
+}
+
+const POSIX: &str = r#"set -eu
+export LC_ALL=C
+found() { printf 'found\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5"; }
+# Stream child output to HostExec's cap. Never capture a child's output in a variable.
+emit() {
+  printf 'found\t%s\t%s\t' "$1" "$2"
+  if [ -n "$3" ]; then
+    (set +e; "$2" "$3" 2>&1; printf '\037%s\037' "$?") | tr '\t\r\n' '   '
+  fi
+  printf '\tunknown\t%s\n' "$4"
+}
+auth() {
+  printf 'auth\t%s\t' "$1"
+  case "$1" in
+    codex) ("$2" login status 2>&1 || :) | tr '\t\r\n' '   ';;
+    claude) ("$2" auth status --json 2>&1 || :) | tr '\t\r\n' '   ';;
+  esac
+  printf '\n'
+}
+discover() {
+  path=$(command -v "$1") || return 0
+  case "$path" in /*) ;; *) return 0;; esac
+  [ -x "$path" ] || return 0
+  emit "$1" "$path" "$2" no
+  case "$1" in codex|claude) auth "$1" "$path";; esac
+}
+"#;
+
+fn posix(group: &str) -> String {
+    let body = match group {
+        "os" => r#"os=$(uname -s); arch=$(uname -m); found "$os" "$arch" "$(uname -r)" unknown no"#,
+        "access" => {
+            r#"uid=$(id -u); user=$(id -un); groups=$(id -G); found "$user" "$uid" "$groups" unknown no
+root=no; [ "$uid" != 0 ] || root=yes
+found root "$root" '' unknown no"#
+        }
+        "shells" => {
+            r#"login=${SHELL:-}
+# Read the account database when available; SHELL is only a fallback.
+if command -v getent >/dev/null 2>&1; then
+  account=$(getent passwd "$(id -u)") || account=
+  [ -z "$account" ] || login=${account##*:}
+elif command -v dscl >/dev/null 2>&1; then
+  account=$(dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null) || account=
+  [ -z "$account" ] || login=${account#UserShell: }
+fi
+seen='|'
+shell() {
+  name=$1
+  [ -n "$name" ] || return 0
+  path=$(command -v "$name") || return 0
+  case "$path" in /*) ;; *) return 0;; esac
+  [ -x "$path" ] || return 0
+  case "$seen" in *"|$path|"*) return 0;; esac
+  seen="$seen$path|"
+  is_login=no; [ "$path" != "$login" ] || is_login=yes
+  flag=
+  case "${path##*/}" in bash|zsh|fish|pwsh) flag=--version;; esac
+  emit "${path##*/}" "$path" "$flag" "$is_login"
+}
+for name in "$login" sh bash zsh fish dash ksh csh tcsh pwsh; do shell "$name"; done
+if [ -r /etc/shells ]; then
+  while IFS= read -r name; do
+    case "$name" in /*) shell "$name";; esac
+  done < /etc/shells
+fi"#
+        }
+        "claude" => "discover claude --version",
+        "codex" => "discover codex --version",
+        "opencode" => "discover opencode --version",
+        "gemini" => "discover gemini --version",
+        "runtimes" => "discover tmux -V\ndiscover herdr-core --version",
+        _ => unreachable!("fixed probe group"),
+    };
+    format!("{POSIX}\n{body}\n")
+}
+
+const WINDOWS: &str = r#"$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+function Clean($value) { "$value" -replace '[\t\r\n]', ' ' }
+function Found($name, $path, $version, $signed = 'unknown', $login = 'no') {
+  [Console]::WriteLine("found`t$name`t$path`t$version`t$signed`t$login")
+}
+function Emit($name, $path, $arguments, $login = 'no') {
+  [Console]::Write("found`t$name`t$path`t")
+  $ErrorActionPreference = 'Continue'
+  & $path @arguments 2>&1 | ForEach-Object { [Console]::Write((Clean $_) + ' ') }
+  [Console]::Write([char]31 + "$LASTEXITCODE" + [char]31)
+  [Console]::WriteLine("`tunknown`t$login")
+}
+function Discover($name, $flag) {
+  $command = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (!$command) { return }
+  $path = $command.Source
+  Emit $name $path @($flag)
+  if ($name -in @('claude','codex')) {
+    [Console]::Write("auth`t$name`t")
+    $ErrorActionPreference = 'Continue'
+    if ($name -eq 'claude') { & $path auth status --json 2>&1 | ForEach-Object { [Console]::Write((Clean $_) + ' ') } }
+    else { & $path login status 2>&1 | ForEach-Object { [Console]::Write((Clean $_) + ' ') } }
+    [Console]::WriteLine()
+  }
+}
+"#;
+
+fn windows(group: &str) -> String {
+    let body = match group {
+        "os" => {
+            "Found Windows $env:PROCESSOR_ARCHITECTURE ([Environment]::OSVersion.Version.ToString())"
+        }
+        "access" => {
+            "Found ([Environment]::UserName) ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) ''; $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); Found administrator ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator).ToString()) ''"
+        }
+        "shells" => {
+            r"foreach ($name in @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'bash.exe', 'zsh.exe', 'fish.exe')) {
+  $command = Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue |
+    Where-Object { $_.Source -notmatch '(?i)\\AppData\\Local\\Microsoft\\WindowsApps\\' -and
+      !($name -eq 'bash.exe' -and $_.Source -match '(?i)\\System32\\bash.exe$') } | Select-Object -First 1
+  if (!$command) { continue }
+  $path = $command.Source
+  if ($name -eq 'cmd.exe') { $arguments = @('/d','/c','ver') }
+  elseif ($name -eq 'powershell.exe') { $arguments = @('-NoProfile','-NonInteractive','-Command','$PSVersionTable.PSVersion.ToString()') }
+  else { $arguments = @('--version') }
+  $login = 'no'; if ($path -eq $env:COMSPEC) { $login = 'yes' }
+  Emit $name $path $arguments $login
+}"
+        }
+        "claude" => "Discover claude --version",
+        "codex" => "Discover codex --version",
+        "opencode" => "Discover opencode --version",
+        "gemini" => "Discover gemini --version",
+        "runtimes" => "Discover tmux -V\nDiscover herdr-core --version",
+        _ => unreachable!("fixed probe group"),
+    };
+    format!("{WINDOWS}\n{body}\nexit 0\n")
+}

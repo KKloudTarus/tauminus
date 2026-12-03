@@ -1647,3 +1647,66 @@ async fn a_live_only_key_is_stale_after_a_host_route_edit() {
     assert_eq!(r.connector.logins.load(Ordering::SeqCst), 1);
     assert!(r.conn.commands.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn explicit_preflight_pins_all_commands_to_one_lease_and_does_not_re_resolve_host() {
+    let r = rig();
+    assert!(r.hosts.family_live(&r.web).await.is_err());
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 0);
+    let lease = r.hosts.preflight_lease(&r.web).await.unwrap();
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 1);
+    r.conn.reply_with("probe", Reply::Out("old host", 0));
+    let replacement = Arc::new(FakeConn::default());
+    let replacement_dyn = replacement.clone() as Arc<dyn SshConnection>;
+    r.conn.ended.store(true, Ordering::SeqCst);
+    *r.connector.conn.lock().unwrap() = Arc::clone(&replacement);
+    let _new_lease = r
+        .hosts
+        .connections
+        .acquire(&login("web", "web.internal"), Arc::new(NoPrompts))
+        .await
+        .unwrap();
+    drop(replacement_dyn);
+    r.logins.stall.store(true, Ordering::SeqCst);
+    for _ in 0..8 {
+        let output = lease
+            .run(&r.web, ExecRequest::new(vec!["probe".into()]))
+            .await
+            .unwrap();
+        assert_eq!(output.stdout, b"old host");
+    }
+    assert_eq!(r.conn.commands.lock().unwrap().len(), 8);
+    assert!(replacement.commands.lock().unwrap().is_empty());
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 2);
+}
+#[tokio::test(start_paused = true)]
+async fn explicit_preflight_lease_acquisition_has_one_deadline() {
+    let r = rig();
+    r.logins.stall.store(true, Ordering::SeqCst);
+    assert!(
+        r.hosts
+            .preflight_lease(&r.web)
+            .await
+            .unwrap_err()
+            .contains("15 s")
+    );
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn cancelling_a_started_exec_ends_its_channel_once() {
+    let r = rig();
+    r.conn.reply_with("cancel-me", Reply::Hang);
+    let conn = Arc::clone(&r.conn);
+    let task = tokio::spawn(async move {
+        r.hosts
+            .run(&r.web, ExecRequest::new(vec!["cancel-me".into()]))
+            .await
+    });
+    while conn.commands.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    task.abort();
+    let _ = task.await;
+    assert_eq!(conn.kills.load(Ordering::SeqCst), 1);
+}

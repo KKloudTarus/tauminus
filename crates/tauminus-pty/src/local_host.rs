@@ -60,11 +60,27 @@ impl HostExec for LocalHost {
                 return Err(ExecError::Unreachable(REMOTE.to_owned()));
             }
             let deadline = tokio::time::Instant::now() + request.timeout;
-            let _slot = tokio::time::timeout_at(deadline, self.slots.acquire())
+            // Cancellation while queued never schedules a command later.
+            let slot = tokio::time::timeout_at(deadline, Arc::clone(&self.slots).acquire_owned())
                 .await
                 .map_err(|_| ExecError::TimedOut)?
                 .map_err(|e| ExecError::Spawn(e.to_string()))?;
-            run_local(request, deadline).await
+            let (alive, mut cancelled) = tokio::sync::oneshot::channel::<()>();
+            let _alive = alive;
+            tokio::spawn(async move {
+                let _slot = slot;
+                if matches!(
+                    cancelled.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                ) {
+                    return Err(ExecError::Spawn("command cancelled before start".into()));
+                }
+                // Once started, the task owns the process-group cleanup deadline
+                // even when the caller's 15-second guard drops its await.
+                run_local(request, deadline).await
+            })
+            .await
+            .map_err(|e| ExecError::Spawn(e.to_string()))?
         })
     }
 }
@@ -674,5 +690,42 @@ mod tests {
         }
         let freed = tokio::time::timeout(Duration::from_secs(5), slots.acquire_many(4)).await;
         assert!(freed.is_ok(), "the slots never came back");
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    #[tokio::test]
+    async fn cancelling_a_queued_call_cannot_start_it_after_a_slot_is_released() {
+        let host = LocalHost::new();
+        let held = Arc::clone(&host.slots).acquire_many_owned(4).await.unwrap();
+        let marker =
+            std::env::temp_dir().join(format!("tauminus-cancelled-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let argv = if cfg!(windows) {
+            vec![
+                "cmd.exe".into(),
+                "/d".into(),
+                "/c".into(),
+                format!("echo ran > \"{}\"", marker.display()),
+            ]
+        } else {
+            vec![
+                "sh".into(),
+                "-c".into(),
+                format!("echo ran > '{}'", marker.display()),
+            ]
+        };
+        let runner = host.clone();
+        let task =
+            tokio::spawn(async move { runner.run(&HostRef::Local, ExecRequest::new(argv)).await });
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!marker.exists());
+        assert_eq!(host.slots.available_permits(), 4);
     }
 }

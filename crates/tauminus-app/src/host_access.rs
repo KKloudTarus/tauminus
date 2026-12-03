@@ -54,6 +54,8 @@ use crate::ports::{
 use crate::vault::Vault;
 use tokio::sync::{Semaphore, oneshot, watch};
 
+type FamilyEvidence = (std::sync::Weak<dyn SshConnection>, OsFamily);
+
 /// Channel opens that may be outstanding on one host at once. An open that
 /// the caller gave up on keeps its slot until the server answers and the
 /// channel is closed. A further open fails at once instead of waiting.
@@ -131,6 +133,57 @@ struct SnapshotEnv {
     state_home: String,
 }
 
+/// One explicitly requested preflight, pinned to its authorized SSH lease.
+pub struct PreflightLease {
+    host: HostRef,
+    connection: Arc<dyn SshConnection>,
+    slots: Arc<Semaphore>,
+    pub family: OsFamily,
+    pub binding: String,
+}
+impl std::fmt::Debug for PreflightLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreflightLease")
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
+}
+impl HostExec for PreflightLease {
+    fn run<'a>(
+        &'a self,
+        host: &'a HostRef,
+        request: ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
+            if host != &self.host {
+                return Err(ExecError::Unreachable(
+                    "preflight lease belongs to another host".into(),
+                ));
+            }
+            if self.family == OsFamily::Windows {
+                return Err(ExecError::Spawn(
+                    "Windows SSH login shell is unsupported".into(),
+                ));
+            }
+            tokio::time::timeout(
+                request.timeout,
+                run_command(
+                    &self.slots,
+                    OpenClass::Regular,
+                    &self.connection,
+                    &remote_command(&request),
+                    request.max_output,
+                    request.timeout,
+                ),
+            )
+            .await
+            .unwrap_or(Err(ExecError::TimedOut))
+        })
+    }
+}
+
+struct NoPrompts;
+
 impl SnapshotEnv {
     fn parse(bytes: &[u8]) -> Result<Self, ExecError> {
         let unavailable =
@@ -176,7 +229,7 @@ impl SnapshotEnv {
 pub struct SshHosts {
     logins: Arc<dyn LoginSource>,
     connections: Arc<Connections>,
-    families: Mutex<HashMap<HostId, OsFamily>>,
+    families: Mutex<HashMap<HostId, FamilyEvidence>>,
     opens: Mutex<HashMap<HostId, Vec<Opens>>>,
 }
 
@@ -253,6 +306,38 @@ impl SshHosts {
             .unwrap_or(Err(ExecError::TimedOut))
     }
 
+    /// A no-prompt lease held for an explicit foreground check. Background reads
+    /// must keep using `live_only`. The link owner in #124 can supply this lease later.
+    pub async fn preflight_lease(&self, host: &HostRef) -> Result<PreflightLease, String> {
+        tokio::time::timeout(PROBE_TIMEOUT, self.acquire_preflight(host))
+            .await
+            .map_err(|_| "preflight lease acquisition exceeded 15 s".to_owned())?
+    }
+
+    async fn acquire_preflight(&self, host: &HostRef) -> Result<PreflightLease, String> {
+        let HostRef::Saved(id) = host else {
+            return Err("not a saved host".to_owned());
+        };
+        let login = self.logins.login(id).await?;
+        let binding = crate::preflight::login_binding(&login);
+        let connection = self
+            .connections
+            .acquire(&login, Arc::new(NoPrompts))
+            .await
+            .map_err(|e| e.to_string())?;
+        // The lease owns the exact connection and channel budget; no host-id
+        // lookup occurs after this point, even if the saved endpoint changes.
+        let family = self.family_of(id, &connection).await?;
+        let slots = self.slots(id, &connection);
+        Ok(PreflightLease {
+            host: host.clone(),
+            connection,
+            slots,
+            family,
+            binding,
+        })
+    }
+
     async fn connection(&self, host: &HostRef) -> Result<(HostId, Arc<dyn SshConnection>), String> {
         self.connection_with(host, false).await
     }
@@ -321,11 +406,14 @@ impl SshHosts {
         connection: &Arc<dyn SshConnection>,
         class: OpenClass,
     ) -> Result<OsFamily, String> {
-        if let Some(family) = self
+        if let Some((known, family)) = self
             .families
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(id)
+            && known
+                .upgrade()
+                .is_some_and(|known| same_connection(&known, connection))
         {
             return Ok(*family);
         }
@@ -335,7 +423,7 @@ impl SshHosts {
         self.families
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.clone(), family);
+            .insert(id.clone(), (Arc::downgrade(connection), family));
         Ok(family)
     }
 
@@ -697,6 +785,26 @@ fn remote_command(request: &ExecRequest) -> String {
 }
 
 impl HostFolders for SshHosts {
+    fn family_live<'a>(
+        &'a self,
+        host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<OsFamily, FolderProblem>> {
+        Box::pin(async move {
+            let discover = async {
+                let (id, connection) = self
+                    .connection_with(host, true)
+                    .await
+                    .map_err(FolderProblem::Unreachable)?;
+                self.family_of(&id, &connection)
+                    .await
+                    .map_err(FolderProblem::Unreachable)
+            };
+            tokio::time::timeout(PROBE_TIMEOUT, discover)
+                .await
+                .unwrap_or_else(|_| Err(FolderProblem::Unreachable("did not answer".to_owned())))
+        })
+    }
+
     fn family<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<OsFamily, FolderProblem>> {
         Box::pin(async move {
             let discover = async {
@@ -753,6 +861,15 @@ impl<L: HostExec, S: HostExec> HostExec for Routed<L, S> {
 }
 
 impl<L: HostFolders, S: HostFolders> HostFolders for Routed<L, S> {
+    fn family_live<'a>(
+        &'a self,
+        host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<OsFamily, FolderProblem>> {
+        match host {
+            HostRef::Local => self.local.family_live(host),
+            HostRef::Saved(_) => self.saved.family_live(host),
+        }
+    }
     fn family<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<OsFamily, FolderProblem>> {
         match host {
             HostRef::Local => self.local.family(host),

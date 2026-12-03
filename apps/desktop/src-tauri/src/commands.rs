@@ -29,8 +29,13 @@ use crate::projects::{ProjectsState, invalid};
 /// only; absent, the default shell. Any other path is refused.
 #[tauri::command]
 #[specta::specta]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri injects independent state and terminal channels into the IPC command"
+)]
 pub(crate) async fn session_open(
     shells: State<'_, LocalShells>,
+    preflight: State<'_, crate::preflight::PreflightState>,
     projects: State<'_, ProjectsState>,
     project: String,
     size: GridSize,
@@ -40,7 +45,44 @@ pub(crate) async fn session_open(
 ) -> Result<SessionHandle, CommandError> {
     let size = TerminalSize::try_from(size)?;
     let project = ProjectId::parse(&project).map_err(invalid)?;
-    let base = local_shell(&projects, &project).await?;
+    let mut base = local_shell(&projects, &project).await?;
+    let mut shell = shell;
+    if let Ok((preflight, _)) = preflight.ready() {
+        let inventory = preflight
+            .inventory_get(&tauminus_domain::HostRef::Local)
+            .await
+            .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
+        if let Some(found) = inventory.probe("shells")
+            && (!found.data.is_empty()
+                || found.status == tauminus_domain::preflight::CheckStatus::Found)
+        {
+            let path = shell.as_deref().or(inventory.default_shell.as_deref());
+            let selected = if let Some(path) = path {
+                inventory.shell(path)
+            } else if matches!(
+                found.status,
+                tauminus_domain::preflight::CheckStatus::Found
+                    | tauminus_domain::preflight::CheckStatus::Failed
+            ) {
+                found
+                    .data
+                    .iter()
+                    .find(|s| s.login)
+                    .or_else(|| found.data.first())
+            } else {
+                None
+            };
+            let selected = selected.ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::InvalidArgument,
+                    "no valid shell; run preflight again",
+                )
+            })?;
+            base.program = Some(selected.path.clone());
+            base.args = selected.args.clone();
+            shell = None;
+        }
+    }
     let shells = shells.inner().clone();
     let sink = ChannelSink {
         output: on_output,
@@ -76,7 +118,28 @@ pub(crate) struct LocalShellView {
 #[specta::specta]
 pub(crate) async fn local_shells(
     shells: State<'_, LocalShells>,
+    preflight: State<'_, crate::preflight::PreflightState>,
 ) -> Result<Vec<LocalShellView>, CommandError> {
+    if let Ok((preflight, _)) = preflight.ready() {
+        let inventory = preflight
+            .inventory_get(&tauminus_domain::HostRef::Local)
+            .await
+            .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
+        if let Some(found) = inventory.probe("shells") {
+            return Ok(found
+                .data
+                .iter()
+                .map(|s| LocalShellView {
+                    path: s.path.clone(),
+                    name: s.name.clone(),
+                    default: inventory
+                        .default_shell
+                        .as_ref()
+                        .map_or(s.login, |path| path == &s.path),
+                })
+                .collect());
+        }
+    }
     let shells = shells.inner().clone();
     let found = tauri::async_runtime::spawn_blocking(move || shells.shells())
         .await

@@ -137,6 +137,10 @@ impl Connection {
                 .exec(true, tmux.command(options.encoding == Encoding::Utf8))
                 .await
                 .map_err(protocol)?,
+            (None, _) if options.shell.is_some() => channel
+                .exec(true, selected_shell(options))
+                .await
+                .map_err(protocol)?,
             (None, Some(folder)) => channel
                 .exec(true, project_shell(folder))
                 .await
@@ -359,4 +363,105 @@ fn project_shell_keeps_the_folder_literal_across_login_shells() {
         );
     }
     std::fs::remove_dir(folder).unwrap();
+}
+
+fn selected_shell(options: &SessionOptions) -> String {
+    fn encode(word: &str) -> String {
+        let mut encoded = String::new();
+
+        for byte in word.bytes() {
+            write!(encoded, "\\0{byte:03o}").expect("String formatting");
+        }
+
+        format!("'{encoded}'")
+    }
+
+    let (program, args) = options.shell.as_ref().expect("selected shell");
+
+    // Login shells see only fixed syntax and octal literals. POSIX sh alone
+
+    // decodes argv; no apostrophe escapes are interpreted by fish or tcsh.
+
+    let script = r#"sh -c 'folder=$1; shift; n=$#; while [ "$n" -gt 0 ]; do word=$1; shift; set -- "$@" "$(printf %b "$word")"; n=$((n-1)); done; if [ -n "$folder" ]; then cd -- "$(printf %b "$folder")" || exit 1; fi; exec "$@"' sh"#;
+
+    let folder = options.folder.as_ref().map_or("", HostPath::as_str);
+
+    let mut command = format!("{script} {} {}", encode(folder), encode(program));
+
+    for arg in args {
+        command.push(' ');
+        command.push_str(&encode(arg));
+    }
+
+    command
+}
+
+#[cfg(test)]
+mod selected_shell_tests {
+
+    use super::*;
+
+    #[test]
+
+    fn a_new_session_snapshots_shell_argv_and_quotes_each_word() {
+        let mut options = SessionOptions {
+            shell: Some(("/opt/a'b/fish".into(), vec!["-l".into()])),
+            ..Default::default()
+        };
+
+        let running = selected_shell(&options);
+
+        options.shell = Some(("/bin/zsh".into(), vec!["-l".into()]));
+
+        assert_ne!(selected_shell(&options), running);
+
+        assert!(!running.contains("a'b"));
+
+        assert!(running.contains("\\0047"));
+    }
+
+    #[tokio::test]
+
+    async fn selected_argv_survives_real_outer_shells() {
+        let expected = "a'b $HOME ; space\\nutf8-é";
+
+        let options = SessionOptions {
+            shell: Some(("/usr/bin/printf".into(), vec!["%s".into(), expected.into()])),
+            ..Default::default()
+        };
+
+        let command = selected_shell(&options);
+
+        let shells = if cfg!(windows) {
+            vec!["C:/Program Files/Git/bin/sh.exe"]
+        } else {
+            vec![
+                "/bin/sh",
+                "/bin/bash",
+                "/bin/zsh",
+                "/usr/bin/fish",
+                "/bin/tcsh",
+            ]
+        };
+
+        for shell in shells {
+            if !std::path::Path::new(shell).is_file() {
+                continue;
+            }
+
+            let output = tokio::process::Command::new(shell)
+                .args(["-c", &command])
+                .output()
+                .await
+                .unwrap();
+
+            assert!(
+                output.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        }
+    }
 }

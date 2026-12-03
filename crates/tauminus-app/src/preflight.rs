@@ -1,0 +1,336 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Explicit, read-only checks. Launcher, Settings and Host tools all read this inventory.
+
+use crate::ports::{BoxFuture, EXEC_OUTPUT, EXEC_TIMEOUT, ExecRequest, HostExec};
+use crate::state::StateError;
+use std::fmt::Write as _;
+use std::sync::Arc;
+use tauminus_domain::preflight::{CheckStatus, Discovery, HostInventory, ProbeResult, SignIn};
+use tauminus_domain::{HostRef, OsFamily};
+
+mod scripts;
+
+pub trait InventoryStore: Send + Sync + 'static {
+    fn get<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<HostInventory, StateError>>;
+    fn put<'a>(
+        &'a self,
+        host: &'a HostRef,
+        inventory: &'a HostInventory,
+        checked_ms: i64,
+    ) -> BoxFuture<'a, Result<(), StateError>>;
+}
+
+pub struct Preflight {
+    exec: Arc<dyn HostExec>,
+    store: Arc<dyn InventoryStore>,
+    /// Serializes refresh and preference changes, so an old refresh cannot undo a choice.
+    writer: tokio::sync::Mutex<()>,
+}
+
+impl Preflight {
+    pub fn new(exec: Arc<dyn HostExec>, store: Arc<dyn InventoryStore>) -> Self {
+        Self {
+            exec,
+            store,
+            writer: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub async fn inventory_get(&self, host: &HostRef) -> Result<HostInventory, StateError> {
+        self.store.get(host).await
+    }
+
+    /// Caller supplies the transport's known family, never a shell name guessed from PATH.
+    pub async fn preflight_run(
+        &self,
+        host: &HostRef,
+        family: OsFamily,
+        checked_ms: i64,
+    ) -> Result<HostInventory, StateError> {
+        self.run_bound(host, family, checked_ms, None).await
+    }
+
+    pub async fn run_bound(
+        &self,
+        host: &HostRef,
+        family: OsFamily,
+        checked_ms: i64,
+        binding: Option<String>,
+    ) -> Result<HostInventory, StateError> {
+        self.run_with(host, family, checked_ms, binding, &*self.exec)
+            .await
+    }
+
+    pub async fn run_with(
+        &self,
+        host: &HostRef,
+        family: OsFamily,
+        checked_ms: i64,
+        binding: Option<String>,
+        exec: &dyn HostExec,
+    ) -> Result<HostInventory, StateError> {
+        let _guard = self.writer.lock().await;
+        let mut inventory = self.store.get(host).await?;
+        if inventory.host_binding != binding {
+            inventory = HostInventory::default();
+        }
+        inventory.host_binding = binding;
+        for group in scripts::GROUPS {
+            let mut request = ExecRequest::new(scripts::argv(family, group));
+            // Checks use an already-authorized SSH lease and never prompt or log in.
+            request.live_only = true;
+            let checked = if family == OsFamily::Windows && matches!(host, HostRef::Saved(_)) {
+                let result = ProbeResult {
+                    group: group.to_owned(),
+                    status: CheckStatus::Unsupported,
+                    reason: Some(
+                        "SSH execution on a Windows login shell is not supported".to_owned(),
+                    ),
+                    checked_ms,
+                    observed_ms: inventory.probe(group).and_then(|p| p.observed_ms),
+                    data: inventory
+                        .probe(group)
+                        .map(|p| p.data.clone())
+                        .unwrap_or_default(),
+                };
+                if let Some(i) = inventory.probes.iter().position(|p| p.group == group) {
+                    inventory.probes[i] = result;
+                } else {
+                    inventory.probes.push(result);
+                }
+                continue;
+            } else {
+                tokio::time::timeout(EXEC_TIMEOUT, exec.run(host, request)).await
+            };
+            let parsed = match checked {
+                Err(_) => Err("probe exceeded 15 s".to_owned()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Ok(Ok(output)) if output.truncated || output.stdout.len() > EXEC_OUTPUT => {
+                    Err("probe output exceeded 1 MiB".to_owned())
+                }
+                Ok(Ok(output)) if output.code != Some(0) => {
+                    Err(format!("probe exited with {:?}", output.code))
+                }
+                Ok(Ok(output)) => parse(group, &output.stdout),
+            };
+            let previous = inventory.probes.iter().position(|p| p.group == group);
+            let result = match parsed {
+                Ok((status, reason, data)) => ProbeResult {
+                    group: group.to_owned(),
+                    status,
+                    reason,
+                    data,
+                    checked_ms,
+                    observed_ms: Some(checked_ms),
+                },
+                Err(reason) => ProbeResult {
+                    group: group.to_owned(),
+                    status: CheckStatus::Failed,
+                    reason: Some(reason),
+                    checked_ms,
+                    observed_ms: previous.and_then(|i| inventory.probes[i].observed_ms),
+                    data: previous
+                        .map(|i| inventory.probes[i].data.clone())
+                        .unwrap_or_default(),
+                },
+            };
+            if let Some(i) = previous {
+                inventory.probes[i] = result;
+            } else {
+                inventory.probes.push(result);
+            }
+        }
+        // A failed shell check keeps the preference and last known data. A successful
+        // check that proves it absent clears the preference for the next terminal.
+        if let Some(shells) = inventory.probe("shells")
+            && shells.status != CheckStatus::Failed
+            && inventory
+                .default_shell
+                .as_ref()
+                .is_some_and(|path| !shells.data.iter().any(|s| &s.path == path))
+        {
+            inventory.default_shell = None;
+        }
+        self.store.put(host, &inventory, checked_ms).await?;
+        Ok(inventory)
+    }
+
+    /// Records transport/family-discovery failure through the same inventory path.
+    pub async fn failed(
+        &self,
+        host: &HostRef,
+        reason: &str,
+        checked_ms: i64,
+    ) -> Result<HostInventory, StateError> {
+        let _guard = self.writer.lock().await;
+        let mut inventory = self.store.get(host).await?;
+        for group in scripts::GROUPS {
+            if let Some(probe) = inventory.probes.iter_mut().find(|p| p.group == group) {
+                probe.status = CheckStatus::Failed;
+                probe.reason = Some(reason.to_owned());
+                probe.checked_ms = checked_ms;
+            } else {
+                inventory.probes.push(ProbeResult {
+                    group: group.to_owned(),
+                    status: CheckStatus::Failed,
+                    reason: Some(reason.to_owned()),
+                    checked_ms,
+                    observed_ms: None,
+                    data: Vec::new(),
+                });
+            }
+        }
+        self.store.put(host, &inventory, checked_ms).await?;
+        Ok(inventory)
+    }
+
+    pub async fn set_default_shell(
+        &self,
+        host: &HostRef,
+        path: &str,
+        checked_ms: i64,
+    ) -> Result<HostInventory, StateError> {
+        let _guard = self.writer.lock().await;
+        let mut inventory = self.store.get(host).await?;
+        if inventory
+            .probe("shells")
+            .is_none_or(|p| p.status != CheckStatus::Found)
+            || inventory.shell(path).is_none()
+        {
+            return Err(StateError::Invalid {
+                what: "default shell",
+                why: "not a valid discovered shell",
+            });
+        }
+        inventory.default_shell = Some(path.to_owned());
+        self.store.put(host, &inventory, checked_ms).await?;
+        Ok(inventory)
+    }
+}
+
+/// Fixed scripts emit tab-separated records; arbitrary CLI output is confined to
+/// a single sanitized version field. Unexpected output fails closed.
+fn parse(
+    group: &str,
+    bytes: &[u8],
+) -> Result<(CheckStatus, Option<String>, Vec<Discovery>), String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "probe output is not UTF-8")?;
+    let mut records = Vec::new();
+    let mut unsupported = None;
+    for line in text.lines() {
+        if let Some(reason) = line.strip_prefix("unsupported\t") {
+            unsupported = Some(reason.to_owned());
+            continue;
+        }
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() == 3 && fields[0] == "auth" {
+            let fact = records
+                .iter_mut()
+                .find(|d: &&mut Discovery| d.name == fields[1])
+                .ok_or("auth before executable")?;
+            let auth = fields[2];
+            fact.signed_in = if auth.contains("Not logged in")
+                || auth.contains("\"loggedIn\":false")
+                || auth.contains("\"loggedIn\": false")
+            {
+                SignIn::SignedOut
+            } else if auth.contains("Logged in")
+                || auth.contains("\"loggedIn\":true")
+                || auth.contains("\"loggedIn\": true")
+            {
+                SignIn::SignedIn
+            } else {
+                SignIn::Unknown
+            };
+            continue;
+        }
+        let version = if let Some((version, status)) =
+            fields.get(3).and_then(|field| field.rsplit_once('\u{1f}'))
+        {
+            if !status.is_empty() {
+                return Err("invalid version status".to_owned());
+            }
+            let (version, status) = version
+                .rsplit_once('\u{1f}')
+                .ok_or("invalid version status")?;
+            if status != "0" {
+                return Err(format!("version check exited with {status}"));
+            }
+            version.trim()
+        } else {
+            fields.get(3).copied().unwrap_or("")
+        };
+
+        if fields.len() != 6
+            || fields[0] != "found"
+            || fields[1].is_empty()
+            || fields[2].is_empty()
+            || fields.iter().any(|f| f.len() > 4096)
+            || records.len() >= 32
+        {
+            return Err("invalid probe record".to_owned());
+        }
+        let signed_in = match fields[4] {
+            "yes" => SignIn::SignedIn,
+            "no" => SignIn::SignedOut,
+            "unknown" => SignIn::Unknown,
+            _ => return Err("invalid sign-in state".to_owned()),
+        };
+        let login = match fields[5] {
+            "yes" => true,
+            "no" => false,
+            _ => return Err("invalid login-shell state".to_owned()),
+        };
+        records.push(Discovery {
+            name: fields[1].to_owned(),
+            path: fields[2].to_owned(),
+            version: (!version.is_empty()).then(|| version.to_owned()),
+            signed_in,
+            login,
+            args: if group == "shells" && !fields[2].to_ascii_lowercase().ends_with(".exe") {
+                vec!["-l".to_owned()]
+            } else {
+                Vec::new()
+            },
+        });
+    }
+    if let Some(reason) = unsupported {
+        return Ok((CheckStatus::Unsupported, Some(reason), records));
+    }
+    if records.is_empty() && matches!(group, "os" | "access") {
+        return Err("required host facts were not reported".to_owned());
+    }
+    if records.is_empty() {
+        Ok((
+            CheckStatus::NotFound,
+            Some("not installed".to_owned()),
+            records,
+        ))
+    } else {
+        Ok((CheckStatus::Found, None, records))
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+impl std::fmt::Debug for Preflight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Preflight").finish_non_exhaustive()
+    }
+}
+
+/// No credentials enter the inventory. Bind launch options to the resolved
+/// endpoint/account and identity, including route/auth configuration.
+pub fn login_binding(login: &crate::Login) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{:?}{:?}", login.target, login.identity).as_bytes());
+    digest
+        .iter()
+        .fold(String::with_capacity(64), |mut text, byte| {
+            write!(text, "{byte:02x}").expect("formatting a String cannot fail");
+            text
+        })
+}
