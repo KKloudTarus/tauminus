@@ -281,24 +281,40 @@ async fn remote_windows_is_unsupported_and_runs_no_guessed_login_shell_command()
     );
 }
 
-/// The version the inventory may keep from a tool's output, by the test's own rule: the
-/// first run of letters, digits, dots, hyphens and plus signs that starts with a digit
-/// (after an optional `v`), cut at 64 characters. Written here, not taken from the probe.
-fn independent_version(text: &str) -> Option<String> {
-    let mut run = String::new();
-    let mut found = None;
-    for c in text.chars().chain(std::iter::once(' ')) {
-        if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+' {
-            run.push(c);
-            continue;
+/// The version a recognized banner gives for a tool, by the test's own table of banner
+/// prefixes: the text after the prefix up to the first space or parenthesis. A line that
+/// starts with none of the tool's prefixes is not read. Written here, apart from the probe.
+fn independent_version(tool: &str, text: &str) -> Option<String> {
+    let prefixes: &[&str] = match tool.trim_end_matches(".exe") {
+        "bash" | "rbash" | "sh" => &["GNU bash, version "],
+        "zsh" => &["zsh "],
+        "fish" => &["fish, version "],
+        "tcsh" | "csh" => &["tcsh "],
+        "pwsh" => &["PowerShell "],
+        "xonsh" => &["xonsh/"],
+        "yash" => &["Yet another shell, version "],
+        _ => &[],
+    };
+    let tool = tool.trim_end_matches(".exe");
+    for line in text.lines() {
+        let line = line.trim();
+        if tool == "cmd" {
+            if let Some(rest) = line.strip_prefix("Microsoft Windows [Version ") {
+                return rest.strip_suffix(']').map(str::to_owned);
+            }
         }
-        let word = run.strip_prefix('v').unwrap_or(&run);
-        if found.is_none() && word.starts_with(|d: char| d.is_ascii_digit()) {
-            found = Some(word.chars().take(64).collect::<String>());
+        let dotted = line.contains('.') && line.chars().all(|c| c.is_ascii_digit() || c == '.');
+        if matches!(tool, "nu" | "elvish" | "powershell") && dotted {
+            return Some(line.to_owned());
         }
-        run.clear();
+        for prefix in prefixes {
+            if let Some(rest) = line.trim().strip_prefix(prefix) {
+                let end = rest.find([' ', '(']).unwrap_or(rest.len());
+                return Some(rest[..end].to_owned());
+            }
+        }
     }
-    found
+    None
 }
 
 /// What the test itself found: installed shell path to version, `None` when the shell
@@ -349,10 +365,6 @@ fn the_independent_non_interactive_list_matches_the_production_list() {
         "in the test list only: {extra_in_test:?}; in NON_INTERACTIVE_SHELLS only: {absent_from_test:?}"
     );
 }
-
-/// Shells that answer no `--version`, as stubs and as real programs: they reject it.
-#[cfg(unix)]
-const NO_VERSION: [&str; 2] = ["dash", "ash"];
 
 #[cfg(unix)]
 fn known_shell_names() -> impl Iterator<Item = &'static str> {
@@ -508,12 +520,9 @@ async fn live_shell_comparison(shells_file: &str) {
                 .await
                 .unwrap();
             let both = [out.stdout.clone(), out.stderr.clone()].concat();
-            let text = String::from_utf8_lossy(&both)
-                .replace(['\t', '\r', '\n'], " ")
-                .trim()
-                .to_owned();
-            (out.status.success() && !text.is_empty())
-                .then(|| independent_version(&text))
+            let text = String::from_utf8_lossy(&both).replace('\r', "");
+            (out.status.success() && !text.trim().is_empty())
+                .then(|| independent_version(base, &text))
                 .flatten()
         } else {
             None
@@ -1019,13 +1028,29 @@ const RAW_MACHINE: [(&str, Option<&str>); 13] = [
     ("/usr/bin/pwsh", Some("PowerShell 7.4.5\n")),
 ];
 
+/// The versions a person reads off the raw outputs above, written by hand and in the same
+/// order. They are not derived by any rule, so a rule that drops part of one fails here.
+const EXPECTED_VERSIONS: [Option<&str>; 13] = [
+    None,
+    Some("5.2.21"),
+    None,
+    Some("5.9"),
+    Some("4.0.2"),
+    Some("93u+m/1.0.8"),
+    Some("6.24.10"),
+    Some("6.24.10"),
+    Some("5.2.21"),
+    Some("0.99.1"),
+    Some("0.21.0"),
+    Some("0.18.4"),
+    Some("7.4.5"),
+];
+
 fn expected_from_raw() -> Shells {
     RAW_MACHINE
         .iter()
-        .map(|(path, raw)| {
-            let version = raw.and_then(independent_version);
-            ((*path).to_owned(), version)
-        })
+        .zip(EXPECTED_VERSIONS)
+        .map(|((path, _), version)| ((*path).to_owned(), version.map(str::to_owned)))
         .collect()
 }
 
@@ -1036,7 +1061,7 @@ fn probe_text(machine: &[(&str, Option<&str>)]) -> String {
     for (path, raw) in machine {
         let name = path.rsplit('/').next().unwrap();
         let version = raw.map_or(String::new(), |out| {
-            format!("{}\u{1f}0\u{1f}", out.replace('\n', " "))
+            format!("{}\u{1f}0\u{1f}", out.replace('\n', "\u{1e}"))
         });
         writeln!(text, "found\t{name}\t{path}\t{version}\tunknown\tno").unwrap();
     }
@@ -1134,15 +1159,10 @@ async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_version
         }
         let out = command.output().await.unwrap();
         let both = [out.stdout, out.stderr].concat();
-        let version = String::from_utf8_lossy(&both)
-            .replace(['\t', '\r', '\n'], " ")
-            .trim()
-            .to_owned();
+        let version = String::from_utf8_lossy(&both).replace('\r', "");
         expected.insert(
             path.to_ascii_lowercase(),
-            (!version.is_empty())
-                .then(|| independent_version(&version))
-                .flatten(),
+            independent_version(name, &version),
         );
     }
     assert!(!expected.is_empty(), "this machine has no shell at all");
@@ -1193,6 +1213,45 @@ fn controlled_path(dir: &std::path::Path) -> String {
     format!("{}:{}", dir.display(), tools.display())
 }
 
+/// What each stub shell prints for `--version`, and the version a person reads from it. Shells
+/// whose real banner is not a recognized one print an unrecognized line, so their version stays
+/// unknown. A shell with no entry rejects the flag, as dash does.
+#[cfg(unix)]
+const STUB_BANNERS: [(&str, &str, Option<&str>); 20] = [
+    ("sh", "GNU bash, version 9.9(1)-release", Some("9.9")),
+    ("bash", "GNU bash, version 9.9(1)-release", Some("9.9")),
+    ("rbash", "GNU bash, version 9.9(1)-release", Some("9.9")),
+    ("zsh", "zsh 9.9 (stub)", Some("9.9")),
+    ("fish", "fish, version 9.9", Some("9.9")),
+    ("csh", "tcsh 9.9 (Astron)", Some("9.9")),
+    ("tcsh", "tcsh 9.9 (Astron)", Some("9.9")),
+    (
+        "ksh",
+        "  version         sh (AT&T Research) 93u+m/1.0.8",
+        Some("93u+m/1.0.8"),
+    ),
+    ("mksh", "@(#)MIRBSD KSH R59 2020/10/31", Some("R59")),
+    ("pdksh", "Version AJM 93u+ 2012-08-01", Some("93u+")),
+    ("oksh", "Version AJM 93u+ 2012-08-01", Some("93u+")),
+    ("nu", "9.9", Some("9.9")),
+    ("elvish", "9.9", Some("9.9")),
+    ("xonsh", "xonsh/9.9", Some("9.9")),
+    ("yash", "Yet another shell, version 9.9", Some("9.9")),
+    ("pwsh", "PowerShell 9.9", Some("9.9")),
+    ("posh", "posh 9.9", None),
+    ("es", "es 9.9", None),
+    ("rc", "rc 9.9", None),
+    ("scsh", "scsh 9.9", None),
+];
+
+#[cfg(unix)]
+fn stub_banner(name: &str) -> Option<(&'static str, Option<&'static str>)> {
+    STUB_BANNERS
+        .iter()
+        .find(|(stub, _, _)| *stub == name)
+        .map(|(_, banner, version)| (*banner, *version))
+}
+
 #[cfg(unix)]
 fn stub_shells(dir: &std::path::Path, extra: &[(&str, &str)]) {
     use std::os::unix::fs::PermissionsExt;
@@ -1204,12 +1263,11 @@ fn stub_shells(dir: &std::path::Path, extra: &[(&str, &str)]) {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
     for name in known_shell_names() {
-        let body = if NO_VERSION.contains(&name) {
-            "#!/bin/sh\nexit 2\n".to_owned()
-        } else {
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{name} 9.9'; else exit 2; fi\n"
-            )
+        let body = match stub_banner(name) {
+            None => "#!/bin/sh\nexit 2\n".to_owned(),
+            Some((banner, _)) => format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{banner}'; else exit 2; fi\n"
+            ),
         };
         write_exec(dir, name, &body);
     }
@@ -1243,8 +1301,8 @@ async fn the_probe_reports_every_path_only_shell_with_the_version_it_answers() {
             .iter()
             .find(|s| s.path.starts_with(&prefix) && s.name == name)
             .unwrap_or_else(|| panic!("{name} was not discovered"));
-        let expected = (!NO_VERSION.contains(&name)).then(|| "9.9".to_owned());
-        assert_eq!(found.version, expected, "{name}");
+        let expected = stub_banner(name).and_then(|(_, version)| version);
+        assert_eq!(found.version.as_deref(), expected, "{name}");
         let login_flag = if ["elvish", "scsh"].contains(&name) {
             Vec::new()
         } else {
@@ -1564,6 +1622,7 @@ async fn a_non_interactive_entry_cannot_be_saved_as_the_default_shell() {
         signed_in: SignIn::Unknown,
         login: false,
         args: vec!["-l".into()],
+        observed_ms: None,
     });
     preflight
         .store
@@ -1816,6 +1875,21 @@ fn fact(
         signed_in,
         login,
         args: Vec::new(),
+        observed_ms: Some(10),
+    }
+}
+
+fn parsed(
+    status: CheckStatus,
+    note: Option<Reason>,
+    data: Vec<Discovery>,
+    cached: Option<bool>,
+) -> Parsed {
+    Parsed {
+        status,
+        note,
+        data,
+        cached,
     }
 }
 
@@ -1830,9 +1904,7 @@ fn verified(group: &str, data: Vec<Discovery>) -> ProbeResult {
     }
 }
 
-/// The merge rule for an inconclusive observation, one cell per outcome and fact kind:
-/// only a conclusive check (found, or confirmed absent) may drop or replace a verified fact.
-/// One verified fact set per probe group, for the merge-rule tests.
+/// The verified facts of each group, as a previous check left them (observed at 10).
 fn known(group: &str) -> Vec<Discovery> {
     match group {
         "shells" => vec![
@@ -1866,11 +1938,14 @@ fn known(group: &str) -> Vec<Discovery> {
     }
 }
 
+/// The merge table, one cell per group and reading. A check that did not conclude keeps the
+/// old facts with their own old times; a value the current check read, even an unknown one,
+/// is shown as read and is never put back; only a conclusive check drops a fact.
 #[test]
-fn an_inconclusive_observation_never_drops_or_replaces_a_verified_fact() {
+fn the_merge_table_has_one_answer_for_every_reading_of_every_group() {
     for group in scripts::GROUPS {
         let before = verified(group, known(group));
-        // Inconclusive: failed, overflow, timeout, a missing account, an unsupported check.
+        // Inconclusive reading: the old facts stay, each with its own old observation time.
         for (label, outcome) in [
             ("failed", Err(Reason::BadRecord)),
             ("overflow", Err(Reason::Overflow)),
@@ -1879,116 +1954,234 @@ fn an_inconclusive_observation_never_drops_or_replaces_a_verified_fact() {
             ("account failed", Err(Reason::AccountFailed)),
             ("account overflow", Err(Reason::AccountOverflow)),
             (
+                "empty scan, unverified account",
+                Err(Reason::NoShellsUnverified),
+            ),
+            (
                 "unsupported",
-                Ok(Parsed {
-                    status: CheckStatus::Unsupported,
-                    note: None,
-                    data: Vec::new(),
-                }),
+                Ok(parsed(CheckStatus::Unsupported, None, Vec::new(), None)),
             ),
         ] {
             let after = merge_probe(group, Some(&before), outcome, 20);
             assert_eq!(
                 after.data, before.data,
-                "{group} {label}: verified facts kept"
+                "{group} {label}: facts and their times kept"
             );
-            assert_eq!(
-                after.observed_ms,
-                Some(10),
-                "{group} {label}: old observation time"
-            );
+            assert_eq!(after.observed_ms, Some(10), "{group} {label}");
             assert_eq!(after.checked_ms, 20, "{group} {label}");
             assert_ne!(after.status, CheckStatus::Found, "{group} {label}");
         }
-        // Found: replaced, with a version or sign-in the check could not read kept.
-        let mut fresh = known(group);
-        for f in &mut fresh {
+        // Unknown by the answer: the check read no version and no sign-in state. That is the
+        // current reading, shown as read, and the old values are not put back.
+        let mut unknown = known(group);
+        for f in &mut unknown {
             f.version = None;
             f.signed_in = SignIn::Unknown;
         }
-        let found = Parsed {
-            status: CheckStatus::Found,
-            note: None,
-            data: fresh,
-        };
-        let after = merge_probe(group, Some(&before), Ok(found), 20);
-        assert_eq!(
-            after.data, before.data,
-            "{group} found: unreadable parts kept"
+        let after = merge_probe(
+            group,
+            Some(&before),
+            Ok(parsed(CheckStatus::Found, None, unknown, None)),
+            20,
         );
-        assert_eq!(after.observed_ms, Some(20), "{group} found");
-        let changed = Parsed {
-            status: CheckStatus::Found,
-            note: None,
-            data: vec![fact(
-                "new",
-                "/usr/local/bin/new",
-                Some("9.9"),
-                SignIn::SignedOut,
-                false,
-            )],
-        };
-        let after = merge_probe(group, Some(&before), Ok(changed), 20);
+        for f in &after.data {
+            assert_eq!(
+                f.version, None,
+                "{group}: an unreadable version stays unknown"
+            );
+            assert_eq!(
+                f.signed_in,
+                SignIn::Unknown,
+                "{group}: an unreadable sign-in stays unknown"
+            );
+            assert_eq!(f.observed_ms, Some(20), "{group}: observed now");
+        }
+        assert_eq!(after.observed_ms, Some(20));
+        // Found: replaced, every fact observed now.
+        let changed = vec![fact(
+            "new",
+            "/usr/local/bin/new",
+            Some("9.9"),
+            SignIn::SignedOut,
+            false,
+        )];
+        let after = merge_probe(
+            group,
+            Some(&before),
+            Ok(parsed(CheckStatus::Found, None, changed, None)),
+            20,
+        );
         assert_eq!(after.data.len(), 1, "{group} found: replaced");
+        assert_eq!(after.data[0].observed_ms, Some(20));
         // Confirmed absent by a clean check: dropped.
-        let absent = Parsed {
-            status: CheckStatus::NotFound,
-            note: Some(Reason::NotInstalled),
-            data: Vec::new(),
-        };
+        let absent = parsed(
+            CheckStatus::NotFound,
+            Some(Reason::NotInstalled),
+            Vec::new(),
+            None,
+        );
         let after = merge_probe(group, Some(&before), Ok(absent), 20);
         assert!(after.data.is_empty(), "{group} absent");
-        assert_eq!(after.status, CheckStatus::NotFound);
     }
-    // The login shell: an unverified lookup keeps the verified one, even unlisted now.
+}
+
+/// The login shell under an unverified account lookup, by what the probe found of the cached
+/// shell, and the record limit on the merged result.
+#[test]
+fn the_login_shell_cells_of_the_merge_table() {
     let before = verified("shells", known("shells"));
-    let missing = Parsed {
-        status: CheckStatus::Found,
-        note: Some(Reason::AccountMissing),
-        data: vec![fact(
+    let scan = || {
+        vec![fact(
             "bash",
             "/bin/bash",
             Some("5.2"),
             SignIn::Unknown,
             false,
-        )],
+        )]
     };
-    let after = merge_probe("shells", Some(&before), Ok(missing), 20);
-    let login: Vec<_> = after
-        .data
-        .iter()
-        .filter(|s| s.login)
-        .map(|s| s.path.as_str())
+    let logins = |probe: &ProbeResult| -> Vec<String> {
+        probe
+            .data
+            .iter()
+            .filter(|s| s.login)
+            .map(|s| s.path.clone())
+            .collect()
+    };
+    for (cached, kept) in [(Some(true), true), (None, true), (Some(false), false)] {
+        let outcome = parsed(
+            CheckStatus::Found,
+            Some(Reason::AccountMissing),
+            scan(),
+            cached,
+        );
+        let after = merge_probe("shells", Some(&before), Ok(outcome), 20);
+        assert_eq!(
+            logins(&after),
+            if kept {
+                vec!["/opt/x/zsh".to_owned()]
+            } else {
+                vec![]
+            },
+            "{cached:?}"
+        );
+        if kept {
+            let old = after.data.iter().find(|s| s.path == "/opt/x/zsh").unwrap();
+            assert_eq!(old.observed_ms, Some(10), "a kept shell keeps its own time");
+        }
+        let listed = after.data.iter().find(|s| s.path == "/bin/bash").unwrap();
+        assert_eq!(listed.observed_ms, Some(20));
+    }
+    // A full scan and a kept login shell: at most 64 facts, the login shell stays, and the
+    // facts dropped are the last ones.
+    let full: Vec<_> = (0..MAX_RECORDS)
+        .map(|i| fact("s", &format!("/bin/s{i}"), None, SignIn::Unknown, false))
         .collect();
-    assert_eq!(login, ["/opt/x/zsh"]);
-    assert_eq!(
-        after.reason.as_deref(),
-        Some(Reason::AccountMissing.message())
+    let outcome = parsed(
+        CheckStatus::Found,
+        Some(Reason::AccountMissing),
+        full,
+        Some(true),
     );
+    let after = merge_probe("shells", Some(&before), Ok(outcome), 20);
+    assert_eq!(after.data.len(), MAX_RECORDS);
+    assert_eq!(logins(&after), ["/opt/x/zsh"]);
+    assert_eq!(after.data[0].path, "/bin/s0");
+    assert!(
+        after
+            .data
+            .iter()
+            .all(|s| s.path != format!("/bin/s{}", MAX_RECORDS - 1))
+    );
+}
+
+const VERIFIED_ROUND: &str = "account\tfound\tdev:x:1:1::/h:/opt/x/zsh\nfound\tzsh\t/opt/x/zsh\tzsh 5.9\tunknown\tyes\nfound\tbash\t/bin/bash\tbash 5\tunknown\tno\n";
+
+/// Runs a verified round, picks the login shell as the default, then runs `second` and returns
+/// the inventory before and after together with the requests the probe received.
+async fn two_rounds(second: &str) -> (HostInventory, HostInventory, Arc<Fake>) {
+    let mut responses = round(VERIFIED_ROUND);
+    responses.extend(round(second));
+    let (preflight, fake) = setup(responses);
+    preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
+        .await
+        .unwrap();
+    let before = preflight
+        .set_default_shell(&HostRef::Local, "/opt/x/zsh", 2)
+        .await
+        .unwrap();
+    let after = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 3)
+        .await
+        .unwrap();
+    (before, after, fake)
 }
 
 #[tokio::test]
 async fn an_unverified_login_lookup_keeps_the_shell_the_next_terminal_starts() {
-    let verified_round = "account\tfound\tdev:x:1:1::/h:/opt/x/zsh\nfound\tzsh\t/opt/x/zsh\tzsh 5.9\tunknown\tyes\nfound\tbash\t/bin/bash\tbash 5\tunknown\tno\n";
-    let missing_round = "account\tmissing\t\nfound\tbash\t/bin/bash\tbash 5\tunknown\tno\n";
-    let mut responses = round(verified_round);
-    responses.extend(round(missing_round));
-    let (preflight, _) = setup(responses);
-    let before = preflight
-        .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
-        .await
-        .unwrap();
+    // The cached shell is still executable: it stays in the inventory, and the launch choice
+    // and the chosen default are the same as before.
+    let (before, after, fake) = two_rounds(
+        "cached\tyes\naccount\tmissing\t\nfound\tbash\t/bin/bash\tbash 5\tunknown\tno\n",
+    )
+    .await;
     let choice = before.default_launch().map(|s| s.path.clone());
     assert_eq!(choice.as_deref(), Some("/opt/x/zsh"));
-    let after = preflight
-        .preflight_run(&HostRef::Local, OsFamily::Posix, 2)
-        .await
-        .unwrap();
     assert!(
         after.shell("/opt/x/zsh").is_some(),
-        "the original path stays in the inventory"
+        "the original path stays"
     );
     assert_eq!(after.default_launch().map(|s| s.path.clone()), choice);
+    assert_eq!(after.default_shell.as_deref(), Some("/opt/x/zsh"));
+    // The second shells probe was handed the cached path as its own argument, not in its text.
+    let requests = fake.requests.lock().unwrap();
+    let shells = requests
+        .iter()
+        .filter(|r| r.argv[2].contains("lookup()"))
+        .nth(1)
+        .unwrap();
+    assert_eq!(shells.argv[3..], ["tauminus", "/opt/x/zsh"]);
+    assert!(!shells.argv[2].contains("/opt/x/zsh"));
+}
+
+#[tokio::test]
+async fn an_empty_scan_with_an_inconclusive_account_is_not_a_proof_of_absence() {
+    let (before, after, _) = two_rounds("cached\tyes\naccount\tmissing\t\n").await;
+    let shells = after.probe("shells").unwrap();
+    assert_eq!(shells.status, CheckStatus::Failed);
+    assert_eq!(
+        shells.reason.as_deref(),
+        Some(Reason::NoShellsUnverified.message())
+    );
+    assert_eq!(shells.data, before.probe("shells").unwrap().data);
+    assert_eq!(
+        after.default_shell.as_deref(),
+        Some("/opt/x/zsh"),
+        "the default stays"
+    );
+    assert_eq!(
+        after.default_launch().map(|s| s.path.clone()).as_deref(),
+        Some("/opt/x/zsh")
+    );
+}
+
+#[tokio::test]
+async fn a_cached_shell_the_probe_proves_gone_is_dropped_and_bash_is_offered() {
+    let (_, after, _) =
+        two_rounds("cached\tno\naccount\tmissing\t\nfound\tbash\t/bin/bash\tbash 5\tunknown\tno\n")
+            .await;
+    assert!(
+        after.shell("/opt/x/zsh").is_none(),
+        "a removed shell is dropped"
+    );
+    assert_eq!(
+        after.default_shell, None,
+        "and so is the default that named it"
+    );
+    assert_eq!(
+        after.default_launch().map(|s| s.path.clone()).as_deref(),
+        Some("/bin/bash")
+    );
 }
 
 /// Reasons are a closed set: every message is fixed, and none could carry host text.
@@ -2076,4 +2269,156 @@ async fn hostile_output_never_reaches_the_inventory() {
             }
         }
     }
+}
+
+/// Versions come only from recognized banner lines: a warning line before the banner, even one
+/// that starts with a digit, is discarded, and a token in the banner line that does not have the
+/// version shape is not accepted.
+#[test]
+fn a_version_is_read_only_from_a_recognized_banner_line() {
+    let credential = "1234abcd5678efgh9012";
+    let read = |tool: &str, output: &str| parse_version(tool, output);
+    // The complete ksh version stays whole.
+    assert_eq!(
+        read("ksh", "  version         sh (AT&T Research) 93u+m/1.0.8").as_deref(),
+        Some("93u+m/1.0.8")
+    );
+    assert_eq!(
+        read("mksh", "@(#)MIRBSD KSH R59 2020/10/31").as_deref(),
+        Some("R59")
+    );
+    // A warning before the banner is discarded, whatever it starts with.
+    for warning in [
+        format!("warning: key {credential} expired"),
+        format!("{credential} is deprecated"),
+        format!("{credential}"),
+        format!("9.9.9.9 token={credential}"),
+    ] {
+        let output = format!("{warning}\u{1e}GNU bash, version 5.2.21(1)-release (x86_64)");
+        assert_eq!(
+            read("bash", &output).as_deref(),
+            Some("5.2.21"),
+            "{warning}"
+        );
+        // With no banner line at all the version is unknown, not the warning.
+        assert_eq!(read("bash", &warning), None, "{warning}");
+    }
+    // A bare-version tool counts only when the version is the whole output.
+    assert_eq!(read("nu", "0.99.1").as_deref(), Some("0.99.1"));
+    assert_eq!(read("nu", &format!("{credential}.x\u{1e}0.99.1")), None);
+    // A token in the banner line that lacks the version shape is not accepted.
+    for banner in [
+        "zsh ghp_abcDEF123456",
+        "zsh 5.9=secret",
+        "zsh 5.9\u{1b}[31m",
+        &format!("zsh 5.{}", "9".repeat(70)),
+    ] {
+        assert_eq!(read("zsh", banner), None, "{banner:?}");
+    }
+    // A banner of another tool is not read.
+    assert_eq!(read("zsh", "GNU bash, version 5.2.21(1)-release"), None);
+}
+
+fn parse_version(tool: &str, output: &str) -> Option<String> {
+    outcome::version(tool, output)
+}
+
+#[tokio::test]
+async fn an_unreadable_auth_answer_shows_unknown_with_the_current_time_not_the_old_signed_in() {
+    let signed_in = "found\tcodex\t/usr/bin/codex\tcodex-cli 1.0\u{1f}0\u{1f}\tunknown\tno\nauth\tcodex\tLogged in using ChatGPT \u{1f}0\u{1f}\n";
+    let unreadable = "found\tcodex\t/usr/bin/codex\tcodex-cli 1.0\u{1f}0\u{1f}\tunknown\tno\nauth\tcodex\tsomething unexpected \u{1f}1\u{1f}\n";
+    let mut first = round("");
+    first[4] = output(signed_in);
+    let mut second = round("");
+    second[4] = output(unreadable);
+    first.extend(second);
+    let (preflight, _) = setup(first);
+    let before = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        before.probe("codex").unwrap().data[0].signed_in,
+        SignIn::SignedIn
+    );
+    let after = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 2)
+        .await
+        .unwrap();
+    let codex = after.probe("codex").unwrap();
+    assert_eq!(codex.status, CheckStatus::Found);
+    assert_eq!(
+        codex.data[0].signed_in,
+        SignIn::Unknown,
+        "the current reading is shown"
+    );
+    assert_eq!(
+        codex.data[0].observed_ms,
+        Some(2),
+        "with the time it was read"
+    );
+    assert_eq!(codex.data[0].version.as_deref(), Some("1.0"));
+}
+
+/// A store whose row cannot be read until something is written over it.
+struct Corrupt(Mutex<Option<HostInventory>>);
+impl InventoryStore for Corrupt {
+    fn get<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Result<HostInventory, StateError>> {
+        Box::pin(async {
+            self.0
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| StateError::Corrupt("unreadable inventory".to_owned()))
+        })
+    }
+    fn put<'a>(
+        &'a self,
+        _: &'a HostRef,
+        inventory: &'a HostInventory,
+        _: i64,
+    ) -> BoxFuture<'a, Result<(), StateError>> {
+        Box::pin(async move {
+            *self.0.lock().unwrap() = Some(inventory.clone());
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_row_is_reported_by_reads_only_and_a_refresh_replaces_it() {
+    let fake = Arc::new(Fake {
+        responses: Mutex::new(round("found\tbash\t/bin/bash\tbash 5\tunknown\tyes\n").into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let preflight = Preflight::new(
+        fake,
+        Arc::new(Corrupt(Mutex::new(None))),
+        Arc::new(Bind::default()),
+    );
+    assert!(
+        preflight.inventory_get(&HostRef::Local).await.is_err(),
+        "reported by the read"
+    );
+    // A default change on an unreadable row finds no previous inventory and refuses cleanly.
+    assert!(
+        preflight
+            .set_default_shell(&HostRef::Local, "/bin/bash", 1)
+            .await
+            .is_err()
+    );
+    // A refresh does not fail on the row: it counts as no previous inventory and replaces it.
+    let refreshed = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 2)
+        .await
+        .unwrap();
+    assert!(refreshed.shell("/bin/bash").is_some());
+    assert_eq!(
+        preflight.inventory_get(&HostRef::Local).await.unwrap(),
+        refreshed
+    );
+    preflight
+        .set_default_shell(&HostRef::Local, "/bin/bash", 3)
+        .await
+        .unwrap();
 }

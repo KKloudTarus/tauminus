@@ -8,6 +8,7 @@ import { render } from "vitest-browser-react";
 import "@/design/tokens.css";
 import "@/design/primitives.css";
 import { fakeInventory, fakePreflight } from "@/ipc/fake-preflight.ts";
+import type { InventoryView, PreflightClient } from "@/ipc/index.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 
 import { SettingsDialog } from "./SettingsDialog.tsx";
@@ -63,5 +64,59 @@ describe("Terminal group environment", () => {
   it("offers no check for a non-SSH host", async () => {
     await open("h2");
     await expect.element(page.getByText(/is not an SSH host/)).toBeVisible();
+  });
+
+  it("labels a fact kept from an earlier check with its own time, and not a fresh one", async () => {
+    const capability = { enabled: true, needsUpdate: false, reason: null };
+    const view: InventoryView = {
+      defaultShell: null,
+      tmuxControl: capability,
+      herdrBackgroundSessions: capability,
+      probes: [
+        {
+          group: "shells",
+          status: "found",
+          reason: "no account entry: the login shell is unverified",
+          checkedMs: 2_000_000,
+          observedMs: 2_000_000,
+          data: [
+            {
+              name: "bash",
+              path: "/bin/bash",
+              version: "5.2",
+              signedIn: "unknown",
+              login: false,
+              args: [],
+              observedMs: 2_000_000,
+            },
+            {
+              name: "zsh",
+              path: "/opt/x/zsh",
+              version: "5.9",
+              signedIn: "unknown",
+              login: true,
+              args: [],
+              observedMs: 1_000_000,
+            },
+          ],
+        },
+      ],
+    };
+    const client: PreflightClient = {
+      get: () => Promise.resolve(view),
+      run: () => Promise.resolve(view),
+      setDefaultShell: () => Promise.resolve(view),
+    };
+    await render(
+      <SettingsDialog
+        client={fakeSettings()}
+        hosts={HOSTS}
+        group="terminal"
+        preflight={client}
+        onClose={() => undefined}
+      />,
+    );
+    await expect.element(page.getByText(/zsh, 5.9, last seen/)).toBeVisible();
+    await expect.element(page.getByText(/^bash, 5.2$/)).toBeVisible();
   });
 });

@@ -20,6 +20,20 @@ pub(crate) struct PreflightState(
     pub(crate) Option<(Arc<Preflight>, Arc<dyn HostFolders>)>,
     pub(crate) Option<Arc<tauminus_app::SshHosts>>,
 );
+/// Whether `path` is an existing, executable file on this computer.
+fn runnable_here(path: &str) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| {
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = true;
+        meta.is_file() && executable
+    })
+}
+
 impl PreflightState {
     pub(crate) fn ready(&self) -> Result<&(Arc<Preflight>, Arc<dyn HostFolders>), CommandError> {
         self.0.as_ref().ok_or_else(|| {
@@ -69,7 +83,19 @@ impl PreflightState {
     /// The inventory of This computer for a launch, or `None` when it is unavailable
     /// or unreadable (corrupt, or written by a newer version).
     pub(crate) async fn local_for_launch(&self) -> Option<HostInventory> {
-        self.0.as_ref()?.0.inventory_get(&HostRef::Local).await.ok()
+        let mut inventory = self
+            .0
+            .as_ref()?
+            .0
+            .inventory_get(&HostRef::Local)
+            .await
+            .ok()?;
+        // A cached shell is offered only while it is still an executable file here. The
+        // check is at launch, on this computer's filesystem.
+        for probe in inventory.probes.iter_mut().filter(|p| p.group == "shells") {
+            probe.data.retain(|shell| runnable_here(&shell.path));
+        }
+        Some(inventory)
     }
 
     /// The shell a saved host's next terminal starts, when its inventory names one
@@ -121,6 +147,7 @@ struct DiscoveryView {
     signed_in: String,
     login: bool,
     args: Vec<String>,
+    observed_ms: Option<f64>,
 }
 #[derive(Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -186,6 +213,7 @@ impl From<HostInventory> for InventoryView {
                             .into(),
                             login: d.login,
                             args: d.args,
+                            observed_ms: d.observed_ms.map(timestamp),
                         })
                         .collect(),
                 })
@@ -399,6 +427,7 @@ mod tests {
             signed_in: SignIn::Unknown,
             login,
             args: vec!["-l".into()],
+            observed_ms: None,
         }
     }
     fn inventory(
@@ -563,5 +592,39 @@ mod tests {
             .unwrap();
         let state = state_over(&memory, Some(binding));
         assert_eq!(state.saved_shell(&login).await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cached_shell_that_is_gone_is_not_offered_at_launch() {
+        let memory = Arc::new(MemoryStateStore::default());
+        let mut stored = inventory(
+            CheckStatus::Found,
+            vec![shell("/opt/removed/zsh", true), shell("/bin/sh", false)],
+            Some("/opt/removed/zsh"),
+        );
+        stored.host_binding = None;
+        tauminus_store::preflight::StateInventory::new(Arc::clone(&memory) as Arc<dyn StateStore>)
+            .put(&HostRef::Local, &stored, 1)
+            .await
+            .unwrap();
+        let state = state_over(&memory, None);
+        let launch = state.local_for_launch().await.unwrap();
+        assert_eq!(
+            launch.default_launch().map(|s| s.path.as_str()),
+            Some("/bin/sh"),
+            "the removed login shell and the default that named it are skipped"
+        );
+        let views = crate::commands::inventory_shell_views(&launch);
+        assert_eq!(views.len(), 1);
+        // The stored inventory itself is not rewritten by a launch.
+        let kept = state
+            .ready()
+            .unwrap()
+            .0
+            .inventory_get(&HostRef::Local)
+            .await
+            .unwrap();
+        assert!(kept.shell("/opt/removed/zsh").is_some());
     }
 }

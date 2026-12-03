@@ -52,6 +52,8 @@ struct Fact {
     signed_in: String,
     login: bool,
     args: Vec<String>,
+    #[serde(default)]
+    observed_ms: Option<i64>,
 }
 
 fn invalid() -> StateError {
@@ -92,6 +94,7 @@ fn encode(inventory: &HostInventory) -> Result<String, StateError> {
                         .to_owned(),
                         login: d.login,
                         args: d.args.clone(),
+                        observed_ms: d.observed_ms,
                     })
                     .collect(),
             })
@@ -133,6 +136,7 @@ fn decode(payload: &str) -> Result<HostInventory, StateError> {
                 signed_in,
                 login: d.login,
                 args: d.args,
+                observed_ms: d.observed_ms,
             });
         }
         probes.push(ProbeResult {
@@ -166,11 +170,14 @@ impl InventoryStore for StateInventory {
         checked_ms: i64,
     ) -> BoxFuture<'a, Result<(), StateError>> {
         Box::pin(async move {
+            let payload = encode(inventory)?;
+            // The app never writes a row its own decoder cannot read.
+            decode(&payload)?;
             self.state
                 .put_inventory(
                     key(host),
                     InventoryCacheRecord {
-                        payload: encode(inventory)?,
+                        payload,
                         fetched_ms: checked_ms,
                     },
                 )
@@ -206,6 +213,7 @@ mod tests {
                     signed_in: SignIn::Unknown,
                     login: true,
                     args: vec!["-l".into()],
+                    observed_ms: None,
                 }],
             }],
             default_shell: Some("/bin/fish".into()),
@@ -226,5 +234,134 @@ mod tests {
             .await
             .unwrap();
         assert!(store.get(&other).await.is_err());
+    }
+
+    fn fact(path: String, name: String, version: Option<String>) -> Discovery {
+        Discovery {
+            name,
+            path,
+            version,
+            signed_in: SignIn::Unknown,
+            login: false,
+            args: vec!["-l".into()],
+            observed_ms: Some(1),
+        }
+    }
+
+    fn probe(group: &str, facts: usize, long: bool) -> ProbeResult {
+        ProbeResult {
+            group: group.into(),
+            status: CheckStatus::Found,
+            reason: Some("x".repeat(if long { 90 } else { 3 })),
+            checked_ms: 5,
+            observed_ms: Some(5),
+            data: (0..facts)
+                .map(|i| {
+                    if long {
+                        fact(
+                            format!("/{}{i}", "p".repeat(500)),
+                            "n".repeat(64),
+                            Some("9".repeat(64)),
+                        )
+                    } else {
+                        fact(format!("/bin/s{i}"), "s".into(), None)
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// The app never writes a row its own decoder cannot read: at every limit, a write either
+    /// reads back exactly or is refused at write time, and a refused write leaves the old row.
+    #[tokio::test]
+    async fn every_limit_round_trips_or_is_refused_at_write_time() {
+        let groups = [
+            "os", "shells", "access", "claude", "codex", "opencode", "gemini", "runtimes",
+        ];
+        let mut cases: Vec<(String, HostInventory)> = Vec::new();
+        for n in [0, 1, 63, 64, 65] {
+            cases.push((
+                format!("{n} facts"),
+                HostInventory {
+                    probes: vec![probe("shells", n, false)],
+                    ..HostInventory::default()
+                },
+            ));
+        }
+        cases.push((
+            "longest strings".into(),
+            HostInventory {
+                probes: vec![probe("shells", 64, true)],
+                ..HostInventory::default()
+            },
+        ));
+        cases.push((
+            "eight groups".into(),
+            HostInventory {
+                probes: groups.iter().map(|g| probe(g, 4, false)).collect(),
+                ..HostInventory::default()
+            },
+        ));
+        cases.push((
+            "eight groups of 64".into(),
+            HostInventory {
+                probes: groups.iter().map(|g| probe(g, 64, false)).collect(),
+                ..HostInventory::default()
+            },
+        ));
+        cases.push((
+            "nine groups".into(),
+            HostInventory {
+                probes: (0..9).map(|i| probe(&format!("g{i}"), 1, false)).collect(),
+                ..HostInventory::default()
+            },
+        ));
+        for (label, inventory) in cases {
+            let state = Arc::new(tauminus_app::state::MemoryStateStore::default());
+            let store = StateInventory::new(state);
+            let old = HostInventory {
+                default_shell: Some("/bin/old".into()),
+                ..HostInventory::default()
+            };
+            store.put(&HostRef::Local, &old, 1).await.unwrap();
+            match store.put(&HostRef::Local, &inventory, 2).await {
+                Ok(()) => assert_eq!(
+                    store.get(&HostRef::Local).await.unwrap(),
+                    inventory,
+                    "{label}"
+                ),
+                Err(_) => assert_eq!(
+                    store.get(&HostRef::Local).await.unwrap(),
+                    old,
+                    "{label}: a refused write leaves the old row readable"
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_the_decoder_refuses_is_never_written() {
+        let state = Arc::new(tauminus_app::state::MemoryStateStore::default());
+        let store = StateInventory::new(state.clone());
+        let too_many = HostInventory {
+            probes: vec![probe("shells", 65, false)],
+            ..HostInventory::default()
+        };
+        assert!(store.put(&HostRef::Local, &too_many, 1).await.is_err());
+        assert!(
+            state
+                .inventory(key(&HostRef::Local))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Exactly the maximum, as a merge with a kept login shell produces, reads back.
+        let mut full = HostInventory {
+            probes: vec![probe("shells", 64, false)],
+            ..HostInventory::default()
+        };
+        full.probes[0].data[63].login = true;
+        store.put(&HostRef::Local, &full, 2).await.unwrap();
+        assert_eq!(store.get(&HostRef::Local).await.unwrap(), full);
     }
 }

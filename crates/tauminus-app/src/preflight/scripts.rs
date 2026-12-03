@@ -9,9 +9,23 @@ pub(super) const GROUPS: [&str; 8] = [
     "os", "shells", "access", "claude", "codex", "opencode", "gemini", "runtimes",
 ];
 
+#[cfg(test)]
 pub(super) fn argv(family: OsFamily, group: &str) -> Vec<String> {
+    argv_for(family, group, None)
+}
+
+/// The argv of a group. A cached login shell path, when there is one, is a separate argument
+/// of the script (`$1`) and never part of its text, so no host data is interpolated.
+pub(super) fn argv_for(family: OsFamily, group: &str, cached: Option<&str>) -> Vec<String> {
     match family {
-        OsFamily::Posix => vec!["sh".into(), "-c".into(), posix(group)],
+        OsFamily::Posix => {
+            let mut argv = vec!["sh".into(), "-c".into(), posix(group)];
+            if let Some(path) = cached.filter(|_| group == "shells") {
+                argv.push("tauminus".into());
+                argv.push(path.to_owned());
+            }
+            argv
+        }
         OsFamily::Windows => vec![
             "powershell.exe".into(),
             "-NoLogo".into(),
@@ -33,7 +47,7 @@ emit() {
     # The version command runs once, through the stream HostExec counts: output over the
     # cap fails the group before the exit status is read. A soft shell (5th argument) may
     # reject the flag, so its status is marked and the parser decides after the cap check.
-    (set +e; "$2" "$3" 2>&1 </dev/null; s=$?; [ "${5:-}" != soft ] || s=soft-$s; printf '\037%s\037' "$s") | tr '\t\r\n' '   '
+    (set +e; "$2" "$3" 2>&1 </dev/null; s=$?; [ "${5:-}" != soft ] || s=soft-$s; printf '\037%s\037' "$s") | tr '\t\r\n' '  \036'
   fi
   printf '\tunknown\t%s\n' "$4"
 }
@@ -102,6 +116,11 @@ fn shells_body() -> Cow<'static, str> {
         .copied()
         .collect();
     let template = r#"login=${SHELL:-}
+# The cached login shell, when one is passed as $1: tested here, in the counted stream, so a
+# shell that was removed is dropped only when this run proves it is gone.
+for cached in "$@"; do
+  if [ -f "$cached" ] && [ -x "$cached" ]; then printf 'cached\tyes\n'; else printf 'cached\tno\n'; fi
+done
 nl='
 '
 # One bounded lookup for the account database. The command runs once, and its output and
@@ -184,7 +203,7 @@ pub(super) const OVER_CAP: &str = "over-cap";
 const WINDOWS: &str = r#"$ErrorActionPreference = 'Stop'
 $deadline = [DateTime]::UtcNow.AddSeconds(10)
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-function Clean($value) { "$value" -replace '[\t\r\n]', ' ' }
+function Clean($value) { ("$value" -replace '[\t\r]', ' ') -replace '\n', [string][char]30 }
 function Found($name, $path, $version, $signed = 'unknown', $login = 'no') {
   [Console]::WriteLine("found`t$name`t$path`t$version`t$signed`t$login")
 }

@@ -782,6 +782,7 @@ export type DiscoveryView = {
 	signedIn: string,
 	login: boolean,
 	args: string[],
+	observedMs: number | null,
 };
 
 export type DroppedFiles = {

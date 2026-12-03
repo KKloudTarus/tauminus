@@ -8,7 +8,7 @@
 //! after a label filter. [`merge_probe`] is the single place that decides what happens to
 //! a previously verified fact when a check is conclusive or not.
 
-use tauminus_domain::preflight::{CheckStatus, Discovery, ProbeResult, SignIn};
+use tauminus_domain::preflight::{CheckStatus, Discovery, ProbeResult};
 
 /// Every reason the inventory can state, as a code with a fixed message. Nothing a host or
 /// a program wrote can become part of one.
@@ -24,6 +24,7 @@ pub enum Reason {
     AccountFailed,
     AccountOverflow,
     AccountMissing,
+    NoShellsUnverified,
     VersionFailed,
     ProbeExited,
     Unreachable,
@@ -42,7 +43,7 @@ pub enum Reason {
 impl Reason {
     /// Every code, for the tests that check the closed set.
     #[cfg(test)]
-    pub(super) const ALL: [Self; 23] = [
+    pub(super) const ALL: [Self; 24] = [
         Self::Timeout,
         Self::Overflow,
         Self::ToolOverflow,
@@ -53,6 +54,7 @@ impl Reason {
         Self::AccountFailed,
         Self::AccountOverflow,
         Self::AccountMissing,
+        Self::NoShellsUnverified,
         Self::VersionFailed,
         Self::ProbeExited,
         Self::Unreachable,
@@ -82,6 +84,9 @@ impl Reason {
             Self::AccountFailed => "the account lookup failed",
             Self::AccountOverflow => "account lookup output exceeded the capture limit",
             Self::AccountMissing => "no account entry: the login shell is unverified",
+            Self::NoShellsUnverified => {
+                "no shell was found and the login shell could not be verified"
+            }
             Self::VersionFailed => "a version check did not complete",
             Self::ProbeExited => "the probe exited with an error",
             Self::Unreachable => "the host could not be reached",
@@ -106,6 +111,9 @@ pub(super) struct Parsed {
     /// A fixed note on a conclusive result, such as an unverified login shell.
     pub(super) note: Option<Reason>,
     pub(super) data: Vec<Discovery>,
+    /// What the probe found when it tested the cached login shell: `Some(true)` still
+    /// executable, `Some(false)` proven gone, `None` not tested.
+    pub(super) cached: Option<bool>,
 }
 
 /// Characters that reorder or hide text: bidirectional controls and zero-width marks.
@@ -113,17 +121,111 @@ fn hides_text(c: char) -> bool {
     matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{061c}')
 }
 
-/// The first version-shaped token of a tool's output: digits and dots, then letters,
-/// hyphens and plus signs, 64 characters at most. A leading `v` is dropped. Anything else
-/// the tool printed is discarded.
-pub(super) fn version(text: &str) -> Option<String> {
-    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))) {
-        let word = word.strip_prefix('v').unwrap_or(word);
-        if word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            return Some(word.chars().take(64).collect());
+/// A version token: it starts with a digit, holds only letters, digits, dot, hyphen, plus,
+/// slash and underscore, and is 64 characters at most. `93u+m/1.0.8` is one token.
+fn token_shape(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 64
+        && token.as_bytes()[0].is_ascii_digit()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'/' | b'_'))
+}
+
+/// The token at the start of `text`, when it has the token shape and ends the text, a space
+/// or an opening parenthesis. Anything else after it is ignored.
+fn leading_token(text: &str) -> Option<&str> {
+    let end = text.find([' ', '(']).unwrap_or(text.len());
+    let token = &text[..end];
+    token_shape(token).then_some(token)
+}
+
+/// A version printed alone on its line: dotted, so a bare number is never one.
+fn bare_token(line: &str) -> Option<&str> {
+    leading_token(line).filter(|t| t.len() == line.len() && t.contains('.'))
+}
+
+/// The first word of `line` after `lead` that has the token shape.
+fn word_after<'a>(line: &'a str, lead: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(lead)?;
+    rest.split(' ').find(|word| token_shape(word))
+}
+
+/// The version a recognized banner line carries, for the tool that printed it. Each tool has
+/// its own patterns; a line that matches none is not a banner and is never read.
+fn banner_version<'a>(tool: &str, line: &'a str, alone: bool) -> Option<&'a str> {
+    let after = |lead: &str| line.strip_prefix(lead).and_then(leading_token);
+    let bash = || after("GNU bash, version ");
+    let zsh = || after("zsh ");
+    let fish = || after("fish, version ");
+    let tcsh = || after("tcsh ");
+    let pwsh = || after("PowerShell ");
+    let xonsh = || after("xonsh/");
+    let yash = || after("Yet another shell, version ");
+    let ksh = || {
+        // ksh93 prints `  version         sh (AT&T Research) 93u+m/1.0.8` or
+        // `Version AJM 93u+ 2012-08-01`; mksh prints `@(#)MIRBSD KSH R59 2020/10/31`.
+        let trimmed = line.trim_start();
+        word_after(trimmed, "version")
+            .or_else(|| word_after(trimmed, "Version"))
+            .or_else(|| {
+                let rest = line
+                    .strip_prefix("@(#)MIRBSD KSH ")
+                    .or_else(|| line.strip_prefix("@(#)LEGACY KSH "))?;
+                let word = rest.split(' ').next()?;
+                let digits = word.strip_prefix('R')?;
+                (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(word)
+            })
+    };
+    match tool.strip_suffix(".exe").unwrap_or(tool) {
+        "bash" | "rbash" => bash(),
+        "zsh" => zsh(),
+        "fish" => fish(),
+        "tcsh" | "csh" => tcsh(),
+        "pwsh" => pwsh(),
+        "xonsh" => xonsh(),
+        "yash" => yash(),
+        "ksh" | "mksh" | "pdksh" | "oksh" => ksh(),
+        // These print the bare version and nothing else, so it counts only as the one line.
+        "nu" | "elvish" | "powershell" => bare_token(line).filter(|_| alone),
+        "sh" => bash().or_else(zsh).or_else(tcsh).or_else(ksh).or_else(yash),
+        "cmd" => line
+            .strip_prefix("Microsoft Windows [Version ")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .filter(|token| token_shape(token)),
+        "claude" => line
+            .strip_suffix(" (Claude Code)")
+            .filter(|token| token_shape(token)),
+        "codex" => after("codex-cli ").or_else(|| after("codex ")),
+        "opencode" | "gemini" => {
+            after(&format!("{tool} ")).or_else(|| bare_token(line).filter(|_| alone))
         }
+        "herdr-core" => after("herdr-core ").or_else(|| bare_token(line).filter(|_| alone)),
+        "tmux" => after("tmux "),
+        _ => None,
     }
-    None
+}
+
+/// The version of a tool from its output (lines joined by U+001E or newlines): the version of
+/// the first line that is the tool's banner. A line that is not a banner is discarded, so
+/// text a program prints around its banner never reaches the inventory. No banner, no version.
+pub(super) fn version(tool: &str, output: &str) -> Option<String> {
+    let lines: Vec<_> = output
+        .split(['\u{1e}', '\n'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let alone = lines.len() == 1;
+    lines
+        .into_iter()
+        .find_map(|line| banner_version(tool, line, alone))
+        .map(str::to_owned)
+}
+
+/// A kernel release printed by a fixed script: the whole value must have the token shape.
+pub(super) fn release(text: &str) -> Option<String> {
+    let text = text.trim();
+    token_shape(text).then(|| text.to_owned())
 }
 
 /// A short label: letters, digits, dot, underscore and hyphen, 64 characters at most.
@@ -159,15 +261,19 @@ pub(super) fn numbers(text: &str) -> Option<String> {
     ok.then(|| text.to_owned())
 }
 
-/// The inventory's rule for an observation that did not conclude: it never drops or
-/// replaces a previously verified fact. Only a conclusive observation can.
+/// Facts a group may hold; the shells group lists every candidate, and the app never writes
+/// more than its own decoder reads.
+pub const MAX_RECORDS: usize = 64;
+
+/// What the inventory shows for a fact, by what the current check read of it.
 ///
-/// | outcome of the check | what happens to the previous facts of the group |
+/// | what the current check read | what is shown |
 /// |---|---|
-/// | found, conclusive | replaced by the new facts; a version or a sign-in state the check could not read keeps the old value; an unverified login shell keeps the old login shell, even one no longer listed |
-/// | not found, confirmed by a clean check | dropped |
-/// | unsupported | kept with the old observation time |
-/// | missing, failed, overflow, timeout | kept with the old observation time; the group reads Failed with a fixed reason |
+/// | a value (found) | the value, observed now |
+/// | nothing by its answer (no banner, no sign-in check, a shell with no version command) | unknown, observed now: an old value is never put back |
+/// | nothing because the check was inconclusive (failed, overflow, timeout, unsupported) | the old facts with their own old observation times; the group reads Failed |
+/// | the login shell, with an unverified account lookup | the old login flag; an old login shell the scan no longer lists stays only when the probe found it executable or could not test it |
+/// | confirmed absent by a clean check | dropped |
 pub(super) fn merge_probe(
     group: &str,
     previous: Option<&ProbeResult>,
@@ -196,10 +302,15 @@ pub(super) fn merge_probe(
             Vec::new(),
             Some(checked_ms),
         ),
-        Ok(Parsed { status, note, data }) => (
+        Ok(Parsed {
             status,
             note,
-            carry_over(group, previous, data, note),
+            data,
+            cached,
+        }) => (
+            status,
+            note,
+            keep_login(group, previous, stamp(data, checked_ms), note, cached),
             Some(checked_ms),
         ),
     };
@@ -213,45 +324,58 @@ pub(super) fn merge_probe(
     }
 }
 
-/// Facts a conclusive check could not read keep their verified value.
-fn carry_over(
+/// Every fact the current check read is observed now.
+fn stamp(mut data: Vec<Discovery>, checked_ms: i64) -> Vec<Discovery> {
+    for fact in &mut data {
+        fact.observed_ms = Some(checked_ms);
+    }
+    data
+}
+
+/// The login flag under an unverified account lookup, and the record limit on the result.
+fn keep_login(
     group: &str,
     previous: Option<&ProbeResult>,
     mut data: Vec<Discovery>,
     note: Option<Reason>,
+    cached: Option<bool>,
 ) -> Vec<Discovery> {
-    let Some(previous) = previous else {
-        return data;
-    };
-    for fact in &mut data {
-        let Some(old) = previous.data.iter().find(|old| old.path == fact.path) else {
-            continue;
-        };
-        if fact.version.is_none() {
-            fact.version.clone_from(&old.version);
-        }
-        if fact.signed_in == SignIn::Unknown {
-            fact.signed_in = old.signed_in;
-        }
-        if note == Some(Reason::AccountMissing) {
-            fact.login = old.login;
-        }
-    }
-    if group == "shells" && note == Some(Reason::AccountMissing) {
-        // The verified login shell stays in the inventory even when this check did not
-        // list it, so the next terminal starts the same shell as before.
-        for old in previous.data.iter().filter(|old| old.login) {
-            if !data.iter().any(|fact| fact.path == old.path) {
-                data.push(old.clone());
-            }
-        }
+    if let Some(previous) = previous
+        && group == "shells"
+        && note == Some(Reason::AccountMissing)
+    {
         for fact in &mut data {
-            if note == Some(Reason::AccountMissing)
-                && !previous.data.iter().any(|old| old.path == fact.path)
-            {
-                fact.login = false;
+            fact.login = previous
+                .data
+                .iter()
+                .any(|old| old.path == fact.path && old.login);
+        }
+        if cached != Some(false) {
+            for old in previous.data.iter().filter(|old| old.login) {
+                if !data.iter().any(|fact| fact.path == old.path) {
+                    data.push(old.clone());
+                }
             }
         }
     }
-    data
+    cap_records(data)
+}
+
+/// At most [`MAX_RECORDS`] facts, in a deterministic order: login shells stay, and the other
+/// facts are dropped from the end.
+fn cap_records(data: Vec<Discovery>) -> Vec<Discovery> {
+    if data.len() <= MAX_RECORDS {
+        return data;
+    }
+    let logins = data.iter().filter(|fact| fact.login).count();
+    let mut room = MAX_RECORDS.saturating_sub(logins);
+    data.into_iter()
+        .filter(|fact| {
+            fact.login || {
+                let keep = room > 0;
+                room = room.saturating_sub(1);
+                keep
+            }
+        })
+        .collect()
 }

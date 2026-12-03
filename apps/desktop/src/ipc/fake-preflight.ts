@@ -34,7 +34,7 @@ const fact = (
   version: string | null,
   signedIn = "unknown",
   login = false,
-): DiscoveryView => ({ name, path, version, signedIn, login, args: [] });
+): DiscoveryView => ({ name, path, version, signedIn, login, args: [], observedMs: null });
 
 const probe = (
   group: string,
@@ -48,7 +48,7 @@ const probe = (
   reason,
   checkedMs: now,
   observedMs: status === "failed" ? null : now,
-  data,
+  data: data.map((d) => ({ ...d, observedMs: now })),
 });
 
 const capability = (enabled: boolean, reason: string | null): CapabilityView => ({

@@ -174,6 +174,9 @@ export function EnvironmentPanel({
                       {["claude", "codex", "opencode", "gemini"].includes(p.group)
                         ? `, installed, ${SIGNED_IN[d.signedIn] ?? d.signedIn}`
                         : ""}
+                      {d.observedMs !== null && p.observedMs !== null && d.observedMs < p.observedMs
+                        ? `, last seen ${new Date(d.observedMs).toLocaleString()}`
+                        : ""}
                     </li>
                   ))}
                 </ul>

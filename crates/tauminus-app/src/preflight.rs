@@ -18,7 +18,7 @@ use outcome::{Parsed, merge_probe};
 
 /// Facts one probe group may hold. The shells group lists every candidate name and every
 /// absolute /etc/shells entry by path, so 22 names can each appear under two paths.
-pub const MAX_RECORDS: usize = 64;
+pub use outcome::MAX_RECORDS;
 
 /// The account database had no entry: the login shell is only the unverified `$SHELL`.
 pub const ACCOUNT_MISSING: &str = Reason::AccountMissing.message();
@@ -127,13 +127,25 @@ impl Preflight {
         let _guard = self.writer.lock().await;
         // A lease taken for an endpoint that was edited since never writes.
         self.still_current(host, binding.as_deref()).await?;
-        let mut inventory = self.store.get(host).await?;
+        // A row that cannot be read counts as no previous inventory; only the inventory
+        // commands report it, and this write replaces it.
+        let mut inventory = self.store.get(host).await.unwrap_or_default();
         if inventory.host_binding != binding {
             inventory = HostInventory::default();
         }
         inventory.host_binding = binding;
         for group in scripts::GROUPS {
-            let mut request = ExecRequest::new(scripts::argv(family, group));
+            // The verified login shell of the last check goes to the probe as an argument, so the
+            // probe can say whether it still exists.
+            let cached = (group == "shells")
+                .then(|| {
+                    inventory
+                        .probe("shells")
+                        .and_then(|p| p.data.iter().find(|d| d.login))
+                        .and_then(|d| outcome::tool_path(&d.path))
+                })
+                .flatten();
+            let mut request = ExecRequest::new(scripts::argv_for(family, group, cached.as_deref()));
             // Checks use an already-authorized SSH lease and never prompt or log in.
             request.live_only = true;
             let checked = if family == OsFamily::Windows && matches!(host, HostRef::Saved(_)) {
@@ -213,7 +225,7 @@ impl Preflight {
         attempted: Result<Option<String>, String>,
     ) -> Result<HostInventory, StateError> {
         let _guard = self.writer.lock().await;
-        let stored = self.store.get(host).await?;
+        let stored = self.store.get(host).await.unwrap_or_default();
         let resolved = attempted.is_ok();
         let mut inventory = match attempted {
             Ok(attempted) => {
@@ -258,7 +270,7 @@ impl Preflight {
             });
         }
         let _guard = self.writer.lock().await;
-        let mut inventory = self.store.get(host).await?;
+        let mut inventory = self.store.get(host).await.unwrap_or_default();
         self.still_current(host, inventory.host_binding.as_deref())
             .await?;
         if inventory
@@ -341,6 +353,7 @@ fn parse_reason(group: &str, bytes: &[u8]) -> Result<Parsed, Reason> {
     let mut records = Vec::new();
     let mut unsupported = false;
     let mut account_missing = false;
+    let mut cached = None;
     for line in text.lines() {
         if line.starts_with("unsupported\t") {
             unsupported = true;
@@ -350,6 +363,11 @@ fn parse_reason(group: &str, bytes: &[u8]) -> Result<Parsed, Reason> {
         if fields.len() == 3 && fields[0] == "account" {
             // The account lookup outcome. Not a fact, but it decides the group.
             account_missing |= account_outcome(fields[1])?;
+            continue;
+        }
+        if fields.len() == 2 && fields[0] == "cached" {
+            // The probe's test of the cached login shell: still an executable file, or gone.
+            cached = Some(fields[1] == "yes");
             continue;
         }
         if fields.len() == 3 && fields[0] == "auth" {
@@ -387,22 +405,29 @@ fn parse_reason(group: &str, bytes: &[u8]) -> Result<Parsed, Reason> {
             status: CheckStatus::Unsupported,
             note: None,
             data: records,
+            cached,
         });
     }
     if records.is_empty() && matches!(group, "os" | "access") {
         return Err(Reason::FactsMissing);
+    }
+    if records.is_empty() && account_missing && group == "shells" {
+        // An empty scan with an inconclusive account lookup proves nothing: not NotFound.
+        return Err(Reason::NoShellsUnverified);
     }
     Ok(if records.is_empty() {
         Parsed {
             status: CheckStatus::NotFound,
             note: Some(Reason::NotInstalled),
             data: records,
+            cached,
         }
     } else {
         Parsed {
             status: CheckStatus::Found,
             note: account_missing.then_some(Reason::AccountMissing),
             data: records,
+            cached,
         }
     })
 }
@@ -446,10 +471,12 @@ fn record_of(group: &str, fields: &[&str], version: &str) -> Result<Discovery, R
         outcome::tool_path(fields[2])
     }
     .ok_or(Reason::BadRecord)?;
-    let version = if group == "access" {
-        outcome::numbers(version)
-    } else {
-        outcome::version(version)
+    // A version is read only from a recognized banner line of the tool that printed it; the
+    // os and access groups hold values of fixed scripts and keep them by their own shape.
+    let version = match group {
+        "access" => outcome::numbers(version),
+        "os" => outcome::release(version),
+        _ => outcome::version(&name, version),
     };
     let args = if group == "shells"
         && !path.to_ascii_lowercase().ends_with(".exe")
@@ -466,6 +493,7 @@ fn record_of(group: &str, fields: &[&str], version: &str) -> Result<Discovery, R
         signed_in,
         login,
         args,
+        observed_ms: None,
     })
 }
 

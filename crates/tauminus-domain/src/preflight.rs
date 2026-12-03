@@ -58,6 +58,9 @@ pub struct Discovery {
     pub signed_in: SignIn,
     pub login: bool,
     pub args: Vec<String>,
+    /// When this fact was last read, in Unix milliseconds. A fact kept from an earlier
+    /// check keeps its own time, so a stale fact is never shown as current.
+    pub observed_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +230,7 @@ mod runtime_tests {
                 signed_in: SignIn::Unknown,
                 login: false,
                 args: vec![],
+                observed_ms: None,
             }],
         });
         assert!(inventory.tmux_control().needs_update);
