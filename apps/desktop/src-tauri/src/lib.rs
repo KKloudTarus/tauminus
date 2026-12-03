@@ -472,7 +472,10 @@ fn manage_projects<R: tauri::Runtime>(
                 Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,
             )
         });
-    app.manage(preflight::PreflightState(preflight, Some(Arc::clone(&saved))));
+    app.manage(preflight::PreflightState(
+        preflight,
+        Some(Arc::clone(&saved)),
+    ));
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
         Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,

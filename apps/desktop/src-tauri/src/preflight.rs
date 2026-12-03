@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tauminus_app::{ports::HostFolders, preflight::Preflight};
 use tauminus_domain::{
     HostId, HostRef,
-    preflight::{CheckStatus, HostInventory, SignIn},
+    preflight::{CheckStatus, Discovery, HostInventory, SignIn},
 };
 use tauri::State;
 
@@ -24,6 +24,79 @@ impl PreflightState {
         })
     }
 }
+/// What a terminal launch takes from the inventory. Inventory problems never reach
+/// the launch: only the inventory commands report them, and a launch the inventory
+/// cannot answer for uses the discovery it had before the inventory existed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LocalChoice<'a> {
+    /// No usable shell facts: use the native discovery and the requested path as given.
+    Native,
+    Shell(&'a Discovery),
+    /// The inventory lists shells and none matches the request.
+    Refused,
+}
+
+/// Shells a launch may use: facts from a check that succeeded, or the last known
+/// facts of a check that failed. Empty facts are never a usable answer.
+pub(crate) fn usable_shells(inventory: &HostInventory) -> &[Discovery] {
+    inventory
+        .probe("shells")
+        .filter(|p| matches!(p.status, CheckStatus::Found | CheckStatus::Failed))
+        .map_or(&[], |p| p.data.as_slice())
+}
+
+pub(crate) fn local_choice<'a>(
+    inventory: &'a HostInventory,
+    requested: Option<&str>,
+) -> LocalChoice<'a> {
+    let shells = usable_shells(inventory);
+    if shells.is_empty() {
+        return LocalChoice::Native;
+    }
+    if let Some(path) = requested {
+        return shells
+            .iter()
+            .find(|s| s.path == path)
+            .map_or(LocalChoice::Refused, LocalChoice::Shell);
+    }
+    inventory
+        .default_shell
+        .as_deref()
+        .and_then(|path| shells.iter().find(|s| s.path == path))
+        .or_else(|| shells.iter().find(|s| s.login))
+        .or_else(|| shells.first())
+        .map_or(LocalChoice::Native, LocalChoice::Shell)
+}
+
+impl PreflightState {
+    /// The inventory of This computer for a launch, or `None` when it is unavailable
+    /// or unreadable (corrupt, or written by a newer version).
+    pub(crate) async fn local_for_launch(&self) -> Option<HostInventory> {
+        self.0.as_ref()?.0.inventory_get(&HostRef::Local).await.ok()
+    }
+
+    /// The shell a saved host's next terminal starts, when its inventory names one
+    /// that is valid for the login in use. Any inventory problem answers `None`.
+    pub(crate) async fn saved_shell(
+        &self,
+        login: &tauminus_app::Login,
+    ) -> Option<(String, Vec<String>)> {
+        let inventory = self
+            .0
+            .as_ref()?
+            .0
+            .inventory_get(&HostRef::Saved(login.host.clone()))
+            .await
+            .ok()?;
+        if inventory.host_binding.as_deref() != Some(&tauminus_app::preflight::login_binding(login))
+        {
+            return None;
+        }
+        let shell = inventory.shell(inventory.default_shell.as_deref()?)?;
+        Some((shell.path.clone(), shell.args.clone()))
+    }
+}
+
 #[derive(Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InventoryView {
@@ -206,4 +279,218 @@ pub(crate) async fn host_default_shell_set(
         .await
         .map(Into::into)
         .map_err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauminus_app::ports::{BoxFuture, ExecError, ExecOutput, ExecRequest, HostExec};
+    use tauminus_app::preflight::HostBindings;
+    use tauminus_app::preflight::InventoryStore;
+    use tauminus_app::state::{InventoryCacheRecord, MemoryStateStore, StateStore};
+    use tauminus_domain::preflight::ProbeResult;
+
+    struct NoExec;
+    impl HostExec for NoExec {
+        fn run<'a>(
+            &'a self,
+            _: &'a HostRef,
+            _: ExecRequest,
+        ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+            Box::pin(async { Err(ExecError::Spawn("no exec in this test".into())) })
+        }
+    }
+    struct NoFolders;
+    impl HostFolders for NoFolders {
+        fn family<'a>(
+            &'a self,
+            _: &'a HostRef,
+        ) -> BoxFuture<'a, Result<tauminus_domain::OsFamily, tauminus_app::ports::FolderProblem>>
+        {
+            Box::pin(async { Ok(tauminus_domain::OsFamily::Posix) })
+        }
+        fn probe<'a>(
+            &'a self,
+            _: &'a HostRef,
+            _: &'a tauminus_domain::HostPath,
+        ) -> BoxFuture<'a, Result<(), tauminus_app::ports::FolderProblem>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    struct Bound(Option<String>);
+    impl HostBindings for Bound {
+        fn current<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Result<Option<String>, String>> {
+            Box::pin(async { Ok(self.0.clone()) })
+        }
+    }
+    fn login() -> tauminus_app::Login {
+        use tauminus_domain::{AuthOptions, Endpoint, HostName, Route, SshTarget, UserName};
+        tauminus_app::Login::new(
+            HostId::parse("web").unwrap(),
+            SshTarget::new(
+                Endpoint::new(
+                    UserName::parse("ops").unwrap(),
+                    HostName::parse("host.test").unwrap(),
+                    22,
+                )
+                .unwrap(),
+                vec![],
+                Route::Direct,
+                AuthOptions::default(),
+            )
+            .unwrap(),
+            None,
+            Arc::default(),
+        )
+    }
+    fn state_over(state: &Arc<MemoryStateStore>, binding: Option<String>) -> PreflightState {
+        let preflight = Preflight::new(
+            Arc::new(NoExec),
+            Arc::new(tauminus_store::preflight::StateInventory::new(
+                Arc::clone(state) as Arc<dyn StateStore>,
+            )),
+            Arc::new(Bound(binding)),
+        );
+        PreflightState(
+            Some((
+                Arc::new(preflight),
+                Arc::new(NoFolders) as Arc<dyn HostFolders>,
+            )),
+            None,
+        )
+    }
+    async fn write(state: &MemoryStateStore, key: &str, payload: &str) {
+        state
+            .put_inventory(
+                key.into(),
+                InventoryCacheRecord {
+                    payload: payload.into(),
+                    fetched_ms: 1,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    const CORRUPT: &str = "{not json";
+    const NEWER: &str = r#"{"version":2,"default_shell":"/bin/zsh","probes":[]}"#;
+
+    fn shell(path: &str, login: bool) -> Discovery {
+        Discovery {
+            name: path.rsplit('/').next().unwrap().into(),
+            path: path.into(),
+            version: None,
+            signed_in: SignIn::Unknown,
+            login,
+            args: vec!["-l".into()],
+        }
+    }
+    fn inventory(
+        status: CheckStatus,
+        data: Vec<Discovery>,
+        default: Option<&str>,
+    ) -> HostInventory {
+        HostInventory {
+            probes: vec![ProbeResult {
+                group: "shells".into(),
+                status,
+                reason: None,
+                checked_ms: 1,
+                observed_ms: Some(1),
+                data,
+            }],
+            default_shell: default.map(Into::into),
+            host_binding: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_local_inventory_leaves_the_launch_to_native_discovery() {
+        for payload in [CORRUPT, NEWER] {
+            let memory = Arc::new(MemoryStateStore::default());
+            write(&memory, "local", payload).await;
+            let state = state_over(&memory, None);
+            assert!(state.local_for_launch().await.is_none(), "{payload}");
+            // The inventory commands still say what is wrong.
+            assert!(
+                state
+                    .ready()
+                    .unwrap()
+                    .0
+                    .inventory_get(&HostRef::Local)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_saved_host_inventory_leaves_the_launch_unchanged() {
+        let login = login();
+        let binding = tauminus_app::preflight::login_binding(&login);
+        for payload in [CORRUPT, NEWER] {
+            let memory = Arc::new(MemoryStateStore::default());
+            write(&memory, "ssh:web", payload).await;
+            let state = state_over(&memory, Some(binding.clone()));
+            assert_eq!(state.saved_shell(&login).await, None, "{payload}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_host_launches_its_default_shell_only_under_the_same_login() {
+        let login = login();
+        let binding = tauminus_app::preflight::login_binding(&login);
+        let memory = Arc::new(MemoryStateStore::default());
+        let mut stored = inventory(
+            CheckStatus::Found,
+            vec![shell("/bin/zsh", true)],
+            Some("/bin/zsh"),
+        );
+        stored.host_binding = Some(binding.clone());
+        tauminus_store::preflight::StateInventory::new(Arc::clone(&memory) as Arc<dyn StateStore>)
+            .put(&HostRef::Saved(login.host.clone()), &stored, 1)
+            .await
+            .unwrap();
+        let state = state_over(&memory, Some(binding));
+        assert_eq!(
+            state.saved_shell(&login).await,
+            Some(("/bin/zsh".into(), vec!["-l".into()]))
+        );
+        let repointed = state_over(&memory, Some("another-endpoint".into()));
+        assert_eq!(repointed.saved_shell(&login).await, None);
+    }
+
+    #[test]
+    fn a_failed_first_check_keeps_the_native_launcher_choices() {
+        let failed = inventory(CheckStatus::Failed, vec![], None);
+        assert_eq!(local_choice(&failed, None), LocalChoice::Native);
+        assert_eq!(local_choice(&failed, Some("/bin/sh")), LocalChoice::Native);
+        assert!(crate::commands::inventory_shell_views(&failed).is_empty());
+        let missing = inventory(CheckStatus::NotFound, vec![], None);
+        assert_eq!(local_choice(&missing, None), LocalChoice::Native);
+        assert!(crate::commands::inventory_shell_views(&missing).is_empty());
+        assert_eq!(
+            local_choice(&HostInventory::default(), None),
+            LocalChoice::Native
+        );
+    }
+
+    #[test]
+    fn the_inventory_picks_the_requested_then_default_then_login_shell() {
+        let shells = vec![shell("/bin/bash", true), shell("/bin/zsh", false)];
+        let found = inventory(CheckStatus::Found, shells.clone(), Some("/bin/zsh"));
+        let path = |choice: LocalChoice| match choice {
+            LocalChoice::Shell(s) => s.path.clone(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(path(local_choice(&found, None)), "/bin/zsh");
+        assert_eq!(path(local_choice(&found, Some("/bin/bash"))), "/bin/bash");
+        assert_eq!(local_choice(&found, Some("/tmp/x")), LocalChoice::Refused);
+        let stale = inventory(CheckStatus::Found, shells.clone(), Some("/bin/gone"));
+        assert_eq!(path(local_choice(&stale, None)), "/bin/bash");
+        let views = crate::commands::inventory_shell_views(&found);
+        assert_eq!(views[0].path, "/bin/zsh");
+        assert!(views[0].default && !views[1].default);
+        let last_known = inventory(CheckStatus::Failed, shells, Some("/bin/zsh"));
+        assert_eq!(path(local_choice(&last_known, None)), "/bin/zsh");
+    }
 }

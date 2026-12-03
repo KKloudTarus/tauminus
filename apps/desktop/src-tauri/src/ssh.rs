@@ -601,25 +601,16 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
                     .as_deref()
                     .map(|id| login_in_project(&app.state::<ProjectsState>(), &login, id))
                     .transpose()?;
-                if let Ok((inventory, _)) = app.state::<crate::preflight::PreflightState>().ready() {
-                    let inventory = inventory
-                        .inventory_get(&HostRef::Saved(login.host.clone()))
-                        .await
-                        .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
-                    if let Some(path) = &inventory.default_shell
-                        && inventory.host_binding.as_deref()
-                            == Some(&tauminus_app::preflight::login_binding(&login))
-                    {
-                        let shell = inventory.shell(path).ok_or_else(|| {
-                            CommandError::new(
-                                ErrorCode::InvalidArgument,
-                                "default shell needs a successful preflight check",
-                            )
-                        })?;
-                        let selected = project_login.get_or_insert_with(|| login.clone());
-                        selected.target.session.shell =
-                            Some((shell.path.clone(), shell.args.clone()));
-                    }
+                if let Some(shell) = app
+                    .state::<crate::preflight::PreflightState>()
+                    .saved_shell(&login)
+                    .await
+                {
+                    project_login
+                        .get_or_insert_with(|| login.clone())
+                        .target
+                        .session
+                        .shell = Some(shell);
                 }
                 let prompter = prompter(&broker, on_prompt);
                 let sink = ChannelSink {

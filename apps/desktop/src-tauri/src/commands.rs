@@ -47,40 +47,20 @@ pub(crate) async fn session_open(
     let project = ProjectId::parse(&project).map_err(invalid)?;
     let mut base = local_shell(&projects, &project).await?;
     let mut shell = shell;
-    if let Ok((preflight, _)) = preflight.ready() {
-        let inventory = preflight
-            .inventory_get(&tauminus_domain::HostRef::Local)
-            .await
-            .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
-        if let Some(found) = inventory.probe("shells")
-            && (!found.data.is_empty()
-                || found.status == tauminus_domain::preflight::CheckStatus::Found)
-        {
-            let path = shell.as_deref().or(inventory.default_shell.as_deref());
-            let selected = if let Some(path) = path {
-                inventory.shell(path)
-            } else if matches!(
-                found.status,
-                tauminus_domain::preflight::CheckStatus::Found
-                    | tauminus_domain::preflight::CheckStatus::Failed
-            ) {
-                found
-                    .data
-                    .iter()
-                    .find(|s| s.login)
-                    .or_else(|| found.data.first())
-            } else {
-                None
-            };
-            let selected = selected.ok_or_else(|| {
-                CommandError::new(
+    if let Some(inventory) = preflight.local_for_launch().await {
+        match crate::preflight::local_choice(&inventory, shell.as_deref()) {
+            crate::preflight::LocalChoice::Shell(selected) => {
+                base.program = Some(selected.path.clone());
+                base.args = selected.args.clone();
+                shell = None;
+            }
+            crate::preflight::LocalChoice::Native => {}
+            crate::preflight::LocalChoice::Refused => {
+                return Err(CommandError::new(
                     ErrorCode::InvalidArgument,
                     "no valid shell; run preflight again",
-                )
-            })?;
-            base.program = Some(selected.path.clone());
-            base.args = selected.args.clone();
-            shell = None;
+                ));
+            }
         }
     }
     let shells = shells.inner().clone();
@@ -111,6 +91,27 @@ pub(crate) struct LocalShellView {
     pub(crate) default: bool,
 }
 
+/// The inventory's shells, the default first. Empty when it has no usable shell facts,
+/// so the caller falls back to the native discovery.
+pub(crate) fn inventory_shell_views(
+    inventory: &tauminus_domain::preflight::HostInventory,
+) -> Vec<LocalShellView> {
+    let default = match crate::preflight::local_choice(inventory, None) {
+        crate::preflight::LocalChoice::Shell(shell) => Some(shell.path.as_str()),
+        _ => None,
+    };
+    let mut views: Vec<_> = crate::preflight::usable_shells(inventory)
+        .iter()
+        .map(|s| LocalShellView {
+            path: s.path.clone(),
+            name: s.name.clone(),
+            default: Some(s.path.as_str()) == default,
+        })
+        .collect();
+    views.sort_by_key(|view| !view.default);
+    views
+}
+
 /// The shells a new terminal on This computer may start, the default
 /// first: the known shells found on `PATH` until the inventory lists them
 /// (spec 7.2-R2). Nothing is run to find them.
@@ -120,24 +121,10 @@ pub(crate) async fn local_shells(
     shells: State<'_, LocalShells>,
     preflight: State<'_, crate::preflight::PreflightState>,
 ) -> Result<Vec<LocalShellView>, CommandError> {
-    if let Ok((preflight, _)) = preflight.ready() {
-        let inventory = preflight
-            .inventory_get(&tauminus_domain::HostRef::Local)
-            .await
-            .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
-        if let Some(found) = inventory.probe("shells") {
-            return Ok(found
-                .data
-                .iter()
-                .map(|s| LocalShellView {
-                    path: s.path.clone(),
-                    name: s.name.clone(),
-                    default: inventory
-                        .default_shell
-                        .as_ref()
-                        .map_or(s.login, |path| path == &s.path),
-                })
-                .collect());
+    if let Some(inventory) = preflight.local_for_launch().await {
+        let views = inventory_shell_views(&inventory);
+        if !views.is_empty() {
+            return Ok(views);
         }
     }
     let shells = shells.inner().clone();
