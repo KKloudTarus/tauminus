@@ -105,6 +105,38 @@ impl FakeFs {
             group: Some("dev".into()),
         }
     }
+
+    fn replace<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+        operation: &'static str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            let mut guard = self.state.lock().unwrap();
+            if guard.cross_device_rename && !from.contains(".tauminus-save-") {
+                return Err(FsError::CrossDevice);
+            }
+            if guard.forbid_replace {
+                return Err(FsError::CannotReplace {
+                    path: to.to_owned(),
+                    reason: "server lacks posix-rename@openssh.com".into(),
+                });
+            }
+            if guard.fail_rename {
+                return Err(FsError::Io("simulated rename failure".into()));
+            }
+            let item = guard
+                .entries
+                .remove(from)
+                .ok_or_else(|| FsError::NotFound(from.to_owned()))?;
+            guard.symlinks.remove(to);
+            guard.entries.insert(to.to_owned(), item);
+            guard.ops.push(format!("{operation}:{from}->{to}"));
+            guard.connection.finish_mutation();
+            Ok(())
+        })
+    }
 }
 
 impl ProjectFs for FakeFs {
@@ -325,32 +357,7 @@ impl ProjectFs for FakeFs {
         from: &'a str,
         to: &'a str,
     ) -> BoxFuture<'a, Result<(), FsError>> {
-        let state = Arc::clone(&self.state);
-        Box::pin(async move {
-            let mut guard = state.lock().unwrap();
-            if guard.cross_device_rename && !from.contains(".tauminus-save-") {
-                return Err(FsError::CrossDevice);
-            }
-            if guard.forbid_replace {
-                return Err(FsError::CannotReplace {
-                    path: to.to_owned(),
-                    reason: "server lacks posix-rename@openssh.com".into(),
-                });
-            }
-            if guard.fail_rename {
-                return Err(FsError::Io("simulated rename failure".into()));
-            }
-            // At this exact moment before rename, target still holds original contents.
-            let item = guard
-                .entries
-                .remove(from)
-                .ok_or_else(|| FsError::NotFound(from.to_owned()))?;
-            guard.symlinks.remove(to);
-            guard.entries.insert(to.to_owned(), item);
-            guard.ops.push(format!("rename_replace:{from}->{to}"));
-            guard.connection.finish_mutation();
-            Ok(())
-        })
+        self.replace(from, to, "rename_replace")
     }
 
     fn publish_replace<'a>(
@@ -358,12 +365,7 @@ impl ProjectFs for FakeFs {
         from: &'a str,
         to: &'a str,
     ) -> BoxFuture<'a, Result<(), FsError>> {
-        Box::pin(async move {
-            if self.lstat(to).await?.entry.kind != EntryKind::File {
-                return Err(FsError::NotAFile(to.to_owned()));
-            }
-            self.rename_replace(from, to).await
-        })
+        self.replace(from, to, "publish_replace")
     }
 
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
@@ -566,6 +568,7 @@ async fn copy_returns_staged_metadata_after_post_mutation_disconnect() {
     let s = state.lock().unwrap();
     assert_eq!(s.entries["/srv/project/source.txt"].1, b"source");
     assert_eq!(s.entries["/srv/project/target.txt"].1, b"source");
+    assert!(s.ops.iter().any(|op| op.starts_with("publish_replace:")));
 }
 
 #[tokio::test]
@@ -598,6 +601,8 @@ async fn copy_over_symlink_uses_source_mode_and_keeps_referent() {
     assert_eq!(*staged_mode, Some(0o600));
     assert_eq!(bytes, b"source");
     assert_eq!(s.entries["/srv/project/referent.txt"].1, b"referent");
+    assert!(!s.symlinks.contains_key("/srv/project/target.txt"));
+    assert!(s.ops.iter().any(|op| op.starts_with("publish_replace:")));
 }
 
 #[tokio::test]
@@ -705,7 +710,7 @@ async fn write_stages_first_and_cleans_up_on_cannot_replace_or_failure() {
     }
     let pf = ProjectFiles::new(Arc::new(FakeHostFs(Arc::clone(&fs))), Arc::new(TestCodec));
 
-    // 1. Happy path: staged write precedes atomic rename_replace.
+    // 1. Happy path: staged write precedes atomic publication.
     pf.write(
         &scope(),
         "app.rs",
@@ -721,7 +726,7 @@ async fn write_stages_first_and_cleans_up_on_cannot_replace_or_failure() {
         let s = state.lock().unwrap();
         assert_eq!(s.ops.len(), 2);
         assert!(s.ops[0].starts_with("write_staged:/srv/project/.app.rs.tauminus-save-"));
-        assert!(s.ops[1].starts_with("rename_replace:/srv/project/.app.rs.tauminus-save-"));
+        assert!(s.ops[1].starts_with("publish_replace:/srv/project/.app.rs.tauminus-save-"));
         assert_eq!(s.entries["/srv/project/app.rs"].1, b"updated");
     }
 

@@ -627,14 +627,11 @@ impl ProjectFiles {
             HostRef::Local => 0o644,
             HostRef::Saved(_) => 0o600,
         };
-        let mode = preserve_mode(
-            existing_target
-                .as_ref()
-                .filter(|stat| stat.entry.kind == EntryKind::File)
-                .and_then(|stat| stat.entry.mode),
-            source_stat.entry.mode,
-            default_mode,
-        );
+        let target_mode = existing_target
+            .as_ref()
+            .filter(|stat| stat.entry.kind == EntryKind::File)
+            .and_then(|stat| stat.entry.mode);
+        let mode = preserve_mode(target_mode, source_stat.entry.mode, default_mode);
         let staged_name = staged_file_name(&target.file_name, self.next_nonce());
         let staged_path = join_child(&target.parent, &staged_name);
 
@@ -642,10 +639,10 @@ impl ProjectFiles {
             .copy_to_staged(from_resolved.as_str(), &staged_path, Some(mode))
             .await?;
 
-        let publish = match existing_target.map(|stat| stat.entry.kind) {
-            Some(EntryKind::File) => fs.publish_replace(&staged_path, &target.full_path).await,
-            Some(_) => fs.rename_replace(&staged_path, &target.full_path).await,
-            None => fs.rename_no_replace(&staged_path, &target.full_path).await,
+        let publish = if existing_target.is_some() {
+            fs.publish_replace(&staged_path, &target.full_path).await
+        } else {
+            fs.rename_no_replace(&staged_path, &target.full_path).await
         };
         if let Err(err) = publish {
             let _ = fs.remove_staged(&staged_path).await;

@@ -363,9 +363,6 @@ impl Located<'_> {
             DELETE
         };
         let source = self.open(access, FILE_OPEN, 0, FILE_SHARE_ALL)?;
-        if publishing {
-            preserve_target_dacl(to, &source)?;
-        }
         let name = wide_name(leaf, &to.path)?;
         let name_offset = std::mem::offset_of!(FileRenameInfo, file_name);
         let name_length = name.len() * size_of::<u16>();
@@ -391,13 +388,20 @@ impl Located<'_> {
             ptr::copy_nonoverlapping(name.as_ptr().cast(), buffer.add(name_offset), name_length);
             buffer
         };
-        set_information(
-            &source,
-            buffer,
-            u32::try_from(len).map_err(|error| FsError::Io(error.to_string()))?,
-            FILE_RENAME_INFORMATION,
-            &to.path,
-        )
+        let len = u32::try_from(len).map_err(|error| FsError::Io(error.to_string()))?;
+        let dacl = if publishing {
+            preserve_target_dacl(to, &source)
+        } else {
+            Ok(())
+        };
+        let result = dacl.and_then(|()| {
+            set_information(&source, buffer, len, FILE_RENAME_INFORMATION, &to.path)
+        });
+        if publishing && result.is_err() {
+            // The destination DACL may prevent reopening the staged file for deletion.
+            let _ = set_information(&source, &1_u8, 1, FILE_DISPOSITION_INFORMATION, &self.path);
+        }
+        result
     }
 
     fn open(
@@ -658,8 +662,11 @@ fn restrictive_security_descriptor(path: &Path) -> Result<LocalMem, FsError> {
     let sid = current_user_sid(path)?;
     // Protected DACL blocks inheritance from shared parent directories so staged
     // bytes are readable and writable only by the current user until replacement.
-    let sddl = format!("D:P(A;;FA;;;{sid})\0");
-    let wide: Vec<u16> = sddl.encode_utf16().collect();
+    security_descriptor(&format!("D:P(A;;FA;;;{sid})"), path)
+}
+
+fn security_descriptor(sddl: &str, path: &Path) -> Result<LocalMem, FsError> {
+    let wide: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
     let mut sd: *mut std::ffi::c_void = ptr::null_mut();
     #[allow(
         unsafe_code,
@@ -685,12 +692,7 @@ fn preserve_target_dacl(target: &Located<'_>, staged: &File) -> Result<(), FsErr
         path: target.path.display().to_string(),
         reason,
     };
-    let target_file = match target.open(
-        READ_CONTROL,
-        FILE_OPEN,
-        FILE_NON_DIRECTORY_FILE,
-        FILE_SHARE_ALL,
-    ) {
+    let target_file = match target.open(READ_CONTROL, FILE_OPEN, 0, FILE_SHARE_ALL) {
         Ok(file) => file,
         Err(FsError::NotFound(_)) => return Ok(()),
         Err(error) => {
@@ -700,9 +702,13 @@ fn preserve_target_dacl(target: &Located<'_>, staged: &File) -> Result<(), FsErr
         }
     };
     // The destination may have changed since the caller checked its kind.
-    let stat = file_stat(&target_file, &target.path)
+    let metadata = target_file
+        .metadata()
         .map_err(|error| cannot_replace(format!("cannot verify target file: {error}")))?;
-    if stat.entry.kind != tauminus_app::ports::EntryKind::File {
+    if is_reparse(&metadata) {
+        return Ok(());
+    }
+    if !metadata.is_file() {
         return Err(cannot_replace("target is no longer a regular file".into()));
     }
     let mut dacl: *mut std::ffi::c_void = ptr::null_mut();
@@ -942,6 +948,8 @@ fn normal_path(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
 
     #[test]
@@ -1010,6 +1018,112 @@ mod tests {
         let ok = unsafe { GetSecurityDescriptorControl(sd, &raw mut control, &raw mut revision) };
         assert_ne!(ok, 0);
         control & SE_DACL_PROTECTED != 0
+    }
+
+    #[allow(
+        unsafe_code,
+        reason = "Windows ACL test fixtures use security descriptors"
+    )]
+    fn set_test_dacl(path: &Path, sddl: &str) {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn GetSecurityDescriptorDacl(
+                sd: *const std::ffi::c_void,
+                present: *mut i32,
+                dacl: *mut *mut std::ffi::c_void,
+                defaulted: *mut i32,
+            ) -> i32;
+        }
+
+        let file = OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .unwrap();
+        let sd = security_descriptor(sddl, path).unwrap();
+        let mut present = 0;
+        let mut dacl = ptr::null_mut();
+        let mut defaulted = 0;
+        // SAFETY: sd is alive and the out-pointers refer to writable storage.
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(sd.0, &raw mut present, &raw mut dacl, &raw mut defaulted)
+        };
+        assert_ne!(ok, 0);
+        assert_ne!(present, 0);
+        // SAFETY: file is open with WRITE_DAC and dacl points inside the live descriptor.
+        let code = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(
+            code,
+            0,
+            "SetSecurityInfo failed for {}: {code}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn failed_publish_removes_stage_after_dacl_denies_delete() {
+        let base =
+            std::env::temp_dir().join(format!("tauminus-win-publish-acl-{}", std::process::id()));
+        let sub = base.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let target_path = sub.join("target.txt");
+        fs::write(&target_path, b"original").unwrap();
+
+        let sid = current_user_sid(&base).unwrap();
+        set_test_dacl(
+            &target_path,
+            &format!("D:P(D;;SD;;;{sid})(A;;GRGWRCWD;;;{sid})"),
+        );
+        // Generic directory rights permit staging and traversal without FILE_DELETE_CHILD.
+        set_test_dacl(&sub, &format!("D:P(A;;GRGWGXRCWD;;;{sid})"));
+        let locked_target = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(&target_path)
+            .unwrap();
+
+        let root = Root::open(base.clone()).unwrap();
+        let sub = normal_path(&root.canonical).join("sub");
+        let target = root.locate(&sub.join("target.txt")).unwrap();
+        let staged = root.locate(&sub.join("staged.txt")).unwrap();
+        staged
+            .create(true)
+            .unwrap()
+            .write_all(b"replacement")
+            .unwrap();
+        let result = staged.rename(&target, RenameMode::PublishReplace);
+        let stage_stat = staged.lstat();
+        let target_bytes = fs::read(&target_path);
+        drop(locked_target);
+
+        // Restore deletion rights before checking the results so a regression can clean up too.
+        let permissive = format!("D:P(A;;FA;;;{sid})");
+        if stage_stat.is_ok() {
+            set_test_dacl(staged.path(), &permissive);
+        }
+        set_test_dacl(&target_path, &permissive);
+        set_test_dacl(&sub, &permissive);
+        drop(staged);
+        drop(target);
+        drop(root);
+        fs::remove_dir_all(&base).unwrap();
+
+        assert!(result.is_err());
+        assert!(
+            matches!(stage_stat, Err(FsError::NotFound(_))),
+            "staged file remains: {stage_stat:?}"
+        );
+        assert_eq!(target_bytes.unwrap(), b"original");
     }
 
     #[test]
