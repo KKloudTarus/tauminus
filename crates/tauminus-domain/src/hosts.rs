@@ -617,12 +617,21 @@ impl Inventory {
     /// Applies the saved order in O(H), plus sorting the unordered tail.
     #[must_use]
     pub fn ordered_hosts(&self) -> Vec<&Host> {
-        if self.host_order.is_empty() {
+        self.ordered_hosts_with_fallback(&[])
+    }
+
+    fn ordered_hosts_with_fallback(&self, fallback: &[HostId]) -> Vec<&Host> {
+        if self.host_order.is_empty() && fallback.is_empty() {
             return self.fallback_hosts();
         }
         let mut remaining: HashMap<_, _> = self.hosts().map(|host| (&host.id, host)).collect();
         let mut ordered = Vec::with_capacity(remaining.len());
-        ordered.extend(self.host_order.iter().filter_map(|id| remaining.remove(id)));
+        ordered.extend(
+            self.host_order
+                .iter()
+                .chain(fallback)
+                .filter_map(|id| remaining.remove(id)),
+        );
         let mut tail: Vec<_> = remaining.into_values().collect();
         sort_hosts(&mut tail);
         ordered.extend(tail);
@@ -713,21 +722,31 @@ impl Inventory {
 
     /// Moves a host in the sidebar, returning whether the displayed order changed.
     pub fn move_host(&mut self, id: &HostId, target: &HostMoveTarget) -> bool {
-        let mut hosts = self.ordered_hosts();
+        self.move_host_with_fallback(id, target.clone(), &[])
+    }
+
+    /// Moves a host using the display's order for hosts without a saved position.
+    pub fn move_host_with_fallback(
+        &mut self,
+        id: &HostId,
+        target: HostMoveTarget,
+        fallback: &[HostId],
+    ) -> bool {
+        let mut hosts = self.ordered_hosts_with_fallback(fallback);
         let Some(from) = hosts.iter().position(|host| host.id == *id) else {
             return false;
         };
+        let before = matches!(target, HostMoveTarget::Before(_));
         let to = match target {
             HostMoveTarget::AfterLocal => 0,
             HostMoveTarget::Before(anchor) | HostMoveTarget::After(anchor) => {
-                let Some(at) = hosts.iter().position(|host| host.id == *anchor) else {
+                let Some(at) = hosts.iter().position(|host| host.id == anchor) else {
                     return false;
                 };
                 if from == at {
                     return false;
                 }
-                at - usize::from(from < at)
-                    + usize::from(matches!(target, HostMoveTarget::After(_)))
+                at - usize::from(from < at) + usize::from(!before)
             }
         };
         match from.cmp(&to) {

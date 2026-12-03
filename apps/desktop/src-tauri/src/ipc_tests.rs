@@ -247,6 +247,62 @@ fn host_moves_use_anchors_and_keep_the_order_after_reopening_the_file() {
 }
 
 #[test]
+fn moving_an_accented_host_uses_the_frontends_fallback_order() {
+    use tauminus_app::ports::HostStore;
+    use tauminus_domain::{Host, HostId, HostName, Inventory, Label, MAX_HOSTS};
+    use tauminus_store::JsonHostStore;
+
+    let (app, dir) = app_with_config("host-move-fallback", |config| {
+        std::fs::create_dir_all(config).unwrap();
+        let hosts = [("alpha", "alpha"), ("anh", "Ánh"), ("zeta", "zeta")].map(|(id, label)| {
+            Host::new(
+                HostId::parse(id).unwrap(),
+                Label::parse(label).unwrap(),
+                HostName::parse("host.test").unwrap(),
+            )
+        });
+        let inventory = Inventory::new(vec![], hosts.to_vec()).unwrap();
+        let store = JsonHostStore::new(config.join("hosts.json"));
+        tauri::async_runtime::block_on(async {
+            store.load().await.unwrap();
+            store.save(&inventory).await.unwrap();
+        });
+    });
+
+    let move_host = |fallback: Value| {
+        call(
+            &app,
+            "host_move",
+            json!({
+                "id": "anh",
+                "target": {"kind": "after", "id": "zeta"},
+                "fallback": fallback
+            }),
+        )
+    };
+    assert_eq!(
+        move_host(json!(["invalid id"])).unwrap_err()["code"],
+        "invalid_argument"
+    );
+    assert_eq!(
+        move_host(json!(vec!["anh"; MAX_HOSTS + 1])).unwrap_err()["code"],
+        "invalid_argument"
+    );
+    let moved = move_host(json!(["alpha", "anh", "zeta"])).unwrap();
+    assert_eq!(moved["order"], json!(["alpha", "zeta", "anh"]));
+
+    let store = JsonHostStore::new(dir.0.join("config/hosts.json"));
+    let reopened = tauri::async_runtime::block_on(store.load()).unwrap();
+    assert!(
+        reopened
+            .host_order()
+            .iter()
+            .map(HostId::as_str)
+            .eq(["alpha", "zeta", "anh"])
+    );
+}
+
+#[test]
 fn a_local_terminal_starts_only_a_shell_this_computer_lists() {
     let (app, _dir) = app("shells");
     let listed = call(&app, "local_shells", json!({})).unwrap();

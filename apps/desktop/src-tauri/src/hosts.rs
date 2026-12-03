@@ -12,8 +12,9 @@ use specta::Type;
 use tauminus_app::{Forwards, HostBook, HostBookError, ImportReport};
 use tauminus_domain::{
     Encoding, EnvError, EnvVar, Group, GroupId, GuardSettings, Hop, Host, HostId, HostName,
-    HostsError, IdentityAgent, IdentityId, Inventory, Label, MAX_ENV, MAX_PATTERNS, Pattern,
-    Protocol, Route, Settings, SnippetId, Tag, Tmux, TmuxSession, TriggerSetId, UserName, env_list,
+    HostsError, IdentityAgent, IdentityId, Inventory, Label, MAX_ENV, MAX_HOSTS, MAX_PATTERNS,
+    Pattern, Protocol, Route, Settings, SnippetId, Tag, Tmux, TmuxSession, TriggerSetId, UserName,
+    env_list,
 };
 use tauminus_ssh::OpenSshConfig;
 use tauri::State;
@@ -762,6 +763,7 @@ pub(crate) async fn host_move(
     hosts: State<'_, Hosts>,
     id: String,
     target: HostMoveTarget,
+    fallback: Option<Vec<String>>,
 ) -> Result<HostsView, CommandError> {
     use tauminus_domain::HostMoveTarget as Target;
 
@@ -771,7 +773,21 @@ pub(crate) async fn host_move(
         HostMoveTarget::Before { id } => Target::Before(HostId::parse(&id).map_err(invalid)?),
         HostMoveTarget::After { id } => Target::After(HostId::parse(&id).map_err(invalid)?),
     };
-    let inventory = hosts.book()?.move_host(&id, &target).await?;
+    let fallback = fallback.unwrap_or_default();
+    if fallback.len() > MAX_HOSTS {
+        return Err(invalid(format!(
+            "at most {MAX_HOSTS} host ids in the fallback order"
+        )));
+    }
+    let fallback = fallback
+        .iter()
+        .map(|id| HostId::parse(id))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
+    let inventory = hosts
+        .book()?
+        .move_host_with_fallback(&id, target, &fallback)
+        .await?;
     Ok(view(&inventory))
 }
 

@@ -152,7 +152,7 @@ export class HostsStore {
   moveHost(id: string, target: HostMoveTarget): Promise<MoveOutcome | undefined> {
     return this.#enqueueMove(async () => {
       const before = this.orderedHosts().map((h) => h.id);
-      const next = await this.#client.moveHost(id, target);
+      const next = await this.#client.moveHost(id, target, before);
       this.#setView(next);
       const updated = this.orderedHosts();
       const changed =
@@ -172,13 +172,14 @@ export class HostsStore {
   stepHost(id: string, delta: -1 | 1): Promise<MoveOutcome | undefined> {
     return this.#enqueueMove(async () => {
       const ordered = this.orderedHosts();
+      const before = ordered.map((h) => h.id);
       const from = ordered.findIndex((h) => h.id === id);
       if (from < 0) return undefined;
       const neighbor = ordered[from + delta];
       if (!neighbor) return undefined;
       const target: HostMoveTarget =
         delta < 0 ? { kind: "before", id: neighbor.id } : { kind: "after", id: neighbor.id };
-      const next = await this.#client.moveHost(id, target);
+      const next = await this.#client.moveHost(id, target, before);
       this.#setView(next);
       const updated = this.orderedHosts();
       const index = updated.findIndex((h) => h.id === id);

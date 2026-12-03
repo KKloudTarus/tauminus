@@ -83,6 +83,32 @@ fn moving_a_host_stores_the_result_and_ignores_unknown_and_noop_moves() {
 }
 
 #[test]
+fn a_move_uses_the_displayed_fallback_after_the_saved_hosts() {
+    let mut accented = host("anh", None);
+    accented.label = Label::parse("Ánh").unwrap();
+    let mut inventory = Inventory::new_with_order(
+        vec![],
+        vec![
+            host("saved", None),
+            host("alpha", None),
+            accented,
+            host("zeta", None),
+        ],
+        vec![hid("saved")],
+    )
+    .unwrap();
+    inventory.put_host(host("added", None)).unwrap();
+    let target = HostMoveTarget::After(hid("zeta"));
+    assert!(!inventory.move_host(&hid("anh"), &target));
+    let fallback = ["alpha", "anh", "saved", "unknown", "anh", "zeta"].map(hid);
+    assert!(inventory.move_host_with_fallback(&hid("anh"), target, &fallback));
+    assert_eq!(
+        displayed_ids(&inventory),
+        ["saved", "alpha", "zeta", "anh", "added"]
+    );
+}
+
+#[test]
 fn names_ids_and_tags_are_validated() {
     assert!(HostId::parse("h-1_a").is_ok());
     for bad in ["", "a b", "a/b", &"x".repeat(65)] {

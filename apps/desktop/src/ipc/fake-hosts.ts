@@ -214,20 +214,23 @@ export function fakeHosts(storage?: Storage): HostsClient {
       persistOrder();
       return view();
     },
-    moveHost: async (hostId: string, target: HostMoveTarget) => {
-      const current = applyOrder(fallbackHosts(), order);
-      const from = current.findIndex((h) => h.id === hostId);
+    moveHost: async (hostId: string, target: HostMoveTarget, fallback?: readonly string[]) => {
+      const base =
+        fallback && fallback.length > 0
+          ? applyOrder(fallbackHosts(), [...order, ...fallback])
+          : applyOrder(fallbackHosts(), order);
+      const from = base.findIndex((h) => h.id === hostId);
       if (from < 0) return view();
-      let nextList = current;
+      let nextList = base;
       if (target.kind === "afterLocal") {
         if (from !== 0) {
-          const item = current[from];
-          if (item) nextList = [item, ...current.slice(0, from), ...current.slice(from + 1)];
+          const item = base[from];
+          if (item) nextList = [item, ...base.slice(0, from), ...base.slice(from + 1)];
         }
       } else {
-        nextList = reorder(current, hostId, target.id, target.kind === "after");
+        nextList = reorder(base, hostId, target.id, target.kind === "after");
       }
-      if (nextList !== current) {
+      if (nextList !== base) {
         order = nextList.map((h) => h.id);
         persistOrder();
       }

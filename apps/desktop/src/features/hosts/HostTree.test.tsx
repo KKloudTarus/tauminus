@@ -762,13 +762,8 @@ describe("HostTree reordering", () => {
       clientY: dbRect.top + dbRect.height * 0.8,
     });
 
-    // db is expanded with an "Add project" child row; dropping after db draws the 2px line
-    // under db's last visible child row rather than between db and its projects.
-    await expect.element(item("db")).not.toHaveAttribute("data-drop");
-    await expect.element(item("Add project")).toHaveAttribute("data-drop", "after");
-    expect(getComputedStyle(item("Add project").element()).boxShadow).toContain(
-      probe("--tm-muted"),
-    );
+    await expect.element(item("db")).toHaveAttribute("data-drop", "after");
+    expect(getComputedStyle(item("db").element()).boxShadow).toContain(probe("--tm-muted"));
 
     pointer("pointerup", dbEl, {
       clientX: dbRect.left + 20,
@@ -806,7 +801,7 @@ describe("HostTree reordering", () => {
     // Dragging db onto the upper half of This computer still shows drop-after and lands right after it.
     pointer("pointerdown", dbEl, { clientX: dbRect.left + 20, clientY: dbRect.top + 10 });
     pointer("pointermove", localEl, { clientX: localRect.left + 20, clientY: localRect.top + 4 });
-    await expect.element(item("Home")).toHaveAttribute("data-drop", "after");
+    await expect.element(item("This computer")).toHaveAttribute("data-drop", "after");
     pointer("pointerup", localEl, { clientX: localRect.left + 20, clientY: localRect.top + 4 });
 
     await expect
@@ -944,7 +939,7 @@ describe("HostTree reordering", () => {
       clientX: dbRect.left + 20,
       clientY: dbRect.top + dbRect.height * 0.8,
     });
-    await expect.element(item("Add project")).toHaveAttribute("data-drop", "after");
+    await expect.element(item("db")).toHaveAttribute("data-drop", "after");
     pointer("pointerup", dbEl, {
       pointerId: 8,
       pointerType: "touch",
@@ -976,10 +971,10 @@ describe("HostTree reordering", () => {
       clientX: dbRect.left + 20,
       clientY: dbRect.top + dbRect.height * 0.8,
     });
-    await expect.element(item("Add project")).toHaveAttribute("data-drop", "after");
+    await expect.element(item("db")).toHaveAttribute("data-drop", "after");
 
     webEl.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
-    await expect.element(item("Add project")).not.toHaveAttribute("data-drop");
+    await expect.element(item("db")).not.toHaveAttribute("data-drop");
 
     pointer("pointerup", dbEl, {
       pointerId: 9,
@@ -1005,11 +1000,11 @@ describe("HostTree reordering", () => {
       clientX: dbRect.left + 20,
       clientY: dbRect.top + dbRect.height * 0.8,
     });
-    await expect.element(item("Add project")).toHaveAttribute("data-drop", "after");
+    await expect.element(item("db")).toHaveAttribute("data-drop", "after");
 
     // Cancel with Escape while the pointer button is still held, then release over the source row.
     await userEvent.keyboard("{Escape}");
-    await expect.element(item("Add project")).not.toHaveAttribute("data-drop");
+    await expect.element(item("db")).not.toHaveAttribute("data-drop");
     pointer("pointerup", webEl, {
       clientX: webRect.left + 20,
       clientY: webRect.top + webRect.height / 2,
@@ -1142,9 +1137,8 @@ describe("HostTree reordering", () => {
       clientY: firstRect.top + firstRect.height / 2,
     });
     // Move pointer onto host-2 (away from auto-scroll edges).
-    // host-2 is expanded with an "Add project" child row, so the drop line sits on its child row.
     pointer("pointermove", secondEl, { clientX: x, clientY: y });
-    await expect.element(item("Add project").nth(2)).toHaveAttribute("data-drop", "after");
+    await expect.element(item("host-2")).toHaveAttribute("data-drop", "after");
 
     // Scroll host-6 directly under the stationary pointer, then release without moving.
     const sixthEl = item("host-6").element();
@@ -1157,6 +1151,52 @@ describe("HostTree reordering", () => {
       .poll(() => {
         const order = names().filter((n): n is string => Boolean(n?.startsWith("host-")));
         return order.indexOf("host-1") === order.indexOf("host-6") + 1;
+      })
+      .toBe(true);
+  });
+
+  it("draws the after-drop line on the hovered host row even when its last child is offscreen", async () => {
+    const manyProjects = Array.from({ length: 12 }, (_, i) =>
+      project(`p-${i + 1}`, "db", { name: `proj-${i + 1}`, order: i }),
+    );
+    await render(
+      <StatefulTree
+        initialHosts={[LOCAL, WEB, DB]}
+        initialProjects={[PROJECTS[0]!, ...manyProjects]}
+        boxHeight={220}
+      />,
+    );
+
+    const scroller = page.getByRole("tree").element().parentElement;
+    if (!scroller) throw new Error("missing tree scroll container");
+    const scrollerRect = scroller.getBoundingClientRect();
+    const lastChildRect = item("proj-12").element().getBoundingClientRect();
+    // Confirm the expanded host's last child is offscreen below the scroll viewport.
+    expect(lastChildRect.top).toBeGreaterThan(scrollerRect.bottom);
+
+    const webEl = item("web").element();
+    const dbEl = item("db").element();
+    const webRect = webEl.getBoundingClientRect();
+    const dbRect = dbEl.getBoundingClientRect();
+    const x = dbRect.left + 20;
+    const y = dbRect.top + dbRect.height * 0.8;
+
+    pointer("pointerdown", webEl, {
+      clientX: webRect.left + 20,
+      clientY: webRect.top + webRect.height / 2,
+    });
+    pointer("pointermove", dbEl, { clientX: x, clientY: y });
+
+    // The 2px drop line is drawn visibly beneath the hovered host row (in viewport), not offscreen.
+    await expect.element(item("db")).toHaveAttribute("data-drop", "after");
+    expect(dbRect.bottom).toBeLessThanOrEqual(scrollerRect.bottom);
+    expect(getComputedStyle(dbEl).boxShadow).toContain(probe("--tm-muted"));
+
+    pointer("pointerup", dbEl, { clientX: x, clientY: y });
+    await expect
+      .poll(() => {
+        const list = names();
+        return list.indexOf("web") > list.indexOf("proj-12");
       })
       .toBe(true);
   });

@@ -192,4 +192,35 @@ describe("HostsStore", () => {
     expect(store.orderedHosts().map((h) => h.label)).toEqual(["alpha", "beta"]);
     expect(store.getSnapshot().configAliases).toBe(5);
   });
+
+  it("passes the displayed locale order as fallback when stepping an accented host with no saved order", async () => {
+    const client = fakeHosts();
+    const seenFallbacks: (readonly string[] | undefined)[] = [];
+    const store = new HostsStore({
+      ...client,
+      list: async () => ({
+        ...(await client.list()),
+        // Simulate an unordered inventory from disk (e.g. imported hosts).
+        order: [],
+      }),
+      moveHost: async (id, target, fallback) => {
+        seenFallbacks.push(fallback);
+        return client.moveHost(id, target, fallback);
+      },
+    });
+    await client.saveHost({ label: "zeta", address: "zeta.test" });
+    await client.saveHost({ label: "Ánh", address: "anh.test" });
+    await client.saveHost({ label: "alpha", address: "alpha.test" });
+    await store.load();
+
+    // Displayed order uses Intl.Collator: alpha, Ánh, zeta.
+    expect(store.orderedHosts().map((h) => h.label)).toEqual(["alpha", "Ánh", "zeta"]);
+    const anh = store.orderedHosts().find((h) => h.label === "Ánh");
+    if (!anh) throw new Error("missing Ánh host");
+
+    const outcome = await store.stepHost(anh.id, 1);
+    expect(outcome).toEqual({ index: 2, total: 3 });
+    expect(store.orderedHosts().map((h) => h.label)).toEqual(["alpha", "zeta", "Ánh"]);
+    expect(seenFallbacks[0]).toHaveLength(3);
+  });
 });

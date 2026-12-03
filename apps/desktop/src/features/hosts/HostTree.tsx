@@ -523,30 +523,13 @@ export function HostTree({
   if (outside && focusAt < start) order.push({ i: focusAt, floating: offsets[focusAt] ?? 0 });
   for (let i = start; i < end; i++) order.push({ i });
   if (outside && focusAt >= end) order.push({ i: focusAt, floating: offsets[focusAt] ?? 0 });
-  // When dropping a host after an expanded host, place the 2px insertion line under
-  // the last visible row of that host's subtree (where the moved host actually lands).
-  let dropKey = drag.drop?.key;
-  const dropAfter = drag.drop?.after ?? false;
-  if (drag.drop?.after) {
-    const hostIdx = at.get(drag.drop.key);
-    const hostRow = hostIdx !== undefined ? rows[hostIdx] : undefined;
-    if (hostIdx !== undefined && hostRow?.kind === "host" && hostRow.open) {
-      let lastIdx = hostIdx;
-      for (let j = hostIdx + 1; j < rows.length; j++) {
-        if (rows[j]?.kind === "host") break;
-        lastIdx = j;
-      }
-      dropKey = rows[lastIdx]?.key ?? dropKey;
-    }
-  }
-
   const items: ReactNode[] = [];
   for (const { i, floating } of order) {
     const row = rows[i];
     if (!row) continue;
     const noteId = `${notesId}-${row.key}`;
     const dropSide: "before" | "after" | undefined =
-      dropKey === row.key ? (dropAfter ? "after" : "before") : undefined;
+      drag.drop?.key === row.key ? (drag.drop.after ? "after" : "before") : undefined;
     const common = {
       row,
       focusable: i === focusAt,

@@ -385,6 +385,40 @@ async fn concurrent_appends_normalize_ties_without_publishing_new_order_stamps()
 }
 
 #[tokio::test]
+async fn appending_after_a_rank_tie_does_not_undo_a_peers_reorder() {
+    use tauminus_domain::ProjectId;
+
+    let (a, b, _root) = pair("project-add-reorder").await;
+    let mut a_data = project_data("a-local");
+    let mut b_data = project_data("b-local");
+    let alpha = a_data.projects.synced().next().unwrap().clone();
+    let beta = b_data.projects.synced().nth(1).unwrap().clone();
+    a_data.projects.replace_synced(vec![]).unwrap();
+    b_data.projects.replace_synced(vec![]).unwrap();
+    let mut a_data = sync_projects(&a.remote, a_data).await.data;
+    let mut b_data = sync_projects(&b.remote, b_data).await.data;
+    a_data.projects.replace_synced(vec![alpha]).unwrap();
+    b_data.projects.replace_synced(vec![beta]).unwrap();
+    let a_data = sync_projects(&a.remote, a_data).await.data;
+    let mut b_data = sync_projects(&b.remote, b_data).await.data;
+    let mut a_data = sync_projects(&a.remote, a_data).await.data;
+    assert_eq!(project_names(&a_data), ["alpha", "beta"]);
+    assert_eq!(project_names(&a_data), project_names(&b_data));
+
+    // A appends while offline. B publishes its reorder before A reconnects.
+    append_projects(&mut a_data, "added", 1);
+    b_data
+        .projects
+        .move_to(&ProjectId::parse("beta").unwrap(), 0)
+        .unwrap();
+    let b_data = sync_projects(&b.remote, b_data).await.data;
+    let a_data = sync_projects(&a.remote, a_data).await.data;
+    let b_data = sync_projects(&b.remote, b_data).await.data;
+    assert_eq!(project_names(&a_data), ["beta", "alpha", "added-1"]);
+    assert_eq!(project_names(&a_data), project_names(&b_data));
+}
+
+#[tokio::test]
 async fn a_project_merge_over_the_limit_keeps_the_previous_base_and_is_retried() {
     use tauminus_domain::{MAX_PROJECTS_PER_HOST, ProjectId};
 

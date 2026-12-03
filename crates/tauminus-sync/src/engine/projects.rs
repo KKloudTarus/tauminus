@@ -234,21 +234,68 @@ fn projection(doc: &Doc) -> Result<Flat, String> {
     project_flat(&interchange::projects_to_json(&list(doc)?)?)
 }
 
-fn orders(flat: &Flat) -> BTreeMap<String, Vec<(&str, &Value)>> {
+type HostOrder<'a> = Vec<(&'a str, f64)>;
+
+fn orders(flat: &Flat) -> BTreeMap<&str, HostOrder<'_>> {
     let mut hosts = BTreeMap::<_, Vec<_>>::new();
     for (key, fields) in flat {
         if let (Some(host), Some(order)) = (
             fields.get("host").and_then(Value::as_str),
-            fields.get("order"),
+            fields.get("order").and_then(Value::as_f64),
         ) {
-            // Both flats are keyed by id, so equal vectors mean the same order per host.
-            hosts
-                .entry(host.to_owned())
-                .or_default()
-                .push((key.as_str(), order));
+            hosts.entry(host).or_default().push((key.as_str(), order));
         }
     }
+    for order in hosts.values_mut() {
+        order.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(b.0)));
+    }
     hosts
+}
+
+fn retained_prefix(current: &[(&str, f64)], previous: &[(&str, f64)]) -> Option<usize> {
+    let positions: BTreeMap<_, _> = previous
+        .iter()
+        .enumerate()
+        .map(|(i, &(id, _))| (id, i))
+        .collect();
+    let mut last = None;
+    let mut retained = 0;
+    for (index, &(id, _)) in current.iter().enumerate() {
+        if let Some(position) = positions.get(id).copied() {
+            // A new project interleaved among existing ones was explicitly moved.
+            if index != retained || last.is_some_and(|last| position <= last) {
+                return None;
+            }
+            last = Some(position);
+            retained += 1;
+        }
+    }
+    Some(retained)
+}
+
+fn raw_orders(
+    current: &[(&str, f64)],
+    retained: usize,
+    source: &Doc,
+) -> Option<Vec<(String, Value)>> {
+    let (existing, appended) = current.split_at(retained);
+    let mut updates = Vec::with_capacity(current.len());
+    let mut next = 0.0_f64;
+    for &(id, _) in existing {
+        let order = &source.records.get(id)?.fields.get("order")?.value;
+        next = next.max(order.as_f64()?.floor() + 1.0);
+        updates.push((id.to_owned(), order.clone()));
+    }
+    for &(id, disk_order) in appended {
+        let order = next.max(disk_order);
+        if order > f64::from(u32::MAX) {
+            // The stored ranks have run out of room, so use the compact disk order.
+            return None;
+        }
+        updates.push((id.to_owned(), Value::from(order)));
+        next = order + 1.0;
+    }
+    Some(updates)
 }
 
 /// Compare the disk to the normalized view of each doc. Keep raw ranks
@@ -259,18 +306,27 @@ fn carry_cells(flat: &mut Flat, base: &Doc, staged: Option<&Doc>) -> Result<(), 
     let current = orders(flat);
     let base_orders = orders(&base_view);
     let staged_orders = orders(&staged_view);
-    let order_sources: BTreeMap<_, _> = current
+    let mut order_updates: BTreeMap<_, _> = current
         .into_iter()
-        .map(|(host, order)| {
-            let doc = if base_orders.get(&host) == Some(&order) {
-                Some(base)
-            } else if staged_orders.get(&host) == Some(&order) {
-                staged
-            } else {
-                None
+        .filter_map(|(host, order)| {
+            let base = base_orders
+                .get(host)
+                .and_then(|previous| retained_prefix(&order, previous))
+                .map(|count| (count, base));
+            let stage = staged
+                .zip(staged_orders.get(host))
+                .and_then(|(doc, previous)| {
+                    retained_prefix(&order, previous).map(|count| (count, doc))
+                });
+            // Prefer the staged merge when it can account for more of what was saved.
+            let (count, source) = match (base, stage) {
+                (Some(base), Some(stage)) if base.0 < stage.0 => stage,
+                (Some(base), _) => base,
+                (None, stage) => stage?,
             };
-            (host, doc)
+            raw_orders(&order, count, source)
         })
+        .flatten()
         .collect();
 
     for (key, fields) in flat {
@@ -278,14 +334,8 @@ fn carry_cells(flat: &mut Flat, base: &Doc, staged: Option<&Doc>) -> Result<(), 
         let staged_record = staged
             .and_then(|doc| doc.records.get(key))
             .filter(|r| r.alive());
-        if let Some(order) = fields
-            .get("host")
-            .and_then(Value::as_str)
-            .and_then(|host| order_sources.get(host).copied().flatten())
-            .and_then(|doc| doc.records.get(key))
-            .and_then(|r| r.fields.get("order"))
-        {
-            fields.insert("order".into(), order.value.clone());
+        if let Some(order) = order_updates.remove(key) {
+            fields.insert("order".into(), order);
         }
         for field in ["host", "path", "name", "origin"] {
             for (view, record) in [(&base_view, base_record), (&staged_view, staged_record)] {
