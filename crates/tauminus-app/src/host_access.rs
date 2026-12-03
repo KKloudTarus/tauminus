@@ -205,6 +205,9 @@ impl HostExec for PreflightLease {
                     "Windows SSH login shell is unsupported".into(),
                 ));
             }
+            // The fixed scripts hold newlines; the channel carries them as one plain word.
+            let mut request = request;
+            request.argv = crate::preflight::wire_argv(&request.argv);
             let command = remote_command(&request)?;
             tokio::time::timeout(
                 request.timeout,

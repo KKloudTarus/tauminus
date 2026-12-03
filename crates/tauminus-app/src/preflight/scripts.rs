@@ -3,6 +3,7 @@
 
 //! Scripts contain no host-supplied text. Never run hc: it can start Herdr Core.
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use tauminus_domain::OsFamily;
 
 pub(super) const GROUPS: [&str; 8] = [
@@ -12,6 +13,38 @@ pub(super) const GROUPS: [&str; 8] = [
 #[cfg(test)]
 pub(super) fn argv(family: OsFamily, group: &str) -> Vec<String> {
     argv_for(family, group, None)
+}
+
+/// The argv as an SSH exec channel must carry it. A login shell may be csh, which cannot quote
+/// a newline, and the command layer refuses a word with a control character. The fixed script
+/// of `sh -c <script>` is therefore sent as one word without any: `eval "$(printf %b '...')"`,
+/// where the payload escapes backslash, quote and every control character as octal text, which
+/// `printf` turns back into the exact script. Words after the script are untouched, so a
+/// host-derived argument with a control character is still refused by the command layer.
+pub(crate) fn wire_argv(argv: &[String]) -> Vec<String> {
+    let mut wire = argv.to_vec();
+    if let [shell, flag, script, ..] = argv
+        && shell == "sh"
+        && flag == "-c"
+    {
+        wire[2] = wire_script(script);
+    }
+    wire
+}
+
+fn wire_script(script: &str) -> String {
+    let mut payload = String::with_capacity(script.len() * 2);
+    for c in script.chars() {
+        match c {
+            '\\' => payload.push_str("\\\\"),
+            '\'' => payload.push_str("\\047"),
+            c if c.is_control() => {
+                let _ = write!(payload, "\\0{:03o}", u32::from(c));
+            }
+            c => payload.push(c),
+        }
+    }
+    format!("eval \"$(printf %b '{payload}')\"")
 }
 
 /// The argv of a group. A cached login shell path, when there is one, is a separate argument

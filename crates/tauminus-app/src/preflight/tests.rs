@@ -93,21 +93,25 @@ fn round(shell: &str) -> Vec<Result<ExecOutput, ExecError>> {
 }
 #[tokio::test]
 async fn linux_macos_windows_fixtures_preserve_paths_versions_login_and_readiness() {
-    for (family, fixture, expected) in [
+    // Real banners of each platform, with the version a person reads off each one.
+    for (family, fixture, expected, version) in [
         (
             OsFamily::Posix,
-            "found\tzsh\t/bin/zsh\tzsh 5.9\tunknown\tyes\n",
+            "found\tzsh\t/bin/zsh\tzsh 5.9 (x86_64-ubuntu-linux-gnu)\u{1f}0\u{1f}\tunknown\tyes\n",
             "/bin/zsh",
+            "5.9",
         ),
         (
             OsFamily::Posix,
-            "found\tfish\t/opt/homebrew/bin/fish\tfish 4.0\tunknown\tyes\n",
+            "found\tfish\t/opt/homebrew/bin/fish\tfish, version 3.7.1\u{1f}0\u{1f}\tunknown\tyes\n",
             "/opt/homebrew/bin/fish",
+            "3.7.1",
         ),
         (
             OsFamily::Windows,
-            "found\tcmd.exe\tC:\\Windows\\System32\\cmd.exe\t10.0.26100\tunknown\tyes\n",
+            "found\tcmd.exe\tC:\\Windows\\System32\\cmd.exe\t\u{1e}Microsoft Windows [Version 10.0.19045.4651]\u{1e}\u{1e} \u{1f}0\u{1f}\tunknown\tyes\n",
             "C:\\Windows\\System32\\cmd.exe",
+            "10.0.19045.4651",
         ),
     ] {
         let (preflight, fake) = setup(round(fixture));
@@ -118,6 +122,7 @@ async fn linux_macos_windows_fixtures_preserve_paths_versions_login_and_readines
         let shells = &result.probe("shells").unwrap().data;
         assert_eq!(shells.len(), 1);
         assert_eq!(shells[0].path, expected);
+        assert_eq!(shells[0].version.as_deref(), Some(version), "{expected}");
         assert!(shells[0].login);
         assert!(!shells.iter().any(|s| s.name == "bash" || s.name == "pwsh"));
         assert_eq!(
@@ -293,8 +298,19 @@ fn independent_version(tool: &str, text: &str) -> Option<String> {
         "pwsh" => &["PowerShell "],
         "xonsh" => &["xonsh/"],
         "yash" => &["Yet another shell, version "],
+        "mksh" => &["@(#)MIRBSD KSH ", "@(#)LEGACY KSH "],
         _ => &[],
     };
+    if tool == "ksh" {
+        // ksh93 prints `  version         sh (AT&T Research) 93u+m/1.0.8`; the version is the
+        // last word of that line.
+        for line in text.lines() {
+            if line.trim_start().starts_with("version ") {
+                return line.split_whitespace().last().map(str::to_owned);
+            }
+        }
+        return None;
+    }
     let tool = tool.trim_end_matches(".exe");
     for line in text.lines() {
         let line = line.trim();
@@ -430,7 +446,7 @@ fn the_shell_comparison_fails_on_dropped_versions_and_omitted_shells() {
 #[cfg(unix)]
 #[tokio::test]
 async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
-    live_shell_comparison("/etc/shells").await;
+    let _ = live_shell_comparison("/etc/shells", None).await;
 }
 
 /// The same comparison with a shells file that lists programs which exit at once (smrsh
@@ -452,23 +468,31 @@ async fn live_shell_probe_omits_non_interactive_entries_of_a_shells_file() {
         ),
     )
     .unwrap();
-    live_shell_comparison(file.to_str().unwrap()).await;
+    let _ = live_shell_comparison(file.to_str().unwrap(), None).await;
     std::fs::remove_file(&file).unwrap();
     std::fs::remove_dir_all(&tools).unwrap();
 }
 
+/// The shells this machine has, by the test's own rule and independent of the probe.
 #[cfg(unix)]
-async fn live_shell_comparison(shells_file: &str) {
-    async fn sh(script: &str, arg: &str) -> Option<String> {
-        let out = tokio::process::Command::new("sh")
-            .args(["-c", script, "sh", arg])
-            .output()
-            .await
-            .unwrap();
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    }
+async fn expected_shells(shells_file: &str, path_env: Option<&str>) -> Shells {
+    let with_path = |command: &mut tokio::process::Command| {
+        if let Some(path) = &path_env {
+            command.env("PATH", path);
+        }
+    };
+    let sh = |script: &str, arg: &str| {
+        let (script, arg) = (script.to_owned(), arg.to_owned());
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", &script, "sh", &arg]);
+        with_path(&mut command);
+        async move {
+            let out = command.output().await.unwrap();
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        }
+    };
     // The account shell, looked up the way the platform keeps it: getent on Linux,
     // dscl on macOS, $SHELL only when neither exists. It may sit outside PATH and
     // /etc/shells, and then it still counts as installed.
@@ -530,14 +554,30 @@ async fn live_shell_comparison(shells_file: &str) {
         expected.insert(path, version);
     }
     assert!(!expected.is_empty(), "this machine has no shell at all");
+    expected
+}
+
+#[cfg(unix)]
+async fn live_shell_comparison(shells_file: &str, stubs: Option<&std::path::Path>) -> Shells {
+    // With stubs, a directory of stub shells goes first on the PATH of the test's own lookups
+    // and of the probe, so recognized banners of shells this machine lacks are compared too.
+    let path_env = stubs.map(|dir| {
+        format!(
+            "{}:{}",
+            dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
+    });
+    let expected = expected_shells(shells_file, path_env.as_deref()).await;
 
     let argv = scripts::argv(OsFamily::Posix, "shells");
     let script = argv[2].replace("/etc/shells", shells_file);
-    let output = tokio::process::Command::new(&argv[0])
-        .args(["-c", &script])
-        .output()
-        .await
-        .unwrap();
+    let mut probe = tokio::process::Command::new(&argv[0]);
+    probe.args(["-c", &script]);
+    if let Some(path) = &path_env {
+        probe.env("PATH", path);
+    }
+    let output = probe.output().await.unwrap();
     assert!(output.status.success());
     let (status, _, shells) = parse("shells", &output.stdout).unwrap();
     assert_eq!(status, CheckStatus::Found);
@@ -554,6 +594,7 @@ async fn live_shell_comparison(shells_file: &str) {
             "{path} cannot host a terminal"
         );
     }
+    expected
 }
 
 #[cfg(windows)]
@@ -1003,9 +1044,12 @@ async fn a_failure_for_b_after_an_a_to_b_to_a_edit_leaves_a_intact() {
 /// The machine the fixture test describes, as the raw inputs a person would collect:
 /// installed shell, and what its version command printed (`None` when it has none).
 /// The expected set below is derived from these and from nothing the probe printed.
-const RAW_MACHINE: [(&str, Option<&str>); 13] = [
+const RAW_MACHINE: [(&str, Option<&str>); 16] = [
     ("/bin/sh", None),
-    ("/bin/bash", Some("GNU bash, version 5.2.21(1)-release\n")),
+    (
+        "/bin/bash",
+        Some("GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)\n"),
+    ),
     ("/bin/dash", None),
     ("/usr/bin/zsh", Some("zsh 5.9 (x86_64-ubuntu-linux-gnu)\n")),
     ("/usr/bin/fish", Some("fish, version 4.0.2\n")),
@@ -1015,22 +1059,32 @@ const RAW_MACHINE: [(&str, Option<&str>); 13] = [
     ),
     (
         "/bin/csh",
-        Some("tcsh 6.24.10 (Astron) 2023-03-14 (x86_64-unknown-linux)\n"),
+        Some(
+            "tcsh 6.24.10 (Astron) 2023-03-14 (x86_64-unknown-linux) options wide,nls,dl,al,kan,sm,rh,nd,color,filec\n",
+        ),
     ),
     (
         "/bin/tcsh",
-        Some("tcsh 6.24.10 (Astron) 2023-03-14 (x86_64-unknown-linux)\n"),
+        Some(
+            "tcsh 6.24.10 (Astron) 2023-03-14 (x86_64-unknown-linux) options wide,nls,dl,al,kan,sm,rh,nd,color,filec\n",
+        ),
     ),
-    ("/bin/rbash", Some("GNU bash, version 5.2.21(1)-release\n")),
+    (
+        "/bin/rbash",
+        Some("GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)\n"),
+    ),
     ("/usr/bin/nu", Some("0.99.1\n")),
     ("/usr/bin/elvish", Some("0.21.0\n")),
     ("/usr/bin/xonsh", Some("xonsh/0.18.4\n")),
     ("/usr/bin/pwsh", Some("PowerShell 7.4.5\n")),
+    ("/bin/mksh", Some("@(#)MIRBSD KSH R59 2020/10/31\n")),
+    ("/bin/pdksh", Some("@(#)PD KSH v5.2.14 99/07/13.2\n")),
+    ("/bin/oksh", Some("oksh 7.5\n")),
 ];
 
 /// The versions a person reads off the raw outputs above, written by hand and in the same
 /// order. They are not derived by any rule, so a rule that drops part of one fails here.
-const EXPECTED_VERSIONS: [Option<&str>; 13] = [
+const EXPECTED_VERSIONS: [Option<&str>; 16] = [
     None,
     Some("5.2.21"),
     None,
@@ -1044,6 +1098,9 @@ const EXPECTED_VERSIONS: [Option<&str>; 13] = [
     Some("0.21.0"),
     Some("0.18.4"),
     Some("7.4.5"),
+    Some("R59"),
+    Some("5.2.14"),
+    Some("7.5"),
 ];
 
 fn expected_from_raw() -> Shells {
@@ -1218,26 +1275,46 @@ fn controlled_path(dir: &std::path::Path) -> String {
 /// unknown. A shell with no entry rejects the flag, as dash does.
 #[cfg(unix)]
 const STUB_BANNERS: [(&str, &str, Option<&str>); 20] = [
-    ("sh", "GNU bash, version 9.9(1)-release", Some("9.9")),
-    ("bash", "GNU bash, version 9.9(1)-release", Some("9.9")),
-    ("rbash", "GNU bash, version 9.9(1)-release", Some("9.9")),
-    ("zsh", "zsh 9.9 (stub)", Some("9.9")),
-    ("fish", "fish, version 9.9", Some("9.9")),
-    ("csh", "tcsh 9.9 (Astron)", Some("9.9")),
-    ("tcsh", "tcsh 9.9 (Astron)", Some("9.9")),
+    (
+        "sh",
+        "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)",
+        Some("5.2.21"),
+    ),
+    (
+        "bash",
+        "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)",
+        Some("5.2.21"),
+    ),
+    (
+        "rbash",
+        "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)",
+        Some("5.2.21"),
+    ),
+    ("zsh", "zsh 5.9 (x86_64-ubuntu-linux-gnu)", Some("5.9")),
+    ("fish", "fish, version 3.7.1", Some("3.7.1")),
+    (
+        "csh",
+        "tcsh 6.24.10 (Astron) 2023-03-14 (x86_64-unknown-linux) options wide,nls,dl,al,kan,sm,rh,nd,color,filec",
+        Some("6.24.10"),
+    ),
+    (
+        "tcsh",
+        "tcsh 6.24.10 (Astron) 2023-03-14 (x86_64-unknown-linux) options wide,nls,dl,al,kan,sm,rh,nd,color,filec",
+        Some("6.24.10"),
+    ),
     (
         "ksh",
         "  version         sh (AT&T Research) 93u+m/1.0.8",
         Some("93u+m/1.0.8"),
     ),
     ("mksh", "@(#)MIRBSD KSH R59 2020/10/31", Some("R59")),
-    ("pdksh", "Version AJM 93u+ 2012-08-01", Some("93u+")),
-    ("oksh", "Version AJM 93u+ 2012-08-01", Some("93u+")),
-    ("nu", "9.9", Some("9.9")),
-    ("elvish", "9.9", Some("9.9")),
-    ("xonsh", "xonsh/9.9", Some("9.9")),
-    ("yash", "Yet another shell, version 9.9", Some("9.9")),
-    ("pwsh", "PowerShell 9.9", Some("9.9")),
+    ("pdksh", "@(#)PD KSH v5.2.14 99/07/13.2", Some("5.2.14")),
+    ("oksh", "oksh 7.5", Some("7.5")),
+    ("nu", "0.99.1", Some("0.99.1")),
+    ("elvish", "0.21.0", Some("0.21.0")),
+    ("xonsh", "xonsh/0.18.4", Some("0.18.4")),
+    ("yash", "Yet another shell, version 2.57", Some("2.57")),
+    ("pwsh", "PowerShell 7.4.5", Some("7.4.5")),
     ("posh", "posh 9.9", None),
     ("es", "es 9.9", None),
     ("rc", "rc 9.9", None),
@@ -2421,4 +2498,308 @@ async fn an_unreadable_row_is_reported_by_reads_only_and_a_refresh_replaces_it()
         .set_default_shell(&HostRef::Local, "/bin/bash", 3)
         .await
         .unwrap();
+}
+
+/// A store that holds one row, can fail its reads with a chosen error, and always writes.
+struct Flaky {
+    row: Mutex<HostInventory>,
+    read_error: Mutex<Option<fn() -> StateError>>,
+}
+impl InventoryStore for Flaky {
+    fn get<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Result<HostInventory, StateError>> {
+        Box::pin(async {
+            match *self.read_error.lock().unwrap() {
+                Some(make) => Err(make()),
+                None => Ok(self.row.lock().unwrap().clone()),
+            }
+        })
+    }
+    fn put<'a>(
+        &'a self,
+        _: &'a HostRef,
+        inventory: &'a HostInventory,
+        _: i64,
+    ) -> BoxFuture<'a, Result<(), StateError>> {
+        Box::pin(async move {
+            *self.row.lock().unwrap() = inventory.clone();
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_transient_read_failure_writes_nothing_and_a_repairable_row_is_replaced() {
+    let verified = {
+        let (p, _) = setup(round(VERIFIED_ROUND));
+        let first = p
+            .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
+            .await
+            .unwrap();
+        p.set_default_shell(&HostRef::Local, "/opt/x/zsh", 2)
+            .await
+            .unwrap();
+        let _ = first;
+        p.inventory_get(&HostRef::Local).await.unwrap()
+    };
+    let flaky = |error: Option<fn() -> StateError>| {
+        Arc::new(Flaky {
+            row: Mutex::new(verified.clone()),
+            read_error: Mutex::new(error),
+        })
+    };
+    // Transient failures: a refresh, a failed lease and a default change all return the read
+    // error, and the stored row is untouched.
+    for transient in [
+        (|| StateError::Unavailable("locked".into())) as fn() -> StateError,
+        || StateError::Busy,
+        || StateError::Closed,
+    ] {
+        let store = flaky(Some(transient));
+        let fake = Arc::new(Fake {
+            responses: Mutex::new(round("found\tbash\t/bin/bash\tbash 5\tunknown\tno\n").into()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let preflight = Preflight::new(fake, store.clone(), Arc::new(Bind::default()));
+        assert!(
+            preflight
+                .preflight_run(&HostRef::Local, OsFamily::Posix, 5)
+                .await
+                .is_err()
+        );
+        assert!(
+            preflight
+                .failed(&HostRef::Local, Reason::Unreachable, 6, Ok(None))
+                .await
+                .is_err()
+        );
+        assert!(
+            preflight
+                .set_default_shell(&HostRef::Local, "/bin/bash", 7)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            *store.row.lock().unwrap(),
+            verified,
+            "the last successful facts survive"
+        );
+    }
+    // A corrupt or newer-version row is repairable: the fresh result replaces it.
+    for repairable in [
+        (|| StateError::Corrupt("damaged".into())) as fn() -> StateError,
+        || StateError::NewerVersion {
+            found: 9,
+            supported: 1,
+        },
+    ] {
+        let store = flaky(Some(repairable));
+        let fake = Arc::new(Fake {
+            responses: Mutex::new(round("found\tbash\t/bin/bash\tbash 5\tunknown\tno\n").into()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let preflight = Preflight::new(fake, store.clone(), Arc::new(Bind::default()));
+        let fresh = preflight
+            .preflight_run(&HostRef::Local, OsFamily::Posix, 5)
+            .await
+            .unwrap();
+        assert_eq!(*store.row.lock().unwrap(), fresh);
+        assert!(fresh.shell("/bin/bash").is_some());
+    }
+}
+
+/// One case per tool: the tool, a hostile line with the tool's own prefix, its real banner and
+/// the version a person reads off the banner.
+type BannerCase = (&'static str, String, &'static str, &'static str);
+
+/// The shells' cases.
+fn hostile_shell_cases(secret: &str) -> Vec<BannerCase> {
+    vec![
+        (
+            "bash",
+            format!("GNU bash, version warning: token={secret}"),
+            "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)",
+            "5.2.21",
+        ),
+        (
+            "bash",
+            format!("GNU bash, version {secret} was patched"),
+            "GNU bash, version 3.2.57(1)-release (arm64-apple-darwin23)",
+            "3.2.57",
+        ),
+        (
+            "rbash",
+            format!("GNU bash, version {secret} (x) extra"),
+            "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)",
+            "5.2.21",
+        ),
+        (
+            "sh",
+            format!("zsh {secret} extra"),
+            "zsh 5.9 (x86_64-ubuntu-linux-gnu)",
+            "5.9",
+        ),
+        (
+            "zsh",
+            format!("zsh {secret}=abc"),
+            "zsh 5.9 (arm64-apple-darwin23.0)",
+            "5.9",
+        ),
+        (
+            "fish",
+            format!("fish, version {secret} extra"),
+            "fish, version 3.7.1",
+            "3.7.1",
+        ),
+        (
+            "tcsh",
+            format!("tcsh {secret} options"),
+            "tcsh 6.24.10 (Astron) 2023-03-14 (x86_64-unknown-linux) options wide,nls",
+            "6.24.10",
+        ),
+        (
+            "csh",
+            format!("tcsh {secret} options"),
+            "tcsh 6.24.10 (Astron) 2023-03-14 (x86_64-unknown-linux) options wide,nls",
+            "6.24.10",
+        ),
+        (
+            "ksh",
+            format!("Version warning: token={secret}"),
+            "Version AJM 93u+m/1.0.8 2020-06-26",
+            "93u+m/1.0.8",
+        ),
+        (
+            "ksh",
+            format!("version: {secret}"),
+            "  version         sh (AT&T Research) 93u+m/1.0.8",
+            "93u+m/1.0.8",
+        ),
+        (
+            "ksh",
+            format!("version         sh (AT&T Research) {secret} extra"),
+            "Version A 93u+ 2012-08-01",
+            "93u+",
+        ),
+    ]
+}
+
+/// The other tools' cases.
+fn hostile_tool_cases(secret: &str) -> Vec<BannerCase> {
+    vec![
+        (
+            "mksh",
+            format!("@(#)MIRBSD KSH {secret}"),
+            "@(#)MIRBSD KSH R59 2020/10/31",
+            "R59",
+        ),
+        (
+            "pdksh",
+            format!("@(#)PD KSH v{secret} extra"),
+            "@(#)PD KSH v5.2.14 99/07/13.2",
+            "5.2.14",
+        ),
+        ("oksh", format!("oksh {secret} extra"), "oksh 7.5", "7.5"),
+        (
+            "pwsh",
+            format!("PowerShell {secret} extra"),
+            "PowerShell 7.4.5",
+            "7.4.5",
+        ),
+        (
+            "xonsh",
+            format!("xonsh/{secret} extra"),
+            "xonsh/0.18.4",
+            "0.18.4",
+        ),
+        (
+            "yash",
+            format!("Yet another shell, version {secret} extra"),
+            "Yet another shell, version 2.57",
+            "2.57",
+        ),
+        (
+            "cmd.exe",
+            format!("Microsoft Windows [Version {secret} extra]"),
+            "Microsoft Windows [Version 10.0.19045.4651]",
+            "10.0.19045.4651",
+        ),
+        (
+            "claude",
+            format!("{secret} (Claude Code) extra"),
+            "1.0.30 (Claude Code)",
+            "1.0.30",
+        ),
+        (
+            "codex",
+            format!("codex-cli {secret} extra"),
+            "codex-cli 0.20.0",
+            "0.20.0",
+        ),
+        ("tmux", format!("tmux {secret} extra"), "tmux 3.4", "3.4"),
+    ]
+}
+
+fn hostile_banner_cases(secret: &str) -> Vec<BannerCase> {
+    let mut cases = hostile_shell_cases(secret);
+    cases.extend(hostile_tool_cases(secret));
+    cases
+}
+
+/// Every version pattern is a whole-line pattern with the version in a capture. For each tool:
+/// a hostile line that begins with the tool's own prefix and holds a digit-leading credential
+/// is discarded, and the real banner after it gives exactly the version a person reads off it.
+#[test]
+fn a_hostile_line_with_a_tools_own_prefix_is_never_read_as_its_banner() {
+    let secret = "1ghp_abcdefSECRETtoken";
+    let cases = hostile_banner_cases(secret);
+    for (tool, hostile, banner, expected) in cases {
+        let output = format!("{hostile}\u{1e}{banner}");
+        assert_eq!(
+            parse_version(tool, &output).as_deref(),
+            Some(expected),
+            "{tool}: {hostile}"
+        );
+        assert_eq!(
+            parse_version(tool, &hostile),
+            None,
+            "{tool}: {hostile} alone"
+        );
+    }
+    // The whole-line rule: text after a complete banner is not part of it.
+    assert_eq!(parse_version("zsh", "zsh 5.9 (x86_64) token=abc"), None);
+    assert_eq!(parse_version("fish", "fish, version 3.7.1 token=abc"), None);
+}
+
+/// The live comparison again, with stub ksh and mksh printing their real banners first on the
+/// PATH, so the Korn-shell versions a machine without them cannot show are compared as well.
+#[cfg(unix)]
+#[tokio::test]
+async fn live_shell_probe_reports_korn_shell_versions_from_real_banners() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("tauminus-korn-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Only Korn shells: a stub sh or bash first on the PATH would be run for the test's own
+    // commands too.
+    for name in ["ksh", "mksh"] {
+        let (banner, _) = stub_banner(name).unwrap();
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{banner}'; else exit 2; fi\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let expected = live_shell_comparison("/etc/shells", Some(&dir)).await;
+    assert_eq!(
+        expected.get(&dir.join("ksh").display().to_string()),
+        Some(&Some("93u+m/1.0.8".to_owned()))
+    );
+    assert_eq!(
+        expected.get(&dir.join("mksh").display().to_string()),
+        Some(&Some("R59".to_owned()))
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -2816,3 +2816,105 @@ async fn a_failed_lease_carries_the_binding_of_the_one_login_it_resolved() {
     );
     assert_ne!(current, failure.binding);
 }
+
+/// Runs `command` as a login shell would, with a fixed environment, and returns its stdout.
+async fn shell_output(shell: &str, command: &str) -> Vec<u8> {
+    match tokio::process::Command::new(shell)
+        .args(["-c", command])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .await
+    {
+        Ok(out) => out.stdout,
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Every probe group, both families, through every layer between the script generator and the
+/// wire: the lease, the command layer and the exec port. A POSIX group must reach the channel as
+/// one plain command that decodes to exactly its script and runs to the same output as the
+/// script run directly. A Windows group is refused by the lease before anything is sent.
+#[tokio::test]
+async fn every_probe_group_of_both_families_passes_every_layer_to_the_wire() {
+    use crate::preflight::{probe_argv, probe_groups, wire_argv};
+    let r = rig();
+    // Any reply: the fake only has to see the command.
+    r.conn.reply_with("printf", Reply::Out("", 0));
+    let lease = r.hosts.preflight_lease(&r.web).await.unwrap();
+    for group in probe_groups() {
+        let argv = probe_argv(
+            OsFamily::Posix,
+            group,
+            (group == "shells").then_some("/opt/x/zsh"),
+        );
+        lease
+            .run(&r.web, ExecRequest::new(argv.clone()))
+            .await
+            .unwrap();
+        let sent = r.conn.commands.lock().unwrap().last().cloned().unwrap();
+        assert!(
+            !sent.chars().any(char::is_control),
+            "{group}: a control character was sent"
+        );
+        // The wire word decodes back to exactly the script, by the host's own printf.
+        let wrapper = &wire_argv(&argv)[2];
+        let decode = wrapper
+            .strip_prefix("eval \"$(")
+            .unwrap()
+            .strip_suffix(")\"")
+            .unwrap();
+        assert_eq!(
+            shell_output("sh", decode).await,
+            argv[2].as_bytes(),
+            "{group}: the script does not round trip"
+        );
+        // Run as a login shell runs it, the output equals the script run directly.
+        let mut direct = vec![argv[2].clone()];
+        direct.extend(argv[3..].iter().cloned());
+        let expected = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .args(&direct)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .await
+            .unwrap()
+            .stdout;
+        for shell in ["sh", "bash", "tcsh"] {
+            // Only a shell that is installed and keeps the fixed PATH takes part: one that a
+            // machine wraps to extend its PATH would find the host's own tools.
+            if shell_output(shell, "echo \"$PATH\"").await != b"/usr/bin:/bin\n" {
+                continue;
+            }
+            assert_eq!(
+                shell_output(shell, &sent).await,
+                expected,
+                "{group} under {shell}: the output differs from the script run directly"
+            );
+        }
+    }
+    // A host-derived argument with a control character is still refused.
+    let hostile = probe_argv(OsFamily::Posix, "shells", Some("/bin/a\nb"));
+    let before = r.conn.commands.lock().unwrap().len();
+    assert!(lease.run(&r.web, ExecRequest::new(hostile)).await.is_err());
+    assert_eq!(
+        r.conn.commands.lock().unwrap().len(),
+        before,
+        "nothing was sent"
+    );
+
+    // Windows: the lease refuses every group and sends nothing.
+    let w = rig();
+    *w.conn.sftp.home.lock().unwrap() = "/C:/Users/ops".to_owned();
+    let windows = w.hosts.preflight_lease(&w.web).await.unwrap();
+    assert_eq!(windows.family, OsFamily::Windows);
+    for group in probe_groups() {
+        let argv = probe_argv(OsFamily::Windows, group, None);
+        assert!(
+            windows.run(&w.web, ExecRequest::new(argv)).await.is_err(),
+            "{group}"
+        );
+    }
+    assert!(w.conn.commands.lock().unwrap().is_empty());
+}

@@ -15,6 +15,18 @@ mod scripts;
 
 pub use outcome::Reason;
 use outcome::{Parsed, merge_probe};
+pub(crate) use scripts::wire_argv;
+
+/// The groups and argv of the probe, for the tests of the layers between the script generator
+/// and the wire.
+#[cfg(test)]
+pub(crate) fn probe_groups() -> [&'static str; 8] {
+    scripts::GROUPS
+}
+#[cfg(test)]
+pub(crate) fn probe_argv(family: OsFamily, group: &str, cached: Option<&str>) -> Vec<String> {
+    scripts::argv_for(family, group, cached)
+}
 
 /// Facts one probe group may hold. The shells group lists every candidate name and every
 /// absolute /etc/shells entry by path, so 22 names can each appear under two paths.
@@ -74,6 +86,18 @@ impl Preflight {
         })
     }
 
+    /// The stored row, or an empty inventory when the row is explicitly repairable (corrupt
+    /// or written by a newer version). Any other read failure is returned: a transient error
+    /// must never let a later write replace the last successful facts.
+    fn repairable(read: Result<HostInventory, StateError>) -> Result<HostInventory, StateError> {
+        match read {
+            Err(StateError::Corrupt(_) | StateError::NewerVersion { .. }) => {
+                Ok(HostInventory::default())
+            }
+            other => other,
+        }
+    }
+
     fn bound(stored: HostInventory, current: Option<String>) -> HostInventory {
         if stored.host_binding == current {
             stored
@@ -127,9 +151,9 @@ impl Preflight {
         let _guard = self.writer.lock().await;
         // A lease taken for an endpoint that was edited since never writes.
         self.still_current(host, binding.as_deref()).await?;
-        // A row that cannot be read counts as no previous inventory; only the inventory
-        // commands report it, and this write replaces it.
-        let mut inventory = self.store.get(host).await.unwrap_or_default();
+        // A row that is corrupt or from a newer version counts as no previous inventory and
+        // is replaced. A read that failed for another reason stops here and writes nothing.
+        let mut inventory = Self::repairable(self.store.get(host).await)?;
         if inventory.host_binding != binding {
             inventory = HostInventory::default();
         }
@@ -225,7 +249,7 @@ impl Preflight {
         attempted: Result<Option<String>, String>,
     ) -> Result<HostInventory, StateError> {
         let _guard = self.writer.lock().await;
-        let stored = self.store.get(host).await.unwrap_or_default();
+        let stored = Self::repairable(self.store.get(host).await)?;
         let resolved = attempted.is_ok();
         let mut inventory = match attempted {
             Ok(attempted) => {
@@ -270,7 +294,7 @@ impl Preflight {
             });
         }
         let _guard = self.writer.lock().await;
-        let mut inventory = self.store.get(host).await.unwrap_or_default();
+        let mut inventory = Self::repairable(self.store.get(host).await)?;
         self.still_current(host, inventory.host_binding.as_deref())
             .await?;
         if inventory

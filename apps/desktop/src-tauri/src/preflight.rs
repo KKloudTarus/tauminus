@@ -6,6 +6,7 @@ use crate::ipc::{CommandError, ErrorCode};
 use serde::Serialize;
 use specta::Type;
 use std::sync::Arc;
+use std::time::Duration;
 use tauminus_app::{
     ports::HostFolders,
     preflight::{Preflight, Reason},
@@ -20,6 +21,9 @@ pub(crate) struct PreflightState(
     pub(crate) Option<(Arc<Preflight>, Arc<dyn HostFolders>)>,
     pub(crate) Option<Arc<tauminus_app::SshHosts>>,
 );
+/// The whole list of cached shells is checked within this budget at launch.
+const LAUNCH_CHECK_BUDGET: Duration = Duration::from_millis(500);
+
 /// Whether `path` is an existing, executable file on this computer.
 fn runnable_here(path: &str) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| {
@@ -83,6 +87,19 @@ impl PreflightState {
     /// The inventory of This computer for a launch, or `None` when it is unavailable
     /// or unreadable (corrupt, or written by a newer version).
     pub(crate) async fn local_for_launch(&self) -> Option<HostInventory> {
+        self.local_for_launch_with(Arc::new(runnable_here), LAUNCH_CHECK_BUDGET)
+            .await
+    }
+
+    /// As [`Self::local_for_launch`], with the filesystem check and the time budget given.
+    /// A cached shell is offered only while it is still an executable file here. Each check
+    /// runs on the blocking pool, all at once, and the whole list has one budget: a path on an
+    /// unavailable mount is simply not offered, and a healthy one such as /bin/sh is.
+    pub(crate) async fn local_for_launch_with(
+        &self,
+        check: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+        budget: Duration,
+    ) -> Option<HostInventory> {
         let mut inventory = self
             .0
             .as_ref()?
@@ -90,10 +107,23 @@ impl PreflightState {
             .inventory_get(&HostRef::Local)
             .await
             .ok()?;
-        // A cached shell is offered only while it is still an executable file here. The
-        // check is at launch, on this computer's filesystem.
+        let deadline = tokio::time::Instant::now() + budget;
         for probe in inventory.probes.iter_mut().filter(|p| p.group == "shells") {
-            probe.data.retain(|shell| runnable_here(&shell.path));
+            let mut checks = tokio::task::JoinSet::new();
+            for (index, shell) in probe.data.iter().enumerate() {
+                let (check, path) = (Arc::clone(&check), shell.path.clone());
+                checks.spawn_blocking(move || (index, check(&path)));
+            }
+            let mut runnable = vec![false; probe.data.len()];
+            while let Ok(Some(done)) = tokio::time::timeout_at(deadline, checks.join_next()).await {
+                if let Ok((index, true)) = done {
+                    runnable[index] = true;
+                }
+            }
+            // What did not answer in time is not offered; the blocked threads are left to end.
+            checks.detach_all();
+            let mut flags = runnable.into_iter();
+            probe.data.retain(|_| flags.next().unwrap_or(false));
         }
         Some(inventory)
     }
@@ -651,5 +681,51 @@ mod tests {
             .await
             .unwrap();
         assert!(kept.shell("/opt/removed/zsh").is_some());
+    }
+
+    /// A path on an unavailable mount blocks its check. The launcher still answers within the
+    /// budget, with the healthy shells only.
+    #[tokio::test]
+    async fn a_blocked_filesystem_check_does_not_stall_the_launcher() {
+        let memory = Arc::new(MemoryStateStore::default());
+        let mut stored = inventory(
+            CheckStatus::Found,
+            vec![shell("/mnt/dead/zsh", true), shell("/bin/sh", false)],
+            Some("/mnt/dead/zsh"),
+        );
+        stored.host_binding = None;
+        tauminus_store::preflight::StateInventory::new(Arc::clone(&memory) as Arc<dyn StateStore>)
+            .put(&HostRef::Local, &stored, 1)
+            .await
+            .unwrap();
+        let state = state_over(&memory, None);
+        // A check on an unavailable mount blocks until it is released or five seconds pass.
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let check: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |path: &str| {
+            if path.starts_with("/mnt/dead") {
+                let _ = blocked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv_timeout(Duration::from_secs(5));
+            }
+            true
+        });
+        let started = std::time::Instant::now();
+        let launch = state
+            .local_for_launch_with(check, Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the launcher waited for the blocked check: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            launch.default_launch().map(|s| s.path.as_str()),
+            Some("/bin/sh")
+        );
+        assert_eq!(crate::commands::inventory_shell_views(&launch).len(), 1);
+        drop(release);
     }
 }
