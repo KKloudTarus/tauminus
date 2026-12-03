@@ -142,6 +142,29 @@ async fn status_diff_stage_unstage_and_commit_on_a_real_repository() {
     let removed_line = hunks[0].lines.iter().find(|l| l.text == "two").unwrap();
     assert_eq!(removed_line.old, Some(2));
 
+    // Unstaging a staged rename by its new path undoes it whole.
+    std::fs::write(dir.join("with space.txt"), "one\ntwo\n").unwrap();
+    git(&dir, &["mv", "with space.txt", "renamed.txt"]);
+    let status = changes.status(&id).await.unwrap();
+    assert!(
+        status
+            .entries
+            .iter()
+            .any(|e| e.state == ChangeState::Renamed && e.staged),
+        "{:?}",
+        status.entries
+    );
+    changes
+        .unstage(&id, &["renamed.txt".to_owned()])
+        .await
+        .unwrap();
+    assert!(!changes.status(&id).await.unwrap().has_staged());
+    assert!(matches!(
+        changes.commit(&id, "nothing").await,
+        Err(GitError::NothingStaged)
+    ));
+    std::fs::rename(dir.join("renamed.txt"), dir.join("with space.txt")).unwrap();
+
     // A file git finds binary is a marker.
     std::fs::write(dir.join("blob.bin"), [0_u8, 159, 146, 150, 0, 1]).unwrap();
     assert_eq!(

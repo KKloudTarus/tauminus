@@ -396,6 +396,7 @@ async fn paths_go_after_a_double_dash_as_literal_arguments() {
     let (exec, changes) = repo_rig();
     exec.on(has(&["add"]), out(0, b""));
     exec.on(has(&["reset"]), out(0, b""));
+    exec.on(has(&["--name-status"]), out(0, b""));
     let paths = vec![
         "-rf".to_owned(),
         ":(glob)*".to_owned(),
@@ -406,7 +407,7 @@ async fn paths_go_after_a_double_dash_as_literal_arguments() {
     for call in exec
         .calls()
         .iter()
-        .filter(|c| subcommand(&c.argv) != "rev-parse")
+        .filter(|c| !["rev-parse", "diff"].contains(&subcommand(&c.argv).as_str()))
     {
         assert!(call.argv.contains(&"--literal-pathspecs".to_owned()));
         let dash = call.argv.iter().position(|a| a == "--").unwrap();
@@ -416,7 +417,14 @@ async fn paths_go_after_a_double_dash_as_literal_arguments() {
     }
     assert_eq!(
         exec.subcommands(),
-        ["rev-parse", "add", "rev-parse", "reset"]
+        [
+            "rev-parse",
+            "add",
+            "rev-parse",
+            "rev-parse",
+            "diff",
+            "reset"
+        ]
     );
 }
 
@@ -454,10 +462,8 @@ async fn paths_outside_the_repository_are_refused_before_git_runs() {
 #[tokio::test]
 async fn commit_without_a_message_or_staged_files_is_refused_with_the_reason() {
     let (exec, changes) = repo_rig();
-    exec.on(
-        has(&["status"]),
-        out(0, b"# branch.head main\0? untracked.txt\0"),
-    );
+    // The index matches HEAD: nothing staged.
+    exec.on(has(&["--cached", "--quiet"]), out(0, b""));
     assert!(matches!(
         changes.commit(&project_id(), "  \n\t").await,
         Err(GitError::EmptyMessage)
@@ -469,16 +475,71 @@ async fn commit_without_a_message_or_staged_files_is_refused_with_the_reason() {
         Err(GitError::MessageTooLong)
     ));
     assert!(matches!(
+        changes.commit(&project_id(), "fix\0x").await,
+        Err(GitError::BadMessage)
+    ));
+    assert!(matches!(
         changes.commit(&project_id(), "fix: the thing").await,
         Err(GitError::NothingStaged)
     ));
     assert!(!exec.subcommands().contains(&"commit".to_owned()));
+    // The staged check reads the index only, never the whole status.
+    assert!(!exec.subcommands().contains(&"status".to_owned()));
+}
+
+#[tokio::test]
+async fn unstaging_a_rename_resets_its_old_path_too() {
+    let (exec, changes) = repo_rig();
+    exec.on(
+        has(&["--name-status"]),
+        out(0, b"R100\0old name.txt\0new name.txt\0R090\0a\0b\0"),
+    );
+    exec.on(has(&["reset"]), out(0, b""));
+    changes
+        .unstage(&project_id(), &["new name.txt".to_owned()])
+        .await
+        .unwrap();
+    let reset = exec.calls().into_iter().last().unwrap();
+    let dash = reset.argv.iter().position(|a| a == "--").unwrap();
+    assert_eq!(reset.argv[dash + 1..], ["new name.txt", "old name.txt"]);
+}
+
+#[tokio::test]
+async fn an_unreadable_untracked_file_is_a_failure_not_an_empty_diff() {
+    let (exec, changes) = repo_rig();
+    exec.on(
+        has(&["--no-index"]),
+        failed(1, b"error: Could not access 'gone.txt'"),
+    );
+    let Err(GitError::Failed { stderr, .. }) = changes.diff(&project_id(), "gone.txt", true).await
+    else {
+        panic!("expected a failure");
+    };
+    assert!(stderr.contains("Could not access"));
+}
+
+#[tokio::test]
+async fn a_missing_project_folder_is_a_folder_problem() {
+    let (exec, changes) = rig();
+    exec.on(
+        has(&["--show-toplevel"]),
+        failed(
+            128,
+            b"fatal: cannot change to '/srv/app/web': No such file or directory",
+        ),
+    );
+    assert!(matches!(
+        changes.status(&project_id()).await,
+        Err(GitError::Project(ProjectsError::Folder(
+            FolderProblem::Missing
+        )))
+    ));
 }
 
 #[tokio::test]
 async fn commit_with_staged_files_runs_the_users_hooks() {
     let (exec, changes) = repo_rig();
-    exec.on(has(&["status"]), out(0, STATUS));
+    exec.on(has(&["--cached", "--quiet"]), out(1, b""));
     exec.on(has(&["commit"]), out(0, b""));
     changes
         .commit(&project_id(), "feat: add a b; $(not run)")

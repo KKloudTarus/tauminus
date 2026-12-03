@@ -229,6 +229,7 @@ impl From<GitError> for CommandError {
             // Git refused it, a hook included; the message is git's own.
             GitError::Failed { .. } | GitError::NothingStaged => ErrorCode::NotAllowed,
             GitError::EmptyMessage
+            | GitError::BadMessage
             | GitError::MessageTooLong
             | GitError::NoPaths
             | GitError::BadPath(_) => ErrorCode::InvalidArgument,
@@ -242,7 +243,9 @@ impl From<GitError> for CommandError {
         let text = error.to_string();
         // A field error names its field first, as the projects do.
         let message = match &error {
-            GitError::EmptyMessage | GitError::MessageTooLong => format!("message: {text}"),
+            GitError::EmptyMessage | GitError::MessageTooLong | GitError::BadMessage => {
+                format!("message: {text}")
+            }
             GitError::NoPaths | GitError::BadPath(_) => format!("path: {text}"),
             _ => text,
         };

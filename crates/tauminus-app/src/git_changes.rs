@@ -28,7 +28,7 @@ use tauminus_domain::{
 };
 use thiserror::Error;
 
-use crate::ports::{ExecError, ExecOutput, ExecRequest, HostExec};
+use crate::ports::{ExecError, ExecOutput, ExecRequest, FolderProblem, HostExec};
 use crate::projects::{GIT_SCRUB, ProjectsError, parse_root};
 
 #[cfg(test)]
@@ -73,6 +73,8 @@ pub enum GitError {
     EmptyMessage,
     #[error("the commit message is longer than {MAX_MESSAGE} bytes")]
     MessageTooLong,
+    #[error("the commit message holds a NUL character")]
+    BadMessage,
     #[error("no file was given")]
     NoPaths,
     #[error("more than {MAX_STATUS_ENTRIES} files at once")]
@@ -177,6 +179,11 @@ impl GitChanges {
         let output = self
             .git(&repo, Access::Read, &args, MAX_DIFF_BYTES + 1, codes)
             .await?;
+        // --no-index also exits 1 when it cannot read the file, with
+        // nothing on stdout: a real difference always prints a header.
+        if as_new && output.code == Some(1) && output.stdout.is_empty() {
+            return Err(failure(&output));
+        }
         if !output.truncated && output.stdout.len() <= MAX_DIFF_BYTES {
             return Ok(parse_diff(&output.stdout)?);
         }
@@ -212,11 +219,18 @@ impl GitChanges {
     }
 
     /// Takes the files out of the index, keeping the working tree. Works
-    /// before the first commit too.
+    /// before the first commit too. A staged rename given by its new path
+    /// is undone whole: its old path is reset with it.
     pub async fn unstage(&self, id: &ProjectId, paths: &[String]) -> Result<(), GitError> {
         check_paths(paths)?;
         let repo = self.repo(id).await?;
-        let args = with_paths(&["reset", "-q"], paths);
+        let mut all = paths.to_vec();
+        for source in self.rename_sources(&repo, paths).await? {
+            if !all.contains(&source) {
+                all.push(source);
+            }
+        }
+        let args = with_paths(&["reset", "-q"], &all);
         self.git(&repo, Access::Write, &args, SMALL_OUTPUT, &[0])
             .await
             .map(drop)
@@ -231,10 +245,31 @@ impl GitChanges {
         if message.len() > MAX_MESSAGE {
             return Err(GitError::MessageTooLong);
         }
-        if !self.status(id).await?.has_staged() {
-            return Err(GitError::NothingStaged);
+        if message.contains('\0') {
+            return Err(GitError::BadMessage);
         }
         let repo = self.repo(id).await?;
+        // Exits 1 when the index differs from HEAD (or, before the first
+        // commit, from the empty tree). Reads the index only, so a large
+        // working tree does not stop a commit.
+        let staged = self
+            .git(
+                &repo,
+                Access::Read,
+                &[
+                    "diff",
+                    "--cached",
+                    "--quiet",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                ],
+                SMALL_OUTPUT,
+                &[0, 1],
+            )
+            .await?;
+        if staged.code == Some(0) {
+            return Err(GitError::NothingStaged);
+        }
         self.git(
             &repo,
             Access::Commit,
@@ -267,6 +302,10 @@ impl GitChanges {
                 // With LC_ALL=C the message is Git's English one.
                 GitError::Failed { ref stderr, .. } if stderr.contains("not a git repository") => {
                     GitError::NotARepository
+                }
+                // The folder is gone or is not a directory.
+                GitError::Failed { ref stderr, .. } if stderr.contains("cannot change to") => {
+                    GitError::Project(ProjectsError::Folder(FolderProblem::Missing))
                 }
                 other => other,
             })?;
@@ -328,12 +367,69 @@ impl GitChanges {
         if output.code.is_some_and(|c| codes.contains(&c)) {
             return Ok(output);
         }
-        let stderr = &output.stderr[..output.stderr.len().min(STDERR_CAP)];
-        Err(GitError::Failed {
-            code: output.code,
-            stderr: String::from_utf8_lossy(stderr).trim_end().to_owned(),
-        })
+        Err(failure(&output))
     }
+
+    /// The old paths of staged renames whose new path is in `paths`. Reads
+    /// the staged changes only; a rename needs a first commit.
+    async fn rename_sources(&self, repo: &Repo, paths: &[String]) -> Result<Vec<String>, GitError> {
+        if !self.has_head(repo).await? {
+            return Ok(Vec::new());
+        }
+        let output = self
+            .git(
+                repo,
+                Access::Read,
+                &[
+                    "diff",
+                    "--cached",
+                    "--name-status",
+                    "-z",
+                    "-M",
+                    "--diff-filter=R",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                ],
+                MAX_STATUS_BYTES,
+                &[0],
+            )
+            .await?;
+        Ok(parse_renames(&output.stdout)
+            .into_iter()
+            .filter(|(_, new)| paths.contains(new))
+            .map(|(old, _)| old)
+            .collect())
+    }
+}
+
+/// [`GitError::Failed`] from a command's exit code and the start of its
+/// stderr.
+fn failure(output: &ExecOutput) -> GitError {
+    let stderr = &output.stderr[..output.stderr.len().min(STDERR_CAP)];
+    GitError::Failed {
+        code: output.code,
+        stderr: String::from_utf8_lossy(stderr).trim_end().to_owned(),
+    }
+}
+
+/// `(old, new)` pairs from `diff --name-status -z --diff-filter=R`:
+/// `R<score>\0old\0new\0` per rename. A record cut short or not UTF-8 is
+/// skipped.
+fn parse_renames(bytes: &[u8]) -> Vec<(String, String)> {
+    let mut fields = bytes.split(|b| *b == 0);
+    let mut renames = Vec::new();
+    while let Some(kind) = fields.next() {
+        if !kind.starts_with(b"R") {
+            continue;
+        }
+        let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
+            break;
+        };
+        if let (Ok(old), Ok(new)) = (std::str::from_utf8(old), std::str::from_utf8(new)) {
+            renames.push((old.to_owned(), new.to_owned()));
+        }
+    }
+    renames
 }
 
 /// The command and environment of one git call.

@@ -1019,7 +1019,7 @@ async fn a_request_that_keeps_stderr_reads_it_after_the_marker() {
     let commands = r.conn.commands.lock().unwrap().clone();
     assert_eq!(
         commands.last().unwrap(),
-        r#"sh -c 'e=$(mktemp) || exit 125; "$@" 2>"$e"; s=$?; if [ "$s" -ne 0 ]; then printf "\n%s\n" --tauminus-stderr-5f0c2a91--; head -c 5 "$e"; fi; rm -f "$e"; exit "$s"' sh 'env' 'git' 'commit'"#
+        r#"sh -c 'e=$(mktemp) || exit 125; "$@" 2>"$e"; s=$?; if [ "$s" -ne 0 ]; then printf "\n%s\n" --tauminus-stderr-5f0c2a91--; dd if="$e" bs=5 count=1 2>/dev/null; fi; rm -f "$e"; exit "$s"' sh 'env' 'git' 'commit'"#
     );
 }
 

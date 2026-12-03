@@ -701,6 +701,7 @@ fn split_stderr(mut output: ExecOutput, request: &ExecRequest) -> ExecOutput {
         return output;
     }
     if output.code != Some(0)
+        && !output.truncated
         && let Some(at) = output
             .stdout
             .windows(STDERR_MARKER.len())
@@ -748,7 +749,7 @@ fn remote_command(request: &ExecRequest) -> String {
     let marker = marker.trim_matches('\n');
     format!(
         "sh -c 'e=$(mktemp) || exit 125; \"$@\" 2>\"$e\"; s=$?; if [ \"$s\" -ne 0 ]; then \
-         printf \"\\n%s\\n\" {marker}; head -c {cap} \"$e\"; fi; rm -f \"$e\"; exit \"$s\"' sh {}",
+         printf \"\\n%s\\n\" {marker}; dd if=\"$e\" bs={cap} count=1 2>/dev/null; fi; rm -f \"$e\"; exit \"$s\"' sh {}",
         quoted.join(" "),
         cap = request.stderr,
     )
