@@ -23,6 +23,8 @@ const MAX_HELLO: usize = 64 * 1024;
 const MAX_LISTING: usize = 8 * 1024 * 1024;
 const MAX_SESSIONS: usize = 20_000;
 const MAX_PATH_DEPTH: usize = 32;
+const CLOSED: &str = "the Herdr socket closed before replying";
+const STALE: &str = "the existing Herdr socket could not be opened. Start core in the Herdr tab, or remove the stale socket";
 const HELLO: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"generation\":1,\"framed\":false}}\n";
 const LIST: &str =
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"terminal.list\",\"params\":{\"all\":false}}\n";
@@ -73,8 +75,14 @@ async fn scan(
         drop,
     )
     .await
-    .map_err(|_| unavailable("the existing Herdr socket could not be opened"))?;
-    let hello: Hello = rpc(&mut stream.stream, 1, HELLO, MAX_HELLO).await?;
+    .map_err(|_| unavailable(STALE))?;
+    // A socket file with no core behind it accepts the forward and closes it.
+    let hello: Hello = match rpc(&mut stream.stream, 1, HELLO, MAX_HELLO).await {
+        Err(ExecError::Unreachable(reason)) if reason == CLOSED => {
+            return Err(unavailable(STALE));
+        }
+        reply => reply?,
+    };
     let instance = hello.instance()?;
     let listing: Listing = rpc(&mut stream.stream, 2, LIST, MAX_LISTING).await?;
     let sessions = listing.sessions(host, &instance)?;
@@ -285,7 +293,7 @@ async fn rpc<T: DeserializeOwned>(
     request: &str,
     limit: usize,
 ) -> Result<T, ExecError> {
-    let closed = || unavailable("the Herdr socket closed before replying");
+    let closed = || unavailable(CLOSED);
     stream
         .input
         .send(TerminalInput::Data(request.as_bytes().to_vec()))
