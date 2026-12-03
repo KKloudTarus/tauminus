@@ -3,6 +3,38 @@
 
 //! Last known host facts, kept separately from the outcome of the latest check.
 
+/// Programs that /etc/shells or a shell database may list but that exit at once or never
+/// read a command: they refuse a login (`nologin`, `false`, `git-shell`, `scponly`,
+/// `rssh`) or run one action (`true`, `sync`, `halt`, `poweroff`, `reboot`, `shutdown`).
+pub const NON_INTERACTIVE_SHELLS: [&str; 12] = [
+    "false",
+    "true",
+    "nologin",
+    "git-shell",
+    "scponly",
+    "rssh",
+    "sync",
+    "halt",
+    "poweroff",
+    "reboot",
+    "shutdown",
+    "smrsh",
+];
+
+/// Whether the program at `path` can host an interactive terminal. The one predicate: the
+/// probe drops what fails it, the launch choices and the default-shell setter refuse it,
+/// and a saved default that fails it is ignored at launch. It judges the file name only,
+/// without case and without a `.exe` suffix.
+pub fn can_host_terminal(path: &str) -> bool {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    !name.is_empty() && !NON_INTERACTIVE_SHELLS.contains(&name)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
     Found,
@@ -52,12 +84,24 @@ impl HostInventory {
         self.probes.iter().find(|p| p.group == group)
     }
 
+    /// The shells a terminal may start: facts of a successful check or the last known
+    /// facts of a failed one, without the programs that cannot host a terminal. This is
+    /// the only list the launcher, Settings and the default-shell setter draw from.
+    pub fn launch_shells(&self) -> Vec<&Discovery> {
+        self.probe("shells")
+            .filter(|p| matches!(p.status, CheckStatus::Found | CheckStatus::Failed))
+            .map_or_else(Vec::new, |p| {
+                p.data
+                    .iter()
+                    .filter(|shell| can_host_terminal(&shell.path))
+                    .collect()
+            })
+    }
+
     pub fn shell(&self, path: &str) -> Option<&Discovery> {
-        let shells = self.probe("shells")?;
-        if !matches!(shells.status, CheckStatus::Found | CheckStatus::Failed) {
-            return None;
-        }
-        shells.data.iter().find(|shell| shell.path == path)
+        self.launch_shells()
+            .into_iter()
+            .find(|shell| shell.path == path)
     }
 
     /// Required tmux control-mode capabilities came in 3.2. An unparseable
@@ -124,6 +168,29 @@ pub struct Capability {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn programs_that_exit_at_once_cannot_host_a_terminal() {
+        for path in [
+            "/bin/false",
+            "/usr/sbin/nologin",
+            "/usr/bin/git-shell",
+            "/sbin/HALT",
+            "C:\\tools\\true.exe",
+            "/sbin/shutdown",
+        ] {
+            assert!(!can_host_terminal(path), "{path}");
+        }
+        for path in [
+            "/bin/bash",
+            "/usr/bin/fish",
+            "C:\\Windows\\System32\\cmd.exe",
+            "/usr/bin/nu",
+        ] {
+            assert!(can_host_terminal(path), "{path}");
+        }
+        assert!(!can_host_terminal(""));
+    }
+
     #[test]
     fn a_capability_gap_only_requires_update_when_required() {
         let optional = HostInventory::capability(false, false, "no structured events");

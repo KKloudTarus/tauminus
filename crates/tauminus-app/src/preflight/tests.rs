@@ -1239,3 +1239,70 @@ async fn an_oversized_account_entry_is_bounded_and_ignored() {
     assert!(shells.iter().all(|s| !s.login), "login shell from garbage");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+const NON_INTERACTIVE_REPORT: &str = "found\tbash\t/bin/bash\tbash 5\tunknown\tyes\nfound\tfalse\t/bin/false\t\tunknown\tno\nfound\tnologin\t/usr/sbin/nologin\t\tunknown\tno\nfound\tgit-shell\t/usr/bin/git-shell\t\tunknown\tno\n";
+
+#[test]
+fn the_probe_output_drops_programs_that_cannot_host_a_terminal() {
+    let (status, _, shells) = parse("shells", NON_INTERACTIVE_REPORT.as_bytes()).unwrap();
+    assert_eq!(status, CheckStatus::Found);
+    assert_eq!(
+        shells.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
+        ["/bin/bash"]
+    );
+    // Only listed shells are judged: the same names are fine in another group.
+    assert!(parse("codex", b"found\tcodex\t/opt/true\t1\tunknown\tno\n").is_ok());
+}
+
+#[tokio::test]
+async fn a_non_interactive_entry_cannot_be_saved_as_the_default_shell() {
+    let (preflight, _) = setup(round(NON_INTERACTIVE_REPORT));
+    preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
+        .await
+        .unwrap();
+    // An inventory an older build stored: the entry is in the facts.
+    let mut stored = preflight.store.get(&HostRef::Local).await.unwrap();
+    let shells = stored
+        .probes
+        .iter_mut()
+        .find(|p| p.group == "shells")
+        .unwrap();
+    shells.data.push(Discovery {
+        name: "false".into(),
+        path: "/bin/false".into(),
+        version: None,
+        signed_in: SignIn::Unknown,
+        login: false,
+        args: vec!["-l".into()],
+    });
+    preflight
+        .store
+        .put(&HostRef::Local, &stored, 2)
+        .await
+        .unwrap();
+    for path in ["/bin/false", "/usr/sbin/nologin"] {
+        let error = preflight
+            .set_default_shell(&HostRef::Local, path, 3)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("cannot host a terminal"),
+            "{error}"
+        );
+    }
+    assert!(
+        preflight
+            .inventory_get(&HostRef::Local)
+            .await
+            .unwrap()
+            .default_shell
+            .is_none()
+    );
+    assert!(
+        preflight
+            .set_default_shell(&HostRef::Local, "/bin/bash", 4)
+            .await
+            .is_ok()
+    );
+}

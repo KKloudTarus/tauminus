@@ -38,11 +38,8 @@ pub(crate) enum LocalChoice<'a> {
 
 /// Shells a launch may use: facts from a check that succeeded, or the last known
 /// facts of a check that failed. Empty facts are never a usable answer.
-pub(crate) fn usable_shells(inventory: &HostInventory) -> &[Discovery] {
-    inventory
-        .probe("shells")
-        .filter(|p| matches!(p.status, CheckStatus::Found | CheckStatus::Failed))
-        .map_or(&[], |p| p.data.as_slice())
+pub(crate) fn usable_shells(inventory: &HostInventory) -> Vec<&Discovery> {
+    inventory.launch_shells()
 }
 
 pub(crate) fn local_choice<'a>(
@@ -56,15 +53,16 @@ pub(crate) fn local_choice<'a>(
     if let Some(path) = requested {
         return shells
             .iter()
+            .copied()
             .find(|s| s.path == path)
             .map_or(LocalChoice::Refused, LocalChoice::Shell);
     }
     inventory
         .default_shell
         .as_deref()
-        .and_then(|path| shells.iter().find(|s| s.path == path))
-        .or_else(|| shells.iter().find(|s| s.login))
-        .or_else(|| shells.first())
+        .and_then(|path| shells.iter().copied().find(|s| s.path == path))
+        .or_else(|| shells.iter().copied().find(|s| s.login))
+        .or_else(|| shells.first().copied())
         .map_or(LocalChoice::Native, LocalChoice::Shell)
 }
 
@@ -146,11 +144,17 @@ impl From<HostInventory> for InventoryView {
         Self {
             tmux_control: inventory.tmux_control().into(),
             herdr_background_sessions: inventory.herdr_background_sessions().into(),
-            default_shell: inventory.default_shell,
+            default_shell: inventory
+                .default_shell
+                .filter(|path| tauminus_domain::preflight::can_host_terminal(path)),
             probes: inventory
                 .probes
                 .into_iter()
-                .map(|p| ProbeView {
+                .map(|p| {
+                    let p_group = p.group.clone();
+                    (p, p_group)
+                })
+                .map(|(p, p_group)| ProbeView {
                     group: p.group,
                     status: match p.status {
                         CheckStatus::Found => "found",
@@ -165,6 +169,12 @@ impl From<HostInventory> for InventoryView {
                     data: p
                         .data
                         .into_iter()
+                        // Settings lists the shells a terminal can run, never a program
+                        // that exits at once.
+                        .filter(|d| {
+                            p_group != "shells"
+                                || tauminus_domain::preflight::can_host_terminal(&d.path)
+                        })
                         .map(|d| DiscoveryView {
                             name: d.name,
                             path: d.path,
@@ -498,5 +508,59 @@ mod tests {
         assert!(views[0].default && !views[1].default);
         let last_known = inventory(CheckStatus::Failed, shells, Some("/bin/zsh"));
         assert_eq!(path(local_choice(&last_known, None)), "/bin/zsh");
+    }
+
+    #[test]
+    fn a_non_interactive_entry_is_never_a_launch_choice_and_a_saved_one_is_ignored() {
+        let shells = vec![
+            shell("/usr/sbin/nologin", true),
+            shell("/bin/false", false),
+            shell("/bin/bash", false),
+        ];
+        // Saved earlier as the default, and also the login shell.
+        let stored = inventory(CheckStatus::Found, shells, Some("/bin/false"));
+        let path = |choice: LocalChoice| match choice {
+            LocalChoice::Shell(s) => s.path.clone(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(path(local_choice(&stored, None)), "/bin/bash");
+        assert_eq!(
+            local_choice(&stored, Some("/bin/false")),
+            LocalChoice::Refused
+        );
+        let views = crate::commands::inventory_shell_views(&stored);
+        assert_eq!(
+            views.iter().map(|v| v.path.as_str()).collect::<Vec<_>>(),
+            ["/bin/bash"]
+        );
+        assert!(views[0].default);
+        let shown = InventoryView::from(stored);
+        assert!(shown.default_shell.is_none());
+        let listed = &shown
+            .probes
+            .iter()
+            .find(|p| p.group == "shells")
+            .unwrap()
+            .data;
+        assert_eq!(listed.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_saved_non_interactive_default_leaves_a_saved_host_launch_unchanged() {
+        let login = login();
+        let binding = tauminus_app::preflight::login_binding(&login);
+        let memory = Arc::new(MemoryStateStore::default());
+        let mut stored = inventory(
+            CheckStatus::Found,
+            vec![shell("/usr/sbin/nologin", true)],
+            Some("/usr/sbin/nologin"),
+        );
+        stored.host_binding = Some(binding.clone());
+        tauminus_store::preflight::StateInventory::new(Arc::clone(&memory) as Arc<dyn StateStore>)
+            .put(&HostRef::Saved(login.host.clone()), &stored, 1)
+            .await
+            .unwrap();
+        let state = state_over(&memory, Some(binding));
+        assert_eq!(state.saved_shell(&login).await, None);
     }
 }

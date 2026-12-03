@@ -257,6 +257,12 @@ impl Preflight {
         path: &str,
         checked_ms: i64,
     ) -> Result<HostInventory, StateError> {
+        if !tauminus_domain::preflight::can_host_terminal(path) {
+            return Err(StateError::Invalid {
+                what: "default shell",
+                why: "this program exits at once and cannot host a terminal",
+            });
+        }
         let _guard = self.writer.lock().await;
         let mut inventory = self.store.get(host).await?;
         self.still_current(host, inventory.host_binding.as_deref())
@@ -352,6 +358,10 @@ fn parse(
             || records.len() >= MAX_RECORDS
         {
             return Err("invalid probe record".to_owned());
+        }
+        if group == "shells" && !tauminus_domain::preflight::can_host_terminal(fields[2]) {
+            // Listed by the host, but not a shell a terminal can run.
+            continue;
         }
         let signed_in = match fields[4] {
             "yes" => SignIn::SignedIn,
