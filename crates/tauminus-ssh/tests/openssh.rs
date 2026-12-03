@@ -2035,3 +2035,186 @@ async fn explicit_tmux_restore_attaches_only_the_configured_existing_session() {
     assert_eq!(names, ["editor", "logs"]);
     tmux.detach(opened.control).unwrap();
 }
+
+/// A login to a scratch sshd that forwards Unix sockets and serves SFTP.
+async fn forwarding_login(
+    client: &Client,
+    sshd_bin: &std::path::Path,
+) -> (Sshd, Arc<dyn tauminus_app::ports::SshConnection>) {
+    let key = client.user_key("id", "");
+    let sshd = Sshd::start(
+        sshd_bin,
+        &[&client.scratch.path("id.pub")],
+        None,
+        SshdOptions {
+            extra: vec![
+                "AllowStreamLocalForwarding yes".into(),
+                "Subsystem sftp internal-sftp".into(),
+            ],
+            ..SshdOptions::default()
+        },
+    );
+    let target = target(sshd.endpoint(), vec![], Route::Direct, key_auth(&[key]));
+    let connection = client
+        .connector
+        .connection(
+            &target,
+            prompter(&ScriptedPrompter::trust()),
+            Arc::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    (sshd, connection)
+}
+
+/// Replies `pong` to the first line it reads on each connection.
+fn ponging_socket(path: &std::path::Path) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead, Write};
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            stream.write_all(format!("pong {line}").as_bytes()).unwrap();
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_direct_streamlocal_channel_reaches_an_existing_unix_socket() {
+    let Some(sshd_bin) = sshd_binary() else {
+        return;
+    };
+    let client = Client::new("");
+    let (_sshd, connection) = forwarding_login(&client, &sshd_bin).await;
+    let socket = client.scratch.path("herdr.sock");
+    let server = ponging_socket(&socket);
+
+    let mut stream = connection
+        .open_streamlocal(socket.to_str().unwrap())
+        .await
+        .unwrap();
+    stream
+        .input
+        .send(TerminalInput::Data(b"ping\n".to_vec()))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut reply = Vec::new();
+        while let Some(TerminalEvent::Output(chunk)) = stream.events.recv().await {
+            reply.extend(chunk);
+            if reply.ends_with(b"\n") {
+                break;
+            }
+        }
+        reply
+    })
+    .await
+    .expect("the socket answers in time");
+    assert_eq!(String::from_utf8_lossy(&reply), "pong ping\n");
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_stale_or_missing_unix_socket_never_delivers_bytes() {
+    let Some(sshd_bin) = sshd_binary() else {
+        return;
+    };
+    let client = Client::new("");
+    let (_sshd, connection) = forwarding_login(&client, &sshd_bin).await;
+    let stale = client.scratch.path("stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    let missing = client.scratch.path("missing.sock");
+    for path in [stale, missing] {
+        // The server may refuse the open or accept it and close at once.
+        let Ok(mut stream) = connection.open_streamlocal(path.to_str().unwrap()).await else {
+            continue;
+        };
+        let _ = stream
+            .input
+            .send(TerminalInput::Data(b"ping\n".to_vec()))
+            .await;
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            match stream.events.recv().await {
+                Some(TerminalEvent::Output(chunk)) => panic!("a dead socket sent {chunk:?}"),
+                Some(TerminalEvent::Exited { .. } | TerminalEvent::Lost) | None => {}
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the stream for {path:?} never ended");
+    }
+}
+
+#[tokio::test]
+async fn sftp_snapshot_metadata_tells_missing_from_present_without_following_links() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use tauminus_app::ports::EntryKind;
+
+    let Some(sshd_bin) = sshd_binary() else {
+        return;
+    };
+    let client = Client::new("");
+    let (_sshd, connection) = forwarding_login(&client, &sshd_bin).await;
+    let sftp = connection.open_sftp().await.unwrap();
+    let uid = std::fs::metadata(client.scratch.path("id")).unwrap().uid();
+    let remote = |name: &str| client.scratch.path(name).to_str().unwrap().to_owned();
+
+    let file = client.scratch.path("journal");
+    std::fs::write(&file, b"12345").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let found = sftp
+        .snapshot_metadata(&remote("journal"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.kind, EntryKind::File);
+    assert_eq!(found.owner, Some(uid));
+    assert_eq!(found.len, Some(5));
+    assert_eq!(found.mode.map(|mode| mode & 0o7777), Some(0o600));
+
+    let dir = sftp.snapshot_metadata(&remote("")).await.unwrap().unwrap();
+    assert_eq!(dir.kind, EntryKind::Dir);
+
+    let _listener =
+        std::os::unix::net::UnixListener::bind(client.scratch.path("herdr.sock")).unwrap();
+    let socket = sftp
+        .snapshot_metadata(&remote("herdr.sock"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(socket.kind, EntryKind::Other);
+    assert_eq!(socket.mode.map(|mode| mode & 0o170_000), Some(0o140_000));
+
+    symlink(&file, client.scratch.path("link")).unwrap();
+    let link = sftp
+        .snapshot_metadata(&remote("link"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(link.kind, EntryKind::File, "a link is not followed");
+
+    assert_eq!(
+        sftp.snapshot_metadata(&remote("absent")).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        sftp.snapshot_metadata(&remote("absent/child"))
+            .await
+            .unwrap(),
+        None
+    );
+    // Only an explicit missing-file status is absence: a refusal is an error.
+    if uid != 0 {
+        let sealed = client.scratch.path("sealed");
+        std::fs::create_dir(&sealed).unwrap();
+        std::fs::write(sealed.join("inner"), b"").unwrap();
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = sftp.snapshot_metadata(&remote("sealed/inner")).await;
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(denied.is_err(), "{denied:?}");
+    }
+}
