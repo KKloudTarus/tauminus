@@ -103,6 +103,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         projects::project_set_path,
         projects::project_remove,
         projects::project_move,
+        projects::project_move_relative,
         projects::project_check,
         workspaces::workspace_load,
         workspaces::workspace_save,

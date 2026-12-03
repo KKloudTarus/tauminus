@@ -43,6 +43,7 @@ const COMMANDS: &[&str] = &[
     "project_set_path",
     "project_remove",
     "project_move",
+    "project_move_relative",
     "project_check",
     "workspace_load",
     "workspace_save",

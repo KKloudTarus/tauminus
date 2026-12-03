@@ -73,7 +73,7 @@ pub use preview::{
 };
 pub use project::{
     HOME_ID, HostPath, HostRef, MAX_PATH, MAX_PROJECTS, MAX_PROJECTS_PER_HOST, OsFamily, PathError,
-    Project, ProjectError, ProjectId, ProjectList, ProjectOrigin, default_name,
+    Project, ProjectError, ProjectId, ProjectList, ProjectMoveTarget, ProjectOrigin, default_name,
 };
 pub use recording::{
     Bookmark, MAX_BOOKMARK_TEXT, MAX_BOOKMARKS, RecordingMeta, Utf8Carry, cast_header, cast_output,

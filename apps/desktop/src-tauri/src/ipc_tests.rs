@@ -1345,6 +1345,98 @@ fn project_move_syncs_the_saved_host_order_to_the_second_devices_disk() {
 }
 
 #[test]
+fn project_move_relative_resolves_anchor_after_a_concurrent_sync() {
+    use tauminus_app::ports::{HostStore, ProjectStore};
+    use tauminus_domain::{Host, HostId, HostName, Inventory, Label};
+    use tauminus_store::{JsonHostStore, JsonProjectStore};
+
+    let (a, dir_a) = app_with_config("project-anchor-a", |config| {
+        std::fs::create_dir_all(config).unwrap();
+        let mut hosts = Inventory::default();
+        hosts
+            .put_host(Host::new(
+                HostId::parse("saved").unwrap(),
+                Label::parse("Saved host").unwrap(),
+                HostName::parse("prod.internal").unwrap(),
+            ))
+            .unwrap();
+        let store = JsonHostStore::new(config.join("hosts.json"));
+        tauri::async_runtime::block_on(async {
+            store.load().await.unwrap();
+            store.save(&hosts).await.unwrap();
+        });
+        let projects: Vec<_> = [("pa", "A"), ("pb", "B"), ("pc", "C"), ("pd", "D")]
+            .into_iter()
+            .zip(0..)
+            .map(|((id, name), order)| {
+                json!({"id": id, "name": name, "path": format!("/srv/{id}"), "host": "saved",
+                    "origin": {"kind": "manual"}, "order": order})
+            })
+            .collect();
+        std::fs::write(
+            config.join("projects.json"),
+            serde_json::to_vec(&json!({"version": 1, "projects": projects})).unwrap(),
+        )
+        .unwrap();
+    });
+    let (b, _dir_b) = app("project-anchor-b");
+    for app in [&a, &b] {
+        call(app, "vault_create", json!({"password": "vault password 1"})).unwrap();
+    }
+    let shared = dir_a.0.join("sync-target");
+    std::fs::create_dir_all(&shared).unwrap();
+    let target = json!({"kind": "folder", "address": shared.to_str().unwrap()});
+    call(
+        &a,
+        "sync_create",
+        json!({"target": target, "passphrase": PASSPHRASE}),
+    )
+    .unwrap();
+    sync_now(&a);
+    call(
+        &b,
+        "sync_join",
+        json!({"target": target, "passphrase": PASSPHRASE}),
+    )
+    .unwrap();
+    sync_now(&b);
+
+    // Peer B moves D to the front (D, A, B, C) and syncs to A before A's sidebar refreshes.
+    call(
+        &b,
+        "project_move_relative",
+        json!({"id": "pd", "target": {"kind": "before", "id": "pa"}}),
+    )
+    .unwrap();
+    sync_now(&b);
+    sync_now(&a);
+
+    // User on A had stale sidebar [A, B, C, D] and dragged A after C.
+    // Resolving the anchor under A's project lock places A after C -> [D, B, C, A], not [D, B, A, C].
+    let moved = call(
+        &a,
+        "project_move_relative",
+        json!({"id": "pa", "target": {"kind": "after", "id": "pc"}}),
+    )
+    .unwrap();
+    let names: Vec<_> = moved
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["host"].as_str() == Some("saved"))
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["D", "B", "C", "A"]);
+
+    let reopened = tauri::async_runtime::block_on(
+        JsonProjectStore::new(dir_a.0.join("config/projects.json")).load(),
+    )
+    .unwrap();
+    let saved_names: Vec<_> = reopened.synced().map(|p| p.name.as_str()).collect();
+    assert_eq!(saved_names, ["D", "B", "C", "A"]);
+}
+
+#[test]
 fn the_sidebar_loads_back_from_state_db_clamped() {
     let (app, _dir) = app("sidebar-layout");
     // Nothing saved yet.

@@ -12,7 +12,7 @@ use tauminus_app::ports::{BoxFuture, FolderProblem};
 use tauminus_app::{
     BookLogins, GitInfo, Login, LoginSource, ProjectEntry, Projects, ProjectsError,
 };
-use tauminus_domain::{HostId, HostRef, ProjectError, ProjectId, ProjectOrigin};
+use tauminus_domain::{HostId, HostRef, ProjectError, ProjectId, ProjectMoveTarget, ProjectOrigin};
 use tauri::State;
 
 use crate::ipc::{CommandError, ErrorCode};
@@ -318,6 +318,15 @@ pub(crate) async fn project_remove(
     Ok(views(projects).await)
 }
 
+/// Where a sidebar move places a project within its own host's list.
+#[derive(Debug, Clone, Deserialize, Type)]
+#[serde(rename = "ProjectMoveTarget", tag = "kind", rename_all = "camelCase")]
+pub(crate) enum ProjectMoveTargetSpec {
+    AfterHome,
+    Before { id: String },
+    After { id: String },
+}
+
 /// Moves a project to `position` among the projects of its own host.
 #[tauri::command]
 #[specta::specta]
@@ -329,6 +338,26 @@ pub(crate) async fn project_move(
     let projects = state.projects()?;
     let position = usize::try_from(position).map_err(invalid)?;
     projects.move_to(&project_id(&id)?, position).await?;
+    Ok(views(projects).await)
+}
+
+/// Moves a project relative to a sibling anchor on its own host, resolved under
+/// the same project lock as sync saves so a concurrent sync cannot misplace it.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_move_relative(
+    state: State<'_, ProjectsState>,
+    id: String,
+    target: ProjectMoveTargetSpec,
+) -> Result<Vec<ProjectView>, CommandError> {
+    let projects = state.projects()?;
+    let id = project_id(&id)?;
+    let target = match target {
+        ProjectMoveTargetSpec::AfterHome => ProjectMoveTarget::AfterHome,
+        ProjectMoveTargetSpec::Before { id } => ProjectMoveTarget::Before(project_id(&id)?),
+        ProjectMoveTargetSpec::After { id } => ProjectMoveTarget::After(project_id(&id)?),
+    };
+    projects.move_relative(&id, &target).await?;
     Ok(views(projects).await)
 }
 

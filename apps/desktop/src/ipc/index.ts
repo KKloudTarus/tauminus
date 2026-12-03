@@ -110,6 +110,7 @@ export {
   type ProblemView,
   type ProjectAddInput,
   type ProjectCheck,
+  type ProjectMoveTarget,
   type ProjectOriginView,
   type ProjectView,
   type ProjectsClient,

@@ -170,7 +170,7 @@ describe("ProjectsStore", () => {
     let firstCall = true;
     const store = new ProjectsStore({
       ...client,
-      move: async (id, position) => {
+      moveRelative: async (id, target) => {
         if (firstCall) {
           firstCall = false;
           notifyFirstStarted?.();
@@ -178,7 +178,7 @@ describe("ProjectsStore", () => {
             releaseFirst = resolve;
           });
         }
-        return client.move(id, position);
+        return client.moveRelative(id, target);
       },
     });
     await store.load();
@@ -195,5 +195,46 @@ describe("ProjectsStore", () => {
         .projects.filter((p) => p.host === "web")
         .map((p) => p.name),
     ).toEqual(["C", "B", "A", "D"]);
+  });
+
+  it("sends the anchor through IPC so a peer sync before the move still places A after C (DBCA)", async () => {
+    const client = fakeProjects({
+      home: "/home/me",
+      folders: [
+        { host: "web", path: "/srv/a" },
+        { host: "web", path: "/srv/b" },
+        { host: "web", path: "/srv/c" },
+        { host: "web", path: "/srv/d" },
+      ],
+      hosts: () => ["web"],
+    });
+    const { added: a } = await client.add({ host: "web", path: "/srv/a", name: "A" });
+    await client.add({ host: "web", path: "/srv/b", name: "B" });
+    const { added: c } = await client.add({ host: "web", path: "/srv/c", name: "C" });
+    const { added: d } = await client.add({ host: "web", path: "/srv/d", name: "D" });
+
+    const store = new ProjectsStore(client);
+    await store.load();
+    // Sidebar snapshot currently shows [A, B, C, D].
+    expect(
+      store
+        .getSnapshot()
+        .projects.filter((p) => p.host === "web")
+        .map((p) => p.name),
+    ).toEqual(["A", "B", "C", "D"]);
+
+    // Peer sync commits [D, A, B, C] on the backend before the sidebar refreshes.
+    await client.moveRelative(d.id, { kind: "before", id: a.id });
+
+    // Dragging A after C sends the anchor { kind: "after", id: c.id } to the backend,
+    // which resolves it against [D, A, B, C] -> [D, B, C, A].
+    const outcome = await store.moveRelative(a.id, c.id, true);
+    expect(outcome).toEqual({ index: 3, total: 4 });
+    expect(
+      store
+        .getSnapshot()
+        .projects.filter((p) => p.host === "web")
+        .map((p) => p.name),
+    ).toEqual(["D", "B", "C", "A"]);
   });
 });

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tauminus_domain::{
     HostId, HostPath, HostRef, HostsError, Label, OsFamily, PathError, Project, ProjectError,
-    ProjectId, ProjectList, ProjectOrigin, default_name,
+    ProjectId, ProjectList, ProjectMoveTarget, ProjectOrigin, default_name,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, watch};
@@ -345,6 +345,23 @@ impl Projects {
     pub async fn move_to(&self, id: &ProjectId, position: usize) -> Result<(), ProjectsError> {
         self.edit(|list| list.move_to(id, position)).await?;
         Ok(())
+    }
+
+    /// Moves a project relative to a sibling anchor, resolved under the same
+    /// lock as sync saves so a concurrent sync cannot misplace the drop.
+    /// Skips disk writes and revision bumps when the move is a no-op.
+    pub async fn move_relative(
+        &self,
+        id: &ProjectId,
+        target: &ProjectMoveTarget,
+    ) -> Result<bool, ProjectsError> {
+        let mut current = self.list.lock().await;
+        let mut next = current.clone();
+        if !next.move_relative(id, target)? {
+            return Ok(false);
+        }
+        self.save(&mut current, &next).await?;
+        Ok(true)
     }
 
     /// Why the folder cannot be used now (moved, deleted, lost its

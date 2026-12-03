@@ -152,6 +152,11 @@ export const commands = {
 	projectRemove: (id: string) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_remove", { id })),
 	/**  Moves a project to `position` among the projects of its own host. */
 	projectMove: (id: string, position: number) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_move", { id, position })),
+	/**
+	 *  Moves a project relative to a sibling anchor on its own host, resolved under
+	 *  the same project lock as sync saves so a concurrent sync cannot misplace it.
+	 */
+	projectMoveRelative: (id: string, target: ProjectMoveTargetSpec) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_move_relative", { id, target })),
 	/**  Whether the project's folder works now, and its Git root and branch. */
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
 	/**  The current workspace; empty when none was saved. */
@@ -1362,6 +1367,9 @@ export type ProjectCheck = {
 	problem: ProblemView | null,
 	git: GitView | null,
 };
+
+/**  Where a sidebar move places a project within its own host's list. */
+export type ProjectMoveTargetSpec = { kind: "afterHome" } | { kind: "before"; id: string } | { kind: "after"; id: string };
 
 export type ProjectOriginView = { kind: "manual" } | { kind: "herdr"; space: string } | { kind: "assignSession" };
 

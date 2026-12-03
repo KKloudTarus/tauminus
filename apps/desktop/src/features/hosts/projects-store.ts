@@ -5,10 +5,10 @@
 // the backend lists them. Without a client, or while the list cannot be
 // read, This computer still shows Home, so its tabs stay in reach.
 
-import type { ProjectCheck, ProjectView, ProjectsClient } from "@/ipc/index.ts";
+import type { ProjectCheck, ProjectMoveTarget, ProjectView, ProjectsClient } from "@/ipc/index.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 
-import { type MoveOutcome, reorder } from "./reorder.ts";
+import type { MoveOutcome } from "./reorder.ts";
 
 export interface ProjectsSnapshot {
   readonly status: "loading" | "ready" | "failed";
@@ -110,9 +110,9 @@ export class ProjectsStore {
   }
 
   /**
-   * Moves stored project `id` before/after `targetId` (or to position 0 after
-   * Home when `targetId === null`), resolving the numeric position against the
-   * latest snapshot inside the serialized queue so rapid drags never race.
+   * Moves stored project `id` before/after `targetId` (or after Home when
+   * `targetId === null`), sending the anchor through IPC so the backend
+   * resolves it under the same lock that commits sync updates.
    */
   moveRelative(
     id: string,
@@ -123,33 +123,29 @@ export class ProjectsStore {
       if (!this.#client) return undefined;
       const before = this.#snapshot.projects.find((p) => p.id === id);
       if (!before || before.home) return undefined;
-      const siblings = this.#storedOnHost(before.host);
-      const from = siblings.findIndex((p) => p.id === id);
-      if (from < 0) return undefined;
-      let position: number;
-      if (targetId === null) {
-        position = 0;
-      } else {
-        const target = siblings.find((p) => p.id === targetId);
-        if (!target) return undefined;
-        const next = reorder(siblings, id, targetId, after);
-        if (next === siblings) return undefined;
-        position = next.findIndex((p) => p.id === id);
-      }
-      if (position < 0 || position === from) return undefined;
-      const projects = await this.#client.move(id, position);
+      const beforeIds = this.#storedOnHost(before.host).map((p) => p.id);
+      const target: ProjectMoveTarget =
+        targetId === null
+          ? { kind: "afterHome" }
+          : after
+            ? { kind: "after", id: targetId }
+            : { kind: "before", id: targetId };
+      const projects = await this.#client.moveRelative(id, target);
       this.#loads += 1;
       this.#set({ status: "ready", projects });
       const updated = this.#storedOnHost(before.host);
+      const changed =
+        beforeIds.length !== updated.length || beforeIds.some((item, i) => item !== updated[i]?.id);
+      if (!changed) return undefined;
       const index = updated.findIndex((p) => p.id === id);
-      return index < 0 || index === from ? undefined : { index, total: updated.length };
+      return index < 0 ? undefined : { index, total: updated.length };
     });
   }
 
   /**
    * Moves stored project `id` one slot up (`-1`) or down (`1`) within its own
-   * host against the latest snapshot. Returns the new 0-based stored index and
-   * total stored projects on that host, or `undefined` on a boundary/no-op.
+   * host against the latest snapshot, sending the neighbor anchor to the
+   * backend so a concurrent sync cannot misplace the move.
    */
   step(id: string, delta: -1 | 1): Promise<MoveOutcome | undefined> {
     return this.#enqueueMove(async () => {
@@ -157,16 +153,21 @@ export class ProjectsStore {
       const current = this.#snapshot.projects.find((p) => p.id === id);
       if (!current || current.home) return undefined;
       const siblings = this.#storedOnHost(current.host);
+      const beforeIds = siblings.map((p) => p.id);
       const from = siblings.findIndex((p) => p.id === id);
-      const to = from + delta;
-      if (from < 0 || to < 0 || to >= siblings.length) return undefined;
-      const projects = await this.#client.move(id, to);
+      const neighbor = siblings[from + delta];
+      if (from < 0 || !neighbor) return undefined;
+      const target: ProjectMoveTarget =
+        delta < 0 ? { kind: "before", id: neighbor.id } : { kind: "after", id: neighbor.id };
+      const projects = await this.#client.moveRelative(id, target);
       this.#loads += 1;
       this.#set({ status: "ready", projects });
       const updated = this.#storedOnHost(current.host);
+      const changed =
+        beforeIds.length !== updated.length || beforeIds.some((item, i) => item !== updated[i]?.id);
+      if (!changed) return undefined;
       const index = updated.findIndex((p) => p.id === id);
-      if (index < 0 || index === from) return undefined;
-      return { index, total: updated.length };
+      return index < 0 ? undefined : { index, total: updated.length };
     });
   }
 
