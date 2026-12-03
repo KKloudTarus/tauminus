@@ -254,6 +254,7 @@ mod tests {
             code,
             stdout: text.as_bytes().to_vec(),
             truncated: false,
+            stderr: Vec::new(),
         }
     }
 

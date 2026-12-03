@@ -70,8 +70,11 @@ impl HostExec for LocalHost {
 }
 
 /// Spawns the program in its own process group, keeps at most `max_output`
-/// bytes of stdout and stops the program once more would come. stdin and
-/// stderr are closed: a program that waits for input gets end of file.
+/// bytes of stdout and stops the program once more would come. stdin is
+/// closed: a program that waits for input gets end of file. stderr is
+/// closed too, unless the request keeps some of it; then a task reads it
+/// all, keeping the first [`ExecRequest::stderr`] bytes, so a full pipe
+/// never stops the program.
 ///
 /// A deadline kills the whole group (on Windows a job object would be
 /// needed; that is not done, and is unverified). A program that exits while
@@ -89,7 +92,11 @@ async fn run_local(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if request.stderr == 0 {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .kill_on_drop(true);
     for name in std::env::vars_os().map(|(name, _)| name) {
         let name = name.to_string_lossy();
@@ -110,9 +117,23 @@ async fn run_local(
         .stdout
         .take()
         .ok_or_else(|| ExecError::Spawn("no output pipe".to_owned()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| tokio::spawn(read_capped(pipe, request.stderr)));
     let work = collect(&mut child, stdout, request.max_output);
     if let Ok(result) = tokio::time::timeout_at(deadline, work).await {
-        return result;
+        let mut output = result?;
+        if let Some(task) = stderr
+            && output.code != Some(0)
+        {
+            // A grandchild holding the pipe open gets the same grace as
+            // stdout's drain.
+            if let Ok(Ok(bytes)) = tokio::time::timeout(DRAIN, task).await {
+                output.stderr = bytes;
+            }
+        }
+        return Ok(output);
     }
     stop(&mut child, pid);
     let _ = child.wait().await;
@@ -193,7 +214,23 @@ async fn collect(
         code: status.code(),
         stdout: bytes,
         truncated,
+        stderr: Vec::new(),
     })
+}
+
+/// Reads `pipe` to its end, keeping the first `cap` bytes.
+async fn read_capped(mut pipe: tokio::process::ChildStderr, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => return kept,
+            Ok(n) => {
+                let room = cap.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
+    }
 }
 
 /// Appends up to the cap. `true` when more came than fits.
@@ -322,6 +359,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.code, Some(3));
+    }
+
+    #[tokio::test]
+    async fn stderr_is_kept_only_when_asked_and_the_command_fails() {
+        let script = |code: u8| {
+            run(&[
+                "sh",
+                "-c",
+                &format!("echo out; echo why-it-failed >&2; exit {code}"),
+            ])
+        };
+        let mut failed = script(2);
+        failed.stderr = 5;
+        let out = LocalHost::new().run(&HostRef::Local, failed).await.unwrap();
+        assert_eq!(out.code, Some(2));
+        assert_eq!(out.stdout, b"out\n");
+        assert_eq!(out.stderr, b"why-i");
+        let mut passed = script(0);
+        passed.stderr = 64;
+        let out = LocalHost::new().run(&HostRef::Local, passed).await.unwrap();
+        assert_eq!(out.stderr, b"");
+        let out = LocalHost::new()
+            .run(&HostRef::Local, script(2))
+            .await
+            .unwrap();
+        assert_eq!(out.stderr, b"");
+    }
+
+    #[tokio::test]
+    async fn a_large_stderr_never_stops_the_program() {
+        let mut request = run(&["sh", "-c", "head -c 1000000 /dev/zero >&2; exit 1"]);
+        request.stderr = 16;
+        let out = LocalHost::new()
+            .run(&HostRef::Local, request)
+            .await
+            .unwrap();
+        assert_eq!(out.code, Some(1));
+        assert_eq!(out.stderr, vec![0; 16]);
     }
 
     #[tokio::test]

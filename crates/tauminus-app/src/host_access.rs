@@ -612,6 +612,7 @@ async fn run_command(
                 code,
                 stdout: bytes,
                 truncated,
+                stderr: Vec::new(),
             })
         }
         Ok(Err(e)) => {
@@ -665,16 +666,56 @@ impl SshHosts {
                 "commands on a Windows host are not supported yet".to_owned(),
             ));
         }
-        run_command(
+        // With stderr asked for, it follows the output after a marker, so
+        // the cap makes room for both.
+        let cap = if request.stderr == 0 {
+            request.max_output
+        } else {
+            request
+                .max_output
+                .saturating_add(STDERR_MARKER.len())
+                .saturating_add(request.stderr)
+        };
+        let output = run_command(
             &self.slots(&id, &connection),
             class,
             &connection,
             &remote_command(request),
-            request.max_output,
+            cap,
             request.timeout,
         )
-        .await
+        .await?;
+        Ok(split_stderr(output, request))
     }
+}
+
+/// Written between a failed command's output and its stderr. A command's
+/// own output could hold it too, so the last one counts.
+const STDERR_MARKER: &[u8] = b"\n--tauminus-stderr-5f0c2a91--\n";
+
+/// Splits what [`remote_command`] sent for a request that keeps stderr: the
+/// output, then, when the command failed, the marker and the start of
+/// stderr. The output keeps its own cap.
+fn split_stderr(mut output: ExecOutput, request: &ExecRequest) -> ExecOutput {
+    if request.stderr == 0 {
+        return output;
+    }
+    if output.code != Some(0)
+        && let Some(at) = output
+            .stdout
+            .windows(STDERR_MARKER.len())
+            .rposition(|w| w == STDERR_MARKER)
+    {
+        let mut stderr = output.stdout.split_off(at);
+        stderr.drain(..STDERR_MARKER.len());
+        stderr.truncate(request.stderr);
+        output.stderr = stderr;
+    }
+    if output.stdout.len() > request.max_output {
+        output.stdout.truncate(request.max_output);
+        output.truncated = true;
+    }
+    output
 }
 
 /// `sh -c 'exec "$@" 2>/dev/null' sh env [-u NAME] [NAME=value] argv...`:
@@ -682,6 +723,11 @@ impl SshHosts {
 /// an exec channel merges into the output) is dropped. A removal rule
 /// ending in `*` removes the bare prefix name; the remote environment is the
 /// account's own, so this is not a defence against its owner.
+///
+/// A request that keeps stderr runs the command with stderr in a temporary
+/// file instead, and only when the command fails prints [`STDERR_MARKER`]
+/// and the file's first bytes after the output; the file is removed either
+/// way and the command's status is kept.
 fn remote_command(request: &ExecRequest) -> String {
     let mut words: Vec<String> = vec!["env".to_owned()];
     for name in &request.env_remove {
@@ -693,7 +739,19 @@ fn remote_command(request: &ExecRequest) -> String {
     }
     words.extend(request.argv.iter().cloned());
     let quoted: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
-    format!("sh -c 'exec \"$@\" 2>/dev/null' sh {}", quoted.join(" "))
+    if request.stderr == 0 {
+        return format!("sh -c 'exec \"$@\" 2>/dev/null' sh {}", quoted.join(" "));
+    }
+    // The marker is plain ASCII without quotes, so it sits inside the
+    // single-quoted script as it is.
+    let marker = String::from_utf8_lossy(STDERR_MARKER);
+    let marker = marker.trim_matches('\n');
+    format!(
+        "sh -c 'e=$(mktemp) || exit 125; \"$@\" 2>\"$e\"; s=$?; if [ \"$s\" -ne 0 ]; then \
+         printf \"\\n%s\\n\" {marker}; head -c {cap} \"$e\"; fi; rm -f \"$e\"; exit \"$s\"' sh {}",
+        quoted.join(" "),
+        cap = request.stderr,
+    )
 }
 
 impl HostFolders for SshHosts {

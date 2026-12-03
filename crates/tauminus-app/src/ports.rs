@@ -1454,6 +1454,9 @@ pub struct ExecRequest {
     /// For lookups nobody asked for, such as a tree row's avatar, so nothing
     /// happens on a host by itself.
     pub live_only: bool,
+    /// Bytes of stderr kept when the command exits with a status other than
+    /// 0, so the caller can say why it failed. 0 drops stderr.
+    pub stderr: usize,
 }
 
 impl ExecRequest {
@@ -1467,6 +1470,7 @@ impl ExecRequest {
             env: Vec::new(),
             env_remove: Vec::new(),
             live_only: false,
+            stderr: 0,
         }
     }
 
@@ -1485,6 +1489,9 @@ pub struct ExecOutput {
     pub stdout: Vec<u8>,
     /// Output past the cap was dropped.
     pub truncated: bool,
+    /// The start of stderr, at most [`ExecRequest::stderr`] bytes, when the
+    /// command exited with a status other than 0; empty otherwise.
+    pub stderr: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

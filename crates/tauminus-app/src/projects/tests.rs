@@ -182,6 +182,7 @@ fn ok(code: i32, out: &str) -> ExecOutput {
         code: Some(code),
         stdout: out.as_bytes().to_vec(),
         truncated: false,
+        stderr: Vec::new(),
     }
 }
 
@@ -527,6 +528,7 @@ async fn a_folder_without_git_still_adds_and_works() {
             code: Some(0),
             stdout: b"/srv/api\n".to_vec(),
             truncated: true,
+            stderr: Vec::new(),
         }),
         Ok(ok(0, "")),
         Ok(ok(0, "relative/root\n")),

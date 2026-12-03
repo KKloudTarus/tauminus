@@ -1001,6 +1001,50 @@ async fn snapshot_sources_refuse_a_windows_host_before_running_anything() {
 }
 
 #[tokio::test]
+async fn a_request_that_keeps_stderr_reads_it_after_the_marker() {
+    let r = rig();
+    r.reply(
+        "commit",
+        Reply::Out(
+            "partial out\n--tauminus-stderr-5f0c2a91--\nerror: nothing to commit",
+            1,
+        ),
+    );
+    let mut request = ExecRequest::new(vec!["git".into(), "commit".into()]);
+    request.stderr = 5;
+    let out = r.hosts.run(&r.web, request).await.unwrap();
+    assert_eq!(out.code, Some(1));
+    assert_eq!(out.stdout, b"partial out");
+    assert_eq!(out.stderr, b"error");
+    let commands = r.conn.commands.lock().unwrap().clone();
+    assert_eq!(
+        commands.last().unwrap(),
+        r#"sh -c 'e=$(mktemp) || exit 125; "$@" 2>"$e"; s=$?; if [ "$s" -ne 0 ]; then printf "\n%s\n" --tauminus-stderr-5f0c2a91--; head -c 5 "$e"; fi; rm -f "$e"; exit "$s"' sh 'env' 'git' 'commit'"#
+    );
+}
+
+#[test]
+fn stderr_is_split_only_from_a_failed_command_and_output_keeps_its_cap() {
+    let mut request = ExecRequest::new(vec!["git".into()]);
+    request.stderr = 64;
+    request.max_output = 4;
+    let marked = |code| ExecOutput {
+        code: Some(code),
+        stdout: b"abcdef\n--tauminus-stderr-5f0c2a91--\nwhy".to_vec(),
+        truncated: false,
+        stderr: Vec::new(),
+    };
+    let failed = split_stderr(marked(128), &request);
+    assert_eq!(failed.stderr, b"why");
+    assert_eq!(failed.stdout, b"abcd");
+    assert!(failed.truncated);
+    // A command that succeeded printed no marker; text like it is output.
+    let passed = split_stderr(marked(0), &request);
+    assert_eq!(passed.stderr, b"");
+    assert!(passed.truncated);
+}
+
+#[tokio::test]
 async fn a_live_only_request_never_logs_in_and_uses_an_open_connection() {
     let r = rig();
     r.reply("remote", Reply::Out("git@github.com:o/r.git\n", 0));
@@ -1070,6 +1114,7 @@ impl HostExec for Tag {
                 code: Some(0),
                 stdout: tag.as_bytes().to_vec(),
                 truncated: false,
+                stderr: Vec::new(),
             })
         })
     }
