@@ -74,8 +74,8 @@ pub const CLAUDE_HOOK_EVENTS: [&str; 9] = [
 pub enum LaunchError {
     #[error("Not installed on {host}")]
     NotInstalled { cli: AgentCli, host: String },
-    #[error("a custom command needs an executable")]
-    NoExecutable,
+    #[error("the executable is empty or holds a control character")]
+    BadExecutable,
     #[error("at most {MAX_ARGS} arguments")]
     TooManyArgs,
     #[error("the arguments are at most {MAX_ARG_BYTES} bytes in all")]
@@ -101,18 +101,25 @@ impl HookCommand {
     /// O(n).
     ///
     /// # Errors
-    /// [`LaunchError::BadHook`] for an empty program, a NUL, or more than
-    /// [`MAX_HOOK_BYTES`] in all.
+    /// [`LaunchError::BadHook`] for an empty program, a NUL, or a command
+    /// over [`MAX_HOOK_BYTES`] as the hook runs it, quotes included.
     pub fn new(program: &str, args: &[&str]) -> Result<Self, LaunchError> {
-        let words = std::iter::once(program).chain(args.iter().copied());
-        let bytes: usize = words.clone().map(str::len).sum();
-        if program.is_empty() || bytes > MAX_HOOK_BYTES || words.clone().any(|w| w.contains('\0')) {
+        if program.is_empty()
+            || std::iter::once(program)
+                .chain(args.iter().copied())
+                .any(|w| w.contains('\0'))
+        {
             return Err(LaunchError::BadHook);
         }
-        Ok(Self {
+        let hook = Self {
             program: program.to_owned(),
             args: args.iter().map(|&a| a.to_owned()).collect(),
-        })
+        };
+        // Bound what the CLI receives: each word adds quotes and a space.
+        if hook.posix_line().len() > MAX_HOOK_BYTES {
+            return Err(LaunchError::BadHook);
+        }
+        Ok(hook)
     }
 
     /// The command as a POSIX shell line, each word in single quotes: the
@@ -160,14 +167,15 @@ pub struct LaunchPlan {
 ///
 /// # Errors
 /// [`LaunchError`] for arguments over the limits, with a NUL, or setting a
-/// flag Tauminus passes, and for a custom command with no executable.
+/// flag Tauminus passes, and for an empty executable or one with a control
+/// character.
 pub fn plan(executable: &str, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
     check_args(request.cli, &request.args)?;
-    if executable.is_empty() || executable.contains('\0') {
-        return Err(LaunchError::NoExecutable);
+    if executable.is_empty() || executable.chars().any(char::is_control) {
+        return Err(LaunchError::BadExecutable);
     }
     let mut argv = vec![executable.to_owned()];
-    let mut status = capabilities(request.cli).status;
+    let mut status = capabilities(request.cli, Some(request.family)).status;
     match request.cli {
         AgentCli::ClaudeCode => {
             argv.extend(["--permission-mode".into(), "default".into()]);
@@ -312,7 +320,8 @@ fn reserved(cli: AgentCli, args: &[String]) -> Option<String> {
             if name == "--config" && !flags.config.is_empty() {
                 let value = value.or_else(|| words.clone().next().map(String::as_str));
                 if config_reserved(&flags, value) {
-                    return Some(word.clone());
+                    // The name only: the value can hold a secret.
+                    return Some(name);
                 }
             }
         } else if let Some(cluster) = word.strip_prefix('-') {
@@ -328,7 +337,7 @@ fn reserved(cli: AgentCli, args: &[String]) -> Option<String> {
                         Some(rest.strip_prefix('=').unwrap_or(rest))
                     };
                     if config_reserved(&flags, value) {
-                        return Some(word.clone());
+                        return Some("-c".to_owned());
                     }
                 }
                 if flags.takes_value.contains(&letter) {
@@ -355,11 +364,22 @@ fn config_reserved(flags: &Flags, value: Option<&str>) -> bool {
 }
 
 /// What checking an agent again found, after a launch failed with not found
-/// (9.1-R2).
+/// (9.1-R2). The executable and the arguments are both checked again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recheck {
-    /// Found again: at the same place, or `moved` to a new executable.
-    Found { agent: FoundAgent, moved: bool },
+    /// Found again, and the request plans with it: ready to retry, at the
+    /// same place or `moved` to a new executable.
+    Ready {
+        agent: FoundAgent,
+        plan: LaunchPlan,
+        moved: bool,
+    },
+    /// Found again, but the plan is refused: a malformed executable, or
+    /// arguments the planner refuses.
+    Refused {
+        agent: FoundAgent,
+        error: LaunchError,
+    },
     /// Checked, and the agent is gone from the host.
     NotInstalled(LaunchError),
     /// The check itself failed; the last known facts stay.
@@ -409,23 +429,28 @@ impl Launcher {
         }
     }
 
-    /// After a launch failed with not found: checks that one agent on the
-    /// host again, once, and says what it found. `tried` is the executable
-    /// that was not found.
+    /// After a launch of `request` failed with not found: checks that one
+    /// agent on the host again, once, then plans the request again with what
+    /// it found. `tried` is the executable that was not found.
     pub async fn recheck(
         &self,
         host: &HostRef,
         host_name: &str,
-        cli: AgentCli,
+        request: &LaunchRequest,
         tried: &str,
     ) -> Recheck {
+        let cli = request.cli;
         if cli == AgentCli::Custom {
             return Recheck::NotChecked;
         }
         match self.inventory.refresh(host, cli).await {
-            Ok(Some(agent)) => Recheck::Found {
-                moved: agent.executable != tried,
-                agent,
+            Ok(Some(agent)) => match plan(&agent.executable, request) {
+                Ok(plan) => Recheck::Ready {
+                    moved: agent.executable != tried,
+                    agent,
+                    plan,
+                },
+                Err(error) => Recheck::Refused { agent, error },
             },
             Ok(None) => Recheck::NotInstalled(not_installed(cli, host_name)),
             Err(error) => Recheck::Failed(error),

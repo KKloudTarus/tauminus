@@ -5,9 +5,10 @@
 //! the launcher and Settings show for each agent. A missing capability
 //! comes with its reason.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_agents::{Capabilities, Support, matrix};
+use tauminus_domain::OsFamily;
 use tauminus_domain::agent_status::Source;
 
 #[cfg(test)]
@@ -18,6 +19,10 @@ mod tests;
 #[serde(tag = "state", rename_all = "camelCase")]
 pub(crate) enum SupportView {
     Available,
+    /// Available on some hosts only; the reason names which.
+    Limited {
+        reason: String,
+    },
     /// Needs the user's yes first.
     NeedsConsent {
         reason: String,
@@ -31,6 +36,9 @@ impl From<Support> for SupportView {
     fn from(support: Support) -> Self {
         match support {
             Support::Available => Self::Available,
+            Support::Limited(reason) => Self::Limited {
+                reason: reason.to_owned(),
+            },
             Support::NeedsConsent(reason) => Self::NeedsConsent {
                 reason: reason.to_owned(),
             },
@@ -96,9 +104,31 @@ impl From<Capabilities> for AgentCapabilitiesView {
     }
 }
 
-/// Every agent CLI's capabilities, in the order the launcher lists them.
+/// The OS of the host an agent would run on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum HostFamilyView {
+    Posix,
+    Windows,
+}
+
+impl From<HostFamilyView> for OsFamily {
+    fn from(family: HostFamilyView) -> Self {
+        match family {
+            HostFamilyView::Posix => Self::Posix,
+            HostFamilyView::Windows => Self::Windows,
+        }
+    }
+}
+
+/// Every agent CLI's capabilities on a host of `family`, in the order the
+/// launcher lists them. Without a family (the host's OS is not known yet),
+/// a capability that depends on it is `limited` with the condition.
 #[tauri::command]
 #[specta::specta]
-pub(crate) fn agent_capabilities() -> Vec<AgentCapabilitiesView> {
-    matrix().into_iter().map(Into::into).collect()
+pub(crate) fn agent_capabilities(family: Option<HostFamilyView>) -> Vec<AgentCapabilitiesView> {
+    matrix(family.map(Into::into))
+        .into_iter()
+        .map(Into::into)
+        .collect()
 }

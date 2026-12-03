@@ -176,8 +176,12 @@ export const commands = {
 	 *  webview never contacts the forge.
 	 */
 	forgeAvatar: (owner: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("forge_avatar", { owner })),
-	/**  Every agent CLI's capabilities, in the order the launcher lists them. */
-	agentCapabilities: () => __TAURI_INVOKE<AgentCapabilitiesView[]>("agent_capabilities"),
+	/**
+	 *  Every agent CLI's capabilities on a host of `family`, in the order the
+	 *  launcher lists them. Without a family (the host's OS is not known yet),
+	 *  a capability that depends on it is `limited` with the condition.
+	 */
+	agentCapabilities: (family: "posix" | "windows" | null) => __TAURI_INVOKE<AgentCapabilitiesView[]>("agent_capabilities", { family }),
 	/**  The current workspace; empty when none was saved. */
 	workspaceLoad: () => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_load")),
 	/**
@@ -1121,6 +1125,9 @@ export type HitView = {
 	end: number,
 };
 
+/**  The OS of the host an agent would run on. */
+export type HostFamilyView = "posix" | "windows";
+
 export type HostInput = {
 	/**  Absent for a new host. */
 	id?: string | null,
@@ -1874,6 +1881,8 @@ export type StyleSpec = {
 
 /**  Whether a capability can be used, and why not. */
 export type SupportView = { state: "available" } | 
+/**  Available on some hosts only; the reason names which. */
+{ state: "limited"; reason: string } | 
 /**  Needs the user's yes first. */
 { state: "needsConsent"; reason: string } | { state: "unavailable"; reason: string };
 

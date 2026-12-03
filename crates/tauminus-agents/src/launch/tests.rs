@@ -128,7 +128,7 @@ fn a_custom_command_reports_its_process_only_and_shows_unknown() {
     assert_eq!(state.activity(), Activity::Unknown);
     assert_eq!(
         plan_or_error(&request(AgentCli::Custom, &[])),
-        Err(LaunchError::NoExecutable)
+        Err(LaunchError::BadExecutable)
     );
 }
 
@@ -174,11 +174,8 @@ fn user_arguments_cannot_set_the_hook_or_approval_flags_again() {
             "--dangerously-bypass-approvals-and-sandbox",
         ),
         (AgentCli::Codex, &["-c", "approval_policy=never"], "-c"),
-        (
-            AgentCli::Codex,
-            &["-capproval_policy=never"],
-            "-capproval_policy=never",
-        ),
+        // Only the flag is named, never the value it carries.
+        (AgentCli::Codex, &["-capproval_policy=never"], "-c"),
         (
             AgentCli::Codex,
             &["--config", "hooks.PreToolUse=[]"],
@@ -187,7 +184,7 @@ fn user_arguments_cannot_set_the_hook_or_approval_flags_again() {
         (
             AgentCli::Codex,
             &["--config=sandbox_mode=danger-full-access"],
-            "--config=sandbox_mode=danger-full-access",
+            "--config",
         ),
         (AgentCli::GeminiCli, &["--yolo"], "--yolo"),
         (
@@ -273,6 +270,10 @@ fn arguments_stay_within_their_limits() {
         HookCommand::new("hook", &[&"x".repeat(MAX_HOOK_BYTES)]),
         Err(LaunchError::BadHook)
     );
+    // Each word costs its quotes and a space, so empty words count too.
+    let empty = vec![""; MAX_HOOK_BYTES / 3];
+    assert_eq!(HookCommand::new("hook", &empty), Err(LaunchError::BadHook));
+    assert!(HookCommand::new("hook", &[""; 8]).is_ok());
 }
 
 #[test]
@@ -298,21 +299,55 @@ fn the_environment_names_the_launch_and_session_and_holds_nothing_else() {
 
 #[test]
 fn the_matrix_marks_what_each_agent_lacks_with_a_reason() {
-    for caps in matrix() {
+    for caps in [None, Some(OsFamily::Posix), Some(OsFamily::Windows)]
+        .into_iter()
+        .flat_map(matrix)
+    {
         assert_eq!(caps.launch, Support::Available, "{}", caps.cli);
         for support in [caps.structured, caps.resume, caps.pre_tool_hook] {
-            if let Support::Unavailable(reason) | Support::NeedsConsent(reason) = support {
+            if let Support::Unavailable(reason)
+            | Support::NeedsConsent(reason)
+            | Support::Limited(reason) = support
+            {
                 assert!(!reason.is_empty(), "{}", caps.cli);
             }
         }
         // Every status source says what limits it.
         assert!(caps.status_note.is_some(), "{}", caps.cli);
     }
-    assert_eq!(capabilities(AgentCli::Custom).status, Source::Process);
+    assert_eq!(capabilities(AgentCli::Custom, None).status, Source::Process);
     assert!(matches!(
-        capabilities(AgentCli::Codex).pre_tool_hook,
+        capabilities(AgentCli::Codex, None).pre_tool_hook,
         Support::NeedsConsent(_)
     ));
+}
+
+#[test]
+fn the_matrix_follows_the_host_os_for_claude_code_hooks() {
+    let posix = capabilities(AgentCli::ClaudeCode, Some(OsFamily::Posix));
+    assert_eq!(posix.status, Source::Hook);
+    assert_eq!(posix.pre_tool_hook, Support::Available);
+    // A Windows host gets no hook in its plan, so the matrix shows none.
+    let windows = capabilities(AgentCli::ClaudeCode, Some(OsFamily::Windows));
+    assert_eq!(windows.status, Source::Osc7501);
+    assert!(matches!(windows.pre_tool_hook, Support::Unavailable(_)));
+    let mut request = request(AgentCli::ClaudeCode, &[]);
+    request.family = OsFamily::Windows;
+    request.hook = Some(HookCommand::new("hook", &[]).unwrap());
+    assert_eq!(plan("claude.exe", &request).unwrap().status, windows.status);
+    // Before the host's OS is known, the hook is limited to POSIX hosts.
+    let unknown = capabilities(AgentCli::ClaudeCode, None);
+    assert!(matches!(unknown.pre_tool_hook, Support::Limited(_)));
+    assert!(unknown.status_note.unwrap().contains("POSIX"));
+    // The other agents do not depend on the host's OS.
+    for cli in AgentCli::ALL
+        .into_iter()
+        .filter(|&c| c != AgentCli::ClaudeCode)
+    {
+        let any = capabilities(cli, None);
+        assert_eq!(capabilities(cli, Some(OsFamily::Posix)), any, "{cli}");
+        assert_eq!(capabilities(cli, Some(OsFamily::Windows)), any, "{cli}");
+    }
 }
 
 /// An inventory that answers from a table and counts its calls.
@@ -390,22 +425,41 @@ async fn an_agent_absent_from_the_inventory_has_no_plan() {
 }
 
 #[tokio::test]
-async fn a_launch_not_found_checks_that_agent_once_and_reports_what_it_found() {
+async fn a_launch_not_found_checks_that_agent_once_and_plans_again_with_what_it_found() {
     let inventory = Arc::new(Inventory::default());
     let launcher = Launcher::new(inventory.clone());
+    let retried = request(AgentCli::ClaudeCode, &["--model", "opus"]);
+    let planned = |executable: &str| plan(executable, &retried).unwrap();
     let cases = [
         (
             Ok(Some(found("/usr/local/bin/claude"))),
-            Recheck::Found {
+            Recheck::Ready {
                 agent: found("/usr/local/bin/claude"),
+                plan: planned("/usr/local/bin/claude"),
                 moved: true,
             },
         ),
         (
             Ok(Some(found("/usr/bin/claude"))),
-            Recheck::Found {
+            Recheck::Ready {
                 agent: found("/usr/bin/claude"),
+                plan: planned("/usr/bin/claude"),
                 moved: false,
+            },
+        ),
+        // A malformed path from the refresh is refused like any other.
+        (
+            Ok(Some(found(""))),
+            Recheck::Refused {
+                agent: found(""),
+                error: LaunchError::BadExecutable,
+            },
+        ),
+        (
+            Ok(Some(found("/usr/bin/cla\nude"))),
+            Recheck::Refused {
+                agent: found("/usr/bin/cla\nude"),
+                error: LaunchError::BadExecutable,
             },
         ),
         (
@@ -428,15 +482,33 @@ async fn a_launch_not_found_checks_that_agent_once_and_reports_what_it_found() {
             .unwrap()
             .insert(AgentCli::ClaudeCode, answer);
         let recheck = launcher
-            .recheck(&host(), "web-1", AgentCli::ClaudeCode, "/usr/bin/claude")
+            .recheck(&host(), "web-1", &retried, "/usr/bin/claude")
             .await;
         assert_eq!(recheck, expected);
         assert_eq!(*inventory.refreshes.lock().unwrap(), [AgentCli::ClaudeCode]);
     }
+    // The arguments are planned again too.
+    inventory
+        .refreshed
+        .lock()
+        .unwrap()
+        .insert(AgentCli::ClaudeCode, Ok(Some(found("/usr/bin/claude"))));
+    let refused = request(AgentCli::ClaudeCode, &["--settings", "{}"]);
+    assert!(matches!(
+        launcher
+            .recheck(&host(), "web-1", &refused, "/usr/bin/claude")
+            .await,
+        Recheck::Refused {
+            error: LaunchError::Reserved { .. },
+            ..
+        }
+    ));
     inventory.refreshes.lock().unwrap().clear();
+    let mut custom = request(AgentCli::Custom, &[]);
+    custom.executable = Some("/opt/run".into());
     assert_eq!(
         launcher
-            .recheck(&host(), "web-1", AgentCli::Custom, "/opt/run")
+            .recheck(&host(), "web-1", &custom, "/opt/run")
             .await,
         Recheck::NotChecked
     );

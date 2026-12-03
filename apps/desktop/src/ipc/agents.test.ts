@@ -3,7 +3,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import type { AgentCapabilitiesView } from "./bindings.ts";
+import type { AgentCapabilitiesView, HostFamilyView } from "./bindings.ts";
 
 const rows = vi.hoisted((): AgentCapabilitiesView[] => [
   {
@@ -18,7 +18,9 @@ const rows = vi.hoisted((): AgentCapabilitiesView[] => [
   },
 ]);
 const agentCapabilities = vi.hoisted(() =>
-  vi.fn<() => Promise<AgentCapabilitiesView[]>>(() => Promise.resolve(rows)),
+  vi.fn<(family: HostFamilyView | null) => Promise<AgentCapabilitiesView[]>>(() =>
+    Promise.resolve(rows),
+  ),
 );
 
 vi.mock("./bindings.ts", () => ({ commands: { agentCapabilities } }));
@@ -29,5 +31,11 @@ describe("tauriAgents", () => {
   it("reads the capability matrix from the backend as it is", async () => {
     await expect(tauriAgents.capabilities()).resolves.toEqual(rows);
     expect(agentCapabilities).toHaveBeenCalledTimes(1);
+    expect(agentCapabilities).toHaveBeenCalledWith(null);
+  });
+
+  it("asks for the host family when it is known", async () => {
+    await tauriAgents.capabilities("windows");
+    expect(agentCapabilities).toHaveBeenLastCalledWith("windows");
   });
 });
