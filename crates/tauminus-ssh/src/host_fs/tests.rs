@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tauminus_app::ports::{
     ConnectError, Credentials, ForwardHandle, ScriptOutcome, SftpPort, SshConnector,
@@ -18,35 +18,48 @@ use tokio::time::advance;
 
 use super::*;
 
-struct Logins;
+#[derive(Default)]
+struct Logins {
+    locked: AtomicBool,
+}
+
+impl Logins {
+    fn configured_login(host: &HostId) -> Login {
+        let endpoint = Endpoint::new(
+            UserName::parse("editor").unwrap(),
+            HostName::parse("host.example").unwrap(),
+            22,
+        )
+        .unwrap();
+        Login {
+            host: host.clone(),
+            target: SshTarget::new(endpoint, vec![], Route::Direct, AuthOptions::default())
+                .unwrap(),
+            identity: None,
+            credentials: Arc::default(),
+        }
+    }
+}
 
 impl LoginSource for Logins {
     fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, String>> {
         Box::pin(async move {
-            let endpoint = Endpoint::new(
-                UserName::parse("editor").unwrap(),
-                HostName::parse("host.example").unwrap(),
-                22,
-            )
-            .unwrap();
-            Ok(Login {
-                host: host.clone(),
-                target: SshTarget::new(endpoint, vec![], Route::Direct, AuthOptions::default())
-                    .unwrap(),
-                identity: None,
-                credentials: Arc::default(),
-            })
+            if self.locked.load(Ordering::SeqCst) {
+                return Err("the vault is locked".into());
+            }
+            Ok(Self::configured_login(host))
         })
     }
 
     fn live_key<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<LiveKey, String>> {
-        Box::pin(async move { self.login(host).await.map(|login| LiveKey::of(&login)) })
+        Box::pin(async move { Ok(LiveKey::of(&Self::configured_login(host))) })
     }
 }
 
 #[derive(Default)]
 struct Connector {
     logins: AtomicUsize,
+    interactive: AtomicBool,
     opens: Arc<AtomicUsize>,
     last_closed: Mutex<Option<watch::Sender<bool>>>,
 }
@@ -68,6 +81,9 @@ impl SshConnector for Connector {
                 .await;
             assert!(matches!(answer, Answer::Cancel));
             self.logins.fetch_add(1, Ordering::SeqCst);
+            if self.interactive.load(Ordering::SeqCst) {
+                return Err(ConnectError::Cancelled);
+            }
             let (tx, rx) = watch::channel(false);
             *self.last_closed.lock().unwrap() = Some(tx);
             Ok(Arc::new(Connection {
@@ -141,7 +157,7 @@ fn setup() -> (SshHostFs, Arc<Connector>, Arc<dyn ProjectFs>, HostRef) {
     let connector = Arc::new(Connector::default());
     let local: Arc<dyn ProjectFs> = Arc::new(LocalProjectFs::new());
     let pool = Arc::new(Connections::new(connector.clone()));
-    let hosts = SshHostFs::new(Arc::clone(&local), Arc::new(Logins), pool);
+    let hosts = SshHostFs::new(Arc::clone(&local), Arc::new(Logins::default()), pool);
     let host = HostRef::Saved(HostId::parse("host").unwrap());
     (hosts, connector, local, host)
 }
@@ -160,7 +176,7 @@ async fn idle_session_is_evicted_five_minutes_after_last_request() {
     let HostRef::Saved(id) = &host else {
         panic!("expected saved host")
     };
-    let login = Logins.login(id).await.unwrap();
+    let login = Logins::configured_login(id);
     let shared = hosts
         .connections
         .acquire(&login, Arc::new(NoPrompts))
@@ -213,4 +229,32 @@ async fn closed_watch_evicts_the_session_before_the_next_open() {
     assert!(!Weak::ptr_eq(&retired, &Arc::downgrade(&next)));
     assert_eq!(connector.logins.load(Ordering::SeqCst), 2);
     assert_eq!(connector.opens.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_gated_live_key_reuses_the_connection_with_the_vault_locked() {
+    let (mut hosts, connector, _, host) = setup();
+    let logins = Arc::new(Logins::default());
+    hosts.logins = logins.clone();
+    let first = hosts.open(&host).await.unwrap();
+    logins.locked.store(true, Ordering::SeqCst);
+    let second = hosts.open(&host).await.unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(connector.logins.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn interactive_or_locked_connection_reports_connect_first() {
+    let (mut hosts, connector, _, host) = setup();
+    connector.interactive.store(true, Ordering::SeqCst);
+    let expected = FsError::Disconnected(
+        "host requires interactive sign-in; connect to the host first".into(),
+    );
+    assert_eq!(hosts.open(&host).await.err(), Some(expected.clone()));
+
+    let logins = Arc::new(Logins::default());
+    logins.locked.store(true, Ordering::SeqCst);
+    hosts.logins = logins;
+    assert_eq!(hosts.open(&host).await.err(), Some(expected));
+    assert_eq!(connector.logins.load(Ordering::SeqCst), 1);
 }

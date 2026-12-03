@@ -38,10 +38,7 @@ async fn missing_posix_rename_keeps_original_and_project_write_cleans_stage() {
         Err(ProjectFilesError::Fs(FsError::CannotReplace { path, reason }))
             if path == "/project/original" && reason == "server does not support posix-rename@openssh.com"
     ));
-    assert_eq!(
-        fs.read_range("/project/original", 0, 50).await.unwrap(),
-        b"original bytes"
-    );
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
     let names: Vec<_> = fs
         .list("/project")
         .await
@@ -69,14 +66,8 @@ async fn replace_refuses_different_owner_or_group() {
             Err(FsError::CannotReplace { path, reason })
                 if path == "/project/original" && reason == "owner or group differs from target"
         ));
-        assert_eq!(
-            fs.read_range("/project/original", 0, 50).await.unwrap(),
-            b"original bytes"
-        );
-        assert_eq!(
-            fs.read_range("/project/staged", 0, 50).await.unwrap(),
-            b"new"
-        );
+        assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+        assert_eq!(read_file(&fs, "/project/staged").await, b"new");
     }
 }
 
@@ -112,10 +103,7 @@ async fn failed_write_and_copy_close_and_remove_staged_files() {
             .is_err()
     );
     assert!(matches!(fs.lstat(stage).await, Err(FsError::NotFound(_))));
-    assert_eq!(
-        fs.read_range("/project/original", 0, 50).await.unwrap(),
-        b"original bytes"
-    );
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
 }
 
 #[tokio::test]
@@ -138,6 +126,101 @@ async fn listing_keeps_numeric_ids_and_names_and_maps_sftp_statuses() {
         fs.list("/restricted").await,
         Err(FsError::PermissionDenied(_))
     ));
+}
+
+#[tokio::test]
+async fn whole_and_range_reads_each_open_the_file_once() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    let opens = peer.read_opens.clone();
+    let fs = Arc::new(connect(peer).await);
+    let project = ProjectFiles::new(Arc::new(Files(fs)), Arc::new(Utf8));
+
+    project.read(&scope(), "original", None).await.unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    let range = project
+        .read_range(&scope(), "original", 2, 4)
+        .await
+        .unwrap();
+    assert_eq!(range.bytes, b"igin");
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn project_reads_refuse_an_unknown_size_before_reading_data() {
+    let mut peer = Peer::new(true, false);
+    peer.original().report_size = false;
+    let reads = peer.reads.clone();
+    let fs = Arc::new(connect(peer).await);
+    let project = ProjectFiles::new(Arc::new(Files(fs)), Arc::new(Utf8));
+    for error in [
+        project
+            .read_range(&scope(), "original", 0, 10)
+            .await
+            .unwrap_err(),
+        project.read(&scope(), "original", None).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            error,
+            ProjectFilesError::Fs(FsError::Io("file size is unknown".into()))
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn denied_lstat_of_entry_without_type_is_reported_as_no_access() {
+    let mut peer = Peer::new(true, false);
+    peer.files
+        .insert("/project/denied".into(), Node::new(0o100_600));
+    peer.files
+        .insert("/project/missing-type".into(), Node::new(0o040_700));
+    let fs = Arc::new(connect(peer).await)
+        .bind_root("/project")
+        .await
+        .unwrap();
+    let entries = fs.list("/project").await.unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.name == "denied" && entry.kind == EntryKind::NoAccess)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.name == "missing-type" && entry.kind == EntryKind::Dir)
+    );
+}
+
+#[tokio::test]
+async fn save_through_link_keeps_the_sftp_referent_mode_and_link() {
+    let mut peer = Peer::new(true, true);
+    peer.original().attrs.permissions = Some(0o100_640);
+    peer.files
+        .insert("/project/edit-link".into(), Node::new(0o120_777));
+    let fs = Arc::new(connect(peer).await);
+    let project = ProjectFiles::new(Arc::new(Files(fs.clone())), Arc::new(Utf8));
+
+    project
+        .write(&scope(), "edit-link", "edited", WriteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        fs.lstat("/project/edit-link").await.unwrap().entry.kind,
+        EntryKind::Link
+    );
+    assert_eq!(read_file(&fs, "/project/original").await, b"edited");
+    assert_eq!(
+        fs.lstat("/project/original").await.unwrap().entry.mode,
+        Some(0o640)
+    );
+}
+
+fn scope() -> ProjectScope {
+    ProjectScope {
+        host: HostRef::Local,
+        root: HostPath::parse(OsFamily::Posix, "/project").unwrap(),
+    }
 }
 
 struct Files(Arc<SftpProjectFs>);
@@ -164,6 +247,13 @@ impl FileCodec for Utf8 {
     }
 }
 
+async fn read_file(fs: &SftpProjectFs, path: &str) -> Vec<u8> {
+    let handle = fs.open_read(path).await.unwrap();
+    let bytes = handle.read_at(0, 50).await.unwrap();
+    handle.close().await.unwrap();
+    bytes
+}
+
 async fn connect(peer: Peer) -> SftpProjectFs {
     let (client, server) = tokio::io::duplex(128 * 1024);
     tokio::spawn(server::run(server, peer));
@@ -173,6 +263,7 @@ async fn connect(peer: Peer) -> SftpProjectFs {
 struct Node {
     attrs: FileAttributes,
     data: Vec<u8>,
+    report_size: bool,
 }
 
 impl Node {
@@ -185,12 +276,13 @@ impl Node {
                 ..FileAttributes::default()
             },
             data: Vec::new(),
+            report_size: true,
         }
     }
 
     fn stat(&self, id: u32) -> Attrs {
         let mut attrs = self.attrs.clone();
-        attrs.size = Some(self.data.len() as u64);
+        attrs.size = self.report_size.then_some(self.data.len() as u64);
         Attrs { id, attrs }
     }
 }
@@ -207,6 +299,8 @@ struct Peer {
     fsync: bool,
     syncs: Arc<AtomicUsize>,
     fail_write: bool,
+    reads: Arc<AtomicUsize>,
+    read_opens: Arc<AtomicUsize>,
 }
 
 impl Peer {
@@ -222,6 +316,8 @@ impl Peer {
             fsync,
             syncs: Arc::default(),
             fail_write: false,
+            reads: Arc::default(),
+            read_opens: Arc::default(),
         }
     }
 
@@ -248,10 +344,10 @@ impl Peer {
     }
 
     fn referent(path: &str) -> &str {
-        if path == "/project/outside-link" {
-            "/outside"
-        } else {
-            path
+        match path {
+            "/project/outside-link" => "/outside",
+            "/project/edit-link" => "/project/original",
+            _ => path,
         }
     }
 
@@ -309,6 +405,9 @@ impl Handler for Peer {
         flags: OpenFlags,
         attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        if flags.contains(OpenFlags::READ) {
+            self.read_opens.fetch_add(1, Ordering::SeqCst);
+        }
         if flags.contains(OpenFlags::CREATE) {
             if self.files.contains_key(&path) {
                 return Err(StatusCode::Failure.into());
@@ -338,6 +437,7 @@ impl Handler for Peer {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         let node = self.existing(self.file_handle(&handle, OpenFlags::READ)?)?;
         let start = usize::try_from(offset).unwrap().min(node.data.len());
         if start == node.data.len() {
@@ -382,6 +482,9 @@ impl Handler for Peer {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        if path == "/project/denied" {
+            return Err(StatusCode::PermissionDenied.into());
+        }
         Ok(self.existing(&path)?.stat(id))
     }
 
@@ -424,7 +527,11 @@ impl Handler for Peer {
                 Some(File {
                     filename: name.into(),
                     longname: format!("-rw-r--r-- 1 editor staff 0 Oct 01 08:15 {name}"),
-                    attrs: node.stat(id).attrs,
+                    attrs: if matches!(name, "denied" | "missing-type") {
+                        FileAttributes::default()
+                    } else {
+                        node.stat(id).attrs
+                    },
                 })
             })
             .collect();

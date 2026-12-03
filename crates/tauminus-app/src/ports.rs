@@ -1503,6 +1503,8 @@ pub trait HostFolders: Send + Sync + 'static {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsStat {
     pub entry: RemoteEntry,
+    /// File length when the filesystem actually reported it.
+    pub known_size: Option<u64>,
     /// Hard-link count when reported by the OS (Unix local FS); a target with
     /// more than one hard link returns [`FsError::CannotReplace`] on replace.
     pub hard_links: Option<u64>,
@@ -1511,6 +1513,8 @@ pub struct FsStat {
 /// Distinct errors returned by [`ProjectFs`] and [`HostFs`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FsError {
+    #[error("path escapes the project root")]
+    EscapesRoot,
     #[error("not found: {0}")]
     NotFound(String),
     #[error("permission denied: {0}")]
@@ -1542,6 +1546,10 @@ pub enum FsError {
 /// ADR 0010). No public delete operation exists: [`ProjectFs::remove_staged`]
 /// is used strictly for cleaning up failed staged writes/copies.
 pub trait ProjectFs: Send + Sync + 'static {
+    /// Opens a project root for one operation. Local adapters hold a directory
+    /// handle; remote adapters enforce confinement to the resolved root per call.
+    fn bind_root(self: Arc<Self>, root: &str)
+    -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>>;
     /// How this host spells and compares paths.
     fn family(&self) -> tauminus_domain::OsFamily;
     /// Resolves `path` to its canonical absolute path (`canonicalize` locally,
@@ -1555,14 +1563,11 @@ pub trait ProjectFs: Send + Sync + 'static {
     /// 32 MiB of names (ADR 0010). Entries whose metadata cannot be read due
     /// to missing permissions are returned as [`EntryKind::NoAccess`].
     fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, FsError>>;
-    /// Reads up to `len` bytes starting at `offset`; returns fewer bytes only
-    /// at end of file.
-    fn read_range<'a>(
+    /// Opens a regular file for handle-relative metadata and reads.
+    fn open_read<'a>(
         &'a self,
         path: &'a str,
-        offset: u64,
-        len: u64,
-    ) -> BoxFuture<'a, Result<Vec<u8>, FsError>>;
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectReadHandle>, FsError>>;
     /// Checks write permission on an existing file by opening it for write
     /// without truncation and closing it (ADR 0041 step 2).
     fn probe_writable<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
@@ -1611,6 +1616,18 @@ pub trait ProjectFs: Send + Sync + 'static {
     /// Creates a single new empty regular file with `O_CREAT | O_EXCL`,
     /// failing with [`FsError::AlreadyExists`] if it already exists.
     fn create_empty_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>>;
+}
+
+/// One open file, used for both policy checks and the resulting content.
+pub trait ProjectReadHandle: Send + Sync + 'static {
+    fn stat(&self) -> BoxFuture<'_, Result<FsStat, FsError>>;
+    fn read_at(&self, offset: u64, len: u64) -> BoxFuture<'_, Result<Vec<u8>, FsError>>;
+    fn close(self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
+        Box::pin(async move {
+            drop(self);
+            Ok(())
+        })
+    }
 }
 
 /// Resolves a [`HostRef`] to its [`ProjectFs`] handle (local filesystem for

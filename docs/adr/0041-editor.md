@@ -148,11 +148,15 @@ the numbers. The requirements served are `11-R4` (no Delete), `11-R16`
 - The backend decides everything below: size class, binary, encoding, policy,
   conflict, replace. The webview sends a path, a text and a version number, and
   gets back a state. It never decides that a save may proceed (plan rule X8).
-- Every path is resolved inside the project root with `realpath` (SFTP) or
-  `canonicalize` (local) before use. A path that leaves the root through `..`
-  or a link is refused. The check is per call. A user on the host who swaps a
-  link between the check and the use is not stopped; the login is that user's
-  own, so this adds no access.
+- Local operations are anchored to the opened project directory. Unix walks
+  directory descriptors without following unchecked links. Windows pins
+  directories and verifies opened handles against the canonical project root.
+  Paths that leave the root through `..` or a link are refused.
+- SFTP v3 checks `realpath` per operation and verifies opened regular files
+  with `fstat`. The protocol provides neither a directory-relative open nor
+  a handle-relative `realpath`, so it cannot bind the path check to the open or
+  mutation. This accepts swaps made by the same account on the SSH host,
+  which already has access as that user.
 
 ### File tree
 

@@ -23,7 +23,9 @@ use tauminus_domain::project_files::{
 use tauminus_domain::{HostPath, HostRef, OsFamily, PathError};
 use thiserror::Error;
 
-use crate::ports::{EntryKind, FileCodec, FsError, HostFs, ProjectFs, RemoteEntry};
+use crate::ports::{
+    EntryKind, FileCodec, FsError, HostFs, ProjectFs, ProjectReadHandle, RemoteEntry,
+};
 
 /// Identifies the project root and host that confines a file operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +55,16 @@ pub enum ProjectFilesError {
     #[error("cannot replace a directory or merge into an existing directory")]
     IsADirectory,
     #[error(transparent)]
-    Fs(#[from] FsError),
+    Fs(FsError),
+}
+
+impl From<FsError> for ProjectFilesError {
+    fn from(error: FsError) -> Self {
+        match error {
+            FsError::EscapesRoot => Self::EscapesRoot,
+            error => Self::Fs(error),
+        }
+    }
 }
 
 /// One directory entry prepared for the view.
@@ -218,13 +229,21 @@ impl ProjectFiles {
         x ^ (x >> 31)
     }
 
+    async fn open_root(
+        &self,
+        scope: &ProjectScope,
+    ) -> Result<Arc<dyn ProjectFs>, ProjectFilesError> {
+        let fs = self.hosts.open(&scope.host).await?;
+        Ok(fs.bind_root(scope.root.as_str()).await?)
+    }
+
     /// Lists a folder inside the project root, sorted folders-first.
     pub async fn list(
         &self,
         scope: &ProjectScope,
         path: &str,
     ) -> Result<ProjectListing, ProjectFilesError> {
-        let fs = self.hosts.open(&scope.host).await?;
+        let fs = self.open_root(scope).await?;
         let (_, resolved) = confine_existing(fs.as_ref(), &scope.root, path).await?;
         let mut entries: Vec<FsEntry> = fs
             .list(resolved.as_str())
@@ -253,7 +272,7 @@ impl ProjectFiles {
         scope: &ProjectScope,
         path: &str,
     ) -> Result<FsEntry, ProjectFilesError> {
-        let fs = self.hosts.open(&scope.host).await?;
+        let fs = self.open_root(scope).await?;
         let (canonical_root, lexical) =
             prepare_root_and_lexical(fs.as_ref(), &scope.root, path).await?;
         match fs.canonicalize(lexical.as_str()).await {
@@ -288,105 +307,39 @@ impl ProjectFiles {
         path: &str,
         forced_encoding: Option<FileEncoding>,
     ) -> Result<ReadOutcome, ProjectFilesError> {
-        let fs = self.hosts.open(&scope.host).await?;
+        let fs = self.open_root(scope).await?;
         let (_, resolved) = confine_existing(fs.as_ref(), &scope.root, path).await?;
         let stat = fs.stat(resolved.as_str()).await?;
-        let entry = FsEntry::from_remote(stat.entry);
-        if entry.kind != EntryKind::File {
+        if stat.entry.kind != EntryKind::File {
             return Ok(ReadOutcome::MetadataOnly {
-                entry,
+                entry: FsEntry::from_remote(stat.entry),
                 reason: MetadataReason::NotRegularFile,
             });
         }
-        if is_private_key(&entry.raw_name, &[]) {
-            return Ok(ReadOutcome::MetadataOnly {
-                entry,
-                reason: MetadataReason::PrivateKey,
-            });
-        }
-        match classify_size(entry.size) {
-            SizeClass::MetadataOnly => Ok(ReadOutcome::MetadataOnly {
-                entry,
-                reason: MetadataReason::TooLarge,
-            }),
-            SizeClass::ReadOnlyRange => {
-                let head = fs
-                    .read_range(resolved.as_str(), 0, BINARY_WINDOW as u64)
-                    .await?;
-                if is_private_key(&entry.raw_name, &head) {
-                    return Ok(ReadOutcome::MetadataOnly {
-                        entry,
-                        reason: MetadataReason::PrivateKey,
-                    });
-                }
-                if is_binary_prefix(&head) {
-                    return Ok(ReadOutcome::MetadataOnly {
-                        entry,
-                        reason: MetadataReason::Binary,
-                    });
-                }
-                Ok(ReadOutcome::ReadOnlyRange {
-                    entry,
-                    range_size: RANGE_BYTES,
-                })
-            }
-            SizeClass::Editable => {
-                self.read_editable(fs.as_ref(), resolved.as_str(), entry, forced_encoding)
-                    .await
-            }
-        }
+        let handle = fs.open_read(resolved.as_str()).await?;
+        let result = self.read_open(handle.as_ref(), forced_encoding).await;
+        let closed = handle.close().await;
+        result.and_then(|outcome| closed.map(|()| outcome).map_err(Into::into))
     }
 
-    async fn read_editable(
+    async fn read_open(
         &self,
-        fs: &dyn ProjectFs,
-        resolved_path: &str,
-        mut entry: FsEntry,
+        handle: &dyn ProjectReadHandle,
         forced_encoding: Option<FileEncoding>,
     ) -> Result<ReadOutcome, ProjectFilesError> {
-        // Read up to 10 MiB + 1 to detect a file that grew past 10 MiB
-        // between stat and read (ADR 0041).
-        let bytes = fs.read_range(resolved_path, 0, MAX_EDIT_BYTES + 1).await?;
-        if bytes.len() as u64 > MAX_EDIT_BYTES {
-            let refreshed = fs.stat(resolved_path).await?;
-            let refreshed_entry = FsEntry::from_remote(refreshed.entry);
-            if is_private_key(&refreshed_entry.raw_name, &bytes) {
-                return Ok(ReadOutcome::MetadataOnly {
-                    entry: refreshed_entry,
-                    reason: MetadataReason::PrivateKey,
-                });
+        let (entry, content) = classify_open_file(handle).await?;
+        let bytes = match content {
+            OpenContent::Metadata(reason) => {
+                return Ok(ReadOutcome::MetadataOnly { entry, reason });
             }
-            if is_binary_prefix(&bytes) {
-                return Ok(ReadOutcome::MetadataOnly {
-                    entry: refreshed_entry,
-                    reason: MetadataReason::Binary,
-                });
-            }
-            return match classify_size(refreshed_entry.size.max(bytes.len() as u64)) {
-                SizeClass::MetadataOnly => Ok(ReadOutcome::MetadataOnly {
-                    entry: refreshed_entry,
-                    reason: MetadataReason::TooLarge,
-                }),
-                SizeClass::ReadOnlyRange | SizeClass::Editable => Ok(ReadOutcome::ReadOnlyRange {
-                    entry: refreshed_entry,
+            OpenContent::Range => {
+                return Ok(ReadOutcome::ReadOnlyRange {
+                    entry,
                     range_size: RANGE_BYTES,
-                }),
-            };
-        }
-        if is_private_key(&entry.raw_name, &bytes) {
-            return Ok(ReadOutcome::MetadataOnly {
-                entry,
-                reason: MetadataReason::PrivateKey,
-            });
-        }
-        if is_binary_whole(&bytes) {
-            return Ok(ReadOutcome::MetadataOnly {
-                entry,
-                reason: MetadataReason::Binary,
-            });
-        }
-        entry.size = bytes.len() as u64;
-        entry.size_class = Some(classify_size(entry.size));
+                });
+            }
+            OpenContent::Editable(bytes) => bytes,
+        };
         let sha256 = sha256_hex(&bytes);
         let decoded = self
             .codec
@@ -404,8 +357,8 @@ impl ProjectFiles {
         })
     }
 
-    /// Reads one bounded range (at most 1 MiB) of a read-only file up to
-    /// 100 MiB inside the project root.
+    /// Reads one bounded range (at most 1 MiB) of a file up to 100 MiB
+    /// inside the project root.
     pub async fn read_range(
         &self,
         scope: &ProjectScope,
@@ -413,56 +366,12 @@ impl ProjectFiles {
         offset: u64,
         len: u64,
     ) -> Result<RangeOutcome, ProjectFilesError> {
-        let fs = self.hosts.open(&scope.host).await?;
+        let fs = self.open_root(scope).await?;
         let (_, resolved) = confine_existing(fs.as_ref(), &scope.root, path).await?;
-        let stat = fs.stat(resolved.as_str()).await?;
-        let entry = FsEntry::from_remote(stat.entry);
-        if entry.kind != EntryKind::File {
-            return Err(ProjectFilesError::Fs(FsError::NotAFile(
-                resolved.as_str().to_owned(),
-            )));
-        }
-        if entry.size > MAX_READ_ONLY_BYTES {
-            return Err(ProjectFilesError::TooLargeToRead);
-        }
-        if is_private_key(&entry.raw_name, &[]) {
-            return Err(ProjectFilesError::PrivateKey);
-        }
-        let capped = len.clamp(1, RANGE_BYTES);
-        // Sniff the first 8 KiB to block private keys and binary files even
-        // when reading at a non-zero offset.
-        let head = if offset == 0 {
-            None
-        } else {
-            Some(
-                fs.read_range(resolved.as_str(), 0, BINARY_WINDOW as u64)
-                    .await?,
-            )
-        };
-        if let Some(ref head_bytes) = head {
-            if is_private_key(&entry.raw_name, head_bytes) {
-                return Err(ProjectFilesError::PrivateKey);
-            }
-            if is_binary_prefix(head_bytes) {
-                return Err(ProjectFilesError::BinaryFile);
-            }
-        }
-        let bytes = fs.read_range(resolved.as_str(), offset, capped).await?;
-        if offset == 0 {
-            if is_private_key(&entry.raw_name, &bytes) {
-                return Err(ProjectFilesError::PrivateKey);
-            }
-            if is_binary_prefix(&bytes) {
-                return Err(ProjectFilesError::BinaryFile);
-            }
-        }
-        let eof = offset.saturating_add(bytes.len() as u64) >= entry.size || bytes.is_empty();
-        Ok(RangeOutcome {
-            entry,
-            offset,
-            bytes,
-            eof,
-        })
+        let handle = fs.open_read(resolved.as_str()).await?;
+        let result = range_open(handle.as_ref(), offset, len).await;
+        let closed = handle.close().await;
+        result.and_then(|outcome| closed.map(|()| outcome).map_err(Into::into))
     }
 
     /// Writes text to a file inside the project root via a staged file beside
@@ -483,26 +392,40 @@ impl ProjectFiles {
             return Err(ProjectFilesError::TooLargeToEdit);
         }
 
-        let fs = self.hosts.open(&scope.host).await?;
-        let target = confine_target(fs.as_ref(), &scope.root, path).await?;
+        let fs = self.open_root(scope).await?;
+        let mut target = confine_target(fs.as_ref(), &scope.root, path).await?;
 
-        let existing = match fs.lstat(&target.full_path).await {
+        let mut existing = match fs.lstat(&target.full_path).await {
             Ok(stat) => Some(stat),
             Err(FsError::NotFound(_)) => None,
             Err(err) => return Err(err.into()),
         };
 
+        if let Some(stat) = &existing {
+            if stat.entry.kind == EntryKind::Dir {
+                return Err(ProjectFilesError::IsADirectory);
+            }
+            if !options.replace {
+                return Err(FsError::AlreadyExists(target.full_path).into());
+            }
+            if stat.entry.kind == EntryKind::Link {
+                let (_, resolved) = confine_existing(fs.as_ref(), &scope.root, path).await?;
+                let (parent, name) = split_parent_and_name(&resolved)?;
+                target = ConfinedTarget {
+                    parent: parse_host_path(fs.family(), &parent)?,
+                    file_name: name.to_owned(),
+                    full_path: resolved.as_str().to_owned(),
+                };
+                existing = Some(fs.lstat(&target.full_path).await?);
+            }
+        }
+
         if let Some(ref stat) = existing {
             if stat.entry.kind == EntryKind::Dir {
                 return Err(ProjectFilesError::IsADirectory);
             }
-            if stat.entry.kind != EntryKind::File && stat.entry.kind != EntryKind::Link {
+            if stat.entry.kind != EntryKind::File {
                 return Err(ProjectFilesError::Fs(FsError::NotAFile(
-                    target.full_path.clone(),
-                )));
-            }
-            if !options.replace {
-                return Err(ProjectFilesError::Fs(FsError::AlreadyExists(
                     target.full_path.clone(),
                 )));
             }
@@ -564,7 +487,7 @@ impl ProjectFiles {
         path: &str,
         kind: CreateKind,
     ) -> Result<FsEntry, ProjectFilesError> {
-        let fs = self.hosts.open(&scope.host).await?;
+        let fs = self.open_root(scope).await?;
         let target = confine_target(fs.as_ref(), &scope.root, path).await?;
         match kind {
             CreateKind::File => fs.create_empty_file(&target.full_path).await?,
@@ -585,7 +508,7 @@ impl ProjectFiles {
         to: &str,
         replace: bool,
     ) -> Result<FsEntry, ProjectFilesError> {
-        let fs = self.hosts.open(&scope.host).await?;
+        let fs = self.open_root(scope).await?;
         // Confine `from`'s parent without dereferencing `from` itself so an
         // in-root symlink is renamed as a link rather than moving its target.
         let from_entry = confine_target(fs.as_ref(), &scope.root, from).await?;
@@ -661,7 +584,7 @@ impl ProjectFiles {
         to: &str,
         replace: bool,
     ) -> Result<FsEntry, ProjectFilesError> {
-        let fs = self.hosts.open(&scope.host).await?;
+        let fs = self.open_root(scope).await?;
         let (_, from_resolved) = confine_existing(fs.as_ref(), &scope.root, from).await?;
         let target = confine_target(fs.as_ref(), &scope.root, to).await?;
 
@@ -719,6 +642,107 @@ impl ProjectFiles {
     }
 }
 
+enum OpenContent {
+    Metadata(MetadataReason),
+    Range,
+    Editable(Vec<u8>),
+}
+
+async fn classify_open_file(
+    handle: &dyn ProjectReadHandle,
+) -> Result<(FsEntry, OpenContent), FsError> {
+    let stat = handle.stat().await?;
+    let mut entry = FsEntry::from_remote(stat.entry);
+    if entry.kind != EntryKind::File {
+        return Ok((entry, OpenContent::Metadata(MetadataReason::NotRegularFile)));
+    }
+    let size = stat
+        .known_size
+        .ok_or_else(|| FsError::Io("file size is unknown".into()))?;
+    entry.size = size;
+    entry.size_class = Some(classify_size(size));
+    if is_private_key(&entry.raw_name, &[]) {
+        return Ok((entry, OpenContent::Metadata(MetadataReason::PrivateKey)));
+    }
+    if size > MAX_READ_ONLY_BYTES {
+        return Ok((entry, OpenContent::Metadata(MetadataReason::TooLarge)));
+    }
+
+    // One read covers the complete sniff window and, for editable files, the
+    // whole payload plus one byte to detect growth beyond the editing limit.
+    let editable = size <= MAX_EDIT_BYTES;
+    let limit = if editable {
+        MAX_EDIT_BYTES + 1
+    } else {
+        BINARY_WINDOW as u64
+    };
+    let bytes = handle.read_at(0, limit).await?;
+    if is_private_key(&entry.raw_name, &bytes) {
+        return Ok((entry, OpenContent::Metadata(MetadataReason::PrivateKey)));
+    }
+    let whole = editable && bytes.len() as u64 <= MAX_EDIT_BYTES;
+    if if whole {
+        is_binary_whole(&bytes)
+    } else {
+        is_binary_prefix(&bytes)
+    } {
+        return Ok((entry, OpenContent::Metadata(MetadataReason::Binary)));
+    }
+    if whole {
+        entry.size = bytes.len() as u64;
+        return Ok((entry, OpenContent::Editable(bytes)));
+    }
+    if editable {
+        let refreshed = handle
+            .stat()
+            .await?
+            .known_size
+            .ok_or_else(|| FsError::Io("file size is unknown".into()))?;
+        entry.size = refreshed.max(bytes.len() as u64);
+        entry.size_class = Some(classify_size(entry.size));
+        if entry.size > MAX_READ_ONLY_BYTES {
+            return Ok((entry, OpenContent::Metadata(MetadataReason::TooLarge)));
+        }
+    }
+    Ok((entry, OpenContent::Range))
+}
+
+async fn range_open(
+    handle: &dyn ProjectReadHandle,
+    offset: u64,
+    len: u64,
+) -> Result<RangeOutcome, ProjectFilesError> {
+    let (entry, content) = classify_open_file(handle).await?;
+    let count = len
+        .clamp(1, RANGE_BYTES)
+        .min(entry.size.saturating_sub(offset));
+    let bytes = match content {
+        OpenContent::Metadata(reason) => {
+            return Err(match reason {
+                MetadataReason::TooLarge => ProjectFilesError::TooLargeToRead,
+                MetadataReason::PrivateKey => ProjectFilesError::PrivateKey,
+                MetadataReason::Binary => ProjectFilesError::BinaryFile,
+                MetadataReason::NotRegularFile => FsError::NotAFile(entry.raw_name).into(),
+            });
+        }
+        OpenContent::Editable(data) => {
+            let start = usize::try_from(offset.min(entry.size)).unwrap_or(data.len());
+            let count = usize::try_from(count).unwrap_or(0);
+            data[start..start + count].to_vec()
+        }
+        OpenContent::Range if count == 0 => Vec::new(),
+        OpenContent::Range => handle.read_at(offset, count).await?,
+    };
+    let eof =
+        offset.saturating_add(bytes.len() as u64) >= entry.size || (bytes.len() as u64) < count;
+    Ok(RangeOutcome {
+        entry,
+        offset,
+        bytes,
+        eof,
+    })
+}
+
 struct ConfinedTarget {
     parent: HostPath,
     file_name: String,
@@ -771,11 +795,13 @@ async fn confine_target(
     // stays inside the project root so writes/renames cannot follow it out.
     if let Ok(stat) = fs.lstat(&full_path).await
         && stat.entry.kind == EntryKind::Link
-        && let Ok(raw_leaf) = fs.canonicalize(&full_path).await
     {
-        let resolved_leaf = parse_host_path(fs.family(), &raw_leaf)?;
-        if !resolved_leaf.within(&canonical_root) {
-            return Err(ProjectFilesError::EscapesRoot);
+        match fs.canonicalize(&full_path).await {
+            Ok(raw_leaf) if !parse_host_path(fs.family(), &raw_leaf)?.within(&canonical_root) => {
+                return Err(ProjectFilesError::EscapesRoot);
+            }
+            Ok(_) | Err(FsError::NotFound(_)) => {}
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(ConfinedTarget {

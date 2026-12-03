@@ -11,7 +11,7 @@ use tauminus_domain::{HostPath, HostRef, OsFamily};
 
 use crate::ports::{
     BoxFuture, DecodedFileText, EntryKind, FileCodec, FsError, FsStat, HostFs, ProjectFs,
-    RemoteEntry,
+    ProjectReadHandle, RemoteEntry,
 };
 use crate::project_files::{
     MetadataReason, ProjectFiles, ProjectFilesError, ProjectScope, ReadOutcome, WriteOptions,
@@ -41,7 +41,7 @@ impl FileCodec for TestCodec {
 #[derive(Default)]
 struct FakeFsState {
     entries: HashMap<String, (EntryKind, Vec<u8>, Option<u32>)>,
-    /// Optional simulated reported size (for 10 MiB / 100 MiB boundary tests
+    /// Optional simulated reported size (for the 100 MiB boundary test
     /// without allocating 100 MiB in RAM).
     reported_size: HashMap<String, u64>,
     /// Symlink map: `link_path` -> `canonical_target`.
@@ -88,6 +88,10 @@ impl FakeFs {
 }
 
 impl ProjectFs for FakeFs {
+    fn bind_root(self: Arc<Self>, _: &str) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>> {
+        Box::pin(async move { Ok(self as Arc<dyn ProjectFs>) })
+    }
+
     fn family(&self) -> OsFamily {
         OsFamily::Posix
     }
@@ -122,6 +126,7 @@ impl ProjectFs for FakeFs {
                 .unwrap_or(data.len() as u64);
             Ok(FsStat {
                 entry: Self::entry_for(resolved, *kind, size, *mode),
+                known_size: Some(size),
                 hard_links: Some(1),
             })
         })
@@ -134,6 +139,7 @@ impl ProjectFs for FakeFs {
             if guard.symlinks.contains_key(path) {
                 return Ok(FsStat {
                     entry: Self::entry_for(path, EntryKind::Link, 0, Some(0o777)),
+                    known_size: Some(0),
                     hard_links: Some(1),
                 });
             }
@@ -148,6 +154,7 @@ impl ProjectFs for FakeFs {
                 .unwrap_or(data.len() as u64);
             Ok(FsStat {
                 entry: Self::entry_for(path, *kind, size, *mode),
+                known_size: Some(size),
                 hard_links: Some(1),
             })
         })
@@ -183,26 +190,14 @@ impl ProjectFs for FakeFs {
         })
     }
 
-    fn read_range<'a>(
+    fn open_read<'a>(
         &'a self,
         path: &'a str,
-        offset: u64,
-        len: u64,
-    ) -> BoxFuture<'a, Result<Vec<u8>, FsError>> {
-        let state = Arc::clone(&self.state);
+    ) -> BoxFuture<'a, Result<Box<dyn ProjectReadHandle>, FsError>> {
         Box::pin(async move {
-            let guard = state.lock().unwrap();
-            let (_, data, _) = guard
-                .entries
-                .get(path)
-                .ok_or_else(|| FsError::NotFound(path.to_owned()))?;
-            let start = usize::try_from(offset)
-                .unwrap_or(data.len())
-                .min(data.len());
-            let end = start
-                .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
-                .min(data.len());
-            Ok(data[start..end].to_vec())
+            let stat = self.stat(path).await?;
+            let data = self.state.lock().unwrap().entries[path].1.clone();
+            Ok(Box::new(FakeRead { stat, data }) as Box<dyn ProjectReadHandle>)
         })
     }
 
@@ -227,6 +222,7 @@ impl ProjectFs for FakeFs {
                 .insert(staged_path.to_owned(), (EntryKind::File, data, mode));
             Ok(FsStat {
                 entry: Self::entry_for(staged_path, EntryKind::File, len, mode),
+                known_size: Some(len),
                 hard_links: Some(1),
             })
         })
@@ -252,6 +248,7 @@ impl ProjectFs for FakeFs {
                 .insert(staged_to.to_owned(), (EntryKind::File, data, mode));
             Ok(FsStat {
                 entry: Self::entry_for(staged_to, EntryKind::File, len, mode),
+                known_size: Some(len),
                 hard_links: Some(1),
             })
         })
@@ -345,6 +342,29 @@ impl ProjectFs for FakeFs {
     }
 }
 
+struct FakeRead {
+    stat: FsStat,
+    data: Vec<u8>,
+}
+
+impl ProjectReadHandle for FakeRead {
+    fn stat(&self) -> BoxFuture<'_, Result<FsStat, FsError>> {
+        Box::pin(async { Ok(self.stat.clone()) })
+    }
+
+    fn read_at(&self, offset: u64, len: u64) -> BoxFuture<'_, Result<Vec<u8>, FsError>> {
+        Box::pin(async move {
+            let start = usize::try_from(offset)
+                .unwrap_or(self.data.len())
+                .min(self.data.len());
+            let end = start
+                .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
+                .min(self.data.len());
+            Ok(self.data[start..end].to_vec())
+        })
+    }
+}
+
 struct FakeHostFs(Arc<FakeFs>);
 
 impl HostFs for FakeHostFs {
@@ -404,6 +424,7 @@ async fn listing_distinguishes_kinds_and_sanitizes_host_names() {
 
 #[tokio::test]
 async fn size_boundaries_10mb_10mb_plus_1_and_over_100mb() {
+    let edit_limit = usize::try_from(MAX_EDIT_BYTES).unwrap();
     let (fs, state) = FakeFs::new();
     {
         let mut s = state.lock().unwrap();
@@ -411,17 +432,14 @@ async fn size_boundaries_10mb_10mb_plus_1_and_over_100mb() {
             .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
         s.entries.insert(
             "/srv/project/exact10.txt".into(),
-            (EntryKind::File, vec![b'a'; 16], Some(0o644)),
+            (EntryKind::File, vec![b'a'; edit_limit], Some(0o644)),
         );
-        s.reported_size
-            .insert("/srv/project/exact10.txt".into(), MAX_EDIT_BYTES);
 
         s.entries.insert(
             "/srv/project/over10.txt".into(),
-            (EntryKind::File, b"plain log text\n".to_vec(), Some(0o644)),
+            (EntryKind::File, vec![b'b'; edit_limit + 1], Some(0o644)),
         );
-        s.reported_size
-            .insert("/srv/project/over10.txt".into(), MAX_EDIT_BYTES + 1);
+        s.entries.get_mut("/srv/project/over10.txt").unwrap().1[edit_limit] = b'z';
 
         s.entries.insert(
             "/srv/project/over100.txt".into(),
@@ -432,14 +450,22 @@ async fn size_boundaries_10mb_10mb_plus_1_and_over_100mb() {
     }
     let pf = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
 
-    assert!(matches!(
-        pf.read(&scope(), "exact10.txt", None).await.unwrap(),
-        ReadOutcome::Text { .. }
-    ));
+    let ReadOutcome::Text { bytes, .. } = pf.read(&scope(), "exact10.txt", None).await.unwrap()
+    else {
+        panic!("expected the full editable file");
+    };
+    assert_eq!(bytes.len(), edit_limit);
+    assert!(bytes.iter().all(|&byte| byte == b'a'));
     assert!(matches!(
         pf.read(&scope(), "over10.txt", None).await.unwrap(),
         ReadOutcome::ReadOnlyRange { .. }
     ));
+    let range = pf
+        .read_range(&scope(), "over10.txt", MAX_EDIT_BYTES - 8, 16)
+        .await
+        .unwrap();
+    assert_eq!(range.bytes, b"bbbbbbbbz");
+    assert!(range.eof);
     assert!(matches!(
         pf.read(&scope(), "over100.txt", None).await.unwrap(),
         ReadOutcome::MetadataOnly {
@@ -544,4 +570,76 @@ async fn symlink_escape_is_refused() {
             .await,
         Err(ProjectFilesError::EscapesRoot)
     ));
+}
+
+#[tokio::test]
+async fn ranges_use_the_full_content_policy() {
+    let (fs, state) = FakeFs::new();
+    {
+        let mut s = state.lock().unwrap();
+        s.entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        s.entries.insert(
+            "/srv/project/document.txt".into(),
+            (
+                EntryKind::File,
+                b"-----BEGIN OPENSSH PRIVATE KEY-----\nplaceholder\n".to_vec(),
+                None,
+            ),
+        );
+        let mut late_nul = vec![b'x'; tauminus_domain::project_files::BINARY_WINDOW + 16];
+        late_nul[tauminus_domain::project_files::BINARY_WINDOW + 8] = 0;
+        s.entries.insert(
+            "/srv/project/late-nul.txt".into(),
+            (EntryKind::File, late_nul, None),
+        );
+    }
+    let pf = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+    assert_eq!(
+        pf.read_range(&scope(), "document.txt", 0, 10).await,
+        Err(ProjectFilesError::PrivateKey)
+    );
+    assert_eq!(
+        pf.read_range(&scope(), "late-nul.txt", 0, 10).await,
+        Err(ProjectFilesError::BinaryFile)
+    );
+}
+
+#[tokio::test]
+async fn editor_save_through_link_preserves_link_and_referent_mode() {
+    let (fs, state) = FakeFs::new();
+    {
+        let mut s = state.lock().unwrap();
+        s.entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        s.entries.insert(
+            "/srv/project/sub".into(),
+            (EntryKind::Dir, Vec::new(), None),
+        );
+        s.entries.insert(
+            "/srv/project/sub/original.txt".into(),
+            (EntryKind::File, b"old".to_vec(), Some(0o640)),
+        );
+        s.symlinks.insert(
+            "/srv/project/edit.txt".into(),
+            "/srv/project/sub/original.txt".into(),
+        );
+    }
+    let pf = ProjectFiles::new(Arc::new(FakeHostFs(fs.clone())), Arc::new(TestCodec));
+    pf.write(&scope(), "edit.txt", "new", WriteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        fs.lstat("/srv/project/edit.txt").await.unwrap().entry.kind,
+        EntryKind::Link
+    );
+    let s = state.lock().unwrap();
+    let (_, bytes, mode) = &s.entries["/srv/project/sub/original.txt"];
+    assert_eq!(bytes, b"new");
+    assert_eq!(*mode, Some(0o640));
+    assert!(
+        s.ops[0].starts_with("write_staged:/srv/project/sub/"),
+        "{:?}",
+        s.ops
+    );
 }

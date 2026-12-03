@@ -19,8 +19,8 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "r
 tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-# Already in the tree through portable-pty; used for its safe killpg wrapper.
-nix = { version = "0.28", default-features = false, features = ["fs", "signal"] }
+# Already in the tree through portable-pty; used for killpg and directory-relative project file operations.
+nix = { version = "0.28", default-features = false, features = ["dir", "fs", "signal"] }
 
 [dev-dependencies]
 tauminus-app = { workspace = true, features = ["testing"] }

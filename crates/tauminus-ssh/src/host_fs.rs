@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tauminus_app::ports::{
-    Answer, BoxFuture, FsError, HostFs, ProjectFs, Prompt, Prompter, SshConnection,
+    Answer, BoxFuture, ConnectError, FsError, HostFs, ProjectFs, Prompt, Prompter, SshConnection,
 };
 use tauminus_app::{Connections, LoginSource};
 use tauminus_domain::{HostId, HostRef};
@@ -68,14 +68,29 @@ impl SshHostFs {
     }
 
     async fn open_saved(&self, id: &HostId) -> Result<Arc<dyn ProjectFs>, FsError> {
-        // Resolve even on cache hits so edited targets and locked identities use
-        // the same reuse rules as the other users of Connections.
-        let login = self.logins.login(id).await.map_err(FsError::Disconnected)?;
-        let connection = self
-            .connections
-            .acquire(&login, Arc::new(NoPrompts))
+        let key = self
+            .logins
+            .live_key(id)
             .await
-            .map_err(|error| FsError::Disconnected(error.to_string()))?;
+            .map_err(FsError::Disconnected)?;
+        let connection = if let Some(live) = self.connections.live_by(&key) {
+            live
+        } else {
+            let login = self.logins.login(id).await.map_err(|error| {
+                if error == tauminus_app::vault::VaultError::Locked.to_string() {
+                    connect_first()
+                } else {
+                    FsError::Disconnected(error)
+                }
+            })?;
+            self.connections
+                .acquire(&login, Arc::new(NoPrompts))
+                .await
+                .map_err(|error| match error {
+                    ConnectError::Cancelled => connect_first(),
+                    error => FsError::Disconnected(error.to_string()),
+                })?
+        };
         let slot = Arc::clone(
             self.hosts
                 .lock()
@@ -117,6 +132,10 @@ impl SshHostFs {
         });
         Ok(fs)
     }
+}
+
+fn connect_first() -> FsError {
+    FsError::Disconnected("host requires interactive sign-in; connect to the host first".into())
 }
 
 impl HostFs for SshHostFs {

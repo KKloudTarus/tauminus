@@ -559,7 +559,9 @@ fn fs_error(error: ProjectFilesError) -> CommandError {
             FsError::NotFound(_) => ErrorCode::NotFound,
             FsError::PermissionDenied(_) => ErrorCode::NotAllowed,
             FsError::AlreadyExists(_) => ErrorCode::AlreadyExists,
-            FsError::NotADirectory(_) | FsError::NotAFile(_) => ErrorCode::InvalidArgument,
+            FsError::EscapesRoot | FsError::NotADirectory(_) | FsError::NotAFile(_) => {
+                ErrorCode::InvalidArgument
+            }
             FsError::CannotReplace { .. } => ErrorCode::CannotReplace,
             FsError::TooManyEntries(_) => ErrorCode::LimitReached,
             FsError::Disconnected(_) => ErrorCode::ConnectFailed,
