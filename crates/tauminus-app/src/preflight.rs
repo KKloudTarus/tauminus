@@ -16,6 +16,11 @@ mod scripts;
 /// absolute /etc/shells entry by path, so 22 names can each appear under two paths.
 pub const MAX_RECORDS: usize = 64;
 
+/// The account database had no entry: the login shell is only the unverified `$SHELL`.
+pub const ACCOUNT_MISSING: &str = "no account entry: the login shell is unverified";
+
+const ACCOUNT_CAP: &str = "account lookup output exceeded the capture limit";
+
 const TOOL_CAP: &str = "tool output exceeded the capture limit";
 
 pub trait InventoryStore: Send + Sync + 'static {
@@ -163,6 +168,20 @@ impl Preflight {
                 Ok(Ok(output)) => parse(group, &output.stdout),
             };
             let previous = inventory.probes.iter().position(|p| p.group == group);
+            let parsed = parsed.map(|(status, reason, mut data)| {
+                // An unverified fallback never replaces a login shell verified before.
+                if reason.as_deref() == Some(ACCOUNT_MISSING)
+                    && let Some(i) = previous
+                {
+                    for shell in &mut data {
+                        shell.login = inventory.probes[i]
+                            .data
+                            .iter()
+                            .any(|old| old.path == shell.path && old.login);
+                    }
+                }
+                (status, reason, data)
+            });
             let result = match parsed {
                 Ok((status, reason, data)) => ProbeResult {
                     group: group.to_owned(),
@@ -283,6 +302,18 @@ impl Preflight {
     }
 }
 
+/// What the account lookup outcome of the shells probe means: `Ok(true)` when there is no
+/// entry (the login shell is unverified), `Ok(false)` for a verified entry, and an error when
+/// the lookup failed or overflowed, which fails the group.
+fn account_outcome(outcome: &str) -> Result<bool, String> {
+    match outcome {
+        "found" => Ok(false),
+        "missing" => Ok(true),
+        "overflow" => Err(ACCOUNT_CAP.to_owned()),
+        _ => Err("the account lookup failed".to_owned()),
+    }
+}
+
 /// The status a trailer `text\u{1f}status\u{1f}` carries, when the text has one.
 fn trailer_status(text: &str) -> Option<&str> {
     text.strip_suffix('\u{1f}')?
@@ -317,6 +348,13 @@ fn version_of(field: Option<&str>) -> Result<&str, String> {
     let (version, status) = version
         .rsplit_once('\u{1f}')
         .ok_or("invalid version status")?;
+    if status == "blocked-by-policy" {
+        // PowerShell's own refusal, in its own words.
+        let said: String = version.trim().chars().take(200).collect();
+        return Err(format!(
+            "the PowerShell execution policy does not allow running this script shim: {said}"
+        ));
+    }
     if let Some(why) = launch_failure(status) {
         return Err(why);
     }
@@ -340,14 +378,16 @@ fn parse(
     let text = std::str::from_utf8(bytes).map_err(|_| "probe output is not UTF-8")?;
     let mut records = Vec::new();
     let mut unsupported = None;
+    let mut account_missing = false;
     for line in text.lines() {
         if let Some(reason) = line.strip_prefix("unsupported\t") {
             unsupported = Some(reason.to_owned());
             continue;
         }
         let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() == 2 && fields[0] == "account" {
-            // The account entry, printed so its bytes are counted. Not a fact.
+        if fields.len() == 3 && fields[0] == "account" {
+            // The account lookup outcome. Not a fact, but it decides the group.
+            account_missing |= account_outcome(fields[1])?;
             continue;
         }
         if fields.len() == 3 && fields[0] == "auth" {
@@ -431,7 +471,11 @@ fn parse(
             records,
         ))
     } else {
-        Ok((CheckStatus::Found, None, records))
+        Ok((
+            CheckStatus::Found,
+            account_missing.then(|| ACCOUNT_MISSING.to_owned()),
+            records,
+        ))
     }
 }
 

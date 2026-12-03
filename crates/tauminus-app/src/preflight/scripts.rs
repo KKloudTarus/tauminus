@@ -101,22 +101,45 @@ fn shells_body() -> Cow<'static, str> {
         .filter(|name| !HARD_VERSION_SHELLS.contains(name))
         .copied()
         .collect();
-    let template = r#"login=${SHELL:-}; account=
-# The account database entry reaches the output twice. Once as an account record through
-# the counted stream, with its exit status after it: an entry over the cap fails the group
-# whatever the status, and a nonzero status without overflow only means there is no entry.
-# Once, bounded to 4097 bytes by dd before it exists in memory, to find the login shell
-# to look up. dd reads the pipe byte by byte, so an oversized entry is never held whole.
-printf 'account\t'
+    let template = r#"login=${SHELL:-}
+nl='
+'
+# One bounded lookup for the account database. The command runs once, and its output and
+# its exit status travel in one stream cut at 4100 bytes by dd before anything is held in
+# memory: a status marker that never arrives means the output overflowed. Exactly one
+# outcome is printed: found (exit 0 and a parseable entry), missing (the documented
+# not-found status with no entry), overflow, or failed (anything else, whatever the output).
+lookup() {
+  out=$( { set +e; "$@" 2>&1 </dev/null; printf '\n%s' "rc=$?"; } | dd bs=1 count=4100 2>/dev/null )
+  case "$out" in
+    *"${nl}rc="[0-9]*)
+      rc=${out##*"${nl}"rc=}; body=${out%"${nl}"rc=*}; over=no
+      while [ "${body%"$nl"}" != "$body" ]; do body=${body%"$nl"}; done;;
+    *) rc=; body=; over=yes;;
+  esac
+}
+outcome=missing; body=
 if command -v getent >/dev/null 2>&1; then
-  (set +e; getent passwd "$(id -u)" 2>&1 </dev/null; s=$?; printf '\037%s\037' "$s") | tr '\t\r\n' '   '
-  account=$(getent passwd "$(id -u)" 2>/dev/null </dev/null | dd bs=1 count=4097 2>/dev/null)
-  if [ -n "$account" ] && [ ${#account} -le 4096 ]; then login=${account##*:}; fi
+  lookup getent passwd "$(id -u)"
+  if [ "$over" = yes ]; then outcome=overflow
+  elif [ "$rc" = 0 ]; then
+    case "$body" in *:*) outcome=found; login=${body##*:};; *) outcome=failed;; esac
+  elif [ "$rc" = 2 ] && [ -z "$body" ]; then outcome=missing
+  else outcome=failed; fi
 elif command -v dscl >/dev/null 2>&1; then
-  (set +e; dscl . -read "/Users/$(id -un)" UserShell 2>&1 </dev/null; s=$?; printf '\037%s\037' "$s") | tr '\t\r\n' '   '
-  account=$(dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null </dev/null | dd bs=1 count=4097 2>/dev/null)
-  if [ -n "$account" ] && [ ${#account} -le 4096 ]; then login=${account#UserShell: }; fi
+  lookup dscl . -read "/Users/$(id -un)" UserShell
+  if [ "$over" = yes ]; then outcome=overflow
+  elif [ "$rc" = 0 ]; then
+    case "$body" in "UserShell: "*) outcome=found; login=${body#UserShell: };; *) outcome=failed;; esac
+  else
+    case "$body" in
+      *eDSRecordNotFound*|*"No such key"*) outcome=missing;;
+      *) outcome=failed;;
+    esac
+  fi
 fi
+printf 'account\t%s\t' "$outcome"
+printf '%s' "$body" | tr '\t\r\n' '   '
 printf '\n'
 seen='|'
 shell() {
@@ -186,16 +209,18 @@ function Native($path, $arguments) {
     if (!$file) { $file = 'cmd.exe' }
     $line = '/d /s /c ' + [char]34 + (Quote $path) + ' ' + $parts + [char]34
   } elseif ($extension -eq '.ps1') {
-    # No policy bypass: a script found on PATH must not override the policy the
-    # user set. A policy that refuses scripts is reported as such.
-    $policy = "$(Get-ExecutionPolicy)"
-    if ($policy -eq 'Restricted' -or $policy -eq 'AllSigned') {
-      return "$unit" + 'blocked-by-policy' + "$unit"
-    }
+    # No policy bypass, and no guess about the policy either: PowerShell enforces it when the
+    # script runs, so a trusted signed shim still works under AllSigned. A refusal is
+    # recognized afterwards from PowerShell's own message.
     $file = 'powershell.exe'
     $line = '-NoLogo -NoProfile -NonInteractive -File ' + (Quote $path) + ' ' + $parts
-  } elseif ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
-    # PowerShell on Linux or macOS runs a native program by its extensionless path.
+  } elseif ($extension -eq '' -and $PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+    # PowerShell on Linux or macOS runs a native program by its extensionless path, and
+    # only an existing file whose mode allows it to run.
+    $item = Get-Item -LiteralPath $path
+    if ($item.PSObject.Properties['UnixFileMode'] -and -not ("$($item.UnixFileMode)" -match 'Execute')) {
+      return "$unit" + 'not-runnable' + "$unit"
+    }
   } else {
     return "$unit" + 'not-runnable' + "$unit"
   }
@@ -238,6 +263,10 @@ function Native($path, $arguments) {
   } else {
     $process.WaitForExit()
     $status = "$($process.ExitCode)"
+    # PowerShell's own refusal to run a script, in its own words: the execution policy.
+    if ($extension -eq '.ps1' -and $status -ne '0' -and $text -match 'running scripts is disabled|not digitally signed|UnauthorizedAccess|PSSecurityException') {
+      $status = 'blocked-by-policy'
+    }
   }
   return $text + ' ' + $unit + $status + $unit
 }

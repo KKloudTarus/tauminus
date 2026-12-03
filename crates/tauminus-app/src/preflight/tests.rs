@@ -291,7 +291,7 @@ const INDEPENDENT_SHELLS: [&str; 23] = [
 /// Programs a shells file may list that exit at once or never read a command. Written
 /// here and not taken from the production predicate; the probe must not report them.
 #[cfg(unix)]
-const EXITS_AT_ONCE: [&str; 11] = [
+const EXITS_AT_ONCE: [&str; 12] = [
     "false",
     "true",
     "nologin",
@@ -303,7 +303,26 @@ const EXITS_AT_ONCE: [&str; 11] = [
     "poweroff",
     "reboot",
     "shutdown",
+    "smrsh",
 ];
+
+/// The independent list and the production one must name the same programs, so a name added
+/// to one and not the other fails here with both sides listed.
+#[cfg(unix)]
+#[test]
+fn the_independent_non_interactive_list_matches_the_production_list() {
+    use std::collections::BTreeSet;
+    let independent: BTreeSet<_> = EXITS_AT_ONCE.into_iter().collect();
+    let production: BTreeSet<_> = tauminus_domain::preflight::NON_INTERACTIVE_SHELLS
+        .into_iter()
+        .collect();
+    let extra_in_test: Vec<_> = independent.difference(&production).collect();
+    let absent_from_test: Vec<_> = production.difference(&independent).collect();
+    assert!(
+        extra_in_test.is_empty() && absent_from_test.is_empty(),
+        "in the test list only: {extra_in_test:?}; in NON_INTERACTIVE_SHELLS only: {absent_from_test:?}"
+    );
+}
 
 /// Shells that answer no `--version`, as stubs and as real programs: they reject it.
 #[cfg(unix)]
@@ -362,6 +381,10 @@ fn the_shell_comparison_fails_on_dropped_versions_and_omitted_shells() {
     assert_eq!(shell_differences(&expected, &invented).len(), 1);
 }
 
+/// Depends on the host, on purpose: it compares the probe with the shells actually installed
+/// here, so it reads the inherited PATH and `$SHELL`, `/bin/sh`, `getent` or `dscl`, and the
+/// shells file it is given. Every other stub test builds its own PATH and environment.
+///
 /// Linux and macOS: the expected shells come from `command -v` and `--version` run here,
 /// the candidate list of the probe (login shell, a fixed list, /etc/shells) rewritten
 /// independently. Windows keeps the fixture test above; its live check is the one under
@@ -372,20 +395,28 @@ async fn live_shell_probe_reports_the_installed_shells_paths_and_versions() {
     live_shell_comparison("/etc/shells").await;
 }
 
-/// The same comparison with a shells file that lists programs which exit at once. The
+/// The same comparison with a shells file that lists programs which exit at once (smrsh
+/// among them, as an executable file of its own). The
 /// probe reads the path given here instead of /etc/shells (the script text is replaced,
 /// so production keeps no test seam), and the test's own expectation omits them.
 #[cfg(unix)]
 #[tokio::test]
 async fn live_shell_probe_omits_non_interactive_entries_of_a_shells_file() {
     let file = std::env::temp_dir().join(format!("tauminus-etc-shells-{}", std::process::id()));
+    // An executable smrsh of its own, since the system rarely has one to list.
+    let tools = std::env::temp_dir().join(format!("tauminus-smrsh-{}", std::process::id()));
+    stub_shells(&tools, &[("smrsh", "#!/bin/sh\nexit 0\n")]);
     std::fs::write(
         &file,
-        "/bin/bash\n/usr/sbin/nologin\n/bin/false\n/usr/bin/git-shell\n/bin/sync\n/bin/true\n",
+        format!(
+            "/bin/bash\n/usr/sbin/nologin\n/bin/false\n/usr/bin/git-shell\n/bin/sync\n/bin/true\n{}\n",
+            tools.join("smrsh").display()
+        ),
     )
     .unwrap();
     live_shell_comparison(file.to_str().unwrap()).await;
     std::fs::remove_file(&file).unwrap();
+    std::fs::remove_dir_all(&tools).unwrap();
 }
 
 #[cfg(unix)]
@@ -1114,6 +1145,24 @@ async fn live_windows_shell_probe_reports_the_installed_shells_paths_and_version
 /// A PATH-only layout: one stub for every shell name the test knows, none of them the
 /// login shell or listed in /etc/shells. The real probe must report every stub, with the
 /// version it answers.
+/// The PATH a stub test runs the probe with: the stub directory and a directory of
+/// symlinks to the few tools the script calls. Nothing is read from the inherited PATH,
+/// and `getent` and `dscl` exist only when a test stubs them.
+#[cfg(unix)]
+fn controlled_path(dir: &std::path::Path) -> String {
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    for tool in ["id", "uname", "tr", "dd", "head", "cat"] {
+        let source = ["/usr/bin", "/bin"]
+            .iter()
+            .map(|root| std::path::PathBuf::from(root).join(tool))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| panic!("{tool} is not installed"));
+        std::os::unix::fs::symlink(source, tools.join(tool)).unwrap();
+    }
+    format!("{}:{}", dir.display(), tools.display())
+}
+
 #[cfg(unix)]
 fn stub_shells(dir: &std::path::Path, extra: &[(&str, &str)]) {
     use std::os::unix::fs::PermissionsExt;
@@ -1147,7 +1196,8 @@ async fn the_probe_reports_every_path_only_shell_with_the_version_it_answers() {
     let argv = scripts::argv(OsFamily::Posix, "shells");
     let output = tokio::process::Command::new("/bin/sh")
         .args(&argv[1..])
-        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env_clear()
+        .env("PATH", controlled_path(&dir))
         .output()
         .await
         .unwrap();
@@ -1204,6 +1254,7 @@ impl HostExec for ScriptExec {
         Box::pin(async move {
             let out = tokio::process::Command::new("/bin/sh")
                 .args(&request.argv[1..])
+                .env_clear()
                 .env("PATH", path)
                 .output()
                 .await
@@ -1243,7 +1294,7 @@ async fn an_oversized_producer_fails_its_group_whatever_its_exit_status() {
                 &[(stub, &format!("#!/bin/sh\n{flood}\nexit {exit}\n"))],
             );
             let exec = Arc::new(ScriptExec {
-                path: Mutex::new(format!("{}:/usr/bin:/bin", dir.display())),
+                path: Mutex::new(controlled_path(&dir)),
             });
             let preflight =
                 Preflight::new(exec, Arc::new(Memory::default()), Arc::new(Bind::default()));
@@ -1263,72 +1314,189 @@ async fn an_oversized_producer_fails_its_group_whatever_its_exit_status() {
     }
 }
 
-/// An account entry over the cap fails the shells group like any other over-cap output.
-/// The last successful facts and their time stay, and the login shell is not replaced by
-/// a fallback.
+/// What one cell of the account lookup matrix must produce.
 #[cfg(unix)]
-#[tokio::test]
-async fn an_oversized_account_entry_fails_the_group_whatever_the_exit_and_keeps_the_last_facts() {
-    let clean = std::env::temp_dir().join(format!("tauminus-getent-ok-{}", std::process::id()));
+#[derive(Clone, Copy, Debug)]
+enum Cell {
+    /// Verified login shell: the new one replaces the old.
+    Found,
+    /// No entry: found, but the login shell is unverified and the old one stays.
+    Missing,
+    /// The group fails with this reason and keeps the last facts and their time.
+    Failed(&'static str),
+}
+
+/// Runs the real shells probe twice over stub PATHs: a clean run whose account entry names
+/// the stub bash, then a run where `tool` is stubbed with `script`. `{zsh}` in the script is
+/// the path of the stub zsh.
+#[cfg(unix)]
+async fn account_cell(tool: &str, good: &str, script: &str, cell: Cell, label: &str) {
+    let clean =
+        std::env::temp_dir().join(format!("tauminus-acct-ok-{}-{label}", std::process::id()));
+    let case = std::env::temp_dir().join(format!("tauminus-acct-{}-{label}", std::process::id()));
     stub_shells(&clean, &[]);
-    for exit in [0, 3] {
-        let flood =
-            std::env::temp_dir().join(format!("tauminus-getent-{}-{exit}", std::process::id()));
-        stub_shells(
-            &flood,
-            &[(
-                "getent",
-                &format!("#!/bin/sh\nhead -c 1100000 /dev/zero | tr '\\0' x\nexit {exit}\n"),
-            )],
-        );
-        let exec = Arc::new(ScriptExec {
-            path: Mutex::new(format!("{}:/usr/bin:/bin", clean.display())),
-        });
-        let preflight = Preflight::new(
-            exec.clone(),
-            Arc::new(Memory::default()),
-            Arc::new(Bind::default()),
-        );
-        let before = preflight
-            .preflight_run(&HostRef::Local, OsFamily::Posix, 10)
-            .await
-            .unwrap();
-        assert_eq!(before.probe("shells").unwrap().status, CheckStatus::Found);
-        *exec.path.lock().unwrap() = format!("{}:/usr/bin:/bin", flood.display());
-        let after = preflight
-            .preflight_run(&HostRef::Local, OsFamily::Posix, 20)
-            .await
-            .unwrap();
-        let shells = after.probe("shells").unwrap();
-        assert_eq!(shells.status, CheckStatus::Failed, "exit {exit}");
-        assert_eq!(
-            shells.reason.as_deref(),
-            Some("probe output exceeded 1 MiB"),
-            "exit {exit}"
-        );
-        assert_eq!(
-            shells.data,
-            before.probe("shells").unwrap().data,
-            "exit {exit}"
-        );
-        assert_eq!(shells.observed_ms, Some(10), "exit {exit}");
-        assert_eq!(shells.checked_ms, 20, "exit {exit}");
-        std::fs::remove_dir_all(&flood).unwrap();
-    }
-    // A getent that fails without a flood only means there is no entry: not a failure.
-    let quiet = std::env::temp_dir().join(format!("tauminus-getent-quiet-{}", std::process::id()));
-    stub_shells(&quiet, &[("getent", "#!/bin/sh\nexit 2\n")]);
+    stub_shells(&case, &[]);
+    let at = |dir: &std::path::Path, name: &str| dir.join(name).display().to_string();
+    let body = |text: &str, dir: &std::path::Path| {
+        format!(
+            "#!/bin/sh\n{}\n",
+            text.replace("{zsh}", &at(dir, "zsh"))
+                .replace("{bash}", &at(dir, "bash"))
+        )
+    };
+    let write = |dir: &std::path::Path, text: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(tool);
+        std::fs::write(&path, body(text, dir)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write(&clean, good);
+    write(&case, script);
     let exec = Arc::new(ScriptExec {
-        path: Mutex::new(format!("{}:/usr/bin:/bin", quiet.display())),
+        path: Mutex::new(controlled_path(&clean)),
     });
-    let preflight = Preflight::new(exec, Arc::new(Memory::default()), Arc::new(Bind::default()));
-    let result = preflight
-        .preflight_run(&HostRef::Local, OsFamily::Posix, 1)
+    let preflight = Preflight::new(
+        exec.clone(),
+        Arc::new(Memory::default()),
+        Arc::new(Bind::default()),
+    );
+    let before = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 10)
         .await
         .unwrap();
-    assert_eq!(result.probe("shells").unwrap().status, CheckStatus::Found);
-    std::fs::remove_dir_all(&quiet).unwrap();
+    let before_shells = before.probe("shells").unwrap().clone();
+    assert_eq!(before_shells.status, CheckStatus::Found, "{label}");
+    let login_of = |probe: &ProbeResult, dir: &std::path::Path, name: &str| {
+        probe
+            .data
+            .iter()
+            .find(|s| s.path == at(dir, name))
+            .map(|s| s.login)
+    };
+    assert_eq!(
+        login_of(&before_shells, &clean, "bash"),
+        Some(true),
+        "{label}: verified baseline"
+    );
+    *exec.path.lock().unwrap() = controlled_path(&case);
+    // The stub shells of the second run live in another directory: the facts compared are
+    // the ones of the first run, carried by path.
+    let after = preflight
+        .preflight_run(&HostRef::Local, OsFamily::Posix, 20)
+        .await
+        .unwrap();
+    let shells = after.probe("shells").unwrap();
+    match cell {
+        Cell::Failed(reason) => {
+            assert_eq!(shells.status, CheckStatus::Failed, "{label}");
+            assert!(
+                shells.reason.as_deref().unwrap().contains(reason),
+                "{label}: {:?}",
+                shells.reason
+            );
+            assert_eq!(shells.data, before_shells.data, "{label}: facts kept");
+            assert_eq!(shells.observed_ms, Some(10), "{label}");
+            assert_eq!(shells.checked_ms, 20, "{label}");
+        }
+        Cell::Found => {
+            assert_eq!(shells.status, CheckStatus::Found, "{label}");
+            assert_eq!(shells.reason, None, "{label}");
+            assert_eq!(login_of(shells, &case, "zsh"), Some(true), "{label}");
+            assert_eq!(login_of(shells, &case, "bash"), Some(false), "{label}");
+        }
+        Cell::Missing => {
+            assert_eq!(shells.status, CheckStatus::Found, "{label}");
+            assert_eq!(shells.reason.as_deref(), Some(ACCOUNT_MISSING), "{label}");
+            // No entry in this run: nothing new is verified, and no stub of this run is
+            // the login shell.
+            assert_eq!(login_of(shells, &case, "zsh"), Some(false), "{label}");
+        }
+    }
     std::fs::remove_dir_all(&clean).unwrap();
+    std::fs::remove_dir_all(&case).unwrap();
+}
+
+#[cfg(unix)]
+const FLOOD: &str = "head -c 1100000 /dev/zero | tr '\\0' x";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn every_getent_outcome_is_found_missing_failed_or_overflow() {
+    let good = "echo 'dev:x:1:1::/home/dev:{bash}'; exit 0";
+    let entry = "echo 'dev:x:1:1::/home/dev:{zsh}'";
+    let failed = "account lookup failed";
+    let cap = "account lookup output exceeded the capture limit";
+    let flood = |exit: i32| format!("{FLOOD}\nexit {exit}");
+    for (label, script, cell) in [
+        ("found", format!("{entry}; exit 0"), Cell::Found),
+        ("exit0-empty", "exit 0".to_owned(), Cell::Failed(failed)),
+        ("exit2-empty", "exit 2".to_owned(), Cell::Missing),
+        (
+            "exit2-entry",
+            format!("{entry}; exit 2"),
+            Cell::Failed(failed),
+        ),
+        (
+            "exit1-entry",
+            format!("{entry}; exit 1"),
+            Cell::Failed(failed),
+        ),
+        ("exit1-empty", "exit 1".to_owned(), Cell::Failed(failed)),
+        (
+            "exit0-noncolon",
+            "echo garbage; exit 0".to_owned(),
+            Cell::Failed(failed),
+        ),
+        ("flood-exit0", flood(0), Cell::Failed(cap)),
+        ("flood-exit3", flood(3), Cell::Failed(cap)),
+    ] {
+        account_cell("getent", good, &script, cell, &format!("getent-{label}")).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn every_dscl_outcome_is_found_missing_failed_or_overflow() {
+    // No getent on the controlled PATH, so the script takes the dscl branch.
+    let good = "echo 'UserShell: {bash}'; exit 0";
+    let entry = "echo 'UserShell: {zsh}'";
+    let failed = "account lookup failed";
+    let cap = "account lookup output exceeded the capture limit";
+    let flood = |exit: i32| format!("{FLOOD}\nexit {exit}");
+    for (label, script, cell) in [
+        ("found", format!("{entry}; exit 0"), Cell::Found),
+        ("exit0-empty", "exit 0".to_owned(), Cell::Failed(failed)),
+        (
+            "exit0-noprefix",
+            "echo '/bin/zsh'; exit 0".to_owned(),
+            Cell::Failed(failed),
+        ),
+        (
+            "missing-record",
+            "echo '<dscl_cmd> DS Error: -14136 (eDSRecordNotFound)'; exit 56".to_owned(),
+            Cell::Missing,
+        ),
+        (
+            "missing-key",
+            "echo 'No such key: UserShell'; exit 56".to_owned(),
+            Cell::Missing,
+        ),
+        (
+            "exit1-entry",
+            format!("{entry}; exit 1"),
+            Cell::Failed(failed),
+        ),
+        (
+            "exit1-other",
+            "echo 'permission denied'; exit 1".to_owned(),
+            Cell::Failed(failed),
+        ),
+        ("exit1-empty", "exit 1".to_owned(), Cell::Failed(failed)),
+        ("flood-exit0", flood(0), Cell::Failed(cap)),
+        ("flood-exit3", flood(3), Cell::Failed(cap)),
+    ] {
+        account_cell("dscl", good, &script, cell, &format!("dscl-{label}")).await;
+    }
 }
 
 const NON_INTERACTIVE_REPORT: &str = "found\tbash\t/bin/bash\tbash 5\tunknown\tyes\nfound\tfalse\t/bin/false\t\tunknown\tno\nfound\tnologin\t/usr/sbin/nologin\t\tunknown\tno\nfound\tgit-shell\t/usr/bin/git-shell\t\tunknown\tno\n";
@@ -1494,9 +1662,13 @@ async fn the_windows_launcher_refuses_unknown_types_and_unsafe_shim_paths() {
     let Some(shell) = found else {
         return;
     };
+    // An existing file with an unknown extension must be refused as well as a missing one.
+    let existing = std::env::temp_dir().join(format!("tauminus-x-{}.txt", std::process::id()));
+    std::fs::write(&existing, "x").unwrap();
     let script = format!(
-        "{}\n[Console]::Write((Native 'x.txt' @('--version')))\n[Console]::Write((Native 'C:\\tmp\\%PATH%.cmd' @('--version')))\n",
-        scripts::windows_prelude()
+        "{}\n[Console]::Write((Native 'x.txt' @('--version')))\n[Console]::Write((Native '{}' @('--version')))\n[Console]::Write((Native '/nonexistent/tauminus-x' @('--version')))\n[Console]::Write((Native 'C:\\tmp\\%PATH%.cmd' @('--version')))\n",
+        scripts::windows_prelude(),
+        existing.display()
     );
     let out = tokio::process::Command::new(shell)
         .args([
@@ -1509,10 +1681,11 @@ async fn the_windows_launcher_refuses_unknown_types_and_unsafe_shim_paths() {
         .output()
         .await
         .unwrap();
+    std::fs::remove_file(&existing).unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(
         text.matches("\u{1f}not-runnable\u{1f}").count(),
-        2,
+        4,
         "{text}"
     );
 }
@@ -1531,21 +1704,26 @@ fn a_tool_with_several_installed_forms_is_chosen_by_a_fixed_preference() {
         .map(|ext| list.find(ext).expect("extension"))
         .collect();
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{list}");
-    // A script is never run with a bypassed policy; a refusing policy is reported.
+    // A script is never run with a bypassed policy, and the policy is never predicted:
+    // PowerShell enforces it, and a refusal is recognized from its own message.
     assert!(!script.contains(" -ExecutionPolicy "));
+    assert!(!script.contains("Get-ExecutionPolicy"));
     assert!(script.contains("'blocked-by-policy'"));
+    assert!(script.contains("running scripts is disabled|not digitally signed"));
     // PowerShell on another system runs a native program by its extensionless path.
-    assert!(script.contains("$PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows"));
+    // and only for an existing, extensionless, executable file: x.txt is not runnable.
+    assert!(script.contains(
+        "$extension -eq '' -and $PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows -and (Test-Path -LiteralPath $path -PathType Leaf)"
+    ));
+    assert!(script.contains("UnixFileMode"));
 }
 
 #[test]
 fn a_policy_that_refuses_scripts_fails_the_group_with_its_reason() {
-    let record = "found\tgemini\tC:\\g.ps1\t\u{1f}blocked-by-policy\u{1f}\tunknown\tno\n";
-    assert!(
-        parse("gemini", record.as_bytes())
-            .unwrap_err()
-            .contains("execution policy")
-    );
+    let record = "found\tgemini\tC:\\g.ps1\tFile g.ps1 cannot be loaded because running scripts is disabled \u{1f}blocked-by-policy\u{1f}\tunknown\tno\n";
+    let error = parse("gemini", record.as_bytes()).unwrap_err();
+    assert!(error.contains("execution policy"), "{error}");
+    assert!(error.contains("running scripts is disabled"), "{error}");
 }
 
 /// Windows only: an npm install gives gemini.ps1 and gemini.cmd side by side. The probe
@@ -1559,15 +1737,22 @@ async fn a_windows_install_with_ps1_and_cmd_shims_reports_the_cmd_version() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("gemini.cmd"), "@echo off\r\necho gemini 9.9\r\n").unwrap();
     std::fs::write(dir.join("gemini.ps1"), "Write-Output 'ps1 shim ran'\r\n").unwrap();
+    // A controlled environment: only the fixture directory and the system directories,
+    // built from SystemRoot. A native gemini.exe on the machine's own PATH would be
+    // preferred over the fixture's gemini.cmd, so the inherited PATH is never used.
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    let system32 = format!("{root}\\System32");
+    let powershell = format!("{system32}\\WindowsPowerShell\\v1.0");
     let argv = scripts::argv(OsFamily::Windows, "gemini");
-    let path = format!(
-        "{};{}",
-        dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let output = tokio::process::Command::new(&argv[0])
+    let output = tokio::process::Command::new(format!("{powershell}\\powershell.exe"))
         .args(&argv[1..])
-        .env("PATH", path)
+        .env_clear()
+        .env("SystemRoot", &root)
+        .env("ComSpec", format!("{system32}\\cmd.exe"))
+        .env(
+            "PATH",
+            format!("{};{system32};{root};{powershell}", dir.display()),
+        )
         .output()
         .await
         .unwrap();
