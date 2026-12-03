@@ -687,7 +687,7 @@ export function HostTree({
   );
 }
 
-export type MenuPresentation = Omit<MenuProps, "items">;
+export type MenuPresentation = Omit<MenuProps, "items"> & { opener: HTMLElement };
 
 interface RowProps {
   focusable: boolean;

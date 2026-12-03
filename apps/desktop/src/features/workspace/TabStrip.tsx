@@ -36,12 +36,13 @@ import { Menu, useMenu } from "@/design/Menu.tsx";
 import { Pill } from "@/design/Pill.tsx";
 import { displayChord } from "@/features/keymap/keymap.ts";
 import { type Activity, mostUrgent } from "@/features/terminal/controller.ts";
-import type { AppShell, LaunchPlace } from "@/app/shell.ts";
-import type { LocalShellView } from "@/ipc/index.ts";
+import type { AppShell } from "@/app/shell.ts";
 
 import { Launcher } from "./Launcher.tsx";
 import { paneIds } from "./layout.ts";
 import { type OriginKind, tabOriginOf } from "./origin.ts";
+import { useKeymap } from "@/app/use-keymap.ts";
+
 import { TabRenameField, tabActions } from "./TabActions.tsx";
 import type { Tab } from "./workspace.ts";
 
@@ -101,14 +102,13 @@ export function TabStrip({ shell }: TabStripProps) {
     workspace.getSnapshot,
   );
   const names = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getSnapshot);
-  const { maximized } = useSyncExternalStore(shell.subscribe, shell.getState);
+  const { maximized, tabLauncher } = useSyncExternalStore(shell.subscribe, shell.getState);
+  const keymap = useKeymap(shell);
   const active = all.find((t) => t.id === activeTabId);
   // Read from `all`, so a change to any tab of the strip renders it again.
   const group = active ? workspace.groupKey(active) : undefined;
   const tabs = group === undefined ? [] : all.filter((t) => workspace.groupKey(t) === group);
   const [renaming, setRenaming] = useState<string | undefined>();
-  const launcher = useMenu();
-  const [launch, setLaunch] = useState<{ place: LaunchPlace; shells: LocalShellView[] }>();
   const [dragged, setDragged] = useState<string | undefined>();
   const list = useRef<HTMLDivElement>(null);
 
@@ -155,9 +155,9 @@ export function TabStrip({ shell }: TabStripProps) {
     }
   };
 
-  const newTabHint = shell.keymap.chords("tab.new")[0];
+  const newTabHint = keymap.chords("tab.new")[0];
   const splitReason = shell.commands.unavailableReason("pane.splitRight");
-  const splitChord = shell.keymap.chords("pane.splitRight")[0];
+  const splitChord = keymap.chords("pane.splitRight")[0];
   return (
     <div className="flex h-10 min-w-0 shrink-0 items-stretch border-b border-line bg-background pr-1.5 pl-1.5 text-[13px] select-none">
       <div
@@ -208,33 +208,11 @@ export function TabStrip({ shell }: TabStripProps) {
           {...(newTabHint
             ? { kbd: `${displayChord(newTabHint, shell.platform)} for a local terminal` }
             : {})}
-          {...launcher.buttonProps}
-          onClick={(event) => {
-            const button = event.currentTarget;
-            // The same button closes it again.
-            if (launcher.at) {
-              launcher.openAt(button);
-              return;
-            }
-            void shell.localShells().then((shells) => {
-              setLaunch({ place: shell.launchPlace(), shells });
-              launcher.openAt(button);
-            });
-          }}
+          aria-haspopup="menu"
+          aria-expanded={tabLauncher?.fromStrip ?? false}
+          onClick={(event) => shell.openTabLauncher(event.currentTarget)}
         />
-        {launcher.at && launch ? (
-          <Launcher
-            at={launcher.at}
-            place={launch.place}
-            shells={launch.shells}
-            actions={{
-              openShell: (path) => void shell.newTabHere(path),
-              openHostSettings: () => shell.openHostSettings(launch.place.hostId),
-              settings: shell.settings.available,
-            }}
-            onClose={launcher.close}
-          />
-        ) : null}
+        {tabLauncher ? <Launcher shell={shell} launcher={tabLauncher} /> : null}
         <IconButton
           size="sm"
           label="Split pane"
@@ -283,6 +261,7 @@ function TabItem({
 }: TabItemProps) {
   const { workspace } = shell;
   const menu = useMenu();
+  const keymap = useKeymap(shell);
   // The most urgent thing that happened in any of its panes while hidden.
   const subscribePanes = useCallback(
     (listener: () => void) => {
@@ -332,7 +311,7 @@ function TabItem({
     .filter(Boolean)
     .join(" ");
 
-  const closeBinding = shell.keymap.chords("tab.close")[0];
+  const closeBinding = keymap.chords("tab.close")[0];
   const closeChord = closeBinding && displayChord(closeBinding, shell.platform);
 
   return (
@@ -486,7 +465,7 @@ function TabItem({
           x={menu.at.x}
           y={menu.at.y}
           label={`Actions for ${name}`}
-          items={tabActions(shell, tab, maximized, onRename)}
+          items={tabActions(shell, keymap, tab, maximized, onRename)}
           onClose={menu.close}
           opener={menu.at.opener}
         />
