@@ -17,6 +17,7 @@ import type {
   HostsClient,
   HostsView,
 } from "./hosts.ts";
+import { fakeHostTest } from "./fake-host-test.ts";
 import { readSeed } from "./fake-seed.ts";
 import { SessionCommandError } from "./sessions.ts";
 import { applyOrder, fallbackCompareHosts, reorder } from "@/features/hosts/reorder.ts";
@@ -178,6 +179,7 @@ export function fakeHosts(storage?: Storage): HostsClient {
       saveHost(input, true);
       return view();
     },
+    test: fakeHostTest,
     duplicateHost: async (sourceId) => {
       const host = hosts.find((h) => h.id === sourceId);
       if (!host) throw new Error("the saved host was deleted");

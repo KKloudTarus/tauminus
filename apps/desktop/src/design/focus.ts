@@ -111,7 +111,7 @@ export interface ModalFocusOptions {
  * innermost layer only, so a nested dialog, or a menu or listbox opened from a
  * dialog, never reaches the outer trap. Focus that leaves for the page behind is
  * pulled back, and the opener gets focus again on unmount, or the main landmark
- * when the opener is gone.
+ * when the opener is gone; a layer closing under another leaves focus alone.
  */
 export function useModalFocus(
   ref: RefObject<HTMLElement | null>,
@@ -179,6 +179,10 @@ export function useModalFocus(
       document.removeEventListener("focusin", guard);
       const at = layers.lastIndexOf(root);
       if (at >= 0) layers.splice(at, 1);
+      // A layer that closes under another, as a sheet does when the window
+      // widens, leaves focus with the layer on top: moving it out would make
+      // that layer pull it back to its first field.
+      if (at >= 0 && at < layers.length) return;
       (opener?.isConnected ? opener : fallbackTarget())?.focus();
     };
   }, [ref, opener, destructive]);

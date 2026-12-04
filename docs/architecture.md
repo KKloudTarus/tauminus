@@ -622,7 +622,7 @@ The old dialogs open through `app/legacy-bridge.ts` until M9-12 deletes it.
 |---|---|
 | `terminal` | `TerminalController`, `TerminalView`, input queue, ack batching, output scheduler, WebGL budget, command guard, zmodem and trigger watchers |
 | `workspace` | tabs, split-pane layout tree, `PaneTree`, `TabBar`, broadcast, saved workspaces |
-| `hosts` | saved hosts sidebar, search, host and group editors, cloud and file import menus |
+| `hosts` | saved hosts sidebar, search, Add host, host and group editors, cloud and file import menus |
 | `ssh` | quick connect, destination parsing, host key and secret prompts |
 | `keymap` | shortcut parsing, defaults per platform, user overrides |
 | `vault`, `history`, `recording`, `snippets`, `triggers`, `complete` | their dialogs and stores |

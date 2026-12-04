@@ -1,0 +1,819 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Add host, steps 1 and 2 (spec 4.4): Connection, where Quick connect fills
+// the form, and Verify identity, where the user compares the host's key
+// before anything signs in. A try opens one connection and closes it
+// (host_test); the host is saved only by Save host or after a try that
+// signed in. Preflight and the steps after it come with a later change.
+
+import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
+
+import type { AppShell } from "@/app/shell.ts";
+import { Button } from "@/design/Button.tsx";
+import { cx } from "@/design/cx.ts";
+import { Dialog } from "@/design/Dialog.tsx";
+import { Field, TextInput } from "@/design/Field.tsx";
+import { Check, ChevronDown, ChevronRight, Warning, WarningCircle } from "@/design/icons.tsx";
+import { Select, type SelectOption } from "@/design/Select.tsx";
+import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
+import type {
+  AnswerSpec,
+  HostInput,
+  HostTestView,
+  HostView,
+  IdentityView,
+  KeyReplacementSpec,
+  PromptHandler,
+  PromptKind,
+} from "@/ipc/index.ts";
+
+import {
+  AUTH_METHODS,
+  type Failure,
+  type FormField,
+  type HostForm,
+  KEY_FILE,
+  LIMIT_SETTINGS,
+  STEPS,
+  STEP_LABEL,
+  type Step,
+  applyQuick,
+  authMethod,
+  emptyForm,
+  failureOf,
+  formFrom,
+  identitiesFor,
+  importedCommand,
+  limitsOf,
+  otherIdentities,
+  savedMessage,
+  toInput,
+  validate,
+  withAuth,
+  withChoice,
+  withIdentity,
+} from "./add-host.ts";
+import { messageOf } from "./hosts-store.ts";
+
+const CANCEL: AnswerSpec = { kind: "cancel" };
+
+type Changed = Extract<HostTestView, { kind: "hostKeyChanged" }>;
+type NewKey = Extract<PromptKind, { kind: "unknownHostKey" }>;
+
+/** What Verify identity shows: a first key to trust, or a changed one. */
+type Verify =
+  | { kind: "new"; prompt: NewKey; answer: (answer: AnswerSpec) => void }
+  | { kind: "changed"; view: Changed };
+
+interface Asking {
+  prompt: PromptKind;
+  answer: (answer: AnswerSpec) => void;
+}
+
+export interface AddHostDialogProps {
+  shell: AppShell;
+  /** Vault identities; empty while the vault is locked. */
+  identities: readonly IdentityView[];
+  /** A saved host to set up, as an imported one, instead of a new host. */
+  host?: HostView;
+  onClose: () => void;
+}
+
+export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialogProps) {
+  const [form, setForm] = useState<HostForm>(() =>
+    host ? formFrom(host, identities) : emptyForm(identities),
+  );
+  const [initial] = useState(form);
+  const [touched, setTouched] = useState<ReadonlySet<FormField>>(new Set());
+  const [submitted, setSubmitted] = useState(false);
+  const [step, setStep] = useState<Extract<Step, "connection" | "verify">>("connection");
+  const [verify, setVerify] = useState<Verify>();
+  const [failure, setFailure] = useState<Failure>();
+  const [busy, setBusy] = useState<string>();
+  const [asking, setAsking] = useState<Asking>();
+  const [advanced, setAdvanced] = useState(
+    () => form.jump !== "" || importedCommand(host) !== undefined,
+  );
+  const formId = useId();
+
+  // The dialog focuses [data-autofocus] as it opens; each view after that
+  // does the same as it shows, so Cancel takes a stray Enter on a changed key.
+  const content = useRef<HTMLDivElement>(null);
+  const showing = verify?.kind ?? step;
+  const lastShowing = useRef(showing);
+  useEffect(() => {
+    if (lastShowing.current === showing) return;
+    lastShowing.current = showing;
+    const main = content.current?.closest(".tm-dialog-main") ?? content.current;
+    main?.querySelector<HTMLElement>("[data-autofocus]")?.focus();
+  }, [showing]);
+
+  // Each try has a number; a try that is not the latest, or ends after the
+  // dialog closed, changes nothing. The open question is answered `cancel`
+  // when the dialog goes, so the backend stops signing in.
+  const attempt = useRef(0);
+  const open = useRef<(answer: AnswerSpec) => void>(undefined);
+  useEffect(
+    () => () => {
+      attempt.current += 1;
+      open.current?.(CANCEL);
+    },
+    [],
+  );
+
+  const errors = validate(form);
+  const shown = (field: FormField) => (submitted || touched.has(field) ? errors[field] : undefined);
+  const touch = (field: FormField) => () =>
+    setTouched((seen) => (seen.has(field) ? seen : new Set(seen).add(field)));
+  const set = (patch: Partial<HostForm>) => setForm((f) => ({ ...f, ...patch }));
+  const valid = (): boolean => {
+    setSubmitted(true);
+    return Object.keys(errors).length === 0;
+  };
+  const target = `${form.user.trim()}@${form.host.trim()}:${form.port.trim()}`;
+
+  const ask =
+    (mine: number): PromptHandler =>
+    (prompt, withdrawn) =>
+      new Promise<AnswerSpec>((resolve) => {
+        if (mine !== attempt.current) {
+          resolve(CANCEL);
+          return;
+        }
+        const respond = (answer: AnswerSpec) => {
+          if (open.current === respond) open.current = undefined;
+          setAsking((current) => (current?.answer === respond ? undefined : current));
+          resolve(answer);
+        };
+        open.current = respond;
+        withdrawn?.addEventListener("abort", () => respond(CANCEL), { once: true });
+        if (prompt.kind === "unknownHostKey") {
+          setBusy(undefined);
+          setVerify({ kind: "new", prompt, answer: respond });
+          setStep("verify");
+        } else {
+          setAsking({ prompt, answer: respond });
+        }
+      });
+
+  /** Saves `input`, then the limits Advanced set for it, and closes. */
+  const save = async (input: HostInput): Promise<void> => {
+    const id = await shell.hosts.saveHost(input);
+    const name = input.label;
+    const limits = limitsOf(form);
+    const client = shell.settings.client;
+    try {
+      if (id && limits && client) {
+        for (const key of ["timeout", "keepalive"] as const) {
+          const value = limits[key];
+          // oxlint-disable-next-line no-await-in-loop -- two writes, one after the other
+          if (value !== null) await client.override(id, LIMIT_SETTINGS[key], value);
+        }
+      }
+      shell.toast(savedMessage(name));
+    } catch (error) {
+      // The host is saved: saying so keeps Save host from adding it twice.
+      shell.toast(
+        `Saved ${name}, but its keepalive and timeout could not be set: ${messageOf(error)}`,
+      );
+    }
+    onClose();
+  };
+
+  /** {@link save}, or back on Connection saying why the save failed. */
+  const persist = async (input: HostInput): Promise<void> => {
+    setBusy(`Saving ${input.label}…`);
+    try {
+      await save(input);
+    } catch (error) {
+      setBusy(undefined);
+      setVerify(undefined);
+      setStep("connection");
+      setFailure({ kind: "other", title: "Could not save the host", message: messageOf(error) });
+    }
+  };
+
+  const connect = async (replace: KeyReplacementSpec | null = null): Promise<void> => {
+    if (busy !== undefined || !valid()) return;
+    const mine = ++attempt.current;
+    const input = toInput(form, host);
+    setFailure(undefined);
+    setBusy(`Connecting to ${target}…`);
+    try {
+      const result = await shell.hosts.test(input, limitsOf(form), replace, ask(mine));
+      if (mine !== attempt.current) return;
+      if (result.kind === "hostKeyChanged") {
+        setVerify({ kind: "changed", view: result });
+        setStep("verify");
+        return;
+      }
+      await persist(input);
+    } catch (error) {
+      if (mine !== attempt.current) return;
+      // Offline, a refused credential or a cancel: back on Connection with
+      // every entry kept (4.4-R5, 4.4-R6).
+      setVerify(undefined);
+      setStep("connection");
+      setFailure(failureOf(error));
+    } finally {
+      if (mine === attempt.current) {
+        setBusy(undefined);
+        setAsking(undefined);
+      }
+    }
+  };
+
+  const saveOnly = async (): Promise<void> => {
+    if (busy !== undefined || !valid()) return;
+    await persist(toInput(form, host));
+  };
+
+  const back = () => {
+    if (verify?.kind === "new") {
+      // The try ends as cancelled and comes back to Connection.
+      verify.answer(CANCEL);
+      return;
+    }
+    setVerify(undefined);
+    setStep("connection");
+  };
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    void connect();
+  };
+
+  let body: ReactNode;
+  let footer: ReactNode;
+  if (step === "verify" && verify?.kind === "new") {
+    body = <FirstKey prompt={verify.prompt} />;
+    footer = (
+      <>
+        <Button onClick={back}>Back</Button>
+        <Button
+          variant="primary"
+          data-autofocus
+          onClick={() => {
+            setBusy(`Signing in to ${target}…`);
+            setVerify(undefined);
+            verify.answer({ kind: "trustHostKey", remember: true });
+          }}
+        >
+          Trust and continue
+        </Button>
+      </>
+    );
+  } else if (step === "verify" && verify?.kind === "changed") {
+    const { view } = verify;
+    const reason = view.replaceable
+      ? undefined
+      : `The saved key is in ${fileOf(view.recorded)}, which Tauminus never edits`;
+    body = <ChangedKey view={view} />;
+    footer = (
+      <>
+        <Button onClick={back}>Back</Button>
+        <Button variant="primary" data-autofocus onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          variant="danger"
+          disabled={!view.replaceable || busy !== undefined}
+          {...(reason && { reason })}
+          busy={busy !== undefined}
+          onClick={() =>
+            void connect({ host: view.host, port: view.port, fingerprint: view.fingerprint })
+          }
+        >
+          Replace saved key and continue
+        </Button>
+      </>
+    );
+  } else if (step === "verify") {
+    // Trusted: signing in, with any question in the prompt dialog.
+    body = (
+      <output className="block text-sm text-muted">{busy ?? `Signing in to ${target}…`}</output>
+    );
+    footer = (
+      <Button disabled reason="Signing in" data-autofocus>
+        Back
+      </Button>
+    );
+  } else {
+    body = (
+      <ConnectionStep
+        form={form}
+        set={set}
+        setForm={setForm}
+        touch={touch}
+        shown={shown}
+        failure={failure}
+        identities={identities}
+        imported={importedCommand(host)}
+        advanced={advanced}
+        setAdvanced={setAdvanced}
+        busy={busy}
+        onRetry={(next) => {
+          setForm(next);
+          setFailure(undefined);
+        }}
+        formId={formId}
+        onSubmit={submit}
+      />
+    );
+    footer = (
+      <>
+        <Button disabled={busy !== undefined} onClick={onClose}>
+          Cancel
+        </Button>
+        <Button disabled={busy !== undefined} onClick={() => void saveOnly()}>
+          Save host
+        </Button>
+        <Button variant="primary" type="submit" form={formId} busy={busy !== undefined}>
+          {failure ? "Connect again" : "Connect & check environment"}
+        </Button>
+      </>
+    );
+  }
+
+  const dirty =
+    form.host !== initial.host || form.user !== initial.user || form.name !== initial.name;
+  return (
+    <Dialog
+      size="md"
+      title="Add host"
+      description="Connect over SSH, check the environment, then open it as a host."
+      dirty={dirty}
+      onClose={onClose}
+      footer={footer}
+    >
+      <div ref={content} className="relative">
+        {(step !== "connection" || failure) && (
+          <Steps now={step} failed={failure !== undefined && step === "connection"} />
+        )}
+        {body}
+        {/* Outside the form: the prompt has a form of its own. */}
+        {asking && <PromptDialog prompt={asking.prompt} onAnswer={asking.answer} />}
+      </div>
+    </Dialog>
+  );
+}
+
+/** `~/.ssh/known_hosts` from `~/.ssh/known_hosts:3`. */
+const fileOf = (recorded: string) => recorded.replace(/:\d+$/, "");
+
+function Steps({ now, failed }: { now: Step; failed: boolean }) {
+  const at = STEPS.indexOf(now);
+  return (
+    <ol
+      aria-label="Add host steps"
+      className="m-0 mb-3 flex list-none flex-wrap gap-3 border-b border-line p-0 pb-2"
+    >
+      {STEPS.map((step, i) => {
+        const done = i < at;
+        const current = i === at;
+        return (
+          <li
+            key={step}
+            aria-current={current ? "step" : undefined}
+            className={cx(
+              "inline-flex items-center gap-1 text-xs",
+              done && "text-muted",
+              current && (failed ? "font-semibold text-danger" : "font-semibold text-foreground"),
+              !done && !current && "text-faint",
+            )}
+          >
+            {done ? (
+              <Check className="size-3 text-ok" aria-hidden />
+            ) : current && failed ? (
+              <WarningCircle className="size-3" aria-hidden />
+            ) : (
+              <span
+                aria-hidden
+                className="inline-grid size-[15px] place-items-center rounded-full border border-current text-[9px]"
+              >
+                {i + 1}
+              </span>
+            )}
+            {STEP_LABEL[step]}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+function InfoList({ rows }: { rows: readonly (readonly [string, ReactNode])[] }) {
+  return (
+    <dl className="m-0 mb-3 grid">
+      {rows.map(([term, value]) => (
+        <div
+          key={term}
+          className="grid grid-cols-[150px_1fr] gap-3 border-b border-line py-1.5 text-sm"
+        >
+          <dt className="text-muted">{term}</dt>
+          <dd className="m-0 break-all">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function FirstKey({ prompt }: { prompt: NewKey }) {
+  const host = prompt.port === 22 ? prompt.host : `[${prompt.host}]:${prompt.port}`;
+  return (
+    <>
+      <p className="mb-3 text-sm">
+        First connection to <strong>{host}</strong>. Compare this fingerprint with the one the host
+        owner gave you.
+      </p>
+      {prompt.certificateExpected && (
+        <p
+          role="alert"
+          className="mb-3 rounded-md border border-danger-line bg-danger-bg px-3 py-2 text-sm text-danger"
+        >
+          A certificate authority is configured for this host, but the host did not present a
+          certificate it signed. Someone may be intercepting the connection. Go back unless you know
+          why.
+        </p>
+      )}
+      <InfoList
+        rows={[
+          ["Key type", prompt.algorithm],
+          [
+            "Fingerprint",
+            <code key="f" className="font-mono text-xs" data-testid="host-key-fingerprint">
+              {prompt.fingerprint}
+            </code>,
+          ],
+        ]}
+      />
+    </>
+  );
+}
+
+function ChangedKey({ view }: { view: Changed }) {
+  const name = view.port === 22 ? view.host : `[${view.host}]:${view.port}`;
+  return (
+    <div
+      role="alert"
+      className="mb-3 flex gap-2 rounded-md border border-danger-line bg-danger-bg px-3 py-2 text-sm"
+    >
+      <Warning className="mt-0.5 size-4 shrink-0 text-danger" aria-hidden />
+      <div className="min-w-0">
+        <strong>Host key changed for {name}</strong>
+        <p className="mt-1 mb-2">
+          The key differs from the one saved in known_hosts. This can mean the server was
+          reinstalled, or that someone is intercepting the connection. Ask the host owner before
+          accepting.
+        </p>
+        <InfoList
+          rows={[
+            [
+              "Saved key",
+              <code key="s" className="font-mono text-xs" data-testid="saved-host-key">
+                {view.savedAlgorithm} {view.savedFingerprint}
+              </code>,
+            ],
+            [
+              "Presented key",
+              <code key="p" className="font-mono text-xs" data-testid="presented-host-key">
+                {view.algorithm} {view.fingerprint}
+              </code>,
+            ],
+            [
+              "Saved in",
+              <span key="r" className="font-mono text-xs">
+                {view.recorded}
+              </span>,
+            ],
+          ]}
+        />
+        {!view.replaceable && (
+          <p className="m-0 text-xs text-muted">
+            Tauminus never edits {fileOf(view.recorded)}. If the new key is right, remove the old
+            one there, as <code className="font-mono">ssh-keygen -R {JSON.stringify(name)}</code>{" "}
+            does, then connect again.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+interface ConnectionStepProps {
+  form: HostForm;
+  set: (patch: Partial<HostForm>) => void;
+  setForm: (update: (form: HostForm) => HostForm) => void;
+  touch: (field: FormField) => () => void;
+  shown: (field: FormField) => string | undefined;
+  failure: Failure | undefined;
+  identities: readonly IdentityView[];
+  imported: string | undefined;
+  advanced: boolean;
+  setAdvanced: (open: boolean) => void;
+  busy: string | undefined;
+  onRetry: (next: HostForm) => void;
+  formId: string;
+  onSubmit: (event: FormEvent) => void;
+}
+
+function ConnectionStep({
+  form,
+  set,
+  setForm,
+  touch,
+  shown,
+  failure,
+  identities,
+  imported,
+  advanced,
+  setAdvanced,
+  busy,
+  onRetry,
+  formId,
+  onSubmit,
+}: ConnectionStepProps) {
+  const methodId = useId();
+  const identityId = useId();
+  const advancedId = useId();
+  const usable = identitiesFor(form.auth, identities);
+  const identityOptions: SelectOption[] = [
+    ...usable.map((i) => ({ value: i.id, label: i.name })),
+    // A locked vault lists nothing: an identity already chosen stays shown.
+    ...(form.identity !== "" &&
+    form.identity !== KEY_FILE &&
+    !usable.some((i) => i.id === form.identity)
+      ? [{ value: form.identity, label: `${form.identity} (vault locked)` }]
+      : []),
+    { value: KEY_FILE, label: "Key file on this computer" },
+  ];
+  const others = failure?.kind === "auth" ? otherIdentities(form, identities) : [];
+  return (
+    <form id={formId} noValidate onSubmit={onSubmit}>
+      {failure && (
+        <div
+          role="alert"
+          className="mb-3 flex gap-2 rounded-md border border-danger-line bg-danger-bg px-3 py-2 text-sm"
+        >
+          <Warning className="mt-0.5 size-4 shrink-0 text-danger" aria-hidden />
+          <div className="min-w-0">
+            <strong>{failure.title}</strong>
+            <p className="mt-1 mb-0 break-words">{failure.message}</p>
+            {failure.kind === "offline" && (
+              <p className="mt-1 mb-0 text-xs text-muted">
+                Your entries are kept. Check the address, VPN or timeout and connect again.
+              </p>
+            )}
+            {failure.kind === "auth" && (
+              <div className="mt-2 flex flex-wrap items-center gap-1">
+                <span className="text-xs text-muted">Try another identity:</span>
+                {others.map((identity) => (
+                  <Button
+                    key={identity.id}
+                    size="sm"
+                    onClick={() => onRetry(withIdentity(form, identity))}
+                  >
+                    {identity.name}
+                  </Button>
+                ))}
+                {form.auth !== "agent" && (
+                  <Button size="sm" onClick={() => onRetry({ ...form, auth: "agent" })}>
+                    SSH agent
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      {busy && <output className="mb-3 block text-xs text-muted">{busy}</output>}
+      <Field label="Quick connect" hint="user@host[:port] fills the form below">
+        {(control) => (
+          <TextInput
+            {...control}
+            data-autofocus
+            className="font-mono"
+            spellCheck={false}
+            autoComplete="off"
+            placeholder="vinh@build-01.internal:22"
+            value={form.quick}
+            onChange={(e) => {
+              const quick = e.target.value;
+              setForm((f) => applyQuick(f, quick));
+            }}
+          />
+        )}
+      </Field>
+      <Fieldset legend="Connection">
+        <div className="flex gap-3">
+          <Field className="min-w-0 flex-1" label="Host name or IP" error={shown("host")}>
+            {(control) => (
+              <TextInput
+                {...control}
+                spellCheck={false}
+                autoComplete="off"
+                value={form.host}
+                onBlur={touch("host")}
+                onChange={(e) => set({ host: e.target.value })}
+              />
+            )}
+          </Field>
+          <Field className="w-[88px] shrink-0" label="Port" error={shown("port")}>
+            {(control) => (
+              <TextInput
+                {...control}
+                inputMode="numeric"
+                value={form.port}
+                onBlur={touch("port")}
+                onChange={(e) => set({ port: e.target.value })}
+              />
+            )}
+          </Field>
+        </div>
+        <div className="mt-3 flex gap-3">
+          <Field className="min-w-0 flex-1" label="User name" error={shown("user")}>
+            {(control) => (
+              <TextInput
+                {...control}
+                spellCheck={false}
+                autoComplete="off"
+                value={form.user}
+                onBlur={touch("user")}
+                onChange={(e) => set({ user: e.target.value })}
+              />
+            )}
+          </Field>
+          <Field
+            className="min-w-0 flex-1"
+            label="Name"
+            hint="Shown in the sidebar"
+            error={shown("name")}
+          >
+            {(control) => (
+              <TextInput
+                {...control}
+                autoComplete="off"
+                value={form.name}
+                onBlur={touch("name")}
+                onChange={(e) => set({ name: e.target.value })}
+              />
+            )}
+          </Field>
+        </div>
+      </Fieldset>
+      <Fieldset legend="Authentication">
+        <div className="flex gap-3">
+          <div className="tm-field min-w-0 flex-1">
+            <span id={methodId} className="tm-field-label">
+              Method
+            </span>
+            <Select
+              aria-labelledby={methodId}
+              value={form.auth}
+              options={AUTH_METHODS.map(([value, label]) => ({ value, label }))}
+              onChange={(value) => {
+                const method = authMethod(value);
+                if (method) setForm((f) => withAuth(f, method, identities));
+              }}
+            />
+          </div>
+          {(form.auth === "key" || form.auth === "fido2") && (
+            <div className="tm-field min-w-0 flex-1">
+              <span id={identityId} className="tm-field-label">
+                Identity
+              </span>
+              <Select
+                aria-labelledby={identityId}
+                value={form.identity}
+                options={identityOptions}
+                placeholder="Choose an identity"
+                onChange={(value) => setForm((f) => withChoice(f, value))}
+              />
+              {shown("identity") && (
+                <p className="tm-field-error" role="alert">
+                  {shown("identity")}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+        {(form.auth === "key" || form.auth === "fido2") && form.identity === KEY_FILE && (
+          <Field className="mt-3" label="Key file" error={shown("keyFile")}>
+            {(control) => (
+              <TextInput
+                {...control}
+                className="font-mono"
+                spellCheck={false}
+                autoComplete="off"
+                value={form.keyFile}
+                onBlur={touch("keyFile")}
+                onChange={(e) => set({ keyFile: e.target.value })}
+              />
+            )}
+          </Field>
+        )}
+        {form.auth === "password" && (
+          <p className="mt-2 mb-0 text-xs text-muted">
+            Asked when you connect. Tauminus keeps no password in the host.
+          </p>
+        )}
+        {form.auth === "agent" && (
+          <p className="mt-2 mb-0 text-xs text-muted">
+            Uses keys loaded in the SSH agent on This computer.
+          </p>
+        )}
+      </Fieldset>
+      <button
+        type="button"
+        aria-expanded={advanced}
+        aria-controls={advancedId}
+        className="mt-3 inline-flex items-center gap-1 text-xs text-muted"
+        onClick={() => setAdvanced(!advanced)}
+      >
+        {advanced ? (
+          <ChevronDown className="size-3" aria-hidden />
+        ) : (
+          <ChevronRight className="size-3" aria-hidden />
+        )}
+        Advanced
+      </button>
+      {advanced && (
+        <div id={advancedId} className="mt-2 flex flex-col gap-3">
+          {imported === undefined ? (
+            <Field
+              label="Jump host / proxy"
+              hint="Hosts as ssh -J takes them, or a SOCKS5 or HTTP proxy with its port"
+              error={shown("jump")}
+            >
+              {(control) => (
+                <TextInput
+                  {...control}
+                  className="font-mono"
+                  spellCheck={false}
+                  autoComplete="off"
+                  placeholder="bastion or socks5://127.0.0.1:1080"
+                  value={form.jump}
+                  onBlur={touch("jump")}
+                  onChange={(e) => set({ jump: e.target.value })}
+                />
+              )}
+            </Field>
+          ) : (
+            <Field
+              label="Proxy command"
+              hint="Imported from ~/.ssh/config. Tauminus never adds or changes one."
+            >
+              {(control) => (
+                <TextInput {...control} className="font-mono" readOnly value={imported} />
+              )}
+            </Field>
+          )}
+          <div className="flex gap-3">
+            <Field
+              className="min-w-0 flex-1"
+              label="Keepalive (s)"
+              hint="Empty uses the Connections setting"
+              error={shown("keepalive")}
+            >
+              {(control) => (
+                <TextInput
+                  {...control}
+                  inputMode="numeric"
+                  value={form.keepalive}
+                  onBlur={touch("keepalive")}
+                  onChange={(e) => set({ keepalive: e.target.value })}
+                />
+              )}
+            </Field>
+            <Field
+              className="min-w-0 flex-1"
+              label="Connect timeout (s)"
+              hint="Empty uses the Connections setting"
+              error={shown("timeout")}
+            >
+              {(control) => (
+                <TextInput
+                  {...control}
+                  inputMode="numeric"
+                  value={form.timeout}
+                  onBlur={touch("timeout")}
+                  onChange={(e) => set({ timeout: e.target.value })}
+                />
+              )}
+            </Field>
+          </div>
+        </div>
+      )}
+    </form>
+  );
+}
+
+function Fieldset({ legend, children }: { legend: string; children: ReactNode }) {
+  return (
+    <fieldset className="m-0 mt-3 border-0 border-t border-line p-0 pt-2">
+      <legend className="pr-1 text-xs font-semibold text-muted">{legend}</legend>
+      {children}
+    </fieldset>
+  );
+}
