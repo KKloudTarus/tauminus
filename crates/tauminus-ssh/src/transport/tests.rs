@@ -350,3 +350,34 @@ async fn proxy_command_with_an_unknown_token_is_rejected_before_spawning() {
         "{error:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn later_addresses_share_one_deadline() {
+    use std::net::SocketAddr;
+    let host = HostName::parse("target.example").unwrap();
+    let addresses: Vec<_> = (1..=5)
+        .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+        .collect();
+    let timeout = Duration::from_secs(5);
+    for reachable in [true, false] {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut attempts = 0;
+        let result =
+            connect_addresses(&host, 22, timeout, deadline, addresses.clone(), |address| {
+                attempts += 1;
+                async move {
+                    if reachable && address.port() == 5 {
+                        Ok(())
+                    } else if reachable && address.port() != 1 {
+                        Err(io::ErrorKind::ConnectionRefused.into())
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+            })
+            .await;
+        assert_eq!(result.is_ok(), reachable);
+        assert_eq!(attempts, 5);
+        assert!(tokio::time::Instant::now() <= deadline);
+    }
+}

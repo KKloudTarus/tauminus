@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tauminus_app::ports::ConnectError;
-use tauminus_domain::{Endpoint, HostName, MAX_ADDRESSES, Route, expand_proxy_command};
+use tauminus_domain::{Endpoint, HostName, Route, expand_proxy_command};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -83,32 +83,46 @@ async fn within<T>(
         })?
 }
 
-/// Resolves `host` and tries each of the first [`MAX_ADDRESSES`] addresses in
-/// order until one connects. Each attempt has the whole `timeout`, so the
-/// automatic dial's budget (`LinkTuning::dial_budget`) counts them.
+/// DNS and all address attempts share one deadline. Redistribute unused time
+/// after each quick refusal so later candidates always get a turn.
 async fn tcp(host: &HostName, port: u16, timeout: Duration) -> Result<TcpStream, ConnectError> {
-    let addresses: Vec<_> = within(timeout, host, port, async {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let addresses = within(timeout, host, port, async {
         tokio::net::lookup_host((host.as_str(), port))
             .await
+            .map(Iterator::collect::<Vec<_>>)
             .map_err(|_| ConnectError::Resolve {
                 host: host.to_string(),
             })
     })
-    .await?
-    .collect();
+    .await?;
+    let stream =
+        connect_addresses(host, port, timeout, deadline, addresses, TcpStream::connect).await?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+async fn connect_addresses<T, F: Future<Output = io::Result<T>>>(
+    host: &HostName,
+    port: u16,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+    addresses: Vec<std::net::SocketAddr>,
+    mut dial: impl FnMut(std::net::SocketAddr) -> F,
+) -> Result<T, ConnectError> {
     if addresses.is_empty() {
         return Err(ConnectError::Resolve {
             host: host.to_string(),
         });
     }
     let mut last = None;
-    for address in addresses.into_iter().take(MAX_ADDRESSES) {
-        match tokio::time::timeout(timeout, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => {
-                // Keystrokes are tiny packets; Nagle would delay each one.
-                stream.set_nodelay(true)?;
-                return Ok(stream);
-            }
+    let mut addresses = addresses.into_iter();
+    while let Some(address) = addresses.next() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let count = u32::try_from(addresses.len() + 1).unwrap_or(u32::MAX);
+        let attempt = tokio::time::Instant::now() + remaining / count;
+        match tokio::time::timeout_at(attempt.min(deadline), dial(address)).await {
+            Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(e)) => {
                 debug!(%address, error = %e, "connect failed");
                 last = Some(if e.kind() == io::ErrorKind::ConnectionRefused {
