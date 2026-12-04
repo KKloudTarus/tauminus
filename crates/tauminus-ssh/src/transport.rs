@@ -83,8 +83,8 @@ async fn within<T>(
         })?
 }
 
-/// DNS and all address attempts share one deadline. Redistribute unused time
-/// after each quick refusal so later candidates always get a turn.
+/// DNS and all concurrent address attempts share one deadline. Refusals
+/// immediately advance fallback, while slow attempts remain eligible.
 async fn tcp(host: &HostName, port: u16, timeout: Duration) -> Result<TcpStream, ConnectError> {
     let deadline = tokio::time::Instant::now() + timeout;
     let addresses = within(timeout, host, port, async {
@@ -110,42 +110,64 @@ async fn connect_addresses<T, F: Future<Output = io::Result<T>>>(
     addresses: Vec<std::net::SocketAddr>,
     mut dial: impl FnMut(std::net::SocketAddr) -> F,
 ) -> Result<T, ConnectError> {
-    if addresses.is_empty() {
-        return Err(ConnectError::Resolve {
-            host: host.to_string(),
-        });
-    }
-    let mut last = None;
+    // Preserve resolver order, allocating at most one dial per distinct address.
+    let mut seen = std::collections::HashSet::new();
+    let unresolved = || ConnectError::Resolve {
+        host: host.to_string(),
+    };
+    let expired = || ConnectError::Timeout {
+        host: host.to_string(),
+        port,
+        seconds: timeout.as_secs(),
+    };
+    let mut addresses = addresses;
+    addresses.retain(|address| seen.insert(*address));
     let mut addresses = addresses.into_iter();
-    while let Some(address) = addresses.next() {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let count = u32::try_from(addresses.len() + 1).unwrap_or(u32::MAX);
-        let attempt = tokio::time::Instant::now() + remaining / count;
-        match tokio::time::timeout_at(attempt.min(deadline), dial(address)).await {
-            Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(e)) => {
-                debug!(%address, error = %e, "connect failed");
-                last = Some(if e.kind() == io::ErrorKind::ConnectionRefused {
-                    ConnectError::Refused {
-                        host: host.to_string(),
-                        port,
+    let first = addresses.next().ok_or_else(unresolved)?;
+    let mut pending = vec![(first, Box::pin(dial(first)))];
+    let mut last = None;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(expired());
+        }
+        // Reserve time for later addresses while letting earlier attempts run.
+        // The vector owns all futures; returning or cancellation drops every loser.
+        let count = u32::try_from(addresses.len().saturating_add(1)).unwrap_or(u32::MAX);
+        let delay = (deadline - now) / count;
+        let stagger = now + delay.min(Duration::from_millis(250));
+        let can_stagger = addresses.len() != 0;
+        let completed = std::future::poll_fn(|cx| {
+            for (index, (_, future)) in pending.iter_mut().enumerate() {
+                if let Poll::Ready(result) = future.as_mut().poll(cx) {
+                    return Poll::Ready((index, result));
+                }
+            }
+            Poll::Pending
+        });
+        tokio::select! {
+            biased;
+            (index, result) = completed => {
+                let (address, _) = pending.remove(index);
+                match result {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => {
+                        debug!(%address, error = %e, "connect failed");
+                        last = Some(if e.kind() == io::ErrorKind::ConnectionRefused {
+                            ConnectError::Refused { host: host.to_string(), port }
+                        } else { ConnectError::Io(e) });
                     }
-                } else {
-                    ConnectError::Io(e)
-                });
+                }
             }
-            Err(_) => {
-                last = Some(ConnectError::Timeout {
-                    host: host.to_string(),
-                    port,
-                    seconds: timeout.as_secs(),
-                });
-            }
+            () = tokio::time::sleep_until(deadline) => return Err(expired()),
+            () = tokio::time::sleep_until(stagger), if can_stagger => {}
+        }
+        if let Some(address) = addresses.next() {
+            pending.push((address, Box::pin(dial(address))));
+        } else if pending.is_empty() {
+            return Err(last.unwrap_or_else(unresolved));
         }
     }
-    Err(last.unwrap_or(ConnectError::Resolve {
-        host: host.to_string(),
-    }))
 }
 
 /// A `ProxyCommand` child whose stdout and stdin carry the connection. The
