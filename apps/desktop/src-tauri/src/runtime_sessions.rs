@@ -20,7 +20,9 @@ use tauminus_app::{
     TmuxSessions, TopologyEvent, TopologySink,
 };
 use tauminus_domain::workspace::MAX_WITNESS;
-use tauminus_domain::{HostId, HostRef, PaneId, RuntimeInstance, SessionKey, SessionName};
+use tauminus_domain::{
+    HostId, HostRef, PaneId, RuntimeInstance, SessionKey, SessionName, WindowId,
+};
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -71,6 +73,7 @@ impl From<TmuxError> for CommandError {
             | TmuxError::Split
             | TmuxError::NotStarted => ErrorCode::Unsupported,
             TmuxError::Refused(_) => ErrorCode::ProtocolError,
+            TmuxError::WindowGone => ErrorCode::WindowGone,
             TmuxError::Ended | TmuxError::NoSuchPane | TmuxError::AttachUnavailable(_) => {
                 ErrorCode::NotFound
             }
@@ -621,6 +624,22 @@ pub(crate) async fn runtime_windows(
         matched: u32::try_from(page.matched).unwrap_or(u32::MAX),
         windows: page.items.into_iter().map(Into::into).collect(),
     })
+}
+
+/// Finds a window a list offered on the host now and tracks it, so showing it
+/// works however many pages came after. A window that closed since answers
+/// `window_gone`.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn runtime_window_resolve(
+    tmux: State<'_, Arc<TmuxSessions>>,
+    control: u32,
+    window: u32,
+) -> Result<TabWindowView, CommandError> {
+    let shown = tmux
+        .resolve_window(control_id(control), WindowId(window))
+        .await?;
+    Ok(shown.into())
 }
 
 /// A new window in the attached session; it comes back as a topology event.

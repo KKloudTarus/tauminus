@@ -136,6 +136,9 @@ pub enum TmuxError {
     NotStarted,
     #[error("no such tmux pane")]
     NoSuchPane,
+    /// The window a list offered is closed on the host now.
+    #[error("that tmux window no longer exists")]
+    WindowGone,
     #[error("{0}")]
     AttachUnavailable(String),
     /// A create made the session, and a later step failed: the probe, the
@@ -515,10 +518,19 @@ impl TmuxSessions {
         sink: impl OutputSink,
     ) -> Result<SessionId, TmuxError> {
         let control = self.control(id)?;
-        let shared = lock(&control.panes)
-            .get(&pane)
-            .cloned()
-            .ok_or(TmuxError::NoSuchPane)?;
+        let tracked = lock(&control.panes).get(&pane).cloned();
+        // A pane the list offered may have been dropped to make room for
+        // others: it is looked up and tracked again, so what was offered can
+        // be shown. A window that closed since is gone.
+        let shared = if let Some(shared) = tracked {
+            shared
+        } else {
+            self.track_pane(&control, pane).await?;
+            lock(&control.panes)
+                .get(&pane)
+                .cloned()
+                .ok_or(TmuxError::NoSuchPane)?
+        };
         // A pane another session still shows is free once that closes, a
         // moment after: wait for it, before taking a slot, so the wait holds
         // none.
@@ -670,6 +682,65 @@ impl TmuxSessions {
             matched: matching.len(),
             items,
         })
+    }
+
+    /// Finds `window` on the host now and tracks it, so it can be shown,
+    /// whatever was dropped since a list offered it: the oldest tracked extra
+    /// that is not shown makes room. The answer is the window as it is, with
+    /// the pane it shows. O(1) commands.
+    ///
+    /// # Errors
+    /// [`TmuxError::WindowGone`] when the window is closed, [`TmuxError::Split`]
+    /// when it holds several panes, [`TmuxError::Ended`] when the client is gone.
+    pub async fn resolve_window(
+        &self,
+        id: ControlId,
+        window: WindowId,
+    ) -> Result<TabWindow, TmuxError> {
+        let control = self.control(id)?;
+        let found = control
+            .ask(TmuxCommand::ListWindow { window })
+            .await?
+            .iter()
+            .filter_map(|line| WindowInfo::parse(line))
+            .find(|w| w.window == window)
+            .ok_or(TmuxError::WindowGone)?;
+        if found.panes != 1 {
+            return Err(TmuxError::Split);
+        }
+        let shown = TabWindow {
+            window: found.window,
+            pane: found.pane,
+            name: found.name,
+        };
+        if !control.track_extra(&shown) {
+            return Err(TmuxError::NoSuchPane);
+        }
+        Ok(shown)
+    }
+
+    /// Tracks the window that holds `pane`, found in tmux's list now.
+    async fn track_pane(&self, control: &Control, pane: PaneId) -> Result<(), TmuxError> {
+        let found = control
+            .ask(TmuxCommand::ListWindows)
+            .await?
+            .iter()
+            .filter_map(|line| WindowInfo::parse(line))
+            .find(|w| w.pane == pane)
+            .ok_or(TmuxError::WindowGone)?;
+        if found.panes != 1 {
+            return Err(TmuxError::Split);
+        }
+        let shown = TabWindow {
+            window: found.window,
+            pane: found.pane,
+            name: found.name,
+        };
+        if control.track_extra(&shown) {
+            Ok(())
+        } else {
+            Err(TmuxError::NoSuchPane)
+        }
     }
 
     /// Closes a local control connection whose result never reached its view.

@@ -514,6 +514,12 @@ export interface RuntimeClient {
    * the page can be shown.
    */
   windowsPage(control: number, query: string, offset: number, limit: number): Promise<WindowPage>;
+  /**
+   * Finds a window a page offered on the host now and tracks it, so showing
+   * it works however many pages were read since. Rejects with `window_gone`
+   * when it closed meanwhile.
+   */
+  resolveWindow(control: number, window: number): Promise<TabWindowView>;
 }
 
 export const tauriRuntime: RuntimeClient = {
@@ -521,4 +527,5 @@ export const tauriRuntime: RuntimeClient = {
   detach: (control) => done(commands.runtimeDetach(control)),
   windowsPage: (control, query, offset, limit) =>
     unwrap(commands.runtimeWindows(control, query, offset, limit)),
+  resolveWindow: (control, window) => unwrap(commands.runtimeWindowResolve(control, window)),
 };

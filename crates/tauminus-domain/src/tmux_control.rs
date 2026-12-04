@@ -445,6 +445,10 @@ pub enum Command {
     Version,
     /// Each window: `@W %P PANES NAME`.
     ListWindows,
+    /// Only `window`, in the same form: empty when it is gone.
+    ListWindow {
+        window: WindowId,
+    },
     /// The pane's screen and up to `history` lines above it, with colours.
     Capture {
         pane: PaneId,
@@ -500,6 +504,9 @@ impl Command {
                 "list-windows -F '#{window_id} #{pane_id} #{window_panes} #{window_name}'\n"
                     .to_owned(),
             ],
+            Self::ListWindow { window } => vec![format!(
+                "list-windows -f '#{{==:#{{window_id}},{window}}}' -F '#{{window_id}} #{{pane_id}} #{{window_panes}} #{{window_name}}'\n"
+            )],
             // Rows as they are, not joined: the screen is drawn again row
             // by row, and the cursor lands where it was.
             Self::Capture { pane, history } => {

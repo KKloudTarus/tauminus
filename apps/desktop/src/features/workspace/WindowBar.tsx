@@ -111,6 +111,31 @@ function WindowList({
       .finally(() => setLoading(false));
   };
 
+  // Shows a window of the list. The host finds it again first, so what the
+  // list offered works however many pages were read since; one that closed
+  // meanwhile leaves the list, and the page is read again.
+  const choose = (w: { window: number; pane: number; name: string }) => {
+    shell.runtimeTabs
+      .showWindow(tabId, w)
+      .then((result) => {
+        if (result === "shown") {
+          onClose();
+          shell.focusActivePane();
+        } else if (result === "gone") {
+          setFound((before) => ({
+            ...before,
+            windows: before.windows.filter((x) => x.window !== w.window),
+          }));
+          ask(query, 0, true);
+        } else {
+          setProblem("This session is not attached.");
+        }
+      })
+      .catch((error: unknown) =>
+        setProblem(error instanceof Error ? error.message : String(error)),
+      );
+  };
+
   // A search starts over from its first page, after a short pause in typing.
   useEffect(() => {
     const timer = setTimeout(() => ask(query, 0, true), query === "" ? 0 : 150);
@@ -153,11 +178,7 @@ function WindowList({
               type="button"
               data-window={w.window}
               className="w-full rounded px-2 py-0.5 text-left text-muted outline-none hover:bg-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-focus-border"
-              onClick={() => {
-                shell.runtimeTabs.showWindow(tabId, w);
-                onClose();
-                shell.focusActivePane();
-              }}
+              onClick={() => choose(w)}
             >
               <span className="font-mono">{w.window}</span> {w.name}
             </button>

@@ -141,7 +141,19 @@ impl FakeTmux {
             return (vec![state.version.clone()], true, String::new());
         }
         if line.starts_with("list-windows") {
-            return (state.windows.clone(), true, String::new());
+            // `-f '#{==:#{window_id},@N}'` lists that window only.
+            let only = line
+                .split("#{window_id},@")
+                .nth(1)
+                .and_then(|r| r.split('}').next())
+                .map(|n| format!("@{n} "));
+            let listed = state
+                .windows
+                .iter()
+                .filter(|w| only.as_ref().is_none_or(|prefix| w.starts_with(prefix)))
+                .cloned()
+                .collect();
+            return (listed, true, String::new());
         }
         if line.starts_with("capture-pane") {
             let screen = state.screens.get(&pane(line)).cloned().unwrap_or_default();
@@ -641,6 +653,134 @@ async fn a_window_added_at_the_limit_and_one_closed_or_renamed_past_it_are_follo
         totals(&world).last() == Some(&MAX_WINDOWS)
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_window_the_list_offered_is_found_and_tracked_again_whatever_came_after() {
+    for count in [400, 1000] {
+        let lines = many_windows(count);
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let world = world("3.4", &refs);
+        let opened = world.open().await.unwrap();
+        let bound = MAX_WINDOWS + EXTRA_TRACKED;
+        // Page through everything, keeping what each page offered, as the
+        // list the view accumulates does.
+        let mut offered: Vec<TabWindow> = Vec::new();
+        let mut offset = 0;
+        while offset < count {
+            let page = world
+                .tmuxes
+                .windows_page(opened.control, "", offset, MAX_PAGE)
+                .await
+                .unwrap();
+            offered.extend(page.items);
+            offset += MAX_PAGE;
+        }
+        assert_eq!(offered.len(), count);
+        // Select earlier results after later pages evicted them: the first
+        // page, the 257th, the 300th, and the 257th again. Each opens.
+        for number in [5, 257, 300, 257, 399] {
+            let target = offered
+                .iter()
+                .find(|w| w.window == WindowId(number))
+                .unwrap()
+                .clone();
+            let resolved = world
+                .tmuxes
+                .resolve_window(opened.control, target.window)
+                .await;
+            assert_eq!(
+                resolved.expect("resolves").pane,
+                target.pane,
+                "{count} {number}"
+            );
+            let session = world
+                .tmuxes
+                .attach_pane(
+                    opened.control,
+                    target.pane,
+                    TerminalSize::default(),
+                    Sink::default(),
+                )
+                .await;
+            assert!(session.is_ok(), "{count} window {number}: {session:?}");
+            world.sessions.close(session.unwrap()).unwrap();
+            let controls = lock(&world.tmuxes.controls);
+            let control = &controls[&opened.control];
+            assert!(lock(&control.windows).len() <= bound);
+            assert!(lock(&control.panes).len() <= bound);
+            assert!(lock(&control.extras).len() <= EXTRA_TRACKED);
+        }
+        // The pane id alone also finds its window again: the backstop when a
+        // pane was dropped and the view shows it without asking first.
+        let late = offered
+            .iter()
+            .find(|w| w.window == WindowId(260))
+            .unwrap()
+            .clone();
+        for w in 261..=(261 + u32::try_from(EXTRA_TRACKED).unwrap() + 4) {
+            let more = offered.iter().find(|x| x.window == WindowId(w)).unwrap();
+            world
+                .tmuxes
+                .resolve_window(opened.control, more.window)
+                .await
+                .unwrap();
+        }
+        let session = world
+            .tmuxes
+            .attach_pane(
+                opened.control,
+                late.pane,
+                TerminalSize::default(),
+                Sink::default(),
+            )
+            .await;
+        assert!(session.is_ok(), "{count}: {session:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_window_closed_between_the_list_and_the_selection_is_gone() {
+    let lines = many_windows(400);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    let opened = world.open().await.unwrap();
+    let page = world
+        .tmuxes
+        .windows_page(opened.control, "w300", 0, 10)
+        .await
+        .unwrap();
+    let target = page
+        .items
+        .iter()
+        .find(|w| w.window == WindowId(300))
+        .unwrap()
+        .clone();
+    // It closes on the host after the page was read.
+    world
+        .tmux
+        .state()
+        .windows
+        .retain(|w| !w.starts_with("@300 "));
+    world.tmux.emit(b"%window-close @300\n").await;
+    let resolved = world
+        .tmuxes
+        .resolve_window(opened.control, target.window)
+        .await;
+    assert!(
+        matches!(resolved, Err(TmuxError::WindowGone)),
+        "{resolved:?}"
+    );
+    let shown = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            target.pane,
+            TerminalSize::default(),
+            Sink::default(),
+        )
+        .await;
+    assert!(matches!(shown, Err(TmuxError::WindowGone)), "{shown:?}");
 }
 
 #[tokio::test]

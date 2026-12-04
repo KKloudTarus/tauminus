@@ -18,6 +18,7 @@
 //      hold a window that is gone, and a window that is shown again draws what
 //      it showed before (the backend reads it back from tmux).
 
+import { SessionCommandError } from "@/ipc/index.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { visibleText } from "@/features/terminal/visible-text.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
@@ -698,23 +699,41 @@ export class RuntimeTabs {
   /**
    * Shows a window the bar does not list, one a page offered. The tab keeps
    * at most 256 windows: the bar's last one that is not shown makes room, and
-   * the window is then shown like any other. O(w).
+   * the window is then shown like any other. The host is asked first, and
+   * tracks the window again if later pages dropped it: what a list offered is
+   * shown, or the answer is `gone` and nothing changes. `unavailable` when the
+   * tab has no client now. O(w).
    */
-  showWindow(tabId: string, view: TabWindowView): void {
+  async showWindow(
+    tabId: string,
+    offered: TabWindowView,
+  ): Promise<"shown" | "gone" | "unavailable"> {
     const record = this.#recordOfTab(tabId);
-    if (!record) return;
+    const client = this.#host.client;
+    if (!record || record.control === undefined || !client) return "unavailable";
+    const control = record.control;
+    let view: TabWindowView;
+    try {
+      view = await client.resolveWindow(control, offered.window);
+    } catch (error) {
+      if (error instanceof SessionCommandError && error.code === "window_gone") return "gone";
+      throw error;
+    }
+    // The client may have ended or been replaced while the host answered.
+    if (record.control !== control || !this.#owns(record)) return "unavailable";
     if (!record.windows.some((w) => w.window === view.window)) {
       if (record.windows.length >= MAX_WINDOWS) {
         const at = record.windows.findLastIndex(
           (w) => w.window !== record.active && !record.shown.has(w.window),
         );
-        if (at < 0) return;
+        if (at < 0) return "unavailable";
         record.windows.splice(at, 1);
       }
       record.windows.push(cleaned(view));
       this.#publish();
     }
     this.switchWindow(tabId, view.window);
+    return "shown";
   }
 
   /** The record whose panes are in tab `tabId`. O(K * P). */

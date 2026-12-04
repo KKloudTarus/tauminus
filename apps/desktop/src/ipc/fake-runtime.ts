@@ -54,6 +54,8 @@ interface Client {
   topology: ((event: TopologyView) => void) | undefined;
   /** Panes shown now. */
   shown: Set<number>;
+  /** Windows past the first 256 that a page or a lookup made trackable, oldest first. */
+  extras: number[];
   /** Attaches of a pane another session still shows, waiting for it to go. */
   waiting: Map<number, Set<() => void>>;
   alive: boolean;
@@ -135,6 +137,23 @@ const keyOf = (hostId: string, instance: string, id: string) =>
 const MAX_WINDOWS = 256;
 /** Most windows one page holds. */
 const MAX_PAGE = 100;
+/** Most windows past the first 256 a client tracks at once. */
+const EXTRA_TRACKED = 128;
+
+/**
+ * As the backend: a window past the first 256 is tracked once a page offered
+ * it or a lookup found it, the oldest that is not shown making room. A pane
+ * that is not tracked cannot be shown.
+ */
+function trackExtra(client: Client, index: number) {
+  if (index < MAX_WINDOWS || client.extras.includes(index)) return;
+  client.extras.push(index);
+  while (client.extras.length > EXTRA_TRACKED) {
+    const at = client.extras.findIndex((n) => !client.shown.has(n));
+    if (at < 0) break;
+    client.extras.splice(at, 1);
+  }
+}
 
 /** The windows the bar lists: the first 256, as the backend's attach gives them. */
 function windowViews(session: FakeSession): TabWindowView[] {
@@ -308,6 +327,9 @@ async function showWindow(
 ): Promise<TerminalSession> {
   const client = controls.get(clientId);
   if (!client || !client.alive) throw fail("not_found", "the tmux session ended");
+  if (window >= MAX_WINDOWS && !client.extras.includes(window)) {
+    throw fail("not_found", "no such tmux pane");
+  }
   await paneFree(client, window);
   if (!client.alive) throw fail("not_found", "the tmux session ended");
   const state = host(hostId);
@@ -509,6 +531,7 @@ export const fakeRuntime = {
       session: session.id,
       topology: events.runtime ? (event) => events.runtime?.topology(event) : undefined,
       shown: new Set(),
+      extras: [],
       waiting: new Map(),
       alive: true,
     };
@@ -546,6 +569,16 @@ export const fakeRuntimeClient: RuntimeClient = {
       client.topology?.({ kind: "window", window: index, pane: index + 1, name: "new" });
     }
   },
+  async resolveWindow(control, window) {
+    const client = controls.get(control);
+    if (!client?.alive) throw fail("not_found", "the tmux session ended");
+    log.push(`resolve ${control} ${window}`);
+    const session = host(client.host).sessions.find((s) => s.id === client.session);
+    const found = session?.windows.find((w) => w.index === window);
+    if (!found) throw fail("window_gone", "that tmux window no longer exists");
+    trackExtra(client, found.index);
+    return { window: found.index, pane: found.index + 1, name: found.name };
+  },
   async windowsPage(control, query, offset, limit) {
     const client = controls.get(control);
     if (!client?.alive) throw fail("not_found", "the tmux session ended");
@@ -556,13 +589,14 @@ export const fakeRuntimeClient: RuntimeClient = {
     const matching = all.filter(
       (w) => needle === "" || w.name.toLowerCase().includes(needle) || String(w.index) === needle,
     );
+    const page = matching
+      .slice(offset, offset + Math.min(limit, MAX_PAGE))
+      .filter((w) => w.panes === 1);
+    for (const w of page) trackExtra(client, w.index);
     return {
       total: all.length,
       matched: matching.length,
-      windows: matching
-        .slice(offset, offset + Math.min(limit, MAX_PAGE))
-        .filter((w) => w.panes === 1)
-        .map((w) => ({ window: w.index, pane: w.index + 1, name: w.name })),
+      windows: page.map((w) => ({ window: w.index, pane: w.index + 1, name: w.name })),
     };
   },
   async detach(control) {

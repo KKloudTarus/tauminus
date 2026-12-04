@@ -499,6 +499,36 @@ async function attachedWith(count: number) {
   return { app, host, tabId, bar, control };
 }
 
+/** Opens the overflow list and reads every page of it, as a person scrolling does. */
+async function loadEverything(count: number) {
+  document.querySelector<HTMLButtonElement>("[data-testid=window-overflow]")!.click();
+  await waitFor(() => expect(document.querySelector("[data-testid=window-list]")).not.toBeNull());
+  for (;;) {
+    // oxlint-disable-next-line no-await-in-loop -- one page at a time
+    await waitFor(() =>
+      expect(document.querySelectorAll("[data-testid=window-list] li").length).toBeGreaterThan(0),
+    );
+    const more = [
+      ...document.querySelectorAll<HTMLButtonElement>("[data-testid=window-list] button"),
+    ].find((b) => b.textContent === "Show more");
+    if (!more) break;
+    const before = document.querySelectorAll("[data-testid=window-list] li").length;
+    more.click();
+    // oxlint-disable-next-line no-await-in-loop -- one page at a time
+    await waitFor(() =>
+      expect(document.querySelectorAll("[data-testid=window-list] li").length).toBeGreaterThan(
+        before,
+      ),
+    );
+  }
+  expect(document.querySelectorAll("[data-testid=window-list] li").length).toBe(count);
+}
+
+const row = (window: number) =>
+  document.querySelector<HTMLButtonElement>(
+    `[data-testid=window-list] button[data-window='${window}']`,
+  );
+
 describe("a session with more windows than the bar lists", () => {
   it.each([257, 1000])(
     "lists 256 of %i windows, counts the rest and shows any of them",
@@ -521,7 +551,7 @@ describe("a session with more windows than the bar lists", () => {
       expect(page?.total).toBe(count);
       const view = page!.windows.find((w) => w.window === target)!;
       expect(view).toBeDefined();
-      app.runtimeTabs.showWindow(tabId, view);
+      await app.runtimeTabs.showWindow(tabId, view);
       await waitFor(() => expect(bar()?.active).toBe(target));
       const focused = app.workspace.terminal(app.workspace.activeTab!.focused)!;
       await waitFor(() => expect(screen(focused)).toContain(`window ${target}`));
@@ -530,6 +560,49 @@ describe("a session with more windows than the bar lists", () => {
       expect(bar()!.windows.length + bar()!.more).toBe(count);
     },
   );
+
+  it.each([400, 1000])(
+    "shows a window of a list read to its end in a %i-window session, however many pages followed it",
+    async (count) => {
+      const { app, bar } = await attachedWith(count);
+      // Every page was read, so the pages after the 257th dropped it from
+      // what the backend tracks. What the list offers still opens.
+      for (const target of [257, 300, 257]) {
+        // oxlint-disable-next-line no-await-in-loop -- one list at a time
+        await loadEverything(count);
+        row(target)!.click();
+        // oxlint-disable-next-line no-await-in-loop -- one list at a time
+        await waitFor(() => expect(bar()?.active).toBe(target));
+        // The pane opened and draws the window: it did not fail to attach.
+        // oxlint-disable-next-line no-await-in-loop -- one list at a time
+        await waitFor(() =>
+          expect(screen(app.workspace.terminal(app.workspace.activeTab!.focused)!)).toContain(
+            `window ${target}`,
+          ),
+        );
+        // oxlint-disable-next-line no-await-in-loop -- one list at a time
+        await waitFor(() => expect(document.querySelector("[data-testid=window-list]")).toBeNull());
+      }
+      expect(bar()!.windows.length).toBeLessThanOrEqual(256);
+    },
+    120_000,
+  );
+
+  it("drops a row whose window closed after the list was read, and rereads the page", async () => {
+    const { bar, control } = await attachedWith(400);
+    await loadEverything(400);
+    const active = bar()?.active;
+    fakeRuntimeControls.remoteClose(control, 300);
+    row(300)!.click();
+    await waitFor(() => expect(row(300)).toBeNull());
+    // The page was read again: 399 windows, and the displayed window is as it was.
+    await waitFor(() => expect(document.body.textContent).toContain("399 windows"));
+    expect(bar()?.active).toBe(active);
+    // The list is still there, from its first page, and another row works.
+    await waitFor(() => expect(row(10)).not.toBeNull());
+    row(10)!.click();
+    await waitFor(() => expect(bar()?.active).toBe(10));
+  });
 
   it("selects a window from the list the person searches", async () => {
     const { app, tabId, bar } = await attachedWith(1000);
@@ -576,7 +649,8 @@ describe("a session with more windows than the bar lists", () => {
       // oxlint-disable-next-line no-await-in-loop -- one window at a time
       const page = await app.runtimeTabs.windowsPage(tabId, `w${n}`, 0, 5);
       const view = page!.windows.find((w) => w.window === n)!;
-      app.runtimeTabs.showWindow(tabId, view);
+      // oxlint-disable-next-line no-await-in-loop -- one window at a time
+      await app.runtimeTabs.showWindow(tabId, view);
       expect(bar()!.windows.length).toBeLessThanOrEqual(256);
     }
     expect(bar()!.windows.length + bar()!.more).toBe(1000);

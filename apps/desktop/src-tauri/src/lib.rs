@@ -85,6 +85,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         runtime_sessions::runtime_pane_attach,
         runtime_sessions::runtime_window_new,
         runtime_sessions::runtime_windows,
+        runtime_sessions::runtime_window_resolve,
         runtime_sessions::runtime_detach,
         runtime_sessions::runtime_rename::<tauri::Wry>,
         runtime_sessions::runtime_end::<tauri::Wry>,

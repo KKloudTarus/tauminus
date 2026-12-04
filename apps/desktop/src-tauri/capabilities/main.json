@@ -22,6 +22,7 @@
     "allow-runtime-pane-attach",
     "allow-runtime-window-new",
     "allow-runtime-windows",
+    "allow-runtime-window-resolve",
     "allow-runtime-detach",
     "allow-runtime-rename",
     "allow-runtime-end",

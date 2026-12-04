@@ -85,6 +85,8 @@ impl TryFrom<GridSize> for TerminalSize {
 pub(crate) enum ErrorCode {
     InvalidArgument,
     NotFound,
+    /// A tmux window a list offered is closed on the host now.
+    WindowGone,
     LimitReached,
     LaunchFailed,
     /// Could not reach the host: DNS, refused, timeout, proxy, or network.

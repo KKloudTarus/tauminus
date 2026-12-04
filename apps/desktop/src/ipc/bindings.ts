@@ -81,6 +81,12 @@ export const commands = {
 	 */
 	runtimeWindows: (control: number, query: string, offset: number, limit: number) => typedError<WindowPageView, CommandError>(__TAURI_INVOKE("runtime_windows", { control, query, offset, limit })),
 	/**
+	 *  Finds a window a list offered on the host now and tracks it, so showing it
+	 *  works however many pages came after. A window that closed since answers
+	 *  `window_gone`.
+	 */
+	runtimeWindowResolve: (control: number, window: number) => typedError<TabWindowView, CommandError>(__TAURI_INVOKE("runtime_window_resolve", { control, window })),
+	/**
 	 *  Leaves the session running and stops showing it (control mode; a session
 	 *  attached with tmux's own client detaches when its terminal closes).
 	 */
@@ -1024,7 +1030,9 @@ export type EnvSpec = {
  *  Stable error codes the view can branch on. Messages are for logs and may
  *  change.
  */
-export type ErrorCode = "invalid_argument" | "not_found" | "limit_reached" | "launch_failed" | 
+export type ErrorCode = "invalid_argument" | "not_found" | 
+/**  A tmux window a list offered is closed on the host now. */
+"window_gone" | "limit_reached" | "launch_failed" | 
 /**  Could not reach the host: DNS, refused, timeout, proxy, or network. */
 "connect_failed" | 
 /**  The host key differs from the one on record. Never offered for trust. */

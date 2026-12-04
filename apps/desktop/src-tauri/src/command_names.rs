@@ -24,6 +24,7 @@ const COMMANDS: &[&str] = &[
     "runtime_pane_attach",
     "runtime_window_new",
     "runtime_windows",
+    "runtime_window_resolve",
     "runtime_detach",
     "runtime_rename",
     "runtime_end",
