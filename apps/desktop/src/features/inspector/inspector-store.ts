@@ -99,7 +99,7 @@ export class ProjectTree {
     this.#active = true;
     this.#activation++;
   }
-  async load(visibleExpanded: readonly string[] = []): Promise<void> {
+  async load(): Promise<void> {
     this.#active = true;
     const activation = ++this.#activation;
     const current = () => !this.#disposed && this.#active && activation === this.#activation;
@@ -158,12 +158,7 @@ export class ProjectTree {
     if (snapshot) this.#unreadClosed.clear();
     if (!current()) return;
     const intent = this.#intent;
-    await this.list(
-      "",
-      this.project.host !== null,
-      activation,
-      this.#offlinePaths(visibleExpanded),
-    );
+    await this.list("", this.project.host !== null, activation, this.#offlinePaths());
     await this.#restore(activation, intent);
   }
   /** Lists saved open folders whose parents are listed; stops on any cancellation. */
@@ -189,10 +184,10 @@ export class ProjectTree {
     }
   }
   /** Force-lists a folder; on success resumes restoring saved open folders beneath it. */
-  async relist(path: string, visibleExpanded: readonly string[] = []): Promise<boolean> {
+  async relist(path: string): Promise<boolean> {
     const activation = this.#activation;
     const intent = this.#intent;
-    const ok = await this.list(path, true, undefined, this.#offlinePaths(visibleExpanded));
+    const ok = await this.list(path, true, undefined, this.#offlinePaths());
     if (ok) await this.#restore(activation, intent, path);
     return ok;
   }
@@ -408,22 +403,19 @@ export class ProjectTree {
       )
       .catch(() => this.#set({ notice: "The open folders could not be saved." }));
   }
-  refresh(visibleExpanded: readonly string[] = []): Promise<void> {
-    this.#refresh ??= this.#doRefresh(visibleExpanded).finally(() => {
+  refresh(): Promise<void> {
+    this.#refresh ??= this.#doRefresh().finally(() => {
       this.#refresh = undefined;
     });
     return this.#refresh;
   }
-  #offlinePaths(visibleExpanded: readonly string[] = []): ReadonlySet<string> {
-    const visible = new Set(visibleExpanded);
-    return new Set(
-      [...this.#state.index.folders.keys()].filter(
-        (path) => !path || this.#state.open.has(path) || visible.has(path),
-      ),
-    );
+  #offlinePaths(): ReadonlySet<string> {
+    // Eligibility already excludes stale/unverified listings and invalid ancestor chains.
+    // Preserve every verified cached listing independently of transient filter projection.
+    return new Set(this.#state.index.folders.keys());
   }
-  async #doRefresh(visibleExpanded: readonly string[]): Promise<void> {
-    const offlineFallback = this.#offlinePaths(visibleExpanded);
+  async #doRefresh(): Promise<void> {
+    const offlineFallback = this.#offlinePaths();
     const activation = this.#activation;
     this.#intent++;
     this.#desired.clear();

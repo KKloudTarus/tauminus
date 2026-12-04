@@ -763,7 +763,9 @@ it("keeps visible filter results and cached markers after an offline Refresh", a
   await expect.element(view.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
   await expect.element(filter).toHaveValue("needle");
   for (const path of ["src", "src/inner", "src/inner/needle.txt"])
-    expect(row(path)?.querySelector('[aria-label="Cached offline listing"]')).not.toBeNull();
+    expect(
+      row(path)?.querySelector('[aria-label="Cached offline listing"]') ?? null,
+    ).not.toBeNull();
   expect(row("src").getAttribute("aria-expanded")).toBe("true");
   expect(row("src/inner").getAttribute("aria-expanded")).toBe("true");
   await view.unmount();
@@ -794,7 +796,9 @@ it("preserves a cached filter projection across Ports, offline Files activation,
   await expect.element(view.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
   await expect.element(filter).toHaveValue("needle");
   for (const path of ["src", "src/inner", "src/inner/needle.txt"])
-    expect(row(path)?.querySelector('[aria-label="Cached offline listing"]')).not.toBeNull();
+    expect(
+      row(path)?.querySelector('[aria-label="Cached offline listing"]') ?? null,
+    ).not.toBeNull();
   vi.spyOn(f.shell.projects, "connect").mockResolvedValue(undefined);
   vi.mocked(f.client.list).mockRejectedValueOnce(disconnected);
   await view.getByRole("button", { name: "Reconnect", exact: true }).click();
@@ -859,3 +863,129 @@ it("keeps a short Inspector sheet tree usable and the last overlapping disconnec
   expect(document.querySelectorAll(".inspector-row").length).toBeGreaterThan(names.length);
   await view.unmount();
 });
+
+it("preserves all eligible offline cache while filters change during delayed connect and root listing", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/inner", "dir");
+  await f.files.create("p", "src/inner/needle-a.txt", "file");
+  await f.files.create("p", "lib", "dir");
+  await f.files.create("p", "lib/inner", "dir");
+  await f.files.create("p", "lib/inner/needle-b.txt", "file");
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={{ ...project, host: "saved" }} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await userEvent.click(row("src"));
+  await vi.waitFor(() => expect(row("src/inner")).not.toBeNull());
+  await userEvent.click(row("src/inner"));
+  await vi.waitFor(() => expect(row("src/inner/needle-a.txt")).not.toBeNull());
+  await userEvent.click(row("lib"));
+  await vi.waitFor(() => expect(row("lib/inner")).not.toBeNull());
+  await userEvent.click(row("lib/inner"));
+  await vi.waitFor(() => expect(row("lib/inner/needle-b.txt")).not.toBeNull());
+  await view.getByRole("button", { name: "Collapse all", exact: true }).click();
+  const filter = view.getByRole("textbox", { name: "Filter listed files" });
+  await filter.fill("needle");
+  const disconnected = new SessionCommandError({ code: "connect_failed", message: "Disconnected" });
+  vi.mocked(f.client.list).mockRejectedValueOnce(disconnected);
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect.element(view.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
+  await filter.fill("needle-a");
+  expect(row("lib/inner/needle-b.txt")).toBeNull();
+  let finishConnect!: () => void;
+  const connect = vi.spyOn(f.shell.projects, "connect").mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        finishConnect = resolve;
+      }),
+  );
+  let finishListing!: () => void;
+  const listing = new Promise<void>((resolve) => {
+    finishListing = resolve;
+  });
+  vi.mocked(f.client.list).mockImplementationOnce(async () => {
+    await listing;
+    throw disconnected;
+  });
+  const before = vi.mocked(f.client.list).mock.calls.length;
+  await view.getByRole("button", { name: "Reconnect", exact: true }).click();
+  await vi.waitFor(() => expect(connect).toHaveBeenCalledOnce());
+  await filter.fill("needle");
+  expect(row("lib/inner/needle-b.txt")).not.toBeNull();
+  finishConnect();
+  await vi.waitFor(() =>
+    expect(vi.mocked(f.client.list).mock.calls.length).toBeGreaterThan(before),
+  );
+  await filter.fill("needle-b");
+  await filter.fill("needle");
+  finishListing();
+  await vi.waitFor(() =>
+    expect(
+      row("lib/inner/needle-b.txt")?.querySelector('[aria-label="Cached offline listing"]') ?? null,
+    ).not.toBeNull(),
+  );
+  expect(
+    row("src/inner/needle-a.txt")?.querySelector('[aria-label="Cached offline listing"]') ?? null,
+  ).not.toBeNull();
+  await expect.element(filter).toHaveValue("needle");
+  expect(vi.mocked(f.client.saveBranches).mock.lastCall?.[1]).toEqual([]);
+  await view.unmount();
+});
+
+it.each(["denied", "offline"])(
+  "keeps recovery reachable in a short sheet with many open empty folders after %s failure",
+  async (kind) => {
+    const f = await fixture();
+    const empties = Array.from({ length: 20 }, (_, i) => `empty${String(i).padStart(2, "0")}`);
+    await Promise.all(empties.map((name) => f.files.create("p", name, "dir")));
+    await f.files.create("p", "z-recovery", "dir");
+    await f.files.create("p", "z-recovery/leaf.txt", "file");
+    vi.mocked(f.client.branches).mockResolvedValue(branches(empties));
+    const original = vi.mocked(f.client.list).getMockImplementation()!;
+    let failing = true;
+    vi.mocked(f.client.list).mockImplementation(async (id, path) => {
+      if (path === "z-recovery" && failing)
+        throw new SessionCommandError({
+          code: kind === "offline" ? "connect_failed" : "not_allowed",
+          message: "Recovery required",
+        });
+      return original(id, path);
+    });
+    vi.spyOn(f.shell.projects, "connect").mockImplementation(async () => {
+      failing = false;
+    });
+    const view = await render(
+      <Framed f={f} height={360} selectedProject={{ ...project, host: "saved" }} />,
+    );
+    await view.getByRole("button", { name: "Show Inspector" }).click();
+    await vi.waitFor(() =>
+      expect(
+        [...document.querySelectorAll(".inspector-row")].filter((element) =>
+          element.textContent?.includes("Empty folder"),
+        ),
+      ).toHaveLength(empties.length),
+    );
+    expect(row(empties[0]!).getBoundingClientRect().height).toBe(28);
+    await userEvent.click(row("z-recovery"));
+    const recovery = view.getByRole("button", {
+      name: kind === "offline" ? "Reconnect" : "Retry",
+      exact: true,
+    });
+    await expect.element(recovery).toBeVisible();
+    const errors = document.querySelector<HTMLElement>(".inspector-errors")!;
+    const tree = document.querySelector<HTMLElement>(".inspector-tree")!;
+    expect(errors.clientHeight).toBeGreaterThan(0);
+    expect(tree.clientHeight).toBeGreaterThanOrEqual(56);
+    errors.scrollTop = errors.scrollHeight;
+    const button = errors.querySelector<HTMLButtonElement>("button")!;
+    const bounds = errors.getBoundingClientRect();
+    expect(button.getBoundingClientRect().top).toBeGreaterThanOrEqual(bounds.top);
+    expect(button.getBoundingClientRect().bottom).toBeLessThanOrEqual(bounds.bottom + 1);
+    if (kind === "denied") failing = false;
+    await recovery.click();
+    await vi.waitFor(() => expect(row("z-recovery/leaf.txt")).not.toBeNull());
+    await view.unmount();
+  },
+);

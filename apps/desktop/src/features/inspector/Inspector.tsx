@@ -3,7 +3,6 @@
 
 import {
   useEffect,
-  useEffectEvent,
   useMemo,
   useId,
   useRef,
@@ -179,12 +178,8 @@ function TreePane({
     ? (shell.hosts.getSnapshot().view.hosts.find((h) => h.id === tree.project.host)?.label ??
       "Saved host")
     : "This computer";
-  const visibleExpanded = () => rows.filter((row) => row.open).map((row) => row.path);
-  const loadTree = useEffectEvent(() => {
-    void tree.load(visibleExpanded());
-  });
   useEffect(() => {
-    if (visible && tab === "files") loadTree();
+    if (visible && tab === "files") void tree.load();
     else if (visible) tree.suspend();
     else tree.deactivate();
   }, [tree, visible, tab]);
@@ -279,7 +274,6 @@ function TreePane({
   const reconnect = async (failedPath: string) => {
     if (!tree.project.host) return;
     const current = tree.captureIntent();
-    const projected = visibleExpanded();
     setConnecting(true);
     try {
       await shell.projects.connect(
@@ -299,7 +293,7 @@ function TreePane({
       const context = await tree.client.context(tree.project.id);
       if (!current(failedPath)) return;
       if (context !== tree.context) refreshContext();
-      else if (await tree.relist(failedPath, projected)) {
+      else if (await tree.relist(failedPath)) {
         if (failedPath && current(failedPath)) await tree.openDirectory(failedPath, current);
       }
     } catch (error) {
@@ -487,7 +481,7 @@ function TreePane({
         ) : (
           <>
             <div className="inspector-tools">
-              <Button size="sm" onClick={() => void tree.refresh(visibleExpanded())}>
+              <Button size="sm" onClick={() => void tree.refresh()}>
                 Refresh
               </Button>
               <Button size="sm" onClick={() => tree.collapse()}>
@@ -552,9 +546,7 @@ function TreePane({
                       <Button
                         size="sm"
                         onClick={() =>
-                          void (failedPath
-                            ? tree.toggle(failedPath)
-                            : tree.relist("", visibleExpanded()))
+                          void (failedPath ? tree.toggle(failedPath) : tree.relist(""))
                         }
                       >
                         Retry
@@ -629,6 +621,11 @@ function TreePane({
                       {row.entry.name}
                       {row.entry.kind === "link" ? " ↗" : ""}
                     </span>
+                    {row.open &&
+                      state.folders.get(row.path)?.state === "ready" &&
+                      state.folders.get(row.path)?.entries.length === 0 && (
+                        <span>Empty folder</span>
+                      )}
                     {state.folders.get(parentOf(row.path))?.offline && (
                       <span aria-label="Cached offline listing">Cached</span>
                     )}
@@ -657,17 +654,6 @@ function TreePane({
                 ))}
               </div>
             </div>
-            {[...state.open]
-              .filter(
-                (p) =>
-                  state.folders.get(p)?.state === "ready" &&
-                  state.folders.get(p)?.entries.length === 0,
-              )
-              .map((p) => (
-                <p className="inspector-note" key={p}>
-                  {display(p)}: Empty folder.
-                </p>
-              ))}
             {[...state.folders].some(([, f]) => (f.more ?? 0) > 0) && (
               <p className="inspector-note">
                 Only the first 5,000 entries per folder are listed. Filter searches listed files.

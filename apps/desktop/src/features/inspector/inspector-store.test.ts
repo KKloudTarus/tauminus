@@ -1297,7 +1297,8 @@ it("remote hide, offline reopen and reconnect cannot reuse a collapsed cached li
   );
   await tree.load();
   expect(tree.getSnapshot().folders.get("deep")?.state).toBe("stale");
-  expect(tree.getSnapshot().folders.get("deep")?.offline).toBe(false);
+  // This previously verified cache may be shown offline, but must still be revalidated online.
+  expect(tree.getSnapshot().folders.get("deep")?.offline).toBe(true);
   await tree.relist("");
   await tree.toggle("deep");
   await tree.toggle("deep/inner");
@@ -1309,7 +1310,7 @@ it("remote hide, offline reopen and reconnect cannot reuse a collapsed cached li
   ).toEqual(["after.txt"]);
 });
 
-it("offline Refresh preserves only eligible visible filter-expanded listings without changing saved open bits", async () => {
+it("offline Refresh preserves eligible cached filter-expanded listings without changing saved open bits", async () => {
   const { client, rows } = nested();
   rows.set("deep/inner", [entry("needle.txt")]);
   const tree = new ProjectTree(project, client);
@@ -1322,7 +1323,7 @@ it("offline Refresh preserves only eligible visible filter-expanded listings wit
   vi.mocked(client.list).mockRejectedValueOnce(
     new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
   );
-  await tree.refresh(filtered.filter((r) => r.open).map((r) => r.path));
+  await tree.refresh();
   const offline = tree.getSnapshot();
   expect(
     flatten(offline.folders, offline.open, false, "needle", offline.index).map((r) => r.path),
