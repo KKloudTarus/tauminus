@@ -23,7 +23,15 @@ import { AppShell } from "./shell.ts";
 
 const bar = () => document.querySelector('footer[aria-label="Status bar"]')?.textContent;
 
-const name = () => document.querySelector<HTMLInputElement>("dialog[open] input[required]");
+/** The Name field of the open Add host dialog. */
+const name = () => {
+  const label = [...document.querySelectorAll('[role="dialog"] label')].find(
+    (l) => l.textContent === "Name",
+  );
+  const control = label instanceof HTMLLabelElement ? label.control : null;
+  return control instanceof HTMLInputElement ? control : null;
+};
+const modal = () => document.querySelector('[role="dialog"][aria-modal="true"]');
 const dock = () => document.querySelector('aside[aria-label="Hosts"]');
 const rail = () => document.querySelector('nav[aria-label="Hosts (collapsed)"]');
 const openFlyout = () => document.querySelector("dialog.tm-flyout");
@@ -273,22 +281,21 @@ describe("Root", () => {
     await vi.waitFor(() => expect(app.getState().frameMode).toBe("medium"));
     await userEvent.click(view.getByRole("button", { name: "Add host" }));
     await vi.waitFor(() => expect(name()).not.toBeNull());
-    await userEvent.type(view.getByRole("textbox", { name: "Name" }), "db-prod");
-    await userEvent.type(view.getByRole("textbox", { name: "Address" }), "10.0.0.5");
-    const addr = view.getByRole("textbox", { name: "Address" }).element();
+    await userEvent.type(view.getByRole("textbox", { name: "Name", exact: true }), "db-prod");
+    await userEvent.type(view.getByRole("textbox", { name: "Host name or IP" }), "10.0.0.5");
+    const addr = view.getByRole("textbox", { name: "Host name or IP" }).element();
 
     await view.rerender(box(740));
     await vi.waitFor(() => expect(app.getState().frameMode).toBe("narrow"));
-    // The editor follows the window into the sheet, still modal and still filled.
-    await vi.waitFor(() => expect(document.querySelector('[aria-label="Sidebar"]')).not.toBeNull());
+    // Add host is over the whole window: it stays modal and filled as the tree goes.
     expect(name()?.value).toBe("db-prod");
-    expect(document.querySelector("dialog:modal")).not.toBeNull();
+    expect(modal()).not.toBeNull();
 
     await view.rerender(box(1200));
     await vi.waitFor(() => expect(app.getState().frameMode).toBe("wide"));
     expect(name()?.value).toBe("db-prod");
-    expect(document.querySelector("dialog:modal")).not.toBeNull();
-    // The caret is still in Address: more keys land there, and Name is untouched.
+    expect(modal()).not.toBeNull();
+    // The caret is still in the host name: more keys land there, and Name is untouched.
     expect(document.activeElement).toBe(addr);
     await userEvent.keyboard("0");
     expect(addr instanceof HTMLInputElement && addr.value).toBe("10.0.0.50");
@@ -469,23 +476,25 @@ describe("Root", () => {
     );
     await vi.waitFor(() => expect(name()).not.toBeNull());
     expect(document.querySelector('[aria-label="Sidebar"]')).not.toBeNull();
-    await userEvent.type(view.getByRole("textbox", { name: "Name" }), "db-prod");
-    await userEvent.type(view.getByRole("textbox", { name: "Address" }), "10.0.0.5");
-    const addr = view.getByRole("textbox", { name: "Address" }).element();
+    await userEvent.type(view.getByRole("textbox", { name: "Name", exact: true }), "db-prod");
+    await userEvent.type(view.getByRole("textbox", { name: "Host name or IP" }), "10.0.0.5");
+    const addr = view.getByRole("textbox", { name: "Host name or IP" }).element();
 
     await view.rerender(box(1200));
     await vi.waitFor(() => expect(app.getState().frameMode).toBe("wide"));
     // The user chose the rail, but the editor has nowhere else to show.
     await vi.waitFor(() => expect(dock()).not.toBeNull());
     expect(name()?.value).toBe("db-prod");
-    expect(document.querySelector("dialog:modal")).not.toBeNull();
+    expect(modal()).not.toBeNull();
     expect(document.activeElement).toBe(addr);
     await userEvent.keyboard("0");
     expect(addr instanceof HTMLInputElement && addr.value).toBe("10.0.0.50");
     expect(name()?.value).toBe("db-prod");
 
-    // Closing the editor returns the sidebar to the rail the user chose.
+    // Closing the editor returns the sidebar to the rail the user chose. What
+    // was typed is asked about first.
     await userEvent.keyboard("{Escape}");
+    await userEvent.click(view.getByRole("button", { name: "Discard" }));
     await vi.waitFor(() => expect(dock()).toBeNull());
     expect(rail()).not.toBeNull();
     expect(app.getState().sidebar.form).toBe("rail");

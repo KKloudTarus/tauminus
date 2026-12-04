@@ -52,6 +52,7 @@ import type {
 } from "@/ipc/index.ts";
 import type { AppShell } from "@/app/shell.ts";
 
+import { AddHostDialog } from "./AddHostDialog.tsx";
 import { CloudImportDialog } from "./CloudImportDialog.tsx";
 import { type Editing, EditorDialog } from "./HostEditor.tsx";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
@@ -217,13 +218,14 @@ export function HostsPanel({
   }, [matches, deferredQuery, saved, tabRefs, hostLabels, state.status, state.error, inventory]);
 
   // Add host chosen on the rail: the frame docks this tree (or opens its
-  // sheet), then the editor opens here, where its dialog is in the page.
+  // sheet), then Add host opens here, where its dialog is in the page.
   const aside = useRef<HTMLElement>(null);
   const addFromRail = useRef(false);
+  const [adding, setAdding] = useState(false);
   useEffect(() => {
     if (!addingHost || addFromRail.current || !aside.current?.isConnected) return;
     addFromRail.current = true;
-    setEditing({ kind: "host", host: undefined });
+    setAdding(true);
   }, [addingHost]);
   // Open in Host tools in Settings: the shown tree opens the host's editor. A
   // sheet that has just opened is not in the page yet, so the panel looks for
@@ -254,8 +256,8 @@ export function HostsPanel({
     focusSeen.current = treeFocus;
     if (search.current?.isConnected) search.current.focus();
   }, [treeFocus]);
-  const closeEditor = () => {
-    setEditing(undefined);
+  const closeAdd = () => {
+    setAdding(false);
     if (addFromRail.current) {
       addFromRail.current = false;
       shell.addHostDone();
@@ -702,12 +704,7 @@ export function HostsPanel({
         {footer}
         <span className="flex-1" />
         <div className="flex shrink-0 items-center gap-0.5">
-          <IconButton
-            size="sm"
-            label="Add host"
-            icon={<Plus />}
-            onClick={() => setEditing({ kind: "host", host: undefined })}
-          />
+          <IconButton size="sm" label="Add host" icon={<Plus />} onClick={() => setAdding(true)} />
           <ImportMenu
             onImport={(kind) => {
               if (kind === "cloud") {
@@ -772,9 +769,10 @@ export function HostsPanel({
           identities={identities}
           {...(snippets ? { snippets } : {})}
           {...(highlightSets ? { highlightSets } : {})}
-          onClose={closeEditor}
+          onClose={() => setEditing(undefined)}
         />
       )}
+      {adding && <AddHostDialog shell={shell} identities={identities} onClose={closeAdd} />}
     </aside>
   );
 }

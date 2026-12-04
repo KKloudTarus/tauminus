@@ -22,9 +22,6 @@ export class DialogsPage {
     return this.page.locator("dialog[open], [role=dialog]");
   }
 
-  get hostEditor(): Locator {
-    return this.named("New host");
-  }
   get vault(): Locator {
     return this.named("Vault");
   }

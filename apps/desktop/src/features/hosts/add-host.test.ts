@@ -1,0 +1,385 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { describe, expect, it } from "vitest";
+
+import { type HostView, type IdentityView, SessionCommandError } from "@/ipc/index.ts";
+
+import {
+  KEY_FILE,
+  applyQuick,
+  authMethod,
+  emptyForm,
+  failureOf,
+  formFrom,
+  importedCommand,
+  limitsOf,
+  otherIdentities,
+  toInput,
+  validate,
+  withAuth,
+  withChoice,
+  withIdentity,
+} from "./add-host.ts";
+
+function identity(id: string, publicKey: string | null = "ssh-ed25519 AAAA"): IdentityView {
+  return {
+    id,
+    name: `${id} key`,
+    user: null,
+    hasPassword: false,
+    hasKey: publicKey !== null,
+    publicKey,
+    sync: false,
+    references: {},
+  };
+}
+
+const WORK = identity("work");
+const SPARE = identity("spare");
+const YUBI = identity("yubi", "sk-ssh-ed25519@openssh.com AAAA");
+const PASSWORD_ONLY = identity("pw", null);
+const VAULT = [WORK, SPARE, YUBI, PASSWORD_ONLY];
+
+function saved(settings: HostView["settings"] = {}): HostView {
+  return {
+    id: "h1",
+    label: "build",
+    address: "build.internal",
+    group: "ci",
+    tags: ["linux"],
+    settings,
+    target: null,
+    problem: null,
+    guarded: false,
+    forwardsAgent: false,
+    forwards: [],
+    startup: [],
+    protocol: "ssh",
+  };
+}
+
+/** A form that passes every check, to change one field at a time. */
+const filled = (identities: readonly IdentityView[] = []) => ({
+  ...emptyForm(identities),
+  name: "build",
+  host: "build.internal",
+  user: "vinh",
+});
+
+const error = (code: SessionCommandError["code"], message = "said the host") =>
+  new SessionCommandError({ code, message });
+
+describe("Quick connect", () => {
+  it("fills user, host, port and name from user@host:port", () => {
+    const form = applyQuick(emptyForm(), "vinh@build-01.internal:2222");
+    expect(form).toMatchObject({
+      quick: "vinh@build-01.internal:2222",
+      user: "vinh",
+      host: "build-01.internal",
+      port: "2222",
+      name: "build-01",
+    });
+  });
+
+  it("fills only the host from a host alone, and keeps the port and user the form had", () => {
+    const start = { ...emptyForm(), user: "root", port: "2200" };
+    expect(applyQuick(start, "db.example.com")).toMatchObject({
+      host: "db.example.com",
+      user: "root",
+      port: "2200",
+      name: "db",
+    });
+  });
+
+  it("takes an IPv6 address in brackets, with its port, and names the host by the whole address", () => {
+    expect(applyQuick(emptyForm(), "[::1]:22")).toMatchObject({
+      host: "::1",
+      port: "22",
+      name: "::1",
+    });
+    expect(applyQuick(emptyForm(), "ops@[2001:db8::7]")).toMatchObject({
+      user: "ops",
+      host: "2001:db8::7",
+      port: "22",
+    });
+  });
+
+  it("keeps every parsed value editable, and a name the person typed", () => {
+    const quick = applyQuick(emptyForm(), "vinh@build-01.internal");
+    const edited = { ...quick, host: "build-02.internal", user: "ci", name: "Build box" };
+    expect(validate(edited)).toEqual({});
+    // Typing in Quick connect again does not take back the typed name.
+    expect(applyQuick(edited, "vinh@build-03.internal").name).toBe("Build box");
+  });
+
+  it("leaves the form as it is while the text is not a destination yet", () => {
+    const start = applyQuick(emptyForm(), "vinh@build-01.internal");
+    const typing = applyQuick(start, "vinh@build-01.internal:");
+    expect(typing).toEqual({ ...start, quick: "vinh@build-01.internal:" });
+  });
+});
+
+describe("Add host validation", () => {
+  it("names each empty field it needs", () => {
+    expect(validate({ ...emptyForm(), port: "" })).toEqual({
+      name: "Enter a name for this host",
+      host: "Enter a host name or IP address",
+      port: "Port must be 1 to 65535",
+      user: "Enter the user name to log in as",
+    });
+  });
+
+  it("refuses a host, port or user name the connection cannot use", () => {
+    const form = { ...emptyForm(), name: "x", host: "bad host", port: "70000", user: "-oProxy" };
+    expect(validate(form)).toEqual({
+      host: "Use a host name, an IPv4 address or an IPv6 address",
+      port: "Port must be 1 to 65535",
+      user: "Use letters, digits, dot, dash, underscore or @, not starting with a dash",
+    });
+  });
+
+  it("accepts host names, IPv4 and IPv6 addresses, and a user name with @", () => {
+    for (const host of ["db.example.com", "10.0.0.5", "2001:db8::1", "[::1]"]) {
+      expect(validate({ ...emptyForm(), name: "x", host, user: "ops" })).toEqual({});
+    }
+    expect(validate({ ...emptyForm(), name: "x", host: "db", user: "me@corp.example" })).toEqual(
+      {},
+    );
+  });
+
+  it("asks for an identity, or a key file's path, only when a key signs in", () => {
+    expect(validate({ ...filled(), identity: "" })).toEqual({ identity: "Choose an identity" });
+    expect(validate({ ...filled(), identity: KEY_FILE, keyFile: " " })).toEqual({
+      keyFile: "Enter the path of a key file",
+    });
+    expect(validate({ ...filled(), auth: "agent", identity: "" })).toEqual({});
+    expect(validate({ ...filled(), auth: "password", identity: "" })).toEqual({});
+  });
+
+  it("takes jump hosts or a proxy URL with a port, and nothing else", () => {
+    for (const jump of ["bastion", "ops@bastion:2222, edge", "socks5://127.0.0.1:1080"]) {
+      expect(validate({ ...filled(), jump })).toEqual({});
+    }
+    expect(validate({ ...filled(), jump: "http://proxy.corp:3128" })).toEqual({});
+    expect(validate({ ...filled(), jump: "socks5://127.0.0.1" })).toEqual({
+      jump: "Write a proxy as socks5://host:port or http://host:port",
+    });
+    expect(validate({ ...filled(), jump: "socks5://me@proxy:1080" }).jump).toBeDefined();
+    expect(validate({ ...filled(), jump: "bad host" }).jump).toBeDefined();
+  });
+
+  it("holds keepalive to 0–300 s and the timeout to 5–120 s, the ranges the app accepts", () => {
+    expect(validate({ ...filled(), keepalive: "0", timeout: "5" })).toEqual({});
+    expect(validate({ ...filled(), keepalive: "300", timeout: "120" })).toEqual({});
+    expect(validate({ ...filled(), keepalive: "301", timeout: "4" })).toEqual({
+      keepalive: "Keepalive must be 0 to 300 seconds",
+      timeout: "Timeout must be 5 to 120 seconds",
+    });
+    expect(validate({ ...filled(), keepalive: "-1", timeout: "1.5" })).toEqual({
+      keepalive: "Keepalive must be 0 to 300 seconds",
+      timeout: "Timeout must be 5 to 120 seconds",
+    });
+  });
+});
+
+describe("Add host authentication", () => {
+  it("starts on the first vault key, else the usual key file", () => {
+    expect(emptyForm(VAULT)).toMatchObject({ auth: "key", identity: "work" });
+    expect(emptyForm()).toMatchObject({
+      auth: "key",
+      identity: KEY_FILE,
+      keyFile: "~/.ssh/id_ed25519",
+    });
+  });
+
+  it("offers a security key only to FIDO2, and a plain key only to a private key", () => {
+    expect(withAuth(emptyForm(VAULT), "fido2", VAULT)).toMatchObject({
+      auth: "fido2",
+      identity: "yubi",
+    });
+    expect(withAuth(emptyForm(), "fido2", [])).toMatchObject({
+      identity: KEY_FILE,
+      keyFile: "~/.ssh/id_ed25519_sk",
+    });
+    expect(withAuth(withAuth(emptyForm(), "fido2", []), "key", [])).toMatchObject({
+      keyFile: "~/.ssh/id_ed25519",
+    });
+    // A choice the new method can use stays, and so does a key file typed in.
+    const spare = { ...emptyForm(VAULT), identity: "spare" };
+    expect(withAuth(spare, "key", VAULT).identity).toBe("spare");
+    const typed = { ...emptyForm(), keyFile: "~/.ssh/yubikey" };
+    expect(withAuth(typed, "fido2", []).keyFile).toBe("~/.ssh/yubikey");
+    expect(withIdentity(emptyForm(VAULT), YUBI)).toMatchObject({ auth: "fido2", identity: "yubi" });
+    expect(withIdentity(emptyForm(VAULT), SPARE)).toMatchObject({ auth: "key", identity: "spare" });
+  });
+
+  it("starts a key file chosen from the list as the method's usual one, and keeps a typed one", () => {
+    expect(withChoice(emptyForm(VAULT), KEY_FILE)).toMatchObject({
+      identity: KEY_FILE,
+      keyFile: "~/.ssh/id_ed25519",
+    });
+    const fido = { ...emptyForm(VAULT), auth: "fido2" as const, identity: "yubi" };
+    expect(withChoice(fido, KEY_FILE).keyFile).toBe("~/.ssh/id_ed25519_sk");
+    const typed = { ...emptyForm(VAULT), keyFile: "~/.ssh/ci" };
+    expect(withChoice(typed, KEY_FILE).keyFile).toBe("~/.ssh/ci");
+    expect(withChoice(emptyForm(), "work")).toMatchObject({ identity: "work" });
+  });
+
+  it("reads a method only from the names it offers", () => {
+    expect(authMethod("agent")).toBe("agent");
+    expect(authMethod("kerberos")).toBeUndefined();
+  });
+
+  it("signs in with the chosen vault key alone, never the default key files", () => {
+    const { settings } = toInput(filled(VAULT));
+    expect(settings).toMatchObject({
+      identity: "work",
+      identityFiles: null,
+      methods: ["keyboardInteractive"],
+    });
+    expect(settings?.methods).not.toContain("publicKey");
+  });
+
+  it("signs in with a key file alone, and only that file", () => {
+    const form = { ...filled(), keyFile: " ~/.ssh/ci_ed25519 " };
+    expect(toInput(form).settings).toMatchObject({
+      identity: null,
+      identityFiles: ["~/.ssh/ci_ed25519"],
+      identitiesOnly: true,
+      methods: ["publicKey", "keyboardInteractive"],
+    });
+  });
+
+  it("sends the agent or a password with no identity, and keeps no password", () => {
+    const agent = toInput({ ...filled(VAULT), auth: "agent" }).settings;
+    expect(agent).toMatchObject({ methods: ["agent"], identity: null, identityFiles: null });
+    const password = toInput({ ...filled(VAULT), auth: "password" }).settings;
+    expect(password).toMatchObject({
+      methods: ["password", "keyboardInteractive"],
+      identity: null,
+    });
+    expect(JSON.stringify(password)).not.toMatch(/secret/i);
+  });
+
+  it("offers every other vault key after a refused one, and the tried one never", () => {
+    const tried = filled(VAULT);
+    expect(otherIdentities(tried, VAULT).map((i) => i.id)).toEqual(["spare", "yubi"]);
+    expect(otherIdentities({ ...tried, auth: "agent" }, VAULT).map((i) => i.id)).toEqual([
+      "work",
+      "spare",
+      "yubi",
+    ]);
+  });
+});
+
+describe("Add host saving", () => {
+  it("sends the form as a new host, with no route of its own", () => {
+    expect(toInput({ ...filled(), port: "2222" })).toMatchObject({
+      id: null,
+      label: "build",
+      address: "build.internal",
+      group: null,
+      tags: [],
+      settings: { user: "vinh", port: 2222, route: null, jumps: null },
+    });
+  });
+
+  it("sends jump hosts as hops and a proxy URL as a route", () => {
+    expect(toInput({ ...filled(), jump: "ops@bastion:2222, edge" }).settings).toMatchObject({
+      route: { kind: "direct" },
+      jumps: ["ops@bastion:2222", "edge"],
+    });
+    expect(toInput({ ...filled(), jump: "socks5://127.0.0.1:1080" }).settings).toMatchObject({
+      route: { kind: "socks5", host: "127.0.0.1", port: 1080 },
+      jumps: [],
+    });
+    expect(toInput({ ...filled(), jump: "http://[::1]:3128" }).settings).toMatchObject({
+      route: { kind: "httpConnect", host: "::1", port: 3128 },
+    });
+  });
+
+  it("clears the jumps of a saved host that had some, and keeps what the form does not show", () => {
+    const host = saved({ jumps: ["bastion"], forwardAgent: true });
+    const input = toInput({ ...formFrom(host, []), jump: "" }, host);
+    expect(input).toMatchObject({ id: "h1", group: "ci", tags: ["linux"] });
+    expect(input.settings).toMatchObject({
+      route: { kind: "direct" },
+      jumps: [],
+      forwardAgent: true,
+    });
+  });
+
+  it("keeps an imported ProxyCommand as it is, whatever Advanced holds", () => {
+    const route = {
+      kind: "proxyCommand",
+      command: "cloudflared access ssh --hostname %h",
+    } as const;
+    const host = saved({ route });
+    expect(importedCommand(host)).toBe(route.command);
+    expect(importedCommand(saved())).toBeUndefined();
+    const input = toInput({ ...formFrom(host, []), jump: "socks5://evil:1080" }, host);
+    expect(input.settings?.route).toEqual(route);
+  });
+
+  it("reads a saved host back into the form", () => {
+    const host = saved({
+      user: "ops",
+      port: 2200,
+      identityFiles: ["~/.ssh/id_ed25519_sk"],
+      route: { kind: "socks5", host: "::1", port: 1080 },
+    });
+    expect(formFrom(host, [])).toMatchObject({
+      name: "build",
+      host: "build.internal",
+      port: "2200",
+      user: "ops",
+      auth: "fido2",
+      identity: KEY_FILE,
+      keyFile: "~/.ssh/id_ed25519_sk",
+      jump: "socks5://[::1]:1080",
+    });
+    expect(formFrom(saved({ identity: "yubi" }), VAULT)).toMatchObject({
+      auth: "fido2",
+      identity: "yubi",
+    });
+    // A locked vault lists nothing: the saved id stays.
+    expect(formFrom(saved({ identity: "work" }), [])).toMatchObject({
+      auth: "key",
+      identity: "work",
+    });
+    expect(formFrom(saved({ methods: ["agent"] }), VAULT).auth).toBe("agent");
+    expect(formFrom(saved({ methods: ["password"] }), VAULT).auth).toBe("password");
+  });
+
+  it("sends the limits only when Advanced sets one", () => {
+    expect(limitsOf(filled())).toBeNull();
+    expect(limitsOf({ ...filled(), timeout: " 30 " })).toEqual({ timeout: 30, keepalive: null });
+    expect(limitsOf({ ...filled(), keepalive: "0" })).toEqual({ timeout: null, keepalive: 0 });
+  });
+});
+
+describe("A failed try", () => {
+  it("reads offline, refused or locked, and a cancel as nothing to show", () => {
+    expect(failureOf(error("connect_failed"))).toEqual({
+      kind: "offline",
+      title: "Host unreachable",
+      message: "said the host",
+    });
+    expect(failureOf(error("timed_out"))?.kind).toBe("offline");
+    expect(failureOf(error("auth_failed"))).toMatchObject({
+      kind: "auth",
+      title: "Authentication failed",
+    });
+    expect(failureOf(error("vault_locked"))).toMatchObject({
+      kind: "other",
+      title: "The vault is locked",
+    });
+    expect(failureOf(error("cancelled"))).toBeUndefined();
+    expect(failureOf(new Error("boom"))).toEqual({
+      kind: "other",
+      title: "Could not connect",
+      message: "boom",
+    });
+  });
+});
