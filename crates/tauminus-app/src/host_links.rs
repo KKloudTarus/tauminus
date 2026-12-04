@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tauminus_domain::reconnect::{Failure, Ladder, Retry};
-use tauminus_domain::{HostId, SessionKey};
+use tauminus_domain::{ConnectionErrorClass, HostId, SessionKey};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -118,14 +118,18 @@ pub enum LinkStatus {
     Reconnecting {
         attempt: u32,
         retry_at_ms: u64,
+        reason: String,
+        class: ConnectionErrorClass,
     },
     NeedsAttention {
         reason: String,
         retry_at_ms: Option<u64>,
+        class: ConnectionErrorClass,
     },
     Unreachable {
         since_ms: u64,
         reason: String,
+        class: ConnectionErrorClass,
     },
     Disabled,
 }
@@ -133,6 +137,8 @@ pub enum LinkStatus {
 #[derive(Debug)]
 pub struct LinkFailure {
     pub kind: Failure,
+    /// Which of the eight classes of spec 4.3 the view shows.
+    pub class: ConnectionErrorClass,
     pub reason: String,
 }
 
@@ -154,7 +160,34 @@ impl From<ConnectError> for LinkFailure {
         };
         Self {
             kind,
+            class: error_class(&error),
             reason: error.to_string(),
+        }
+    }
+}
+
+/// The class of spec 4.3 a connect error belongs to.
+fn error_class(error: &ConnectError) -> ConnectionErrorClass {
+    match error {
+        ConnectError::Timeout { .. } => ConnectionErrorClass::Timeout,
+        ConnectError::Proxy(_) => ConnectionErrorClass::ProxyOrJump,
+        ConnectError::HostKeyChanged { .. }
+        | ConnectError::HostKeyRevoked { .. }
+        | ConnectError::HostKeyRejected { .. } => ConnectionErrorClass::HostKey,
+        ConnectError::AuthFailed { .. }
+        | ConnectError::LoginChanged
+        | ConnectError::Protocol(_)
+        | ConnectError::Cancelled
+        | ConnectError::Secret(_) => ConnectionErrorClass::Authentication,
+        ConnectError::HostDisabled => ConnectionErrorClass::MissingPermission,
+        ConnectError::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            ConnectionErrorClass::MissingPermission
+        }
+        ConnectError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            ConnectionErrorClass::Timeout
+        }
+        ConnectError::Resolve { .. } | ConnectError::Refused { .. } | ConnectError::Io(_) => {
+            ConnectionErrorClass::NetworkOrDns
         }
     }
 }
@@ -165,6 +198,7 @@ impl From<BackgroundLoginError> for LinkFailure {
             BackgroundLoginError::Connect(error) => error.into(),
             BackgroundLoginError::PromptRequired => Self {
                 kind: Failure::SignInRequired,
+                class: ConnectionErrorClass::Authentication,
                 reason: error.to_string(),
             },
         }
@@ -389,7 +423,7 @@ struct Worker {
     retries: bool,
     started: Instant,
     random: RandomState,
-    last_error: Option<(u64, String)>,
+    last_error: Option<(u64, String, ConnectionErrorClass)>,
 }
 
 impl Worker {
@@ -437,6 +471,7 @@ impl Worker {
                     self.stop(true);
                     self.failed(LinkFailure {
                         kind: Failure::Passing,
+                        class: ConnectionErrorClass::Timeout,
                         reason: "The SSH link stopped answering".into(),
                     });
                 },
@@ -544,6 +579,7 @@ impl Worker {
         if lease.link().is_none() {
             self.failed(LinkFailure {
                 kind: Failure::UnsupportedPlatform,
+                class: ConnectionErrorClass::UnsupportedPlatform,
                 reason: "This connection cannot monitor an SSH link".into(),
             });
             return;
@@ -580,8 +616,9 @@ impl Worker {
         let wall = SystemClock.unix_ms();
         let jitter = 750 + u16::try_from(self.random.hash_one(now) % 501).expect("bounded");
         let reason = error.reason;
-        let since = self.last_error.as_ref().map_or(wall, |(since, _)| *since);
-        self.last_error = Some((since, reason.clone()));
+        let class = error.class;
+        let since = self.last_error.as_ref().map_or(wall, |(since, ..)| *since);
+        self.last_error = Some((since, reason.clone(), class));
         if !self.retries {
             // Retrying by itself is off for this host: stay down, say why,
             // and wait for Reconnect.
@@ -589,6 +626,7 @@ impl Worker {
             self.status.send_replace(LinkStatus::Unreachable {
                 since_ms: since,
                 reason,
+                class,
             });
             return;
         }
@@ -597,6 +635,8 @@ impl Worker {
                 LinkStatus::Reconnecting {
                     attempt,
                     retry_at_ms: wall.saturating_add(at_ms - now),
+                    reason,
+                    class,
                 },
                 Some(at_ms),
             ),
@@ -604,6 +644,7 @@ impl Worker {
                 LinkStatus::NeedsAttention {
                     reason,
                     retry_at_ms: at_ms.map(|at| wall.saturating_add(at - now)),
+                    class,
                 },
                 at_ms,
             ),
@@ -619,12 +660,18 @@ impl Worker {
     }
 
     fn unreachable(&mut self, fallback: String) {
-        let (since_ms, reason) = self
-            .last_error
-            .clone()
-            .unwrap_or_else(|| (SystemClock.unix_ms(), fallback));
-        self.status
-            .send_replace(LinkStatus::Unreachable { since_ms, reason });
+        let (since_ms, reason, class) = self.last_error.clone().unwrap_or_else(|| {
+            (
+                SystemClock.unix_ms(),
+                fallback,
+                ConnectionErrorClass::NetworkOrDns,
+            )
+        });
+        self.status.send_replace(LinkStatus::Unreachable {
+            since_ms,
+            reason,
+            class,
+        });
     }
 }
 
@@ -655,6 +702,7 @@ async fn dial(
     } else {
         timeout(PREPARE, prepare).await.map_err(|_| LinkFailure {
             kind: Failure::Passing,
+            class: ConnectionErrorClass::Timeout,
             reason: format!(
                 "The SSH link was not ready within {} seconds",
                 PREPARE.as_secs()
@@ -676,6 +724,7 @@ async fn dial(
             .await
             .map_err(|_| LinkFailure {
                 kind: Failure::Passing,
+                class: ConnectionErrorClass::Timeout,
                 reason: format!(
                     "The SSH link did not answer within {} seconds",
                     deadline.as_secs()

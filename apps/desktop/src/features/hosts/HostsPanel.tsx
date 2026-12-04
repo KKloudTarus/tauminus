@@ -57,7 +57,8 @@ import { type Editing, EditorDialog } from "./HostEditor.tsx";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
 import type { HostNode } from "./host-tree.ts";
 import { HostTree } from "./HostTree.tsx";
-import { HostLinkStatus, useHostLink } from "./HostLinkStatus.tsx";
+import { HostFixDialog, HostLinkStatus, useHostLink, useHostReconnect } from "./HostLinkStatus.tsx";
+import { type HostStatusView, connectionOf } from "./host-status.ts";
 import {
   type InventorySnapshot,
   discoveryOf,
@@ -159,6 +160,14 @@ export function HostsPanel({
   const [cloud, setCloud] = useState(false);
   const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
   const [projectDialog, setProjectDialog] = useState<ProjectDialogMode>();
+  const [fixing, setFixing] = useState<{ host: HostView; status: HostStatusView }>();
+  const hostReconnect = useHostReconnect(shell.hostLinks);
+  const reconnectHost = (host: HostView) =>
+    hostReconnect
+      .reconnect(host.id)
+      .catch((error: unknown) =>
+        store.notify(`Could not reconnect ${host.label}: ${messageOf(error)}`),
+      );
   // Until the list is in, a new project could not be told from one it holds.
   const projectsReady = projects.status === "ready";
   const NOT_READY =
@@ -416,13 +425,13 @@ export function HostsPanel({
         },
       },
       {
-        label: link?.kind === "disabled" ? "Enable host" : "Disable host",
+        label: connectionOf(link)?.kind === "disabled" ? "Enable host" : "Disable host",
         icon: <Power />,
         ...(shell.hostLinks && view.protocol === "ssh"
           ? {
               run: () => {
                 void shell.hostLinks
-                  ?.disable(view.id, link?.kind !== "disabled")
+                  ?.disable(view.id, connectionOf(link)?.kind !== "disabled")
                   .catch((error: unknown) =>
                     store.notify(`Could not change ${view.label}: ${messageOf(error)}`),
                   );
@@ -439,7 +448,7 @@ export function HostsPanel({
       "sep",
       {
         label: "Connect",
-        ...(link?.kind === "disabled"
+        ...(connectionOf(link)?.kind === "disabled"
           ? { reason: "This host is disabled" }
           : { run: () => onConnect(view) }),
       },
@@ -631,7 +640,14 @@ export function HostsPanel({
             <HostLinkStatus
               client={shell.hostLinks}
               id={host.saved.id}
+              name={host.label}
               descriptionId={descriptionId}
+              onReconnect={() => {
+                if (host.saved) void reconnectHost(host.saved);
+              }}
+              onNeedsAttention={(status) => {
+                if (host.saved) setFixing({ host: host.saved, status });
+              }}
             />
           ) : undefined
         }
@@ -736,6 +752,16 @@ export function HostsPanel({
           )}
         </div>
       </div>
+      {fixing && (
+        <HostFixDialog
+          name={fixing.host.label}
+          status={fixing.status}
+          onReconnect={() => hostReconnect.reconnect(fixing.host.id)}
+          onEditHost={() => setEditing({ kind: "host", host: fixing.host })}
+          onClose={() => setFixing(undefined)}
+        />
+      )}
+      {hostReconnect.prompt}
       {removing && (
         <RemoveProjectDialog
           shell={shell}
