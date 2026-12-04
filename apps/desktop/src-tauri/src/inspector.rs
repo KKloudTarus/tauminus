@@ -489,6 +489,159 @@ mod tests {
         );
     }
 
+    impl Repo {
+        async fn git_may_fail(&self, args: &[&str]) {
+            tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.0)
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_conflicts_become_rows_without_discarding_other_changes() {
+        let repo = Repo::new().await;
+        std::fs::write(
+            repo.0.join("conflict.txt"),
+            "base
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.0.join("both-del.txt"),
+            "keep
+",
+        )
+        .unwrap();
+        repo.git(&["add", "."]).await;
+        repo.git(&["commit", "--quiet", "-m", "base"]).await;
+        repo.git(&["checkout", "--quiet", "-b", "other"]).await;
+        std::fs::write(
+            repo.0.join("conflict.txt"),
+            "theirs
+",
+        )
+        .unwrap();
+        repo.git(&["commit", "--quiet", "-am", "theirs"]).await;
+        repo.git(&["checkout", "--quiet", "-"]).await;
+        std::fs::write(
+            repo.0.join("conflict.txt"),
+            "ours
+",
+        )
+        .unwrap();
+        repo.git(&["commit", "--quiet", "-am", "ours"]).await;
+        repo.git_may_fail(&["merge", "other"]).await;
+        std::fs::write(
+            repo.0.join("staged.txt"),
+            "new
+",
+        )
+        .unwrap();
+        repo.git(&["add", "staged.txt"]).await;
+        std::fs::write(
+            repo.0.join("loose.txt"),
+            "untracked
+",
+        )
+        .unwrap();
+        let status = Repo::reader().status(&repo.scope("")).await.unwrap();
+        let of = |name: &str| {
+            status
+                .changes
+                .iter()
+                .find(|c| c.path == name)
+                .map(|c| c.status.as_str())
+        };
+        assert_eq!(of("conflict.txt"), Some("UU"));
+        assert_eq!(of("staged.txt"), Some("A "));
+        assert_eq!(of("loose.txt"), Some("??"));
+    }
+
+    struct SlowFs(Arc<dyn tauminus_app::ports::ProjectFs>, std::time::Duration);
+    impl tauminus_app::ports::HostFs for SlowFs {
+        fn open<'a>(
+            &'a self,
+            _host: &'a HostRef,
+        ) -> tauminus_app::ports::BoxFuture<
+            'a,
+            Result<Arc<dyn tauminus_app::ports::ProjectFs>, tauminus_app::ports::FsError>,
+        > {
+            Box::pin(async move {
+                tokio::time::sleep(self.1).await;
+                Ok(Arc::clone(&self.0))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn working_file_deadline_returns_partial_status_and_counts_skipped() {
+        let repo = Repo::new().await;
+        for i in 0..20 {
+            std::fs::write(
+                repo.0.join(format!("a{i:02}.txt")),
+                "base
+",
+            )
+            .unwrap();
+        }
+        repo.git(&["add", "."]).await;
+        repo.git(&["commit", "--quiet", "-m", "base"]).await;
+        std::fs::write(
+            repo.0.join("a00.txt"),
+            "changed content
+",
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(repo.0.join("a00.txt"))
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(30),
+                ),
+            )
+            .unwrap();
+        std::fs::write(
+            repo.0.join("staged.txt"),
+            "new
+",
+        )
+        .unwrap();
+        repo.git(&["add", "staged.txt"]).await;
+        std::fs::write(
+            repo.0.join("loose.txt"),
+            "untracked
+",
+        )
+        .unwrap();
+        let slow = ProjectFiles::new(
+            Arc::new(SlowFs(
+                Arc::new(LocalProjectFs::new()),
+                std::time::Duration::from_millis(100),
+            )),
+            Arc::new(fs::CharsetFileCodec),
+        );
+        let reader = ProjectGit::new(Arc::new(LocalHost::new()), Arc::new(slow))
+            .with_working_budget(std::time::Duration::from_millis(1000));
+        let status = reader.status(&repo.scope("")).await.unwrap();
+        let of = |name: &str| {
+            status
+                .changes
+                .iter()
+                .find(|c| c.path == name)
+                .map(|c| c.status.as_str())
+        };
+        assert_eq!(of("staged.txt"), Some("A "));
+        assert_eq!(of("loose.txt"), Some("??"));
+        assert_eq!(of("a00.txt"), Some(" M"));
+        assert!(status.skipped > 0, "skipped {}", status.skipped);
+    }
+
     #[tokio::test]
     async fn raw_snapshot_diff_preserves_crlf_and_reports_line_ending_only_changes() {
         let repo = Repo::new().await;

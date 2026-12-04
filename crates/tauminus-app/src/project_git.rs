@@ -111,6 +111,8 @@ pub struct GitStatus {
 pub struct ProjectGit {
     exec: Arc<dyn HostExec>,
     files: Arc<ProjectFiles>,
+    /// Longest time working files may be inspected (never more than what is left of `TIMEOUT`).
+    working_budget: Duration,
 }
 
 impl std::fmt::Debug for ProjectGit {
@@ -122,7 +124,18 @@ impl std::fmt::Debug for ProjectGit {
 impl ProjectGit {
     #[must_use]
     pub fn new(exec: Arc<dyn HostExec>, files: Arc<ProjectFiles>) -> Self {
-        Self { exec, files }
+        Self {
+            exec,
+            files,
+            working_budget: TIMEOUT,
+        }
+    }
+
+    /// Shortens the working-file inspection deadline (tests inject latency instead of waiting).
+    #[must_use]
+    pub fn with_working_budget(mut self, budget: Duration) -> Self {
+        self.working_budget = budget;
+        self
     }
 
     async fn run(
@@ -193,94 +206,121 @@ impl ProjectGit {
     }
 
     /// Status is requested explicitly, never as a side effect of listing Files.
+    ///
+    /// Git metadata (index, HEAD, untracked, branch) is collected first under `TIMEOUT`.
+    /// Working files are then inspected under their own deadline; files left when it
+    /// expires are counted in `skipped` and the partial status is still returned.
     pub async fn status(&self, scope: &ProjectScope) -> Result<GitStatus, String> {
-        tokio::time::timeout(TIMEOUT, async {
-            self.supported(scope).await?;
-            let prefix_owned = self.project_prefix(scope).await?;
-            let prefix = prefix_owned.as_str();
-            let (index, head) = self.index_head(scope, prefix).await?;
-            let format = self
-                .run(
-                    scope,
-                    &["rev-parse".into(), "--show-object-format".into()],
-                    32,
-                    false,
-                )
-                .await?;
-            let format = std::str::from_utf8(&format)
-                .map_err(|_| "Unsupported Git object format.")?
-                .trim();
-            if !matches!(format, "sha1" | "sha256") {
-                return Err("Unsupported Git object format.".into());
-            }
-            let (mut records, skipped) =
-                self.worktree_changes(scope, &index, &head, format).await?;
-            let untracked = self
-                .run(
-                    scope,
-                    &[
-                        "ls-files".into(),
-                        "--full-name".into(),
-                        "--others".into(),
-                        "--exclude-standard".into(),
-                        "-z".into(),
-                        "--".into(),
-                        ".".into(),
-                    ],
-                    STATUS_LIMIT,
-                    false,
-                )
-                .await?;
-            for raw in untracked.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-                let path =
-                    std::str::from_utf8(raw).map_err(|_| "Unsupported Git path encoding.")?;
-                if let Some(path) = path.strip_prefix(prefix) {
-                    if !safe_status_path(path) {
-                        return Err("Unsupported Git path.".into());
-                    }
-                    records.entry(path.into()).or_insert(('?', '?'));
+        let started = tokio::time::Instant::now();
+        let (index, head, format, untracked, branch) =
+            tokio::time::timeout(TIMEOUT, self.metadata(scope))
+                .await
+                .map_err(|_| "Git did not finish in time.".to_owned())??;
+        let deadline = tokio::time::Instant::now()
+            + TIMEOUT
+                .saturating_sub(started.elapsed())
+                .min(self.working_budget);
+        let (mut records, skipped) = self
+            .worktree_changes(scope, &index, &head, &format, deadline)
+            .await?;
+        for path in untracked {
+            records.entry(path).or_insert(('?', '?'));
+        }
+        if records.len() > 20_000 {
+            return Err("Git has more than 20,000 changes.".into());
+        }
+        let changes = records
+            .into_iter()
+            .map(|(path, (x, y))| Change {
+                path,
+                status: format!("{x}{y}"),
+            })
+            .collect();
+        Ok(GitStatus {
+            skipped,
+            changes,
+            branch,
+        })
+    }
+
+    async fn metadata(
+        &self,
+        scope: &ProjectScope,
+    ) -> Result<(ObjectMap, ObjectMap, String, Vec<String>, Option<String>), String> {
+        self.supported(scope).await?;
+        let prefix_owned = self.project_prefix(scope).await?;
+        let prefix = prefix_owned.as_str();
+        let (index, head) = self.index_head(scope, prefix).await?;
+        let format = self
+            .run(
+                scope,
+                &["rev-parse".into(), "--show-object-format".into()],
+                32,
+                false,
+            )
+            .await?;
+        let format = std::str::from_utf8(&format)
+            .map_err(|_| "Unsupported Git object format.")?
+            .trim()
+            .to_owned();
+        if !matches!(format.as_str(), "sha1" | "sha256") {
+            return Err("Unsupported Git object format.".into());
+        }
+        let untracked_bytes = self
+            .run(
+                scope,
+                &[
+                    "ls-files".into(),
+                    "--full-name".into(),
+                    "--others".into(),
+                    "--exclude-standard".into(),
+                    "-z".into(),
+                    "--".into(),
+                    ".".into(),
+                ],
+                STATUS_LIMIT,
+                false,
+            )
+            .await?;
+        let mut untracked = Vec::new();
+        for raw in untracked_bytes.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let path = std::str::from_utf8(raw).map_err(|_| "Unsupported Git path encoding.")?;
+            if let Some(path) = path.strip_prefix(prefix) {
+                if !safe_status_path(path) {
+                    return Err("Unsupported Git path.".into());
                 }
-                if records.len() > 20_000 {
-                    return Err("Git has more than 20,000 changes.".into());
-                }
+                untracked.push(path.to_owned());
             }
-            if records.len() > 20_000 {
+            if untracked.len() > 20_000 {
                 return Err("Git has more than 20,000 changes.".into());
             }
-            let changes = records
-                .into_iter()
-                .map(|(path, (x, y))| Change {
-                    path,
-                    status: format!("{x}{y}"),
-                })
-                .collect();
-            let branch = self
-                .run(
-                    scope,
-                    &[
-                        "symbolic-ref".into(),
-                        "--short".into(),
-                        "--quiet".into(),
-                        "HEAD".into(),
-                    ],
-                    4096,
-                    true,
-                )
-                .await?;
-            let branch = std::str::from_utf8(&branch)
-                .map_err(|_| "Unsupported Git branch encoding.")?
-                .trim_end_matches(['\r', '\n']);
-            if branch.chars().any(char::is_control) {
-                return Err("Invalid Git branch output.".into());
-            }
-            Ok(GitStatus {
-                changes,
-                branch: (!branch.is_empty()).then(|| branch.to_owned()),
-                skipped,
-            })
-        })
-        .await
-        .map_err(|_| "Git did not finish in time.".to_owned())?
+        }
+        let branch = self
+            .run(
+                scope,
+                &[
+                    "symbolic-ref".into(),
+                    "--short".into(),
+                    "--quiet".into(),
+                    "HEAD".into(),
+                ],
+                4096,
+                true,
+            )
+            .await?;
+        let branch = std::str::from_utf8(&branch)
+            .map_err(|_| "Unsupported Git branch encoding.")?
+            .trim_end_matches(['\r', '\n']);
+        if branch.chars().any(char::is_control) {
+            return Err("Invalid Git branch output.".into());
+        }
+        Ok((
+            index,
+            head,
+            format,
+            untracked,
+            (!branch.is_empty()).then(|| branch.to_owned()),
+        ))
     }
 
     async fn project_prefix(&self, scope: &ProjectScope) -> Result<String, String> {
@@ -372,11 +412,18 @@ impl ProjectGit {
         index: &ObjectMap,
         head: &ObjectMap,
         format: &str,
+        deadline: tokio::time::Instant,
     ) -> Result<(StatusMap, usize), String> {
         let mut records = BTreeMap::<String, (char, char)>::new();
         let mut remaining = STATUS_LIMIT;
         let mut skipped = 0usize;
+        let mut expired = false;
         for (path, entry) in index {
+            if entry.conflict != 0 {
+                // Unmerged paths are reported from their index stages; the file is never hashed.
+                records.insert(path.clone(), conflict_status(entry.conflict));
+                continue;
+            }
             if entry.mode == "160000" {
                 continue;
             }
@@ -385,31 +432,46 @@ impl ProjectGit {
                 Some(old) if old.mode != entry.mode || old.oid != entry.oid => 'M',
                 _ => ' ',
             };
-            let working = if entry.skip || (entry.mode != "100644" && entry.mode != "100755") {
-                skipped += 1;
-                ' '
-            } else {
-                match self
-                    .files
-                    .live_only()
-                    .comparison_snapshot(scope, path, remaining.min(DIFF_LIMIT), &mut remaining)
+            let working =
+                if entry.skip || (entry.mode != "100644" && entry.mode != "100755") || expired {
+                    skipped += 1;
+                    ' '
+                } else {
+                    match tokio::time::timeout_at(
+                        deadline,
+                        self.files.live_only().comparison_snapshot(
+                            scope,
+                            path,
+                            remaining.min(DIFF_LIMIT),
+                            &mut remaining,
+                        ),
+                    )
                     .await
-                {
-                    Ok(mut bytes) => {
-                        let oid = blob_hash(&bytes, format);
-                        bytes.zeroize();
-                        if oid == entry.oid { ' ' } else { 'M' }
+                    {
+                        Err(_) => {
+                            expired = true;
+                            skipped += 1;
+                            ' '
+                        }
+                        Ok(Ok(mut bytes)) => {
+                            let oid = blob_hash(&bytes, format);
+                            bytes.zeroize();
+                            if oid == entry.oid { ' ' } else { 'M' }
+                        }
+                        Ok(Err(crate::ProjectFilesError::Fs(crate::ports::FsError::NotFound(
+                            _,
+                        )))) => 'D',
+                        Ok(Err(crate::ProjectFilesError::Fs(
+                            crate::ports::FsError::Disconnected(_),
+                        ))) => {
+                            return Err("Git needs an available connection.".into());
+                        }
+                        Ok(Err(_)) => {
+                            skipped += 1;
+                            ' '
+                        }
                     }
-                    Err(crate::ProjectFilesError::Fs(crate::ports::FsError::NotFound(_))) => 'D',
-                    Err(crate::ProjectFilesError::Fs(crate::ports::FsError::Disconnected(_))) => {
-                        return Err("Git needs an available connection.".into());
-                    }
-                    Err(_) => {
-                        skipped += 1;
-                        ' '
-                    }
-                }
-            };
+                };
             if staged != ' ' || working != ' ' {
                 records.insert(path.clone(), (staged, working));
             }
@@ -528,6 +590,20 @@ struct ObjectEntry {
     mode: String,
     oid: String,
     skip: bool,
+    /// Bit 0, 1, 2 set when index stage 1 (base), 2 (ours), 3 (theirs) exists; 0 when merged.
+    conflict: u8,
+}
+/// Porcelain-style unmerged codes by which stages exist.
+fn conflict_status(stages: u8) -> (char, char) {
+    match stages {
+        0b001 => ('D', 'D'),
+        0b010 => ('A', 'U'),
+        0b100 => ('U', 'A'),
+        0b101 => ('D', 'U'),
+        0b011 => ('U', 'D'),
+        0b110 => ('A', 'A'),
+        _ => ('U', 'U'),
+    }
 }
 fn safe_status_path(path: &str) -> bool {
     !path.is_empty() && !path.starts_with('/') && !path.split('/').any(|p| p == "..")
@@ -553,11 +629,19 @@ fn parse_objects(
         let oid = metadata
             .get(if tree { 2 } else { 1 + shift })
             .ok_or("Invalid Git object metadata.")?;
-        if ![40, 64].contains(&oid.len())
-            || !oid.bytes().all(|b| b.is_ascii_hexdigit())
-            || (!tree && metadata.get(2 + shift) != Some(&"0"))
-        {
-            return Err("Unmerged or invalid Git index metadata.".into());
+        let stage = if tree {
+            0
+        } else {
+            match metadata.get(2 + shift) {
+                Some(&"0") => 0,
+                Some(&"1") => 1,
+                Some(&"2") => 2,
+                Some(&"3") => 3,
+                _ => return Err("Invalid Git index metadata.".into()),
+            }
+        };
+        if ![40, 64].contains(&oid.len()) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid Git object metadata.".into());
         }
         let raw_path =
             std::str::from_utf8(&raw[tab + 1..]).map_err(|_| "Unsupported Git path encoding.")?;
@@ -565,17 +649,20 @@ fn parse_objects(
             if !safe_status_path(path) {
                 return Err("Unsupported Git path.".into());
             }
-            entries.insert(
-                path.into(),
-                ObjectEntry {
+            let entry = entries
+                .entry(String::from(path))
+                .or_insert_with(|| ObjectEntry {
                     mode: (*mode).into(),
                     oid: (*oid).into(),
                     skip: tagged
                         && metadata[0]
                             .chars()
                             .any(|c| c == 'S' || c.is_ascii_lowercase()),
-                },
-            );
+                    conflict: 0,
+                });
+            if stage != 0 {
+                entry.conflict |= 1 << (stage - 1);
+            }
         }
         if entries.len() > 20_000 {
             return Err("Git index exceeds 20,000 paths.".into());

@@ -119,6 +119,9 @@
 .inspector-error {
   padding: 12px;
 }
+output.inspector-note {
+  display: block;
+}
 .inspector-error {
   border: 1px solid var(--color-line);
   margin: 4px 8px;

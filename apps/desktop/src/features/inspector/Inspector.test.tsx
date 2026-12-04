@@ -71,6 +71,19 @@ async function fixture() {
   const store = new InspectorStore(client);
   return { files, client, shell, store };
 }
+const listed = (rawName: string, kind: "dir" | "file") => ({
+  rawName,
+  name: rawName,
+  kind,
+  size: 0,
+  modified: null,
+  mode: null,
+  uid: null,
+  gid: null,
+  owner: null,
+  group: null,
+  sizeClass: null,
+});
 const row = (path: string) =>
   document.querySelector<HTMLElement>(`[data-file-path="${CSS.escape(path)}"]`)!;
 
@@ -375,4 +388,73 @@ it("opens verified directory-link targets without alias recursion and shows inac
   expect(row("denied").querySelector('[aria-label="Permission denied"]')).not.toBeNull();
   expect(vi.mocked(f.client.list).mock.calls.filter(([, p]) => p === "alias")).toHaveLength(0);
   await view.unmount();
+});
+
+it("keeps explicit Git refresh and Reveal in tree working from the Changes tab", async () => {
+  const f = await fixture();
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await vi.waitFor(() => expect(f.client.status).toHaveBeenCalledOnce());
+  await view.getByRole("tab", { name: "Changes" }).click();
+  await view.getByRole("button", { name: "Refresh Git status" }).click();
+  await vi.waitFor(() => expect(f.client.status).toHaveBeenCalledTimes(2));
+  await view.getByRole("button", { name: "Reveal in tree" }).first().click();
+  await vi.waitFor(() => expect(f.client.list).toHaveBeenCalledWith("p", "src"));
+  await expect
+    .element(view.getByRole("tab", { name: "Files", exact: true }))
+    .toHaveAttribute("aria-selected", "true");
+  await vi.waitFor(() => expect(row("src/a.txt")).not.toBeNull());
+});
+
+it("keeps Files selected and Changes disabled with its reason for a plain folder", async () => {
+  const f = await fixture();
+  const reason = "No Git repository could be verified for this folder. Files are still available.";
+  vi.mocked(f.client.status).mockRejectedValue(new Error(reason));
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await vi.waitFor(() => expect(f.client.status).toHaveBeenCalledOnce());
+  await expect
+    .element(view.getByRole("tab", { name: "Files", exact: true }))
+    .toHaveAttribute("aria-selected", "true");
+  await expect
+    .element(view.getByRole("tab", { name: "Changes" }))
+    .toHaveAttribute("aria-disabled", "true");
+  await expect.element(view.getByText(reason)).toBeVisible();
+});
+
+it("tells the user when a filter only checked the first listed names", async () => {
+  const f = await fixture();
+  const dirs = [0, 1, 2, 3, 4].map((d) => `big${d}`);
+  vi.mocked(f.client.branches).mockResolvedValue(dirs);
+  vi.mocked(f.client.list).mockImplementation(async (_p, path) => ({
+    path,
+    entries:
+      path === ""
+        ? dirs.map((name) => listed(name, "dir"))
+        : Array.from({ length: 5000 }, (_, i) => listed(`needle-${path}-${i}.txt`, "file")),
+  }));
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(f.client.list).toHaveBeenCalledTimes(6));
+  await vi.waitFor(() => expect(view.getByRole("tree").elements()).toHaveLength(1));
+  const filter = view.getByRole("textbox", { name: "Filter listed files" });
+  await filter.fill("needle-big");
+  await expect
+    .element(view.getByRole("status").filter({ hasText: "Filter checked the first 20,000" }))
+    .toBeVisible();
+  await filter.fill("needle-big0-12");
+  expect(document.body.textContent).not.toContain("Filter checked the first");
 });

@@ -20,7 +20,7 @@ import type { PromptKind, AnswerSpec } from "@/ipc/index.ts";
 import type { AppShell } from "@/app/shell.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import type { InspectorStore, ProjectTree } from "./inspector-store.ts";
-import { flatten, parentOf, type Row } from "./tree.ts";
+import { CANDIDATE_LIMIT, filterLimited, flatten, parentOf, type Row } from "./tree.ts";
 import "./inspector.css";
 
 export function Inspector({
@@ -166,6 +166,10 @@ function TreePane({
     () => flatten(state.folders, state.open, hidden, query, state.index),
     [state.folders, state.open, hidden, query, state.index],
   );
+  const limited = useMemo(
+    () => filterLimited(state.index, query, hidden),
+    [state.index, query, hidden],
+  );
   const root = state.folders.get("");
   const host = tree.project.host
     ? (shell.hosts.getSnapshot().view.hosts.find((h) => h.id === tree.project.host)?.label ??
@@ -173,9 +177,10 @@ function TreePane({
     : "This computer";
   useEffect(() => {
     if (visible && tab === "files") void tree.load();
+    else if (visible) tree.suspend();
     else tree.deactivate();
-    return () => tree.deactivate();
   }, [tree, visible, tab]);
+  useEffect(() => () => tree.deactivate(), [tree]);
   useEffect(() => {
     if (visible && tab === "ports") void shell.forwards?.refresh();
   }, [visible, tab, shell]);
@@ -400,6 +405,7 @@ function TreePane({
               t === "changes" && state.git !== "ready" ? `${panelId}-git-reason` : undefined
             }
             disabled={t === "changes" && state.git !== "ready"}
+            aria-disabled={t === "changes" && state.git !== "ready" ? true : undefined}
             title={t === "changes" && state.git !== "ready" ? state.gitReason : undefined}
             onClick={() => setTab(t)}
           >
@@ -484,6 +490,12 @@ function TreePane({
                 }
               }}
             />
+            {limited && (
+              <output className="inspector-note">
+                Filter checked the first {CANDIDATE_LIMIT.toLocaleString("en-US")} listed names.
+                Type more to narrow it.
+              </output>
+            )}
             <form
               className="inspector-path"
               onSubmit={(e) => {

@@ -7,7 +7,14 @@ import type { FsEntryView, FsListingView } from "@/ipc/project-files.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 import { InspectorStore, ProjectTree } from "./inspector-store.ts";
-import { flatten, sorted, createTreeIndex } from "./tree.ts";
+import {
+  CANDIDATE_LIMIT,
+  flatten,
+  filterLimited,
+  sorted,
+  createTreeIndex,
+  type TreeIndex,
+} from "./tree.ts";
 
 export const project: ProjectView = {
   id: "p",
@@ -74,6 +81,28 @@ export function fixture() {
     reveal: vi.fn<InspectorClient["reveal"]>(async () => {}),
   };
   return { rows, saved, client };
+}
+/** Counts how many candidate names a query examines across all folder indexes. */
+function countingNames(index: TreeIndex) {
+  let gets = 0;
+  const folders = new Map(
+    [...index.folders].map(([path, folder]) => [
+      path,
+      {
+        ...folder,
+        index: {
+          ...folder.index,
+          names: new Proxy(folder.index.names, {
+            get(target, prop) {
+              if (typeof prop === "string" && /^\d+$/.test(prop)) gets++;
+              return Reflect.get(target, prop, target) as unknown;
+            },
+          }),
+        },
+      },
+    ]),
+  );
+  return { index: { ...index, folders }, gets: () => gets };
 }
 function deferred<T>() {
   let resolve!: (v: T) => void;
@@ -151,6 +180,120 @@ describe("Inspector tree", () => {
     reads = 0;
     expect(flatten(folders, new Set(), false, "f4999", index)).toHaveLength(1);
     expect(reads).toBeLessThan(5);
+  });
+  it("indexes a newly listed folder without re-reading already indexed folders", () => {
+    const reads = { a: 0, b: 0 };
+    const make = (tag: "a" | "b", count: number) =>
+      Array.from({ length: count }, (_, i) => {
+        const value = entry(`${tag}${i}`);
+        for (const key of ["rawName", "name"] as const)
+          Object.defineProperty(value, key, {
+            get() {
+              reads[tag]++;
+              return `${tag}${i}`;
+            },
+          });
+        return value;
+      });
+    const first = { entries: [...make("a", 3000), entry("d", "dir")], state: "ready" as const };
+    const before = new Map([["", first]]);
+    createTreeIndex(before, []);
+    expect(reads.a).toBeGreaterThan(0);
+    reads.a = 0;
+    const after = new Map([
+      ["", first],
+      ["d", { entries: make("b", 3000), state: "ready" as const }],
+    ]);
+    const index = createTreeIndex(after, []);
+    expect(reads.a).toBe(0);
+    expect(reads.b).toBeGreaterThan(0);
+    expect(flatten(after, new Set(), false, "b2999", index)).toHaveLength(2);
+    expect(reads.a).toBe(0);
+  });
+  it("bounds candidate work for a no-match query built from common grams", () => {
+    const folders = new Map(
+      Array.from({ length: 20 }, (_unused, f) => [
+        f === 0 ? "" : `d${f}`,
+        {
+          state: "ready" as const,
+          entries: Array.from({ length: 5000 }, (_, i) => entry(`abc-${f}-${i}-bcd.txt`)),
+        },
+      ]),
+    );
+    const index = createTreeIndex(folders, []);
+    const counter = countingNames(index);
+    const counted = counter.index;
+    expect(flatten(folders, new Set(), false, "abcd", counted)).toEqual([]);
+    expect(counter.gets()).toBeLessThan(10);
+    expect(filterLimited(counted, "abcd", false)).toBe(false);
+    expect(flatten(folders, new Set(), false, "abc-0-4999-bcd", index)).toHaveLength(1);
+  });
+  it("caps candidate examination across folders and reports a limited filter", () => {
+    const folders = new Map(
+      Array.from({ length: 5 }, (_unused, f) => [
+        f === 0 ? "" : `d${f}`,
+        {
+          state: "ready" as const,
+          entries: [
+            ...(f === 0 ? [1, 2, 3, 4].map((d) => entry(`d${d}`, "dir")) : []),
+            ...Array.from({ length: f === 0 ? 4996 : 5000 }, (_, i) => entry(`abcd-${f}-${i}.txt`)),
+          ],
+        },
+      ]),
+    );
+    const index = createTreeIndex(folders, []);
+    const counter = countingNames(index);
+    const counted = counter.index;
+    const rows = flatten(folders, new Set(), false, "abcd", counted);
+    expect(rows.length).toBeGreaterThanOrEqual(CANDIDATE_LIMIT);
+    expect(rows.length).toBeLessThanOrEqual(CANDIDATE_LIMIT + 4);
+    // Ancestor directory lookups for the (at most 4) matched folders add a few extra reads.
+    expect(counter.gets()).toBeLessThanOrEqual(CANDIDATE_LIMIT + 4);
+    expect(filterLimited(counted, "abcd", false)).toBe(true);
+    expect(filterLimited(counted, "abcd-3-", false)).toBe(false);
+  });
+  it("collapsing during a reveal's pending listing does not reopen or persist the parent", async () => {
+    const { client, rows, saved } = fixture();
+    rows.set("", [entry("deep", "dir")]);
+    rows.set("deep", [entry("file")]);
+    const tree = new ProjectTree(project, client);
+    await tree.load();
+    const pending = deferred<FsListingView>();
+    vi.mocked(client.list).mockImplementationOnce(() => pending.promise);
+    const revealing = tree.reveal("deep/file");
+    await vi.waitFor(() => expect(client.list).toHaveBeenCalledTimes(2));
+    tree.collapse();
+    pending.resolve({ path: "deep", entries: [entry("file")] });
+    expect(await revealing).toBe(false);
+    await vi.waitFor(() => expect(saved.get("p")).toEqual([]));
+    expect([...tree.getSnapshot().open]).toEqual([]);
+    expect(vi.mocked(client.saveBranches).mock.calls.every(([, paths]) => paths.length === 0)).toBe(
+      true,
+    );
+  });
+  it("collapsing during restoration's first branch listing skips queued siblings", async () => {
+    const { client, rows, saved } = fixture();
+    rows.set("", [entry("a", "dir"), entry("b", "dir")]);
+    rows.set("a", [entry("x")]);
+    rows.set("b", [entry("y")]);
+    saved.set("p", ["a", "b"]);
+    const tree = new ProjectTree(project, client);
+    const pending = deferred<FsListingView>();
+    vi.mocked(client.list).mockImplementation(async (_p, path) =>
+      path === "a" ? pending.promise : { path, entries: rows.get(path) ?? [] },
+    );
+    const loading = tree.load();
+    await vi.waitFor(() =>
+      expect(vi.mocked(client.list).mock.calls.map(([, p]) => p)).toContain("a"),
+    );
+    tree.collapse();
+    pending.resolve({ path: "a", entries: [entry("x")] });
+    await loading;
+    expect(vi.mocked(client.list).mock.calls.map(([, p]) => p)).not.toContain("b");
+    expect([...tree.getSnapshot().open]).toEqual([]);
+    expect(vi.mocked(client.saveBranches).mock.calls.every(([, paths]) => paths.length === 0)).toBe(
+      true,
+    );
   });
   it("does not restore late branches after Collapse all", async () => {
     const { client } = fixture();

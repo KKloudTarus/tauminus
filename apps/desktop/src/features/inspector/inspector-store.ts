@@ -79,6 +79,11 @@ export class ProjectTree {
     this.#activation++;
     this.#revision++;
   }
+  /** Visible but not on Files: stops automatic listing; explicit user actions still run. */
+  suspend(): void {
+    this.#active = true;
+    this.#activation++;
+  }
   async load(): Promise<void> {
     this.#active = true;
     const activation = ++this.#activation;
@@ -101,7 +106,7 @@ export class ProjectTree {
     for (const path of [...this.#state.open].toSorted(
       (a, b) => a.split("/").length - b.split("/").length,
     )) {
-      if (!current()) return;
+      if (!current() || intent !== this.#intent) return;
       const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
       if (
         path &&
@@ -285,11 +290,12 @@ export class ProjectTree {
       path.split("/").some((p) => !p || p === ".." || p === ".")
     )
       throw new Error("Enter a project-relative path.");
+    const intent = this.#intent;
     let parent = "";
     for (const part of path.split("/").slice(0, -1)) {
       await this.list(parent);
       parent = parent ? `${parent}/${part}` : part;
-      if (!(await this.list(parent))) return false;
+      if (!(await this.list(parent)) || intent !== this.#intent) return false;
       const open = new Set(this.#state.open);
       open.add(parent);
       this.#set({ open });
