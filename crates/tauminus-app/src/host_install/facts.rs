@@ -184,15 +184,29 @@ rec() {{ printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }}
 # a test that runs the script in a sandbox.
 T=''
 U=0
-# Succeeds when `$1` and its directory are owned by `$U` and writable by nobody but the owner.
-# It applies to the executable itself, the file the path resolves to, and to its directory.
+# `trusted` succeeds when `$1` and the file it resolves to are closed to everyone but `$U`.
+# A name and every directory above it must be root's and closed to a group and to anyone: `$1`
+# is the name as it is run and the plan runs that name, so both the name and the file it resolves
+# to are checked, each with every ancestor up to the root. A link counts only when root owns the
+# link itself, and its target when root owns that. A name in a directory someone else can write
+# could be swapped for another file after the check.
+closed() {{
+  [ -n "$(find "$1" -maxdepth 0 -user "$U" 2>/dev/null)" ] &&
+    [ -n "$(find -L "$1" -maxdepth 0 -user "$U" ! -perm -020 ! -perm -002 2>/dev/null)" ]
+}}
+chain() {{
+  closed "$1" || return 1
+  d=${{1%/*}}
+  while :; do
+    closed "${{d:-/}}" || return 1
+    if [ "$d" = "$T" ] || [ -z "$d" ]; then return 0; fi
+    d=${{d%/*}}
+  done
+}}
 trusted() {{
   t=$(readlink -f "$1" 2>/dev/null) || t=$1
   [ -n "$t" ] || t=$1
-  d=${{t%/*}}
-  [ -n "$d" ] || d=/
-  [ -n "$(find -L "$t" -maxdepth 0 -user "$U" ! -perm -020 ! -perm -002 2>/dev/null)" ] &&
-    [ -n "$(find -L "$d" -maxdepth 0 -user "$U" ! -perm -020 ! -perm -002 2>/dev/null)" ]
+  chain "$1" && chain "$t"
 }}
 {classify}
 rec uid "$(id -u)" ''
@@ -2301,5 +2315,75 @@ mod tests {
         let facts = read_of(&box_);
         assert_eq!(facts.managers, Vec::new());
         assert_eq!(facts.untrusted, vec![PackageManager::Apk]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_target_behind_a_writable_directory_is_refused() {
+        // /sbin is writable by a group: a link in it to a root-owned executable in a closed
+        // directory passes a check of the target alone, and could be swapped after the check.
+        use std::os::unix::fs::PermissionsExt;
+        let box_ = Sandbox::new("writable-sbin");
+        place(&box_, "/opt/tools/apk", 0o755, 0o755);
+        std::fs::create_dir_all(box_.dir.join("sbin")).unwrap();
+        std::fs::set_permissions(
+            box_.dir.join("sbin"),
+            std::fs::Permissions::from_mode(0o775),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(box_.dir.join("opt/tools/apk"), box_.dir.join("sbin/apk"))
+            .unwrap();
+        let facts = read_of(&box_);
+        assert_eq!(facts.managers, Vec::new());
+        assert_eq!(facts.untrusted, vec![PackageManager::Apk]);
+        assert_eq!(
+            decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
+            Refusal::UntrustedProgram
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ancestor_that_someone_can_write_refuses_the_name_and_the_target() {
+        use std::os::unix::fs::PermissionsExt;
+        // The directory above the closed one is writable: the closed one could be replaced.
+        for (writable, real) in [("usr", "/usr/bin/apt-get"), ("opt", "/opt/tools/apk")] {
+            let box_ = Sandbox::new("writable-ancestor");
+            if real.ends_with("apk") {
+                place(&box_, real, 0o755, 0o755);
+                std::fs::create_dir_all(box_.dir.join("sbin")).unwrap();
+                std::os::unix::fs::symlink(
+                    box_.dir.join("opt/tools/apk"),
+                    box_.dir.join("sbin/apk"),
+                )
+                .unwrap();
+            } else {
+                place(&box_, real, 0o755, 0o755);
+            }
+            std::fs::set_permissions(
+                box_.dir.join(writable),
+                std::fs::Permissions::from_mode(0o777),
+            )
+            .unwrap();
+            let facts = read_of(&box_);
+            assert_eq!(facts.managers, Vec::new(), "{real}");
+            assert_eq!(facts.untrusted.len(), 1, "{real}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_merged_usr_link_is_still_trusted() {
+        // /sbin is a link that the account owns here (root's, on a real host) in a closed root,
+        // to a closed directory: both spellings are the one executable and it passes.
+        let box_ = Sandbox::new("merged-closed");
+        place(&box_, "/usr/sbin/apk", 0o755, 0o755);
+        merge(&box_, "sbin", "usr/sbin");
+        let facts = read_of(&box_);
+        assert_eq!(
+            facts.managers,
+            vec![(PackageManager::Apk, "/sbin/apk".to_owned())]
+        );
+        assert_eq!(facts.untrusted, Vec::new());
     }
 }
