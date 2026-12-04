@@ -50,6 +50,7 @@ async function fixture() {
     context: async () => "test",
     list: vi.fn<InspectorClient["list"]>((p, path) => files.list(p, path)),
     read: vi.fn<InspectorClient["read"]>((p, path) => files.read(p, path)),
+    mutate: (p, scope, action) => files.mutate(p, scope, action),
     readRange: (p, path, offset, length) => files.readRange(p, path, offset, length),
     status: vi.fn<InspectorClient["status"]>(async () => ({
       branch: "main",
@@ -1439,3 +1440,92 @@ it.each(["denied", "offline"])(
     await view.unmount();
   },
 );
+
+it("renames with F2 and validates names next to the inline input", async () => {
+  const f = await fixture();
+  const view = await render(<Inspector {...f} project={project} visible />);
+  await vi.waitFor(() => expect(row("README")).not.toBeNull());
+  row("README").focus();
+  await userEvent.keyboard("{F2}");
+  const input = view.getByRole("textbox", { name: "Rename" });
+  const invalid = async (value: string, reason: string) => {
+    await input.fill(value);
+    await userEvent.keyboard("{Enter}");
+    await expect.element(view.getByRole("alert")).toHaveTextContent(reason);
+  };
+  await invalid("", "A name is required.");
+  await invalid("one/two", "The name contains forbidden characters.");
+  await invalid("src", "That name already exists.");
+  await input.fill("renamed.txt");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(row("renamed.txt")).not.toBeNull());
+  expect(row("README")).toBeNull();
+  row("renamed.txt").focus();
+  await userEvent.keyboard("{F2}{Escape}");
+  await expect.element(input).not.toBeInTheDocument();
+  await view.getByRole("button", { name: "Project folder actions" }).click();
+  await view.getByRole("menuitem", { name: "New file", exact: true }).click();
+  await view.getByRole("textbox", { name: "Filter listed files" }).click();
+  await expect.element(view.getByRole("textbox", { name: "New file" })).not.toBeInTheDocument();
+});
+
+it("retries Keep both without replacement when the host claims the proposed name", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/README", "file");
+  const mutate = vi.spyOn(f.client, "mutate");
+  const view = await render(<Inspector {...f} project={project} visible />);
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await userEvent.click(row("src"));
+  await vi.waitFor(() => expect(row("src/README")).not.toBeNull());
+  await view.getByRole("button", { name: "Actions for README", exact: true }).last().click();
+  await view.getByRole("menuitem", { name: "Copy", exact: true }).click();
+  await view.getByRole("button", { name: "Actions for src", exact: true }).click();
+  await view.getByRole("menuitem", { name: "Paste", exact: true }).click();
+  expect(mutate).not.toHaveBeenCalled();
+  await f.files.create("p", "src/README (1)", "file");
+  await view.getByRole("button", { name: "Keep both" }).click();
+  await vi.waitFor(() => expect(row("src/README (2)")).not.toBeNull());
+  expect(mutate.mock.calls.map((call) => call[2])).toEqual([
+    { kind: "copy", from: "README", to: "src/README (1)", replace: false },
+    { kind: "copy", from: "README", to: "src/README (2)", replace: false },
+  ]);
+});
+
+it("reconciles folders after a host failure and displays its reason", async () => {
+  const f = await fixture();
+  const view = await render(<Inspector {...f} project={project} visible />);
+  await vi.waitFor(() => expect(row("README")).not.toBeNull());
+  vi.spyOn(f.client, "mutate").mockImplementationOnce(async () => {
+    await f.files.create("p", "external", "file");
+    throw new SessionCommandError({ code: "not_allowed", message: "Host denied permission." });
+  });
+  row("README").focus();
+  await userEvent.keyboard("{F2}");
+  await view.getByRole("textbox", { name: "Rename" }).fill("renamed");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(view.getByRole("alert")).toHaveTextContent("Host denied permission.");
+  await vi.waitFor(() => expect(row("external")).not.toBeNull());
+  expect(row("README")).not.toBeNull();
+  expect(row("renamed")).toBeNull();
+});
+
+it("rejects external or cross-tree drag tokens before opening a confirmation", async () => {
+  const f = await fixture();
+  const view = await render(<Inspector {...f} project={project} visible />);
+  await vi.waitFor(() => expect(row("README")).not.toBeNull());
+  const transfer = new DataTransfer();
+  transfer.setData("application/x-tauminus-inspector", "foreign");
+  row("src").dispatchEvent(
+    new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }),
+  );
+  expect(view.getByRole("region", { name: "Confirm file transfer" }).query()).toBeNull();
+  const local = new DataTransfer();
+  row("README").dispatchEvent(
+    new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: local }),
+  );
+  local.items.add(new File(["outside"], "other.txt"));
+  row("src").dispatchEvent(
+    new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: local }),
+  );
+  expect(view.getByRole("region", { name: "Confirm file transfer" }).query()).toBeNull();
+});

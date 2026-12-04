@@ -2249,6 +2249,7 @@ enum PeerFailure {
 }
 
 struct PeerExtensions {
+    copy_data: Option<bool>,
     posix_rename: bool,
     fsync: bool,
 }
@@ -2297,6 +2298,7 @@ impl Peer {
             realpath_override: None,
             handles: HashMap::new(),
             extensions: PeerExtensions {
+                copy_data: None,
                 posix_rename,
                 fsync,
             },
@@ -2458,6 +2460,9 @@ impl Handler for Peer {
 
     async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, Self::Error> {
         let mut version = Version::new();
+        if self.extensions.copy_data.is_some() {
+            version.extensions.insert("copy-data".into(), "1".into());
+        }
         if self.extensions.posix_rename {
             version.extensions.insert(POSIX_RENAME.into(), "1".into());
         }
@@ -2945,6 +2950,20 @@ impl Handler for Peer {
         self.record("extended");
         let mut data = data.as_slice();
         match request.as_str() {
+            "copy-data" if self.extensions.copy_data == Some(true) => {
+                let from = take_string(&mut data);
+                assert_eq!(&data[..16], &[0; 16]);
+                data = &data[16..];
+                let to = take_string(&mut data);
+                assert_eq!(data, &[0; 8]);
+                data = &[];
+                let bytes = self
+                    .existing(self.file_handle(&from, OpenFlags::READ)?)?
+                    .data
+                    .clone();
+                let path = self.file_handle(&to, OpenFlags::WRITE)?.to_owned();
+                self.files.get_mut(&path).unwrap().data = bytes;
+            }
             POSIX_RENAME if self.extensions.posix_rename => {
                 let from = take_string(&mut data);
                 let to = take_string(&mut data);
@@ -2964,5 +2983,23 @@ impl Handler for Peer {
         }
         assert_eq!(data, b"");
         Ok(Packet::Status(ok(id)))
+    }
+}
+
+#[tokio::test]
+async fn copy_data_prefers_server_and_falls_back_if_rejected_or_missing() {
+    for support in [Some(true), Some(false), None] {
+        let mut peer = Peer::new(true, false);
+        peer.original();
+        peer.extensions.copy_data = support;
+        let reads = Arc::clone(&peer.reads);
+        let fs = connect(peer).await;
+        let stage = fs
+            .copy_to_staged("/project/original", "/project/staged", None)
+            .await
+            .unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst) == 0, support == Some(true));
+        stage.publish_no_replace("/project/copied").await.unwrap();
+        assert_eq!(read_file(&fs, "/project/copied").await, b"original bytes");
     }
 }
