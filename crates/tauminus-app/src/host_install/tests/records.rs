@@ -1569,3 +1569,79 @@ async fn a_held_close_that_lands_after_a_cancel_leaves_nothing_open() {
     after.recover().await;
     assert_eq!(after.status(&r.web).phase, PhaseName::Idle);
 }
+
+/// The retry's handoff is in flight and a check queues the close of the original interruption.
+/// The retry then sends a command, so it changes the host, and is cancelled before the close
+/// lands. Its stop is a new interruption, which the close of the first cannot end: the check may
+/// have sampled the host before the command ran.
+#[tokio::test(start_paused = true)]
+async fn a_close_of_the_first_interruption_never_ends_the_one_a_dispatching_retry_made() {
+    for refused in [false, true] {
+        let r = rig(FACTS_APT_USER).checked().await;
+        awaiting_a_check(&r).await;
+        r.installs.dismiss(&r.web).unwrap();
+        let plan = r.plan().await.unwrap();
+        r.runs.hold_batches.store(true, Ordering::SeqCst);
+        r.runs.hold_closes.store(true, Ordering::SeqCst);
+        r.runs
+            .fail_closes
+            .store(usize::from(refused), Ordering::SeqCst);
+        r.host.on_step(|_| Reply::Hang);
+        let installs = Arc::clone(&r.installs);
+        let events = Arc::clone(&r.events);
+        let web = r.web.clone();
+        let id = plan.id.clone();
+        let run = tokio::spawn(async move { installs.run(&web, &id, None, &*events).await });
+        settle().await;
+        // The check began after the first installer was gone: its close queues behind the handoff.
+        let preflight = Arc::clone(&r.preflight);
+        let host = Arc::clone(&r.host);
+        let web = r.web.clone();
+        let check = tokio::spawn(async move {
+            preflight
+                .run_with(&web, OsFamily::Posix, 9, Some("b1".into()), &*host)
+                .await
+                .unwrap();
+        });
+        settle().await;
+        // The handoff commits and the retry sends its command.
+        r.runs.hold_batches.store(false, Ordering::SeqCst);
+        r.runs.release_batch.notify_one();
+        settle().await;
+        assert_eq!(
+            r.host.steps_run().len(),
+            2,
+            "{refused}: the command was sent"
+        );
+        // It is cancelled, and its installer is gone: its end is queued while the close is held.
+        r.host.answer_idle(&["idle"; 1000]);
+        r.installs.cancel(&r.web).unwrap();
+        settle().await;
+        r.runs.hold_closes.store(false, Ordering::SeqCst);
+        r.runs.release_close.notify_one();
+        settle().await;
+        run.await.unwrap().unwrap();
+        check.await.unwrap();
+        settle().await;
+        // The new interruption is there, in memory and in a row, and through a restart.
+        let status = r.installs.status_now(&r.web).await;
+        assert!(status.unknown_since_ms.is_some(), "{refused}: {status:?}");
+        let open: Vec<_> = r
+            .runs
+            .rows()
+            .into_iter()
+            .filter(|row| row.phase != RunPhase::Ended)
+            .collect();
+        assert_eq!(open.len(), 1, "{refused}: {:?}", r.runs.rows());
+        assert_eq!(open[0].phase, RunPhase::AwaitingCheck, "{refused}");
+        let after = restarted(&r);
+        after.recover().await;
+        assert!(
+            after.status(&r.web).unknown_since_ms.is_some(),
+            "{refused}: lost at a restart"
+        );
+        // Only a check that began after the retry's stop ends it.
+        r.rescan().await;
+        assert_eq!(after.status(&r.web).unknown_since_ms, None, "{refused}");
+    }
+}

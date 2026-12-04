@@ -947,7 +947,8 @@ fn interruptions(
 
 fn interrupted(slot: &Slot, current: Option<&Binding>) -> Vec<InterruptedView> {
     let mut all: Vec<_> = interruptions(slot, current).map(|(view, _)| view).collect();
-    all.sort_by_key(|v| v.since_ms);
+    // By time, then by endpoint: the order does not depend on the order the entries were made.
+    all.sort_by(|a, b| (a.since_ms, &a.endpoint).cmp(&(b.since_ms, &b.endpoint)));
     all
 }
 

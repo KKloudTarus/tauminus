@@ -305,9 +305,13 @@ impl HostInstalls {
         // The entries leave the slot only now that the store has the close. A refused close puts
         // them back to waiting, so the next qualifying check closes them again.
         let mut slots = locked(&self.slots);
-        let Some(slot) = slots.get_mut(host) else {
-            return;
-        };
+        if let Some(slot) = slots.get_mut(host) {
+            Self::closed(slot, closing, closed);
+        }
+    }
+
+    /// Applies how the close of some entries ended to the slot.
+    fn closed(slot: &mut Slot, closing: Vec<(String, u64, Binding)>, closed: bool) {
         for (run, since_ms, binding) in closing {
             let Some(at) = slot.pending.iter().position(|p| p.run == run && p.closing) else {
                 continue;
@@ -318,11 +322,18 @@ impl HostInstalls {
                 // The result of that interruption said the host was unknown. A check has read
                 // it since, so the slot no longer holds the result: the record of it stays in
                 // its row, and the message comes only from what is still pending.
-                if matches!(
-                    &slot.phase,
-                    Phase::Ended { plan, outcome: Outcome::Interrupted(_) }
-                        if plan.as_str() == run || Some(plan.as_str()) == carried.as_deref()
-                ) && slot.result_binding.as_ref() == Some(&binding)
+                // A newer interruption on the same row keeps the result: it is theirs.
+                let newer = slot
+                    .pending
+                    .iter()
+                    .any(|p| Some(p.run.as_str()) == carried.as_deref() || p.run == run);
+                if !newer
+                    && matches!(
+                        &slot.phase,
+                        Phase::Ended { plan, outcome: Outcome::Interrupted(_) }
+                            if plan.as_str() == run || Some(plan.as_str()) == carried.as_deref()
+                    )
+                    && slot.result_binding.as_ref() == Some(&binding)
                 {
                     slot.phase = Phase::Idle;
                     slot.plan = None;
@@ -334,7 +345,13 @@ impl HostInstalls {
                 // now: the retry's when its handoff was acknowledged (the older row is already
                 // ended), else the entry's own.
                 let carrier = slot.pending[at].acked.take();
-                if let Some(retry) = carrier {
+                // The retry that carried it has since ended with an interruption of its own,
+                // which shows this one's history: this entry is that one now.
+                if let Some(retry) = &carrier
+                    && slot.pending.iter().any(|p| p.run == retry.id)
+                {
+                    slot.pending.remove(at);
+                } else if let Some(retry) = carrier {
                     slot.pending[at].run.clone_from(&retry.id);
                     slot.pending[at].record = retry.clone();
                     if let Some(record) = slot.record.as_mut().filter(|r| r.id == retry.id) {

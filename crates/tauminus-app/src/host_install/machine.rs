@@ -215,10 +215,14 @@ impl HostInstalls {
         // entry says which that is. A run whose row is, or is about to be, that carrier while the
         // close of the interruption is in flight is written as carrying it, and as ended only if
         // that close lands: the writer decides when it knows how the close ended.
-        if let Some(entry) = slot
-            .pending
-            .iter()
-            .find(|p| p.carries(&own.id) && p.closing && p.closing_job.is_some())
+        // That holds only for a run that sent nothing. One that dispatched a command changed the
+        // host, and its stop starts a NEW interruption, with its own confirmation, that the close
+        // of the earlier one cannot end: it falls through to the unconditional path below.
+        if !slot.sent
+            && let Some(entry) = slot
+                .pending
+                .iter()
+                .find(|p| p.carries(&own.id) && p.closing && p.closing_job.is_some())
         {
             let mut carrying = own.clone();
             carrying.inherits_since_ms = Some(entry.since_ms);
@@ -243,6 +247,17 @@ impl HostInstalls {
                 Some(self.clock.unix_ms()),
                 None,
             ));
+        }
+        // The new interruption shows the history of an earlier one whose close is in flight, and
+        // is its own instance: the close of that one names that one.
+        let mut own = own;
+        let history = slot
+            .pending
+            .iter()
+            .find(|p| p.carries(&own.id) && p.closing && p.run != own.id)
+            .map(|p| p.since_ms);
+        if let Some(since) = history {
+            own.inherits_since_ms = Some(own.inherits_since_ms.map_or(since, |s| s.min(since)));
         }
         let kept = slot
             .pending

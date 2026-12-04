@@ -62,11 +62,14 @@ enum Ev {
     /// the retry is cancelled before its first command and queues its final write, and the close
     /// then lands or is refused.
     HeldCloseCancel,
+    /// The same, but the retry sends its command before it is cancelled: it changed the host, so
+    /// its stop is a new interruption that the close of the first cannot end.
+    HeldCloseDispatchCancel,
     /// A claim whose first write is slow: a check in flight completes while it is pending.
     ClaimSlow,
 }
 
-const EVENTS: [Ev; 23] = [
+const EVENTS: [Ev; 24] = [
     Ev::Claim,
     Ev::Retry,
     Ev::Cancel,
@@ -88,6 +91,7 @@ const EVENTS: [Ev; 23] = [
     Ev::LostLink,
     Ev::CancelWhileOpening,
     Ev::HeldCloseCancel,
+    Ev::HeldCloseDispatchCancel,
     Ev::CloseFailsOnce,
     Ev::CloseFailsTwice,
 ];
@@ -270,7 +274,8 @@ impl Sim {
             Ev::Claim | Ev::Retry => self.claim(ev, false).await,
             Ev::ClaimSlow => self.claim(ev, true).await,
             Ev::CancelWhileOpening => self.cancel_while_opening().await,
-            Ev::HeldCloseCancel => self.held_close_cancel().await,
+            Ev::HeldCloseCancel => self.held_close_cancel(false).await,
+            Ev::HeldCloseDispatchCancel => self.held_close_cancel(true).await,
             Ev::OfferOnly => {
                 let planned = self.installs.plan(&self.r.web, InstallRuntime::Tmux).await;
                 assert_eq!(planned.is_ok(), self.plannable(), "{:?}", self.log);
@@ -525,7 +530,7 @@ impl Sim {
     /// cancelled before its first command; its final write is queued while the close is held,
     /// and the close then lands or is refused, as the store was told. Nothing was sent, so no
     /// installer exists after it.
-    async fn held_close_cancel(&mut self) {
+    async fn held_close_cancel(&mut self, dispatch: bool) {
         if !self.plannable() {
             return;
         }
@@ -536,7 +541,9 @@ impl Sim {
             return;
         };
         let open = Arc::new(Notify::new());
-        *locked(&self.r.host.open_gate) = Some(Arc::clone(&open));
+        if !dispatch {
+            *locked(&self.r.host.open_gate) = Some(Arc::clone(&open));
+        }
         let plan = self
             .installs
             .plan(&self.r.web, InstallRuntime::Tmux)
@@ -565,7 +572,11 @@ impl Sim {
             self.r.runs.hold_batches.store(false, Ordering::SeqCst);
             self.r.runs.release_batch.notify_one();
             settle().await;
-            // The retry is cancelled before its first command, and its end is queued.
+            // The retry is cancelled, before its first command or (when it dispatched) after it
+            // was sent and the installer is gone, and its end is queued while the close is held.
+            if dispatch {
+                self.answers("idle");
+            }
             let _ = self.installs.cancel(&self.r.web);
             *locked(&self.r.host.open_gate) = None;
             open.notify_waiters();
@@ -579,9 +590,20 @@ impl Sim {
         self.r.runs.hold_closes.store(false, Ordering::SeqCst);
         *locked(&self.r.host.open_gate) = None;
         self.apply_check(&check);
-        self.absorb_failures();
+        let created = self.absorb_failures();
         self.model.alive = false;
         self.answers("idle");
+        if dispatch && !created {
+            // A command was sent, so the stop of the retry is a new interruption of this endpoint:
+            // it replaces the first one's entry, and is closed only by a check that began after it.
+            let binding = self.model.now;
+            self.model.open.retain(|o| o.binding != binding);
+            self.model.open.push(Open {
+                binding,
+                gone_at: self.n,
+                blocked: false,
+            });
+        }
     }
 
     /// The installer's command ends on its own, with a failure or a dropped link.
@@ -791,6 +813,7 @@ impl Sim {
                 Ev::OfferOnly,
                 Ev::CancelWhileOpening,
                 Ev::HeldCloseCancel,
+                Ev::HeldCloseDispatchCancel,
             ]);
         }
         if self.model.offered {
@@ -1345,7 +1368,9 @@ fn a_held_close_refused_after_a_cancel_keeps_the_warning_through_a_restart() {
 }
 
 /// Every order, up to six events, of the handoff, the close with and without a refusal, the end of
-/// the retry (cancelled before a command, failed) and a restart.
+/// the retry (cancelled before a command, cancelled after one was sent, failed) and a restart: an
+/// instance is closed only by a check that began after its own stop, and the new interruption of
+/// a retry that sent a command is never closed by the close of the first.
 #[test]
 fn every_order_of_the_handoff_close_and_retry_end_up_to_six_events_keeps_the_invariants() {
     use Ev::{ClaimSlow, CloseFailsOnce, FailedFinish, HeldCloseCancel, Restart};
@@ -1372,4 +1397,32 @@ fn every_order_of_the_handoff_close_and_retry_end_up_to_six_events_keeps_the_inv
         layer = next;
     }
     run_all(all);
+}
+
+/// Vinh's order: the handoff is in flight, a check queues the close of the first interruption,
+/// the retry dispatches and is cancelled, the close lands or is refused, and the process restarts.
+#[test]
+fn a_dispatching_retry_keeps_its_own_interruption_whatever_becomes_of_the_close() {
+    use Ev::{
+        Cancel, CheckStart, Claim, CloseFailsOnce, ConfirmStop, HeldCloseDispatchCancel, Restart,
+    };
+    run_all(vec![
+        vec![
+            Claim,
+            Cancel,
+            ConfirmStop,
+            CheckStart,
+            HeldCloseDispatchCancel,
+            Restart,
+        ],
+        vec![
+            Claim,
+            Cancel,
+            ConfirmStop,
+            CheckStart,
+            CloseFailsOnce,
+            HeldCloseDispatchCancel,
+            Restart,
+        ],
+    ]);
 }
