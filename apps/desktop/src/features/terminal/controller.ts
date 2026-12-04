@@ -229,6 +229,11 @@ export class TerminalController {
   #opening = false;
   #startupClipboard: string[] = [];
   #startupClipboardBytes = 0;
+  #coalescedClipboard = 0;
+  #clipboardSkipped: { sessionId: number; count: number } | undefined;
+  getClipboardSkipped = () => this.#clipboardSkipped;
+
+  #clipboardWriterEpoch: number | undefined;
   // xterm parses asynchronously. Its callbacks consume scheduler chunks in write order.
   #lastSubmittedEpoch: number | undefined;
   readonly #submissionEpochs: { epoch: number; bytes: number }[] = [];
@@ -1069,39 +1074,68 @@ export class TerminalController {
         .catch(() => {});
       return;
     }
-    if (!gate) return;
-    if (sessionId === undefined) {
-      if (
-        this.#opening &&
-        this.#startupClipboard.length < 64 &&
-        this.#startupClipboardBytes + raw.length <= MAX_OSC52_PAYLOAD + 16
-      ) {
-        this.#startupClipboard.push(raw);
-        this.#startupClipboardBytes += raw.length;
-      }
-      return;
+    if (!gate || (sessionId === undefined && !this.#opening)) return;
+    // Only the payload is needed for writes. Retain a bounded suffix, so
+    // the last permissible clipboard value is never replaced by an older one.
+    while (
+      this.#startupClipboard.length >= 64 ||
+      this.#startupClipboardBytes + parsed.payload.length > MAX_OSC52_PAYLOAD
+    ) {
+      const removed = this.#startupClipboard.shift();
+      if (removed === undefined) break;
+      this.#startupClipboardBytes -= removed.length;
+      this.#coalescedClipboard++;
     }
-    void gate
-      .osc52Write(sessionId, parsed.payload)
-      .then((outcome) => {
-        if (this.#disposed || this.#session?.id !== sessionId) return;
-        if (outcome.kind === "allowed") {
-          if (this.#clipboardBlocked) {
-            this.#clipboardBlocked = undefined;
+    this.#startupClipboard.push(parsed.payload);
+    this.#startupClipboardBytes += parsed.payload.length;
+    if (sessionId !== undefined) void this.#drainClipboard(sessionId);
+  }
+
+  async #drainClipboard(sessionId: number): Promise<void> {
+    const epoch = this.#openEpoch;
+    if (this.#clipboardWriterEpoch === epoch || !this.#clipboardGate) return;
+    this.#clipboardWriterEpoch = epoch;
+    const current = () =>
+      !this.#disposed && this.#openEpoch === epoch && this.#session?.id === sessionId;
+    try {
+      while (current()) {
+        if (this.#coalescedClipboard) {
+          this.#clipboardSkipped = {
+            sessionId,
+            count: this.#coalescedClipboard + (this.#clipboardSkipped?.count ?? 0),
+          };
+          this.#notify();
+          this.#coalescedClipboard = 0;
+        }
+        const payload = this.#startupClipboard.shift();
+        if (payload === undefined) return;
+        this.#startupClipboardBytes -= payload.length;
+        try {
+          // oxlint-disable-next-line no-await-in-loop -- Clipboard writes must complete in arrival order.
+          const outcome = await this.#clipboardGate.osc52Write(sessionId, payload);
+          if (!current()) return;
+          if (outcome.kind === "allowed") {
+            if (this.#clipboardBlocked) {
+              this.#clipboardBlocked = undefined;
+              this.#notify();
+            }
+          } else {
+            const prev = this.#clipboardBlocked;
+            this.#clipboardBlocked = {
+              sessionId,
+              hostId: outcome.hostId,
+              access: "write",
+              count: prev?.sessionId === sessionId ? prev.count + 1 : 1,
+            };
             this.#notify();
           }
-          return;
+        } catch {
+          /* Continue processing later requests when the clipboard is unavailable. */
         }
-        const prev = this.#clipboardBlocked;
-        this.#clipboardBlocked = {
-          sessionId,
-          hostId: outcome.hostId,
-          access: "write",
-          count: prev?.sessionId === sessionId ? prev.count + 1 : 1,
-        };
-        this.#notify();
-      })
-      .catch(() => {});
+      }
+    } finally {
+      if (this.#clipboardWriterEpoch === epoch) this.#clipboardWriterEpoch = undefined;
+    }
   }
 
   get status(): TerminalStatus {
@@ -1581,6 +1615,8 @@ export class TerminalController {
     this.#openEpoch += 1;
     this.#startupClipboard = [];
     this.#startupClipboardBytes = 0;
+    this.#coalescedClipboard = 0;
+    this.#clipboardSkipped = undefined;
     this.#openingAbort?.abort();
     this.#retireWebgl();
     this.#guard?.dispose();
@@ -1626,6 +1662,8 @@ export class TerminalController {
     };
     this.#startupClipboard = [];
     this.#startupClipboardBytes = 0;
+    this.#coalescedClipboard = 0;
+    this.#clipboardSkipped = undefined;
     const epoch = ++this.#openEpoch;
     const current = () => epoch === this.#openEpoch && !this.#disposed;
     /** This session already ended, perhaps before `open` returned. */
@@ -1651,6 +1689,7 @@ export class TerminalController {
           ended = true;
           if (!current()) return;
           this.#session = undefined;
+          this.#clipboardSkipped = undefined;
           this.#recorder?.flush();
           if (
             lost &&
@@ -1675,15 +1714,13 @@ export class TerminalController {
         if (ended) {
           this.#startupClipboard = [];
           this.#startupClipboardBytes = 0;
+          this.#coalescedClipboard = 0;
           // The exit callback already handled this session.
           this.#settleOpened?.(undefined);
           return;
         }
         this.#session = opened;
-        const clipboard = this.#startupClipboard;
-        this.#startupClipboard = [];
-        this.#startupClipboardBytes = 0;
-        for (const raw of clipboard) this.#handleOsc52(raw);
+        void this.#drainClipboard(opened.id);
         this.#settleOpened?.(opened);
         this.#watchLink();
         if (this.#afterLoss) {
@@ -1701,6 +1738,7 @@ export class TerminalController {
         this.#opening = false;
         this.#startupClipboard = [];
         this.#startupClipboardBytes = 0;
+        this.#coalescedClipboard = 0;
         this.#settleOpened?.(undefined);
         // Questions the connect left unanswered no longer matter.
         for (const pending of this.#prompts.splice(0)) pending.resolve(CANCEL);

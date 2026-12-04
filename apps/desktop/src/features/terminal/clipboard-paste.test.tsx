@@ -279,6 +279,69 @@ describe("OSC 52 clipboard policy", () => {
     expect(backend.systemClipboard).toBe("initial-clipboard");
   });
 
+  it.each(["count", "bytes"])(
+    "applies the newest permitted startup write under %s pressure",
+    async (pressure) => {
+      const backend = new FakeClipboardBackend();
+      const sessions = new FakeSessions();
+      const regular = sessions.open.bind(sessions);
+      let finish!: () => void;
+      vi.spyOn(sessions, "open").mockImplementation(async (...args) => {
+        const session = await regular(...args);
+        backend.registerSession(session.id, "host");
+        await backend.client.allowSession(session.id, "write");
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        return session;
+      });
+      const write = backend.client.osc52Write.bind(backend.client);
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const gate = vi
+        .spyOn(backend.client, "osc52Write")
+        .mockImplementation(async (id, payload) => {
+          await hold;
+          return write(id, payload);
+        });
+      const controller = new TerminalController(sessions, {
+        spec: hostSpec("host", "test"),
+        clipboardGate: backend.client,
+      });
+
+      controllers.push(controller);
+      await render(
+        <div style={{ width: 640, height: 320 }}>
+          <TerminalView controller={controller} className="h-full w-full" />
+        </div>,
+      );
+      await vi.waitUntil(() => Boolean(finish));
+      const values =
+        pressure === "count"
+          ? Array.from({ length: 65 }, (_, i) => String(i))
+          : ["a".repeat(500000), "b".repeat(500000)];
+      // oxlint-disable-next-line no-await-in-loop -- Finish parsing each complete request before sending the next one.
+      for (const value of values) await writeOut(controller, `\u001b]52;c;${btoa(value)}\u0007`);
+      expect(gate).not.toHaveBeenCalled();
+      finish();
+      await vi.waitFor(() => expect(gate).toHaveBeenCalledTimes(1));
+      expect(controller.getClipboardSkipped()).toEqual({
+        sessionId: controller.sessionId,
+        count: 1,
+      });
+      release();
+      await vi.waitFor(() => expect(backend.systemClipboard === values.at(-1)).toBe(true));
+      expect(gate.mock.calls.map(([id, payload]) => [id, payload.length])).toEqual(
+        values.slice(1).map((value) => [controller.sessionId, btoa(value).length]),
+      );
+      expect(
+        gate.mock.calls.every(([, payload], index) => atob(payload) === values[index + 1]),
+      ).toBe(true);
+    },
+  );
+
   it("denies OSC 52 write by default and leaves the system clipboard unchanged", async () => {
     const backend = new FakeClipboardBackend();
     const sessions = new FakeSessions();
