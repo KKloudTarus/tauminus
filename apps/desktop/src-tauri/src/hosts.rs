@@ -1300,24 +1300,6 @@ pub(crate) async fn ssh_config_aliases(config: State<'_, SshConfig>) -> Result<u
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
-/// Imports `~/.ssh/config` into the "SSH config" group. Hosts already saved
-/// are skipped, so importing again adds only new ones.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn hosts_import_ssh_config(
-    hosts: State<'_, Hosts>,
-    config: State<'_, SshConfig>,
-) -> Result<ImportResult, CommandError> {
-    let config = config.0.as_ref().ok_or_else(|| {
-        CommandError::new(
-            ErrorCode::StoreFailed,
-            "no home directory to read ~/.ssh/config from",
-        )
-    })?;
-    let (report, inventory) = hosts.book()?.import(config).await?;
-    Ok(import_result(report, &inventory))
-}
-
 /// Skipped hosts listed to the view, and the longest name or reason shown:
 /// a file may skip thousands, each with text it chose.
 const MAX_SKIPPED: usize = 50;
