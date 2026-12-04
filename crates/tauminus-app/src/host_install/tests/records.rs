@@ -773,6 +773,7 @@ fn stored(r: &Rig, id: &str, binding: &str, started_ms: u64, phase: RunPhase) ->
             started_ms,
             inherits_since_ms: None,
             endpoint: format!("ops@{binding}.example:22"),
+            programs: String::new(),
         },
         phase,
         outcome: awaiting.then_some(StoredOutcome::Interrupted),
@@ -1644,4 +1645,38 @@ async fn a_close_of_the_first_interruption_never_ends_the_one_a_dispatching_retr
         r.rescan().await;
         assert_eq!(after.status(&r.web).unknown_since_ms, None, "{refused}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_asks_the_stop_check_with_the_programs_of_the_runs_record() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    let mut held = stored(&r, "run-a", "b1", 5_000, RunPhase::Held);
+    held.record.programs = "dnf|dnf5|microdnf|rpm|yum|/usr/bin/dnf5".into();
+    *locked(&r.runs.rows) = vec![held];
+    r.host.answer_idle(&["busy"; 1000]);
+    let after = restarted(&r);
+    after.recover().await;
+    settle().await;
+    tokio::time::advance(Duration::from_secs(25)).await;
+    settle().await;
+    // No pid survived the restart: the check carries no pid, and the names and the path of the
+    // record, as its own word.
+    let asked: Vec<Vec<String>> = locked(&r.host.requests)
+        .iter()
+        .filter(|req| {
+            let script = req.argv.get(2).map_or("", String::as_str);
+            script == facts::idle_script(true) || script == facts::idle_script(false)
+        })
+        .map(|req| req.argv.clone())
+        .collect();
+    assert_ne!(asked.len(), 0);
+    for argv in asked {
+        assert_eq!(argv.get(5).map(String::as_str), Some(""), "{argv:?}");
+        assert_eq!(
+            argv.get(6).map(String::as_str),
+            Some("dnf|dnf5|microdnf|rpm|yum|/usr/bin/dnf5"),
+            "{argv:?}"
+        );
+    }
+    assert_eq!(after.status(&r.web).phase, PhaseName::Held);
 }

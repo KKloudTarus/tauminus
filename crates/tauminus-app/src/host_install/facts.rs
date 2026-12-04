@@ -643,6 +643,31 @@ pub(super) fn manual_for(facts: &HostFacts) -> Option<&'static str> {
         })
 }
 
+/// The names and the canonical path of the program a plan runs, joined by `|`, for the record of the
+/// run: what the stop check matches a process against, after a restart that lost the pid. The
+/// names are the manager's own, its allowlisted name, the basename of its canonical path (dnf is
+/// dnf5 on Fedora, yum is dnf) and what it spawns; the path is the file itself.
+pub(super) fn derived_programs(manager: PackageManager, canonical: &str) -> String {
+    let helpers: &[&str] = match manager {
+        PackageManager::Apt => &["apt", "apt-get", "dpkg"],
+        PackageManager::Dnf | PackageManager::Yum => &["dnf", "dnf5", "yum", "microdnf", "rpm"],
+        PackageManager::Zypper => &["zypper", "rpm"],
+        PackageManager::Apk => &["apk"],
+        PackageManager::Pacman => &["pacman"],
+        PackageManager::Pkg => &["pkg"],
+        PackageManager::Port => &["port"],
+    };
+    let mut names: Vec<String> = helpers.iter().map(|n| (*n).to_owned()).collect();
+    names.push(manager.program().to_owned());
+    if let Some(base) = canonical.rsplit('/').next().filter(|b| !b.is_empty()) {
+        names.push(base.to_owned());
+    }
+    names.sort();
+    names.dedup();
+    names.push(canonical.to_owned());
+    names.join("|")
+}
+
 /// The read-only check that no package manager is running, used to confirm that a stopped
 /// install is gone. Process names are matched whole, by name only, and nothing is signalled.
 ///
@@ -654,7 +679,9 @@ pub(super) fn manual_for(facts: &HostFacts) -> Option<&'static str> {
 /// installer, so the answer is unknown. Any shape or matcher failure is unknown too.
 pub(super) fn idle_script(root: bool) -> String {
     let mut names: Vec<&str> = PackageManager::ALL.iter().map(|m| m.program()).collect();
-    names.extend(["apt", "dpkg", "rpm"]);
+    // What a manager runs or becomes: apt and dpkg for apt-get, rpm, dnf5 and microdnf for dnf and
+    // yum (dnf is a link to dnf5 on Fedora, yum a link to dnf).
+    names.extend(["apt", "dpkg", "rpm", "dnf5", "microdnf"]);
     let proof = if root {
         r#"$1 == "root" && NF >= 3"#
     } else {
@@ -668,6 +695,21 @@ pub(super) fn idle_script(root: bool) -> String {
 tok=${{1:-}}
 pid=${{2:-}}
 case $pid in ''|*[!0-9]*) pid='';; esac
+# The third word is the names and the canonical path of the program this run was planned with,
+# joined by `|`: what a restarted process knows of the installer, from its record. It adds to the
+# fixed names below and can only hold the slot.
+progs=${{3:-}}
+case $progs in *[!A-Za-z0-9._+/|-]*) progs='';; esac
+extra=''
+paths=''
+set -f
+oldifs=$IFS
+IFS='|'
+for e in $progs; do
+  case $e in /*) paths="$paths $e";; ?*) extra="$extra|$e";; esac
+done
+IFS=$oldifs
+set +f
 printf 'tauminus-begin %s\n' "$tok"
 say() {{ printf '%s\ntauminus-end %s\n' "$1" "$tok"; exit 0; }}
 # With the pid, the answer is the pid's: a process of that number exists or it does not, whatever
@@ -700,8 +742,19 @@ if ! printf '%s
 ' "$list" | awk -v me="$me" '{proof} {{ ok = 1 }} END {{ exit !ok }}'; then say unknown; fi
 names=$(printf '%s
 ' "$list" | awk '{{ $1 = ""; $2 = ""; sub(/^ +/, ""); n = split($0, a, "/"); print a[n] }}') || {{ say unknown; }}
+# The program's own file, named by its canonical path, is evidence beside its name: a process that
+# runs that very file (the same inode, as the kernel says for /proc/<pid>/exe where it can be read),
+# or whose command line starts with that path, holds the slot, whatever it is called.
+args=$(ps -A -o args= 2>/dev/null) || args=''
+for p in $paths; do
+  for e in /proc/[0-9]*/exe; do
+    if [ -e "$e" ] && [ "$e" -ef "$p" ]; then say busy; fi
+  done
+  if printf '%s
+' "$args" | awk -v p="$p" '$1 == p {{ found = 1 }} END {{ exit !found }}'; then say busy; fi
+done
 printf '%s
-' "$names" | grep -q -x -E '{names}'
+' "$names" | grep -q -x -E '{names}'"$extra"
 case $? in 0) say busy;; 1) if [ -n "$only_holds" ]; then say unknown; else say idle; fi;; *) say unknown;; esac
 "#,
         proof = proof,
@@ -2635,5 +2688,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The idle check for a run with no pid (found at start), given the names and the canonical
+    /// path its record kept.
+    #[cfg(unix)]
+    fn idle_with_programs(box_: &Sandbox, programs: &str) -> String {
+        box_.idle_of(&idle_script(true), &["tauminus", "tok", "", programs])
+    }
+
+    /// A `ps` that lists processes by name and, for the full command line, by what they were run as.
+    #[cfg(unix)]
+    fn ps_names_and_args(box_: &Sandbox, rows: &str, args: &str) {
+        let rows = rows.replace('\n', "\\n");
+        let args = args.replace('\n', "\\n");
+        box_.stub(
+            "ps",
+            &format!(
+                "case \"$*\" in *args=*) printf '{args}\\n';; *user=*) printf '{rows}\\n';; *) exit 1;; esac"
+            ),
+        );
+    }
+
+    #[test]
+    fn the_programs_of_a_run_are_derived_from_the_manager_it_was_planned_with() {
+        let has = |programs: &str, name: &str| programs.split('|').any(|p| p == name);
+        // dnf is a link to dnf5 on Fedora: the allowlisted name and the canonical one are both there.
+        let dnf = derived_programs(PackageManager::Dnf, "/usr/bin/dnf5");
+        for name in ["dnf", "dnf5", "yum", "microdnf", "rpm", "/usr/bin/dnf5"] {
+            assert!(has(&dnf, name), "{dnf}");
+        }
+        // yum is a link to dnf.
+        let yum = derived_programs(PackageManager::Yum, "/usr/bin/dnf");
+        for name in ["yum", "dnf", "/usr/bin/dnf"] {
+            assert!(has(&yum, name), "{yum}");
+        }
+        let apt = derived_programs(PackageManager::Apt, "/usr/bin/apt-get");
+        for name in ["apt", "apt-get", "dpkg", "/usr/bin/apt-get"] {
+            assert!(has(&apt, name), "{apt}");
+        }
+        // The canonical file's own name is kept, whatever it is.
+        let odd = derived_programs(PackageManager::Dnf, "/usr/libexec/dnf-real");
+        assert!(
+            has(&odd, "dnf-real") && has(&odd, "/usr/libexec/dnf-real"),
+            "{odd}"
+        );
+        // Only what the record names: the line is plain words and paths for the script.
+        assert!(
+            odd.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+/|-".contains(&b))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_a_restart_a_live_root_installer_keeps_the_slot_by_the_names_of_its_record() {
+        let me = |b: &Sandbox| account(b);
+        // dnf5 is listed and nothing else: busy, with or without a record.
+        let b = Sandbox::new("live-dnf5");
+        ps_stub(
+            &b,
+            "procps",
+            &format!("root 1 init\nroot 100 dnf5\n{} 500 sh\n", me(&b)),
+        );
+        assert_eq!(
+            idle_with_programs(&b, "dnf|dnf5|rpm|yum|microdnf|/usr/bin/dnf5"),
+            "busy"
+        );
+        assert_eq!(b.idle(&idle_script(true)), "busy");
+        // A binary the fixed names do not know, named by its record, holds the slot; without the
+        // record the same listing reads idle.
+        let b = Sandbox::new("live-renamed");
+        ps_stub(
+            &b,
+            "procps",
+            &format!("root 1 init\nroot 100 dnf-real\n{} 500 sh\n", me(&b)),
+        );
+        let programs = derived_programs(PackageManager::Dnf, "/usr/libexec/dnf-real");
+        assert_eq!(idle_with_programs(&b, &programs), "busy");
+        assert_eq!(b.idle(&idle_script(true)), "idle");
+        // The file itself is evidence beside its name: a process whose command line starts with the
+        // canonical path holds the slot whatever it is called.
+        let b = Sandbox::new("live-by-path");
+        ps_names_and_args(
+            &b,
+            &format!("root 1 init\nroot 100 renamed\n{} 500 sh\n", me(&b)),
+            "/sbin/init\n/usr/libexec/dnf-real install -y tmux\n",
+        );
+        assert_eq!(idle_with_programs(&b, &programs), "busy");
+        // Idle only when none of the names is listed and no process runs the file.
+        let b = Sandbox::new("none-listed");
+        ps_names_and_args(
+            &b,
+            &format!("root 1 init\nroot 100 sshd\n{} 500 sh\n", me(&b)),
+            "/sbin/init\n/usr/sbin/sshd -D\n",
+        );
+        assert_eq!(idle_with_programs(&b, &programs), "idle");
+        // A record with anything but names and paths is ignored: the fixed names stand.
+        assert_eq!(idle_with_programs(&b, "dnf; id"), "idle");
     }
 }

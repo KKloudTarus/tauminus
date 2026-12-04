@@ -1135,6 +1135,7 @@ fn install_run(id: &str, host: &str, phase: &str, started_ms: i64) -> InstallRun
         why: None,
         inherits_since_ms: None,
         endpoint: "ops@web.example:22".into(),
+        programs: "apt|apt-get|dpkg|/usr/bin/apt-get".into(),
     }
 }
 

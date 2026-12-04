@@ -427,6 +427,11 @@ impl HostInstalls {
             binding,
             root,
             pid: slot.installer_pid,
+            programs: slot
+                .record
+                .as_ref()
+                .map(|r| r.programs.clone())
+                .unwrap_or_default(),
         })
     }
 

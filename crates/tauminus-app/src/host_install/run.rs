@@ -483,6 +483,7 @@ impl HostInstalls {
             "tauminus".to_owned(),
             token.clone(),
             held.pid.map(|p| p.to_string()).unwrap_or_default(),
+            held.programs.clone(),
         ]);
         idle.max_output = facts::IDLE_REPLY_CAP;
         idle.timeout = IDLE_TIMEOUT;
@@ -562,6 +563,8 @@ pub(super) struct Held {
     pub(super) root: bool,
     /// The pid the installer's command announced, when this process saw it.
     pub(super) pid: Option<u32>,
+    /// The names and the canonical path of the manager, from the record of the run.
+    pub(super) programs: String,
 }
 
 /// What one command's result means for the run.

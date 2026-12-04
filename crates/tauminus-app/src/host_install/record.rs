@@ -34,6 +34,10 @@ pub struct RunRecord {
     pub binding: Binding,
     /// `user@host:port` of that endpoint, as the panel names it. Empty for This computer.
     pub endpoint: String,
+    /// The names and the canonical path of the manager the plan ran, joined by `|`: what the stop
+    /// check matches a process against when a restart has lost the pid. Empty for a row written
+    /// before this was kept, which falls back to the fixed names.
+    pub programs: String,
     /// The installer ran as root or through `sudo`.
     pub root: bool,
     pub started_ms: u64,
@@ -122,6 +126,7 @@ impl HostInstalls {
             digest: plan.digest.clone(),
             binding: plan.binding.clone(),
             endpoint: plan.endpoint.clone(),
+            programs: plan.programs.clone(),
             // Every install runs as root or through `sudo`: the stop check must see root.
             root: true,
             started_ms: self.clock.unix_ms(),
@@ -420,6 +425,7 @@ impl HostInstalls {
             binding: record.binding.clone(),
             root: record.root,
             pid: None,
+            programs: record.programs.clone(),
         };
         let mut slots = locked(&self.slots);
         let slot = slots.entry(host.clone()).or_insert_with(Slot::new);
@@ -436,6 +442,7 @@ impl HostInstalls {
                     binding: shown.binding.clone(),
                     root: shown.root,
                     pid: None,
+                    programs: shown.programs.clone(),
                 },
             ));
             slot.pending.push(Pending {

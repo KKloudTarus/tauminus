@@ -235,6 +235,8 @@ pub struct InstallRunRecord {
     pub binding: Option<String>,
     /// `user@host:port` of that endpoint, for the panel. Empty for This computer.
     pub endpoint: String,
+    /// The names and the canonical path of the manager the plan ran, joined by `|`.
+    pub programs: String,
     /// The installer ran as root or through `sudo`, so a check must see root's processes.
     pub root: bool,
     pub started_ms: i64,
@@ -705,6 +707,7 @@ impl InstallRunRecord {
         text("install digest", &self.argv_digest, MAX_NAME_BYTES)?;
         opt_text("install binding", self.binding.as_deref(), MAX_NAME_BYTES)?;
         text("install endpoint", &self.endpoint, MAX_NAME_BYTES)?;
+        text("install programs", &self.programs, MAX_INSTALL_ARGV_BYTES)?;
         let bad = |why| StateError::Invalid {
             what: "install run",
             why,

@@ -2439,7 +2439,7 @@ fn a_version_1_file_moves_to_version_2_with_its_workspaces() {
     drop(store);
     let conn = Connection::open(dir.db()).unwrap();
     assert_eq!(schema::version(&conn).unwrap(), schema::latest());
-    assert_eq!(schema::latest(), 9);
+    assert_eq!(schema::latest(), 10);
 }
 
 #[test]
@@ -2629,6 +2629,7 @@ fn run_row(id: &str, phase: &str) -> tauminus_app::state::InstallRunRecord {
         why: None,
         inherits_since_ms: None,
         endpoint: "ops@web.example:22".into(),
+        programs: "apt|apt-get|dpkg|/usr/bin/apt-get".into(),
     }
 }
 
@@ -2708,7 +2709,7 @@ fn a_version_6_file_gains_inherits_since_ms_and_keeps_its_install_runs() {
     assert!(rows.contains(&retry));
     drop(store);
     let conn = Connection::open(dir.db()).unwrap();
-    assert_eq!(schema::version(&conn).unwrap(), 9);
+    assert_eq!(schema::version(&conn).unwrap(), 10);
 }
 
 #[test]
@@ -2764,4 +2765,33 @@ fn a_version_8_file_gains_the_endpoint_column_and_old_rows_read_it_empty() {
     futures_block(opened.store.put_install_run(new.clone())).unwrap();
     let rows = futures_block(opened.store.open_install_runs()).unwrap();
     assert_eq!(rows[1], new);
+}
+
+#[test]
+fn a_version_9_file_gains_programs_and_old_rows_read_it_empty() {
+    let dir = Dir::new("v9-to-v10");
+    fs::create_dir_all(&dir.0).unwrap();
+    {
+        let mut conn = Connection::open(dir.db()).unwrap();
+        schema::migrate(&mut conn, &schema::MIGRATIONS[..9]).unwrap();
+        // A row as version 9 wrote it: no column for the programs yet.
+        conn.execute_batch(
+            "INSERT INTO install_runs (id, host_id, runtime, account, argv, argv_digest, binding,
+                root, started_ms, phase, seq, endpoint)
+             VALUES ('old', 'h1', 'tmux', 'deploy (uid 1000)', '[]', 'd', 'b1', 1, 1700000000000,
+                'held', 1, 'ops@web.example:22');",
+        )
+        .unwrap();
+    }
+    let opened = open(&dir);
+    let rows = futures_block(opened.store.open_install_runs()).unwrap();
+    assert_eq!(rows[0].programs, "");
+    // A new row keeps the names and the canonical path it was planned with, across a reopen.
+    let mut new = run_row("new", "running");
+    new.programs = "dnf|dnf5|rpm|yum|/usr/bin/dnf5".into();
+    futures_block(opened.store.put_install_run(new.clone())).unwrap();
+    drop(opened);
+    let again = open(&dir);
+    let rows = futures_block(again.store.open_install_runs()).unwrap();
+    assert!(rows.contains(&new));
 }

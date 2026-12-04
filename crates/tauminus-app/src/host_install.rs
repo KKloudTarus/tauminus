@@ -235,6 +235,8 @@ struct InstallPlan {
     inventory_rev: String,
     binding: Binding,
     endpoint: String,
+    /// The names and the canonical path of the manager, for the stop check after a restart.
+    programs: String,
     built_ms: u64,
 }
 
@@ -243,6 +245,8 @@ struct Assessment {
     /// A packaged tmux is on the host that the inventory does not list.
     repair: bool,
     manager: PackageManager,
+    /// The canonical path of the manager, as the plan runs it.
+    program: String,
     user: String,
     uid: u32,
     privilege: Privilege,
@@ -549,6 +553,7 @@ impl HostInstalls {
         Ok(Assessment {
             repair: !facts.tmux.is_empty(),
             manager,
+            program: program.clone(),
             user: facts.user,
             uid: facts.uid,
             privilege,
@@ -628,6 +633,7 @@ impl HostInstalls {
             inventory_rev: assessed.inventory_rev,
             binding: lease.binding.clone(),
             endpoint: lease.endpoint.clone(),
+            programs: facts::derived_programs(assessed.manager, &assessed.program),
             built_ms: self.clock.unix_ms(),
         };
         let view = plan_view(&plan);
