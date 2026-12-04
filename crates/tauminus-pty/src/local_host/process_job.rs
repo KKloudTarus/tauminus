@@ -153,6 +153,16 @@ unsafe extern "system" {
         flags: u32,
         template: RawHandle,
     ) -> RawHandle;
+    fn DeviceIoControl(
+        device: RawHandle,
+        code: u32,
+        input: *const c_void,
+        input_size: u32,
+        output: *mut c_void,
+        output_size: u32,
+        returned: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
     fn GetFileInformationByHandle(handle: RawHandle, info: *mut FileInfo) -> i32;
     fn SearchPathW(
         path: *const u16,
@@ -201,6 +211,67 @@ unsafe extern "system" {
     fn ResumeThread(thread: RawHandle) -> u32;
     fn WaitForSingleObject(handle: RawHandle, timeout: u32) -> u32;
     fn GetExitCodeProcess(process: RawHandle, code: *mut u32) -> i32;
+}
+
+pub(super) fn create_junction(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const VERBATIM_PREFIX: [u16; 4] = [92, 92, 63, 92]; // \\?\
+    const NT_PREFIX: [u16; 4] = [92, 63, 63, 92]; // \??\
+    let canonical = std::fs::canonicalize(source)?;
+    let path = canonical.as_os_str().encode_wide().collect::<Vec<_>>();
+    let target = path
+        .strip_prefix(&VERBATIM_PREFIX)
+        .filter(|path| path.get(1..3) == Some(&[58, 92])) // Drive root
+        .ok_or_else(|| io::Error::other("junction target is not on a local drive"))?;
+    let name_len = (NT_PREFIX.len() + target.len()) * 2;
+    let print_len = target.len() * 2;
+    let data_len = 8 + name_len + 2 + print_len + 2;
+    if data_len + 8 > 16 * 1024 {
+        return Err(io::Error::other("junction target is too long"));
+    }
+    // REPARSE_DATA_BUFFER with the MountPointReparseBuffer union member.
+    let mut data = Vec::with_capacity(data_len + 8);
+    data.extend(0xA000_0003u32.to_le_bytes()); // IO_REPARSE_TAG_MOUNT_POINT
+    for field in [data_len, 0, 0, name_len, name_len + 2, print_len] {
+        data.extend(
+            u16::try_from(field)
+                .expect("reparse buffer bounded")
+                .to_le_bytes(),
+        );
+    }
+    for unit in NT_PREFIX
+        .into_iter()
+        .chain(target.iter().copied())
+        .chain([0])
+        .chain(target.iter().copied())
+        .chain([0])
+    {
+        data.extend(unit.to_le_bytes());
+    }
+    std::fs::create_dir(destination)?;
+    let directory = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        .open(destination)?;
+    let mut returned = 0;
+    // SAFETY: The open directory and complete mount-point buffer are live
+    // through the synchronous call. This control code has no output buffer.
+    let ok = unsafe {
+        DeviceIoControl(
+            directory.as_raw_handle(),
+            0x0009_00A4, // FSCTL_SET_REPARSE_POINT
+            data.as_ptr().cast(),
+            u32::try_from(data.len()).expect("reparse buffer bounded"),
+            null_mut(),
+            0,
+            &raw mut returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(super) fn directory_identity(path: &Path) -> io::Result<DirIdentity> {

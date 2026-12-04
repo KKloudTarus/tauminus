@@ -337,6 +337,77 @@ impl Root {
 }
 
 impl Located<'_> {
+    pub(super) fn protect_git_index(&self) -> Result<(), FsError> {
+        let file = self.open(
+            READ_CONTROL | WRITE_DAC,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            FILE_SHARE_ALL,
+        )?;
+        self.verify_git_index_file(&file)?;
+        let mut dacl = Dacl::read(&file).map_err(|error| map_io(error, &self.path))?;
+        if dacl.acl.is_null() {
+            return Err(cannot_replace(
+                &self.path,
+                "the temporary Git index has no DACL",
+            ));
+        }
+        if !dacl.protected {
+            dacl.protected = true;
+            dacl.apply(&file)
+                .map_err(|error| map_io(error, &self.path))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish_git_index(
+        &self,
+        destination: &Self,
+        policy: &Self,
+        had_index: bool,
+    ) -> Result<(), FsError> {
+        let source = self.open(
+            DELETE | WRITE_DAC,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            FILE_SHARE_READ_WRITE,
+        )?;
+        self.verify_git_index_file(&source)?;
+        let original = policy.open_publish_target()?;
+        policy.verify_git_index_file(&original)?;
+        let dacl = Dacl::read(&original).map_err(|error| map_io(error, &policy.path))?;
+        if dacl.acl.is_null() {
+            return Err(cannot_replace(
+                &destination.path,
+                "the Git index policy has no DACL",
+            ));
+        }
+        drop(original);
+        let flags = if had_index {
+            FILE_RENAME_REPLACE_IF_EXISTS
+        } else {
+            0
+        };
+        destination.rename_handle(&source, FILE_RENAME_INFORMATION, flags)?;
+        // The handle still identifies the renamed file and has WRITE_DAC.
+        // Keep the staging ACL private until the file has left the staging directory.
+        dacl.apply(&source).map_err(|error| {
+            cannot_replace(
+                &destination.path,
+                format!("cannot restore the published Git index DACL: {error}"),
+            )
+        })
+    }
+
+    fn verify_git_index_file(&self, file: &File) -> Result<(), FsError> {
+        let kind = file_stat(file, &self.path)?.entry.kind;
+        if kind != EntryKind::File {
+            return Err(FsError::NotAFile(self.path.display().to_string()));
+        }
+        self.root.verified_path(file, &self.path)?;
+        check_links(file, kind, &self.path)
+    }
+
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
@@ -405,6 +476,14 @@ impl Located<'_> {
     pub(super) fn mkdir(&self) -> Result<(), FsError> {
         self.open(0, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_SHARE_ALL)
             .map(drop)
+    }
+
+    pub(super) fn remove_git_entry(&self, kind: EntryKind) -> Result<(), FsError> {
+        let file = self.open(DELETE, FILE_OPEN, 0, FILE_SHARE_ALL)?;
+        if file_stat(&file, &self.path)?.entry.kind != kind {
+            return Err(FsError::EscapesRoot);
+        }
+        discard_stage(&file, &self.path)
     }
 
     pub(super) fn discard_stage(&self, file: &File) -> Result<(), FsError> {
@@ -930,6 +1009,50 @@ fn restrictive_security_descriptor(path: &Path) -> Result<LocalMem, FsError> {
     security_descriptor(&format!("D:P(A;;FA;;;{sid})"), path)
 }
 
+/// Protect the directory at creation and pass its DACL to every private copy inside it.
+pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: *mut std::ffi::c_void,
+        inherit_handle: i32,
+    }
+    #[link(name = "kernel32")]
+    #[allow(unsafe_code, reason = "create a directory with an explicit Win32 DACL")]
+    unsafe extern "system" {
+        fn CreateDirectoryW(name: *const u16, security: *const SecurityAttributes) -> i32;
+    }
+
+    let sid = current_user_sid(path).map_err(io::Error::other)?;
+    let descriptor = security_descriptor(
+        &format!("D:P(A;OICI;GA;;;{sid})(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)"),
+        path,
+    )
+    .map_err(io::Error::other)?;
+    let attributes = SecurityAttributes {
+        length: u32::try_from(size_of::<SecurityAttributes>()).expect("Win32 struct size"),
+        descriptor: descriptor.0,
+        inherit_handle: 0,
+    };
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let path = fs::canonicalize(parent)?.join(name);
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    if wide[..wide.len() - 1].contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[allow(
+        unsafe_code,
+        reason = "create the directory with the protected descriptor"
+    )]
+    // SAFETY: wide is NUL-terminated and attributes borrows the live descriptor for the call.
+    let ok = unsafe { CreateDirectoryW(wide.as_ptr(), &raw const attributes) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn security_descriptor(sddl: &str, path: &Path) -> Result<LocalMem, FsError> {
     let wide: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
     let mut sd: *mut std::ffi::c_void = ptr::null_mut();
@@ -1357,7 +1480,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Write as _;
 
     const PUBLISH_FILE: RenameMode = RenameMode::PublishReplace(PublishTarget {
@@ -1436,7 +1559,7 @@ mod tests {
         unsafe_code,
         reason = "Windows ACL test fixtures use security descriptors"
     )]
-    fn set_test_dacl(path: &Path, sddl: &str) {
+    pub(crate) fn set_test_dacl(path: &Path, sddl: &str) {
         #[link(name = "advapi32")]
         unsafe extern "system" {
             fn GetSecurityDescriptorDacl(
@@ -1480,6 +1603,58 @@ mod tests {
             "SetSecurityInfo failed for {}: {code}",
             path.display()
         );
+    }
+
+    #[allow(unsafe_code, reason = "read a Windows ACL as SDDL for assertions")]
+    pub(crate) fn git_test_dacl(path: &Path) -> String {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd: *const std::ffi::c_void,
+                revision: u32,
+                information: u32,
+                sddl: *mut *mut u16,
+                length: *mut u32,
+            ) -> i32;
+        }
+        let file = OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .unwrap();
+        let mut sd = ptr::null_mut();
+        // SAFETY: the handle has READ_CONTROL and the descriptor out-parameter is writable.
+        let code = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut sd,
+            )
+        };
+        assert_eq!(code, 0);
+        let _descriptor = LocalMem(sd);
+        let mut sddl = ptr::null_mut();
+        let mut length = 0;
+        // SAFETY: sd is live and both out-parameters are writable.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &raw mut sddl,
+                &raw mut length,
+            )
+        };
+        assert_ne!(ok, 0);
+        let _sddl = LocalMem(sddl.cast());
+        // SAFETY: the API allocates length UTF-16 units including the terminator.
+        String::from_utf16(unsafe { std::slice::from_raw_parts(sddl, length as usize - 1) })
+            .unwrap()
     }
 
     #[test]

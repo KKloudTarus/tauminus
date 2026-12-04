@@ -13,7 +13,7 @@ use tauminus_domain::git_status::{
     GIT_TIMEOUT_MS, GitFileState, GitMessageError, GitParseError, GitPathError, GitStatus,
     GitStatusEntry, MAX_COMMIT_MESSAGE_BYTES, MAX_DIFF_BYTES, MAX_STATUS_BYTES, MAX_STATUS_ENTRIES,
     MAX_STDERR_BYTES, REFRESH_DEBOUNCE_MS, RefreshDirective, RefreshSchedule, RefreshTrigger,
-    cap_stderr, is_not_a_repository, parse_diff_with_numstat, parse_status, parse_unified_diff,
+    cap_stderr, is_not_a_repository, parse_diff_with_numstat, parse_status,
     validate_commit_message, validate_repo_path,
 };
 use tauminus_domain::{HostPath, HostRef, OsFamily, ProjectId};
@@ -22,8 +22,9 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use tokio::time::Instant;
 
 use crate::ports::{
-    BoundHostExec, ExecError, ExecOutput, ExecRequest, GitReadSnapshot, HostExec,
-    MAX_PINNED_FILE_BYTES, PathPin, PinnedFile, exec_cancelled, sha256_hex,
+    BoundHostExec, ExecError, ExecOutput, ExecRequest, GitBlobComparison, GitIndexTransaction,
+    GitReadSnapshot, HostExec, MAX_PINNED_FILE_BYTES, PathPin, PinnedFile, exec_cancelled,
+    sha256_hex,
 };
 use crate::project_files::ProjectScope;
 
@@ -877,6 +878,7 @@ struct RepoIdentity {
 struct Repo {
     identity: RepoIdentity,
     empty_tree: &'static str,
+    file_mode: bool,
     attr_source: String,
     tracked_attributes: HashSet<Vec<u8>>,
     read_snapshot: Option<GitReadSnapshot>,
@@ -889,6 +891,12 @@ struct Repo {
 enum CommitTarget {
     Symbolic(String),
     Detached,
+}
+
+#[derive(Default)]
+struct GitWriteDispatch {
+    pins: Vec<PathPin>,
+    index_transaction: Option<GitIndexTransaction>,
 }
 
 #[derive(Clone)]
@@ -971,33 +979,11 @@ impl<'a> GitHost<'a> {
         runner.pin_dir(&repo.identity.common_dir).await?;
         repo.identity.directories.clone_from(&runner.pins);
         runner.probe_attr_source(&repo.attr_source).await?;
-        let snapshot = GitReadSnapshot {
-            git_dir: repo.identity.git_dir.as_str().to_owned(),
-            common_dir: repo.identity.common_dir.as_str().to_owned(),
-            config: policy_pin(&*runner.exec, &config, validate_repo_config).await?,
-            worktree_config: policy_pin(&*runner.exec, &worktree_config, validate_repo_config)
-                .await?,
-            info_attributes: policy_pin(&*runner.exec, &attributes, validate_info_attributes)
-                .await?,
-        };
-        runner.pins.extend([
-            snapshot.config.clone(),
-            snapshot.worktree_config.clone(),
-            snapshot.info_attributes.clone(),
-        ]);
         runner.repo = Some(repo);
-        let origins = check(
-            runner
-                .read(
-                    &["config", "--null", "--show-origin", "--list"],
-                    MAX_PINNED_FILE_BYTES,
-                )
-                .await?,
-            false,
-        )?;
-        validate_config_origins(&origins, &config, &worktree_config)?;
-        let repo = runner.repo.as_mut().expect("repository discovered");
-        repo.read_snapshot = Some(snapshot);
+        runner
+            .load_snapshot(&config, &worktree_config, &attributes)
+            .await?;
+        let repo = runner.repo.as_ref().expect("repository discovered");
         {
             let mut cache = project.cache();
             if cache.retired {
@@ -1161,7 +1147,7 @@ impl<'a> GitHost<'a> {
         hooks: bool,
         cancel: watch::Receiver<bool>,
     ) -> Result<ExecOutput, ExecError> {
-        self.write_pinned(args, input, hooks, cancel, Vec::new())
+        self.write_pinned(args, input, hooks, cancel, GitWriteDispatch::default())
             .await
     }
 
@@ -1188,7 +1174,7 @@ impl<'a> GitHost<'a> {
         input: Option<Vec<u8>>,
         hooks: bool,
         cancel: watch::Receiver<bool>,
-        dispatch_pins: Vec<PathPin>,
+        dispatch: GitWriteDispatch,
     ) -> Result<ExecOutput, ExecError> {
         let key = self.repo_key();
         let registry = self.project.registry.upgrade();
@@ -1218,7 +1204,7 @@ impl<'a> GitHost<'a> {
         }
         let result = self
             .runner
-            .write(args, input, hooks, cancel, dispatch_pins)
+            .write(args, input, hooks, cancel, dispatch)
             .await;
         if matches!(result, Err(ExecError::Unresolved(_)))
             && let Some(registry) = &registry
@@ -1276,20 +1262,12 @@ impl<'a> GitHost<'a> {
 
     async fn check_status_clean_filters(&self, status: &GitStatus) -> Result<(), GitError> {
         let active = &self.repo().active_clean_filters;
-        if active.is_empty() {
-            return Ok(());
-        }
+        self.check_status_attributes(status).await?;
         if status.truncated && !active.is_disjoint(&self.repo().tracked_filter_names) {
             return Err(clean_filter_status_error());
         }
-        for path in
-            changed_attribute_paths(&status.entries).map_err(|_| clean_filter_status_error())?
-        {
-            self.check_worktree_attributes(path, &status.entries, |bytes| {
-                reject_active_filter_rules(bytes, active)
-            })
-            .await
-            .map_err(|_| clean_filter_status_error())?;
+        if active.is_empty() {
+            return Ok(());
         }
         let mut paths = BTreeSet::new();
         for entry in &status.entries {
@@ -1306,6 +1284,85 @@ impl<'a> GitHost<'a> {
         let paths: Vec<_> = paths.into_iter().collect();
         if self.uses_active_clean_filter(&paths).await? {
             return Err(clean_filter_status_error());
+        }
+        Ok(())
+    }
+
+    async fn check_status_attributes(&self, status: &GitStatus) -> Result<(), GitError> {
+        let unsafe_change = || {
+            GitError::Unavailable(
+                "uncommitted or ignored .gitattributes changes Git content conversion".into(),
+            )
+        };
+        // Include ignored files and independent of the status entry cap.
+        let mut request = self.runner.request(
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--",
+                ":(icase,top).gitattributes",
+                ":(glob,icase,top)**/.gitattributes",
+            ],
+            MAX_PINNED_FILE_BYTES,
+            true,
+            false,
+        );
+        request
+            .env
+            .retain(|(name, _)| name != "GIT_LITERAL_PATHSPECS");
+        request
+            .env
+            .push(("GIT_LITERAL_PATHSPECS".into(), "0".into()));
+        let files = check(self.runner.read_request(request).await?, false)?;
+        let mut paths = changed_attribute_paths(&status.entries)
+            .map_err(|_| unsafe_change())?
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        for path in nul_records(&files)
+            .ok_or_else(unsafe_change)?
+            .chain(self.repo().tracked_attributes.iter().map(Vec::as_slice))
+        {
+            let path = std::str::from_utf8(path).map_err(|_| unsafe_change())?;
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            if !name.eq_ignore_ascii_case(".gitattributes") {
+                return Err(unsafe_change());
+            }
+            validate_repo_path(self.repo().identity.toplevel.family(), path)
+                .map_err(|_| unsafe_change())?;
+            // Read the exact spelling Git opens. On a case-sensitive
+            // filesystem this safely ignores uppercase lookalikes.
+            paths.insert(if parent.is_empty() {
+                ".gitattributes".to_owned()
+            } else {
+                format!("{parent}/.gitattributes")
+            });
+        }
+        if paths.len() > 256 {
+            return Err(unsafe_change());
+        }
+        let operands = paths.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut remaining = operands.as_slice();
+        while !remaining.is_empty() {
+            let (batch, rest) = next_batch(remaining);
+            remaining = rest;
+            let limited;
+            let entries = if status.truncated {
+                limited = self.status_for(batch, true).await?;
+                if limited.truncated {
+                    return Err(unsafe_change());
+                }
+                &limited.entries
+            } else {
+                &status.entries
+            };
+            for path in batch {
+                self.check_attribute_file(path, entries, true)
+                    .await
+                    .map_err(|_| unsafe_change())?;
+            }
         }
         Ok(())
     }
@@ -1501,17 +1558,18 @@ impl<'a> GitHost<'a> {
                 .map(str::to_owned),
         );
         for attr_path in paths {
-            self.check_diff_attribute_file(&attr_path, entries)
+            self.check_attribute_file(&attr_path, entries, false)
                 .await
                 .map_err(|_| unsafe_change())?;
         }
         Ok(())
     }
 
-    async fn check_diff_attribute_file(
+    async fn check_attribute_file(
         &self,
         path: &str,
         entries: &[GitStatusEntry],
+        ignore_comments: bool,
     ) -> Result<(), GitError> {
         let repo = self.repo();
         let head = if repo.tracked_attributes.contains(path.as_bytes()) {
@@ -1524,7 +1582,15 @@ impl<'a> GitHost<'a> {
             None
         };
         let validate = |bytes: Option<&[u8]>| {
-            if let Some(head) = &head {
+            if ignore_comments {
+                // A changed attribute name can invoke a macro defined in
+                // another file, so compare all rules that Git might apply.
+                if !attribute_rule_lines(bytes.unwrap_or_default())
+                    .eq(attribute_rule_lines(head.as_deref().unwrap_or_default()))
+                {
+                    return Err(invalid_attributes());
+                }
+            } else if let Some(head) = &head {
                 if bytes != Some(head.as_slice()) {
                     return Err(invalid_attributes());
                 }
@@ -1546,31 +1612,8 @@ impl<'a> GitHost<'a> {
         validate(file.as_ref().map(|file| file.bytes.as_slice()))
     }
 
-    async fn check_worktree_attributes(
-        &self,
-        path: &str,
-        entries: &[GitStatusEntry],
-        validate: impl Fn(&[u8]) -> Result<(), GitError> + Send,
-    ) -> Result<(), GitError> {
-        if entries
-            .iter()
-            .any(|entry| entry.path == path && entry.staged && entry.state != GitFileState::Deleted)
-        {
-            validate(&self.read_attribute_blob(&format!(":{path}")).await?)?;
-        }
-        if let Some(file) = self.inspect_worktree_attribute(path).await? {
-            validate(&file.bytes)?;
-        }
-        Ok(())
-    }
-
     async fn inspect_worktree_attribute(&self, path: &str) -> Result<Option<PinnedFile>, GitError> {
-        let path = path
-            .split('/')
-            .try_fold(self.repo().identity.toplevel.clone(), |dir, name| {
-                dir.join(name)
-            })
-            .map_err(|_| invalid_attributes())?;
+        let path = repo_file(&self.repo().identity.toplevel, path)?;
         Ok(self.runner.exec.inspect_file(path.as_str()).await?)
     }
 
@@ -1587,47 +1630,51 @@ impl<'a> GitHost<'a> {
             diff
         };
         let binary = self.check_blob_diff_attributes(path, head_path).await?;
-        let object = format!("{head}:{head_path}");
-        let blob = check(
+        let tree = check(
             self.runner
-                .read(&["cat-file", "blob", &object], MAX_DIFF_BYTES + 1)
+                .read(&["ls-tree", "-z", head, "--", head_path], SMALL_OUTPUT)
                 .await?,
             false,
         )?;
-        if binary || blob.stdout.contains(&0) {
-            return Ok(finish(FileDiff {
-                path: path.to_owned(),
-                orig_path: None,
-                content: DiffContent::Binary {
-                    stats: DiffStats {
-                        binary: true,
-                        ..DiffStats::default()
-                    },
-                },
-            }));
-        }
-        if blob.truncated || blob.stdout.len() > MAX_DIFF_BYTES {
-            return Ok(finish(FileDiff::oversized(path, None)));
-        }
-        let operand = format!("./{path}");
+        let (head_executable, head_object) =
+            comparison_tree_entry(&tree, head_path, self.repo().empty_tree.len()).ok_or_else(
+                || GitError::Unavailable("HEAD comparison requires a regular Git blob".into()),
+            )?;
+        let worktree_file = if deleted {
+            None
+        } else {
+            Some(
+                repo_file(&self.repo().identity.toplevel, path)?
+                    .as_str()
+                    .to_owned(),
+            )
+        };
         let mut args = diff_args();
-        // Git 2.56.1 reads stdin twice when --numstat and --patch are combined.
-        args.extend([
-            "--no-index",
-            "--",
-            "-",
-            if deleted { "/dev/null" } else { &operand },
-        ]);
-        let out = check(
-            self.runner
-                .read_input(&args, MAX_DIFF_BYTES + 1, blob.stdout)
-                .await?,
-            true,
-        )?;
-        if out.truncated {
-            return Ok(finish(FileDiff::oversized(path, None)));
+        // Git 2.56.1 reads stdin twice for --numstat with --patch. Use
+        // private regular files so both passes compare the same bytes.
+        args.extend(["--numstat", "--no-index", "--", "-", "-"]);
+        let mut request = self.runner.request(&args, DIFF_OUTPUT, true, false);
+        request
+            .git_snapshot
+            .as_mut()
+            .ok_or_else(invalid_attributes)?
+            .blob_comparison = Some(GitBlobComparison {
+            head_object: head_object.to_owned(),
+            head_executable,
+            file_mode: self.repo().file_mode,
+            worktree_file,
+        });
+        let out = check(self.runner.read_request(request).await?, true)?;
+        let mut diff = parse_diff_with_numstat(path, &out.stdout, out.truncated)?;
+        if binary && !matches!(diff.content, DiffContent::Empty) {
+            diff.content = DiffContent::Binary {
+                stats: DiffStats {
+                    binary: true,
+                    ..DiffStats::default()
+                },
+            };
         }
-        Ok(finish(parse_unified_diff(path, &out.stdout)?))
+        Ok(finish(diff))
     }
 
     async fn check_blob_diff_attributes(
@@ -1737,25 +1784,27 @@ impl<'a> GitHost<'a> {
         })
         .await?;
         let mut input = Vec::with_capacity(byte_count);
-        let mut dispatch_pins = Vec::new();
+        let mut dispatch = GitWriteDispatch::default();
         let args: &[&str] = match operation {
-            IndexOp::Stage => stage_input(&paths, &status.entries, &mut input),
+            IndexOp::Stage => {
+                dispatch.pins.extend(
+                    self.repo()
+                        .read_snapshot
+                        .iter()
+                        .flat_map(|snapshot| snapshot.excludes_file.iter().cloned()),
+                );
+                stage_input(&paths, &status.entries, &mut input)
+            }
             IndexOp::Unstage => {
-                let (target, expected_head) = self.head_state().await?;
-                if expected_head != status.branch.oid {
-                    return Err(GitError::Unavailable(
-                        "Git HEAD changed while preparing to unstage; refresh and retry".into(),
-                    ));
-                }
-                self.unstage_input(&paths, expected_head.as_deref(), &mut input)
+                dispatch = self
+                    .unstage_dispatch(&paths, status.branch.oid.as_deref(), &mut input)
                     .await?;
-                dispatch_pins = self.head_pins(&target, expected_head.as_deref()).await?;
                 &["update-index", "-z", "--index-info"]
             }
         };
         self.project.mark_stale();
         let out = self
-            .write_pinned(args, Some(input), false, cancel, dispatch_pins)
+            .write_pinned(args, Some(input), false, cancel, dispatch)
             .await?;
         if let Some(error) = &out.post_pin_error {
             if matches!(error, ExecError::ScopeChanged(_)) {
@@ -1768,6 +1817,56 @@ impl<'a> GitHost<'a> {
             }
         }
         check_write(&out)
+    }
+
+    async fn unstage_dispatch(
+        &self,
+        paths: &[&str],
+        status_head: Option<&str>,
+        input: &mut Vec<u8>,
+    ) -> Result<GitWriteDispatch, GitError> {
+        let (target, expected_head) = self.head_state().await?;
+        if expected_head.as_deref() != status_head {
+            return Err(GitError::Unavailable(
+                "Git HEAD changed while preparing to unstage; refresh and retry".into(),
+            ));
+        }
+        self.unstage_input(paths, expected_head.as_deref(), input)
+            .await?;
+        let pins = self.head_pins(&target, expected_head.as_deref()).await?;
+        let identity = &self.repo().identity;
+        let symbolic_ref = match target {
+            CommitTarget::Detached => None,
+            CommitTarget::Symbolic(reference) => {
+                let path = reference
+                    .split('/')
+                    .try_fold(identity.common_dir.clone(), |parent, name| {
+                        parent.join(name)
+                    })
+                    .map_err(|_| GitPathError)?;
+                match pins.get(1) {
+                    Some(
+                        PathPin::Absent { path: pinned }
+                        | PathPin::FileSnapshot { path: pinned, .. },
+                    ) if parse_root(path.family(), pinned).as_ref() == Some(&path) => (),
+                    _ => {
+                        return Err(GitError::Unavailable(
+                            "unsupported Git HEAD reference location".into(),
+                        ));
+                    }
+                }
+                Some(reference)
+            }
+        };
+        let index_transaction = Some(GitIndexTransaction {
+            git_dir: identity.git_dir.as_str().to_owned(),
+            common_dir: identity.common_dir.as_str().to_owned(),
+            symbolic_ref,
+        });
+        Ok(GitWriteDispatch {
+            pins,
+            index_transaction,
+        })
     }
 
     async fn unstage_input(
@@ -1946,17 +2045,28 @@ impl<'a> GitHost<'a> {
         &self,
         message: &str,
     ) -> Result<(Vec<u8>, CommitResult), GitError> {
-        let mode = check(
-            self.runner
-                .read(&["config", "--get", "commit.cleanup"], SMALL_OUTPUT)
-                .await?,
-            true,
-        )?;
-        let mode = std::str::from_utf8(&mode.stdout).unwrap_or_default().trim();
-        let strip: &[&str] = match mode {
+        let unavailable =
+            || GitError::Unavailable("Git commit cleanup policy could not be read".into());
+        let mode = self
+            .runner
+            .read_policy(&["config", "--get", "commit.cleanup"], SMALL_OUTPUT)
+            .await
+            .map_err(|_| unavailable())?;
+        if mode.truncated
+            || !mode.stderr.is_empty()
+            || !(mode.code == Some(0) || (mode.code == Some(1) && mode.stdout.is_empty()))
+        {
+            return Err(unavailable());
+        }
+        let lines =
+            utf8_lines(&mode, self.repo().identity.toplevel.family()).map_err(|_| unavailable())?;
+        let [mode] = lines.as_slice() else {
+            return Err(unavailable());
+        };
+        let strip: &[&str] = match *mode {
             "verbatim" => &[],
-            "strip" | "scissors" => &["stripspace", "--strip-comments"],
-            "" | "default" | "whitespace" => &["stripspace"],
+            "strip" => &["stripspace", "--strip-comments"],
+            "" | "default" | "whitespace" | "scissors" => &["stripspace"],
             _ => {
                 return Err(GitError::Unavailable(
                     "unsupported Git commit.cleanup value".into(),
@@ -1967,16 +2077,20 @@ impl<'a> GitHost<'a> {
         let cleaned = if strip.is_empty() {
             input
         } else {
-            let out = check(
-                self.runner
-                    .read_input(strip, MAX_COMMIT_MESSAGE_BYTES + 1, input)
-                    .await?,
-                false,
-            )?;
+            let mut request = self
+                .runner
+                .request(strip, MAX_COMMIT_MESSAGE_BYTES + 1, true, true)
+                .with_stdin(input);
+            if *mode == "strip"
+                && let Some(config) = self.commit_comment_override(message).await?
+            {
+                request.argv.splice(1..1, ["-c".into(), config]);
+            }
+            let out = self.runner.read_request(request).await?;
             if out.truncated {
                 return Err(GitError::InvalidCommitMessage);
             }
-            out.stdout
+            check(out, false)?.stdout
         };
         let text = std::str::from_utf8(&cleaned).map_err(|_| GitError::InvalidCommitMessage)?;
         if text.trim().is_empty() {
@@ -1986,17 +2100,83 @@ impl<'a> GitHost<'a> {
         Ok((cleaned, result))
     }
 
+    async fn commit_comment_override(&self, message: &str) -> Result<Option<String>, GitError> {
+        let unavailable =
+            || GitError::Unavailable("Git commit comment policy could not be read".into());
+        let policy = self
+            .runner
+            .read_policy(
+                &[
+                    "config",
+                    "--null",
+                    "--get-regexp",
+                    r"^(core\.commentchar|core\.commentstring)$",
+                ],
+                SMALL_OUTPUT,
+            )
+            .await
+            .map_err(|_| unavailable())?;
+        if policy.truncated || !policy.stderr.is_empty() {
+            return Err(unavailable());
+        }
+        if policy.code == Some(1) && policy.stdout.is_empty() {
+            return Ok(None);
+        }
+        let Some(entries) = policy
+            .stdout
+            .strip_suffix(b"\0")
+            .filter(|_| policy.code == Some(0))
+        else {
+            return Err(unavailable());
+        };
+        // Git treats both names as aliases and reads config in precedence order.
+        let last = entries
+            .rsplit(|&byte| byte == 0)
+            .next()
+            .ok_or_else(unavailable)?;
+        let mut entry = last.splitn(2, |&byte| byte == b'\n');
+        let key = entry.next().ok_or_else(unavailable)?;
+        let setting = entry.next().ok_or_else(unavailable)?;
+        if !matches!(key, b"core.commentchar" | b"core.commentstring") {
+            return Err(unavailable());
+        }
+        if !setting.eq_ignore_ascii_case(b"auto") {
+            return Ok(None);
+        }
+        let marker = "#;@!$%^&|:"
+            .chars()
+            .find(|&candidate| {
+                !message
+                    .split(['\n', '\r'])
+                    .any(|line| line.starts_with(candidate))
+            })
+            .ok_or_else(|| {
+                GitError::Unavailable(
+                    "Git could not select an unused commit comment character".into(),
+                )
+            })?;
+        Ok(Some(format!("core.commentChar={marker}")))
+    }
+
     async fn commit_signing(&self) -> Result<bool, GitError> {
         let signing = check(
             self.runner
-                .read(
+                .read_policy(
                     &["config", "--type=bool", "--get", "commit.gpgSign"],
                     SMALL_OUTPUT,
                 )
                 .await?,
             true,
         )?;
-        Ok(signing.code == Some(0) && signing.stdout.trim_ascii() == b"true")
+        match (signing.code, signing.stdout.trim_ascii(), signing.truncated) {
+            (Some(0), b"true", false) => Ok(true),
+            (Some(0), b"false", false) | (Some(1), b"", false) if signing.stderr.is_empty() => {
+                Ok(false)
+            }
+            _ => Err(GitError::Unavailable(
+                "Git signing policy could not be determined".into(),
+            )),
+        }
     }
 
     async fn check_message_hooks(&self) -> Result<(), GitError> {
@@ -2139,7 +2319,16 @@ impl<'a> GitHost<'a> {
             &old_value,
         ]);
         let outcome = self
-            .write_pinned(&args, None, true, cancel.clone(), pins)
+            .write_pinned(
+                &args,
+                None,
+                true,
+                cancel.clone(),
+                GitWriteDispatch {
+                    pins,
+                    ..Default::default()
+                },
+            )
             .await;
 
         let result = match outcome {
@@ -2504,6 +2693,12 @@ fn file_snapshot(path: String, file: &PinnedFile) -> PathPin {
     }
 }
 
+fn repo_file(root: &HostPath, path: &str) -> Result<HostPath, GitPathError> {
+    path.split('/')
+        .try_fold(root.clone(), |dir, name| dir.join(name))
+        .map_err(|_| GitPathError)
+}
+
 fn diff_args() -> Vec<&'static str> {
     vec![
         "diff",
@@ -2518,6 +2713,26 @@ fn diff_args() -> Vec<&'static str> {
         "--output-indicator-old=-",
         "--output-indicator-context= ",
     ]
+}
+
+fn comparison_tree_entry<'a>(
+    output: &'a ExecOutput,
+    path: &str,
+    oid_len: usize,
+) -> Option<(bool, &'a str)> {
+    let mut records = nul_records(output)?;
+    let mut fields = records.next()?.splitn(2, |byte| *byte == b'\t');
+    let header = std::str::from_utf8(fields.next()?).ok()?;
+    if fields.next()? != path.as_bytes() || records.next().is_some() {
+        return None;
+    }
+    let executable = header.starts_with("100755 blob ");
+    let oid = header.strip_prefix(if executable {
+        "100755 blob "
+    } else {
+        "100644 blob "
+    })?;
+    valid_oid(oid, oid_len).then_some((executable, oid))
 }
 
 fn verify_file(
@@ -2658,6 +2873,7 @@ fn parse_discovery(family: OsFamily, out: &ExecOutput) -> Result<(Repo, [HostPat
                 directories: Vec::new(),
             },
             empty_tree,
+            file_mode: family == OsFamily::Posix,
             attr_source: format!("--attr-source={empty_tree}"),
             tracked_attributes: HashSet::new(),
             read_snapshot: None,
@@ -2757,18 +2973,13 @@ fn clean_filter_status_error() -> GitError {
     )
 }
 
-fn reject_active_filter_rules(bytes: &[u8], active: &BTreeSet<String>) -> Result<(), GitError> {
-    attribute_rules(bytes, |pattern, attrs| {
-        if pattern.starts_with("[attr]")
-            || attrs
-                .iter()
-                .filter_map(|attr| attr.strip_prefix("filter="))
-                .any(|name| active.contains(name))
-        {
-            return Err(clean_filter_status_error());
-        }
-        Ok(())
-    })
+fn attribute_rule_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(bytes)
+        .split(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line).trim_ascii_start())
+        .filter(|line| !line.is_empty() && !line.starts_with(b"#"))
 }
 
 fn attribute_rules(
@@ -2877,7 +3088,16 @@ fn validate_config_origins(
 ) -> Result<(), GitError> {
     let mut fields = nul_records(out).ok_or_else(unsupported_config)?;
     while let Some(origin) = fields.next() {
-        fields.next().ok_or_else(unsupported_config)?;
+        let setting = fields.next().ok_or_else(unsupported_config)?;
+        if setting == b"extensions.refstorage"
+            || setting
+                .strip_prefix(b"extensions.refstorage\n")
+                .is_some_and(|value| !value.eq_ignore_ascii_case(b"files"))
+        {
+            return Err(GitError::Unavailable(
+                "Git ref storage is unsupported for repository inspection".into(),
+            ));
+        }
         if origin == b"command line:" {
             continue;
         }
@@ -2909,6 +3129,62 @@ async fn policy_pin(
 impl GitRunner<'_> {
     fn check_active(&self) -> Result<(), GitError> {
         self.project.check_scope()
+    }
+
+    async fn load_snapshot(
+        &mut self,
+        config: &HostPath,
+        worktree_config: &HostPath,
+        attributes: &HostPath,
+    ) -> Result<(), GitError> {
+        let identity = &self.repo.as_ref().expect("repository discovered").identity;
+        let mut snapshot = GitReadSnapshot {
+            git_dir: identity.git_dir.as_str().to_owned(),
+            common_dir: identity.common_dir.as_str().to_owned(),
+            config: policy_pin(&*self.exec, config, validate_repo_config).await?,
+            worktree_config: policy_pin(&*self.exec, worktree_config, validate_repo_config).await?,
+            info_attributes: policy_pin(&*self.exec, attributes, validate_info_attributes).await?,
+            excludes_file: None,
+            blob_comparison: None,
+        };
+        self.pins.extend([
+            snapshot.config.clone(),
+            snapshot.worktree_config.clone(),
+            snapshot.info_attributes.clone(),
+        ]);
+        let origins = check(
+            self.read(
+                &["config", "--null", "--show-origin", "--list"],
+                MAX_PINNED_FILE_BYTES,
+            )
+            .await?,
+            false,
+        )?;
+        validate_config_origins(&origins, config, worktree_config)?;
+        snapshot.excludes_file = self.excludes_file().await?;
+        self.pins.extend(snapshot.excludes_file.iter().cloned());
+        self.repo
+            .as_mut()
+            .expect("repository discovered")
+            .read_snapshot = Some(snapshot);
+        let mode = self
+            .read(
+                &["config", "--type=bool", "--get", "core.fileMode"],
+                SMALL_OUTPUT,
+            )
+            .await?;
+        let repo = self.repo.as_mut().expect("repository discovered");
+        repo.file_mode = match (mode.code, mode.stdout.as_slice(), mode.stderr.as_slice()) {
+            (Some(0), b"true\n" | b"true\r\n", []) if !mode.truncated => true,
+            (Some(0), b"false\n" | b"false\r\n", []) if !mode.truncated => false,
+            (Some(1), [], []) if !mode.truncated => repo.file_mode,
+            _ => {
+                return Err(GitError::Unavailable(
+                    "Git core.fileMode policy could not be read".into(),
+                ));
+            }
+        };
+        Ok(())
     }
 
     async fn probe_attr_source(&self, source: &str) -> Result<(), GitError> {
@@ -2965,6 +3241,98 @@ impl GitRunner<'_> {
             .await
     }
 
+    async fn read_policy(&self, args: &[&str], cap: usize) -> Result<ExecOutput, GitError> {
+        self.read_request(self.request(args, cap, true, true)).await
+    }
+
+    async fn excludes_file(&self) -> Result<Option<PathPin>, GitError> {
+        let error = || GitError::Unavailable("Git ignore policy could not be safely read".into());
+        let out = check(
+            self.read_policy(
+                &["config", "--null", "--path", "--get", "core.excludesFile"],
+                SMALL_OUTPUT,
+            )
+            .await?,
+            true,
+        )?;
+        let root = &self
+            .repo
+            .as_ref()
+            .expect("repository discovered")
+            .identity
+            .toplevel;
+        let path = if out.code == Some(0) {
+            let mut records = nul_records(&out).ok_or_else(error)?;
+            let path =
+                std::str::from_utf8(records.next().ok_or_else(error)?).map_err(|_| error())?;
+            if records.next().is_some() || path.chars().any(char::is_control) {
+                return Err(error());
+            }
+            path.to_owned()
+        } else {
+            if out.truncated || !out.stderr.is_empty() {
+                return Err(error());
+            }
+            let Some(path) = self.default_excludes_file(root.family()).await? else {
+                return Ok(None);
+            };
+            path
+        };
+        if path.is_empty() {
+            return Ok(None);
+        }
+        if path.chars().any(char::is_control) {
+            return Err(error());
+        }
+        let path = if let Some(path) = parse_root(root.family(), &path) {
+            path.as_str().to_owned()
+        } else {
+            match root.family() {
+                OsFamily::Posix if path.starts_with('/') => path,
+                OsFamily::Windows
+                    if path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':') =>
+                {
+                    return Err(error());
+                }
+                _ => format!("{}/{path}", root.as_str()),
+            }
+        };
+        let file = self.exec.inspect_file(&path).await?;
+        Ok(Some(match file {
+            Some(file) => file_snapshot(path, &file),
+            None => PathPin::Absent { path },
+        }))
+    }
+
+    async fn default_excludes_file(&self, family: OsFamily) -> Result<Option<String>, GitError> {
+        let dirs = self
+            .read_policy(&["var", "GIT_CONFIG_GLOBAL"], SMALL_OUTPUT)
+            .await?;
+        if dirs.code == Some(129) {
+            // Git 2.41 supports attribute-source isolation but lacks this variable.
+            self.check_active()?;
+            let path = self.exec.default_git_ignore().await?;
+            self.check_active()?;
+            return Ok(path);
+        }
+        if dirs.code == Some(1)
+            && dirs.stdout.is_empty()
+            && dirs.stderr.is_empty()
+            && !dirs.truncated
+        {
+            return Ok(None);
+        }
+        // Git lists the XDG config before ~/.gitconfig, even when it is absent.
+        let dirs = check(dirs, false)?;
+        let lines = utf8_lines(&dirs, family)?;
+        let Some(config) = lines.first() else {
+            return Ok(None);
+        };
+        Ok(config
+            .strip_suffix("/git/config")
+            .map(|dir| format!("{dir}/git/ignore")))
+    }
+
     async fn read_input(
         &self,
         args: &[&str],
@@ -2995,14 +3363,20 @@ impl GitRunner<'_> {
         input: Option<Vec<u8>>,
         allow_hooks: bool,
         cancel: watch::Receiver<bool>,
-        dispatch_pins: Vec<PathPin>,
+        dispatch: GitWriteDispatch,
     ) -> Result<ExecOutput, ExecError> {
         let mut request = self
             .request(args, SMALL_OUTPUT, false, allow_hooks)
             .drain_stdout();
         request.atomic_stdin = input.is_some();
         request.stdin = input;
-        request.dispatch_pins = dispatch_pins;
+        request.dispatch_pins = dispatch.pins;
+        request.git_index_transaction = dispatch.index_transaction;
+        if request.git_index_transaction.is_some() {
+            request
+                .argv
+                .splice(1..1, ["-c".to_owned(), "core.splitIndex=false".to_owned()]);
+        }
         self.exec.run_cancellable(request, Some(cancel)).await
     }
 
@@ -3061,6 +3435,13 @@ impl GitRunner<'_> {
                     argv.extend(["-c", filter]);
                 }
             }
+            if readonly
+                && !allow_hooks
+                && matches!(subcommand.first(), Some(&("status" | "ls-files")))
+            {
+                // The adapter substitutes the private copy when policy was found.
+                argv.extend(["-c", "core.excludesFile="]);
+            }
             cwd = &repo.identity.toplevel;
             argv.extend([
                 "--git-dir",
@@ -3091,11 +3472,16 @@ impl GitRunner<'_> {
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
-        request.env = self.request_env(readonly, uses_attributes);
+        request.env = self.request_env(readonly, uses_attributes, !allow_hooks);
         request
     }
 
-    fn request_env(&self, readonly: bool, uses_attributes: bool) -> Vec<(String, String)> {
+    fn request_env(
+        &self,
+        readonly: bool,
+        uses_attributes: bool,
+        isolated: bool,
+    ) -> Vec<(String, String)> {
         let mut env = [
             ("GIT_TERMINAL_PROMPT", "0"),
             ("LC_MESSAGES", "C"),
@@ -3106,7 +3492,7 @@ impl GitRunner<'_> {
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect::<Vec<_>>();
-        if readonly {
+        if readonly && isolated {
             let null_device = if self.cwd.family() == OsFamily::Windows {
                 "NUL"
             } else {
@@ -3116,6 +3502,10 @@ impl GitRunner<'_> {
                 ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
                 ("GIT_CONFIG_GLOBAL".into(), null_device.into()),
                 ("GIT_CONFIG_SYSTEM".into(), null_device.into()),
+            ]);
+        }
+        if readonly {
+            env.extend([
                 ("GIT_OPTIONAL_LOCKS".into(), "0".into()),
                 ("GIT_NO_LAZY_FETCH".into(), "1".into()),
                 // Older Git accepts --attr-source but may still try to fetch

@@ -88,19 +88,28 @@ async fn run_exec(
     close: Arc<Notify>,
     closed: watch::Sender<ExecCloseState>,
 ) {
-    // Framed commands reject incomplete input before exec, so EOF lets
-    // their wrapper clean up even when the server ignores TERM.
+    // The remote wrapper admits only a complete payload with its marker.
+    // EOF before the marker lets it clean up even if the peer ignores TERM.
     let may_end_incomplete_input = atomic_stdin || stdin.as_ref().is_none_or(Vec::is_empty);
     let (mut reader, writer) = channel.split();
     let writer = Arc::new(writer);
     let input = Arc::clone(&writer);
     let eof_sent = Arc::new(AtomicBool::new(false));
     let writing_eof = Arc::clone(&eof_sent);
+    let admitting = Arc::new(AtomicBool::new(false));
+    let writing_marker = Arc::clone(&admitting);
     let writing = tokio::spawn(async move {
-        if let Some(bytes) = stdin
-            && input.data_bytes(bytes).await.is_err()
-        {
-            return;
+        if let Some(bytes) = stdin {
+            if !bytes.is_empty() && input.data_bytes(bytes).await.is_err() {
+                return;
+            }
+            if atomic_stdin {
+                // Cancellation can interrupt the enqueue after it sent the marker.
+                writing_marker.store(true, Ordering::Release);
+                if input.data_bytes(b"1".to_vec()).await.is_err() {
+                    return;
+                }
+            }
         }
         if input.eof().await.is_ok() {
             writing_eof.store(true, Ordering::Release);
@@ -115,6 +124,12 @@ async fn run_exec(
     let interrupted = last.is_none();
     writing.abort();
     let _ = writing.await;
+    let admitted = admitting.load(Ordering::Acquire);
+    let peer_state = if admitted {
+        ExecCloseState::PeerClosedAfterInput
+    } else {
+        ExecCloseState::PeerClosed
+    };
     closed.send_replace(ExecCloseState::CloseRequested);
     if let Some(last) = last {
         tokio::select! {
@@ -128,13 +143,13 @@ async fn run_exec(
     // Request termination without removing the channel, then wait for the
     // peer to close it. russh acknowledges a peer-initiated CLOSE itself.
     if peer_closed {
-        closed.send_replace(ExecCloseState::PeerClosed);
+        closed.send_replace(peer_state);
         return;
     }
     let drain = drain_to_peer_close(&mut reader);
     tokio::pin!(drain);
     if interrupted {
-        let send_eof = may_end_incomplete_input && !eof_sent.load(Ordering::Acquire);
+        let send_eof = may_end_incomplete_input && !admitted && !eof_sent.load(Ordering::Acquire);
         let terminate = tokio::time::timeout(CLOSE_DEADLINE, async {
             writer.signal(Sig::TERM).await?;
             if send_eof {
@@ -144,7 +159,7 @@ async fn run_exec(
         });
         let sent = tokio::select! {
             () = &mut drain => {
-                closed.send_replace(ExecCloseState::PeerClosed);
+                closed.send_replace(peer_state);
                 return;
             }
             sent = terminate => matches!(sent, Ok(Ok(()))),
@@ -160,7 +175,7 @@ async fn run_exec(
         closed.send_replace(ExecCloseState::Unresolved);
         drain.await;
     }
-    closed.send_replace(ExecCloseState::PeerClosed);
+    closed.send_replace(peer_state);
 }
 
 async fn read_exec_events(
@@ -429,6 +444,10 @@ mod tests {
         ) -> Result<(), Self::Error> {
             if self.0 == b"stalled" {
                 tokio::time::sleep(CLOSE_DEADLINE + Duration::from_millis(400)).await;
+            } else if self.0 == b"batch1" {
+                // The peer has accepted all bytes but has not confirmed exit.
+                session.data(channel, b"buffered".as_slice())?;
+                return Ok(());
             }
             session
                 .exit_status_request(channel, 7)
@@ -436,6 +455,20 @@ mod tests {
                 .and_then(|()| session.extended_data(channel, 1, b"separate stderr\0".as_slice()))
                 .and_then(|()| session.eof(channel))
                 .and_then(|()| session.close(channel))
+        }
+
+        fn signal(
+            &mut self,
+            channel: ChannelId,
+            _: Sig,
+            session: &mut server::Session,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            // This peer finishes its accepted command despite termination.
+            ready(if self.0 == b"batch1" {
+                session.close(channel)
+            } else {
+                Ok(())
+            })
         }
     }
 
@@ -557,6 +590,38 @@ mod tests {
             .unwrap()
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn atomic_exec_close_after_full_delivery_reports_possible_admission() {
+        let (_client, channel) = exec_test_channel().await;
+        channel.exec(true, "atomic").await.unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (closed_tx, mut closed) = watch::channel(ExecCloseState::Open);
+        let cancel = Arc::new(Notify::new());
+        tokio::spawn(run_exec(
+            channel,
+            Some(b"batch".to_vec()),
+            true,
+            tx,
+            Arc::clone(&cancel),
+            closed_tx,
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap(),
+            Some(ExecEvent::Stdout(b"buffered".to_vec())),
+        );
+        cancel.notify_one();
+        let state = tokio::time::timeout(
+            Duration::from_secs(5),
+            closed.wait_for(|state| state.is_peer_closed()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(*state, ExecCloseState::PeerClosedAfterInput);
     }
 
     #[tokio::test]

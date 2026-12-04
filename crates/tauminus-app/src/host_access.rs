@@ -58,8 +58,9 @@ use crate::hosts::HostBook;
 use crate::ports::{
     BoundHostExec, BoxFuture, ConnectError, ControlChannel, DirIdentity, EntryKind,
     ExecChannelStream, ExecCloseState, ExecError, ExecEvent, ExecOutput, ExecRequest,
-    FolderProblem, FolderScan, HostExec, HostFolders, MAX_PINNED_FILE_BYTES, OutputLimit, PathPin,
-    PinnedFile, Prompter, RemoteEntry, SftpError, SftpPort, SshConnection, SubFolder,
+    FolderProblem, FolderScan, GIT_COMPARISON_LIMIT, HostExec, HostFolders,
+    MAX_GIT_COMPARISON_BYTES, MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES, OutputLimit,
+    PathPin, PinnedFile, Prompter, RemoteEntry, SftpError, SftpPort, SshConnection, SubFolder,
     TerminalStream, exec_cancelled,
 };
 use crate::vault::Vault;
@@ -1134,19 +1135,24 @@ struct ExecRun {
 }
 
 impl ExecRun {
-    async fn close(&mut self, interrupt: bool) -> ExecCloseState {
+    async fn close(&mut self, interrupt: bool, atomic_stdin: bool) -> ExecCloseState {
         if interrupt {
             self.stream.terminator.kill();
             self.stream.events.close();
         }
         let mut closed = self.stream.closed.clone();
         tokio::select! {
-            () = self.connection.closed() => ExecCloseState::PeerClosed,
+            biased;
             state = tokio::time::timeout(EXEC_CLOSE_TIMEOUT, closed.wait_for(|state| {
-                matches!(state, ExecCloseState::PeerClosed | ExecCloseState::Unresolved)
+                state.is_peer_closed() || *state == ExecCloseState::Unresolved
             })) => match state {
                 Ok(Ok(state)) => *state,
                 _ => ExecCloseState::Unresolved,
+            },
+            () = self.connection.closed() => if atomic_stdin {
+                ExecCloseState::Unresolved
+            } else {
+                ExecCloseState::PeerClosed
             },
         }
     }
@@ -1159,7 +1165,7 @@ impl ExecRun {
         tokio::spawn(async move {
             let peer = async {
                 if closed
-                    .wait_for(|state| *state == ExecCloseState::PeerClosed)
+                    .wait_for(|state| state.is_peer_closed())
                     .await
                     .is_err()
                 {
@@ -1181,7 +1187,7 @@ impl Drop for ExecRun {
     fn drop(&mut self) {
         if self.permits.is_some()
             && self.connection.is_open()
-            && *self.stream.closed.borrow() != ExecCloseState::PeerClosed
+            && !self.stream.closed.borrow().is_peer_closed()
         {
             self.stream.terminator.kill();
             self.stream.events.close();
@@ -1363,9 +1369,33 @@ async fn run_admitted_exec(
         Ok(output) => output.stopped_at_cap,
         Err(error) => matches!(error, ExecError::Cancelled | ExecError::TimedOut),
     };
-    let state = stream.close(interrupt).await;
-    if state == ExecCloseState::PeerClosed {
+    let state = stream.close(interrupt, request.atomic_stdin).await;
+    finish_admitted_exec(stream, request, result, state, interrupt, pending)
+}
+
+fn finish_admitted_exec(
+    mut stream: ExecRun,
+    request: &ExecRequest,
+    result: Result<ExecOutput, ExecError>,
+    state: ExecCloseState,
+    interrupt: bool,
+    pending: Option<&Mutex<Option<watch::Receiver<bool>>>>,
+) -> Result<ExecOutput, ExecError> {
+    if state.is_peer_closed() {
         drop(stream.permits.take());
+    }
+    if state == ExecCloseState::PeerClosedAfterInput
+        && request.stdout_limit == OutputLimit::Drain
+        && (interrupt
+            || matches!(result, Err(ExecError::Unreachable(_)))
+            || result.as_ref().is_ok_and(|output| output.code.is_none()))
+    {
+        if let Some(pending) = pending {
+            *pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(watch::channel(true).1);
+        }
+        return Err(ExecError::Unresolved(
+            "remote command was interrupted after its complete input may have arrived".into(),
+        ));
     }
     if state == ExecCloseState::Unresolved
         && (request.stdout_limit == OutputLimit::Drain
@@ -1444,6 +1474,27 @@ struct SshBoundExec {
 }
 
 impl BoundHostExec for SshBoundExec {
+    fn default_git_ignore(&self) -> BoxFuture<'_, Result<Option<String>, ExecError>> {
+        Box::pin(async {
+            let script = concat!(
+                r#"if test -n "$XDG_CONFIG_HOME"; then printf '%s\000' "$XDG_CONFIG_HOME/git/ignore"; "#,
+                r#"elif test "${HOME+x}" = x; then printf '%s\000' "$HOME/.config/git/ignore"; fi"#,
+            );
+            let mut request = path_probe(script.to_owned(), "");
+            request.max_output = MAX_PINNED_FILE_BYTES;
+            let output = self.run(request).await?;
+            if output.code != Some(0) || output.truncated || !output.stderr.is_empty() {
+                return Err(pin_changed());
+            }
+            if output.stdout.is_empty() {
+                return Ok(None);
+            }
+            let path = output.stdout.strip_suffix(b"\0").ok_or_else(pin_changed)?;
+            let path = std::str::from_utf8(path).map_err(|_| pin_changed())?;
+            Ok(Some(path.to_owned()))
+        })
+    }
+
     fn pending_resolution(&self) -> Option<watch::Receiver<bool>> {
         self.pending
             .lock()
@@ -1538,6 +1589,15 @@ impl BoundHostExec for SshBoundExec {
                 && output.stdout == PIN_FAILURE.as_bytes()
             {
                 return Err(pin_changed());
+            }
+            if request
+                .git_snapshot
+                .as_ref()
+                .is_some_and(|policy| policy.blob_comparison.is_some())
+                && output.code == Some(123)
+                && output.stdout == GIT_COMPARISON_LIMIT.as_bytes()
+            {
+                return Err(ExecError::Spawn(GIT_COMPARISON_LIMIT.into()));
             }
             if !request.pins.is_empty() {
                 let mut verify =
@@ -1704,11 +1764,14 @@ fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
     let extended = request.max_stderr > 0
         || request.stdin.is_some()
         || request.git_snapshot.is_some()
+        || request.git_index_transaction.is_some()
         || !request.pins.is_empty()
         || !request.dispatch_pins.is_empty();
     let scrub_git_config = extended && request.env_remove.iter().any(|name| name == "GIT_CONFIG*");
     for name in &request.env_remove {
-        if scrub_git_config && name == "GIT_CONFIG*" {
+        if (scrub_git_config && name == "GIT_CONFIG*")
+            || (request.git_index_transaction.is_some() && name == "GIT_INDEX_FILE")
+        {
             continue;
         }
         words.push("-u".to_owned());
@@ -1751,20 +1814,31 @@ fn extended_remote_command(
         script.push_str(r#"names=$(awk "BEGIN { for (name in ENVIRON) if (name ~ /^GIT_CONFIG[A-Za-z0-9_]*$/) print name }") || exit 125; for name in $names; do unset "$name" || exit 125; done; "#);
     }
     script.push_str(r#"for word do decoded=$(printf "%b_" "$word") || exit 125; shift; set -- "$@" "${decoded%_}"; done; "#);
-    let stdin_len = request.stdin.as_ref().map_or(0, Vec::len);
-    let buffered = request.atomic_stdin && stdin_len != 0;
+    let buffered = request.atomic_stdin && request.stdin.is_some();
     let snapshot = request.git_snapshot.as_ref();
-    if buffered || snapshot.is_some() {
-        script.push_str(r#"tmpsrc=; sn=; cleanup() { if test -n "$tmpsrc"; then rm -f -- "$tmpsrc"; fi; if test -n "$sn"; then rm -rf -- "$sn"; fi; }; trap cleanup EXIT; trap 'exit 125' HUP INT TERM; "#);
+    let transaction = request.git_index_transaction.as_ref();
+    let blob = snapshot.and_then(|snapshot| snapshot.blob_comparison.as_ref());
+    if buffered || snapshot.is_some() || transaction.is_some() {
+        script.push_str(concat!(
+            r#"tmpsrc=; payload=; sn=; ti=; index_lock=; head_lock=; ref_lock=; packed_lock=; ref_dirs=; cleanup() { "#,
+            r#"if test -n "$tmpsrc"; then rm -f -- "$tmpsrc"; fi; "#,
+            r#"if test -n "$payload"; then rm -f -- "$payload"; fi; "#,
+            r#"if test -n "$sn"; then rm -rf -- "$sn"; fi; "#,
+            r#"if test -n "$ti"; then rm -rf -- "$ti"; fi; "#,
+            r#"for lock in "$packed_lock" "$ref_lock"; do if test -n "$lock"; then rm -f -- "$lock"; fi; done; "#,
+            r#"printf '%s' "$ref_dirs" | while IFS= read -r dir; do rmdir -- "$dir" 2>/dev/null || :; done; "#,
+            r#"for lock in "$head_lock" "$index_lock"; do if test -n "$lock"; then rm -f -- "$lock"; fi; done; "#,
+            r#"}; trap cleanup EXIT; trap 'exit 125' HUP INT TERM; "#,
+        ));
     }
     if buffered {
-        let _ = write!(
-            script,
-            r#"tmpsrc=$(mktemp "${{TMPDIR:-/tmp}}/tm-in.XXXXXX") || exit 125; cat >"$tmpsrc" || exit 125; bytes=$(wc -c <"$tmpsrc") || exit 125; test "$((bytes))" = "{stdin_len}" || exit 125; "#
-        );
+        append_atomic_input(&mut script, request.stdin.as_ref().map_or(0, Vec::len));
     }
-    let pins = request.pins.iter().chain(&request.dispatch_pins);
-    if !request.pins.is_empty() || !request.dispatch_pins.is_empty() || snapshot.is_some() {
+    if !request.pins.is_empty()
+        || !request.dispatch_pins.is_empty()
+        || snapshot.is_some()
+        || transaction.is_some()
+    {
         let _ = write!(
             script,
             "scope_changed() {{ printf '%s' '{PIN_FAILURE}'; exit 124; }}; "
@@ -1773,24 +1847,45 @@ fn extended_remote_command(
     let replacement_index = snapshot
         .map(|policy| policy.git_dir_argument(&words).ok_or_else(pin_changed))
         .transpose()?;
-    append_remote_pins(&mut script, &mut words, pins)?;
-    if let Some(policy) = snapshot {
-        let offset = request.pins.len() + request.dispatch_pins.len();
-        let replacement = replacement_index.expect("Git directory argument");
-        append_remote_snapshot(&mut script, &mut words, policy, offset, replacement)?;
+    let replacement_excludes = snapshot.and_then(|policy| policy.excludes_file_argument(&words));
+    let replacement_blob = snapshot.and_then(|policy| policy.blob_arguments(&words));
+    if blob.is_some() && replacement_blob.is_none() {
+        return Err(pin_changed());
+    }
+    let pin_count = request.pins.len() + request.dispatch_pins.len();
+    if let Some(transaction) = transaction {
+        if !buffered || snapshot.is_some() {
+            return Err(ExecError::Spawn(
+                "invalid Git index transaction request".into(),
+            ));
+        }
+        append_remote_index_transaction(&mut script, &mut words, request, transaction)?;
+    } else {
+        append_remote_pins(
+            &mut script,
+            &mut words,
+            request.pins.iter().chain(&request.dispatch_pins),
+        )?;
+        if snapshot.is_some() {
+            append_remote_snapshot(
+                &mut script,
+                &mut words,
+                request,
+                pin_count,
+                replacement_index.expect("Git directory argument"),
+                replacement_excludes,
+                replacement_blob,
+            )?;
+        }
+        match (snapshot.is_some(), buffered) {
+            (true, true) => script.push_str(r#""$@" <&3 3<&-; exit $?"#),
+            (true, false) => script.push_str(r#""$@"; exit $?"#),
+            (false, true) => script.push_str(r#"exec "$@" <&3 3<&-"#),
+            (false, false) => script.push_str(r#"exec "$@""#),
+        }
     }
     if words.iter().any(|word| word.contains('\0')) {
         return Err(ExecError::Spawn("an argument contains NUL".to_owned()));
-    }
-    if buffered {
-        script
-            .push_str(r#"exec 3<"$tmpsrc" || exit 125; rm -f -- "$tmpsrc" || exit 125; tmpsrc=; "#);
-    }
-    match (snapshot.is_some(), buffered) {
-        (true, true) => script.push_str(r#""$@" <&3 3<&-; exit $?"#),
-        (true, false) => script.push_str(r#""$@"; exit $?"#),
-        (false, true) => script.push_str(r#"exec "$@" <&3 3<&-"#),
-        (false, false) => script.push_str(r#"exec "$@""#),
     }
     let mut command = format!("sh -c {} sh", sh_quote(&script));
     for word in words {
@@ -1801,6 +1896,89 @@ fn extended_remote_command(
         command.push('\'');
     }
     Ok(command)
+}
+
+fn append_remote_index_transaction(
+    script: &mut String,
+    words: &mut Vec<String>,
+    request: &ExecRequest,
+    transaction: &crate::ports::GitIndexTransaction,
+) -> Result<(), ExecError> {
+    use std::fmt::Write as _;
+    let reference = transaction.symbolic_ref.as_deref().unwrap_or_default();
+    if !reference.is_empty()
+        && (!reference.starts_with("refs/")
+            || reference.chars().any(char::is_control)
+            || reference
+                .split('/')
+                .any(|part| matches!(part, "" | "." | "..")))
+    {
+        return Err(pin_changed());
+    }
+    script.push_str("gd=$1; cdpath=$2; ref=$3; shift 3; gi=$gd/index; check_pins() { ");
+    append_remote_pins(
+        script,
+        words,
+        request.pins.iter().chain(&request.dispatch_pins),
+    )?;
+    words.splice(
+        0..0,
+        [
+            transaction.git_dir.clone(),
+            transaction.common_dir.clone(),
+            reference.to_owned(),
+        ],
+    );
+    // Keep lock cleanup in the shell that acquired the lock. Git only takes
+    // the temporary index lock, even when it is killed mid-update.
+    script.push_str(concat!(
+        r#":; }; check_pins "$@"; "#,
+        r#"lock_git() { ! test -e "$1" && ! test -L "$1" && (set -C; : >"$1"); }; "#,
+        r#"trap '' HUP INT TERM; lock_git "$gi.lock" || exit 125; index_lock=$gi.lock; "#,
+        r#"lock_git "$gd/HEAD.lock" || exit 125; head_lock=$gd/HEAD.lock; "#,
+        r#"if test -n "$ref"; then original=$(pwd -P) && cd -P -- "$cdpath" || scope_changed; "#,
+        r#"base=$(pwd -P) || scope_changed; here=$base; rest=$ref; "#,
+        r#"while test "${rest#*/}" != "$rest"; do part=./${rest%%/*}; rest=${rest#*/}; "#,
+        r#"if ! test -e "$part" && ! test -L "$part"; then "#,
+        r#"if mkdir -- "$part"; then ref_dirs=$(printf '%s\n%s_' "$here/${part#./}" "$ref_dirs"); ref_dirs=${ref_dirs%_}; fi; fi; "#,
+        r#"! test -L "$part" && cd -P -- "$part" && test "$(pwd -P)" = "$here/${part#./}" || scope_changed; here=$here/${part#./}; done; "#,
+        r#"lock_git "./$rest.lock" || exit 125; ref_lock=$here/$rest.lock; "#,
+        r#"cd -P -- "$original" || scope_changed; lock_git "$base/packed-refs.lock" || exit 125; packed_lock=$base/packed-refs.lock; fi; "#,
+        r#"trap 'exit 125' HUP INT TERM; check_pins "$@"; ti=$(mktemp -d "$gd/tm-index.XXXXXX") || exit 125; "#,
+    ));
+    append_git_file_copy(script);
+    let _ = write!(
+        script,
+        concat!(
+            r#"copy_git_file "$gi" "$ti/index"; had_index=; if test -f "$ti/index"; then had_index=1; fi; "#,
+            r#"run_index() {{ shift {}; GIT_INDEX_FILE=$ti/index "$@" <&3 3<&-; }}; "#,
+            r#"run_index "$@" || exit $?; check_pins "$@"; "#,
+            r#"if test -f "$ti/index" && ! test -L "$ti/index"; then "#,
+            r#"! test -L "$gi" && {{ ! test -e "$gi" || test -f "$gi"; }} && mv -f -- "$ti/index" "$gi" || exit 125; "#,
+            r#"else test -z "$had_index" && ! test -e "$gi" && ! test -L "$gi" || exit 125; fi; exit 0"#,
+        ),
+        request.pins.len() + request.dispatch_pins.len()
+    );
+    Ok(())
+}
+
+fn append_atomic_input(script: &mut String, stdin_len: usize) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        script,
+        concat!(
+            r#"input_dir=$(cd -P -- "${{TMPDIR:-/tmp}}" && pwd -P) || exit 125; "#,
+            r#"tmpsrc=$(mktemp "$input_dir/tm-in.XXXXXX") || exit 125; cat >"$tmpsrc" || exit 125; "#,
+            r#"bytes=$(wc -c <"$tmpsrc") && test "$((bytes))" = "{}" && test "$(tail -c 1 "$tmpsrc")" = 1 || exit 125; "#,
+            r#"payload=$(mktemp "$input_dir/tm-in.XXXXXX") && head -c {} <"$tmpsrc" >"$payload" || exit 125; "#,
+            r#"bytes=$(wc -c <"$payload") && test "$((bytes))" = "{}" || exit 125; "#,
+            r#"rm -f -- "$tmpsrc" || exit 125; tmpsrc=; "#,
+            r#"exec 3<"$payload" && rm -f -- "$payload" || exit 125; payload=; "#,
+        ),
+        stdin_len + 1,
+        stdin_len,
+        stdin_len,
+    );
 }
 
 fn append_remote_pins<'a>(
@@ -1843,17 +2021,22 @@ fn append_remote_pins<'a>(
 fn append_remote_snapshot(
     script: &mut String,
     words: &mut Vec<String>,
-    policy: &crate::ports::GitReadSnapshot,
+    request: &ExecRequest,
     offset: usize,
     replacement_index: usize,
+    replacement_excludes: Option<usize>,
+    replacement_blob: Option<usize>,
 ) -> Result<(), ExecError> {
     use std::fmt::Write as _;
+    let policy = request.git_snapshot.as_ref().ok_or_else(pin_changed)?;
+    let env_count = words.len() - offset - request.argv.len();
     words.splice(
         offset..offset,
         [policy.git_dir.clone(), policy.common_dir.clone()],
     );
     script.push_str(concat!(
         r#"gd=$1; cdpath=$2; shift 2; sn=$(mktemp -d "${TMPDIR:-/tmp}/tm-git.XXXXXX") && chmod 700 "$sn" || exit 125; "#,
+        r#"absolute_snapshot=$(cd -P -- "$sn" && pwd -P) || exit 125; sn=$absolute_snapshot; "#,
         r#"sc=$sn/common; sg=$sc; mkdir -p "$sc/info" || exit 125; "#,
         r#"if test "$gd" != "$cdpath"; then sg=$sn/git; mkdir "$sg" && printf '../common\n' >"$sg/commondir" || exit 125; fi; "#,
     ));
@@ -1868,6 +2051,10 @@ fn append_remote_snapshot(
         let path = remote_snapshot_policy(script, pin, dest, fallback)?;
         words.insert(offset + 2 + index, path.to_owned());
     }
+    if let (Some(pin), Some(_)) = (&policy.excludes_file, replacement_excludes) {
+        let path = remote_snapshot_policy(script, pin, "$sc/global-exclude", Some(""))?;
+        words.insert(offset + 5, path.to_owned());
+    }
     let _ = write!(
         script,
         r#"p=$gd/HEAD; head_id=$({REMOTE_FILE_ID}) || scope_changed; (exec 3<"$p" && test "$({REMOTE_FILE_ID})" = "$head_id" && head -c 4097 <&3 >"$sg/HEAD") && test "$({REMOTE_FILE_ID})" = "$head_id" || scope_changed; "#
@@ -1875,15 +2062,132 @@ fn append_remote_snapshot(
     script.push_str(concat!(
         r#"bytes=$(wc -c <"$sg/HEAD") && test "$((bytes))" -le 4096 && chmod 444 "$sg/HEAD" || scope_changed; "#,
         r#"link_entry() { if test -e "$1" || test -L "$1"; then ln -s -- "$1" "$2" || exit 125; fi; }; "#,
-        r#"for name in objects refs packed-refs shallow modules info/exclude; do link_entry "$cdpath/$name" "$sc/$name"; done; "#,
-        r#"for name in index gitdir MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD REBASE_HEAD BISECT_LOG rebase-merge rebase-apply; do link_entry "$gd/$name" "$sg/$name"; done; "#,
-        r#"for entry in "$gd"/sharedindex.*; do link_entry "$entry" "$sg/${entry##*/}"; done; "#,
+        r#"for name in objects refs modules; do link_entry "$cdpath/$name" "$sc/$name"; done; "#,
+        r#"for name in rebase-merge rebase-apply; do link_entry "$gd/$name" "$sg/$name"; done; "#,
     ));
+    append_git_file_copy(script);
+    script.push_str(concat!(
+        r#"snapshot_file() { copy_git_file "$1" "$2"; if test -f "$2"; then chmod 444 "$2" || exit 125; fi; }; "#,
+        r#"for name in packed-refs shallow info/exclude; do snapshot_file "$cdpath/$name" "$sc/$name"; done; "#,
+        r#"for name in index gitdir MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD REBASE_HEAD BISECT_LOG; do snapshot_file "$gd/$name" "$sg/$name"; done; "#,
+        r#"for entry in "$gd"/sharedindex.*; do snapshot_file "$entry" "$sg/${entry##*/}"; done; "#,
+    ));
+    let comparison = if let Some(index) = replacement_blob {
+        let offset = offset + 5 + usize::from(replacement_excludes.is_some());
+        let comparison = policy.blob_comparison.as_ref().ok_or_else(pin_changed)?;
+        append_remote_blob_comparison(script, words, comparison, offset, env_count)?;
+        format!(
+            concat!(
+                r#"if test "$index" = "{}"; then word=$sn/before; fi; "#,
+                r#"if test "$index" = "{}"; then word=$after; fi; "#,
+            ),
+            index,
+            index + 1
+        )
+    } else {
+        String::new()
+    };
+    let excludes = replacement_excludes.map_or_else(String::new, |index| {
+        format!(
+            r#"if test "$index" = "{index}"; then word=core.excludesFile=$sc/global-exclude; fi; "#
+        )
+    });
     let _ = write!(
         script,
-        r#"index=0; for word do if test "$index" = "{replacement_index}"; then word=$sg; fi; shift; set -- "$@" "$word"; index=$((index + 1)); done; "#
+        r#"index=0; for word do if test "$index" = "{replacement_index}"; then word=$sg; fi; {excludes}{comparison}shift; set -- "$@" "$word"; index=$((index + 1)); done; "#
     );
     Ok(())
+}
+
+fn append_remote_blob_comparison(
+    script: &mut String,
+    words: &mut Vec<String>,
+    comparison: &crate::ports::GitBlobComparison,
+    offset: usize,
+    env_count: usize,
+) -> Result<(), ExecError> {
+    use std::fmt::Write as _;
+    let object = &comparison.head_object;
+    if !matches!(object.len(), 40 | 64) || !object.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(pin_changed());
+    }
+    // Reuse the isolated command environment for cat-file, including the
+    // transport and lazy-fetch restrictions. Keep the two operand budgets independent.
+    words.insert(offset, object.clone());
+    let _ = write!(
+        script,
+        "object=$1; shift; cap={MAX_GIT_COMPARISON_BYTES}; comparison_limit() {{ printf '%s' '{GIT_COMPARISON_LIMIT}'; exit 123; }}; ",
+    );
+    if let Some(path) = &comparison.worktree_file {
+        let (parent, name) = path.rsplit_once('/').ok_or_else(pin_changed)?;
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let name = format!("./{name}");
+        let file_offset = offset + 1;
+        words.splice(file_offset..file_offset, [parent.to_owned(), name]);
+        let _ = write!(
+            script,
+            concat!(
+                r#"wp=$1; file=$2; shift 2; after=$sn/after; "#,
+                r#"copy_comparison() (cd -P -- "$wp" && test "$(pwd -P)" = "$wp" || scope_changed; p=$file; "#,
+                r#"file_id() {{ {REMOTE_FILE_ID}; }}; "#,
+                r#"file_stat() {{ stat -c '%s:%a:%y:%z' -- "$p" 2>/dev/null || stat -f '%z:%Lp:%m:%c' -- "$p" 2>/dev/null; }}; "#,
+                r#"id=$(file_id) && details=$(file_stat) || scope_changed; "#,
+                r#"size=${{details%%:*}}; mode=${{details#*:}}; mode=${{mode%%:*}}; "#,
+                r#"case "$size" in ''|*[!0-9]*) scope_changed;; esac; "#,
+                r#"test "${{#size}}" -le 9 && test "$size" -le "$cap" || comparison_limit; "#,
+                r#"case "$mode" in ''|*[!0-7]*) scope_changed;; esac; "#,
+                r#"(exec 4<"$p" && test "$(file_id)" = "$id" && head -c "$((cap + 1))" <&4 >"$after") || scope_changed; "#,
+                r#"bytes=$(wc -c <"$after") || exit 125; test "$((bytes))" -le "$cap" || comparison_limit; "#,
+                r#"test "$((bytes))" = "$size" && test "$(file_id)" = "$id" && test "$(file_stat)" = "$details" && test "$(pwd -P)" = "$wp" || scope_changed; "#,
+                r#"if test {file_mode} = true && test "$((0$mode & 0100))" != 0; then chmod 555 "$after"; else chmod 444 "$after"; fi); "#,
+                r#"copy_comparison || exit $?; "#,
+            ),
+            REMOTE_FILE_ID = REMOTE_FILE_ID,
+            file_mode = comparison.file_mode,
+        );
+    } else {
+        script.push_str("after=/dev/null; ");
+    }
+    let mode = if comparison.file_mode && comparison.head_executable {
+        "555"
+    } else {
+        "444"
+    };
+    let _ = write!(
+        script,
+        concat!(
+            r#"extract_blob() {{ n={env_count}; for arg do if test "$n" = 0; then break; fi; "#,
+            r#"shift; set -- "$@" "$arg"; n=$((n - 1)); done; shift "$(($# - {env_count}))"; "#,
+            r#""$@" git --git-dir "$sg" cat-file "$blob_action" "$object"; }}; "#,
+            r#"blob_action=-s; size=$(extract_blob "$@") || exit 125; "#,
+            r#"case "$size" in ''|*[!0-9]*) exit 125;; esac; "#,
+            r#"test "${{#size}}" -le 9 && test "$size" -le "$cap" || comparison_limit; "#,
+            r#"blob_action=blob; {{ extract_blob "$@" && : >"$sn/blob-ok"; }} | head -c "$((cap + 1))" >"$sn/before" || exit 125; "#,
+            r#"bytes=$(wc -c <"$sn/before") || exit 125; test "$((bytes))" -le "$cap" || comparison_limit; "#,
+            r#"test "$((bytes))" = "$size" && test -f "$sn/blob-ok" && chmod {mode} "$sn/before" || exit 125; "#,
+        ),
+        env_count = env_count,
+        mode = mode,
+    );
+    Ok(())
+}
+
+fn append_git_file_copy(script: &mut String) {
+    use std::fmt::Write as _;
+    let _ = write!(script, "remaining={MAX_GIT_INDEX_SNAPSHOT_BYTES}; ");
+    let _ = write!(
+        script,
+        concat!(
+            r#"copy_git_file() {{ p=$1; dst=$2; if {absent}; then return; fi; "#,
+            r#"id=$({file_id}) || scope_changed; "#,
+            r#"(exec 4<"$p" && test "$({file_id})" = "$id" && head -c "$((remaining + 1))" <&4 >"$dst") || scope_changed; "#,
+            r#"bytes=$(wc -c <"$dst") && test "$((bytes))" -le "$remaining" && "#,
+            r#"touch -r "$p" "$dst" && test "$({file_id})" = "$id" || scope_changed; "#,
+            r#"remaining=$((remaining - bytes)); }}; "#,
+        ),
+        absent = REMOTE_PATH_ABSENT,
+        file_id = REMOTE_FILE_ID
+    );
 }
 
 fn remote_snapshot_policy<'a>(

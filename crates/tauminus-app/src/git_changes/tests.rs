@@ -70,6 +70,10 @@ impl HostExec for ScriptedGit {
 }
 
 impl BoundHostExec for ScriptedGit {
+    fn default_git_ignore(&self) -> BoxFuture<'_, Result<Option<String>, ExecError>> {
+        Box::pin(async { Ok(Some("/home/test/.config/git/ignore".into())) })
+    }
+
     fn inspect_file<'a>(
         &'a self,
         path: &'a str,
@@ -114,6 +118,9 @@ impl BoundHostExec for ScriptedGit {
                 ("rev-parse", Some("BISECT_LOG")) => "publication-paths",
                 ("rev-parse", Some("packed-refs")) => "head-paths",
                 ("config", Some("--list")) => "config-origins",
+                ("config", Some("core.excludesFile")) => "excludes-config",
+                ("config", Some("core.fileMode")) => "file-mode-config",
+                ("ls-files", Some(":(glob,icase,top)**/.gitattributes")) => "list-attributes",
                 ("status", Some(".gitattributes")) => "attr-status",
                 _ => command,
             };
@@ -150,11 +157,11 @@ impl BoundHostExec for ScriptedGit {
                         "rev-parse" if request.argv.last().is_some_and(|word| word == "HEAD") => {
                             output(1, b"", b"")
                         }
-                        "config" | "attr-head" => output(1, b"", b""),
+                        "config" | "attr-head" | "excludes-config" | "file-mode-config" | "var" => output(1, b"", b""),
                         "hook" if request.argv.iter().any(|word| word == "list") => {
                             output(1, b"", b"")
                         }
-                        "hook" | "ls-tree" | "diff-tree" | "attr-status" | "config-origins" => ok(b""),
+                        "hook" | "ls-tree" | "diff-tree" | "attr-status" | "config-origins" | "list-attributes" => ok(b""),
                         "ls-files" => {
                             let paths = request.argv.split(|word| word == "--").nth(1).unwrap();
                             ok(format!("{}\0", paths.join("\0")).as_bytes())
@@ -245,18 +252,18 @@ async fn every_read_after_discovery_is_pinned_and_disables_configured_filters() 
         .unwrap();
     assert_eq!(status.status.entries[0].path, "literal");
     let calls = exec.calls.lock().unwrap();
-    assert_eq!(
-        calls.iter().map(|r| command(r).1).collect::<Vec<_>>(),
-        [
-            "rev-parse",
-            "rev-parse",
-            "config",
-            "config",
-            "rev-parse",
-            "status"
-        ]
+    let expected = "rev-parse rev-parse config config var config config rev-parse status ls-files";
+    assert!(
+        calls
+            .iter()
+            .map(|request| command(request).1)
+            .eq(expected.split(' '))
     );
     for request in calls.iter() {
+        let host_policy = request
+            .argv
+            .last()
+            .is_some_and(|word| word == "core.excludesFile" || word == "GIT_CONFIG_GLOBAL");
         for pair in [
             ("GIT_OPTIONAL_LOCKS", "0"),
             ("GIT_NO_LAZY_FETCH", "1"),
@@ -266,56 +273,67 @@ async fn every_read_after_discovery_is_pinned_and_disables_configured_filters() 
             ("GIT_CONFIG_SYSTEM", "/dev/null"),
             ("LC_MESSAGES", "C"),
         ] {
-            assert!(request.env.contains(&(pair.0.into(), pair.1.into())));
+            assert_eq!(
+                request.env.contains(&(pair.0.into(), pair.1.into())),
+                !host_policy || !pair.0.starts_with("GIT_CONFIG"),
+            );
         }
         for arg in [
             "credential.helper=",
             "diff.external=",
             "core.fsmonitor=false",
-            "core.hooksPath=/dev/null",
             "--no-optional-locks",
             "--no-pager",
         ] {
             assert!(request.argv.iter().any(|word| word == arg));
         }
+        assert_eq!(
+            request
+                .argv
+                .iter()
+                .any(|word| word == "core.hooksPath=/dev/null"),
+            !host_policy,
+        );
         assert!(request.env_remove.iter().any(|name| name == "LC_ALL"));
         for name in ["GIT_ATTR_GLOBAL", "GIT_ATTR_SYSTEM"] {
             assert!(request.env_remove.iter().any(|removed| removed == name));
         }
     }
-    for request in &calls[5..] {
-        assert!(request.git_snapshot.is_some());
-        assert!(
-            request
-                .argv
-                .contains(&format!("--attr-source={EMPTY_TREE_SHA1}"))
-        );
-        assert!(
-            request
-                .argv
-                .contains(&"core.attributesFile=/dev/null".to_owned())
-        );
-        assert!(
-            request
-                .env
-                .contains(&("GIT_ATTR_NOSYSTEM".into(), "1".into()))
-        );
-        assert!(
-            request
-                .argv
-                .windows(2)
-                .any(|pair| pair == ["--git-dir", "/repo/.git"])
-        );
-        assert!(
-            request
-                .argv
-                .windows(2)
-                .any(|pair| pair == ["--work-tree", "/repo"])
-        );
-    }
+    let request = calls
+        .iter()
+        .find(|request| command(request).1 == "status")
+        .unwrap();
+    assert!(request.git_snapshot.is_some());
+    assert!(
+        request
+            .argv
+            .contains(&format!("--attr-source={EMPTY_TREE_SHA1}"))
+    );
+    assert!(
+        request
+            .argv
+            .contains(&"core.attributesFile=/dev/null".to_owned())
+    );
+    assert!(
+        request
+            .env
+            .contains(&("GIT_ATTR_NOSYSTEM".into(), "1".into()))
+    );
+    assert!(
+        request
+            .argv
+            .windows(2)
+            .any(|pair| pair == ["--git-dir", "/repo/.git"])
+    );
+    assert!(
+        request
+            .argv
+            .windows(2)
+            .any(|pair| pair == ["--work-tree", "/repo"])
+    );
     for filter in ["probe", "My.Filter"] {
         for suffix in ["clean=", "smudge=", "process=", "required=false"] {
-            assert!(calls[5].argv.contains(&format!("filter.{filter}.{suffix}")));
+            assert!(request.argv.contains(&format!("filter.{filter}.{suffix}")));
         }
     }
 }
@@ -332,7 +350,7 @@ async fn rejects_unconditional_worktree_override_and_ambiguous_filter_subsection
             git.status(&id, &scope, RefreshTrigger::Manual).await,
             Err(GitError::Unavailable(_))
         ));
-        assert_eq!(exec.calls.lock().unwrap().len(), 4);
+        assert_eq!(exec.calls.lock().unwrap().len(), 7);
     }
 }
 
@@ -426,6 +444,88 @@ async fn diff_propagates_connection_loss_and_timeout() {
 }
 
 #[tokio::test]
+async fn failed_diff_preserves_passive_command_bounds_and_policy() {
+    let (exec, git, id, scope) = setup([
+        ("status", ok(b"")),
+        ("status", ok(b"")),
+        ("diff", output(128, b"", &vec![b'x'; MAX_STDERR_BYTES * 2])),
+    ]);
+    assert_eq!(
+        git.diff(&id, &scope, "file", DiffScope::Head).await,
+        Err(GitError::CommandFailed {
+            code: Some(128),
+            stderr: "x".repeat(MAX_STDERR_BYTES),
+        })
+    );
+    let calls = exec.calls.lock().unwrap();
+    let request = calls
+        .iter()
+        .find(|request| command(request).1 == "diff")
+        .unwrap();
+    assert_eq!(request.max_stderr, 4096);
+    for arg in [
+        "--no-optional-locks",
+        "--no-pager",
+        "credential.helper=",
+        "diff.external=",
+        "core.fsmonitor=false",
+        "core.hooksPath=/dev/null",
+        "core.attributesFile=/dev/null",
+    ] {
+        assert!(request.argv.iter().any(|word| word == arg), "{arg}");
+    }
+    assert!(
+        request
+            .argv
+            .iter()
+            .any(|word| word.starts_with("--attr-source="))
+    );
+    assert!(request.git_snapshot.is_some());
+    for (name, value) in [
+        ("GIT_OPTIONAL_LOCKS", "0"),
+        ("GIT_NO_LAZY_FETCH", "1"),
+        ("GIT_ALLOW_PROTOCOL", ""),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_ATTR_NOSYSTEM", "1"),
+    ] {
+        assert!(
+            request
+                .env
+                .iter()
+                .any(|(key, val)| key == name && val == value),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn git_241_can_discover_default_ignore_without_the_global_config_var() {
+    let (exec, git, id, scope) = setup([
+        ("var", output(129, b"", b"usage: git var (-l | <variable>)")),
+        ("status", ok(b"")),
+    ]);
+    assert!(
+        git.status(&id, &scope, RefreshTrigger::Manual)
+            .await
+            .is_ok()
+    );
+    let calls = exec.calls.lock().unwrap();
+    let status = calls
+        .iter()
+        .find(|request| command(request).1 == "status")
+        .unwrap();
+    assert_eq!(
+        status.git_snapshot.as_ref().unwrap().excludes_file,
+        Some(PathPin::Absent {
+            path: "/home/test/.config/git/ignore".into(),
+        })
+    );
+}
+
+#[tokio::test]
 async fn index_commands_send_one_literal_nul_selection_and_never_enable_hooks() {
     let path = "- literal\n'; other";
     let branch = ok(format!("# branch.oid {OLD_HEAD}\0").as_bytes());
@@ -455,6 +555,7 @@ async fn index_commands_send_one_literal_nul_selection_and_never_enable_hooks() 
             .ends_with(&["--add".into(), "-z".into(), "--stdin".into()])
     );
     assert_eq!(stage.stdin.as_deref(), Some(format!("{path}\0").as_bytes()));
+    assert!(stage.git_index_transaction.is_none());
     assert!(
         unstage
             .argv
@@ -463,6 +564,14 @@ async fn index_commands_send_one_literal_nul_selection_and_never_enable_hooks() 
     assert_eq!(
         unstage.stdin.as_deref(),
         Some(format!("0 {}\t{path}\0", "0".repeat(40)).as_bytes())
+    );
+    assert_eq!(
+        unstage.git_index_transaction.as_ref(),
+        Some(&GitIndexTransaction {
+            git_dir: "/repo/.git".into(),
+            common_dir: "/repo/.git".into(),
+            symbolic_ref: Some("refs/heads/main".into()),
+        })
     );
     for request in writes {
         assert!(request.atomic_stdin);
@@ -494,14 +603,14 @@ async fn offline_refresh_is_dropped_before_reconnect_inside_debounce() {
     tokio::time::advance(Duration::from_millis(100)).await;
     exec.online.store(true, Ordering::SeqCst);
     tokio::time::advance(Duration::from_millis(1_000)).await;
-    assert_eq!(exec.calls.lock().unwrap().len(), 6);
+    assert_eq!(exec.calls.lock().unwrap().len(), 10);
     let fresh = git
         .status(&id, &scope, RefreshTrigger::AgentTurnEnded)
         .await
         .unwrap();
     assert!(!fresh.stale);
     assert_eq!(fresh.status.entries[0].path, "after");
-    assert_eq!(exec.calls.lock().unwrap().len(), 12);
+    assert_eq!(exec.calls.lock().unwrap().len(), 20);
 }
 
 #[tokio::test(start_paused = true)]
@@ -601,7 +710,7 @@ async fn scope_persistence_waits_for_retired_preflight_and_blocks_new_dispatch()
         Err(GitError::Unavailable(_))
     ));
     assert!(persistence.await.unwrap());
-    assert_eq!(exec.calls.lock().unwrap().len(), 6);
+    assert_eq!(exec.calls.lock().unwrap().len(), 9);
 }
 
 #[tokio::test(start_paused = true)]
@@ -667,7 +776,7 @@ async fn manual_refresh_waits_for_in_flight_status_and_merges_pending_events() {
     let manual = request(RefreshTrigger::Manual);
     let agent = request(RefreshTrigger::AgentTurnEnded);
     tokio::task::yield_now().await;
-    assert_eq!(exec.calls.lock().unwrap().len(), 6);
+    assert_eq!(exec.calls.lock().unwrap().len(), 9);
     let now = Instant::now();
     exec.release_status.notify_one();
     assert_eq!(before.await.unwrap().status.entries[0].path, "before");
@@ -675,7 +784,7 @@ async fn manual_refresh_waits_for_in_flight_status_and_merges_pending_events() {
         assert_eq!(result.await.unwrap().status.entries[0].path, "after");
     }
     assert_eq!(Instant::now(), now);
-    assert_eq!(exec.calls.lock().unwrap().len(), 12);
+    assert_eq!(exec.calls.lock().unwrap().len(), 20);
 }
 
 #[test]

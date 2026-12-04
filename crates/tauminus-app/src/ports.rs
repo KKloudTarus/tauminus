@@ -512,7 +512,16 @@ pub enum ExecCloseState {
     Open,
     CloseRequested,
     PeerClosed,
+    /// The channel closed after complete atomic stdin may have been admitted.
+    PeerClosedAfterInput,
     Unresolved,
+}
+
+impl ExecCloseState {
+    #[must_use]
+    pub const fn is_peer_closed(self) -> bool {
+        matches!(self, Self::PeerClosed | Self::PeerClosedAfterInput)
+    }
 }
 
 pub struct ExecChannelStream {
@@ -1626,6 +1635,9 @@ pub struct PinnedFile {
 }
 
 pub const MAX_PINNED_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_GIT_INDEX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_GIT_COMPARISON_BYTES: u64 = 128 * 1024 * 1024;
+pub const GIT_COMPARISON_LIMIT: &str = "Git blob comparison exceeds the 128 MiB host limit";
 
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -1638,7 +1650,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-/// Git policy files to copy into a private directory before a POSIX read.
+/// Git policy files to copy into a private directory before a read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitReadSnapshot {
     pub git_dir: String,
@@ -1646,6 +1658,25 @@ pub struct GitReadSnapshot {
     pub config: PathPin,
     pub worktree_config: PathPin,
     pub info_attributes: PathPin,
+    pub excludes_file: Option<PathPin>,
+    /// Compare a HEAD blob with a privately copied regular file.
+    /// An absent worktree file uses the platform's null device.
+    pub blob_comparison: Option<GitBlobComparison>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitBlobComparison {
+    pub head_object: String,
+    pub head_executable: bool,
+    pub file_mode: bool,
+    pub worktree_file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitIndexTransaction {
+    pub git_dir: String,
+    pub common_dir: String,
+    pub symbolic_ref: Option<String>,
 }
 
 impl GitReadSnapshot {
@@ -1655,6 +1686,23 @@ impl GitReadSnapshot {
         argv.windows(2)
             .position(|pair| pair[0] == "--git-dir" && pair[1] == self.git_dir)
             .map(|option| option + 1)
+    }
+
+    #[must_use]
+    pub fn excludes_file_argument(&self, argv: &[String]) -> Option<usize> {
+        self.excludes_file.as_ref()?;
+        argv.windows(2)
+            .position(|pair| pair[0] == "-c" && pair[1] == "core.excludesFile=")
+            .map(|option| option + 1)
+    }
+
+    /// The first of two operands reserved for a private blob comparison.
+    #[must_use]
+    pub fn blob_arguments(&self, argv: &[String]) -> Option<usize> {
+        self.blob_comparison.as_ref()?;
+        argv.windows(4)
+            .position(|words| words == ["--no-index", "--", "-", "-"])
+            .map(|index| index + 2)
     }
 }
 
@@ -1678,6 +1726,10 @@ pub struct ExecRequest {
     pub atomic_stdin: bool,
     /// Verified Git policy for a read-only command.
     pub git_snapshot: Option<GitReadSnapshot>,
+    /// Run an index-only Git update against a temporary sibling of this index.
+    /// The adapter owns the live index lock while checking the dispatch pins
+    /// and publishes the temporary index only if the pins still hold.
+    pub git_index_transaction: Option<GitIndexTransaction>,
     /// The call is stopped and reported [`ExecError::TimedOut`] after this.
     pub timeout: std::time::Duration,
     /// Variables set for the command.
@@ -1707,6 +1759,7 @@ impl ExecRequest {
             stdin: None,
             atomic_stdin: false,
             git_snapshot: None,
+            git_index_transaction: None,
             timeout: EXEC_TIMEOUT,
             env: Vec::new(),
             env_remove: Vec::new(),
@@ -1772,6 +1825,11 @@ pub enum ExecError {
 
 /// An execution lease pinned to the same machine or SSH connection.
 pub trait BoundHostExec: Send + Sync + 'static {
+    /// Host environment fallback for Git versions without the global config path query.
+    fn default_git_ignore(&self) -> BoxFuture<'_, Result<Option<String>, ExecError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// A receiver that becomes true after the peer closes an unresolved exec
     /// channel or its connection ends.
     fn pending_resolution(&self) -> Option<watch::Receiver<bool>> {

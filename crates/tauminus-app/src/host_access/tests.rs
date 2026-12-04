@@ -225,6 +225,8 @@ impl Terminator for ExecKiller {
 
 #[derive(Default)]
 struct FakeConn {
+    #[cfg(unix)]
+    shell_home: StdMutex<Option<std::path::PathBuf>>,
     transport_closed: tokio::sync::Notify,
     sftp: Arc<FakeSftp>,
     /// Commands sent on a channel (not merely opened).
@@ -260,6 +262,8 @@ impl FakeConn {
 }
 
 struct FakeChannel {
+    #[cfg(unix)]
+    shell_home: Option<std::path::PathBuf>,
     commands: Arc<StdMutex<Vec<String>>>,
     replies: Arc<StdMutex<Vec<(&'static str, Reply)>>>,
     kills: Arc<AtomicUsize>,
@@ -324,6 +328,19 @@ impl ControlChannel for FakeChannel {
         }
     }
 
+    #[cfg(unix)]
+    fn exec_stream(
+        self: Box<Self>,
+        stdin: Option<Vec<u8>>,
+        atomic_stdin: bool,
+    ) -> ExecChannelStream {
+        if let Some(home) = &self.shell_home {
+            let command = self.sent.lock().unwrap().take().unwrap();
+            return posix_exec_fixture(command, home.clone(), stdin, atomic_stdin);
+        }
+        ExecChannelStream::from_terminal(self.stream(), stdin)
+    }
+
     fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
         self.closed_channels.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {})
@@ -363,6 +380,8 @@ impl SshConnection for FakeConn {
             self.mode.lock().unwrap().unwrap_or(OpenMode::Normal)
         };
         let channel = FakeChannel {
+            #[cfg(unix)]
+            shell_home: self.shell_home.lock().unwrap().clone(),
             commands: Arc::clone(&self.commands),
             replies: Arc::clone(&self.replies),
             kills: Arc::clone(&self.kills),
@@ -1042,6 +1061,42 @@ async fn pinned_ssh_exec_preserves_exit_and_rechecks_with_other_exec_slots_occup
         assert_eq!(output.post_pin_error, expected);
         assert_eq!(conn.sessions.load(Ordering::SeqCst), 2);
         assert!(waiting.await.is_ok());
+    }
+}
+
+#[test]
+fn a_closed_atomic_write_with_uncertain_admission_never_returns_clean_cancel() {
+    let conn: Arc<dyn SshConnection> = Arc::new(FakeConn::default());
+    let request = ExecRequest::new(vec!["write".into()]).drain_stdout();
+    let pending = Mutex::default();
+    for (state, uncertain) in [
+        (ExecCloseState::PeerClosed, false),
+        (ExecCloseState::PeerClosedAfterInput, true),
+    ] {
+        let run = ExecRun {
+            stream: ExecChannelStream {
+                events: mpsc::channel(1).1,
+                closed: watch::channel(state).1,
+                terminator: Box::new(Killer(Arc::default())),
+            },
+            permits: None,
+            connection: Arc::clone(&conn),
+        };
+        let result = finish_admitted_exec(
+            run,
+            &request,
+            Err(ExecError::Cancelled),
+            state,
+            true,
+            Some(&pending),
+        );
+        if uncertain {
+            assert!(matches!(result, Err(ExecError::Unresolved(_))));
+            assert!(*pending.lock().unwrap().take().unwrap().borrow());
+        } else {
+            assert_eq!(result, Err(ExecError::Cancelled));
+            assert!(pending.lock().unwrap().is_none());
+        }
     }
 }
 
@@ -3268,6 +3323,559 @@ async fn test_git(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
 }
 
 #[cfg(unix)]
+fn posix_exec_fixture(
+    command: String,
+    home: std::path::PathBuf,
+    stdin: Option<Vec<u8>>,
+    atomic_stdin: bool,
+) -> ExecChannelStream {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt as _;
+
+    let (events_tx, events) = mpsc::channel(4);
+    let (closed_tx, closed) = watch::channel(ExecCloseState::Open);
+    let cancellation = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::clone(&cancellation);
+    tokio::spawn(async move {
+        let work = async {
+            let mut child = tokio::process::Command::new("sh")
+                .args(["-c", &command])
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join("xdg"))
+                .env("TMPDIR", home.join("tmp"))
+                .env(
+                    "PATH",
+                    std::env::join_paths(
+                        std::iter::once(home.join("bin"))
+                            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                    )
+                    .unwrap(),
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut pipe = child.stdin.take().unwrap();
+            let write = async move {
+                if let Some(mut bytes) = stdin {
+                    if atomic_stdin {
+                        bytes.push(b'1');
+                    }
+                    let _ = pipe.write_all(&bytes).await;
+                }
+            };
+            let (output, ()) = tokio::join!(child.wait_with_output(), write);
+            let output = output.unwrap();
+            for event in [
+                ExecEvent::Stdout(output.stdout),
+                ExecEvent::Stderr(output.stderr),
+                ExecEvent::Exited {
+                    code: output.status.code().and_then(|code| code.try_into().ok()),
+                },
+            ] {
+                let _ = events_tx.send(event).await;
+            }
+        };
+        tokio::select! {
+            () = cancelled.notified() => (),
+            () = work => (),
+        }
+        closed_tx.send_replace(ExecCloseState::PeerClosed);
+    });
+    ExecChannelStream {
+        events,
+        closed,
+        terminator: Box::new(ExecKiller(Killer(Arc::default()), cancellation)),
+    }
+}
+
+#[cfg(unix)]
+struct SavedGitFixture {
+    root: std::path::PathBuf,
+    home: std::path::PathBuf,
+    git: crate::GitChanges,
+    scope: crate::ProjectScope,
+}
+
+#[cfg(unix)]
+impl SavedGitFixture {
+    async fn new(tag: &str) -> Self {
+        let base =
+            std::env::temp_dir().join(format!("tauminus-saved-git-{tag}-{}", std::process::id()));
+        let root = base.join("checkout");
+        let home = base.join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(home.join("tmp")).unwrap();
+        let rig = connected().await;
+        *rig.conn.shell_home.lock().unwrap() = Some(home.clone());
+        let scope = crate::ProjectScope {
+            root: path(OsFamily::Posix, root.to_str().unwrap()),
+            host: rig.web,
+        };
+        let git = crate::GitChanges::new(Arc::new(rig.hosts));
+        test_git(&root, &["init", "-q"]).await;
+        for (key, value) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.test"),
+            ("commit.gpgSign", "false"),
+        ] {
+            test_git(&root, &["config", key, value]).await;
+        }
+        Self {
+            root,
+            home,
+            git,
+            scope,
+        }
+    }
+
+    async fn git(&self, args: &[&str]) -> Vec<u8> {
+        test_git(&self.root, args).await
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SavedGitFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.root.parent().unwrap());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn saved_git_honors_configured_and_xdg_default_ignore() {
+    use tauminus_domain::{ProjectId, git_status::RefreshTrigger};
+    let repo = SavedGitFixture::new("ignore").await;
+    let home = &repo.home;
+    let id = ProjectId::home();
+    std::fs::write(home.join("ignore"), "/ignored\n").unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[core]\n excludesFile = ~/ignore\n",
+    )
+    .unwrap();
+    std::fs::write(repo.root.join("ignored"), "ignored\n").unwrap();
+    for explicit in [true, false] {
+        if !explicit {
+            std::fs::remove_file(home.join(".gitconfig")).unwrap();
+            std::fs::create_dir_all(home.join("xdg/git")).unwrap();
+            std::fs::write(home.join("xdg/git/ignore"), "/ignored\n").unwrap();
+        }
+        let status = repo
+            .git
+            .status(&id, &repo.scope, RefreshTrigger::Manual)
+            .await
+            .unwrap();
+        assert!(
+            !status
+                .status
+                .entries
+                .iter()
+                .any(|entry| entry.path == "ignored")
+        );
+        assert!(
+            repo.git
+                .stage(&id, &repo.scope, &["ignored".into()])
+                .await
+                .is_err()
+        );
+        assert_eq!(repo.git(&["ls-files", "--", "ignored"]).await, b"");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn saved_git_legacy_ignore_lookup_uses_the_remote_environment() {
+    let repo = SavedGitFixture::new("legacy-ignore").await;
+    let rig = connected().await;
+    *rig.conn.shell_home.lock().unwrap() = Some(repo.home.clone());
+    let bound = rig.hosts.bind(&rig.web, true).await.unwrap();
+    assert_eq!(
+        bound.default_git_ignore().await.unwrap(),
+        Some(
+            repo.home
+                .join("xdg/git/ignore")
+                .to_str()
+                .unwrap()
+                .to_owned()
+        )
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn saved_git_refuses_reftable_and_preserves_split_index_metadata() {
+    use std::os::unix::fs::MetadataExt as _;
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffScope, RefreshTrigger},
+    };
+    let id = ProjectId::home();
+    let repo = SavedGitFixture::new("snapshot").await;
+    std::fs::write(repo.root.join("tracked"), "before\n").unwrap();
+    repo.git(&["add", "tracked"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    repo.git(&["update-index", "--split-index"]).await;
+    let dir = repo.root.join(".git");
+    let shared = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sharedindex.")
+        })
+        .unwrap()
+        .path();
+    std::fs::File::open(&shared)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(20))
+        .unwrap();
+    let state = |path: &std::path::Path| {
+        let meta = std::fs::metadata(path).unwrap();
+        (
+            std::fs::read(path).unwrap(),
+            meta.modified().unwrap(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            meta.mode(),
+        )
+    };
+    let index = dir.join("index");
+    let before = (state(&index), state(&shared));
+    std::fs::write(repo.root.join("tracked"), "after\n").unwrap();
+    let status = || repo.git.status(&id, &repo.scope, RefreshTrigger::Manual);
+    let diff = || repo.git.diff(&id, &repo.scope, "tracked", DiffScope::Head);
+    status().await.unwrap();
+    diff().await.unwrap();
+    assert_eq!((state(&index), state(&shared)), before);
+    repo.git(&["refs", "migrate", "--ref-format=reftable"])
+        .await;
+    assert!(
+        matches!(status().await, Err(crate::GitError::Unavailable(message)) if message.contains("ref storage"))
+    );
+    assert!(
+        matches!(diff().await, Err(crate::GitError::Unavailable(message)) if message.contains("ref storage"))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn saved_git_unstage_publishes_an_index_for_unborn_and_linked_split_checkouts() {
+    use tauminus_domain::ProjectId;
+    let mut repo = SavedGitFixture::new("index-transaction").await;
+    let id = ProjectId::home();
+    repo.git(&["symbolic-ref", "HEAD", "refs/heads/nested/unborn"])
+        .await;
+    std::fs::write(repo.root.join("file"), "base\n").unwrap();
+    repo.git
+        .unstage(&id, &repo.scope, &["file".into()])
+        .await
+        .unwrap();
+    assert!(!repo.root.join(".git/index").exists());
+    assert!(!repo.root.join(".git/HEAD.lock").exists());
+    assert!(!repo.root.join(".git/refs/heads/nested").exists());
+    repo.git(&["add", "file"]).await;
+    repo.git
+        .unstage(&id, &repo.scope, &["file".into()])
+        .await
+        .unwrap();
+    assert_eq!(repo.git(&["ls-files"]).await, b"");
+
+    repo.git(&["add", "file"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    repo.git(&["worktree", "add", "-qb", "linked", "linked"])
+        .await;
+    let linked = repo.root.join("linked");
+    repo.scope.root = path(OsFamily::Posix, linked.to_str().unwrap());
+    std::fs::write(linked.join("file"), "staged\n").unwrap();
+    test_git(&linked, &["add", "file"]).await;
+    test_git(&linked, &["update-index", "--split-index"]).await;
+    repo.git
+        .unstage(&id, &repo.scope, &["file".into()])
+        .await
+        .unwrap();
+    assert_eq!(test_git(&linked, &["diff", "--cached"]).await, b"");
+    assert_ne!(test_git(&linked, &["diff"]).await, b"");
+    let git_dir = test_git(&linked, &["rev-parse", "--absolute-git-dir"]).await;
+    let git_dir = std::path::Path::new(std::str::from_utf8(&git_dir).unwrap().trim());
+    assert!(!git_dir.join("index.lock").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_index_transaction_rechecks_the_ref_after_git_exits() {
+    use std::os::unix::fs::MetadataExt as _;
+    let repo = SavedGitFixture::new("index-race").await;
+    std::fs::write(repo.root.join("file"), "base\n").unwrap();
+    repo.git(&["add", "file"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    repo.git(&["worktree", "add", "-qb", "linked", "linked"])
+        .await;
+    let linked = repo.root.join("linked");
+    let dir = test_git(&linked, &["rev-parse", "--absolute-git-dir"]).await;
+    let dir = std::path::Path::new(std::str::from_utf8(&dir).unwrap().trim());
+    let lock = dir.join("index.lock");
+    let reference = repo.root.join(".git/refs/heads/linked");
+    let metadata = std::fs::metadata(&reference).unwrap();
+    let baseline = std::fs::read(&reference).unwrap();
+    let blob = test_git(&linked, &["rev-parse", "HEAD:file"]).await;
+    let input = format!(
+        "100644 {}\tfile\0",
+        std::str::from_utf8(&blob).unwrap().trim()
+    );
+    std::fs::write(linked.join("file"), "staged\n").unwrap();
+    test_git(&linked, &["add", "file"]).await;
+    let cached = test_git(&linked, &["diff", "--cached"]).await;
+    let mut request = ExecRequest::new([
+        "sh", "-c",
+        concat!(
+            r#"wt=$1; lock=$2; ref=$3; shift 3; test -f "$lock" || exit 90; "#,
+            r#"cd "$wt" || exit 91; if env -u GIT_INDEX_FILE git commit -qm concurrent; then exit 92; fi; "#,
+            r#""$@" || exit $?; "#,
+            r#"new=$(git rev-parse HEAD^{tree} | xargs -I % git commit-tree % -m independent) || exit 93; "#,
+            r#"printf '%s\n' "$new" >"$ref""#,
+        ),
+        "sh", linked.to_str().unwrap(), lock.to_str().unwrap(), reference.to_str().unwrap(),
+        "git", "-C", linked.to_str().unwrap(), "update-index", "-z", "--index-info",
+    ].map(str::to_owned).to_vec())
+        .with_stdin(input.into_bytes())
+        .with_stderr(4096);
+    request.atomic_stdin = true;
+    request.git_index_transaction = Some(crate::ports::GitIndexTransaction {
+        git_dir: dir.to_str().unwrap().to_owned(),
+        common_dir: repo.root.join(".git").to_str().unwrap().to_owned(),
+        symbolic_ref: Some("refs/heads/linked".into()),
+    });
+    request.env_remove.push("GIT_INDEX_FILE".into());
+    request.dispatch_pins.push(PathPin::FileSnapshot {
+        path: reference.to_str().unwrap().to_owned(),
+        id: DirIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        sha256: crate::ports::sha256_hex(&baseline),
+    });
+    let mut stream = posix_exec_fixture(
+        remote_command(&request).unwrap(),
+        repo.home.clone(),
+        request.stdin.clone(),
+        true,
+    );
+    let output = read_exec(&mut stream.events, &stream.closed, &request)
+        .await
+        .unwrap();
+    assert_eq!(output.code, Some(124), "{:?}", output.stderr);
+    assert_eq!(output.stdout, PIN_FAILURE.as_bytes());
+    assert_eq!(test_git(&linked, &["diff", "--cached"]).await, cached);
+    assert!(!lock.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round7_saved_git_large_recreated_file_uses_the_private_comparison() {
+    use crate::{
+        GitError,
+        ports::{GIT_COMPARISON_LIMIT, MAX_GIT_COMPARISON_BYTES},
+    };
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope, DiffStats},
+    };
+    let repo = SavedGitFixture::new("blob").await;
+    let id = ProjectId::home();
+    let line = "a".repeat(255) + "\n";
+    let body = line.repeat(140_000);
+    let file = repo.root.join("file");
+    std::fs::write(&file, &body).unwrap();
+    repo.git(&["add", "file"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    repo.git(&["rm", "--cached", "file"]).await;
+    let diff = || repo.git.diff(&id, &repo.scope, "file", DiffScope::Head);
+    assert!(matches!(diff().await.unwrap().content, DiffContent::Empty));
+    std::fs::write(&file, format!("changed\n{}", &body[256..])).unwrap();
+    assert!(matches!(
+        diff().await.unwrap().content,
+        DiffContent::Patch {
+            stats: DiffStats {
+                additions: 1,
+                deletions: 1,
+                binary: false
+            },
+            ..
+        }
+    ));
+    std::fs::write(&file, ("b".repeat(255) + "\n").repeat(140_000)).unwrap();
+    assert!(matches!(
+        diff().await.unwrap().content,
+        DiffContent::TooLarge {
+            stats: Some(DiffStats {
+                additions: 140_000,
+                deletions: 140_000,
+                binary: false
+            }),
+            ..
+        }
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(MAX_GIT_COMPARISON_BYTES + 1)
+        .unwrap();
+    assert!(
+        matches!(diff().await, Err(GitError::Unavailable(message)) if message.contains(GIT_COMPARISON_LIMIT))
+    );
+
+    repo.git(&["add", "file"]).await;
+    repo.git(&["commit", "-qm", "above comparison budget"])
+        .await;
+    repo.git(&["rm", "--cached", "file"]).await;
+    std::fs::write(&file, b"small\n").unwrap();
+    assert!(
+        matches!(diff().await, Err(GitError::Unavailable(message)) if message.contains(GIT_COMPARISON_LIMIT))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round8_saved_git_head_comparison_matches_git_file_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope, DiffStats},
+    };
+
+    for (before, after, file_mode, changed) in [
+        (0o644, 0o454, true, false),
+        (0o644, 0o445, true, false),
+        (0o755, 0o644, true, true),
+        (0o644, 0o755, true, true),
+        (0o755, 0o644, false, false),
+        (0o644, 0o755, false, false),
+    ] {
+        let repo =
+            SavedGitFixture::new(&format!("round8-executable-{before}-{after}-{file_mode}")).await;
+        let file = repo.root.join("file");
+        std::fs::write(&file, b"same bytes\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(before)).unwrap();
+        repo.git(&["add", "file"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        repo.git(&[
+            "config",
+            "core.fileMode",
+            if file_mode { "true" } else { "false" },
+        ])
+        .await;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(after)).unwrap();
+        assert_eq!(!repo.git(&["diff", "--", "file"]).await.is_empty(), changed);
+        repo.git(&["rm", "--cached", "file"]).await;
+        let diff = repo
+            .git
+            .diff(&ProjectId::home(), &repo.scope, "file", DiffScope::Head)
+            .await
+            .unwrap();
+        if !changed {
+            assert!(
+                matches!(diff.content, DiffContent::Empty),
+                "{before:o} -> {after:o}, fileMode={file_mode}: {diff:?}"
+            );
+            continue;
+        }
+        assert!(
+            matches!(
+                diff.content,
+                DiffContent::Patch {
+                    stats: DiffStats {
+                        additions: 0,
+                        deletions: 0,
+                        binary: false
+                    },
+                    ..
+                }
+            ),
+            "{diff:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round7_saved_git_unstage_holds_ref_locks_after_update_index() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tauminus_domain::ProjectId;
+
+    for (linked, packed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut repo = SavedGitFixture::new(&format!("ref-lock-{linked}-{packed}")).await;
+        std::fs::write(repo.root.join("file"), "base\n").unwrap();
+        repo.git(&["add", "file"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        let root = if linked {
+            repo.git(&["worktree", "add", "-qb", "nested/linked", "linked"])
+                .await;
+            repo.root.join("linked")
+        } else {
+            repo.root.clone()
+        };
+        repo.scope.root = path(OsFamily::Posix, root.to_str().unwrap());
+        if packed {
+            repo.git(&["pack-refs", "--all"]).await;
+        }
+        let head = test_git(&root, &["rev-parse", "HEAD"]).await;
+        std::fs::write(root.join("file"), "staged\n").unwrap();
+        test_git(&root, &["add", "file"]).await;
+        let tree = test_git(&root, &["write-tree"]).await;
+        let candidate = test_git(
+            &root,
+            &[
+                "commit-tree",
+                std::str::from_utf8(&tree).unwrap().trim(),
+                "-p",
+                std::str::from_utf8(&head).unwrap().trim(),
+                "-m",
+                "concurrent",
+            ],
+        )
+        .await;
+        std::fs::write(root.join("writer-candidate"), candidate).unwrap();
+        std::fs::create_dir(repo.home.join("bin")).unwrap();
+        let wrapper = repo.home.join("bin/git");
+        std::fs::write(
+            &wrapper,
+            concat!(
+                "#!/bin/sh\n",
+                r#"PATH=${PATH#*:}; export PATH; for arg do case "$arg" in --index-info) "#,
+                r#"git "$@" || exit $?; unset GIT_INDEX_FILE; cd "$HOME/../checkout"#,
+                r#"" || exit 90; if test -d linked; then cd linked || exit 90; fi; "#,
+                r#"old=$(git rev-parse HEAD) && new=$(cat writer-candidate) || exit 91; "#,
+                r#"if git update-ref HEAD "$new" "$old"; then exit 92; fi; "#,
+                r#"if git update-ref --no-deref HEAD "$new" "$old"; then exit 93; fi; "#,
+                r#"if git pack-refs --all; then exit 94; fi; "#,
+                r#"if git commit -qm concurrent; then exit 95; fi; "#,
+                r#"touch writer-checked; exit $?;; esac; done; exec git "$@""#,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = repo
+            .git
+            .unstage(&ProjectId::home(), &repo.scope, &["file".into()])
+            .await;
+        assert_eq!(test_git(&root, &["rev-parse", "HEAD"]).await, head);
+        result.unwrap();
+        assert!(root.join("writer-checked").is_file());
+        assert_eq!(test_git(&root, &["diff", "--cached"]).await, b"");
+        assert_ne!(test_git(&root, &["diff", "--", "file"]).await, b"");
+        if linked && packed {
+            assert!(!repo.root.join(".git/refs/heads/nested").exists());
+        }
+    }
+}
+
+#[cfg(unix)]
 fn frozen_git_snapshot_request(
     root: &std::path::Path,
     git_dir: &std::path::Path,
@@ -3311,6 +3919,8 @@ fn frozen_git_snapshot_request(
         info_attributes: PathPin::Absent {
             path: attrs.to_str().unwrap().into(),
         },
+        excludes_file: None,
+        blob_comparison: None,
     });
     request
 }
@@ -3423,7 +4033,7 @@ async fn remote_index_batches_reject_a_truncated_complete_first_record() {
     )
     .await;
     std::fs::rename(root.join("old"), root.join("new")).unwrap();
-    for unstage in [false, true] {
+    for (unstage, complete) in [(false, false), (true, false), (false, true)] {
         let (args, first, rest) = if unstage {
             test_git(&root, &["add", "-A"]).await;
             let oid = test_git(&root, &["rev-parse", "HEAD:old"]).await;
@@ -3461,6 +4071,10 @@ async fn remote_index_batches_reject_a_truncated_complete_first_record() {
             .unwrap();
         let mut pipe = child.stdin.take().unwrap();
         pipe.write_all(first.as_bytes()).await.unwrap();
+        if complete {
+            // An interrupted sender may already have queued every payload byte.
+            pipe.write_all(rest.as_bytes()).await.unwrap();
+        }
         drop(pipe);
         let status = child.wait().await.unwrap();
         assert_eq!(test_git(&root, &["ls-files", "--stage", "-z"]).await, index);

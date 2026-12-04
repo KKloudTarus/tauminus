@@ -13,11 +13,10 @@ use std::time::Duration;
 
 #[cfg(windows)]
 use process_job::Child;
-#[cfg(unix)]
-use tauminus_app::ports::GitReadSnapshot;
 use tauminus_app::ports::{
     BoundHostExec, BoxFuture, DirIdentity, ExecError, ExecOutput, ExecRequest, FolderProblem,
-    FolderScan, HostExec, HostFolders, MAX_PINNED_FILE_BYTES, MAX_SCAN, OutputLimit, PathPin,
+    FolderScan, GitIndexTransaction, GitReadSnapshot, HostExec, HostFolders,
+    MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES, MAX_SCAN, OutputLimit, PathPin,
     PinnedFile, SubFolder, exec_cancelled, sha256_hex,
 };
 use tauminus_domain::{HostPath, HostRef, OsFamily};
@@ -103,6 +102,27 @@ impl HostExec for LocalHost {
 struct LocalBoundExec(Arc<Semaphore>);
 
 impl BoundHostExec for LocalBoundExec {
+    fn default_git_ignore(&self) -> BoxFuture<'_, Result<Option<String>, ExecError>> {
+        Box::pin(async {
+            let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty());
+            let path = xdg.map_or_else(
+                || {
+                    git_home().map(|mut home| {
+                        home.push("/.config/git/ignore");
+                        PathBuf::from(home)
+                    })
+                },
+                |xdg| Some(PathBuf::from(xdg).join("git/ignore")),
+            );
+            path.map(|path| {
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|_| ExecError::ScopeChanged("Git ignore path is not UTF-8".into()))
+            })
+            .transpose()
+        })
+    }
+
     fn dir_identity<'a>(
         &'a self,
         path: &'a str,
@@ -136,6 +156,24 @@ impl BoundHostExec for LocalBoundExec {
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         local_run(&self.0, request, cancel)
     }
+}
+
+#[cfg(windows)]
+fn git_home() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME").or_else(|| {
+        std::env::var_os("HOMEDRIVE")
+            .zip(std::env::var_os("HOMEPATH"))
+            .and_then(|(mut drive, path)| {
+                drive.push(path);
+                Path::new(&drive).is_dir().then_some(drive)
+            })
+            .or_else(|| std::env::var_os("USERPROFILE"))
+    })
+}
+
+#[cfg(unix)]
+fn git_home() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME")
 }
 
 fn directory_pin(path: &Path) -> Result<DirIdentity, ExecError> {
@@ -250,7 +288,7 @@ fn local_run(
                     () = cancelled => (),
                 }
             };
-            run_local(request, deadline, cancellation).await
+            Box::pin(run_local(request, deadline, cancellation)).await
         })
         .await
         .map_err(|e| ExecError::Spawn(e.to_string()))?
@@ -269,10 +307,39 @@ async fn run_local(
         () = &mut cancellation => return Err(ExecError::Cancelled),
         () = std::future::ready(()) => (),
     }
-    #[cfg(unix)]
-    let ((mut child, mut stdin, stdout, stderr, group), _snapshot) = spawn_unix(&request)?;
-    #[cfg(windows)]
-    let (mut child, mut stdin, stdout, stderr, group) = process_job::spawn(&request)?;
+    let transaction = request
+        .git_index_transaction
+        .as_ref()
+        .map(|metadata| IndexTransaction::begin(metadata, &request.pins, &request.dispatch_pins))
+        .transpose()?;
+    if let Some(transaction) = &transaction {
+        let index = transaction.temporary_index();
+        let index = index
+            .to_str()
+            .ok_or_else(|| ExecError::Spawn("invalid temporary Git index path".into()))?;
+        request
+            .env
+            .push(("GIT_INDEX_FILE".into(), index.to_owned()));
+    }
+    if request.git_snapshot.is_some() {
+        verify_pins(&request.pins)?;
+    }
+    let snapshot = request
+        .git_snapshot
+        .as_ref()
+        .map(|policy| GitSnapshotDir::prepare(policy, &mut request.argv))
+        .transpose()?;
+    if let Some(snapshot) = &snapshot
+        && request
+            .git_snapshot
+            .as_ref()
+            .is_some_and(|policy| policy.blob_comparison.is_some())
+    {
+        snapshot
+            .prepare_blob_comparison(&mut request, deadline, cancellation.as_mut())
+            .await?;
+    }
+    let (mut child, mut stdin, stdout, stderr, group) = spawn_process(&request)?;
     let input = request.stdin.take();
     let write_input = async {
         if let (Some(pipe), Some(bytes)) = (stdin.as_mut(), input) {
@@ -304,6 +371,11 @@ async fn run_local(
         () = &mut cancellation => ExecError::Cancelled,
         result = tokio::time::timeout_at(deadline, work) => match result {
             Ok(Ok(mut output)) => {
+                if let Some(transaction) = &transaction
+                    && output.code == Some(0)
+                {
+                    transaction.publish(&request.pins, &request.dispatch_pins)?;
+                }
                 if !request.pins.is_empty() {
                     output.post_pin_error = tokio::task::spawn_blocking(move || verify_pins(&request.pins))
                         .await
@@ -332,17 +404,8 @@ type Spawned = (
 );
 
 #[cfg(unix)]
-fn spawn_unix(request: &ExecRequest) -> Result<(Spawned, Option<GitSnapshotDir>), ExecError> {
-    if request.git_snapshot.is_some() {
-        verify_pins(&request.pins)?;
-    }
-    let mut command_argv = request.argv.clone();
-    let snapshot = request
-        .git_snapshot
-        .as_ref()
-        .map(|policy| GitSnapshotDir::prepare(policy, &mut command_argv))
-        .transpose()?;
-    let Some((program, arguments)) = command_argv.split_first() else {
+fn spawn_process(request: &ExecRequest) -> Result<Spawned, ExecError> {
+    let Some((program, arguments)) = request.argv.split_first() else {
         return Err(ExecError::Spawn("no command".to_owned()));
     };
     let mut command = Command::new(program);
@@ -368,9 +431,7 @@ fn spawn_unix(request: &ExecRequest) -> Result<(Spawned, Option<GitSnapshotDir>)
     }
     command.envs(request.env.iter().map(|(k, v)| (k, v)));
     command.process_group(0);
-    if snapshot.is_none() {
-        verify_pins(&request.pins)?;
-    }
+    verify_pins(&request.pins)?;
     verify_pins(&request.dispatch_pins)?;
     let mut child = command
         .spawn()
@@ -382,14 +443,136 @@ fn spawn_unix(request: &ExecRequest) -> Result<(Spawned, Option<GitSnapshotDir>)
         .ok_or_else(|| ExecError::Spawn("no output pipe".to_owned()))?;
     let stderr = child.stderr.take();
     let stdin = child.stdin.take();
-    Ok(((child, stdin, stdout, stderr, group), snapshot))
+    Ok((child, stdin, stdout, stderr, group))
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+use process_job::spawn as spawn_process;
+
 #[path = "local_host/git_snapshot.rs"]
 mod git_snapshot;
-#[cfg(unix)]
-use git_snapshot::GitSnapshotDir;
+use git_snapshot::{CopyMode, GitSnapshotDir, copy_metadata_file};
+
+struct IndexTransaction {
+    index: PathBuf,
+    temporary: GitSnapshotDir,
+    _common_locks: Option<crate::local_fs::GitLocks>,
+    worktree_locks: crate::local_fs::GitLocks,
+    had_index: bool,
+}
+
+impl IndexTransaction {
+    fn begin(
+        metadata: &GitIndexTransaction,
+        pins: &[PathPin],
+        baseline: &[PathPin],
+    ) -> Result<Self, ExecError> {
+        use crate::local_fs::GitLocks;
+        verify_pins(pins)?;
+        let git_dir = Path::new(&metadata.git_dir);
+        let lock_error = |error: tauminus_app::ports::FsError| {
+            ExecError::Spawn(format!("could not lock the Git index or HEAD: {error}"))
+        };
+        let mut worktree = GitLocks::open(git_dir).map_err(lock_error)?;
+        worktree.lock(Path::new("index.lock")).map_err(lock_error)?;
+        worktree.lock(Path::new("HEAD.lock")).map_err(lock_error)?;
+        let common = if let Some(reference) = &metadata.symbolic_ref {
+            let reference_path = Path::new(reference);
+            let parent = reference_path
+                .parent()
+                .filter(|_| reference.starts_with("refs/"))
+                .ok_or_else(|| ExecError::Spawn("invalid Git reference lock path".into()))?;
+            let mut common = GitLocks::open(Path::new(&metadata.common_dir)).map_err(lock_error)?;
+            common.create_ref_parents(parent).map_err(lock_error)?;
+            common
+                .lock(PathBuf::from(format!("{reference}.lock")).as_path())
+                .map_err(lock_error)?;
+            common
+                .lock(Path::new("packed-refs.lock"))
+                .map_err(lock_error)?;
+            Some(common)
+        } else {
+            None
+        };
+        verify_pins(pins)?;
+        verify_pins(baseline)?;
+        let temporary =
+            GitSnapshotDir::create_at(git_dir, "tm-index").map_err(index_transaction_error)?;
+        let mut transaction = Self {
+            index: git_dir.join("index"),
+            temporary,
+            _common_locks: common,
+            worktree_locks: worktree,
+            had_index: false,
+        };
+        copy_metadata_file(
+            &transaction.index,
+            &transaction.temporary_index(),
+            MAX_GIT_INDEX_SNAPSHOT_BYTES,
+            CopyMode::Writable,
+        )
+        .map_err(index_transaction_error)?;
+        transaction.had_index = transaction
+            .temporary_index()
+            .try_exists()
+            .map_err(index_transaction_error)?;
+        #[cfg(windows)]
+        if transaction.had_index {
+            transaction
+                .worktree_locks
+                .protect_git_index(&transaction.temporary_index())
+                .map_err(windows_index_transaction_error)?;
+        }
+        Ok(transaction)
+    }
+
+    fn temporary_index(&self) -> PathBuf {
+        self.temporary.path().join("index")
+    }
+
+    fn publish(&self, pins: &[PathPin], baseline: &[PathPin]) -> Result<(), ExecError> {
+        let temporary = self.temporary_index();
+        #[cfg(windows)]
+        if temporary.try_exists().map_err(index_transaction_error)? {
+            // update-index may have replaced the copy through a lockfile.
+            // Such files inherit only the protected directory's private ACEs.
+            self.worktree_locks
+                .protect_git_index(&temporary)
+                .map_err(windows_index_transaction_error)?;
+        }
+        verify_pins(pins)?;
+        verify_pins(baseline)?;
+        let absent = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        };
+        if !self.had_index && absent(&temporary) && absent(&self.index) {
+            // Unstaging a nonexistent entry in an unborn index is a no-op.
+            return Ok(());
+        }
+        #[cfg(windows)]
+        return self
+            .worktree_locks
+            .publish_git_index(&temporary, self.had_index)
+            .map_err(windows_index_transaction_error);
+        #[cfg(unix)]
+        self.worktree_locks
+            .publish_git_index(&temporary)
+            .map_err(index_transaction_error)
+    }
+}
+
+#[cfg(windows)]
+fn windows_index_transaction_error(error: tauminus_app::ports::FsError) -> ExecError {
+    index_transaction_error(std::io::Error::other(error))
+}
+
+#[expect(clippy::needless_pass_by_value, reason = "Result::map_err callback")]
+fn index_transaction_error(error: std::io::Error) -> ExecError {
+    ExecError::Spawn(format!(
+        "could not update the Git index transaction: {error}"
+    ))
+}
 
 #[cfg(unix)]
 async fn child_code(child: &mut Child) -> std::io::Result<Option<i32>> {
@@ -1910,6 +2093,870 @@ mod cancellation_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round6_global_ignore_is_honored_for_status_and_stage() {
+        use tauminus_app::GitChanges;
+        use tauminus_domain::{ProjectId, git_status::RefreshTrigger};
+
+        let repo = GitTestRepo::new("round6-global-ignore").await;
+        let home = repo.0.join("test-home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("ignore"), "/ignored\n").unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[core]\n excludesFile = ~/ignore\n",
+        )
+        .unwrap();
+        std::fs::write(repo.0.join("ignored"), "ignored\n").unwrap();
+        let mut adapter = ObserveGit::new("", || {});
+        adapter.home = Some(home);
+        let git = GitChanges::new(Arc::new(adapter));
+        let id = ProjectId::home();
+        let scope = repo.scope();
+        let status = git
+            .status(&id, &scope, RefreshTrigger::Manual)
+            .await
+            .unwrap();
+        assert!(
+            !status
+                .status
+                .entries
+                .iter()
+                .any(|entry| entry.path == "ignored")
+        );
+        assert!(git.stage(&id, &scope, &["ignored".into()]).await.is_err());
+        assert_eq!(repo.git(&["ls-files", "--", "ignored"]).await, b"");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round6_commit_respects_global_signing_and_message_hooks() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::ProjectId;
+
+        for (tag, policy) in [
+            (
+                "sign",
+                "[commit]\n gpgSign = true\n[gpg]\n program = /nonexistent/tauminus-test-signer\n",
+            ),
+            ("hooks", "[core]\n hooksPath = ~/hooks\n"),
+        ] {
+            let repo = GitTestRepo::new(&format!("round6-global-{tag}")).await;
+            repo.git(&["config", "--unset", "commit.gpgSign"]).await;
+            let home = repo.0.join("test-home");
+            std::fs::create_dir_all(home.join("hooks")).unwrap();
+            std::fs::write(home.join(".gitconfig"), policy).unwrap();
+            let hook = home.join("hooks/commit-msg");
+            std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(repo.0.join("file"), "staged\n").unwrap();
+            repo.git(&["add", "file"]).await;
+            let mut adapter = ObserveGit::new("", || {});
+            adapter.home = Some(home);
+            let git = GitChanges::new(Arc::new(adapter));
+            let result = git
+                .commit(&ProjectId::home(), &repo.scope(), "message")
+                .await;
+            if tag == "sign" {
+                assert!(
+                    matches!(result, Err(GitError::CommandFailed { .. })),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(GitError::Unavailable(ref message)) if message.contains("commit-msg")),
+                    "{result:?}"
+                );
+            }
+            assert!(!repo.0.join(".git/refs/heads/main").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round7_unstage_holds_ref_locks_after_update_index() {
+        use tauminus_app::GitChanges;
+        use tauminus_domain::ProjectId;
+
+        for (linked, packed, detached) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let main =
+                GitTestRepo::new(&format!("round7-unstage-lock-{linked}-{packed}-{detached}"))
+                    .await;
+            std::fs::write(main.0.join("file"), "base\n").unwrap();
+            main.git(&["add", "file"]).await;
+            main.git(&["commit", "-qm", "base"]).await;
+            let linked_repo = GitTestRepo(main.0.join("linked"));
+            let repo = if linked {
+                main.git(&["worktree", "add", "-qb", "nested/linked", "linked"])
+                    .await;
+                &linked_repo
+            } else {
+                &main
+            };
+            if packed {
+                main.git(&["pack-refs", "--all"]).await;
+            }
+            if detached {
+                repo.git(&["checkout", "--detach", "-q"]).await;
+            }
+            let head = repo.git(&["rev-parse", "HEAD"]).await;
+            std::fs::write(repo.0.join("file"), "staged\n").unwrap();
+            repo.git(&["add", "file"]).await;
+            let tree = repo.git(&["write-tree"]).await;
+            let candidate = repo
+                .git(&[
+                    "commit-tree",
+                    std::str::from_utf8(&tree).unwrap().trim(),
+                    "-p",
+                    std::str::from_utf8(&head).unwrap().trim(),
+                    "-m",
+                    "concurrent",
+                ])
+                .await;
+            std::fs::write(repo.0.join("writer-candidate"), candidate).unwrap();
+            let suffix = repo
+                .git(&[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "index.lock",
+                ])
+                .await;
+            let lock = PathBuf::from(String::from_utf8(suffix).unwrap().trim());
+            let mut adapter =
+                ObserveGit::intercept("update-index", Some("--index-info"), false, async {
+                    Ok(())
+                });
+            adapter.wrapper = Some((
+                repo.0.clone(),
+                concat!(
+                    r#"root=$1; shift; "$@" || exit $?; cd "$root" || exit 90; unset GIT_INDEX_FILE; "#,
+                    r#"old=$(git rev-parse HEAD) && new=$(cat writer-candidate) || exit 91; "#,
+                    r#"if git update-ref HEAD "$new" "$old"; then exit 92; fi; "#,
+                    r#"if git update-ref --no-deref HEAD "$new" "$old"; then exit 93; fi; "#,
+                    r#"if git symbolic-ref -q HEAD >/dev/null && git pack-refs --all; then exit 94; fi; "#,
+                    r#"if git commit -qm concurrent; then exit 95; fi; "#,
+                    r#"touch writer-checked"#,
+                ),
+            ));
+            let git = GitChanges::new(Arc::new(adapter));
+            let result = git
+                .unstage(&ProjectId::home(), &repo.scope(), &["file".into()])
+                .await;
+            assert_eq!(repo.git(&["rev-parse", "HEAD"]).await, head);
+            result.unwrap();
+            assert!(repo.0.join("writer-checked").is_file());
+            assert_eq!(repo.git(&["diff", "--cached"]).await, b"");
+            assert_ne!(repo.git(&["diff", "--", "file"]).await, b"");
+            assert!(!lock.exists());
+            if linked && packed {
+                assert!(!main.0.join(".git/refs/heads/nested").exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round7_commit_cleanup_honors_global_comments() {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::ProjectId;
+
+        for (comment, core) in [
+            ("# comment", ""),
+            ("; comment", "[core]\n commentChar = \";\"\n"),
+            ("// comment", "[core]\n commentString = //\n"),
+        ] {
+            let repo = GitTestRepo::new(&format!("round7-cleanup-{}", comment.as_bytes()[0])).await;
+            let home = repo.0.join("test-home");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(
+                home.join(".gitconfig"),
+                format!("[commit]\n cleanup = strip\n{core}"),
+            )
+            .unwrap();
+            std::fs::write(repo.0.join("file"), "base\n").unwrap();
+            repo.git(&["add", "file"]).await;
+            repo.git(&["commit", "-qm", "base"]).await;
+            let head = repo.git(&["rev-parse", "HEAD"]).await;
+            std::fs::write(repo.0.join("file"), "staged\n").unwrap();
+            repo.git(&["add", "file"]).await;
+            let mut adapter = ObserveGit::new("", || {});
+            adapter.home = Some(home.clone());
+            let git = GitChanges::new(Arc::new(adapter));
+            let id = ProjectId::home();
+            let scope = repo.scope();
+            let rejected = git.commit(&id, &scope, comment).await;
+            assert!(
+                matches!(rejected, Err(GitError::EmptyCommitMessage)),
+                "{rejected:?}"
+            );
+            assert_eq!(repo.git(&["rev-parse", "HEAD"]).await, head);
+
+            let message = format!("{comment}\nsubject\n");
+            git.commit(&id, &scope, &message).await.unwrap();
+            let actual = repo.git(&["log", "-1", "--format=%B"]).await;
+            let input = home.join("message");
+            std::fs::write(&input, message).unwrap();
+            let head = std::str::from_utf8(&head).unwrap().trim();
+            repo.git(&["reset", "--soft", head]).await;
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo.0)
+                .env("HOME", &home)
+                .args(["commit", "-qF", input.to_str().unwrap()])
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            assert_eq!(actual, b"subject\n\n");
+            assert_eq!(actual, repo.git(&["log", "-1", "--format=%B"]).await);
+        }
+    }
+
+    #[cfg(unix)]
+    async fn assert_noninteractive_commit_matches_git(
+        tag: &str,
+        config: &str,
+        message: &str,
+        expected: Option<&[u8]>,
+    ) {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::ProjectId;
+
+        let repo = GitTestRepo::new(tag).await;
+        std::fs::write(repo.0.join("file"), "base\n").unwrap();
+        repo.git(&["add", "file"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        let base = repo.git(&["rev-parse", "HEAD"]).await;
+        std::fs::write(repo.0.join("file"), "staged\n").unwrap();
+        repo.git(&["add", "file"]).await;
+
+        let home = repo.0.join("test-home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join(".gitconfig"), config).unwrap();
+        let input = home.join("message");
+        std::fs::write(&input, message).unwrap();
+        let native = Command::new("git")
+            .arg("-C")
+            .arg(&repo.0)
+            .env("HOME", &home)
+            .args(["commit", "-q", "-F", "-"])
+            .stdin(std::fs::File::open(&input).unwrap())
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(native.status.success(), expected.is_some(), "{native:?}");
+        assert_eq!(
+            repo.git(&["rev-parse", "HEAD"]).await != base,
+            expected.is_some()
+        );
+        let native_message = if let Some(expected) = expected {
+            let stored = repo.git(&["log", "-1", "--format=%B"]).await;
+            assert_eq!(stored, expected);
+            repo.git(&[
+                "reset",
+                "--soft",
+                std::str::from_utf8(&base).unwrap().trim(),
+            ])
+            .await;
+            Some(stored)
+        } else {
+            None
+        };
+
+        let mut adapter = ObserveGit::new("", || {});
+        adapter.home = Some(home);
+        let result = GitChanges::new(Arc::new(adapter))
+            .commit(&ProjectId::home(), &repo.scope(), message)
+            .await;
+        assert_eq!(
+            repo.git(&["rev-parse", "HEAD"]).await != base,
+            expected.is_some(),
+            "{result:?}"
+        );
+        if let Some(native_message) = native_message {
+            result.unwrap();
+            assert_eq!(
+                repo.git(&["log", "-1", "--format=%B"]).await,
+                native_message
+            );
+        } else {
+            assert!(
+                matches!(result, Err(GitError::Unavailable(reason)) if reason.contains("comment"))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round8_commit_scissors_keeps_literal_lines() {
+        assert_noninteractive_commit_matches_git(
+            "round8-scissors",
+            "[commit]\n cleanup = scissors\n",
+            "\n# literal  \n# ------------------------ >8 ------------------------\nbelow\n\n",
+            Some(b"# literal\n# ------------------------ >8 ------------------------\nbelow\n\n"),
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round8_commit_auto_comment_keeps_literal_hash() {
+        assert_noninteractive_commit_matches_git(
+            "round8-auto-hash",
+            "[commit]\n cleanup = strip\n[core]\n commentChar = auto\n",
+            "# only a hash line  \n\n",
+            Some(b"# only a hash line\n\n"),
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round8_commit_auto_comment_uses_last_alias() {
+        assert_noninteractive_commit_matches_git(
+            "round8-auto-first-alias",
+            "[commit]\n cleanup = strip\n[core]\n commentChar = auto\n commentString = //\n",
+            "// discarded\n# literal\n",
+            Some(b"# literal\n\n"),
+        )
+        .await;
+        assert_noninteractive_commit_matches_git(
+            "round8-auto-last-alias",
+            "[commit]\n cleanup = strip\n[core]\n commentString = //\n commentChar = AuTo\n",
+            "# literal\n// kept\n",
+            Some(b"# literal\n// kept\n\n"),
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round8_commit_auto_comment_refuses_exhausted_candidates() {
+        assert_noninteractive_commit_matches_git(
+            "round8-auto-exhausted",
+            "[commit]\n cleanup = strip\n[core]\n commentChar = auto\n",
+            "# line\n; line\n@ line\n! line\n$ line\n% line\n^ line\n& line\n| line\n: line\n",
+            None,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round7_commit_rejects_an_invalid_cleanup_mode() {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::ProjectId;
+
+        let repo = GitTestRepo::new("round7-invalid-cleanup-mode").await;
+        let home = repo.0.join("test-home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[commit]\n cleanup = \" strip \"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.0.join("file"), "staged\n").unwrap();
+        repo.git(&["add", "file"]).await;
+        let mut adapter = ObserveGit::new("", || {});
+        adapter.home = Some(home);
+        let git = GitChanges::new(Arc::new(adapter));
+        let result = git
+            .commit(&ProjectId::home(), &repo.scope(), "subject")
+            .await;
+        assert!(
+            matches!(result, Err(GitError::Unavailable(message)) if message.contains("cleanup"))
+        );
+        assert_ne!(repo.git(&["diff", "--cached"]).await, b"");
+    }
+
+    #[tokio::test]
+    async fn round6_unstage_accepts_a_missing_unborn_index() {
+        use tauminus_app::GitChanges;
+        use tauminus_domain::ProjectId;
+
+        let repo = GitTestRepo::new("round6-unstage-missing-index").await;
+        repo.git(&["symbolic-ref", "HEAD", "refs/heads/nested/unborn"])
+            .await;
+        std::fs::write(repo.0.join("file"), "untracked\n").unwrap();
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        git.unstage(&ProjectId::home(), &repo.scope(), &["file".into()])
+            .await
+            .unwrap();
+        assert!(!repo.0.join(".git/index").exists());
+        assert!(!repo.0.join(".git/index.lock").exists());
+        assert!(!repo.0.join(".git/HEAD.lock").exists());
+        assert!(!repo.0.join(".git/refs/heads/nested").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round6_status_rejects_changed_builtin_conversion() {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::{ProjectId, git_status::RefreshTrigger};
+
+        let repo = GitTestRepo::new("round6-crlf").await;
+        std::fs::write(repo.0.join(".gitattributes"), "file -text\n").unwrap();
+        std::fs::write(repo.0.join("file"), b"one\r\ntwo\r\n").unwrap();
+        repo.git(&["add", ".gitattributes", "file"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(repo.0.join(".gitattributes"), "file text\n").unwrap();
+        std::fs::File::open(repo.0.join("file"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&repo.git(&["status", "--porcelain"]).await)
+                .lines()
+                .any(|line| line == " M file")
+        );
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        assert!(matches!(
+            git.status(&ProjectId::home(), &repo.scope(), RefreshTrigger::Manual)
+                .await,
+            Err(GitError::Unavailable(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round6_status_rejects_ignored_nested_macro_use() {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::{ProjectId, git_status::RefreshTrigger};
+
+        let repo = GitTestRepo::new("round6-ignored-macro").await;
+        std::fs::create_dir(repo.0.join("nested")).unwrap();
+        std::fs::write(
+            repo.0.join(".gitattributes"),
+            "[attr]normalize text\nnested/file -text\n",
+        )
+        .unwrap();
+        std::fs::write(repo.0.join(".gitignore"), "/nested/.gitattributes\n").unwrap();
+        std::fs::write(repo.0.join("nested/file"), b"one\r\ntwo\r\n").unwrap();
+        repo.git(&["add", "."]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(repo.0.join("nested/.gitattributes"), "file normalize\n").unwrap();
+        std::fs::File::open(repo.0.join("nested/file"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&repo.git(&["status", "--porcelain"]).await)
+                .lines()
+                .any(|line| line == " M nested/file")
+        );
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        assert!(matches!(
+            git.status(&ProjectId::home(), &repo.scope(), RefreshTrigger::Manual)
+                .await,
+            Err(GitError::Unavailable(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round6_reftable_never_reports_an_unborn_snapshot() {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffScope, RefreshTrigger},
+        };
+
+        let repo = GitTestRepo::new("round6-reftable").await;
+        repo.git(&["refs", "migrate", "--ref-format=reftable"])
+            .await;
+        std::fs::write(repo.0.join("file"), "base\n").unwrap();
+        repo.git(&["add", "file"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(repo.0.join("file"), "change\n").unwrap();
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        let id = ProjectId::home();
+        let scope = repo.scope();
+        assert!(
+            matches!(git.status(&id, &scope, RefreshTrigger::Manual).await,
+            Err(GitError::Unavailable(message)) if message.contains("ref storage"))
+        );
+        assert!(
+            matches!(git.diff(&id, &scope, "file", DiffScope::Head).await,
+            Err(GitError::Unavailable(message)) if message.contains("ref storage"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round6_split_index_reads_preserve_live_metadata() {
+        use std::os::unix::fs::MetadataExt as _;
+        use tauminus_app::GitChanges;
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffScope, RefreshTrigger},
+        };
+
+        let repo = GitTestRepo::new("round6-split-index").await;
+        std::fs::write(repo.0.join("file"), "base\n").unwrap();
+        repo.git(&["add", "file"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        repo.git(&["update-index", "--split-index"]).await;
+        let dir = repo.0.join(".git");
+        let shared = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("sharedindex.")
+            })
+            .unwrap()
+            .path();
+        std::fs::File::open(&shared)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(20))
+            .unwrap();
+        let state = |path: &Path| {
+            let meta = std::fs::metadata(path).unwrap();
+            (
+                std::fs::read(path).unwrap(),
+                meta.modified().unwrap(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                meta.mode(),
+            )
+        };
+        let index = dir.join("index");
+        let before = (state(&index), state(&shared));
+        std::fs::write(repo.0.join("file"), "change\n").unwrap();
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        let id = ProjectId::home();
+        let scope = repo.scope();
+        git.status(&id, &scope, RefreshTrigger::Manual)
+            .await
+            .unwrap();
+        git.diff(&id, &scope, "file", DiffScope::Head)
+            .await
+            .unwrap();
+        assert_eq!((state(&index), state(&shared)), before);
+    }
+
+    #[tokio::test]
+    async fn round7_large_head_blob_comparison_uses_patch_size_and_line_counts() {
+        use tauminus_app::{
+            GitChanges, GitError,
+            ports::{GIT_COMPARISON_LIMIT, MAX_GIT_COMPARISON_BYTES},
+        };
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffScope, DiffStats},
+        };
+
+        let repo = GitTestRepo::new("round6-large-recreated").await;
+        let old = "a".repeat(255) + "\n";
+        let new = "b".repeat(255) + "\n";
+        let body = old.repeat(140_000);
+        std::fs::write(repo.0.join("file"), &body).unwrap();
+        repo.git(&["add", "file"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        repo.git(&["rm", "--cached", "file"]).await;
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        let id = ProjectId::home();
+        let scope = repo.scope();
+        let diff = || git.diff(&id, &scope, "file", DiffScope::Head);
+        assert!(matches!(diff().await.unwrap().content, DiffContent::Empty));
+        std::fs::write(repo.0.join("file"), format!("{new}{}", &body[256..])).unwrap();
+        assert!(matches!(
+            diff().await.unwrap().content,
+            DiffContent::Patch {
+                stats: DiffStats {
+                    additions: 1,
+                    deletions: 1,
+                    ..
+                },
+                ..
+            }
+        ));
+        std::fs::write(repo.0.join("file"), new.repeat(140_000)).unwrap();
+        assert!(matches!(
+            diff().await.unwrap().content,
+            DiffContent::TooLarge {
+                stats: Some(DiffStats {
+                    additions: 140_000,
+                    deletions: 140_000,
+                    ..
+                }),
+                ..
+            }
+        ));
+        let file = repo.0.join("file");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(MAX_GIT_COMPARISON_BYTES + 1)
+            .unwrap();
+        assert!(
+            matches!(diff().await, Err(GitError::Unavailable(message)) if message.contains(GIT_COMPARISON_LIMIT))
+        );
+
+        repo.git(&["add", "file"]).await;
+        repo.git(&["commit", "-qm", "above comparison budget"])
+            .await;
+        repo.git(&["rm", "--cached", "file"]).await;
+        std::fs::write(&file, b"small\n").unwrap();
+        assert!(
+            matches!(diff().await, Err(GitError::Unavailable(message)) if message.contains(GIT_COMPARISON_LIMIT))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round8_head_comparison_matches_git_file_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tauminus_app::GitChanges;
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffScope, DiffStats},
+        };
+
+        for (before, after, file_mode, changed) in [
+            (0o644, 0o454, true, false),
+            (0o644, 0o445, true, false),
+            (0o755, 0o644, true, true),
+            (0o644, 0o755, true, true),
+            (0o755, 0o644, false, false),
+            (0o644, 0o755, false, false),
+        ] {
+            let repo =
+                GitTestRepo::new(&format!("round8-executable-{before}-{after}-{file_mode}")).await;
+            let file = repo.0.join("file");
+            std::fs::write(&file, b"same bytes\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(before)).unwrap();
+            repo.git(&["add", "file"]).await;
+            repo.git(&["commit", "-qm", "base"]).await;
+            repo.git(&[
+                "config",
+                "core.fileMode",
+                if file_mode { "true" } else { "false" },
+            ])
+            .await;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(after)).unwrap();
+            assert_eq!(!repo.git(&["diff", "--", "file"]).await.is_empty(), changed);
+            repo.git(&["rm", "--cached", "file"]).await;
+            let git = GitChanges::new(Arc::new(LocalHost::new()));
+            let diff = git
+                .diff(&ProjectId::home(), &repo.scope(), "file", DiffScope::Head)
+                .await
+                .unwrap();
+            if !changed {
+                assert!(
+                    matches!(diff.content, DiffContent::Empty),
+                    "{before:o} -> {after:o}, fileMode={file_mode}: {diff:?}"
+                );
+                continue;
+            }
+            assert!(
+                matches!(
+                    diff.content,
+                    DiffContent::Patch {
+                        stats: DiffStats {
+                            additions: 0,
+                            deletions: 0,
+                            binary: false
+                        },
+                        ..
+                    }
+                ),
+                "{diff:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn round7_windows_git_directories_refuse_parent_acl_inheritance() {
+        use crate::local_fs::{git_test_dacl, set_test_dacl};
+        use tauminus_app::GitChanges;
+        use tauminus_domain::ProjectId;
+
+        let repo = GitTestRepo::new("round7-win-acl").await;
+        let git_dir = repo.0.join(".git");
+        std::fs::write(repo.0.join("file"), b"base\n").unwrap();
+        repo.git(&["add", "file"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        set_test_dacl(&git_dir, "D:P(A;OICI;GA;;;WD)");
+        let control = git_dir.join("inherited-control");
+        std::fs::create_dir(&control).unwrap();
+        assert!(git_test_dacl(&control).contains(";;;WD)"));
+        let assert_private = |dir: &Path| {
+            let dacl = git_test_dacl(dir);
+            assert!(dacl.starts_with("D:P"), "{dacl}");
+            assert_eq!(dacl.matches("(A;OICI;").count(), 3, "{dacl}");
+            assert!(dacl.contains(";;;SY)") && dacl.contains(";;;BA)"), "{dacl}");
+            assert!(!dacl.contains(";;;WD)"), "{dacl}");
+        };
+        let path = git_dir.to_str().unwrap();
+        let mut argv = ["git", "--git-dir", path, "rev-parse", "HEAD"].map(str::to_owned);
+        let policy = windows_snapshot_policy(&git_dir);
+        let snapshot = GitSnapshotDir::prepare_at(&git_dir, &policy, &mut argv).unwrap();
+        assert_private(snapshot.path());
+        let frozen_dir = Path::new(&argv[2]);
+        let private_file = frozen_dir.join("config");
+        let inherited = git_test_dacl(&private_file);
+        assert!(
+            inherited.contains(";;;SY)") && !inherited.contains(";;;WD)"),
+            "{inherited}"
+        );
+        let junction = frozen_dir.join("objects");
+        assert!(junction.join("info").is_dir());
+        let frozen_head = LocalHost::new()
+            .run(&HostRef::Local, ExecRequest::new(argv.to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(frozen_head.code, Some(0));
+        assert_eq!(frozen_head.stdout, repo.git(&["rev-parse", "HEAD"]).await);
+        let snapshot_path = snapshot.path().to_owned();
+        drop(snapshot);
+        assert!(!snapshot_path.exists());
+        assert!(git_dir.join("objects/info").is_dir());
+
+        let transaction = IndexTransaction::begin(
+            &GitIndexTransaction {
+                git_dir: git_dir.to_str().unwrap().into(),
+                common_dir: git_dir.to_str().unwrap().into(),
+                symbolic_ref: Some("refs/heads/main".into()),
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        let temp_index = transaction.temporary_index();
+        assert_private(temp_index.parent().unwrap());
+        let staged_acl = git_test_dacl(&temp_index);
+        assert!(staged_acl.starts_with("D:P"), "{staged_acl}");
+        assert!(
+            !staged_acl.contains(";;;WD)") && !staged_acl.contains(";;;AU)"),
+            "{staged_acl}"
+        );
+        drop(transaction);
+        assert!(!temp_index.exists());
+
+        std::fs::write(repo.0.join("file"), b"staged\n").unwrap();
+        repo.git(&["add", "file"]).await;
+        let index = git_dir.join("index");
+        set_test_dacl(&index, "D:P(A;;GA;;;WD)(A;;GR;;;AU)");
+        let original_acl = git_test_dacl(&index);
+        assert!(original_acl.contains(";;;AU)"), "{original_acl}");
+        GitChanges::new(Arc::new(LocalHost::new()))
+            .unstage(&ProjectId::home(), &repo.scope(), &["file".into()])
+            .await
+            .unwrap();
+        assert_eq!(repo.git(&["diff", "--cached"]).await, b"");
+        assert_ne!(repo.git(&["diff"]).await, b"");
+        assert_eq!(git_test_dacl(&index), original_acl);
+
+        // Simulate publication when Git created its first index inside tm-index.
+        std::fs::remove_file(&index).unwrap();
+        let transaction = IndexTransaction::begin(
+            &GitIndexTransaction {
+                git_dir: path.into(),
+                common_dir: path.into(),
+                symbolic_ref: None,
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        let temp_index = transaction.temporary_index();
+        std::fs::write(&temp_index, b"new index").unwrap();
+        assert_private(temp_index.parent().unwrap());
+        assert!(!git_test_dacl(&temp_index).contains(";;;WD)"));
+        transaction.publish(&[], &[]).unwrap();
+        assert!(git_test_dacl(&index).contains(";;;WD)"));
+        assert_private(temp_index.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    fn windows_snapshot_policy(git_dir: &Path) -> GitReadSnapshot {
+        let path = git_dir.to_str().unwrap();
+        let config = git_dir.join("config");
+        let config_path = config.to_str().unwrap();
+        let baseline = inspect_file(config_path).unwrap().unwrap();
+        GitReadSnapshot {
+            git_dir: path.into(),
+            common_dir: path.into(),
+            config: PathPin::FileSnapshot {
+                path: config_path.into(),
+                id: baseline.id,
+                sha256: sha256_hex(&baseline.bytes),
+            },
+            worktree_config: PathPin::Absent {
+                path: git_dir.join("config.worktree").to_str().unwrap().into(),
+            },
+            info_attributes: PathPin::Absent {
+                path: git_dir.join("info/attributes").to_str().unwrap().into(),
+            },
+            excludes_file: None,
+            blob_comparison: None,
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn round6_windows_read_uses_frozen_git_dir() {
+        let repo = GitTestRepo::new("round6-win-snapshot").await;
+        repo.git(&["config", "core.abbrev", "12"]).await;
+        let git_dir = repo.0.join(".git");
+        let path = git_dir.to_str().unwrap();
+        let mut request = ExecRequest::new(
+            ["git", "--git-dir", path, "rev-parse", "--absolute-git-dir"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        request.git_snapshot = Some(windows_snapshot_policy(&git_dir));
+        let output = LocalHost::new()
+            .run(&HostRef::Local, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(output.code, Some(0));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("tm-git."));
+
+        let mut argv = [
+            "git",
+            "--git-dir",
+            path,
+            "config",
+            "--local",
+            "--get",
+            "core.abbrev",
+        ]
+        .map(str::to_owned);
+        let snapshot =
+            GitSnapshotDir::prepare(request.git_snapshot.as_ref().unwrap(), &mut argv).unwrap();
+        assert_ne!(argv[2], path);
+        repo.git(&["config", "core.abbrev", "8"]).await;
+        let frozen = LocalHost::new()
+            .run(&HostRef::Local, ExecRequest::new(argv.to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(frozen.code, Some(0));
+        assert_eq!(frozen.stdout.trim_ascii(), b"12");
+        drop(snapshot);
+        assert_eq!(
+            repo.git(&["config", "--local", "--get", "core.abbrev"])
+                .await
+                .trim_ascii(),
+            b"8"
+        );
+        assert!(git_dir.join("objects").is_dir());
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     async fn stage_does_not_recurse_when_a_selected_file_becomes_a_directory() {
@@ -2271,6 +3318,7 @@ mod cancellation_tests {
         before: bool,
         effect: Arc<std::sync::Mutex<Option<GitInterception>>>,
         wrapper: Option<(PathBuf, &'static str)>,
+        home: Option<PathBuf>,
     }
 
     #[cfg(unix)]
@@ -2295,6 +3343,7 @@ mod cancellation_tests {
                 before,
                 effect: Arc::new(std::sync::Mutex::new(Some(Box::pin(effect)))),
                 wrapper: None,
+                home: None,
             }
         }
     }
@@ -2322,6 +3371,7 @@ mod cancellation_tests {
                     before: self.before,
                     effect: Arc::clone(&self.effect),
                     wrapper: self.wrapper.clone(),
+                    home: self.home.clone(),
                 }) as Arc<dyn BoundHostExec>)
             })
         }
@@ -2356,6 +3406,15 @@ mod cancellation_tests {
             cancel: Option<watch::Receiver<bool>>,
         ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
             Box::pin(async move {
+                if let Some(home) = &self.home {
+                    request.env.extend([
+                        ("HOME".into(), home.to_str().unwrap().into()),
+                        (
+                            "XDG_CONFIG_HOME".into(),
+                            home.join("xdg").to_str().unwrap().into(),
+                        ),
+                    ]);
+                }
                 let observed = request
                     .argv
                     .iter()
