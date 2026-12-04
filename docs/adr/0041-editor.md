@@ -308,6 +308,8 @@ refuses server names ending in `.tauminus-part`. A name with
   section);
 - on This computer, the target has more than one hard link, since a rename
   would detach the others;
+- on macOS, a parent ACL can be inherited by the stage, the empty stage has
+  an extended ACL, or the target's ACL cannot be preserved;
 - the pre-commit check detects a change in the destination's kind or access
   restrictions, or Windows cannot perform the extended rename with the
   verified destination handle open.

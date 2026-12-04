@@ -390,12 +390,14 @@ mod acl_test_hooks {
 
     use xattr::FileExt as _;
 
+    type Action = Box<dyn FnOnce()>;
     pub(super) type State = (u32, Option<Vec<u8>>);
 
     #[derive(Default)]
     pub(super) struct Hooks {
         pub(super) states: Vec<State>,
-        pub(super) before_rename: Option<Box<dyn FnOnce()>>,
+        pub(super) after_apply_acl: Option<Action>,
+        pub(super) before_rename: Option<Action>,
     }
 
     thread_local! {
@@ -412,8 +414,47 @@ mod acl_test_hooks {
         });
     }
 
-    pub(super) fn before_rename() {
-        let action = HOOKS.with_borrow_mut(|hooks| hooks.as_mut()?.before_rename.take());
+    pub(super) fn run(take: impl FnOnce(&mut Hooks) -> Option<Action>) {
+        let action = HOOKS.with_borrow_mut(|hooks| hooks.as_mut().and_then(take));
+        if let Some(action) = action {
+            action();
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_acl_test_hooks {
+    use std::cell::RefCell;
+    use std::fs::File;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    type Action = Box<dyn FnOnce()>;
+
+    #[derive(Default)]
+    pub(super) struct Hooks {
+        pub(super) states: Vec<(u32, u64)>,
+        pub(super) before_create: Option<Action>,
+        pub(super) before_target_verify: Option<Action>,
+        pub(super) before_rename: Option<Action>,
+    }
+
+    thread_local! {
+        pub(super) static HOOKS: RefCell<Option<Hooks>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record(file: &File) {
+        HOOKS.with_borrow_mut(|hooks| {
+            if let Some(hooks) = hooks {
+                let meta = file.metadata().unwrap();
+                hooks
+                    .states
+                    .push((meta.permissions().mode() & 0o777, meta.len()));
+            }
+        });
+    }
+
+    pub(super) fn run(take: impl FnOnce(&mut Hooks) -> Option<Action>) {
+        let action = HOOKS.with_borrow_mut(|hooks| hooks.as_mut().and_then(take));
         if let Some(action) = action {
             action();
         }
@@ -428,18 +469,21 @@ fn apply_mode(file: &File, mode: Option<u32>, path: &Path) -> Result<(), FsError
         .map_err(|error| map_io(error, path))?;
     #[cfg(all(test, target_os = "linux"))]
     acl_test_hooks::record(file);
+    #[cfg(all(test, target_os = "macos"))]
+    macos_acl_test_hooks::record(file);
     Ok(())
 }
 
 #[cfg(unix)]
 fn make_stage_private(file: &File, path: &Path) -> Result<(), FsError> {
-    // Set the ACL mask to zero before removing the ACL so the owning group
-    // never inherits the named users' access via the mode bits.
+    // On Linux this also zeroes the ACL mask before removing the access ACL.
     apply_mode(file, Some(0o600), path)?;
     #[cfg(target_os = "linux")]
     platform::strip_posix_acl(file)
         .and_then(|()| platform::verify_no_posix_acl(file))
         .map_err(|error| map_io(error, path))?;
+    #[cfg(target_os = "macos")]
+    platform::verify_no_macos_acl(file, path)?;
     Ok(())
 }
 
@@ -451,11 +495,16 @@ fn write_staged_file(
 ) -> Result<Box<dyn ProjectStage>, FsError> {
     #[cfg(not(unix))]
     let _ = mode;
+    #[cfg(target_os = "macos")]
+    staged.ensure_private_staging_parent()?;
+    #[cfg(all(test, target_os = "macos"))]
+    macos_acl_test_hooks::run(|hooks| hooks.before_create.take());
     let mut file = staged.create(true)?;
     #[cfg(unix)]
     let identity = platform::stage_identity(&file, staged.path())?;
     let result = (|| {
         // Even an umask that strips owner bits leaves the stage at 0600.
+        // Verify the still-empty stage in case inheritance changed during creation.
         #[cfg(unix)]
         make_stage_private(&file, staged.path())?;
         write(&mut file)?;
@@ -561,16 +610,16 @@ impl LocalStage {
                 .locate(&self.path)
                 .map_err(|_| stage_changed(&self.path))?;
             let source_stat = staged.verify_stage(&self.file, self.identity)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             let mut access = None;
             if let RenameMode::PublishReplace(expected) = mode {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 let (target_stat, identity) = target.lstat_with_identity()?;
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let target_stat = target.lstat()?;
                 check_publish_target(self.desired_mode, &target_stat, expected, target.path())?;
                 check_replacement(&source_stat, &target_stat, target.path())?;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if expected.kind == EntryKind::File {
                     access = Some(target.capture_publish_acl(target_stat, identity)?);
                 }
@@ -585,9 +634,19 @@ impl LocalStage {
             }
             let result = (|| {
                 #[cfg(target_os = "linux")]
+                platform::verify_no_posix_acl(&self.file)
+                    .map_err(|error| map_io(error, staged.path()))?;
+                #[cfg(target_os = "macos")]
+                platform::verify_no_macos_acl(&self.file, staged.path())?;
+                #[cfg(all(test, target_os = "macos"))]
+                macos_acl_test_hooks::run(|hooks| hooks.before_target_verify.take());
+                // Keep the stage private until the destination checks succeed.
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(access) = &access {
+                    access.verify(&target)?;
+                }
+                #[cfg(target_os = "linux")]
                 {
-                    platform::verify_no_posix_acl(&self.file)
-                        .map_err(|error| map_io(error, staged.path()))?;
                     if let Some(access) = &access {
                         access.apply_to(&self.file, staged.path(), &target)?;
                         access.verify(&target)?;
@@ -598,7 +657,9 @@ impl LocalStage {
                 #[cfg(not(target_os = "linux"))]
                 apply_mode(&self.file, self.desired_mode, staged.path())?;
                 #[cfg(all(test, target_os = "linux"))]
-                acl_test_hooks::before_rename();
+                acl_test_hooks::run(|hooks| hooks.before_rename.take());
+                #[cfg(all(test, target_os = "macos"))]
+                macos_acl_test_hooks::run(|hooks| hooks.before_rename.take());
                 staged.rename(&target, mode)
             })();
             if let Err(error) = result {
@@ -1072,26 +1133,19 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
-    mod linux_acl_tests {
-        use std::fs::{self, File, Permissions};
-        use std::os::unix::fs::PermissionsExt as _;
-        use std::path::{Path, PathBuf};
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod acl_test_project {
+        use std::path::Path;
         use std::sync::Arc;
 
-        use nix::errno::Errno;
         use tauminus_app::ports::{
             BoxFuture, DecodedFileText, FileCodec, FsError, HostFs, ProjectFs,
         };
-        use tauminus_app::project_files::{ProjectFiles, ProjectScope, WriteOptions};
+        use tauminus_app::project_files::{ProjectFiles, ProjectScope};
         use tauminus_domain::project_files::FileEncoding;
         use tauminus_domain::{HostPath, HostRef, OsFamily};
-        use xattr::FileExt as _;
 
-        use super::{LocalProjectFs, temp_dir};
-
-        const ACCESS: &str = "system.posix_acl_access";
-        const DEFAULT: &str = "system.posix_acl_default";
+        use super::LocalProjectFs;
 
         struct LocalFiles(Arc<LocalProjectFs>);
 
@@ -1125,6 +1179,47 @@ mod tests {
                 Ok(text.as_bytes().to_vec())
             }
         }
+
+        pub(super) fn project(
+            root: &Path,
+            after_copy: Option<fn(&Path)>,
+        ) -> (ProjectFiles, ProjectScope) {
+            let fs = Arc::new(LocalProjectFs {
+                after_copy,
+                ..LocalProjectFs::new()
+            });
+            (
+                ProjectFiles::new(Arc::new(LocalFiles(fs)), Arc::new(Utf8)),
+                ProjectScope {
+                    host: HostRef::Local,
+                    root: HostPath::parse(OsFamily::Posix, root.to_str().unwrap()).unwrap(),
+                },
+            )
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux_acl_tests {
+        use std::fs::{self, File, Permissions};
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+
+        use nix::errno::Errno;
+        use tauminus_app::ports::{EntryKind, FsError, PublishTarget};
+        use tauminus_app::project_files::{ProjectFiles, ProjectScope, WriteOptions};
+        use xattr::FileExt as _;
+
+        use crate::local_fs::acl_test_hooks::{HOOKS, Hooks};
+        use crate::local_fs::{
+            LocalStage, RenameMode, Root, make_stage_private, meta_to_stat, platform,
+        };
+
+        use super::{acl_test_project, temp_dir};
+
+        const ACCESS: &str = "system.posix_acl_access";
+        const DEFAULT: &str = "system.posix_acl_default";
 
         fn named_read_acl(uid: u32, group_permissions: u16) -> Vec<u8> {
             let entries = [
@@ -1169,17 +1264,7 @@ mod tests {
             }
 
             fn project(&self, after_copy: Option<fn(&Path)>) -> (ProjectFiles, ProjectScope) {
-                let fs = Arc::new(LocalProjectFs {
-                    after_copy,
-                    ..LocalProjectFs::new()
-                });
-                (
-                    ProjectFiles::new(Arc::new(LocalFiles(fs)), Arc::new(Utf8)),
-                    ProjectScope {
-                        host: HostRef::Local,
-                        root: HostPath::parse(OsFamily::Posix, self.0.to_str().unwrap()).unwrap(),
-                    },
-                )
+                acl_test_project::project(&self.0, after_copy)
             }
         }
 
@@ -1268,27 +1353,16 @@ mod tests {
             exercise_acl_transition(true);
         }
 
-        fn exercise_acl_transition(fail_rename: bool) {
-            use std::io::Write as _;
+        const REPLACE_0640: RenameMode = RenameMode::PublishReplace(PublishTarget {
+            kind: EntryKind::File,
+            mode: Some(0o640),
+        });
 
-            use crate::local_fs::acl_test_hooks::{HOOKS, Hooks};
-            use crate::local_fs::{
-                LocalStage, RenameMode, Root, make_stage_private, meta_to_stat, platform,
-            };
-            use tauminus_app::ports::{EntryKind, PublishTarget};
-
-            let Some(dir) = AclDirectory::new() else {
-                return;
-            };
+        fn stage_replacement(dir: &AclDirectory, acl: &[u8]) -> (PathBuf, LocalStage) {
             let target = dir.0.join("target.txt");
             let staged = dir.0.join("staged.txt");
             fs::write(&target, b"original").unwrap();
-            // GROUP_OBJ is zero; the group mode bits are the named-user mask.
-            let acl = named_read_acl(65_533, 0);
-            File::open(&target)
-                .unwrap()
-                .set_xattr(ACCESS, &acl)
-                .unwrap();
+            File::open(&target).unwrap().set_xattr(ACCESS, acl).unwrap();
             assert_eq!(
                 fs::metadata(&target).unwrap().permissions().mode() & 0o777,
                 0o640
@@ -1302,13 +1376,23 @@ mod tests {
             let stat = meta_to_stat(&staged, &file.metadata().unwrap()).unwrap();
             let stage = LocalStage {
                 root,
-                path: staged.clone(),
+                path: staged,
                 file,
                 identity,
                 desired_mode: Some(0o640),
                 stat,
                 finished: false,
             };
+            (target, stage)
+        }
+
+        fn exercise_acl_transition(fail_rename: bool) {
+            let Some(dir) = AclDirectory::new() else {
+                return;
+            };
+            // GROUP_OBJ is zero; the group mode bits are the named-user mask.
+            let acl = named_read_acl(65_533, 0);
+            let (target, stage) = stage_replacement(&dir, &acl);
             let target_at_rename = target.clone();
             HOOKS.replace(Some(Hooks {
                 before_rename: fail_rename.then(|| {
@@ -1323,13 +1407,7 @@ mod tests {
                 }),
                 ..Hooks::default()
             }));
-            let outcome = stage.publish_to(
-                &target,
-                RenameMode::PublishReplace(PublishTarget {
-                    kind: EntryKind::File,
-                    mode: Some(0o640),
-                }),
-            );
+            let outcome = stage.publish_to(&target, REPLACE_0640);
             let states = HOOKS.take().unwrap().states;
             if fail_rename {
                 assert!(outcome.is_err());
@@ -1341,7 +1419,7 @@ mod tests {
                 assert_eq!(states.last(), Some(&(0o600, None)));
                 assert_eq!(fs::read(dir.0.join("original.txt")).unwrap(), b"original");
                 stage.cleanup().unwrap();
-                assert!(!staged.exists());
+                assert!(!stage.path.exists());
             } else {
                 outcome.unwrap();
                 assert_no_group_access_window(&states, &acl);
@@ -1352,6 +1430,51 @@ mod tests {
                 );
                 assert_eq!(fs::read(&target).unwrap(), b"replacement");
             }
+        }
+
+        #[test]
+        fn target_acl_change_during_stage_acl_application_rolls_back_publish() {
+            let Some(dir) = AclDirectory::new() else {
+                return;
+            };
+            let original_acl = named_read_acl(65_533, 0);
+            let changed_acl = named_read_acl(65_532, 0);
+            let (target, stage) = stage_replacement(&dir, &original_acl);
+            let target_for_hook = target.clone();
+            let acl_for_hook = changed_acl.clone();
+            HOOKS.replace(Some(Hooks {
+                after_apply_acl: Some(Box::new(move || {
+                    File::open(target_for_hook)
+                        .unwrap()
+                        .set_xattr(ACCESS, &acl_for_hook)
+                        .unwrap();
+                })),
+                ..Hooks::default()
+            }));
+
+            let result = stage.publish_to(&target, REPLACE_0640);
+            let states = HOOKS.take().unwrap().states;
+            assert!(
+                matches!(
+                    &result,
+                    Err(FsError::CannotReplace { reason, .. })
+                        if reason == "cannot verify target access control list"
+                ),
+                "{result:?}"
+            );
+            assert!(states.contains(&(0o640, Some(original_acl))));
+            assert_eq!(
+                stage.file.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(stage.file.get_xattr(ACCESS).unwrap(), None);
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            assert_eq!(
+                File::open(&target).unwrap().get_xattr(ACCESS).unwrap(),
+                Some(changed_acl)
+            );
+            stage.cleanup().unwrap();
+            assert!(!stage.path.exists());
         }
 
         #[tokio::test]
@@ -1376,6 +1499,353 @@ mod tests {
                 Some(acl)
             );
             assert_eq!(fs::read(&target).unwrap(), b"replacement");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod macos_acl_tests {
+        use std::fs::{self, Permissions};
+        use std::io::{self, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::{Path, PathBuf};
+        use std::process::{Command, Output};
+        use std::sync::Arc;
+
+        use nix::errno::Errno;
+        use tauminus_app::ports::{EntryKind, FsError, PublishTarget};
+        use tauminus_app::project_files::{ProjectFilesError, WriteOptions};
+
+        use crate::local_fs::macos_acl_test_hooks::{HOOKS, Hooks};
+        use crate::local_fs::{
+            LocalStage, RenameMode, Root, make_stage_private, meta_to_stat, platform,
+            write_staged_file,
+        };
+
+        use super::{acl_test_project, temp_dir};
+
+        const INHERITABLE_READ: &str = "everyone allow read,file_inherit,directory_inherit";
+        const DENY_DELETE: &str = "everyone deny delete";
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixture setup and Drop both need synchronous chmod"
+        )]
+        fn chmod(args: &[&str], path: &Path) -> io::Result<Output> {
+            Command::new("/bin/chmod")
+                .env("LC_ALL", "C")
+                .args(args)
+                .arg(path)
+                .output()
+        }
+
+        fn assert_chmod(args: &[&str], path: &Path) {
+            let output = chmod(args, path).unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        struct AclDirectory(PathBuf);
+
+        impl AclDirectory {
+            #[expect(
+                clippy::print_stderr,
+                reason = "the uncaptured test run distinguishes unsupported filesystems from exercised ACLs"
+            )]
+            fn new(entry: &str) -> Option<Self> {
+                let dir = Self(temp_dir("macos-acl"));
+                let output = chmod(&["+a", entry], &dir.0).unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !output.status.success()
+                    && [Errno::ENOTSUP, Errno::EOPNOTSUPP, Errno::ENOSYS]
+                        .iter()
+                        .any(|errno| stderr.trim_end().ends_with(errno.desc()))
+                {
+                    eprintln!("skipping macOS ACL test: {}", stderr.trim_end());
+                    return None;
+                }
+                assert!(output.status.success(), "{stderr}");
+                Some(dir)
+            }
+
+            fn make_files(&self) -> PathBuf {
+                let target = self.0.join("target.txt");
+                fs::write(&target, b"original").unwrap();
+                fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+                fs::write(self.0.join("source.txt"), b"copied").unwrap();
+                target
+            }
+
+            fn assert_no_stage(&self) {
+                assert!(fs::read_dir(&self.0).unwrap().all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".tauminus-save-")
+                }));
+            }
+        }
+
+        impl Drop for AclDirectory {
+            fn drop(&mut self) {
+                // A fixture may have a deny-delete ACL on the target or directory.
+                let _ = chmod(&["-N"], &self.0.join("target.txt"));
+                let _ = chmod(&["-N"], &self.0);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[tokio::test]
+        async fn save_and_copy_refuse_staging_in_a_directory_with_an_inheritable_read_acl() {
+            const PARENT_ACL: &str = "parent directory has an inheritable access control list that can expose staged files";
+            let Some(dir) = AclDirectory::new(INHERITABLE_READ) else {
+                return;
+            };
+            let target = dir.make_files();
+            assert_chmod(&["-N"], &target);
+            let (project, scope) = acl_test_project::project(&dir.0, None);
+            let result = project
+                .write(&scope, "target.txt", "secret", WriteOptions::default())
+                .await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(ProjectFilesError::Fs(FsError::CannotReplace { reason, .. }))
+                        if reason == PARENT_ACL
+                ),
+                "{result:?}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            dir.assert_no_stage();
+
+            let result = project.copy(&scope, "source.txt", "target.txt", true).await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(ProjectFilesError::Fs(FsError::CannotReplace { reason, .. }))
+                        if reason == PARENT_ACL
+                ),
+                "{result:?}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            dir.assert_no_stage();
+        }
+
+        #[tokio::test]
+        async fn save_allows_non_inheritable_directory_acl_and_refuses_target_extended_acl() {
+            let Some(dir) = AclDirectory::new(DENY_DELETE) else {
+                return;
+            };
+            let target = dir.make_files();
+            let (project, scope) = acl_test_project::project(&dir.0, None);
+            project
+                .write(&scope, "target.txt", "written", WriteOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"written");
+            project
+                .copy(&scope, "source.txt", "target.txt", true)
+                .await
+                .unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"copied");
+            dir.assert_no_stage();
+
+            assert_chmod(&["+a", DENY_DELETE], &target);
+            let result = project
+                .write(&scope, "target.txt", "secret", WriteOptions::default())
+                .await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(ProjectFilesError::Fs(FsError::CannotReplace { reason, .. }))
+                        if reason == "cannot preserve target access control list"
+                ),
+                "{result:?}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"copied");
+            dir.assert_no_stage();
+        }
+
+        #[test]
+        fn acl_inherited_after_parent_check_discards_empty_stage_before_writing() {
+            let Some(dir) = AclDirectory::new(DENY_DELETE) else {
+                return;
+            };
+            let root = Arc::new(Root::open(dir.0.clone()).unwrap());
+            let staged = root
+                .locate(&dir.0.join(".target.txt.tauminus-save-race"))
+                .unwrap();
+            let parent = dir.0.clone();
+            HOOKS.replace(Some(Hooks {
+                before_create: Some(Box::new(move || {
+                    assert_chmod(&["+a", INHERITABLE_READ], &parent);
+                })),
+                ..Hooks::default()
+            }));
+
+            let mut writer_calls = 0;
+            let result = write_staged_file(&root, &staged, Some(0o644), |file| {
+                writer_calls += 1;
+                file.write_all(b"secret").unwrap();
+                Ok(())
+            });
+            let states = HOOKS.take().unwrap().states;
+            let Err(error) = result else {
+                panic!("stage inherited an ACL and should have been rejected");
+            };
+            assert!(
+                matches!(
+                    &error,
+                    FsError::CannotReplace { reason, .. }
+                        if reason == "staged file has an extended access control list"
+                ),
+                "{error:?}"
+            );
+            assert_eq!(writer_calls, 0);
+            assert_eq!(states, [(0o600, 0)]);
+            dir.assert_no_stage();
+        }
+
+        fn stage_replacement(dir: &AclDirectory) -> (PathBuf, LocalStage) {
+            let target = dir.make_files();
+            fs::set_permissions(&target, Permissions::from_mode(0o644)).unwrap();
+            let root = Arc::new(Root::open(dir.0.clone()).unwrap());
+            let staged = root
+                .locate(&dir.0.join(".target.txt.tauminus-save-replace"))
+                .unwrap();
+            let path = staged.path().to_owned();
+            let mut file = staged.create(true).unwrap();
+            let identity = platform::stage_identity(&file, &path).unwrap();
+            make_stage_private(&file, &path).unwrap();
+            file.write_all(b"replacement").unwrap();
+            let stat = meta_to_stat(&path, &file.metadata().unwrap()).unwrap();
+            (
+                target,
+                LocalStage {
+                    root,
+                    path,
+                    file,
+                    identity,
+                    desired_mode: Some(0o644),
+                    stat,
+                    finished: false,
+                },
+            )
+        }
+
+        const REPLACE_0644: RenameMode = RenameMode::PublishReplace(PublishTarget {
+            kind: EntryKind::File,
+            mode: Some(0o644),
+        });
+
+        #[test]
+        fn late_target_acl_rejects_publish_without_widening_stage_mode() {
+            let Some(dir) = AclDirectory::new(DENY_DELETE) else {
+                return;
+            };
+            let (target, stage) = stage_replacement(&dir);
+            let target_for_hook = target.clone();
+            HOOKS.replace(Some(Hooks {
+                // Mutate after capture so the recheck, rather than capture, rejects it.
+                before_target_verify: Some(Box::new(move || {
+                    assert_chmod(&["+a", DENY_DELETE], &target_for_hook);
+                })),
+                ..Hooks::default()
+            }));
+
+            let result = stage.publish_to(&target, REPLACE_0644);
+            let states = HOOKS.take().unwrap().states;
+            assert!(
+                matches!(
+                    &result,
+                    Err(FsError::CannotReplace { reason, .. })
+                        if reason == "cannot verify target access control list"
+                ),
+                "{result:?}"
+            );
+            assert!(states.iter().all(|&(mode, _)| mode == 0o600), "{states:?}");
+            assert_eq!(
+                stage.file.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            stage.cleanup().unwrap();
+            dir.assert_no_stage();
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+        }
+
+        #[test]
+        fn rename_failure_rolls_stage_mode_back_to_private() {
+            let dir = AclDirectory(temp_dir("macos-acl-rollback"));
+            let (target, stage) = stage_replacement(&dir);
+            let target_for_hook = target.clone();
+            HOOKS.replace(Some(Hooks {
+                before_rename: Some(Box::new(move || {
+                    fs::rename(
+                        &target_for_hook,
+                        target_for_hook.with_file_name("original.txt"),
+                    )
+                    .unwrap();
+                    fs::create_dir(target_for_hook).unwrap();
+                })),
+                ..Hooks::default()
+            }));
+
+            let result = stage.publish_to(&target, REPLACE_0644);
+            let states = HOOKS.take().unwrap().states;
+            assert!(result.is_err(), "{result:?}");
+            assert_eq!(
+                states.iter().map(|&(mode, _)| mode).collect::<Vec<_>>(),
+                [0o644, 0o600]
+            );
+            assert_eq!(
+                stage.file.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            stage.cleanup().unwrap();
+            dir.assert_no_stage();
+            assert!(target.is_dir());
+            assert_eq!(fs::read(dir.0.join("original.txt")).unwrap(), b"original");
+        }
+
+        #[tokio::test]
+        async fn copy_replaces_write_only_target_and_preserves_mode() {
+            copy_preserves_target_mode(0o200).await;
+        }
+
+        #[tokio::test]
+        #[allow(
+            unsafe_code,
+            reason = "geteuid is used only to skip this permissions test as root"
+        )]
+        async fn copy_replaces_acl_free_mode_zero_target() {
+            // SAFETY: geteuid takes no arguments and returns the current effective UID.
+            if unsafe { nix::libc::geteuid() } == 0 {
+                return;
+            }
+            copy_preserves_target_mode(0o000).await;
+        }
+
+        async fn copy_preserves_target_mode(mode: u32) {
+            let dir = AclDirectory(temp_dir("macos-acl-copy-mode"));
+            let target = dir.make_files();
+            fs::set_permissions(&target, Permissions::from_mode(mode)).unwrap();
+            let (project, scope) = acl_test_project::project(&dir.0, None);
+
+            project
+                .copy(&scope, "source.txt", "target.txt", true)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"copied");
+            dir.assert_no_stage();
         }
     }
 

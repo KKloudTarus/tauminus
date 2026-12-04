@@ -35,6 +35,33 @@ pub(super) struct Located {
 
 pub(super) type StageIdentity = (nix::libc::dev_t, nix::libc::ino_t);
 
+#[cfg(any(test, target_os = "macos"))]
+fn macos_acl_errno_means_absent(errno: Errno) -> bool {
+    [
+        Errno::ENOENT,
+        Errno::ENOTSUP,
+        Errno::EOPNOTSUPP,
+        Errno::ENOSYS,
+    ]
+    .contains(&errno)
+}
+
+#[cfg(test)]
+#[test]
+fn macos_acl_absence_allows_only_missing_or_unsupported_acls() {
+    for errno in [
+        Errno::ENOENT,
+        Errno::ENOTSUP,
+        Errno::EOPNOTSUPP,
+        Errno::ENOSYS,
+    ] {
+        assert!(macos_acl_errno_means_absent(errno), "{errno}");
+    }
+    for errno in [Errno::EACCES, Errno::EPERM, Errno::EINVAL, Errno::EBADF] {
+        assert!(!macos_acl_errno_means_absent(errno), "{errno}");
+    }
+}
+
 pub(super) fn stage_identity(file: &File, path: &Path) -> Result<StageIdentity, FsError> {
     let stat = fstat(file.as_raw_fd()).map_err(|_| stage_changed(path))?;
     Ok((stat.st_dev, stat.st_ino))
@@ -78,16 +105,332 @@ pub(super) fn verify_no_posix_acl(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "nix has no Darwin extended ACL wrapper")]
+mod macos_acl {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::ptr::{NonNull, null_mut};
+
+    use nix::errno::Errno;
+    use nix::libc::c_int;
+
+    use super::macos_acl_errno_means_absent;
+
+    const ACL_TYPE_EXTENDED: u32 = 0x0000_0100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const ACL_ENTRY_FILE_INHERIT: u32 = 1 << 5;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: RawFd, acl_type: u32) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_get_flagset_np(object: *mut c_void, flagset: *mut *mut c_void) -> c_int;
+        fn acl_get_flag_np(flagset: *mut c_void, flag: u32) -> c_int;
+        fn acl_free(object: *mut c_void) -> c_int;
+    }
+
+    struct MacosAcl(*mut c_void);
+
+    impl Drop for MacosAcl {
+        fn drop(&mut self) {
+            // SAFETY: get owns this non-null ACL allocation and Drop runs once.
+            unsafe { acl_free(self.0) };
+        }
+    }
+
+    impl MacosAcl {
+        fn get(file: &File) -> Result<Option<Self>, Errno> {
+            // SAFETY: file keeps the descriptor live and the ACL type is a Darwin constant.
+            let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+            if !acl.is_null() {
+                return Ok(Some(Self(acl)));
+            }
+            let errno = Errno::last();
+            if macos_acl_errno_means_absent(errno) {
+                Ok(None)
+            } else {
+                Err(errno)
+            }
+        }
+
+        fn entry(&mut self, id: c_int) -> Result<Option<NonNull<c_void>>, Errno> {
+            let mut entry = null_mut();
+            // SAFETY: self owns a live ACL and entry is a writable out parameter.
+            if unsafe { acl_get_entry(self.0, id, &raw mut entry) } == 0 {
+                return NonNull::new(entry).map(Some).ok_or(Errno::EINVAL);
+            }
+            // Darwin reports EINVAL at the end of this valid ACL's entry sequence.
+            match Errno::last() {
+                Errno::EINVAL => Ok(None),
+                errno => Err(errno),
+            }
+        }
+    }
+
+    pub(super) fn has_macos_extended_acl(file: &File) -> Result<bool, Errno> {
+        let Some(mut acl) = MacosAcl::get(file)? else {
+            return Ok(false);
+        };
+        Ok(acl.entry(ACL_FIRST_ENTRY)?.is_some())
+    }
+
+    pub(super) fn has_file_inheritable_acl(parent: &File) -> Result<bool, Errno> {
+        let Some(mut acl) = MacosAcl::get(parent)? else {
+            return Ok(false);
+        };
+        let mut id = ACL_FIRST_ENTRY;
+        while let Some(entry) = acl.entry(id)? {
+            let mut flagset = null_mut();
+            // SAFETY: entry belongs to the live ACL above and flagset is a writable out parameter.
+            if unsafe { acl_get_flagset_np(entry.as_ptr(), &raw mut flagset) } != 0 {
+                return Err(Errno::last());
+            }
+            if flagset.is_null() {
+                return Err(Errno::EINVAL);
+            }
+            // SAFETY: flagset borrows storage from the live ACL entry and needs no separate free.
+            match unsafe { acl_get_flag_np(flagset, ACL_ENTRY_FILE_INHERIT) } {
+                0 => id = ACL_NEXT_ENTRY,
+                flag if flag > 0 => return Ok(true),
+                _ => return Err(Errno::last()),
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn verify_no_macos_acl(file: &File, path: &Path) -> Result<(), FsError> {
+    match macos_acl::has_macos_extended_acl(file) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(acl_error(
+            path,
+            "staged file has an extended access control list",
+        )),
+        Err(_) => Err(acl_error(
+            path,
+            "cannot verify staged file access control list",
+        )),
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+mod macos_target_security {
+    const ATTR_CMN_DEVID: u32 = 0x0000_0002;
+    const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+    const ATTR_CMN_EXTENDED_SECURITY: u32 = 0x0040_0000;
+    const ATTR_CMN_FILEID: u32 = 0x0200_0000;
+    const IDENTITY_ATTRS: u32 = ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID;
+    const VREG: u32 = 1;
+    const KAUTH_FILESEC_MAGIC: u32 = 0x012c_c16d;
+    const KAUTH_FILESEC_NOACL: u32 = u32::MAX;
+    // The native filesec header contains the magic, two 16-byte GUIDs,
+    // and the ACL entry count and flags. Each ACE adds a GUID, flags, and rights.
+    const ACL_COUNT_OFFSET: usize = 36;
+    const FILESEC_HEADER_SIZE: usize = 44;
+    const ACE_SIZE: usize = 24;
+
+    fn bytes_at<const N: usize>(buffer: &[u8], offset: usize) -> Option<[u8; N]> {
+        buffer.get(offset..)?.first_chunk().copied()
+    }
+
+    // Some(false) alone establishes that this is the expected file and it has no ACL.
+    fn parse(buffer: &[u8], identity: (i32, u64)) -> Option<bool> {
+        const SECURITY_REF_OFFSET: usize = 32;
+
+        // FSOPT_REPORT_FULLSIZE gives the required size even when Darwin copied less.
+        let length = usize::try_from(u32::from_ne_bytes(bytes_at(buffer, 0)?)).ok()?;
+        let buffer = buffer.get(..length)?;
+        let common = u32::from_ne_bytes(bytes_at(buffer, 4)?);
+        if common & IDENTITY_ATTRS != IDENTITY_ATTRS {
+            return None;
+        }
+        // After the length and five returned attribute bitmaps, fixed fields
+        // follow common attribute bit order. An omitted ACL has no reference.
+        let dev = i32::from_ne_bytes(bytes_at(buffer, 24)?);
+        let kind = u32::from_ne_bytes(bytes_at(buffer, 28)?);
+        let has_security = common & ATTR_CMN_EXTENDED_SECURITY != 0;
+        let file_id_offset = SECURITY_REF_OFFSET + if has_security { 8 } else { 0 };
+        let file_id = u64::from_ne_bytes(bytes_at(buffer, file_id_offset)?);
+        if kind != VREG || (dev, file_id) != identity {
+            return None;
+        }
+        if !has_security {
+            return Some(false);
+        }
+
+        let length = usize::try_from(u32::from_ne_bytes(bytes_at(
+            buffer,
+            SECURITY_REF_OFFSET + 4,
+        )?))
+        .ok()?;
+        if length == 0 {
+            return Some(false);
+        }
+        let relative = i32::from_ne_bytes(bytes_at(buffer, SECURITY_REF_OFFSET)?);
+        let offset = SECURITY_REF_OFFSET.checked_add(usize::try_from(relative).ok()?)?;
+        if offset < file_id_offset + size_of::<u64>() {
+            return None;
+        }
+        let security = buffer.get(offset..)?.get(..length)?;
+        if u32::from_ne_bytes(bytes_at(security, 0)?) != KAUTH_FILESEC_MAGIC {
+            return None;
+        }
+        let count = u32::from_ne_bytes(bytes_at(security, ACL_COUNT_OFFSET)?);
+        let count = if count == KAUTH_FILESEC_NOACL {
+            0
+        } else {
+            count
+        };
+        let ace_bytes = usize::try_from(count).ok()?.checked_mul(ACE_SIZE)?;
+        (security.len() == FILESEC_HEADER_SIZE.checked_add(ace_bytes)?).then_some(count != 0)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code, reason = "nix has no wrapper for Darwin getattrlistat")]
+    pub(super) fn read(target: &super::Located, identity: super::StageIdentity) -> Option<bool> {
+        use std::os::fd::AsRawFd as _;
+
+        use nix::{NixPath as _, libc};
+
+        let mut attributes = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_RETURNED_ATTRS | IDENTITY_ATTRS | ATTR_CMN_EXTENDED_SECURITY,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        // All no-ACL results fit. Larger responses are rejected as truncated.
+        let mut buffer = [0_u8; 128];
+        let result = target
+            .leaf
+            .with_nix_path(|leaf| {
+                // SAFETY: the parent descriptor is live, leaf is a C string,
+                // and attributes and buffer are writable for the syscall.
+                unsafe {
+                    libc::getattrlistat(
+                        target.parent.as_raw_fd(),
+                        leaf.as_ptr(),
+                        (&raw mut attributes).cast(),
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len(),
+                        libc::c_ulong::from(libc::FSOPT_NOFOLLOW | libc::FSOPT_REPORT_FULLSIZE),
+                    )
+                }
+            })
+            .ok()?;
+        if result != 0 {
+            return None;
+        }
+        parse(&buffer, identity)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::parse;
+
+        const IDENTITY: (i32, u64) = (-7, 0x0123_4567_89ab_cdef);
+
+        fn attributes(security: Option<&[u8]>) -> Vec<u8> {
+            // Length, attribute_set_t, dev_t, fsobj_type_t, optional
+            // attrreference_t, file ID, then the referenced security data.
+            let mut result = vec![0; 24];
+            let mut common = 0x8200_000a_u32;
+            result.extend_from_slice(&IDENTITY.0.to_ne_bytes());
+            result.extend_from_slice(&1_u32.to_ne_bytes());
+            if let Some(security) = security {
+                common |= 0x0040_0000;
+                result.extend_from_slice(&16_i32.to_ne_bytes());
+                result.extend_from_slice(&u32::try_from(security.len()).unwrap().to_ne_bytes());
+            }
+            result.extend_from_slice(&IDENTITY.1.to_ne_bytes());
+            result.extend_from_slice(security.unwrap_or_default());
+            let len = u32::try_from(result.len()).unwrap();
+            result[..4].copy_from_slice(&len.to_ne_bytes());
+            result[4..8].copy_from_slice(&common.to_ne_bytes());
+            result
+        }
+
+        fn filesec(entry_count: u32, with_entry: bool) -> Vec<u8> {
+            let mut security = vec![0; if with_entry { 68 } else { 44 }];
+            security[..4].copy_from_slice(&0x012c_c16d_u32.to_ne_bytes());
+            security[36..40].copy_from_slice(&entry_count.to_ne_bytes());
+            security
+        }
+
+        #[test]
+        fn accepts_absent_and_empty_acls() {
+            assert_eq!(parse(&attributes(None), IDENTITY), Some(false));
+            assert_eq!(parse(&attributes(Some(&[])), IDENTITY), Some(false));
+            for count in [0, u32::MAX] {
+                let buffer = attributes(Some(&filesec(count, false)));
+                assert_eq!(parse(&buffer, IDENTITY), Some(false));
+            }
+        }
+
+        #[test]
+        fn detects_an_extended_acl() {
+            let buffer = attributes(Some(&filesec(1, true)));
+            assert_eq!(parse(&buffer, IDENTITY), Some(true));
+        }
+
+        #[test]
+        fn rejects_malformed_and_truncated_acls() {
+            let empty = filesec(0, false);
+            let mut bad_magic = empty.clone();
+            bad_magic[..4].fill(0);
+            for security in [&empty[..43], &bad_magic[..], &filesec(1, false)[..]] {
+                assert_eq!(parse(&attributes(Some(security)), IDENTITY), None);
+            }
+            let mut buffer = attributes(Some(&empty));
+            assert_eq!(parse(&buffer[..buffer.len() - 1], IDENTITY), None);
+            buffer[32..36].copy_from_slice(&(-4_i32).to_ne_bytes());
+            assert_eq!(parse(&buffer, IDENTITY), None);
+            buffer[32..36].copy_from_slice(&8_i32.to_ne_bytes());
+            assert_eq!(parse(&buffer, IDENTITY), None);
+        }
+
+        #[test]
+        fn rejects_missing_identity_fields_and_mismatched_files() {
+            let mut buffer = attributes(None);
+            assert_eq!(parse(&buffer, (0, IDENTITY.1)), None);
+            assert_eq!(parse(&buffer, (IDENTITY.0, 0)), None);
+            for bit in [0x0000_0002, 0x0000_0008, 0x0200_0000] {
+                buffer[4..8].copy_from_slice(&(0x8200_000a_u32 & !bit).to_ne_bytes());
+                assert_eq!(parse(&buffer, IDENTITY), None);
+            }
+            buffer[4..8].copy_from_slice(&0x8200_000a_u32.to_ne_bytes());
+            buffer[28..32].copy_from_slice(&2_u32.to_ne_bytes());
+            assert_eq!(parse(&buffer, IDENTITY), None);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn acl_error(path: &Path, reason: &str) -> FsError {
+    FsError::CannotReplace {
+        path: path.display().to_string(),
+        reason: reason.into(),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) struct PublishAcl {
+    #[cfg(target_os = "linux")]
     target: File,
     identity: StageIdentity,
     stat: FsStat,
+    #[cfg(target_os = "linux")]
     bytes: Option<Vec<u8>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl PublishAcl {
+    #[cfg(target_os = "linux")]
     pub(super) fn apply_to(
         &self,
         stage: &File,
@@ -96,14 +439,18 @@ impl PublishAcl {
     ) -> Result<(), FsError> {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let cannot_preserve = || target.acl_error("cannot preserve target access control list");
+        let cannot_preserve =
+            || acl_error(target.path(), "cannot preserve target access control list");
         if let Some(bytes) = &self.bytes {
             // Linux updates the ACL and derived mode in the same operation.
             stage
                 .set_xattr(POSIX_ACL_ACCESS, bytes)
                 .map_err(|_| cannot_preserve())?;
             #[cfg(test)]
-            super::acl_test_hooks::record(stage);
+            {
+                super::acl_test_hooks::record(stage);
+                super::acl_test_hooks::run(|hooks| hooks.after_apply_acl.take());
+            }
         } else {
             super::apply_mode(stage, self.stat.entry.mode, stage_path)?;
         }
@@ -122,8 +469,13 @@ impl PublishAcl {
     }
 
     pub(super) fn verify(&self, target: &Located) -> Result<(), FsError> {
-        let cannot_verify = || target.acl_error("cannot verify target access control list");
+        let cannot_verify = || acl_error(target.path(), "cannot verify target access control list");
+        #[cfg(target_os = "linux")]
         if read_posix_acl(&self.target).map_err(|_| cannot_verify())? != self.bytes {
+            return Err(cannot_verify());
+        }
+        #[cfg(target_os = "macos")]
+        if macos_target_security::read(target, self.identity) != Some(false) {
             return Err(cannot_verify());
         }
         let (current, identity) = target.lstat_with_identity().map_err(|_| cannot_verify())?;
@@ -266,7 +618,7 @@ impl Located {
         stat_at(self.parent.as_raw_fd(), &self.leaf, name, &self.path)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn lstat_with_identity(&self) -> Result<(FsStat, StageIdentity), FsError> {
         let metadata = fstatat(
             Some(self.parent.as_raw_fd()),
@@ -280,8 +632,7 @@ impl Located {
 
     #[cfg(target_os = "linux")]
     fn open_publish_target(&self, identity: StageIdentity) -> Result<File, FsError> {
-        let cannot_verify = || self.acl_error("cannot verify target access control list");
-        // open() also supplies O_NOFOLLOW and pins the file in the located directory.
+        let cannot_verify = || acl_error(self.path(), "cannot verify target access control list");
         let file = self
             .open(OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty())
             .map_err(|_| cannot_verify())?;
@@ -293,28 +644,46 @@ impl Located {
         Ok(file)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn capture_publish_acl(
         &self,
         stat: FsStat,
         identity: StageIdentity,
     ) -> Result<PublishAcl, FsError> {
+        #[cfg(target_os = "linux")]
         let target = self.open_publish_target(identity)?;
+        #[cfg(target_os = "linux")]
         let bytes = read_posix_acl(&target)
-            .map_err(|_| self.acl_error("cannot verify target access control list"))?;
+            .map_err(|_| acl_error(self.path(), "cannot verify target access control list"))?;
+        #[cfg(target_os = "macos")]
+        if macos_target_security::read(self, identity) != Some(false) {
+            return Err(acl_error(
+                self.path(),
+                "cannot preserve target access control list",
+            ));
+        }
         Ok(PublishAcl {
+            #[cfg(target_os = "linux")]
             target,
             identity,
             stat,
+            #[cfg(target_os = "linux")]
             bytes,
         })
     }
 
-    #[cfg(target_os = "linux")]
-    fn acl_error(&self, reason: &str) -> FsError {
-        FsError::CannotReplace {
-            path: self.path.display().to_string(),
-            reason: reason.into(),
+    #[cfg(target_os = "macos")]
+    pub(super) fn ensure_private_staging_parent(&self) -> Result<(), FsError> {
+        match macos_acl::has_file_inheritable_acl(&self.parent) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(acl_error(
+                self.path(),
+                "parent directory has an inheritable access control list that can expose staged files",
+            )),
+            Err(_) => Err(acl_error(
+                self.path(),
+                "cannot verify parent directory access control list",
+            )),
         }
     }
 
@@ -363,12 +732,12 @@ impl Located {
     }
 
     pub(super) fn create(&self, staged: bool) -> Result<File, FsError> {
-        let mode = if staged {
-            Mode::S_IRUSR | Mode::S_IWUSR
+        let (access, mode) = if staged {
+            (OFlag::O_RDWR, Mode::S_IRUSR | Mode::S_IWUSR)
         } else {
-            Mode::from_bits_truncate(0o666)
+            (OFlag::O_WRONLY, Mode::from_bits_truncate(0o666))
         };
-        self.open(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL, mode)
+        self.open(access | OFlag::O_CREAT | OFlag::O_EXCL, mode)
     }
 
     pub(super) fn verify_stage(
