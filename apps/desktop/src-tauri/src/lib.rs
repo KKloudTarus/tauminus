@@ -113,7 +113,6 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         commands::session_resize,
         commands::session_acknowledge,
         commands::session_close,
-        ssh::ssh_open,
         ssh::ssh_prompt_reply,
         host_opens::host_open_begin,
         host_opens::host_open_cancel,

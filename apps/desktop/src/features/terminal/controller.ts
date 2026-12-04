@@ -13,7 +13,6 @@ import { SerializeAddon } from "@xterm/addon-serialize";
 import { snapshot } from "@/features/recording/snapshot.ts";
 import type { RecordingView } from "@/ipc/recordings.ts";
 import { describePort } from "@/ipc/serial.ts";
-import { formatEndpoint } from "@/features/ssh/destination.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import {
   type AnswerSpec,
@@ -1867,8 +1866,6 @@ export class TerminalController {
       case "runtime":
       case "runtime-new":
         return this.spec.label;
-      case "ssh":
-        return formatEndpoint(this.spec.target.destination);
       case "serial":
         return describePort(this.spec.port);
       case "unavailable":
@@ -2151,10 +2148,7 @@ export class TerminalController {
           this.#session = undefined;
           this.#clipboardSkipped = undefined;
           this.#recorder?.flush();
-          if (
-            lost &&
-            (this.#savedLinkHost || this.spec.kind === "ssh" || this.spec.kind === "telnet")
-          ) {
+          if (lost && (this.#savedLinkHost || this.spec.kind === "telnet")) {
             this.#lost();
           } else {
             this.#afterLoss = false;

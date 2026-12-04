@@ -40,9 +40,6 @@ export class DialogsPage {
   get history(): Locator {
     return this.named("Command history");
   }
-  get connect(): Locator {
-    return this.named("Connect to SSH host");
-  }
   /** The host key prompt's buttons. */
   get trustOnce(): Locator {
     return this.page.getByRole("button", { name: "Trust once" });

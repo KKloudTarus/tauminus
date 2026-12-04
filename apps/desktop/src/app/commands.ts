@@ -115,7 +115,7 @@ const missing = (have: unknown, what: string) =>
 export function registerCommands(shell: AppShell): void {
   const { commands: registry, workspace: w, legacy } = shell;
   const add = (
-    id: Action | "app.startScreen" | "app.quit" | "hosts.add" | "palette.projects" | "layout.reset",
+    id: Action | "app.startScreen" | "app.quit" | "palette.projects" | "layout.reset",
     label: string,
     group: CommandGroup,
     keywords: readonly string[],
@@ -463,7 +463,6 @@ export function registerCommands(shell: AppShell): void {
     ["new host", "connect", "ssh", "server", "remote"],
     () => shell.addHost(),
   );
-  dialog("ssh.connect", "Connect to SSH host", ["ssh", "remote"], "connect");
   dialog("vault.open", "Open the vault", ["keys", "passwords", "identities"], "vault");
   add("vault.lock", "Lock the vault", "Host tools", ["keys", "passwords"], () => {
     shell.vault.lock().catch((error: unknown) => console.warn("lock failed", error));

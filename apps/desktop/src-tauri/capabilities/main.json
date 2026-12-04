@@ -47,7 +47,6 @@
     "allow-session-resize",
     "allow-session-acknowledge",
     "allow-session-close",
-    "allow-ssh-open",
     "allow-ssh-prompt-reply",
     "allow-host-open-begin",
     "allow-host-open-cancel",
