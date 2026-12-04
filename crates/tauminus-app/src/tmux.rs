@@ -47,6 +47,8 @@ use crate::host_access::{
     Attach, Guarded, SshHosts, attach_acknowledgement, attach_refusal, verified_tmux_attach,
 };
 use crate::host_links::TmuxSessionIdentity;
+#[cfg(test)]
+use crate::ports::BoxFuture;
 use crate::ports::{
     ConnectError, OutputSink, Prompter, SinkClosed, TerminalEvent, TerminalInput, TerminalStream,
     Terminator,
@@ -217,6 +219,23 @@ pub const MAX_PAGE: usize = 100;
 /// those a page offered. The oldest that is not shown goes first.
 const EXTRA_TRACKED: usize = 128;
 
+/// The points of an attach where a test lets another task act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandoffStep {
+    /// Before the pane is looked up.
+    BeforeLookup,
+    /// The pane is looked up and pinned.
+    Pinned,
+    /// The pane is claimed for the attach, before its session exists.
+    Capturing,
+    /// The session exists and its sink is installed, before its output was asked for.
+    Attached,
+}
+
+/// What a test runs at each point of an attach.
+#[cfg(test)]
+type HandoffHook = Arc<dyn Fn(HandoffStep) -> BoxFuture<'static, ()> + Send + Sync>;
+
 /// Opens tmux sessions as tabs.
 pub struct TmuxSessions {
     sessions: Arc<SessionManager>,
@@ -225,6 +244,8 @@ pub struct TmuxSessions {
     /// The keys open now, each held by one client: [`attach::Slot`].
     open: StdMutex<HashMap<SessionKey, attach::Slot>>,
     claims: AtomicU64,
+    #[cfg(test)]
+    handoff_hook: StdMutex<Option<HandoffHook>>,
 }
 
 impl std::fmt::Debug for TmuxSessions {
@@ -305,6 +326,21 @@ struct Pane {
     released: Notify,
 }
 
+/// No tracked extra can be dropped to make room.
+struct NoRoom;
+
+/// A hold on a tracked pane, taken in the same step as the lookup and kept
+/// until the attach is registered with the reader or fails: while it lasts the
+/// pane stays in the tracking map, whatever pages are read meanwhile.
+struct PanePin(Arc<Pane>);
+
+impl Drop for PanePin {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.pins = state.pins.saturating_sub(1);
+    }
+}
+
 #[derive(Default)]
 struct PaneState {
     queue: VecDeque<Vec<u8>>,
@@ -317,6 +353,9 @@ struct PaneState {
     ended: Option<TerminalEvent>,
     /// Its cursor, read just before its screen.
     cursor: Option<PaneCursor>,
+    /// Attaches that hold this pane: eviction never drops a pane with any, so
+    /// the pane an attach looked up is the one its reader finds.
+    pins: usize,
     /// Which showing this is: it changes each time a session starts or stops
     /// showing the pane, and a task that forwards for one showing ends when
     /// it no longer holds.
@@ -352,6 +391,8 @@ impl TmuxSessions {
             next: AtomicU64::new(1),
             open: StdMutex::default(),
             claims: AtomicU64::new(1),
+            #[cfg(test)]
+            handoff_hook: StdMutex::default(),
         }
     }
 
@@ -518,19 +559,18 @@ impl TmuxSessions {
         sink: impl OutputSink,
     ) -> Result<SessionId, TmuxError> {
         let control = self.control(id)?;
-        let tracked = lock(&control.panes).get(&pane).cloned();
-        // A pane the list offered may have been dropped to make room for
-        // others: it is looked up and tracked again, so what was offered can
-        // be shown. A window that closed since is gone.
-        let shared = if let Some(shared) = tracked {
-            shared
-        } else {
-            self.track_pane(&control, pane).await?;
-            lock(&control.panes)
-                .get(&pane)
-                .cloned()
-                .ok_or(TmuxError::NoSuchPane)?
+        self.handoff(HandoffStep::BeforeLookup).await;
+        // The pane is pinned in the step that finds it, so a page read
+        // meanwhile cannot drop it between the lookup and the attach. One the
+        // list offered may have been dropped to make room for others: it is
+        // looked up and tracked again, pinned as it is tracked. A window that
+        // closed since is gone.
+        let pinned = match control.pin(pane) {
+            Some(pin) => pin,
+            None => self.track_pane(&control, pane).await?,
         };
+        let shared = Arc::clone(&pinned.0);
+        self.handoff(HandoffStep::Pinned).await;
         // A pane another session still shows is free once that closes, a
         // moment after: wait for it, before taking a slot, so the wait holds
         // none.
@@ -565,6 +605,7 @@ impl TmuxSessions {
             state.epoch
         };
         control.shown.store(true, Ordering::Relaxed);
+        self.handoff(HandoffStep::Capturing).await;
         let (events_tx, events) = mpsc::channel(64);
         let (input, inputs) = mpsc::channel(64);
         tokio::spawn(forward(
@@ -593,6 +634,9 @@ impl TmuxSessions {
                 transfers: false,
             },
         );
+        // The sink is installed: the reader finds the pane through the map, and
+        // the pane stays in it while a session shows it.
+        self.handoff(HandoffStep::Attached).await;
         control.send(TmuxCommand::Size {
             cols: size.cols(),
             rows: size.rows(),
@@ -606,8 +650,27 @@ impl TmuxSessions {
             .outgoing
             .send(Outgoing::Capture(pane, HISTORY))
             .await;
+        // The pin goes only now: the attach is registered and asked for.
+        drop(pinned);
         Ok(session)
     }
+
+    /// A point of the attach where a test lets another task act.
+    #[cfg(test)]
+    async fn handoff(&self, step: HandoffStep) {
+        let hook = lock(&self.handoff_hook).clone();
+        if let Some(hook) = hook {
+            hook(step).await;
+        }
+    }
+
+    #[cfg(not(test))]
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_self,
+        reason = "a hook in tests only"
+    )]
+    async fn handoff(&self, _step: HandoffStep) {}
 
     /// A new window in the session; it comes back as a topology event.
     pub fn new_window(&self, id: ControlId) -> Result<(), TmuxError> {
@@ -720,7 +783,7 @@ impl TmuxSessions {
     }
 
     /// Tracks the window that holds `pane`, found in tmux's list now.
-    async fn track_pane(&self, control: &Control, pane: PaneId) -> Result<(), TmuxError> {
+    async fn track_pane(&self, control: &Control, pane: PaneId) -> Result<PanePin, TmuxError> {
         let found = control
             .ask(TmuxCommand::ListWindows)
             .await?
@@ -736,11 +799,11 @@ impl TmuxSessions {
             pane: found.pane,
             name: found.name,
         };
-        if control.track_extra(&shown) {
-            Ok(())
-        } else {
-            Err(TmuxError::NoSuchPane)
-        }
+        control
+            .track(&shown, true)
+            .ok()
+            .flatten()
+            .ok_or(TmuxError::NoSuchPane)
     }
 
     /// Closes a local control connection whose result never reached its view.
@@ -804,42 +867,70 @@ impl Control {
     /// dropping the oldest tracked extra that no session shows. `false` when
     /// there is no room. O(E) for E extras.
     fn track_extra(&self, window: &TabWindow) -> bool {
+        self.track(window, false).is_ok()
+    }
+
+    /// Tracks `window`, `pin`ned when asked: the pin is taken in the step that
+    /// adds or finds the pane, so no eviction falls between. `None` when
+    /// there is no room. A pane is dropped only while it is hidden and no
+    /// attach holds it, and the check and the drop are one step.
+    fn track(&self, window: &TabWindow, pin: bool) -> Result<Option<PanePin>, NoRoom> {
         if lock(&self.windows).contains_key(&window.window) {
-            return true;
+            return Ok(if pin { self.pin(window.pane) } else { None });
         }
         let mut extras = lock(&self.extras);
         let mut tries = extras.len();
         while extras.len() >= EXTRA_TRACKED && tries > 0 {
             tries -= 1;
             let Some(old) = extras.pop_front() else { break };
-            let pane = lock(&self.windows).get(&old).copied();
-            let hidden = pane.is_none_or(|p| {
-                lock(&self.panes)
-                    .get(&p)
-                    .is_none_or(|shared| lock(&shared.state).phase == Phase::Hidden)
+            let Some(pane) = lock(&self.windows).get(&old).copied() else {
+                continue;
+            };
+            let mut panes = lock(&self.panes);
+            let evictable = panes.get(&pane).is_none_or(|shared| {
+                let state = lock(&shared.state);
+                state.phase == Phase::Hidden && state.pins == 0
             });
-            if hidden {
-                if let Some(pane) = lock(&self.windows).remove(&old) {
-                    lock(&self.panes).remove(&pane);
-                }
+            if evictable {
+                panes.remove(&pane);
+                drop(panes);
+                lock(&self.windows).remove(&old);
             } else {
+                drop(panes);
                 extras.push_back(old);
             }
         }
         if extras.len() >= EXTRA_TRACKED {
-            return false;
+            return Err(NoRoom);
         }
-        self.add(window);
+        let held = self.add(window, pin);
         extras.push_back(window.window);
-        true
+        Ok(held)
+    }
+
+    /// Holds the tracked pane `pane`, if there is one, in the step that finds
+    /// it: eviction takes the same lock to check and to drop.
+    fn pin(&self, pane: PaneId) -> Option<PanePin> {
+        let panes = lock(&self.panes);
+        let shared = panes.get(&pane)?;
+        lock(&shared.state).pins += 1;
+        Some(PanePin(Arc::clone(shared)))
     }
 
     /// Starts tracking `window`'s pane, not shown yet: paused, so its
     /// output does not cross the link until a tab shows it.
-    fn add(&self, window: &TabWindow) {
+    fn add(&self, window: &TabWindow, pin: bool) -> Option<PanePin> {
         lock(&self.windows).insert(window.window, window.pane);
-        lock(&self.panes).entry(window.pane).or_default();
+        let held = {
+            let mut panes = lock(&self.panes);
+            let shared = panes.entry(window.pane).or_default();
+            if pin {
+                lock(&shared.state).pins += 1;
+            }
+            pin.then(|| PanePin(Arc::clone(shared)))
+        };
         self.send(TmuxCommand::Pause { pane: window.pane });
+        held
     }
 
     /// What to do once no pane is shown. With no window left in tmux there
@@ -1148,7 +1239,7 @@ impl Reader {
                 pane: info.pane,
                 name: info.name,
             };
-            control.add(&window);
+            control.add(&window, false);
             let _ = self.topology.send(TopologyEvent::Window(window));
         }
     }

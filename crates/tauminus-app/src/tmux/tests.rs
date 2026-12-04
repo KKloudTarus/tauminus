@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tauminus_domain::SshTarget;
@@ -781,6 +782,304 @@ async fn a_window_closed_between_the_list_and_the_selection_is_gone() {
         )
         .await;
     assert!(matches!(shown, Err(TmuxError::WindowGone)), "{shown:?}");
+}
+
+/// A session of 400 windows whose extras are full, with window 300 the oldest
+/// of them, so the next page that offers a new window drops it if it can.
+async fn full_with_the_oldest_extra(world: &World) -> Opened {
+    world
+        .tmux
+        .state()
+        .screens
+        .insert(300, vec!["the screen".to_owned()]);
+    let opened = world.open().await.unwrap();
+    world
+        .tmuxes
+        .windows_page(opened.control, "w300", 0, 5)
+        .await
+        .unwrap();
+    // 127 others after it: the table is at its bound.
+    let mut seen = 1;
+    let mut offset = 256;
+    while seen < EXTRA_TRACKED {
+        let page = world
+            .tmuxes
+            .windows_page(opened.control, "", offset, 50)
+            .await
+            .unwrap();
+        offset += 50;
+        seen = lock(&lock(&world.tmuxes.controls)[&opened.control].extras).len();
+        assert_ne!(page.items.len(), 0);
+    }
+    opened
+}
+
+/// Reads pages that offer windows other than 300, enough to drop every extra
+/// that may be dropped.
+async fn page_load(world: &World, control: ControlId) {
+    for offset in [256, 306, 356, 0] {
+        let _ = world.tmuxes.windows_page(control, "", offset, 50).await;
+    }
+    for query in ["w3", "w2", "w39"] {
+        let _ = world.tmuxes.windows_page(control, query, 0, 100).await;
+    }
+}
+
+async fn sees_screen_and_output(world: &World, sink: &Sink, token: &str) {
+    until("the redraw", || sink.text().contains("the screen")).await;
+    world
+        .tmux
+        .emit(format!("%output %300 {token}\n").as_bytes())
+        .await;
+    until("later output", || sink.text().contains(token)).await;
+}
+
+fn install_hook(
+    world: &World,
+    hook: impl Fn(HandoffStep) -> BoxFuture<'static, ()> + Send + Sync + 'static,
+) {
+    *lock(&world.tmuxes.handoff_hook) = Some(Arc::new(hook));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_read_at_any_point_of_an_attach_never_leaves_the_new_pane_blank() {
+    for step in [
+        HandoffStep::BeforeLookup,
+        HandoffStep::Pinned,
+        HandoffStep::Capturing,
+        HandoffStep::Attached,
+    ] {
+        let lines = many_windows(400);
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let world = Arc::new(world("3.4", &refs));
+        let opened = full_with_the_oldest_extra(&world).await;
+        let target = world
+            .tmuxes
+            .windows_page(opened.control, "w300", 0, 5)
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|w| w.window == WindowId(300))
+            .unwrap();
+        // Make it the oldest again: the page just read made it the newest.
+        page_load(&world, opened.control).await;
+        let again = world
+            .tmuxes
+            .resolve_window(opened.control, WindowId(300))
+            .await
+            .unwrap();
+        assert_eq!(again.pane, target.pane);
+        // The page load arrives at `step`, as the attach reaches it.
+        let (control, runner) = (opened.control, Arc::clone(&world));
+        install_hook(&world, move |at| {
+            let (runner, fire) = (Arc::clone(&runner), at == step);
+            Box::pin(async move {
+                if fire {
+                    page_load(&runner, control).await;
+                }
+            })
+        });
+        let sink = Sink::default();
+        let session = world
+            .tmuxes
+            .attach_pane(
+                opened.control,
+                target.pane,
+                TerminalSize::default(),
+                sink.clone(),
+            )
+            .await;
+        assert!(session.is_ok(), "{step:?}: {session:?}");
+        sees_screen_and_output(&world, &sink, &format!("after-{step:?}")).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Order {
+    Resolve,
+    EvictByPage,
+    /// The attach goes on to its next point; the first one starts it.
+    AttachStep,
+    Output,
+}
+
+const ORDERS: [Order; 4] = [
+    Order::Resolve,
+    Order::EvictByPage,
+    Order::AttachStep,
+    Order::Output,
+];
+
+/// One ordering of the page loads, the lookup and the output with the attach,
+/// whose four points and end are moves of their own. The rule: once the attach
+/// has gone through, its sink gets the redraw and what the pane prints next.
+async fn run_order(moves: &[Order]) {
+    let lines = many_windows(400);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = Arc::new(world("3.4", &refs));
+    let opened = full_with_the_oldest_extra(&world).await;
+    let control = opened.control;
+    let pane = PaneId(300);
+    let reached = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    {
+        let (reached, gate) = (Arc::clone(&reached), Arc::clone(&gate));
+        install_hook(&world, move |_| {
+            let (reached, gate) = (Arc::clone(&reached), Arc::clone(&gate));
+            Box::pin(async move {
+                reached.fetch_add(1, Ordering::SeqCst);
+                gate.acquire().await.unwrap().forget();
+            })
+        });
+    }
+    let sink = Sink::default();
+    let mut attach: Option<tokio::task::JoinHandle<Result<SessionId, TmuxError>>> = None;
+    let mut expected = 0;
+    let label = format!("{moves:?}");
+    for mv in moves {
+        match mv {
+            Order::Resolve => {
+                let _ = world.tmuxes.resolve_window(control, WindowId(300)).await;
+            }
+            Order::EvictByPage => page_load(&world, control).await,
+            Order::Output => {
+                world.tmux.emit(b"%output %300 noise\n").await;
+            }
+            Order::AttachStep => match &attach {
+                None => {
+                    let (runner, sink) = (Arc::clone(&world), sink.clone());
+                    attach = Some(tokio::spawn(async move {
+                        runner
+                            .tmuxes
+                            .attach_pane(control, pane, TerminalSize::default(), sink)
+                            .await
+                    }));
+                    expected = 1;
+                    until(&format!("{label}: the first point"), || {
+                        reached.load(Ordering::SeqCst) >= expected
+                    })
+                    .await;
+                }
+                Some(task) if !task.is_finished() => {
+                    gate.add_permits(1);
+                    expected += 1;
+                    let task = attach.as_ref().unwrap();
+                    for _ in 0..400 {
+                        if reached.load(Ordering::SeqCst) >= expected || task.is_finished() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                }
+                Some(_) => {}
+            },
+        }
+    }
+    // The rest of the attach goes through.
+    gate.add_permits(16);
+    let result = if let Some(task) = attach {
+        Some(task.await.unwrap())
+    } else {
+        let _ = world
+            .tmuxes
+            .attach_pane(control, pane, TerminalSize::default(), sink.clone())
+            .await
+            .map(|_| ());
+        // Without a task the hook is not used here: it never blocks.
+        None
+    };
+    let attached = result.as_ref().is_none_or(Result::is_ok);
+    assert!(attached, "{label}: {result:?}");
+    sees_screen_and_output(&world, &sink, "final-token").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_ordering_of_a_page_load_the_lookup_the_attach_and_output_keeps_the_sink_fed() {
+    let mut frontier: Vec<Vec<Order>> = vec![vec![]];
+    let mut checked = 0;
+    for _length in 1..=5 {
+        let mut next = Vec::new();
+        for prefix in &frontier {
+            for mv in ORDERS {
+                let mut sequence = prefix.clone();
+                sequence.push(mv);
+                run_order(&sequence).await;
+                checked += 1;
+                next.push(sequence);
+            }
+        }
+        frontier = next;
+    }
+    assert_eq!(checked, 4 + 16 + 64 + 256 + 1024);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn older_results_chosen_while_pages_load_concurrently_each_draw_and_follow() {
+    let lines = many_windows(400);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = Arc::new(world("3.4", &refs));
+    for n in [257, 300, 399] {
+        world
+            .tmux
+            .state()
+            .screens
+            .insert(n, vec![format!("screen of {n}")]);
+    }
+    let opened = world.open().await.unwrap();
+    // Pages are read without pause, over every window.
+    let pager = {
+        let world = Arc::clone(&world);
+        tokio::spawn(async move {
+            loop {
+                for offset in (0..400).step_by(50) {
+                    if world
+                        .tmuxes
+                        .windows_page(opened.control, "", offset, 50)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        })
+    };
+    for round in 0..30 {
+        for n in [257_u32, 300, 399, 257] {
+            let sink = Sink::default();
+            let shown = world
+                .tmuxes
+                .resolve_window(opened.control, WindowId(n))
+                .await
+                .unwrap();
+            let session = world
+                .tmuxes
+                .attach_pane(
+                    opened.control,
+                    shown.pane,
+                    TerminalSize::default(),
+                    sink.clone(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("round {round} window {n}: {e:?}"));
+            until(&format!("window {n} drawn in round {round}"), || {
+                sink.text().contains(&format!("screen of {n}"))
+            })
+            .await;
+            let token = format!("later-{round}-{n}");
+            world
+                .tmux
+                .emit(format!("%output %{n} {token}\n").as_bytes())
+                .await;
+            until("its output", || sink.text().contains(&token)).await;
+            world.sessions.close(session).unwrap();
+        }
+    }
+    pager.abort();
+    let controls = lock(&world.tmuxes.controls);
+    let control = &controls[&opened.control];
+    assert!(lock(&control.panes).len() <= MAX_WINDOWS + EXTRA_TRACKED);
 }
 
 #[tokio::test]
