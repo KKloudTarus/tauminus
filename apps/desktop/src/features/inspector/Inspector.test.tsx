@@ -11,6 +11,7 @@ import { AppShell } from "@/app/shell.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
+import { fakeForwards } from "@/ipc/fake-forwards.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import type { InspectorClient } from "@/ipc/inspector.ts";
@@ -62,6 +63,7 @@ async function fixture() {
     sessions: fakeSessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
+    forwards: fakeForwards((_host, rule) => rule),
     userAgent: "test",
     storage: localStorage,
     root: document.documentElement,
@@ -315,13 +317,21 @@ it("shows denied Retry closed and reconnects an offline listing only on explicit
   expect(f.client.status).not.toHaveBeenCalled();
 });
 
-function Framed({ f }: { f: Awaited<ReturnType<typeof fixture>> }) {
+function Framed({
+  f,
+  height = 600,
+  selectedProject = project,
+}: {
+  f: Awaited<ReturnType<typeof fixture>>;
+  height?: number;
+  selectedProject?: ProjectView;
+}) {
   return (
-    <div style={{ width: 800, height: 600 }}>
+    <div style={{ width: 800, height }}>
       <Frame
         sidebar={<div>Hosts</div>}
         rail={<div>Hosts</div>}
-        inspector={<Inspector {...f} project={project} visible />}
+        inspector={<Inspector {...f} project={selectedProject} visible />}
         status={{ kind: "local" }}
         sidebarLayout={{ form: "tree", width: 256 }}
         onSidebarLayoutChange={() => {}}
@@ -477,3 +487,103 @@ it("Reveal in tree keeps dotfiles hidden unless the target is hidden", async () 
   await vi.waitFor(() => expect(document.activeElement).toBe(row("src/a.txt")));
   await view.unmount();
 });
+
+it("Collapse all cancels a directory link while target resolution is pending", async () => {
+  const f = await fixture();
+  const original = vi.mocked(f.client.list).getMockImplementation()!;
+  vi.mocked(f.client.list).mockImplementation(async (p, path) => {
+    const listing = await original(p, path);
+    return path
+      ? listing
+      : {
+          ...listing,
+          entries: [...listing.entries, { ...listed("alias", "file"), kind: "link" as const }],
+        };
+  });
+  let resolve!: (target: { path: string; directory: boolean }) => void;
+  f.client.linkTarget = vi.fn<InspectorClient["linkTarget"]>(
+    () =>
+      new Promise<{ path: string; directory: boolean }>((r) => {
+        resolve = r;
+      }),
+  );
+  const view = await render(
+    <div style={{ width: 340, height: 400 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("alias")).not.toBeNull());
+  await userEvent.click(row("alias"));
+  await vi.waitFor(() => expect(f.client.linkTarget).toHaveBeenCalledOnce());
+  await view.getByRole("button", { name: "Collapse all" }).click();
+  resolve({ path: "src", directory: true });
+  await new Promise((r) => setTimeout(r, 30));
+  expect(row("src").getAttribute("aria-expanded")).toBe("false");
+  expect(vi.mocked(f.client.list).mock.calls.map(([, path]) => path)).not.toContain("src");
+  expect(vi.mocked(f.client.saveBranches).mock.calls.every(([, paths]) => paths.length === 0)).toBe(
+    true,
+  );
+  await view.unmount();
+});
+
+it("scrolls Changes and Ports to their last rows in a short Inspector sheet", async () => {
+  const f = await fixture();
+  vi.mocked(f.client.status).mockResolvedValue({
+    branch: "main",
+    skipped: 0,
+    changes: Array.from({ length: 40 }, (_, i) => ({ path: `change-${i}.txt`, status: " M" })),
+  });
+  const forwards = f.shell.forwards!;
+  const snapshot = forwards.getSnapshot();
+  vi.spyOn(forwards, "getSnapshot").mockReturnValue({
+    ...snapshot,
+    running: new Map(
+      Array.from({ length: 40 }, (_, i) => [
+        String(i),
+        {
+          host: "saved",
+          rule: String(i),
+          port: 41000 + i,
+          starting: false,
+          open: 0,
+          total: 0,
+          resets: 0,
+          ended: null,
+          phase: "active" as const,
+          failure: null,
+          service: { state: "notChecked" as const, at: null, cause: null },
+          running: null,
+          exposed: false,
+          applying: false,
+        },
+      ]),
+    ),
+  });
+  const view = await render(
+    <Framed f={f} height={360} selectedProject={{ ...project, host: "saved" }} />,
+  );
+  await view.getByRole("button", { name: "Show Inspector" }).click();
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await view.getByRole("tab", { name: "Changes", exact: true }).click();
+
+  expect(scrollToLast().querySelector("li:last-child")?.textContent).toContain("change-39.txt");
+  await view.getByRole("button", { name: "M change-39.txt", exact: true }).click();
+  await expect.element(view.getByRole("button", { name: "Close preview" })).toBeVisible();
+  await view.getByRole("button", { name: "Close preview" }).click();
+  await view.getByRole("tab", { name: "Ports", exact: true }).click();
+  expect(scrollToLast().querySelector("li:last-child")?.textContent).toContain("41039");
+  await view.unmount();
+});
+
+function scrollToLast() {
+  const body = document.querySelector<HTMLElement>(".inspector-scroll")!;
+  expect(getComputedStyle(body).overflowY).toBe("auto");
+  expect(body.scrollHeight).toBeGreaterThan(body.clientHeight);
+  body.scrollTop = body.scrollHeight;
+  const last = body.querySelector("li:last-child")!.getBoundingClientRect();
+  const bounds = body.getBoundingClientRect();
+  expect(last.top).toBeGreaterThanOrEqual(bounds.top);
+  expect(last.bottom).toBeLessThanOrEqual(bounds.bottom + 1);
+  return body;
+}

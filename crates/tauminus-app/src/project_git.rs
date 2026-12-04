@@ -424,9 +424,6 @@ impl ProjectGit {
                 records.insert(path.clone(), conflict_status(entry.conflict));
                 continue;
             }
-            if entry.mode == "160000" {
-                continue;
-            }
             let staged = match head.get(path) {
                 None => 'A',
                 Some(old) if old.mode != entry.mode || old.oid != entry.oid => 'M',

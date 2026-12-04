@@ -187,3 +187,10 @@ output.inspector-note {
   min-height: 0;
   overflow: hidden;
 }
+
+.inspector-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}

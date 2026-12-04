@@ -34,6 +34,8 @@ export class ProjectTree {
   #writes: Promise<void> = Promise.resolve();
   #revision = 0;
   #intent = 0;
+  #collapseSequence = 0;
+  readonly #closed = new Map<string, number>();
   readonly #desired = new Map<string, boolean>();
   #refresh: Promise<void> | undefined;
   #disposed = false;
@@ -76,6 +78,8 @@ export class ProjectTree {
   }
   deactivate(): void {
     this.#active = false;
+    this.#intent++;
+    this.#desired.clear();
     this.#activation++;
     this.#revision++;
   }
@@ -99,7 +103,22 @@ export class ProjectTree {
     if (!current()) return;
     if (!this.#branchesApplied) {
       this.#branchesApplied = true;
-      if (intent === this.#intent) this.#set({ open: new Set(paths) });
+      if (intent === this.#intent) {
+        // Old saves may contain children of closed parents. Discard those orphaned bits.
+        const saved = new Set(paths);
+        const open = new Set(
+          paths.filter((path) => {
+            let parent = path;
+            while (parent.includes("/")) {
+              parent = parent.slice(0, parent.lastIndexOf("/"));
+              if (!saved.has(parent)) return false;
+            }
+            return !!path;
+          }),
+        );
+        this.#set({ open });
+        if (open.size !== saved.size) this.#save();
+      }
     }
     if (!current()) return;
     await this.list("", this.project.host !== null, activation);
@@ -115,6 +134,7 @@ export class ProjectTree {
       const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
       if (
         path &&
+        this.#state.open.has(path) &&
         (!parent || this.#state.open.has(parent)) &&
         this.#state.folders.get(parent)?.state === "ready" &&
         this.#state.folders
@@ -177,8 +197,8 @@ export class ProjectTree {
           error: error instanceof Error ? error.message : "The folder could not be listed.",
           offline,
         });
-        const open = new Set(this.#state.open);
-        if (!offline) open.delete(path);
+        // Read failures close the current view without overwriting the user's saved branches.
+        const open = offline ? new Set(this.#state.open) : this.#prune(path);
         this.#set({
           folders,
           open,
@@ -196,25 +216,31 @@ export class ProjectTree {
     return task;
   }
   async toggle(path: string): Promise<void> {
-    const intent = this.#intent;
+    const current = this.captureIntent();
     const want = !(this.#desired.get(path) ?? this.#state.open.has(path));
     this.#desired.set(path, want);
     if (!want && !this.#state.open.has(path)) return;
     if (this.#state.open.has(path)) {
-      const open = new Set(this.#state.open);
-      open.delete(path);
-      this.#set({ open });
+      this.#set({ open: this.#prune(path) });
       this.#save();
       return;
     }
     const listed = await this.list(path);
-    if (!listed) this.#desired.delete(path);
-    if (listed && intent === this.#intent && this.#desired.get(path) && !this.#disposed) {
+    if (!listed && current(path)) this.#desired.delete(path);
+    if (listed && current(path) && this.#desired.get(path)) {
       const open = new Set(this.#state.open);
       open.add(path);
       this.#set({ open });
       this.#save();
     }
+  }
+  #prune(path: string): Set<string> {
+    this.#closed.set(path, ++this.#collapseSequence);
+    const belongs = (child: string) => !path || child === path || child.startsWith(`${path}/`);
+    const open = new Set(this.#state.open);
+    for (const child of open) if (belongs(child)) open.delete(child);
+    for (const child of this.#desired.keys()) if (belongs(child)) this.#desired.delete(child);
+    return open;
   }
   collapse(): void {
     this.#branchesApplied = true;
@@ -304,12 +330,12 @@ export class ProjectTree {
       throw new Error("Enter a project-relative path.");
   }
   /** Opens every ancestor of `path`; false if cancelled by a newer intent or a listing failed. */
-  async #openParents(path: string, intent: number): Promise<boolean> {
+  async #openParents(path: string, current: (path: string) => boolean): Promise<boolean> {
     let parent = "";
     for (const part of path.split("/").slice(0, -1)) {
-      await this.list(parent);
+      if (!(await this.list(parent)) || !current(path)) return false;
       parent = parent ? `${parent}/${part}` : part;
-      if (!(await this.list(parent)) || intent !== this.#intent || this.#disposed) return false;
+      if (!(await this.list(parent)) || !current(path)) return false;
       const open = new Set(this.#state.open);
       open.add(parent);
       this.#set({ open });
@@ -319,15 +345,30 @@ export class ProjectTree {
   }
   async reveal(path: string): Promise<boolean> {
     this.#checkRelative(path);
-    return this.#openParents(path, this.#intent);
+    return this.#openParents(path, this.captureIntent());
   }
-  /** Opens a directory and its ancestors; never closes one, and yields to Collapse all/refresh. */
-  async openDirectory(path: string): Promise<boolean> {
-    this.#checkRelative(path);
+  /** Capture before asynchronous target resolution, so later cancellation stays effective. */
+  captureIntent(): (path?: string) => boolean {
     const intent = this.#intent;
-    if (!(await this.#openParents(path, intent))) return false;
+    const sequence = this.#collapseSequence;
+    return (path) => {
+      if (intent !== this.#intent || this.#disposed || !this.#active) return false;
+      if (path === undefined) return true;
+      let ancestor = path;
+      while (true) {
+        if ((this.#closed.get(ancestor) ?? 0) > sequence) return false;
+        if (!ancestor) return true;
+        ancestor = ancestor.slice(0, Math.max(0, ancestor.lastIndexOf("/")));
+      }
+    };
+  }
+  /** Opens a directory and its ancestors; yields to cancellation of that target. */
+  async openDirectory(path: string, current = this.captureIntent()): Promise<boolean> {
+    this.#checkRelative(path);
+    if (!current(path)) return false;
+    if (!(await this.#openParents(path, current))) return false;
     const listed = await this.list(path);
-    if (!listed || intent !== this.#intent || this.#disposed) return false;
+    if (!listed || !current(path)) return false;
     if (!this.#state.open.has(path)) {
       const open = new Set(this.#state.open);
       open.add(path);

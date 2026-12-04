@@ -687,3 +687,165 @@ describe("Inspector filter index scale", () => {
     expect(filterLimited(mixedIndex, "needle.txt", false)).toBe(false);
   });
 });
+
+describe("Inspector latest review regressions", () => {
+  it("prunes collapsed descendants before restart so a nested folder opens on its first click", async () => {
+    const { client, saved } = nested();
+    const tree = new ProjectTree(project, client);
+    await tree.load();
+    await tree.toggle("deep");
+    await tree.toggle("deep/inner");
+    await tree.toggle("deep");
+    expect([...tree.getSnapshot().open]).toEqual([]);
+    await vi.waitFor(() => expect(saved.get("p")).toEqual([]));
+    const restarted = new ProjectTree(project, client);
+    await restarted.load();
+    await restarted.toggle("deep");
+    await restarted.toggle("deep/inner");
+    expect(restarted.getSnapshot().folders.get("deep/inner")?.state).toBe("ready");
+    expect(restarted.getSnapshot().open.has("deep/inner")).toBe(true);
+  });
+  it("discards orphaned descendant bits from older saves", async () => {
+    const { client, saved } = nested();
+    saved.set("p", ["deep/inner"]);
+    const tree = new ProjectTree(project, client);
+    await tree.load();
+    expect([...tree.getSnapshot().open]).toEqual([]);
+    await tree.toggle("deep");
+    await tree.toggle("deep/inner");
+    expect(tree.getSnapshot().open.has("deep/inner")).toBe(true);
+    expect(tree.getSnapshot().folders.get("deep/inner")?.state).toBe("ready");
+  });
+  it("unfiltered traversal visits visible entries only after indexing a mostly hidden listing", () => {
+    let entryVisits = 0;
+    const entries = Array.from({ length: 5000 }, (_, i) => {
+      const raw = i === 4999 ? "visible.txt" : `.hidden-${i}`;
+      return {
+        ...entry(raw),
+        get rawName() {
+          entryVisits++;
+          return raw;
+        },
+      };
+    });
+    const folders = new Map([
+      ["", { entries: [entry("src", "dir")], state: "ready" as const }],
+      ["src", { entries, state: "ready" as const }],
+    ]);
+    const index = createTreeIndex(folders, []);
+    entryVisits = 0;
+    expect(flatten(folders, new Set(["src"]), false, "", index).map((r) => r.path)).toEqual([
+      "src",
+      "src/visible.txt",
+    ]);
+    expect(entryVisits).toBeLessThan(5);
+    expect(flatten(folders, new Set(["src"]), true, "", index)).toHaveLength(5001);
+  });
+});
+
+it("collapsing an ancestor cancels a pending directory target before it can create an orphan", async () => {
+  const { client, rows, saved } = nested();
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.toggle("deep");
+  const pending = deferred<FsListingView>();
+  vi.mocked(client.list).mockImplementationOnce(() => pending.promise);
+  const opening = tree.openDirectory("deep/inner");
+  await vi.waitFor(() => expect(client.list).toHaveBeenCalledWith("p", "deep/inner"));
+  await tree.toggle("deep");
+  pending.resolve({ path: "deep/inner", entries: rows.get("deep/inner") ?? [] });
+  expect(await opening).toBe(false);
+  expect([...tree.getSnapshot().open]).toEqual([]);
+  await vi.waitFor(() => expect(saved.get("p")).toEqual([]));
+});
+
+it("a failed parent relist closes current descendants but preserves saved branches for retry", async () => {
+  const { client, saved } = nested();
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.openDirectory("deep/inner");
+  await vi.waitFor(() => expect(saved.get("p")).toEqual(["deep", "deep/inner"]));
+  vi.mocked(client.list).mockRejectedValueOnce(new Error("Denied"));
+  await tree.list("deep", true);
+  expect([...tree.getSnapshot().open]).toEqual([]);
+  expect(saved.get("p")).toEqual(["deep", "deep/inner"]);
+  await tree.toggle("deep");
+  await tree.toggle("deep/inner");
+  expect(tree.getSnapshot().open.has("deep/inner")).toBe(true);
+});
+
+it("an intent captured before a hide stays cancelled after reopening", async () => {
+  const { client } = fixture();
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  const current = tree.captureIntent();
+  tree.deactivate();
+  await tree.load();
+  expect(current()).toBe(false);
+  expect(await tree.openDirectory("src", current)).toBe(false);
+  expect(tree.getSnapshot().open.size).toBe(0);
+});
+
+it("collapsing one branch preserves unrelated restoration and pending expansions", async () => {
+  const { client, saved, rows } = fixture();
+  rows.set(
+    "",
+    ["a", "b", "c"].map((name) => entry(name, "dir")),
+  );
+  for (const name of ["a", "b", "c"]) rows.set(name, [entry("leaf")]);
+  saved.set("p", ["a", "b", "c"]);
+  const pending = deferred<FsListingView>();
+  vi.mocked(client.list).mockImplementation(async (_p, path) =>
+    path === "b" ? pending.promise : { path, entries: rows.get(path) ?? [] },
+  );
+  const tree = new ProjectTree(project, client);
+  const loading = tree.load();
+  await vi.waitFor(() => expect(client.list).toHaveBeenCalledWith("p", "b"));
+  await tree.toggle("a");
+  pending.resolve({ path: "b", entries: rows.get("b")! });
+  await loading;
+  expect([...tree.getSnapshot().open].toSorted()).toEqual(["b", "c"]);
+  expect(tree.getSnapshot().folders.get("c")?.state).toBe("ready");
+  await tree.toggle("c");
+  expect(tree.getSnapshot().open.has("c")).toBe(false);
+  const token = tree.captureIntent();
+  await tree.toggle("b");
+  expect(token("c")).toBe(true);
+  expect(token("b/leaf")).toBe(false);
+});
+
+it("collapsing a folder does not cancel another folder's pending user expansion", async () => {
+  const { client, rows } = fixture();
+  rows.set("", [entry("a", "dir"), entry("b", "dir")]);
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.toggle("a");
+  const pending = deferred<FsListingView>();
+  vi.mocked(client.list).mockReturnValueOnce(pending.promise);
+  const opening = tree.toggle("b");
+  await tree.toggle("a");
+  pending.resolve({ path: "b", entries: [entry("leaf")] });
+  await opening;
+  expect([...tree.getSnapshot().open]).toEqual(["b"]);
+});
+
+it("a cancelled old toggle cannot clear the first new expansion after hide and reopen", async () => {
+  const { client } = fixture();
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  const old = deferred<FsListingView>();
+  vi.mocked(client.list).mockReturnValueOnce(old.promise);
+  const first = tree.toggle("src");
+  tree.deactivate();
+  await tree.load();
+  const next = tree.toggle("src");
+  old.resolve({ path: "src", entries: [entry("obsolete")] });
+  await Promise.all([first, next]);
+  expect(tree.getSnapshot().open.has("src")).toBe(true);
+  expect(
+    tree
+      .getSnapshot()
+      .folders.get("src")
+      ?.entries.map((e) => e.rawName),
+  ).toEqual(["a", "b", "c"]);
+});

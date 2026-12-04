@@ -561,6 +561,53 @@ mod tests {
         assert_eq!(of("loose.txt"), Some("??"));
     }
 
+    #[tokio::test]
+    async fn staged_gitlink_pointer_is_reported_without_inspecting_the_submodule() {
+        let repo = Repo::new().await;
+        repo.git(&["commit", "--quiet", "--allow-empty", "-m", "first"])
+            .await;
+        let output = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo.0)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let first = String::from_utf8(output.stdout).unwrap();
+        repo.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},module", first.trim()),
+        ])
+        .await;
+        repo.git(&["commit", "--quiet", "-m", "record submodule"])
+            .await;
+        let output = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo.0)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let second = String::from_utf8(output.stdout).unwrap();
+        repo.git(&[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{},module", second.trim()),
+        ])
+        .await;
+        // A directory that cannot be a file snapshot must never be traversed or hashed.
+        std::fs::create_dir(repo.0.join("module")).unwrap();
+        let status = Repo::reader().status(&repo.scope("")).await.unwrap();
+        assert_eq!(status.changes.len(), 1);
+        assert_eq!(status.changes[0].path, "module");
+        assert_eq!(status.changes[0].status, "M ");
+        assert_eq!(status.skipped, 1);
+    }
+
     struct SlowFs(Arc<dyn tauminus_app::ports::ProjectFs>, std::time::Duration);
     impl tauminus_app::ports::HostFs for SlowFs {
         fn open<'a>(

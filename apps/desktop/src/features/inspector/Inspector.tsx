@@ -217,9 +217,11 @@ function TreePane({
       return;
     }
     if (row.entry.kind === "link") {
+      const current = tree.captureIntent();
       void tree.client
         .linkTarget(tree.project.id, row.path)
         .then(async (target) => {
+          if (!current(target.path)) return;
           if (target.directory) {
             if (!target.path) {
               setQuery("");
@@ -227,7 +229,7 @@ function TreePane({
               shell.toast("Link opens the project root.");
               return;
             }
-            if (await tree.openDirectory(target.path)) showRevealed(target.path);
+            if (await tree.openDirectory(target.path, current)) showRevealed(target.path);
           } else setPreview({ path: row.path, diff: false });
         })
         .catch((error: unknown) =>
@@ -445,7 +447,7 @@ function TreePane({
         {tab === "ports" ? (
           <Ports shell={shell} host={tree.project.host} />
         ) : tab === "changes" ? (
-          <div className="inspector-note">
+          <div className="inspector-note inspector-scroll">
             <Button size="sm" busy={state.git === "loading"} onClick={() => void tree.git()}>
               Refresh Git status
             </Button>
@@ -767,7 +769,7 @@ function PortRows({
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const rows = [...state.running.values()].filter((r) => r.host === host);
   return (
-    <div className="inspector-note">
+    <div className="inspector-note inspector-scroll">
       <p>Managed port forwards for this host. No port scan runs here.</p>
       {host === null ? (
         <p>Port forwarding needs a saved SSH host.</p>

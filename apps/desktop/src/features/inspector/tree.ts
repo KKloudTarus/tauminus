@@ -41,6 +41,7 @@ interface Candidate {
 /** Index of one listing; immutable because it is keyed by that listing's `entries` array. */
 interface FolderIndex {
   readonly names: readonly Candidate[];
+  readonly visibleEntries: readonly FsEntryView[];
   /** Postings of entries whose raw name does not start with a dot. */
   readonly grams: ReadonlyMap<string, readonly number[]>;
   /** Postings of dot-prefixed entries; only consulted when hidden files are shown. */
@@ -91,6 +92,7 @@ function indexFolder(entries: readonly FsEntryView[]): FolderIndex {
   let index = folderIndices.get(entries);
   if (index) return index;
   const names: Candidate[] = [];
+  const visibleEntries: FsEntryView[] = [];
   const grams = new Map<string, number[]>();
   const hiddenGrams = new Map<string, number[]>();
   const dirs = new Map<string, number>();
@@ -98,11 +100,12 @@ function indexFolder(entries: readonly FsEntryView[]): FolderIndex {
     const raw = entry.rawName;
     const name = entry.name.toLowerCase();
     const hidden = raw.startsWith(".");
+    if (!hidden) visibleEntries.push(entry);
     names.push({ name, entry, ordinal, hidden });
     if (entry.kind === "dir") dirs.set(raw, ordinal);
     addGrams(hidden ? hiddenGrams : grams, name, ordinal);
   }
-  index = { names, grams, hiddenGrams, dirs };
+  index = { names, visibleEntries, grams, hiddenGrams, dirs };
   folderIndices.set(entries, index);
   return index;
 }
@@ -324,9 +327,10 @@ export function flatten(
   const visit = (parent: string, depth: number) => {
     const entries = q
       ? (matchedChildren?.get(parent) ?? []).map((candidate) => candidate.entry)
-      : (folders.get(parent)?.entries ?? []);
+      : hidden
+        ? (folders.get(parent)?.entries ?? [])
+        : (index.folders.get(parent)?.index.visibleEntries ?? []);
     for (const entry of entries) {
-      if (!hidden && entry.rawName.startsWith(".")) continue;
       const path = join(parent, entry.rawName);
       const ready = folders.get(path)?.state === "ready";
       const expanded =
