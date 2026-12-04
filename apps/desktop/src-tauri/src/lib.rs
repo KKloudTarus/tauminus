@@ -145,6 +145,11 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         projects::project_check_path,
         projects::project_connect,
         agents::agent_capabilities,
+        agents::agent_start,
+        agents::agent_list,
+        agents::agent_cancel,
+        agents::agent_resume,
+        agents::agent_seen,
         workspaces::workspace_load,
         workspaces::workspace_save,
         workspaces::workspace_import_legacy,
@@ -658,6 +663,18 @@ fn manage_host_discovery<R: tauri::Runtime>(
     });
 }
 
+/// The agent sessions of every host. Agents start once runtime sessions
+/// attach by key (`M4-04`); until then a start says why it cannot.
+fn manage_agents<R: tauri::Runtime>(app: &tauri::App<R>, sessions: &Arc<SessionManager>) {
+    app.manage(agents::AgentsState::new(Arc::new(
+        tauminus_app::agents::AgentSessions::new(
+            Arc::new(agents::NoAgentRuntime),
+            Arc::clone(sessions),
+            agents::now,
+        ),
+    )));
+}
+
 fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<SessionManager>) {
     let settings_book = match &*app.state::<settings::Settings>() {
         settings::Settings::Ready(book) => Some(Arc::clone(book)),
@@ -726,7 +743,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(forwards);
     manage_terminals(app, connector, &sessions);
     let recording_sessions = Arc::clone(&sessions);
-    let fill_sessions = Arc::clone(&sessions);
+    manage_agents(app, &sessions);
     app.manage(Arc::clone(&sessions));
 
     manage_hosts(app, &config_dir);
@@ -757,7 +774,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     // Without the review list no saved host's password is typed.
     let fill = match (&*app.state::<hosts::Hosts>(), &trust) {
         (hosts::Hosts::Ready(book), Ok(trust)) => Some(Arc::new(
-            tauminus_app::Fill::new(fill_sessions, Arc::clone(book), Arc::clone(&vault))
+            tauminus_app::Fill::new(Arc::clone(&sessions), Arc::clone(book), Arc::clone(&vault))
                 .with_trust(Arc::clone(trust), fill_snippets),
         )),
         _ => None,
@@ -1048,6 +1065,7 @@ pub fn run() -> anyhow::Result<()> {
                 webview
                     .state::<Arc<host_links::SavedLinks>>()
                     .clear_streams();
+                webview.state::<agents::AgentsState>().clear_streams();
                 host_opens::page_reloaded(webview);
             }
         })

@@ -157,6 +157,7 @@ impl World {
                 .unwrap(),
             }),
             transfers: false,
+            agent: false,
         }
     }
 }
@@ -241,6 +242,27 @@ async fn a_prompt_that_names_another_user_or_machine_gets_nothing() {
             Err(FillError::NoPrompt)
         ));
     }
+    settle().await;
+    assert!(typed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_pane_is_offered_nothing_even_at_its_host_s_own_prompt() {
+    let world = world(Some("s3cret")).await;
+    let meta = SessionMeta {
+        agent: true,
+        ..world.saved(SessionKind::Ssh)
+    };
+    let (id, events, typed) = session(&world.sessions, meta);
+    let seen = show(&world, id, &events, "[sudo] password for deploy: ").await;
+    assert!(matches!(
+        world.fill.offer(id).await,
+        Err(FillError::AgentPane)
+    ));
+    assert!(matches!(
+        world.fill.type_password(id, seen).await,
+        Err(FillError::AgentPane)
+    ));
     settle().await;
     assert!(typed.lock().unwrap().is_empty());
 }

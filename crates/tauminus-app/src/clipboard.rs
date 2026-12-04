@@ -293,6 +293,7 @@ mod tests {
                 .unwrap(),
             }),
             transfers: false,
+            agent: false,
         };
         let id = sessions.attach(
             sessions.reserve().unwrap(),

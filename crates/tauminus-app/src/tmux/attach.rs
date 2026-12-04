@@ -524,6 +524,7 @@ impl TmuxSessions {
                 kind: SessionKind::Ssh,
                 host: Some(login.saved()),
                 transfers: false,
+                agent: false,
             },
         );
         Ok(attached(AttachedHow::Pty(session)))

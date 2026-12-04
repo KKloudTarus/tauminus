@@ -2088,3 +2088,61 @@ pub enum JournalItem {
         position: tauminus_domain::agent_journal::Position,
     },
 }
+
+/// Why the runtime could not start or reach an agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AgentRuntimeError {
+    /// No runtime can start agent sessions in this build or on this host.
+    #[error("agent sessions cannot be started here: {0}")]
+    Unavailable(String),
+    /// The runtime holds no session with this key any more.
+    #[error("the runtime holds no such session")]
+    NotFound,
+    #[error("the agent session could not be started: {0}")]
+    Failed(String),
+}
+
+/// What to start: one agent CLI in a new runtime session (spec 9.1-R1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentStart {
+    pub host: HostRef,
+    pub cli: tauminus_domain::agent_launch::AgentCli,
+    /// The user's arguments, as words. The adapter plans the launch and
+    /// refuses arguments that turn approvals off (27-R7).
+    pub args: Vec<String>,
+    /// The folder the agent starts in, in the host's spelling.
+    pub folder: Option<String>,
+    /// The executable of a custom command; ignored for the others.
+    pub executable: Option<String>,
+    /// The conversation to resume (1-R15), `None` for a new one.
+    pub resume: Option<tauminus_domain::AgentRef>,
+}
+
+/// A started agent session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentStarted {
+    /// The new runtime session: the record's identity.
+    pub key: tauminus_domain::SessionKey,
+    /// The launch's key, as `TAUMINUS_AGENT`: the journal names the launch
+    /// by it.
+    pub agent: tauminus_domain::agent_launch::LaunchToken,
+}
+
+/// Starts agent CLIs in runtime sessions and reaches them by key (ADR 0044).
+/// The adapter plans the launch (`tauminus-agents`), opens the session's
+/// connection with agent forwarding off ([`crate::SshSessions::open_agent`])
+/// and puts no vault secret in the environment (27-R8).
+pub trait AgentRuntime: Send + Sync + 'static {
+    fn start<'a>(
+        &'a self,
+        start: &'a AgentStart,
+    ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>>;
+
+    /// Sends the agent CLI's own cancel key to the session: the user asked
+    /// to stop the turn. Not a send the gate checks: the user gave it for
+    /// this session.
+    fn cancel<'a>(
+        &'a self,
+        key: &'a tauminus_domain::SessionKey,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
+}

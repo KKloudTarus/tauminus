@@ -1,15 +1,28 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The capability matrix of the agent CLIs over IPC (spec 9.1-R5): what
-//! the launcher and Settings show for each agent. A missing capability
-//! comes with its reason.
+//! The agent CLIs and their sessions over IPC: the capability matrix the
+//! launcher and Settings show (spec 9.1-R5), and the Agents list of every
+//! host with start, cancel, resume and seen (9.1, 9.2, ADR 0037, ADR 0038).
+
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_agents::{Capabilities, Support, matrix};
-use tauminus_domain::OsFamily;
-use tauminus_domain::agent_status::Source;
+use tauminus_app::agents::{
+    AgentChange, AgentError, AgentRow, AgentSessions, ListEvent, StartRequest,
+};
+use tauminus_app::ports::{AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, BoxFuture};
+use tauminus_domain::agent_launch::AgentCli;
+use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
+use tauminus_domain::{
+    HostId, HostRef, OsFamily, ProjectId, RuntimeId, RuntimeInstance, SessionKey,
+};
+use tauri::State;
+use tauri::ipc::Channel;
+
+use crate::ipc::{CommandError, ErrorCode};
 
 #[cfg(test)]
 mod tests;
@@ -131,4 +144,382 @@ pub(crate) fn agent_capabilities(family: Option<HostFamilyView>) -> Vec<AgentCap
         .into_iter()
         .map(Into::into)
         .collect()
+}
+
+/// The agent sessions of every host, and the subscriptions to their list.
+pub(crate) struct AgentsState {
+    pub(crate) sessions: Arc<AgentSessions>,
+    streams: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
+}
+
+/// List subscriptions at once: one per window is the norm.
+const MAX_LIST_STREAMS: usize = 16;
+
+impl AgentsState {
+    pub(crate) fn new(sessions: Arc<AgentSessions>) -> Self {
+        Self {
+            sessions,
+            streams: Mutex::default(),
+        }
+    }
+
+    /// Ends every list subscription, as when the view reloads.
+    pub(crate) fn clear_streams(&self) {
+        for task in self
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+        {
+            task.abort();
+        }
+    }
+}
+
+/// The runtime until sessions attach by key (`M4-04`): it starts nothing,
+/// and says so.
+pub(crate) struct NoAgentRuntime;
+
+impl AgentRuntime for NoAgentRuntime {
+    fn start<'a>(
+        &'a self,
+        _start: &'a AgentStart,
+    ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>> {
+        Box::pin(async { Err(unavailable()) })
+    }
+
+    fn cancel<'a>(&'a self, _key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        Box::pin(async { Err(unavailable()) })
+    }
+}
+
+fn unavailable() -> AgentRuntimeError {
+    AgentRuntimeError::Unavailable("runtime sessions do not attach by key in this build yet".into())
+}
+
+impl From<AgentError> for CommandError {
+    fn from(error: AgentError) -> Self {
+        let code = match &error {
+            AgentError::Cap => ErrorCode::LimitReached,
+            AgentError::NotFound | AgentError::Runtime(AgentRuntimeError::NotFound) => {
+                ErrorCode::NotFound
+            }
+            AgentError::Duplicate => ErrorCode::Internal,
+            AgentError::NoConversation => ErrorCode::NotAllowed,
+            AgentError::Runtime(AgentRuntimeError::Unavailable(_)) => ErrorCode::Unsupported,
+            AgentError::Runtime(AgentRuntimeError::Failed(_)) => ErrorCode::LaunchFailed,
+        };
+        Self::new(code, error.to_string())
+    }
+}
+
+/// A session key over IPC: the host, the runtime instance and the id the
+/// runtime gave the session. Opaque to the view, which compares keys whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentKeyView {
+    /// The saved host; `null` for this computer.
+    pub(crate) host_id: Option<String>,
+    pub(crate) instance: String,
+    pub(crate) runtime_id: String,
+}
+
+impl From<&SessionKey> for AgentKeyView {
+    fn from(key: &SessionKey) -> Self {
+        Self {
+            host_id: match &key.host {
+                HostRef::Local => None,
+                HostRef::Saved(id) => Some(id.as_str().to_owned()),
+            },
+            instance: key.instance.as_str().to_owned(),
+            runtime_id: key.runtime_id.as_str().to_owned(),
+        }
+    }
+}
+
+impl TryFrom<AgentKeyView> for SessionKey {
+    type Error = CommandError;
+
+    fn try_from(view: AgentKeyView) -> Result<Self, CommandError> {
+        let invalid = |what: &str| CommandError::new(ErrorCode::InvalidArgument, what.to_owned());
+        Ok(Self::new(
+            host_ref(view.host_id.as_deref())?,
+            RuntimeInstance::parse(&view.instance).map_err(|e| invalid(&e.to_string()))?,
+            RuntimeId::parse(&view.runtime_id).map_err(|e| invalid(&e.to_string()))?,
+        ))
+    }
+}
+
+fn host_ref(id: Option<&str>) -> Result<HostRef, CommandError> {
+    id.map_or(Ok(HostRef::Local), |id| {
+        HostId::parse(id)
+            .map(HostRef::Saved)
+            .map_err(|e| CommandError::new(ErrorCode::InvalidArgument, e.to_string()))
+    })
+}
+
+/// What the agent does now (spec 2.1). The same words everywhere (2.3-R9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ActivityView {
+    Starting,
+    Working,
+    NeedsInput,
+    Idle,
+    Unknown,
+}
+
+/// What Needs input waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum InputKindView {
+    Permission,
+    Question,
+    SignIn,
+}
+
+/// How the last turn ended (spec 2.2); `null` is not known, never success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TurnResultView {
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+    Unconfirmed,
+}
+
+/// The source of the latest report that changed or confirmed the status.
+/// `weak` means a bell or a notification only suggests the Needs input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum EvidenceSourceView {
+    Hook,
+    Osc7501,
+    Screen,
+    Weak,
+    Process,
+}
+
+/// One agent session of the Agents list.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentRowView {
+    pub(crate) key: AgentKeyView,
+    /// The agent CLI's id; `null` for a session found without a launch.
+    pub(crate) cli: Option<String>,
+    pub(crate) project_id: Option<String>,
+    pub(crate) activity: ActivityView,
+    pub(crate) input_kind: Option<InputKindView>,
+    pub(crate) result: Option<TurnResultView>,
+    pub(crate) source: Option<EvidenceSourceView>,
+    /// Evidence may have been missed: a lost link, a detach or a journal
+    /// gap. The status may be cached.
+    pub(crate) stale: bool,
+    /// When the status last changed, on the host's clock.
+    pub(crate) changed_ms: f64,
+    pub(crate) attached: bool,
+    /// A Completed or Failed result this device has not shown.
+    pub(crate) unseen: bool,
+    /// The agent CLI's conversation id, to resume it; never the identity.
+    pub(crate) conversation: Option<String>,
+    /// What reports status on the session's host.
+    pub(crate) tracked: String,
+}
+
+impl From<&AgentRow> for AgentRowView {
+    fn from(row: &AgentRow) -> Self {
+        let state = row.state;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Unix milliseconds fit JavaScript Date's numeric representation"
+        )]
+        let changed_ms = state.changed_at().0 as f64;
+        Self {
+            key: (&row.key).into(),
+            cli: row.cli.map(|cli| cli.id().to_owned()),
+            project_id: row.project.as_ref().map(|id| id.as_str().to_owned()),
+            activity: match state.activity() {
+                Activity::Starting => ActivityView::Starting,
+                Activity::Working => ActivityView::Working,
+                Activity::NeedsInput => ActivityView::NeedsInput,
+                Activity::Idle => ActivityView::Idle,
+                Activity::Unknown => ActivityView::Unknown,
+            },
+            input_kind: state.input_kind().map(|kind| match kind {
+                InputKind::Permission => InputKindView::Permission,
+                InputKind::Question => InputKindView::Question,
+                InputKind::SignIn => InputKindView::SignIn,
+            }),
+            result: state.result().map(|result| match result {
+                TurnResult::Completed => TurnResultView::Completed,
+                TurnResult::Failed => TurnResultView::Failed,
+                TurnResult::Cancelled => TurnResultView::Cancelled,
+                TurnResult::Interrupted => TurnResultView::Interrupted,
+                TurnResult::Unconfirmed => TurnResultView::Unconfirmed,
+            }),
+            source: state.source().map(|source| match source {
+                Source::Hook => EvidenceSourceView::Hook,
+                Source::Osc7501 => EvidenceSourceView::Osc7501,
+                Source::Screen => EvidenceSourceView::Screen,
+                Source::Weak => EvidenceSourceView::Weak,
+                Source::Process => EvidenceSourceView::Process,
+            }),
+            stale: state.is_stale(),
+            changed_ms,
+            attached: row.attached.is_some(),
+            unseen: row.unseen,
+            conversation: row.conversation.as_ref().map(|c| c.as_str().to_owned()),
+            tracked: row.tracking.describe().to_owned(),
+        }
+    }
+}
+
+/// What the list stream sends: every row first, and again after the view
+/// fell behind; then one change per update.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum AgentListEventView {
+    Rows { rows: Vec<AgentRowView> },
+    Row { row: AgentRowView },
+    Removed { key: AgentKeyView },
+}
+
+impl From<ListEvent> for AgentListEventView {
+    fn from(event: ListEvent) -> Self {
+        match event {
+            ListEvent::Rows(rows) => Self::Rows {
+                rows: rows.iter().map(Into::into).collect(),
+            },
+            ListEvent::Change(AgentChange::Row(row)) => Self::Row {
+                row: row.as_ref().into(),
+            },
+            ListEvent::Change(AgentChange::Removed(key)) => Self::Removed { key: (&key).into() },
+        }
+    }
+}
+
+/// What to start.
+#[derive(Debug, Clone, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentStartView {
+    /// The saved host; `null` for this computer.
+    pub(crate) host_id: Option<String>,
+    /// `claude-code`, `codex`, `opencode`, `gemini-cli` or `custom`.
+    pub(crate) cli: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) project_id: Option<String>,
+    pub(crate) folder: Option<String>,
+    /// The executable of a custom command.
+    pub(crate) executable: Option<String>,
+}
+
+impl TryFrom<AgentStartView> for StartRequest {
+    type Error = CommandError;
+
+    fn try_from(view: AgentStartView) -> Result<Self, CommandError> {
+        let invalid = |what: String| CommandError::new(ErrorCode::InvalidArgument, what);
+        Ok(Self {
+            host: host_ref(view.host_id.as_deref())?,
+            cli: AgentCli::from_id(&view.cli)
+                .ok_or_else(|| invalid(format!("no agent CLI is called {:?}", view.cli)))?,
+            args: view.args,
+            project: view
+                .project_id
+                .map(|id| ProjectId::parse(&id).map_err(|e| invalid(e.to_string())))
+                .transpose()?,
+            folder: view.folder,
+            executable: view.executable,
+        })
+    }
+}
+
+/// Starts an agent in a new runtime session and answers with its key. The
+/// session opens without agent forwarding and gets no password fill or
+/// vault secret (27-R8).
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn agent_start(
+    agents: State<'_, AgentsState>,
+    request: AgentStartView,
+) -> Result<AgentKeyView, CommandError> {
+    let key = agents.sessions.start(request.try_into()?).await?;
+    Ok((&key).into())
+}
+
+/// Streams the Agents list of every host: every row, then each change.
+/// A lost link marks rows stale and never removes one.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn agent_list(
+    agents: State<'_, AgentsState>,
+    on_event: Channel<AgentListEventView>,
+) -> Result<(), CommandError> {
+    let mut streams = agents
+        .streams
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    streams.retain(|task| !task.inner().is_finished());
+    if streams.len() >= MAX_LIST_STREAMS {
+        return Err(CommandError::new(
+            ErrorCode::LimitReached,
+            "Too many Agents list subscriptions",
+        ));
+    }
+    let mut list = agents.sessions.subscribe();
+    streams.push(tauri::async_runtime::spawn(async move {
+        while let Some(event) = list.next().await {
+            if on_event.send(event.into()).is_err() {
+                break;
+            }
+        }
+    }));
+    Ok(())
+}
+
+/// Sends the agent CLI's cancel key to the session: the user asked to stop
+/// the turn.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn agent_cancel(
+    agents: State<'_, AgentsState>,
+    key: AgentKeyView,
+) -> Result<(), CommandError> {
+    Ok(agents.sessions.cancel(&key.try_into()?).await?)
+}
+
+/// Starts the session's conversation again in a new session; the old row
+/// stays.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn agent_resume(
+    agents: State<'_, AgentsState>,
+    key: AgentKeyView,
+) -> Result<AgentKeyView, CommandError> {
+    let key = agents.sessions.resume(&key.try_into()?).await?;
+    Ok((&key).into())
+}
+
+/// This device showed the session's result to the user.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn agent_seen(
+    agents: State<'_, AgentsState>,
+    key: AgentKeyView,
+) -> Result<(), CommandError> {
+    Ok(agents.sessions.seen(&key.try_into()?)?)
+}
+
+/// This computer's time, for when a record starts. It never decides a
+/// status. Evidence carries the host's own time, and a record's time never
+/// goes back, so on a host whose clock is behind this one the row shows the
+/// start time until the host's clock passes it.
+pub(crate) fn now() -> HostTime {
+    HostTime(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+    )
 }

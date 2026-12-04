@@ -947,6 +947,7 @@ impl TmuxSessions {
                 kind: SessionKind::Ssh,
                 host: control.host.clone(),
                 transfers: false,
+                agent: false,
             },
         );
         // The sink is installed: the reader finds the pane through the map, and
