@@ -18,6 +18,7 @@ mod host_links;
 mod host_opens;
 mod hosts;
 mod import;
+mod inventory;
 mod ipc;
 mod layout;
 mod links;
@@ -69,6 +70,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         commands::local_shells,
         preflight::preflight_run,
         preflight::inventory_get,
+        inventory::inventory_scan,
+        inventory::inventory_sessions_get,
         preflight::host_default_shell_set,
         commands::session_write,
         fill::session_fill_offer,
@@ -456,6 +459,10 @@ fn manage_projects<R: tauri::Runtime>(
         hosts::Hosts::Unavailable(reason) => {
             app.manage(projects::ProjectLogins(None));
             app.manage(preflight::PreflightState(None, None));
+            app.manage(inventory::InventoryState {
+                inventory: None,
+                access: None,
+            });
             app.manage(projects::ProjectsState::Unavailable(format!(
                 "the saved hosts could not be read: {reason}"
             )));
@@ -504,27 +511,7 @@ fn manage_projects<R: tauri::Runtime>(
         local: Arc::new(LocalHost::new()),
         saved: Arc::clone(&saved),
     });
-    let preflight = app
-        .state::<settings::StateDb>()
-        .store
-        .as_ref()
-        .ok()
-        .map(|state| {
-            (
-                Arc::new(tauminus_app::preflight::Preflight::new(
-                    Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostExec>,
-                    Arc::new(tauminus_store::preflight::StateInventory::new(Arc::clone(
-                        state,
-                    ))),
-                    Arc::clone(&saved) as Arc<dyn tauminus_app::preflight::HostBindings>,
-                )),
-                Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,
-            )
-        });
-    app.manage(preflight::PreflightState(
-        preflight,
-        Some(Arc::clone(&saved)),
-    ));
+    manage_host_discovery(app, &access, &saved, &store);
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
         Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,
@@ -541,6 +528,48 @@ fn manage_projects<R: tauri::Runtime>(
         }
     });
     Some(saved)
+}
+
+fn manage_host_discovery<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    access: &Arc<tauminus_app::Routed<LocalHost, tauminus_app::SshHosts>>,
+    saved: &Arc<tauminus_app::SshHosts>,
+    store: &Arc<JsonProjectStore>,
+) {
+    let state_db = app.state::<settings::StateDb>();
+    let state_store = state_db.store.as_ref().ok();
+    let preflight = state_store.map(|state| {
+        (
+            Arc::new(tauminus_app::preflight::Preflight::new(
+                Arc::clone(access) as Arc<dyn tauminus_app::ports::HostExec>,
+                Arc::new(tauminus_store::preflight::StateInventory::new(Arc::clone(
+                    state,
+                ))),
+                Arc::clone(saved) as Arc<dyn tauminus_app::preflight::HostBindings>,
+            )),
+            Arc::clone(access) as Arc<dyn tauminus_app::ports::HostFolders>,
+        )
+    });
+    app.manage(preflight::PreflightState(
+        preflight,
+        Some(Arc::clone(saved)),
+    ));
+    let inventory = state_store.map(|state| {
+        Arc::new(tauminus_app::inventory::Inventory::new(
+            Arc::new(tauminus_runtime::TmuxScanner),
+            Arc::new(tauminus_store::sessions::StateSessions::new(Arc::clone(
+                state,
+            ))),
+            Arc::clone(saved) as Arc<dyn tauminus_app::preflight::HostBindings>,
+            Arc::new(inventory::ProjectPlacements(
+                Arc::clone(store) as Arc<dyn tauminus_app::ports::ProjectStore>
+            )),
+        ))
+    });
+    app.manage(inventory::InventoryState {
+        inventory,
+        access: Some(Arc::clone(saved)),
+    });
 }
 
 /// Builds every adapter and use case and hands them to Tauri as state. The
