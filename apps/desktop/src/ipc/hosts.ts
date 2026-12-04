@@ -15,6 +15,7 @@ import {
   type GuardSpec,
   type GuardVerdict,
   type HostInput,
+  type HostLoginView,
   type HostMoveResult,
   type HostMoveTarget,
   type HostTestView,
@@ -24,6 +25,7 @@ import {
   type ImportResult,
   type KeyReplacementSpec,
   type LinkLimitsSpec,
+  type LoginIdentityView,
   type SettingsSpec,
   commands,
 } from "./bindings.ts";
@@ -45,6 +47,8 @@ export type {
   HostInput,
   HostMoveResult,
   HostMoveTarget,
+  HostLoginView,
+  LoginIdentityView,
   HostTestView,
   HostView,
   HostsView,
@@ -71,6 +75,12 @@ export interface HostsClient {
     replace: KeyReplacementSpec | null,
     ask: PromptHandler,
   ): Promise<HostTestView>;
+  /**
+   * Who `host` signs in as, resolved as it would be saved: its user, port
+   * and the vault identity that applies, without connecting. Nothing is
+   * saved.
+   */
+  login(host: HostInput): Promise<HostLoginView>;
   duplicateHost(id: string): Promise<HostsView>;
   deleteHost(id: string): Promise<HostsView>;
   moveHost(
@@ -119,6 +129,7 @@ export const tauriHosts: HostsClient = {
   saveHost: (host) => unwrap(commands.hostSave(host)),
   test: (host, limits, replace, ask) =>
     unwrap(commands.hostTest(host, limits, replace, promptChannel(ask))),
+  login: (host) => unwrap(commands.hostLogin(host)),
   duplicateHost: (id) => unwrap(commands.hostDuplicate(id)),
   deleteHost: (id) => unwrap(commands.hostDelete(id)),
   moveHost: (id, target, fallback) =>

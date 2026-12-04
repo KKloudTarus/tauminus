@@ -112,6 +112,7 @@ const COMMANDS: &[&str] = &[
     "serial_open",
     "host_save",
     "host_test",
+    "host_login",
     "host_duplicate",
     "host_move",
     "host_delete",

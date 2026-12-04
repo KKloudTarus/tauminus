@@ -18,6 +18,7 @@ import {
   limitsOf,
   otherIdentities,
   parseOptions,
+  signsAs,
   toInput,
   validate,
   withAuth,
@@ -73,6 +74,10 @@ const filled = (identities: readonly IdentityView[] = []) => ({
 
 const error = (code: SessionCommandError["code"], message = "said the host") =>
   new SessionCommandError({ code, message });
+
+/** What Host name or IP says of each host, by host. */
+const hostErrors = (hosts: readonly string[]) =>
+  Object.fromEntries(hosts.map((host) => [host, validate({ ...filled(), host }).host]));
 
 describe("Quick connect", () => {
   it("fills user, host, port and name from user@host:port", () => {
@@ -185,6 +190,70 @@ describe("Add host validation", () => {
     expect(withIdentityUser(emptyForm([WORK]), [WORK]).user).toBe("");
   });
 
+  it("takes an address as the backend does: an IPv6 literal it reads, or labels", () => {
+    const valid = [
+      "::",
+      "::1",
+      "1:2:3:4:5:6:7:8",
+      "1::8",
+      "::ffff:192.0.2.1",
+      "fe80::1:2",
+      "db_1.local",
+      "db.local.",
+    ];
+    expect(hostErrors(valid)).toEqual(Object.fromEntries(valid.map((host) => [host, undefined])));
+    const invalid = [
+      "1:2:3",
+      "1:2:3:4:5:6:7:8:9",
+      "1::2::3",
+      "fe80::1%eth0",
+      "::ffff:1.2.3.256",
+      "::ffff:01.2.3.4",
+      "12345::",
+      "-db.local",
+      "db-.local",
+      "a..b",
+      "x".repeat(254),
+    ];
+    expect(hostErrors(invalid)).toEqual(
+      Object.fromEntries(
+        invalid.map((host) => [host, "Use a host name, an IPv4 address or an IPv6 address"]),
+      ),
+    );
+  });
+
+  it("refuses a User name other than the identity the host inherits, as the backend read it", () => {
+    const inherited = { id: "work", inherited: true, name: "Deploy", user: "alice", locked: false };
+    const login = (seen: typeof inherited) => ({ user: "bob", port: 22, identity: seen });
+    const agent = { ...filled(), auth: "agent" as const, user: "bob" };
+    expect(validate(agent, [], { login: login(inherited) })).toEqual({
+      user: "Deploy, which this host inherits, signs in as alice: enter alice",
+    });
+    expect(validate({ ...agent, user: "alice" }, [], { login: login(inherited) })).toEqual({});
+    // A login read while the form chose that identity itself says nothing now.
+    expect(validate(agent, [], { login: login({ ...inherited, inherited: false }) })).toEqual({});
+  });
+
+  it("names an identity the locked vault holds, whose user is not known yet", () => {
+    const locked = { id: "work", inherited: true, name: null, user: null, locked: true };
+    const agent = { ...filled(), auth: "agent" as const, user: "bob" };
+    const login = { user: "bob", port: 22, identity: locked };
+    expect(signsAs(agent, [], login)).toEqual({
+      name: "work",
+      user: undefined,
+      inherited: true,
+      locked: true,
+    });
+    expect(validate(agent, [], { login })).toEqual({});
+    // Chosen in the form, and not listed: the locked vault lists nothing.
+    expect(signsAs({ ...filled(), auth: "key", identity: "work" }, [])).toEqual({
+      name: "work",
+      user: undefined,
+      inherited: false,
+      locked: true,
+    });
+  });
+
   it("asks for an identity, or a key file's path, only when a key signs in", () => {
     expect(validate({ ...filled(), identity: "" })).toEqual({ identity: "Choose an identity" });
     expect(validate({ ...filled(), identity: KEY_FILE, keyFile: " " })).toEqual({
@@ -268,14 +337,17 @@ describe("Add host authentication", () => {
     expect(authMethod("kerberos")).toBeUndefined();
   });
 
-  it("signs in with the chosen vault key alone, never the default key files", () => {
+  it("signs in with the chosen vault key alone, never the agent or a default key file", () => {
     const { settings } = toInput(filled(VAULT));
+    // `publicKey` offers the vault key; IdentitiesOnly with no file listed
+    // keeps it the only key tried.
     expect(settings).toMatchObject({
       identity: "work",
-      identityFiles: null,
-      methods: ["keyboardInteractive"],
+      identityFiles: [],
+      identitiesOnly: true,
+      methods: ["publicKey", "keyboardInteractive"],
     });
-    expect(settings?.methods).not.toContain("publicKey");
+    expect(settings?.methods).not.toContain("agent");
   });
 
   it("signs in with a key file alone, and only that file", () => {
@@ -406,6 +478,62 @@ const errorOf = (text: string) => {
   return parsed.ok ? undefined : parsed.error;
 };
 
+describe("Checking a saved host", () => {
+  const HOSTS = [
+    saved(),
+    saved({
+      identityFiles: ["~/.ssh/a", "~/.ssh/b"],
+      identitiesOnly: true,
+      methods: ["publicKey"],
+    }),
+    saved({ identity: "work" }),
+    saved({ identity: "yubi", methods: null }),
+    saved({ user: "ops", port: 2200, methods: ["agent", "password"] }),
+    saved({
+      jumps: ["ops@bastion:2222"],
+      forwardAgent: true,
+      env: [{ name: "GREETING", value: "hello there" }],
+      identityAgent: "\\\\.\\pipe\\openssh-ssh-agent",
+    }),
+    saved({ route: { kind: "socks5", host: "::1", port: 1080 } }),
+  ];
+
+  it("saves a host the check left as it showed it exactly as it was", () => {
+    for (const host of HOSTS) {
+      const form = formFrom(host, VAULT);
+      expect({ host: host.settings, errors: validate(form, VAULT, { saved: host }) }).toEqual({
+        host: host.settings,
+        errors: {},
+      });
+      expect(toInput(form, host, VAULT).settings).toEqual(host.settings);
+    }
+  });
+
+  it("keeps an inherited port and user empty, and writes only the field that changed", () => {
+    const host = saved({ identityFiles: ["~/.ssh/a", "~/.ssh/b"], identitiesOnly: true });
+    const form = formFrom(host, VAULT);
+    expect(form).toMatchObject({ port: "", user: "" });
+    expect(toInput({ ...form, port: "2222" }, host, VAULT).settings).toEqual({
+      ...host.settings,
+      port: 2222,
+    });
+    expect(toInput({ ...form, keyFile: "~/.ssh/c" }, host, VAULT).settings).toEqual({
+      ...host.settings,
+      identity: null,
+      identityFiles: ["~/.ssh/c"],
+      identitiesOnly: true,
+      methods: ["publicKey", "keyboardInteractive"],
+    });
+    // A host that sets them, and a new one, must say them.
+    const own = saved({ user: "ops", port: 2200 });
+    expect(validate({ ...formFrom(own, []), user: "", port: "" }, [], { saved: own })).toEqual({
+      user: "Enter the user name to log in as",
+      port: "Port must be 1 to 65535",
+    });
+    expect(validate({ ...filled(), port: "" }).port).toBe("Port must be 1 to 65535");
+  });
+});
+
 describe("Other options", () => {
   it("takes ForwardAgent, SetEnv and IdentityAgent, as ssh -o writes them, in any case", () => {
     expect(
@@ -427,7 +555,16 @@ describe("Other options", () => {
       identityAgent: "~/.1password/agent.sock",
     });
     expect(settingsOf("")).toEqual({});
-    for (const agent of ["none", "SSH_AUTH_SOCK", "$AGENT", "${AGENT}", "/run/agent.sock"]) {
+    for (const agent of [
+      "none",
+      "SSH_AUTH_SOCK",
+      "$AGENT",
+      "${AGENT}",
+      "/run/agent.sock",
+      "\\\\.\\pipe\\openssh-ssh-agent",
+      "C:\\Users\\me\\agent.sock",
+      "c:/agent",
+    ]) {
       expect(settingsOf(`IdentityAgent ${agent}`)).toEqual({ identityAgent: agent });
     }
   });
@@ -462,6 +599,7 @@ describe("Other options", () => {
     const many = Array.from({ length: 33 }, (_, i) => `V${i}=x`).join(" ");
     expect(errorOf(`SetEnv ${many}`)).toBe("Line 1: SetEnv takes at most 32 variables");
     expect(errorOf("IdentityAgent agent.sock")).toBe("Line 1: agent.sock is not an absolute path");
+    expect(errorOf("IdentityAgent C:agent")).toBe("Line 1: C:agent is not an absolute path");
     expect(errorOf("IdentityAgent $1x")).toBe("Line 1: $1x is not a variable name");
     expect(validate({ ...filled(), options: "Compression yes" }).options).toBe(
       "Line 1: Tauminus does not use Compression",

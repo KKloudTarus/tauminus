@@ -187,6 +187,12 @@ export const commands = {
 	/**  `SHA256:…`, the presented key the user saw. */
 	fingerprint: string,
 } | null, onPrompt: Channel<PromptRequest>) => typedError<HostTestView, CommandError>(__TAURI_INVOKE("host_test", { host, limits, replace, onPrompt })),
+	/**
+	 *  Resolves `host` as `host_test` would try it, without connecting, and
+	 *  says who it signs in as: the user and port, and the vault identity that
+	 *  applies, read without counting as use of the vault. Nothing is saved.
+	 */
+	hostLogin: (host: HostInput) => typedError<HostLoginView, CommandError>(__TAURI_INVOKE("host_login", { host })),
 	/**  Copies an existing saved record without trusting settings from the view. */
 	hostDuplicate: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_duplicate", { id })),
 	/**  Moves a saved host relative to another row or by one step in the sidebar. */
@@ -1640,6 +1646,20 @@ export type HostInput = {
 	protocol?: ProtocolSpec,
 };
 
+/**  Who a host signs in as, before it is tried or saved. */
+export type HostLoginView = {
+	/**
+	 *  The user from the host, its groups or the Connections settings. A
+	 *  vault identity that names a user signs in as that one instead
+	 *  (ADR 0007).
+	 */
+	user: string,
+	/**  The port, the host's own or the one it inherits. */
+	port: number,
+	/**  The vault identity the host signs in with, if any. */
+	identity: LoginIdentityView | null,
+};
+
 export type HostMoveResult = {
 	moved: boolean,
 	view: HostsView,
@@ -1667,7 +1687,10 @@ export type HostTestView =
 { kind: "hostKeyChanged"; host: string; port: number; algorithm: string; fingerprint: string; savedAlgorithm: string; savedFingerprint: string; 
 /**  The saved line, as `file:line`. */
 recorded: string; replaceable: boolean; 
-/**  That line also names other hosts, or a pattern. */
+/**
+ *  A line for the host in that file also names other hosts, or is a
+ *  pattern, so removing the host's lines there would unpin them.
+ */
 shared: boolean };
 
 export type HostView = {
@@ -2009,6 +2032,21 @@ export type LocalShellView = {
 	name: string,
 	/**  The shell a terminal starts when none is picked. */
 	default: boolean,
+};
+
+/**  The vault identity a host signs in with, as far as it can be read now. */
+export type LoginIdentityView = {
+	id: string,
+	/**  From a group or the Connections settings, not the host's own. */
+	inherited: boolean,
+	/**
+	 *  Its name and user. Absent while the vault is locked, or when no
+	 *  identity has the id.
+	 */
+	name: string | null,
+	user: string | null,
+	/**  The vault is locked, so what the identity holds is not known yet. */
+	locked: boolean,
 };
 
 export type MetadataReasonSpec = "tooLarge" | "binary" | "privateKey" | "notRegularFile";

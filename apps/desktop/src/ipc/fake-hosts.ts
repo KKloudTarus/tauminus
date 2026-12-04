@@ -69,7 +69,7 @@ export function fakeHosts(storage?: Storage): HostsClient {
     }
   };
 
-  const nearest = <K extends "user" | "port">(
+  const nearest = <K extends "user" | "port" | "identity">(
     start: string | null,
     own: HostView["settings"][K],
     key: K,
@@ -180,6 +180,31 @@ export function fakeHosts(storage?: Storage): HostsClient {
       return view();
     },
     test: fakeHostTest,
+    // As the backend resolves it; the fake vault is not read, so the
+    // identity's name and user are left to the identities the view has.
+    login: async (input) => {
+      const own = input.settings?.identity ?? null;
+      const group = input.group ?? null;
+      const identity = own ?? nearest(group, null, "identity") ?? null;
+      if (identity === null) {
+        return {
+          user: nearest(group, input.settings?.user ?? null, "user") ?? ME,
+          port: nearest(group, input.settings?.port ?? null, "port") ?? 22,
+          identity: null,
+        };
+      }
+      return {
+        user: nearest(group, input.settings?.user ?? null, "user") ?? ME,
+        port: nearest(group, input.settings?.port ?? null, "port") ?? 22,
+        identity: {
+          id: identity,
+          inherited: own === null,
+          name: null,
+          user: null,
+          locked: false,
+        },
+      };
+    },
     duplicateHost: async (sourceId) => {
       const host = hosts.find((h) => h.id === sourceId);
       if (!host) throw new Error("the saved host was deleted");

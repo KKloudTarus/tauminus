@@ -7,6 +7,7 @@ import type {
   CloudPreview,
   GroupInput,
   HostInput,
+  HostLoginView,
   HostMoveTarget,
   HostTestView,
   HostView,
@@ -182,6 +183,11 @@ export class HostsStore {
     ask: PromptHandler,
   ): Promise<HostTestView> {
     return this.#client.test(host, limits, replace, ask);
+  }
+
+  /** Who `host` signs in as; see {@link HostsClient.login}. */
+  login(host: HostInput): Promise<HostLoginView> {
+    return this.#client.login(host);
   }
 
   async duplicateHost(id: string): Promise<void> {
