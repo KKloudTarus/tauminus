@@ -37,10 +37,6 @@ const ROW: &str = "_migration.tmux-join";
 pub(crate) struct Pending {
     report: Mutex<Option<TmuxReport>>,
     store: Option<Arc<JsonHostStore>>,
-    /// The row whose words were last handed to a window. A
-    /// dismissal is for that notice only: a newer report that replaced the
-    /// row since was never seen.
-    shown: Mutex<Option<Token>>,
 }
 
 impl Pending {
@@ -48,7 +44,6 @@ impl Pending {
         Self {
             report: Mutex::default(),
             store: Some(store),
-            shown: Mutex::default(),
         }
     }
 
@@ -76,24 +71,11 @@ impl Pending {
         held.clone()
     }
 
-    /// The row was read, and its words went to a window when `shown`.
-    fn note_row(&self, row: &Token, shown: bool) {
+    /// The row was read: later reports are numbered above its generation.
+    fn note_row(&self, row: &Token) {
         if let Some(store) = &self.store {
             store.observe_tmux_generation(row.generation);
         }
-        if shown {
-            *self
-                .shown
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(row.clone());
-        }
-    }
-
-    fn shown(&self) -> Option<Token> {
-        self.shown
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 
     /// A row of this generation or newer holds what was reported, durably:
@@ -455,27 +437,73 @@ async fn dismiss(store: &dyn StateStore, shown: Option<Token>) -> Result<(), Com
     Err(kept_changing())
 }
 
-/// The notice for the first window that asks after a load that dropped tmux
-/// settings, and the same notice after, until it is dismissed.
+/// The notice a reply carries: its words, and which notice they are. The view
+/// sends the identity back to dismiss exactly this one. Nothing in the
+/// backend remembers which notice a window saw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NoticeView {
+    pub(crate) text: String,
+    pub(crate) identity: String,
+    /// A decimal text: a generation is a clock reading that a number may not hold.
+    pub(crate) generation: String,
+}
+
+/// Which notice a dismissal is for: the identity and generation of the reply
+/// whose words were on screen.
+#[derive(Debug, Clone, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NoticeRef {
+    pub(crate) identity: String,
+    pub(crate) generation: String,
+}
+
+#[cfg(test)]
+impl NoticeView {
+    /// What the view sends back to dismiss this notice.
+    fn reference(&self) -> NoticeRef {
+        NoticeRef {
+            identity: self.identity.clone(),
+            generation: self.generation.clone(),
+        }
+    }
+}
+
+impl NoticeRef {
+    fn token(&self) -> Result<Token, CommandError> {
+        let generation = self.generation.parse().map_err(|_| {
+            CommandError::new(
+                ErrorCode::InvalidArgument,
+                "the notice generation is not a number",
+            )
+        })?;
+        Ok(Token {
+            generation,
+            identity: self.identity.clone(),
+        })
+    }
+}
+
+/// The notice to show, or `None`. O(items).
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn migration_notice_get(
     state: State<'_, StateDb>,
     hosts: State<'_, Hosts>,
     pending: State<'_, Pending>,
-) -> Result<Option<String>, CommandError> {
+) -> Result<Option<NoticeView>, CommandError> {
     let store = store_of(&state)?;
     let inventory = hosts.book()?.snapshot().await;
     read(store, &inventory, &pending).await
 }
 
-/// One read: the notice, and the report let go once the row holds it
-/// durably, which `show` has checked when it returns. O(items).
+/// One read: the notice with its identity, and the report let go once the
+/// row holds it durably, which `show` has checked when it returns. O(items).
 async fn read(
     store: &dyn StateStore,
     inventory: &Inventory,
     pending: &Pending,
-) -> Result<Option<String>, CommandError> {
+) -> Result<Option<NoticeView>, CommandError> {
     let shown = show_report(store, inventory, pending.peek().as_ref()).await?;
     // A row of this generation or newer holds the report durably: only now,
     // and only up to it, is it let go.
@@ -483,19 +511,26 @@ async fn read(
         pending.stored(generation);
     }
     if let Some(row) = &shown.row {
-        pending.note_row(row, shown.text.is_some());
+        pending.note_row(row);
     }
-    Ok(shown.text)
+    Ok(match (shown.text, shown.row) {
+        (Some(text), Some(row)) => Some(NoticeView {
+            text,
+            identity: row.identity,
+            generation: row.generation.to_string(),
+        }),
+        _ => None,
+    })
 }
 
-/// Marks the notice dismissed for good.
+/// Dismisses the notice a window showed, by the identity that came with it.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn migration_notice_dismiss(
     state: State<'_, StateDb>,
-    pending: State<'_, Pending>,
+    shown: NoticeRef,
 ) -> Result<(), CommandError> {
-    dismiss(store_of(&state)?, pending.shown()).await
+    dismiss(store_of(&state)?, Some(shown.token()?)).await
 }
 
 fn store_of(state: &StateDb) -> Result<&dyn StateStore, CommandError> {

@@ -616,10 +616,12 @@ export const fakeRuntimeClient: RuntimeClient = {
 };
 
 /** The migration notice a test sets: shown once, then dismissed. */
-let notice: string | null = null;
+let notice: { text: string; identity: string; generation: string } | null = null;
 export const fakeMigrationNoticeControls = {
-  set(text: string | null) {
-    notice = text;
+  /** Stores a notice, as a report the backend wrote: `identity` names what it describes. */
+  set(text: string | null, identity = text ?? "") {
+    const generation = String(Number(notice?.generation ?? 0) + 1);
+    notice = text === null ? null : { text, identity, generation };
     fakeMigrationNoticeControls.calls.length = 0;
   },
   calls: [] as string[],
@@ -628,10 +630,13 @@ export const fakeMigrationNoticeControls = {
 export const fakeMigrationNotice: MigrationNoticeClient = {
   async get() {
     fakeMigrationNoticeControls.calls.push("get");
-    return notice;
+    return notice ? { ...notice } : null;
   },
-  async dismiss() {
+  // Only the notice that was shown: a compare on its identity and generation.
+  async dismiss(shown) {
     fakeMigrationNoticeControls.calls.push("dismiss");
-    notice = null;
+    if (notice?.identity === shown.identity && notice.generation === shown.generation) {
+      notice = null;
+    }
   },
 };

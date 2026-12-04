@@ -48,13 +48,15 @@ export const commands = {
 	 *  the session showed more since, nothing is typed (`cancelled`).
 	 */
 	sessionFillPassword: (id: SessionHandle, seen: number | null) => typedError<null, CommandError>(__TAURI_INVOKE("session_fill_password", { id, seen })),
-	/**
-	 *  The notice for the first window that asks after a load that dropped tmux
-	 *  settings, and the same notice after, until it is dismissed.
-	 */
-	migrationNoticeGet: () => typedError<string | null, CommandError>(__TAURI_INVOKE("migration_notice_get")),
-	/**  Marks the notice dismissed for good. */
-	migrationNoticeDismiss: () => typedError<null, CommandError>(__TAURI_INVOKE("migration_notice_dismiss")),
+	/**  The notice to show, or `None`. O(items). */
+	migrationNoticeGet: () => typedError<{
+	text: string,
+	identity: string,
+	/**  A decimal text: a generation is a clock reading that a number may not hold. */
+	generation: string,
+} | null, CommandError>(__TAURI_INVOKE("migration_notice_get")),
+	/**  Dismisses the notice a window showed, by the identity that came with it. */
+	migrationNoticeDismiss: (shown: NoticeRef) => typedError<null, CommandError>(__TAURI_INVOKE("migration_notice_dismiss", { shown })),
 	/**
 	 *  Attaches the session `key` names on saved host `id`, after the host's
 	 *  server confirmed the key and `witness`. Control mode when the session
@@ -1707,6 +1709,27 @@ export type LocalShellView = {
 };
 
 export type MetadataReasonSpec = "tooLarge" | "binary" | "privateKey" | "notRegularFile";
+
+/**
+ *  Which notice a dismissal is for: the identity and generation of the reply
+ *  whose words were on screen.
+ */
+export type NoticeRef = {
+	identity: string,
+	generation: string,
+};
+
+/**
+ *  The notice a reply carries: its words, and which notice they are. The view
+ *  sends the identity back to dismiss exactly this one. Nothing in the
+ *  backend remembers which notice a window saw.
+ */
+export type NoticeView = {
+	text: string,
+	identity: string,
+	/**  A decimal text: a generation is a clock reading that a number may not hold. */
+	generation: string,
+};
 
 /**
  *  Which branches are open: hosts follow `hostsOpen` and tab lists follow

@@ -9,9 +9,24 @@ import { SessionCommandError } from "./sessions.ts";
  * the words to show once, and the call that keeps it from showing again.
  */
 export interface MigrationNoticeClient {
-  /** The notice to show, or `null`. */
-  get(): Promise<string | null>;
-  dismiss(): Promise<void>;
+  /** The notice to show, with the identity it was read as, or `null`. */
+  get(): Promise<MigrationNotice | null>;
+  /**
+   * Dismisses the notice that was shown, by the identity it came with. A
+   * newer notice that replaced it since is not dismissed: it was never seen.
+   */
+  dismiss(shown: NoticeRef): Promise<void>;
+}
+
+/** Which notice a reply holds: its identity and generation, sent back to dismiss it. */
+export interface NoticeRef {
+  identity: string;
+  generation: string;
+}
+
+/** The words of the notice, and the notice they belong to. */
+export interface MigrationNotice extends NoticeRef {
+  text: string;
 }
 
 export const tauriMigrationNotice: MigrationNoticeClient = {
@@ -20,8 +35,11 @@ export const tauriMigrationNotice: MigrationNoticeClient = {
     if (result.status === "error") throw new SessionCommandError(result.error);
     return result.data;
   },
-  async dismiss() {
-    const result = await commands.migrationNoticeDismiss();
+  async dismiss(shown) {
+    const result = await commands.migrationNoticeDismiss({
+      identity: shown.identity,
+      generation: shown.generation,
+    });
     if (result.status === "error") throw new SessionCommandError(result.error);
   },
 };

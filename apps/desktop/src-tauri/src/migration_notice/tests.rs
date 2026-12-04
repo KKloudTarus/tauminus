@@ -218,10 +218,12 @@ async fn read_and_dismiss(
     pending: &Pending,
 ) -> Option<String> {
     let shown = read(db, inventory, pending).await.unwrap();
-    if shown.is_some() {
-        dismiss(db, pending.shown()).await.unwrap();
+    if let Some(notice) = &shown {
+        dismiss(db, Some(notice.reference().token().unwrap()))
+            .await
+            .unwrap();
     }
-    shown
+    shown.map(|n| n.text)
 }
 
 #[tokio::test]
@@ -257,13 +259,15 @@ async fn another_state_of_the_old_file_after_a_dismissal_is_shown() {
     .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(3)).await;
     let (_, changed, inventory, _) = start(&folder).await;
-    let text = read(&db, &inventory, &changed)
+    let notice = read(&db, &inventory, &changed)
         .await
         .unwrap()
         .expect("shown");
-    assert!(text.contains("later"), "{text}");
+    assert!(notice.text.contains("later"), "{}", notice.text);
     // And that one, dismissed, stays dismissed for its own state.
-    dismiss(&db, changed.shown()).await.unwrap();
+    dismiss(&db, Some(notice.reference().token().unwrap()))
+        .await
+        .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(3)).await;
     let (_, third, inventory, _) = start(&folder).await;
     assert_eq!(read(&db, &inventory, &third).await.unwrap(), None);
@@ -357,6 +361,9 @@ enum Move {
     ReadB,
     /// State A read again later: same identity, newer generation.
     ReadAAgain,
+    /// The backend stores B, and its reply never reaches the window that
+    /// shows A: no window saw B.
+    StoreBUnseen,
     DismissA,
     DismissB,
     /// A dismissal of what A's window saw, with B stored between its read and
@@ -364,10 +371,11 @@ enum Move {
     DismissAWhileBIsStored,
 }
 
-const MOVES: [Move; 6] = [
+const MOVES: [Move; 7] = [
     Move::ReadA,
     Move::ReadB,
     Move::ReadAAgain,
+    Move::StoreBUnseen,
     Move::DismissA,
     Move::DismissB,
     Move::DismissAWhileBIsStored,
@@ -428,6 +436,12 @@ async fn run_moves(moves: &[Move]) {
                     }
                 }
             }
+            Move::StoreBUnseen => {
+                // The row changes, and the window that shows A is not told.
+                let b = report("b", 2, "later");
+                show_report(&db, &inventory(), Some(&b)).await.unwrap();
+                model.read("b", 2);
+            }
             Move::DismissA => {
                 dismiss(&db, seen_a.clone()).await.unwrap();
                 model.dismiss(as_pair(&seen_a).as_ref());
@@ -485,7 +499,55 @@ async fn every_sequence_of_five_reads_dismissals_and_stores_matches_the_rule() {
         }
         frontier = next;
     }
-    assert_eq!(checked, (1..=5).map(|n| 6_usize.pow(n)).sum::<usize>());
+    assert_eq!(checked, (1..=5).map(|n| 7_usize.pow(n)).sum::<usize>());
+}
+
+#[tokio::test]
+async fn dismissing_the_notice_on_screen_never_dismisses_one_stored_after_it() {
+    let folder = Folder::new();
+    std::fs::write(folder.0.join("hosts.json"), OLD_HOSTS).unwrap();
+    let db = MemoryStateStore::new();
+    let (store, pending, inventory, _) = start(&folder).await;
+    // The view shows A.
+    let a = read(&db, &inventory, &pending).await.unwrap().expect("A");
+    // A host reload stores B, and B's reply is still on its way: no window
+    // has it, and the backend keeps nothing that says which notice was shown.
+    std::fs::write(
+        folder.0.join("hosts.json"),
+        OLD_HOSTS.replace("\"ops\"", "\"later\""),
+    )
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    {
+        use tauminus_app::ports::HostStore as _;
+        store.load().await.unwrap();
+    }
+    let b = read(&db, &inventory, &pending)
+        .await
+        .unwrap()
+        .expect("B stored");
+    assert!(b.text.contains("later"));
+    // The person dismisses the A they see, with A's identity.
+    dismiss(&db, Some(a.reference().token().unwrap()))
+        .await
+        .unwrap();
+    // B stays pending, and the next read shows it, and after a restart too.
+    let again = read(&db, &inventory, &pending)
+        .await
+        .unwrap()
+        .expect("B shows next");
+    assert_eq!(again.identity, b.identity);
+    let (_, restarted, inventory, _) = start(&folder).await;
+    let after = read(&db, &inventory, &restarted)
+        .await
+        .unwrap()
+        .expect("still B");
+    assert_eq!(after.identity, b.identity);
+    // The notice on screen, dismissed with its own identity, goes.
+    dismiss(&db, Some(again.reference().token().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(read(&db, &inventory, &restarted).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -669,7 +731,7 @@ async fn the_report_is_let_go_only_after_a_read_whose_durability_check_passed() 
     // once, with the sidecar.
     state.fail_make_durable(false);
     let text = read(&state, &inventory, &pending).await.unwrap();
-    assert!(text.is_some_and(|t| t.contains("(session ops)")));
+    assert!(text.is_some_and(|t| t.text.contains("(session ops)")));
     assert_eq!(pending.peek(), None);
     assert!(!sidecar.exists());
     // Reading again changes nothing.
