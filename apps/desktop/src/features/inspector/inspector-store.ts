@@ -12,6 +12,7 @@ import { type Folder, type TreeIndex, createTreeIndex, sorted } from "./tree.ts"
 export interface TreeSnapshot {
   readonly index: TreeIndex;
   readonly folders: ReadonlyMap<string, Folder>;
+  /** Desired persisted expansion; rendering additionally requires a ready listing. */
   readonly open: ReadonlySet<string>;
   readonly changes: readonly Change[];
   readonly git: "unknown" | "loading" | "ready" | "unavailable";
@@ -125,11 +126,11 @@ export class ProjectTree {
     await this.#restore(activation, intent);
   }
   /** Lists saved open folders whose parents are listed; stops on any cancellation. */
-  async #restore(activation: number, intent: number): Promise<void> {
+  async #restore(activation: number, intent: number, parentPath = ""): Promise<void> {
     const current = () => !this.#disposed && this.#active && activation === this.#activation;
-    for (const path of [...this.#state.open].toSorted(
-      (a, b) => a.split("/").length - b.split("/").length,
-    )) {
+    for (const path of [...this.#state.open]
+      .filter((candidate) => !parentPath || candidate.startsWith(`${parentPath}/`))
+      .toSorted((a, b) => a.split("/").length - b.split("/").length)) {
       if (!current() || intent !== this.#intent) return;
       const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
       if (
@@ -151,7 +152,7 @@ export class ProjectTree {
     const activation = this.#activation;
     const intent = this.#intent;
     const ok = await this.list(path, true);
-    if (ok) await this.#restore(activation, intent);
+    if (ok) await this.#restore(activation, intent, path);
     return ok;
   }
   list(path: string, force = false, activation?: number): Promise<boolean> {
@@ -197,13 +198,10 @@ export class ProjectTree {
           error: error instanceof Error ? error.message : "The folder could not be listed.",
           offline,
         });
-        // A failed root has no visible children, but its saved expansion intent must survive
-        // Retry and subsequent saves. Non-root failures close their current visible subtree.
-        if (!offline && !path) this.#cancelBelow(path);
-        const open = offline || !path ? new Set(this.#state.open) : this.#prune(path);
+        // Failed folders render closed, while desired branches survive Retry and later saves.
+        if (!offline) this.#cancelBelow(path);
         this.#set({
           folders,
-          open,
           git: "unavailable",
           gitReason: offline
             ? "Offline. Git badges show the last known status."
@@ -219,10 +217,13 @@ export class ProjectTree {
   }
   async toggle(path: string): Promise<void> {
     const current = this.captureIntent();
-    const want = !(this.#desired.get(path) ?? this.#state.open.has(path));
+    const activation = this.#activation;
+    const intent = this.#intent;
+    const expanded = this.#state.open.has(path) && this.#state.folders.get(path)?.state === "ready";
+    const want = !(this.#desired.get(path) ?? expanded);
     this.#desired.set(path, want);
     if (!want && !this.#state.open.has(path)) return;
-    if (this.#state.open.has(path)) {
+    if (!want && this.#state.open.has(path)) {
       this.#set({ open: this.#prune(path) });
       this.#save();
       return;
@@ -234,6 +235,8 @@ export class ProjectTree {
       open.add(path);
       this.#set({ open });
       this.#save();
+      if ([...open].some((child) => child.startsWith(`${path}/`)))
+        await this.#restore(activation, intent, path);
     }
   }
   #cancelBelow(path: string): void {
@@ -282,9 +285,15 @@ export class ProjectTree {
     const ok = await this.list("", true);
     if (!ok) return;
     const reachable = new Set([""]);
+    const unavailable = new Set<string>();
     for (const path of open) {
       if (!this.#active || activation !== this.#activation) return;
       const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+      // A failed ancestor proves nothing about its descendants; retain their saved intent.
+      if (unavailable.has(parent)) {
+        unavailable.add(path);
+        continue;
+      }
       if (
         reachable.has(parent) &&
         this.#state.folders
@@ -294,6 +303,7 @@ export class ProjectTree {
           )
       ) {
         if (await this.list(path, true)) reachable.add(path);
+        else unavailable.add(path);
       } else {
         const folders = new Map(this.#state.folders);
         folders.delete(path);

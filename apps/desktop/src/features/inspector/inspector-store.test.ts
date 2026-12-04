@@ -429,7 +429,16 @@ describe("Inspector tree", () => {
     );
     await tree.list("src", true);
     expect(tree.getSnapshot().folders.get("src")?.entries).toEqual([]);
-    expect(tree.getSnapshot().open.has("src")).toBe(false);
+    expect(tree.getSnapshot().open.has("src")).toBe(true);
+    expect(
+      flatten(
+        tree.getSnapshot().folders,
+        tree.getSnapshot().open,
+        false,
+        "",
+        tree.getSnapshot().index,
+      ).find((r) => r.path === "src")?.open,
+    ).toBe(false);
   });
   it("restores saved branches on a new controller and keeps project caches independent", async () => {
     const { client, saved } = fixture();
@@ -759,19 +768,51 @@ it("collapsing an ancestor cancels a pending directory target before it can crea
   await vi.waitFor(() => expect(saved.get("p")).toEqual([]));
 });
 
-it("a failed parent relist closes current descendants but preserves saved branches for retry", async () => {
-  const { client, saved } = nested();
+it("a failed parent retains expansion intent and Retry restores descendants without manual reopening", async () => {
+  const { client, saved, rows } = nested();
+  rows.get("")!.push(entry("sibling", "dir"));
+  saved.set("p", ["deep", "deep/inner"]);
+  const original = vi.mocked(client.list).getMockImplementation()!;
+  vi.mocked(client.list).mockImplementation(async (id, path) => {
+    if (path === "deep") throw new Error("Temporarily denied");
+    return original(id, path);
+  });
   const tree = new ProjectTree(project, client);
   await tree.load();
-  await tree.openDirectory("deep/inner");
-  await vi.waitFor(() => expect(saved.get("p")).toEqual(["deep", "deep/inner"]));
-  vi.mocked(client.list).mockRejectedValueOnce(new Error("Denied"));
-  await tree.list("deep", true);
-  expect([...tree.getSnapshot().open]).toEqual([]);
-  expect(saved.get("p")).toEqual(["deep", "deep/inner"]);
+  expect([...tree.getSnapshot().open]).toEqual(["deep", "deep/inner"]);
+  for (const query of ["", "deep"]) {
+    const state = tree.getSnapshot();
+    expect(
+      flatten(state.folders, state.open, false, query, state.index).find((r) => r.path === "deep")
+        ?.open,
+    ).toBe(false);
+  }
+  const deniedRequests = vi
+    .mocked(client.list)
+    .mock.calls.filter(([, path]) => path === "deep").length;
+  await tree.toggle("sibling");
+  await vi.waitFor(() =>
+    expect(saved.get("p")?.toSorted()).toEqual(["deep", "deep/inner", "sibling"]),
+  );
+  expect(vi.mocked(client.list).mock.calls.filter(([, path]) => path === "deep")).toHaveLength(
+    deniedRequests,
+  );
+  vi.mocked(client.list).mockImplementation(original);
+  // Matches the Inspector Retry action: one toggle must reopen the whole saved subtree.
   await tree.toggle("deep");
-  await tree.toggle("deep/inner");
-  expect(tree.getSnapshot().open.has("deep/inner")).toBe(true);
+  expect(tree.getSnapshot().folders.get("deep/inner")?.state).toBe("ready");
+  const recovered = tree.getSnapshot();
+  expect(
+    flatten(recovered.folders, recovered.open, false, "", recovered.index).find(
+      (r) => r.path === "deep/inner",
+    )?.open,
+  ).toBe(true);
+  await tree.toggle("sibling");
+  await vi.waitFor(() => expect(saved.get("p")).toEqual(["deep", "deep/inner"]));
+  const restarted = new ProjectTree(project, client);
+  await restarted.load();
+  expect(restarted.getSnapshot().folders.get("deep/inner")?.state).toBe("ready");
+  expect(restarted.getSnapshot().open.has("deep/inner")).toBe(true);
 });
 
 it("an intent captured before a hide stays cancelled after reopening", async () => {
@@ -874,4 +915,40 @@ it("retains saved nested expansion intent through a temporary root failure, Retr
   await restarted.load();
   expect(restarted.getSnapshot().folders.get("deep/inner")?.state).toBe("ready");
   expect(restarted.getSnapshot().open.has("deep/inner")).toBe(true);
+});
+
+it("Files refresh preserves descendants behind an unavailable ancestor through later save and Retry", async () => {
+  const { client, saved, rows } = nested();
+  rows.set("deep/inner", [entry("more", "dir")]);
+  rows.set("deep/inner/more", [entry("leaf")]);
+  rows.get("")!.push(entry("sibling", "dir"));
+  saved.set("p", ["deep", "deep/inner", "deep/inner/more"]);
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  const original = vi.mocked(client.list).getMockImplementation()!;
+  vi.mocked(client.list)
+    .mockClear()
+    .mockImplementation(async (id, path) => {
+      if (path === "deep") throw new Error("Temporarily denied");
+      return original(id, path);
+    });
+  await tree.refresh();
+  expect([...tree.getSnapshot().open]).toEqual(["deep", "deep/inner", "deep/inner/more"]);
+  expect(vi.mocked(client.list).mock.calls.map(([, path]) => path)).toEqual(["", "deep"]);
+  await tree.toggle("sibling");
+  await vi.waitFor(() =>
+    expect(saved.get("p")).toEqual(["deep", "deep/inner", "deep/inner/more", "sibling"]),
+  );
+  vi.mocked(client.list).mockImplementation(original);
+  await tree.toggle("deep");
+  const state = tree.getSnapshot();
+  expect(
+    flatten(state.folders, state.open, false, "", state.index).find(
+      (r) => r.path === "deep/inner/more",
+    )?.open,
+  ).toBe(true);
+  const restarted = new ProjectTree(project, client);
+  await restarted.load();
+  expect(restarted.getSnapshot().open.has("deep/inner/more")).toBe(true);
+  expect(restarted.getSnapshot().folders.get("deep/inner/more")?.state).toBe("ready");
 });

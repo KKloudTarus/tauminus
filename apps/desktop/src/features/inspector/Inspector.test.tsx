@@ -619,3 +619,36 @@ it("keeps an enabled tab reachable by keyboard after Changes refresh fails offli
   expect(document.activeElement?.textContent).toBe("Files");
   await view.unmount();
 });
+
+it("Retry restores saved nested descendants after a denied startup listing while filtered rows stay closed", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/inner", "dir");
+  await f.files.create("p", "src/inner/leaf.txt", "file");
+  vi.mocked(f.client.branches).mockResolvedValue(["src", "src/inner"]);
+  const original = vi.mocked(f.client.list).getMockImplementation()!;
+  let denied = true;
+  vi.mocked(f.client.list).mockImplementation(async (id, path) => {
+    if (path === "src" && denied) throw new Error("Temporarily denied");
+    return original(id, path);
+  });
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await expect.element(view.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
+  expect(row("src").getAttribute("aria-expanded")).toBe("false");
+  const filter = view.getByRole("textbox", { name: "Filter listed files" });
+  await filter.fill("src");
+  expect(row("src").getAttribute("aria-expanded")).toBe("false");
+  expect(row("src/inner")).toBeNull();
+  await filter.fill("");
+  denied = false;
+  await view.getByRole("button", { name: "Retry", exact: true }).click();
+  await vi.waitFor(() => expect(row("src/inner")?.getAttribute("aria-expanded")).toBe("true"));
+  expect(row("src/inner/leaf.txt")).not.toBeNull();
+  await view.getByRole("button", { name: "Collapse all", exact: true }).click();
+  await vi.waitFor(() => expect(vi.mocked(f.client.saveBranches).mock.lastCall?.[1]).toEqual([]));
+  expect(row("src").getAttribute("aria-expanded")).toBe("false");
+  await view.unmount();
+});
