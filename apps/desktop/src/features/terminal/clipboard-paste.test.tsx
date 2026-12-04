@@ -503,6 +503,75 @@ describe("multi-line paste confirmation and targets", () => {
     });
   });
 
+  it("discards queued Enter on a broadcast peer when the peer paste confirmation is cancelled", async () => {
+    const sessions = new FakeSessions();
+    const prodFeed = new Feed({ paste: "always" });
+    const peerFeed = new Feed({ paste: "ask" });
+    let resolveCheck: (() => void) | undefined;
+    const guard: GuardSource = {
+      active: () => true,
+      prod: () => true,
+      name: () => "prod-db",
+      subscribe: () => () => {},
+      check: () =>
+        new Promise((resolve) => {
+          resolveCheck = () => resolve({ class: "clean", findings: [], incomplete: false });
+        }),
+    };
+    const prod = new TerminalController(sessions, {
+      spec: hostSpec("h-prod", "prod-db"),
+      config: prodFeed,
+      guard,
+    });
+    const peer = new TerminalController(sessions, {
+      spec: hostSpec("h-dev", "dev-box"),
+      config: peerFeed,
+    });
+    prod.setInputListener((data) => peer.typeShared(data));
+    controllers.push(prod, peer);
+
+    const screen = await render(
+      <div style={{ width: 640, height: 320 }}>
+        <TerminalView controller={prod} className="h-1/2 w-full" />
+        <TerminalView controller={peer} className="h-1/2 w-full" />
+      </div>,
+    );
+    await vi.waitFor(() => {
+      expect(prod.status.kind).toBe("running");
+      expect(peer.status.kind).toBe("running");
+    });
+
+    prod.terminal.paste("echo one\necho two");
+    // Press Enter while the source guard check is still pending.
+    prod.terminal.input("\r");
+
+    await vi.waitFor(() => expect(resolveCheck).toBeDefined());
+    resolveCheck!();
+    resolveCheck = undefined;
+
+    // Approve the source paste; the peer queues its own paste confirmation and
+    // holds the broadcast Enter behind it.
+    await expect.element(screen.getByTestId("guard-dialog")).toBeVisible();
+    await screen.getByRole("button", { name: "Paste" }).click();
+
+    await vi.waitFor(() => {
+      if (resolveCheck) {
+        const done = resolveCheck;
+        resolveCheck = undefined;
+        done();
+      }
+      expect(sessions.writes.get(prod.sessionId!)).toEqual(["echo one\recho two", "\r"]);
+    });
+
+    // Cancel the peer's paste confirmation: neither the paste nor the queued
+    // Enter should be sent to the peer.
+    await expect.element(screen.getByTestId("paste-dialog")).toBeVisible();
+    expect(sessions.writes.get(peer.sessionId!)).toEqual([]);
+    await screen.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(screen.getByTestId("paste-dialog")).not.toBeInTheDocument();
+    expect(sessions.writes.get(peer.sessionId!)).toEqual([]);
+  });
+
   it("prompts for an unbracketed multi-line paste that begins with an escape character", async () => {
     const sessions = new FakeSessions();
     const feed = new Feed({ paste: "ask" });

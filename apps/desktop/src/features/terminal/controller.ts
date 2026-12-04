@@ -965,7 +965,11 @@ export class TerminalController {
     return head?.kind === "paste" ? head.request : undefined;
   };
 
-  /** Answers the pending multi-line paste confirmation; true sends the paste. */
+  /**
+   * Answers the pending multi-line paste confirmation; true sends the paste
+   * and any input queued behind it, false drops the paste and discards input
+   * queued behind it so a follow-up Enter never submits an unrelated prompt.
+   */
   answerPaste(paste: boolean): void {
     const pending = this.#pasteQueue.shift();
     if (!pending || pending.kind !== "paste") return;
@@ -974,7 +978,7 @@ export class TerminalController {
     }
     while (this.#pasteQueue[0]?.kind === "input") {
       const next = this.#pasteQueue.shift();
-      if (next && !this.#disposed && !this.#inputLocked()) {
+      if (paste && next && !this.#disposed && !this.#inputLocked()) {
         this.#flushHeldInput(next.data, next.broadcast);
       }
     }
