@@ -16,7 +16,6 @@ import {
   type HistorySuggestionSource,
 } from "@/features/complete/history-suggestion.ts";
 import { environmentSummary } from "./preflight-summary.ts";
-import { formatEndpoint } from "@/features/ssh/destination.ts";
 import type { RendererPreference } from "@/features/terminal/renderer.ts";
 import { Broadcast, typedByUser } from "@/features/workspace/broadcast.ts";
 import { WorkspaceSaver, templateOf, workspaceSpecOf } from "@/features/workspace/persist.ts";
@@ -3438,9 +3437,7 @@ export class AppShell {
       spec?.kind === "runtime" ||
       spec?.kind === "runtime-new"
         ? spec.label
-        : spec?.kind === "ssh"
-          ? formatEndpoint(spec.target.destination)
-          : "Local";
+        : "Local";
     return (entry) => {
       this.#history
         ?.record({

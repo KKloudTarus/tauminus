@@ -34,11 +34,6 @@ async function addHost(page: Page): Promise<void> {
   await expect(frame(page).addHostDialog).toBeVisible();
 }
 
-async function connectDialog(page: Page): Promise<void> {
-  await palette(page).runPersistently("connect to ssh host");
-  await expect(dialogs(page).connect).toBeVisible();
-}
-
 interface Screen {
   /** The file name stem. */
   readonly name: string;
@@ -83,14 +78,14 @@ export const SCREENS: readonly Screen[] = [
       await palette(page).open();
     },
   },
-  { name: "connect", scenario: "first-launch", open: connectDialog },
   {
     name: "host-key",
     scenario: "first-launch",
     open: async (page) => {
-      await connectDialog(page);
-      await dialogs(page).connect.getByLabel("Destination").fill("alice@prompt.test");
-      await dialogs(page).connect.getByRole("button", { name: "Connect" }).click();
+      await showSidebar(page);
+      await frame(page).addHost({ name: "prompt", address: "prompt.test", user: "alice" });
+      await showSidebar(page);
+      await frame(page).connectHost("prompt");
       await expect(dialogs(page).trustOnce).toBeVisible();
     },
   },

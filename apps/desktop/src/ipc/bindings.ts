@@ -152,15 +152,6 @@ export const commands = {
 	/**  Reports bytes the terminal view has finished parsing, for flow control. */
 	sessionAcknowledge: (id: SessionHandle, bytes: number) => typedError<null, CommandError>(__TAURI_INVOKE("session_acknowledge", { id, bytes })),
 	sessionClose: (id: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id })),
-	/**
-	 *  Connects to an SSH host and opens a shell. Questions for the user arrive
-	 *  on `on_prompt`; answer each with `ssh_prompt_reply`.
-	 * 
-	 *  A `ProxyCommand` is refused here: the shell would run it, and it must not
-	 *  come from the webview. Saved hosts imported from `~/.ssh/config` connect
-	 *  through `host_connect` instead, which reads theirs from the store.
-	 */
-	sshOpen: (target: SshTargetSpec, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("ssh_open", { target, size, onOutput, onExit, onPrompt })),
 	/**  Answers a prompt. Returns false when the prompt is no longer waiting. */
 	sshPromptReply: (id: number, answer: AnswerSpec) => __TAURI_INVOKE<boolean>("ssh_prompt_reply", { id, answer }),
 	hostOpenBegin: (hostId: string, kind: HostOpenKind) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId, kind })),

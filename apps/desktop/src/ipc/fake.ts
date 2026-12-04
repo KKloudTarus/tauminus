@@ -454,9 +454,7 @@ export const fakeSessions: SessionClient = {
     const id = nextId;
     nextId += 1;
     const shell = new FakeShell(id, size, events, banner);
-    shell.vaultHost =
-      (spec.kind === "host" || spec.kind === "ssh") &&
-      spec.target.destination.host === "vault.test";
+    shell.vaultHost = spec.kind === "host" && spec.target.destination.host === "vault.test";
     return shell;
   },
 };

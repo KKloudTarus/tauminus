@@ -55,7 +55,6 @@ function effectOf(
     case undefined:
     case "local":
       return { line: `This is a local shell. Closing the ${what} ends its process.`, ends: true };
-    case "ssh":
     case "host":
       return {
         line: "This is a plain SSH session. Closing ends the remote process.",
