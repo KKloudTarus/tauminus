@@ -38,12 +38,15 @@ describe("isMultiLinePaste", () => {
     expect(isMultiLinePaste("echo 1\necho 2\necho 3")).toBe(true);
     expect(isMultiLinePaste(`${start}echo 1\necho 2\necho 3${end}`)).toBe(true);
     expect(isMultiLinePaste("echo 1\r\necho 2")).toBe(true);
+    expect(isMultiLinePaste("\u001b[31mhello\nrm -rf /")).toBe(true);
+    expect(isMultiLinePaste("\u001b[31mhello\rworld")).toBe(true);
   });
 
   it("ignores single keys, single-line pastes, escape sequences and IME input", () => {
     expect(isMultiLinePaste("\r")).toBe(false);
     expect(isMultiLinePaste("\n")).toBe(false);
     expect(isMultiLinePaste("\u001b\r")).toBe(false);
+    expect(isMultiLinePaste("\u001b[A")).toBe(false);
     expect(isMultiLinePaste("echo hello")).toBe(false);
     expect(isMultiLinePaste("echo hello\r")).toBe(false);
     expect(isMultiLinePaste(`${start}echo hello${end}`)).toBe(false);

@@ -254,7 +254,7 @@ export class TerminalController {
   /** The guard's question, while the user decides. */
   #guardRequest: { request: GuardRequest; resolve: (run: boolean) => void } | undefined;
   /** Pending multi-line paste confirmations for non-guarded hosts, oldest first. */
-  #pasteQueue: { request: PasteRequest; data: string }[] = [];
+  #pasteQueue: { request: PasteRequest; data: string; broadcast?: () => void }[] = [];
   /** Backend OSC 52 clipboard policy gate; absent means fail closed. */
   readonly #clipboardGate: ClipboardGateClient | undefined;
   readonly #onClipboardHostAllowed:
@@ -519,10 +519,20 @@ export class TerminalController {
       this.#noteTyping(data);
       this.#checkFill();
       // Wheel scrolling and Alt+click send arrow keys worked out from this
-      // pane's screen; they mean nothing in another.
-      if (!this.#fromPointer) this.#onInput?.(data);
+      // pane's screen; they mean nothing in another. Pastes that require
+      // confirmation hold broadcast delivery until this pane confirms them.
+      const broadcast = !this.#fromPointer;
+      const holdBroadcast =
+        broadcast &&
+        data !== "\u0003" &&
+        ((this.#guard !== undefined &&
+          this.#guardSource?.active() === true &&
+          (isMultiLinePaste(data) || pastedText(data) !== undefined)) ||
+          ((this.#config.paste === "ask" || this.#guardSource?.prod() === true) &&
+            isMultiLinePaste(data)));
+      if (broadcast && !holdBroadcast) this.#onInput?.(data);
       if (data === "\u0003") this.interrupt();
-      else this.type(data);
+      else this.type(data, { paste: true, broadcast: holdBroadcast });
     });
     this.terminal.onBinary((data) => {
       if (!this.#inputLocked()) {
@@ -825,6 +835,7 @@ export class TerminalController {
     const pasted = pastedText(data);
     this.type(
       pasted === undefined ? data : asPaste(pasted, this.terminal.modes.bracketedPasteMode),
+      { paste: true },
     );
   }
 
@@ -855,25 +866,39 @@ export class TerminalController {
   /**
    * Sends `data` as typed keys: through the prod guard when the host has
    * one, which asks before anything with Enter in it runs, and into the
-   * history as the user's own input would go. Multi-line pastes on non-guarded
-   * hosts ask when `terminal.paste` is `"ask"`.
+   * history as the user's own input would go. Multi-line paste input on
+   * non-guarded hosts asks when `terminal.paste` is `"ask"` (and always on
+   * production hosts); programmatic calls such as startup snippets are not
+   * gated by `terminal.paste`. When `broadcast` is set, pastes are held from
+   * broadcast peers until this pane confirms and delivers them.
    */
-  type(data: string): void {
+  type(data: string, options?: { paste?: boolean; broadcast?: boolean }): void {
     if (this.#inputLocked()) return;
     if (!TERMINAL_REPLY.test(data)) this.#used = true;
     // Broadcast keys and snippets type on the line as the user's own do.
     this.#noteTyping(data);
     this.#checkFill();
+    const fromPaste = options?.paste === true;
+    const broadcast = options?.broadcast === true ? () => this.#onInput?.(data) : undefined;
     if (this.#guard && this.#guardSource?.active()) {
-      this.#guard.input(data);
+      const defer = fromPaste && (isMultiLinePaste(data) || pastedText(data) !== undefined);
+      if (defer) {
+        this.#guard.input(data, broadcast);
+      } else {
+        broadcast?.();
+        this.#guard.input(data);
+      }
     } else if (
+      fromPaste &&
       (this.#config.paste === "ask" || this.#guardSource?.prod()) &&
       isMultiLinePaste(data)
     ) {
-      this.#enqueuePaste(data);
+      this.#enqueuePaste(data, broadcast);
     } else if (this.#guard) {
+      broadcast?.();
       this.#guard.input(data);
     } else {
+      broadcast?.();
       this.#deliver(data);
     }
   }
@@ -884,12 +909,16 @@ export class TerminalController {
     this.#input.push({ kind: "text", data });
   }
 
-  #enqueuePaste(data: string): void {
+  #enqueuePaste(data: string, broadcast?: () => void): void {
     const request: PasteRequest = {
       text: pasteBody(data),
       lines: pasteLineCount(data),
     };
-    this.#pasteQueue.push({ request, data });
+    this.#pasteQueue.push({
+      request,
+      data,
+      ...(broadcast ? { broadcast } : {}),
+    });
     this.#notify();
   }
 
@@ -907,10 +936,15 @@ export class TerminalController {
     const pending = this.#pasteQueue.shift();
     if (!pending) return;
     if (paste && !this.#disposed && !this.#inputLocked()) {
-      if (this.#guard) {
-        this.#guard.input(pending.data);
+      if (this.#guard && this.#guardSource?.active()) {
+        this.#guard.input(pending.data, pending.broadcast);
       } else {
-        this.#deliver(pending.data);
+        pending.broadcast?.();
+        if (this.#guard) {
+          this.#guard.input(pending.data);
+        } else {
+          this.#deliver(pending.data);
+        }
       }
     }
     this.#notify();

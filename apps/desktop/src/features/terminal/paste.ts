@@ -57,14 +57,16 @@ export function pasteLineCount(data: string): number {
 /**
  * Whether `data` is a multi-line paste (two or more lines) that should ask for
  * confirmation before sending when `terminal.paste` is `"ask"`. Single-key
- * Enters, single-line pastes, escape sequences and IME compositions return false.
+ * Enters, single-line pastes, single-line escape sequences (such as Alt+Enter
+ * or terminal replies) and IME compositions return false, while unbracketed
+ * multi-line pastes starting with an escape character still return true.
  */
 export function isMultiLinePaste(data: string): boolean {
   const bracketed = pastedText(data);
   if (bracketed !== undefined) {
     return pasteLineCount(bracketed) > 1;
   }
-  if (data.length <= 1 || data.startsWith("\u001b")) return false;
+  if (data.length <= 1) return false;
   return pasteLineCount(data) > 1;
 }
 
