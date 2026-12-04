@@ -231,6 +231,11 @@ export class CommandGuard {
     this.#host = host;
   }
 
+  /** Whether a check or confirmation is currently queued in this guard. */
+  get pending(): boolean {
+    return this.#queued > 0;
+  }
+
   /** Input from the terminal: keystrokes, pastes, and terminal replies. */
   input(data: string, onSent?: () => void): void {
     if (this.#disposed) return;

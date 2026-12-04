@@ -253,8 +253,16 @@ export class TerminalController {
   readonly #parseWaiters = new Set<() => void>();
   /** The guard's question, while the user decides. */
   #guardRequest: { request: GuardRequest; resolve: (run: boolean) => void } | undefined;
-  /** Pending multi-line paste confirmations for non-guarded hosts, oldest first. */
-  #pasteQueue: { request: PasteRequest; data: string; broadcast?: () => void }[] = [];
+  /** Pending multi-line paste confirmations and input queued behind them, oldest first. */
+  #pasteQueue: (
+    | {
+        readonly kind: "paste";
+        readonly request: PasteRequest;
+        readonly data: string;
+        readonly broadcast?: () => void;
+      }
+    | { readonly kind: "input"; readonly data: string; readonly broadcast?: () => void }
+  )[] = [];
   /** Backend OSC 52 clipboard policy gate; absent means fail closed. */
   readonly #clipboardGate: ClipboardGateClient | undefined;
   readonly #onClipboardHostAllowed:
@@ -520,14 +528,17 @@ export class TerminalController {
       this.#checkFill();
       // Wheel scrolling and Alt+click send arrow keys worked out from this
       // pane's screen; they mean nothing in another. Pastes that require
-      // confirmation hold broadcast delivery until this pane confirms them.
+      // confirmation — and any input typed behind them while pending — hold
+      // broadcast delivery until confirmed or dropped so peers stay in order.
       const broadcast = !this.#fromPointer;
       const holdBroadcast =
         broadcast &&
         data !== "\u0003" &&
-        ((this.#guard !== undefined &&
-          this.#guardSource?.active() === true &&
-          (isMultiLinePaste(data) || pastedText(data) !== undefined)) ||
+        (this.#pasteQueue.length > 0 ||
+          this.#guard?.pending === true ||
+          (this.#guard !== undefined &&
+            this.#guardSource?.active() === true &&
+            (isMultiLinePaste(data) || pastedText(data) !== undefined)) ||
           ((this.#config.paste === "ask" || this.#guardSource?.prod() === true) &&
             isMultiLinePaste(data)));
       if (broadcast && !holdBroadcast) this.#onInput?.(data);
@@ -880,8 +891,27 @@ export class TerminalController {
     this.#checkFill();
     const fromPaste = options?.paste === true;
     const broadcast = options?.broadcast === true ? () => this.#onInput?.(data) : undefined;
+    if (this.#pasteQueue.length > 0) {
+      if (
+        fromPaste &&
+        (this.#config.paste === "ask" || this.#guardSource?.prod()) &&
+        isMultiLinePaste(data)
+      ) {
+        this.#enqueuePaste(data, broadcast);
+      } else {
+        this.#pasteQueue.push({
+          kind: "input",
+          data,
+          ...(broadcast ? { broadcast } : {}),
+        });
+      }
+      return;
+    }
     if (this.#guard && this.#guardSource?.active()) {
-      const defer = fromPaste && (isMultiLinePaste(data) || pastedText(data) !== undefined);
+      const defer =
+        broadcast !== undefined &&
+        (this.#guard.pending ||
+          (fromPaste && (isMultiLinePaste(data) || pastedText(data) !== undefined)));
       if (defer) {
         this.#guard.input(data, broadcast);
       } else {
@@ -915,6 +945,7 @@ export class TerminalController {
       lines: pasteLineCount(data),
     };
     this.#pasteQueue.push({
+      kind: "paste",
       request,
       data,
       ...(broadcast ? { broadcast } : {}),
@@ -929,26 +960,39 @@ export class TerminalController {
   }
 
   /** Pending multi-line paste confirmation, if any. For `useSyncExternalStore`. */
-  getPasteRequest = (): PasteRequest | undefined => this.#pasteQueue[0]?.request;
+  getPasteRequest = (): PasteRequest | undefined => {
+    const head = this.#pasteQueue[0];
+    return head?.kind === "paste" ? head.request : undefined;
+  };
 
   /** Answers the pending multi-line paste confirmation; true sends the paste. */
   answerPaste(paste: boolean): void {
     const pending = this.#pasteQueue.shift();
-    if (!pending) return;
+    if (!pending || pending.kind !== "paste") return;
     if (paste && !this.#disposed && !this.#inputLocked()) {
-      if (this.#guard && this.#guardSource?.active()) {
-        this.#guard.input(pending.data, pending.broadcast);
-      } else {
-        pending.broadcast?.();
-        if (this.#guard) {
-          this.#guard.input(pending.data);
-        } else {
-          this.#deliver(pending.data);
-        }
+      this.#flushHeldInput(pending.data, pending.broadcast);
+    }
+    while (this.#pasteQueue[0]?.kind === "input") {
+      const next = this.#pasteQueue.shift();
+      if (next && !this.#disposed && !this.#inputLocked()) {
+        this.#flushHeldInput(next.data, next.broadcast);
       }
     }
     this.#notify();
     if (this.#pasteQueue.length === 0) this.focus();
+  }
+
+  #flushHeldInput(data: string, broadcast?: () => void): void {
+    if (this.#guard && this.#guardSource?.active()) {
+      this.#guard.input(data, broadcast);
+    } else {
+      broadcast?.();
+      if (this.#guard) {
+        this.#guard.input(data);
+      } else {
+        this.#deliver(data);
+      }
+    }
   }
 
   /** Quiet notice when an OSC 52 request was denied by clipboard policy. */

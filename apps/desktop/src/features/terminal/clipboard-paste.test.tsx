@@ -439,6 +439,70 @@ describe("multi-line paste confirmation and targets", () => {
     });
   });
 
+  it("keeps broadcast write order when Enter is pressed while a guarded paste check is pending", async () => {
+    const sessions = new FakeSessions();
+    const feed = new Feed({ paste: "always" });
+    let resolveCheck: (() => void) | undefined;
+    const guard: GuardSource = {
+      active: () => true,
+      prod: () => true,
+      name: () => "prod-db",
+      subscribe: () => () => {},
+      check: () =>
+        new Promise((resolve) => {
+          resolveCheck = () => resolve({ class: "clean", findings: [], incomplete: false });
+        }),
+    };
+    const prod = new TerminalController(sessions, {
+      spec: hostSpec("h-prod", "prod-db"),
+      config: feed,
+      guard,
+    });
+    const peer = new TerminalController(sessions, {
+      spec: hostSpec("h-dev", "dev-box"),
+      config: feed,
+    });
+    prod.setInputListener((data) => peer.typeShared(data));
+    controllers.push(prod, peer);
+
+    const screen = await render(
+      <div style={{ width: 640, height: 320 }}>
+        <TerminalView controller={prod} className="h-1/2 w-full" />
+        <TerminalView controller={peer} className="h-1/2 w-full" />
+      </div>,
+    );
+    await vi.waitFor(() => {
+      expect(prod.status.kind).toBe("running");
+      expect(peer.status.kind).toBe("running");
+    });
+
+    prod.terminal.paste("echo one\necho two");
+    // Press Enter while the guard check for the paste is still in flight.
+    prod.terminal.input("\r");
+
+    // Neither pane receives Enter ahead of the paste.
+    expect(sessions.writes.get(prod.sessionId!)).toEqual([]);
+    expect(sessions.writes.get(peer.sessionId!)).toEqual([]);
+
+    await vi.waitFor(() => expect(resolveCheck).toBeDefined());
+    resolveCheck!();
+
+    await expect.element(screen.getByTestId("guard-dialog")).toBeVisible();
+    expect(sessions.writes.get(peer.sessionId!)).toEqual([]);
+
+    await screen.getByRole("button", { name: "Paste" }).click();
+    // Resolve the guard check for the queued Enter as well, if it runs.
+    await vi.waitFor(() => {
+      if (resolveCheck) {
+        const done = resolveCheck;
+        resolveCheck = undefined;
+        done();
+      }
+      expect(sessions.writes.get(prod.sessionId!)).toEqual(["echo one\recho two", "\r"]);
+      expect(sessions.writes.get(peer.sessionId!)).toEqual(["echo one\recho two", "\r"]);
+    });
+  });
+
   it("prompts for an unbracketed multi-line paste that begins with an escape character", async () => {
     const sessions = new FakeSessions();
     const feed = new Feed({ paste: "ask" });
