@@ -75,6 +75,15 @@ pub struct Skipped {
     pub reason: &'static str,
 }
 
+/// A plain key on record for a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedKey<'a> {
+    pub location: &'a Location,
+    pub key: &'a PublicKey,
+    /// The line names this host alone, so removing it touches no other.
+    pub only_this_host: bool,
+}
+
 /// The outcome of checking a server's key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -170,6 +179,19 @@ impl KnownHosts {
         }
     }
 
+    /// The plain keys recorded for `host` on `port`, in file order, each
+    /// with its line and whether that line names this host alone. O(n).
+    pub fn saved_keys(&self, host: &str, port: u16) -> Vec<SavedKey<'_>> {
+        let name = host_name(host, port);
+        self.matching(&name, |m| m == Marker::None)
+            .map(|(entry, key)| SavedKey {
+                location: &entry.location,
+                key,
+                only_this_host: entry.names_only(&name),
+            })
+            .collect()
+    }
+
     /// Certificate authorities trusted to sign host keys for `host`.
     pub fn authorities_for(&self, host: &str, port: u16) -> Vec<&PublicKey> {
         let name = host_name(host, port);
@@ -229,6 +251,17 @@ impl Entry {
                 key
             })
             .as_ref()
+    }
+
+    /// The line is for `name` and nothing else: hashed from it, or one
+    /// pattern without wildcards that is the name.
+    fn names_only(&self, name: &str) -> bool {
+        match &self.hosts {
+            Hosts::Patterns(patterns) => {
+                matches!(&patterns[..], [(false, pattern)] if pattern == name)
+            }
+            Hosts::Hashed { .. } => self.matches(name),
+        }
     }
 
     fn matches(&self, name: &str) -> bool {
@@ -366,6 +399,28 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> Hmac<Sha1> {
         <Hmac<Sha1> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(message);
     mac
+}
+
+/// `contents` of a `known_hosts` file without the plain lines that record a
+/// key for `host` on `port` alone. Comments, markers, lines for other hosts
+/// and lines that do not parse stay as they were. O(n).
+pub fn without_host(contents: &str, host: &str, port: u16) -> String {
+    let name = host_name(host, port);
+    let mut kept = String::with_capacity(contents.len());
+    for line in contents.split_inclusive('\n') {
+        let location = Location {
+            file: PathBuf::new(),
+            line: 0,
+        };
+        let drop = matches!(
+            parse_line(line, location),
+            Ok(Some(entry)) if entry.marker == Marker::None && entry.names_only(&name)
+        );
+        if !drop {
+            kept.push_str(line);
+        }
+    }
+    kept
 }
 
 /// A new line recording `key` for `host`, with the host name hashed so a

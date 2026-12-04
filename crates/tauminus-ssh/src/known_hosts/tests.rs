@@ -331,3 +331,38 @@ fn host_matching_agrees_with_ssh_keygen() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn without_host_drops_only_lines_for_that_host_alone() {
+    let hashed = hashed_line("db", 22, &key(ED1)).unwrap();
+    let contents = format!(
+        "# comment\ndb {ED1}\n{hashed}\nDB {EC1}\n[db]:2222 {ED1}\n\
+         db,web {ED1}\nd* {ED1}\n@revoked db {ED2}\n@cert-authority db {CA1}\nweb {ED1}\nnot a line\n"
+    );
+    assert_eq!(
+        without_host(&contents, "db", 22),
+        format!(
+            "# comment\n[db]:2222 {ED1}\ndb,web {ED1}\nd* {ED1}\n@revoked db {ED2}\n\
+             @cert-authority db {CA1}\nweb {ED1}\nnot a line\n"
+        )
+    );
+    assert_eq!(
+        without_host(&format!("[db]:2222 {ED1}"), "db", 2222),
+        "",
+        "the last line needs no newline"
+    );
+}
+
+#[test]
+fn saved_keys_say_which_lines_name_the_host_alone() {
+    let hashed = hashed_line("db", 22, &key(ED1)).unwrap();
+    let hosts = known(&format!(
+        "db {ED1}\n{hashed}\ndb,web {EC1}\n@revoked db {ED2}\n"
+    ));
+    let saved: Vec<(usize, bool)> = hosts
+        .saved_keys("db", 22)
+        .iter()
+        .map(|s| (s.location.line, s.only_this_host))
+        .collect();
+    assert_eq!(saved, [(1, true), (2, true), (3, false)]);
+}

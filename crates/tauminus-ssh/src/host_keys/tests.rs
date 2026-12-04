@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use tauminus_app::ports::{Answer, BoxFuture, Prompt, Prompter};
+use tauminus_app::ports::{Answer, BoxFuture, ChangedKey, Prompt, Prompter};
 
 use super::*;
 
@@ -88,7 +88,47 @@ async fn check_with(
     prompter: &Arc<dyn Prompter>,
 ) -> Result<(), ConnectError> {
     let known = store.load().await?;
-    store.check(&known, host, port, presented, prompter).await
+    store
+        .check(&known, host, port, presented, prompter, None)
+        .await
+}
+
+/// [`check_with`] for a user who chose to replace the key `fingerprint`
+/// of `host`, with no one to answer a prompt.
+async fn replacing(
+    store: &HostKeyStore,
+    host: &str,
+    port: u16,
+    presented: &PublicKey,
+    approved: (&str, u16, &str),
+) -> Result<(), ConnectError> {
+    let known = store.load().await?;
+    let (host_ok, port_ok, fingerprint) = approved;
+    let replace = KeyReplacement {
+        host: host_ok.to_owned(),
+        port: port_ok,
+        fingerprint: fingerprint.to_owned(),
+    };
+    let prompter: Arc<dyn Prompter> = ScriptedPrompter::answering(vec![]);
+    store
+        .check(
+            &known,
+            host,
+            port,
+            &Presented::Key(presented),
+            &prompter,
+            Some(&replace),
+        )
+        .await
+}
+
+fn fingerprint(text: &str) -> String {
+    key(text).fingerprint(HashAlg::Sha256).to_string()
+}
+
+/// A hashed line for `host`, as Tauminus writes one.
+fn own_line(host: &str, port: u16, text: &str) -> String {
+    known_hosts::hashed_line(host, port, &key(text)).unwrap()
 }
 
 fn as_dyn(prompter: &Arc<ScriptedPrompter>) -> Arc<dyn Prompter> {
@@ -205,6 +245,170 @@ async fn changed_key_is_refused_without_asking() {
         prompter.asked().is_empty(),
         "a changed key is never offered for trust"
     );
+}
+
+#[tokio::test]
+async fn a_changed_key_names_the_saved_key_too() {
+    let fixture = Fixture::new("both", &format!("db {ED1}\n"));
+    let prompter = ScriptedPrompter::answering(vec![]);
+    let k = key(ED2);
+    let result = check_with(
+        &fixture.store,
+        "db",
+        22,
+        &Presented::Key(&k),
+        &as_dyn(&prompter),
+    )
+    .await;
+    match result {
+        Err(ConnectError::HostKeyChanged {
+            fingerprint: offered,
+            detail,
+            ..
+        }) => {
+            assert_eq!(offered, fingerprint(ED2));
+            assert_eq!(
+                *detail,
+                ChangedKey {
+                    algorithm: "ssh-ed25519".into(),
+                    saved_algorithm: "ssh-ed25519".into(),
+                    saved_fingerprint: fingerprint(ED1),
+                    replaceable: false,
+                },
+                "the saved line is in a file Tauminus never writes"
+            );
+        }
+        other => panic!("expected HostKeyChanged, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn replacing_rewrites_only_the_hosts_own_lines() {
+    let fixture = Fixture::new("replace", "");
+    std::fs::create_dir_all(fixture.own().parent().unwrap()).unwrap();
+    let web = own_line("web", 22, ED1);
+    std::fs::write(
+        fixture.own(),
+        format!(
+            "# kept\n{}\n{web}\n{}\n",
+            own_line("db", 22, ED1),
+            own_line("db", 22, EC1)
+        ),
+    )
+    .unwrap();
+    let new = key(ED2);
+
+    replacing(
+        &fixture.store,
+        "db",
+        22,
+        &new,
+        ("db", 22, &fingerprint(ED2)),
+    )
+    .await
+    .unwrap();
+
+    let written = std::fs::read_to_string(fixture.own()).unwrap();
+    let lines: Vec<&str> = written.lines().collect();
+    assert_eq!(&lines[..2], ["# kept", web.as_str()], "{written}");
+    assert_eq!(
+        lines.len(),
+        3,
+        "both old keys of db gave way to one: {written}"
+    );
+    let known = fixture.store.load().await.unwrap();
+    assert!(matches!(known.verify("db", 22, &new), Verdict::Known(_)));
+    assert!(
+        matches!(known.verify("db", 22, &key(ED1)), Verdict::Changed { .. }),
+        "the replaced key is no longer trusted"
+    );
+    assert!(matches!(
+        known.verify("web", 22, &key(ED1)),
+        Verdict::Known(_)
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(fixture.own())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_holds_only_for_the_key_and_host_the_user_saw() {
+    let fixture = Fixture::new("pinned", "");
+    std::fs::create_dir_all(fixture.own().parent().unwrap()).unwrap();
+    let before = format!("{}\n", own_line("db", 2222, ED1));
+    std::fs::write(fixture.own(), &before).unwrap();
+    let presented = key(ED2);
+    let approvals = [
+        ("db", 2222, fingerprint(EC1)),
+        ("other", 2222, fingerprint(ED2)),
+        ("db", 22, fingerprint(ED2)),
+    ];
+    for (host, port, approved) in &approvals {
+        let result = replacing(
+            &fixture.store,
+            "db",
+            2222,
+            &presented,
+            (host, *port, approved),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(ConnectError::HostKeyChanged { detail, .. }) if detail.replaceable),
+            "{host}:{port} {approved}: {result:?}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(fixture.own()).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_key_saved_outside_tauminus_is_never_replaced() {
+    let fixture = Fixture::new("theirs", &format!("db {ED1}\n"));
+    let result = replacing(
+        &fixture.store,
+        "db",
+        22,
+        &key(ED2),
+        ("db", 22, &fingerprint(ED2)),
+    )
+    .await;
+    assert!(
+        matches!(&result, Err(ConnectError::HostKeyChanged { detail, .. }) if !detail.replaceable),
+        "{result:?}"
+    );
+    assert!(!fixture.own().exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.dir.join("system_known_hosts")).unwrap(),
+        format!("db {ED1}\n")
+    );
+}
+
+#[tokio::test]
+async fn a_line_shared_with_other_hosts_is_never_replaced() {
+    let fixture = Fixture::new("shared", "");
+    std::fs::create_dir_all(fixture.own().parent().unwrap()).unwrap();
+    for shared in [format!("db,web {ED1}\n"), format!("d* {ED1}\n")] {
+        std::fs::write(fixture.own(), &shared).unwrap();
+        let result = replacing(
+            &fixture.store,
+            "db",
+            22,
+            &key(ED2),
+            ("db", 22, &fingerprint(ED2)),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(ConnectError::HostKeyChanged { detail, .. }) if !detail.replaceable),
+            "{shared}: {result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(fixture.own()).unwrap(), shared);
+    }
 }
 
 #[tokio::test]

@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use support::*;
 use tauminus_app::ports::{
-    Answer, ConnectError, Prompt, Prompter, SshConnector, TerminalEvent, TerminalInput,
+    Answer, ConnectError, KeyReplacement, Prompt, Prompter, SshConnector, TerminalEvent,
+    TerminalInput,
 };
 use tauminus_domain::{AuthMethod, AuthOptions, HostPath, IdentityAgent, Route, TerminalSize};
 use tauminus_ssh::{AgentSource, HostKeyStore, RusshConnector};
@@ -186,6 +187,73 @@ async fn changed_host_key_stops_the_connection() {
         "{error:?}"
     );
     assert_eq!(asked.asked(), Vec::<Prompt>::new());
+}
+
+#[tokio::test]
+async fn a_probe_replaces_a_changed_key_only_once_the_user_chose_that_key() {
+    let Some(sshd_bin) = sshd_binary() else {
+        return;
+    };
+    let other = Scratch::new("old-host-key");
+    keygen(&other.0, &["-q", "-t", "ed25519", "-N", "", "-f", "old"]);
+    let old = std::fs::read_to_string(other.path("old.pub")).unwrap();
+    let client = Client::new("");
+    let key = client.user_key("id", "");
+    let sshd = Sshd::start(
+        &sshd_bin,
+        &[&client.scratch.path("id.pub")],
+        None,
+        SshdOptions::default(),
+    );
+    // Saved by Tauminus itself, for this host alone.
+    let own = client.scratch.path("tauminus_known_hosts");
+    std::fs::write(&own, format!("[127.0.0.1]:{} {old}", sshd.port)).unwrap();
+    let target = target(sshd.endpoint(), vec![], Route::Direct, key_auth(&[key]));
+
+    let silent = ScriptedPrompter::new(vec![]);
+    let error = client
+        .connector
+        .probe(&target, prompter(&silent), Arc::default(), None)
+        .await
+        .unwrap_err();
+    let ConnectError::HostKeyChanged {
+        host,
+        port,
+        fingerprint,
+        detail,
+        ..
+    } = error
+    else {
+        panic!("expected a changed key, got {error:?}");
+    };
+    assert!(detail.replaceable, "only Tauminus's own file holds it");
+
+    let approved = KeyReplacement {
+        host,
+        port,
+        fingerprint,
+    };
+    client
+        .connector
+        .probe(&target, prompter(&silent), Arc::default(), Some(&approved))
+        .await
+        .unwrap();
+    assert_eq!(silent.asked(), Vec::<Prompt>::new());
+    assert!(!std::fs::read_to_string(&own).unwrap().contains(old.trim()));
+
+    let next = ScriptedPrompter::new(vec![]);
+    let mut stream = client
+        .connector
+        .connect(&target, SIZE(), prompter(&next))
+        .await
+        .unwrap();
+    let (_, code) = run_shell(&mut stream, "exit 0\n").await;
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        next.asked(),
+        Vec::<Prompt>::new(),
+        "the new key is the saved one"
+    );
 }
 
 #[tokio::test]
