@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { type HostView, type IdentityView, SessionCommandError } from "@/ipc/index.ts";
 
 import {
+  type HostForm,
   KEY_FILE,
   applyQuick,
   authMethod,
@@ -21,6 +22,7 @@ import {
   parseOptions,
   signsAs,
   toInput,
+  triedIdentity,
   validate,
   withAuth,
   withChoice,
@@ -444,13 +446,28 @@ describe("Add host authentication", () => {
   });
 
   it("offers every other vault key after a refused one, and the tried one never", () => {
+    const others = (form: HostForm) =>
+      otherIdentities(triedIdentity(toInput(form, undefined, VAULT)), VAULT).map((i) => i.id);
     const tried = filled(VAULT);
-    expect(otherIdentities(tried, VAULT).map((i) => i.id)).toEqual(["spare", "yubi"]);
-    expect(otherIdentities({ ...tried, auth: "agent" }, VAULT).map((i) => i.id)).toEqual([
-      "work",
-      "spare",
-      "yubi",
-    ]);
+    expect(others(tried)).toEqual(["spare", "yubi"]);
+    expect(others({ ...tried, auth: "agent" })).toEqual(["work", "spare", "yubi"]);
+  });
+
+  it("never offers again the inherited vault key a saved host was refused with", () => {
+    const deploy = { ...identity("deploy"), name: "Deploy" };
+    const vault = [deploy, SPARE];
+    const host = saved({ user: "vinh" });
+    const form = formFrom(host, vault);
+    const login = inherits("deploy");
+    const tried = triedIdentity(toInput(form, host, vault), login);
+    expect(tried).toBe("deploy");
+    expect(otherIdentities(tried, vault).map((i) => i.id)).toEqual(["spare"]);
+    // The host's own identity is the one tried, inherited or not.
+    const own = saved({ user: "vinh", identity: "spare" });
+    expect(triedIdentity(toInput(formFrom(own, vault), own, vault), login)).toBe("spare");
+    // With a password alone no key was offered, so the inherited one stays.
+    const password = toInput({ ...form, auth: "password" }, host, vault);
+    expect(triedIdentity(password, login)).toBeUndefined();
   });
 });
 
