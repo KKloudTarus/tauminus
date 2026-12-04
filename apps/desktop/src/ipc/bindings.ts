@@ -186,6 +186,28 @@ export const commands = {
 	linkWake: () => __TAURI_INVOKE<void>("link_wake"),
 	/**  Adds a host, or replaces the one with the same id. */
 	hostSave: (host: HostInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
+	/**
+	 *  Tries `host` before it is saved (spec 4.1-R5): signs in once, as the
+	 *  host would once saved with its group's settings, and closes the
+	 *  connection. Nothing is saved. Questions for the user arrive on
+	 *  `on_prompt`, as for `host_connect`.
+	 * 
+	 *  A `ProxyCommand` is refused, as `host_save` refuses one, unless it is
+	 *  the saved host's own (ADR 0005). With `replace`, a changed host key that
+	 *  is the one named there replaces the saved key, when only Tauminus's own
+	 *  file holds it (ADR 0004).
+	 */
+	hostTest: (host: HostInput, limits: {
+	/**  Seconds a connect may take, 5 to 120. */
+	timeout?: number | null,
+	/**  Seconds between keepalives, 0 to 300; 0 turns them off. */
+	keepalive?: number | null,
+} | null, replace: {
+	host: string,
+	port: number,
+	/**  `SHA256:…`, the presented key the user saw. */
+	fingerprint: string,
+} | null, onPrompt: Channel<PromptRequest>) => typedError<HostTestView, CommandError>(__TAURI_INVOKE("host_test", { host, limits, replace, onPrompt })),
 	/**  Copies an existing saved record without trusting settings from the view. */
 	hostDuplicate: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_duplicate", { id })),
 	/**  Moves a saved host relative to another row or by one step in the sidebar. */
@@ -1711,6 +1733,19 @@ export type HostOverridesView = {
 	values: OverrideView[],
 };
 
+/**  How a try of a host went, when it reached the host. */
+export type HostTestView = 
+/**  Signed in, and closed again. */
+{ kind: "connected" } | 
+/**
+ *  The host presented another key than the one saved for it, so the try
+ *  stopped before signing in. `replaceable` is false when a saved line
+ *  is in `~/.ssh` or names other hosts too: Tauminus never edits those.
+ */
+{ kind: "hostKeyChanged"; host: string; port: number; algorithm: string; fingerprint: string; savedAlgorithm: string; savedFingerprint: string; 
+/**  The saved line, as `file:line`. */
+recorded: string; replaceable: boolean };
+
 export type HostView = {
 	id: string,
 	label: string,
@@ -1896,6 +1931,14 @@ export type InventoryView = {
 /**  A key Tauminus generates for an identity. */
 export type KeyKindSpec = "ed25519" | "ecdsa-p256" | "ecdsa-p384" | "ecdsa-p521" | "rsa3072" | "rsa4096";
 
+/**  The changed host key the user chose to replace, as `host_test` named it. */
+export type KeyReplacementSpec = {
+	host: string,
+	port: number,
+	/**  `SHA256:…`, the presented key the user saw. */
+	fingerprint: string,
+};
+
 export type KeychainSpec = { kind: "unavailable"; reason: string } | { kind: "off" } | 
 /**
  *  With `presence`, the OS confirms the user is present before the
@@ -1975,6 +2018,17 @@ export type LifecycleStatus = {
 };
 
 export type LineEndingSpec = "lf" | "crlf" | "cr";
+
+/**
+ *  Limits typed in Add host's Advanced, for one try. An absent one is the
+ *  Connections setting's.
+ */
+export type LinkLimitsSpec = {
+	/**  Seconds a connect may take, 5 to 120. */
+	timeout?: number | null,
+	/**  Seconds between keepalives, 0 to 300; 0 turns them off. */
+	keepalive?: number | null,
+};
 
 export type LinkTargetView = {
 	path: string,

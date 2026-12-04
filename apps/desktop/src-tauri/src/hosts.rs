@@ -832,6 +832,161 @@ pub(crate) async fn host_save(
     Ok(view(&inventory))
 }
 
+/// Limits typed in Add host's Advanced, for one try. An absent one is the
+/// Connections setting's.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LinkLimitsSpec {
+    /// Seconds a connect may take, 5 to 120.
+    #[serde(default)]
+    pub(crate) timeout: Option<u32>,
+    /// Seconds between keepalives, 0 to 300; 0 turns them off.
+    #[serde(default)]
+    pub(crate) keepalive: Option<u32>,
+}
+
+/// The changed host key the user chose to replace, as `host_test` named it.
+#[derive(Debug, Clone, Deserialize, Type)]
+pub(crate) struct KeyReplacementSpec {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    /// `SHA256:…`, the presented key the user saw.
+    pub(crate) fingerprint: String,
+}
+
+/// How a try of a host went, when it reached the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum HostTestView {
+    /// Signed in, and closed again.
+    Connected,
+    /// The host presented another key than the one saved for it, so the try
+    /// stopped before signing in. `replaceable` is false when a saved line
+    /// is in `~/.ssh` or names other hosts too: Tauminus never edits those.
+    HostKeyChanged {
+        host: String,
+        port: u16,
+        algorithm: String,
+        fingerprint: String,
+        saved_algorithm: String,
+        saved_fingerprint: String,
+        /// The saved line, as `file:line`.
+        recorded: String,
+        replaceable: bool,
+    },
+}
+
+/// The Connections settings' ranges, which a try's limits keep to.
+const TIMEOUT_SECONDS: std::ops::RangeInclusive<u32> = 5..=120;
+const KEEPALIVE_SECONDS: std::ops::RangeInclusive<u32> = 0..=300;
+
+fn apply_limits(
+    limits: LinkLimitsSpec,
+    tuning: &mut tauminus_domain::LinkTuning,
+) -> Result<(), CommandError> {
+    use std::time::Duration;
+    if let Some(seconds) = limits.timeout {
+        if !TIMEOUT_SECONDS.contains(&seconds) {
+            return Err(invalid("the connect timeout must be 5 to 120 seconds"));
+        }
+        tuning.connect_timeout = Duration::from_secs(seconds.into());
+    }
+    if let Some(seconds) = limits.keepalive {
+        if !KEEPALIVE_SECONDS.contains(&seconds) {
+            return Err(invalid("the keepalive must be 0 to 300 seconds"));
+        }
+        tuning.keepalive = (seconds > 0).then(|| Duration::from_secs(seconds.into()));
+    }
+    Ok(())
+}
+
+/// Tries `host` before it is saved (spec 4.1-R5): signs in once, as the
+/// host would once saved with its group's settings, and closes the
+/// connection. Nothing is saved. Questions for the user arrive on
+/// `on_prompt`, as for `host_connect`.
+///
+/// A `ProxyCommand` is refused, as `host_save` refuses one, unless it is
+/// the saved host's own (ADR 0005). With `replace`, a changed host key that
+/// is the one named there replaces the saved key, when only Tauminus's own
+/// file holds it (ADR 0004).
+#[tauri::command]
+#[specta::specta]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri passes each IPC argument separately"
+)]
+pub(crate) async fn host_test(
+    hosts: State<'_, Hosts>,
+    vault: State<'_, Arc<tauminus_app::vault::Vault>>,
+    gate: State<'_, crate::sync::Gate>,
+    ssh: State<'_, tauminus_app::SshSessions>,
+    broker: State<'_, Arc<crate::ssh::PromptBroker>>,
+    host: HostInput,
+    limits: Option<LinkLimitsSpec>,
+    replace: Option<KeyReplacementSpec>,
+    on_prompt: tauri::ipc::Channel<crate::ssh::PromptRequest>,
+) -> Result<HostTestView, CommandError> {
+    let book = hosts.book()?;
+    let host = parse_host(book, host)?;
+    if host.protocol == Protocol::Telnet {
+        return Err(invalid("a Telnet host has no SSH sign-in to try"));
+    }
+    let me = UserName::parse(&local_user()?).map_err(invalid)?;
+    let mut draft = tauminus_app::Login::draft(book, &me, |inventory| {
+        let id = host.id.clone();
+        let keep = Keep {
+            forwards: true,
+            startup: true,
+        };
+        put_host(inventory, host, keep)?;
+        Ok(id)
+    })
+    .await
+    .map_err(invalid)?;
+    apply_limits(limits.unwrap_or_default(), &mut draft.target.tuning)?;
+    // Before the credentials are read: an identity waiting for review
+    // reads nothing of the vault.
+    if let Some(identity) = &draft.identity {
+        gate.check_identity(identity.as_str()).await?;
+    }
+    let login = tauminus_app::Login::for_draft(draft, &vault)
+        .await
+        .map_err(|error| match error {
+            tauminus_app::LoginError::Vault(error) => error.into(),
+            other => invalid(other),
+        })?;
+    let replace = replace.map(|r| tauminus_app::ports::KeyReplacement {
+        host: r.host,
+        port: r.port,
+        fingerprint: r.fingerprint,
+    });
+    let prompter = crate::ssh::prompter(&broker, on_prompt);
+    match ssh.probe(&login, prompter, replace.as_ref()).await {
+        Ok(()) => Ok(HostTestView::Connected),
+        Err(tauminus_app::ports::ConnectError::HostKeyChanged {
+            host,
+            port,
+            fingerprint,
+            recorded,
+            detail,
+        }) => Ok(HostTestView::HostKeyChanged {
+            host,
+            port,
+            algorithm: detail.algorithm,
+            fingerprint,
+            saved_algorithm: detail.saved_algorithm,
+            saved_fingerprint: detail.saved_fingerprint,
+            recorded,
+            replaceable: detail.replaceable,
+        }),
+        Err(error) => Err(crate::ssh::connect_failed(&error)),
+    }
+}
+
 /// Copies an existing saved record without trusting settings from the view.
 #[tauri::command]
 #[specta::specta]
