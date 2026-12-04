@@ -227,6 +227,12 @@ export class TerminalController {
   #title = "";
   #session: TerminalSession | undefined;
   #opening = false;
+  #startupClipboard: string[] = [];
+  #startupClipboardBytes = 0;
+  // xterm parses asynchronously. Its callbacks consume scheduler chunks in write order.
+  #lastSubmittedEpoch: number | undefined;
+  readonly #submissionEpochs: { epoch: number; bytes: number }[] = [];
+  readonly #outputEpochs: { epoch: number; bytes: number }[] = [];
   /**
    * Settles when the current open does: with the session, or undefined if
    * it failed or the pane went away. Input waits on it instead of being
@@ -373,8 +379,25 @@ export class TerminalController {
     this.terminal = new Terminal({ allowProposedApi: true, ...startOptions(this.#config) });
     this.#stopConfig = this.#feed.subscribe(() => this.#configChanged());
     this.#output = (options.output ?? outputScheduler).lane(
-      (chunk, parsed) => this.terminal.write(chunk, parsed),
+      (chunk, parsed) => {
+        const source = this.#submissionEpochs[0];
+        if (source) {
+          // Terminate any unfinished escape sequence from an older session
+          // before xterm parses the first bytes belonging to its replacement.
+          if (this.#lastSubmittedEpoch !== undefined && this.#lastSubmittedEpoch !== source.epoch)
+            this.terminal.write("\x18");
+          this.#lastSubmittedEpoch = source.epoch;
+          source.bytes -= chunk.byteLength;
+          if (!source.bytes) this.#submissionEpochs.shift();
+        }
+        this.terminal.write(chunk, parsed);
+      },
       (bytes) => {
+        const first = this.#outputEpochs[0];
+        if (first) {
+          first.bytes -= bytes;
+          if (!first.bytes) this.#outputEpochs.shift();
+        }
         this.#parsedBytes += bytes;
         const ready = this.#acks.add(bytes);
         if (ready > 0) {
@@ -1026,6 +1049,8 @@ export class TerminalController {
   }
 
   #handleOsc52(raw: string): void {
+    const parsing = this.#outputEpochs[0];
+    if (this.#disposed || (parsing && parsing.epoch !== this.#openEpoch)) return;
     const parsed = parseOsc52(raw);
     if (!parsed || parsed.payload.length > MAX_OSC52_PAYLOAD) return;
     const sessionId = this.#session?.id;
@@ -1044,7 +1069,18 @@ export class TerminalController {
         .catch(() => {});
       return;
     }
-    if (sessionId === undefined || !gate) return;
+    if (!gate) return;
+    if (sessionId === undefined) {
+      if (
+        this.#opening &&
+        this.#startupClipboard.length < 64 &&
+        this.#startupClipboardBytes + raw.length <= MAX_OSC52_PAYLOAD + 16
+      ) {
+        this.#startupClipboard.push(raw);
+        this.#startupClipboardBytes += raw.length;
+      }
+      return;
+    }
     void gate
       .osc52Write(sessionId, parsed.payload)
       .then((outcome) => {
@@ -1543,6 +1579,8 @@ export class TerminalController {
     this.detach();
     clearTimeout(this.#ackRetry);
     this.#openEpoch += 1;
+    this.#startupClipboard = [];
+    this.#startupClipboardBytes = 0;
     this.#openingAbort?.abort();
     this.#retireWebgl();
     this.#guard?.dispose();
@@ -1586,6 +1624,8 @@ export class TerminalController {
     const release = () => {
       if (this.#openingAbort === abort) this.#openingAbort = undefined;
     };
+    this.#startupClipboard = [];
+    this.#startupClipboardBytes = 0;
     const epoch = ++this.#openEpoch;
     const current = () => epoch === this.#openEpoch && !this.#disposed;
     /** This session already ended, perhaps before `open` returned. */
@@ -1633,11 +1673,17 @@ export class TerminalController {
         }
         this.#opening = false;
         if (ended) {
+          this.#startupClipboard = [];
+          this.#startupClipboardBytes = 0;
           // The exit callback already handled this session.
           this.#settleOpened?.(undefined);
           return;
         }
         this.#session = opened;
+        const clipboard = this.#startupClipboard;
+        this.#startupClipboard = [];
+        this.#startupClipboardBytes = 0;
+        for (const raw of clipboard) this.#handleOsc52(raw);
         this.#settleOpened?.(opened);
         this.#watchLink();
         if (this.#afterLoss) {
@@ -1653,6 +1699,8 @@ export class TerminalController {
         release();
         if (!current()) return;
         this.#opening = false;
+        this.#startupClipboard = [];
+        this.#startupClipboardBytes = 0;
         this.#settleOpened?.(undefined);
         // Questions the connect left unanswered no longer matter.
         for (const pending of this.#prompts.splice(0)) pending.resolve(CANCEL);
@@ -1755,7 +1803,14 @@ export class TerminalController {
     }
     this.#mark("unread");
     this.#pin?.output(data.byteLength);
-    this.#output.push(data);
+    if (data.byteLength > 0) {
+      for (const queue of [this.#submissionEpochs, this.#outputEpochs]) {
+        const last = queue.at(-1);
+        if (last?.epoch === this.#openEpoch) last.bytes += data.byteLength;
+        else queue.push({ epoch: this.#openEpoch, bytes: data.byteLength });
+      }
+      this.#output.push(data);
+    }
   }
 
   #acknowledge(bytes: number): void {
