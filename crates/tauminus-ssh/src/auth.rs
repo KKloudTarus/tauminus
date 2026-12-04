@@ -733,10 +733,11 @@ impl Authenticator<'_> {
                 .map(|path| expand_home(path, self.home))
                 .collect();
         }
-        // With IdentitiesOnly, a vault identity's key is the identity
-        // configured: as with an IdentityFile, no default file stands in
-        // for it, and no agent key but one a listed file names.
-        if self.options.identities_only && self.credentials.holds(SecretSlot::PrivateKey) {
+        // A vault key the host itself chose under IdentitiesOnly is the
+        // identity configured: as with an IdentityFile, no default file
+        // stands in for it, and no agent key but one a listed file names.
+        // An inherited vault key leaves the default files to be tried.
+        if self.options.vault_key_only && self.credentials.holds(SecretSlot::PrivateKey) {
             return Vec::new();
         }
         // With no files listed, the default ones, as OpenSSH does whether or

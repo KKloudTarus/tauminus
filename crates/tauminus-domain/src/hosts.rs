@@ -945,14 +945,23 @@ impl Inventory {
             .collect::<Result<Vec<_>, _>>()?;
         let route = path.and_then(|s| s.route.clone()).unwrap_or(Route::Direct);
         let defaults = AuthOptions::default();
+        let identity_files = nearest!(identity_files)
+            .cloned()
+            .unwrap_or(defaults.identity_files);
+        // Only the host's own choice of a vault key under IdentitiesOnly
+        // keeps the default files out: an identity it inherits, as an
+        // imported host does, leaves them to be tried after the vault key.
+        let own = &host.settings;
+        let vault_key_only = own.identity.is_some()
+            && own.identities_only == Some(true)
+            && identity_files.is_empty();
         let auth = AuthOptions {
             methods: nearest!(methods).cloned().unwrap_or(defaults.methods),
-            identity_files: nearest!(identity_files)
-                .cloned()
-                .unwrap_or(defaults.identity_files),
+            identity_files,
             identities_only: nearest!(identities_only)
                 .copied()
                 .unwrap_or(defaults.identities_only),
+            vault_key_only,
             identity_agent: nearest!(identity_agent).cloned(),
         };
         SshTarget::new(destination, jumps, route, auth).map_err(|e| invalid(&e))
