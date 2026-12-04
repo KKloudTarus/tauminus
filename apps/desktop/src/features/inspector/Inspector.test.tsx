@@ -738,6 +738,99 @@ it("a directory link exposes its denied nested target closed with an actionable 
   await view.unmount();
 });
 
+it("preserves verified filtered descendants across hiding a pending root revalidation", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/inner", "dir");
+  await f.files.create("p", "src/inner/needle.txt", "file");
+  const remote = { ...project, host: "saved" };
+  const pane = (visible: boolean) => (
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={remote} visible={visible} />
+    </div>
+  );
+  const view = await render(pane(true));
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await userEvent.click(row("src"));
+  await vi.waitFor(() => expect(row("src/inner")).not.toBeNull());
+  await userEvent.click(row("src/inner"));
+  await vi.waitFor(() => expect(row("src/inner/needle.txt")).not.toBeNull());
+  await view.getByRole("button", { name: "Collapse all", exact: true }).click();
+  const filter = view.getByRole("textbox", { name: "Filter listed files" });
+  await filter.fill("needle");
+  await vi.waitFor(() => expect(row("src/inner/needle.txt")).not.toBeNull());
+  await vi.waitFor(() => expect(vi.mocked(f.client.saveBranches).mock.lastCall?.[1]).toEqual([]));
+  const saved = vi.mocked(f.client.saveBranches).mock.calls.length;
+  let obsolete!: () => void;
+  vi.mocked(f.client.list).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        obsolete = () => resolve({ path: "", entries: [listed("obsolete", "file")] });
+      }),
+  );
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await vi.waitFor(() => expect(obsolete).toBeTypeOf("function"));
+  const revalidation = f.store.tree(remote, "test").refresh();
+  await view.rerender(pane(false));
+  const hiddenCalls = vi.mocked(f.client.list).mock.calls.length;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(f.client.list).toHaveBeenCalledTimes(hiddenCalls);
+  vi.mocked(f.client.list).mockRejectedValueOnce(
+    new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+  );
+  await view.rerender(pane(true));
+  await expect.element(view.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
+  obsolete();
+  await revalidation;
+  await vi.waitFor(() =>
+    expect(f.store.tree(remote, "test").getSnapshot().folders.get("")?.offline).toBe(true),
+  );
+  await expect
+    .element(view.getByRole("textbox", { name: "Filter listed files" }))
+    .toHaveValue("needle");
+  for (const path of ["src", "src/inner", "src/inner/needle.txt"])
+    expect(
+      row(path)?.querySelector('[aria-label="Cached offline listing"]') ?? null,
+    ).not.toBeNull();
+  expect(row("obsolete")).toBeNull();
+  expect(f.client.list).toHaveBeenCalledTimes(hiddenCalls + 1);
+  expect(f.client.saveBranches).toHaveBeenCalledTimes(saved);
+  expect([...f.store.tree(remote, "test").getSnapshot().open]).toEqual([]);
+  await view.unmount();
+});
+
+it.each([" M", "M "])("shows a read-only mode-only diff preview for %s changes", async (status) => {
+  const f = await fixture();
+  vi.mocked(f.client.status).mockResolvedValue({
+    branch: "main",
+    skipped: 0,
+    changes: [{ path: "src/a.txt", status }],
+  });
+  const modes = "old mode 100644\nnew mode 100755\n";
+  vi.mocked(f.client.diff).mockResolvedValue(new TextEncoder().encode(modes));
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await userEvent.click(row("src"));
+  await vi.waitFor(() => expect(row("src/a.txt")).not.toBeNull());
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await vi.waitFor(() => expect(f.client.status).toHaveBeenCalled());
+  row("src/a.txt").focus();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  await view.getByRole("menuitem", { name: "Open diff", exact: true }).click();
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Read-only file contents"]')
+        ?.value,
+    ).toBe(modes),
+  );
+  expect(document.querySelector<HTMLTextAreaElement>("textarea")?.readOnly).toBe(true);
+  expect(f.client.diff).toHaveBeenCalledWith("p", "src/a.txt", status === "M ");
+  await view.unmount();
+});
+
 it("keeps visible filter results and cached markers after an offline Refresh", async () => {
   const f = await fixture();
   await f.files.create("p", "src/inner", "dir");
@@ -931,6 +1024,62 @@ it("preserves all eligible offline cache while filters change during delayed con
   ).not.toBeNull();
   await expect.element(filter).toHaveValue("needle");
   expect(vi.mocked(f.client.saveBranches).mock.lastCall?.[1]).toEqual([]);
+  await view.unmount();
+});
+
+it("expands and collapses a filtered ready empty folder after real row clicks", async () => {
+  const f = await fixture();
+  await f.files.create("p", "empty", "dir");
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  const filter = view.getByRole("textbox", { name: "Filter listed files" });
+  await filter.fill("empty");
+  await vi.waitFor(() => expect(row("empty")).not.toBeNull());
+  expect(row("empty").getAttribute("aria-expanded")).toBe("false");
+  let finish!: () => void;
+  const listing = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const original = vi.mocked(f.client.list).getMockImplementation()!;
+  vi.mocked(f.client.list).mockImplementationOnce(async (id, path) => {
+    await listing;
+    return original(id, path);
+  });
+  await userEvent.click(row("empty"));
+  await vi.waitFor(() => expect(row("empty").textContent).toContain("Loading"));
+  expect(row("empty").getAttribute("aria-expanded")).toBe("false");
+  expect(row("empty").textContent).not.toContain("Empty folder");
+  finish();
+  await vi.waitFor(() => expect(row("empty").getAttribute("aria-expanded")).toBe("true"));
+  expect(row("empty").textContent).toContain("Empty folder");
+  await userEvent.click(row("empty"));
+  await vi.waitFor(() => expect(row("empty").getAttribute("aria-expanded")).toBe("false"));
+  expect(row("empty").textContent).not.toContain("Empty folder");
+
+  // A nonempty directory with no matching children stays closed in the projection.
+  await filter.fill("src");
+  await userEvent.click(row("src"));
+  await vi.waitFor(() =>
+    expect(f.client.saveBranches).toHaveBeenCalledWith("p", ["src"], project.path, "test"),
+  );
+  expect(row("src").getAttribute("aria-expanded")).toBe("false");
+  expect(row("src").textContent).not.toContain("Empty folder");
+  await filter.fill("a.txt");
+  await vi.waitFor(() => expect(row("src/a.txt")).not.toBeNull());
+  expect(row("src").getAttribute("aria-expanded")).toBe("true");
+
+  await filter.fill("empty");
+  await userEvent.click(row("empty"));
+  await vi.waitFor(() => expect(row("empty").getAttribute("aria-expanded")).toBe("true"));
+  vi.mocked(f.client.list).mockRejectedValueOnce(
+    new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+  );
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await vi.waitFor(() => expect(row("empty").getAttribute("aria-expanded")).toBe("false"));
+  expect(row("empty").textContent).not.toContain("Empty folder");
   await view.unmount();
 });
 

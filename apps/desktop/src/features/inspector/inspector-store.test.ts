@@ -114,10 +114,12 @@ function countingNames(index: TreeIndex) {
 }
 function deferred<T>() {
   let resolve!: (v: T) => void;
-  const promise = new Promise<T>((r) => {
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((r, fail) => {
     resolve = r;
+    reject = fail;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 describe("Inspector tree", () => {
@@ -1330,6 +1332,156 @@ it("offline Refresh preserves eligible cached filter-expanded listings without c
   ).toEqual(filtered.map((r) => r.path));
   expect(offline.folders.get("deep/inner")?.offline).toBe(true);
   expect(offline.open.size).toBe(0);
+});
+
+it.each(["failed", "obsolete success"])(
+  "Refresh carries verified caches across a pending Reconnect with %s reply",
+  async (reply) => {
+    const { client, rows } = fixture();
+    rows.set("", [
+      entry("src", "dir"),
+      entry("closed", "dir"),
+      entry("unlisted", "dir"),
+      entry("revoked", "dir"),
+    ]);
+    rows.set("closed", [entry("cached-closed")]);
+    rows.set("revoked", [entry("revoked-secret")]);
+    const tree = new ProjectTree({ ...project, host: "saved" }, client);
+    await tree.load();
+    await tree.toggle("src");
+    await tree.toggle("closed");
+    await tree.toggle("closed");
+    await tree.toggle("revoked");
+    vi.mocked(client.list).mockRejectedValueOnce(new Error("Permission denied"));
+    await tree.relist("revoked");
+    const disconnected = new SessionCommandError({
+      code: "connect_failed",
+      message: "Disconnected",
+    });
+    vi.mocked(client.list).mockRejectedValueOnce(disconnected);
+    await tree.refresh();
+    const reconnectListing = deferred<FsListingView>();
+    const refreshListing = deferred<FsListingView>();
+    vi.mocked(client.list)
+      .mockReturnValueOnce(reconnectListing.promise)
+      .mockReturnValueOnce(refreshListing.promise);
+    const reconnect = tree.relist("");
+    expect(tree.getSnapshot().folders.get("")?.state).toBe("loading");
+    const refresh = tree.refresh();
+    if (reply === "failed") reconnectListing.reject(disconnected);
+    else reconnectListing.resolve({ path: "", entries: [entry("obsolete")] });
+    await reconnect;
+    await vi.waitFor(() =>
+      expect(vi.mocked(client.list).mock.results.at(-1)?.value).toBe(refreshListing.promise),
+    );
+    refreshListing.reject(disconnected);
+    await refresh;
+    const state = tree.getSnapshot();
+    expect(state.folders.get("")?.entries.map((e) => e.rawName)).toEqual([
+      "closed",
+      "revoked",
+      "src",
+      "unlisted",
+    ]);
+    expect(state.folders.get("src")?.offline).toBe(true);
+    expect(state.folders.get("closed")?.offline).toBe(true);
+    expect(state.folders.get("revoked")?.offline).not.toBe(true);
+    expect(state.folders.has("unlisted")).toBe(false);
+    expect([...state.folders.values()].some((folder) => folder.state === "loading")).toBe(false);
+    expect(
+      flatten(state.folders, state.open, false, "cached", state.index).map((row) => row.path),
+    ).toEqual(["closed", "closed/cached-closed"]);
+    expect(state.open.has("src")).toBe(true);
+    expect(state.open.has("closed")).toBe(false);
+
+    // Online removal revokes the old listing, including after another disconnect.
+    rows.set("", [entry("src", "dir"), entry("closed", "file")]);
+    await tree.relist("");
+    vi.mocked(client.list).mockRejectedValueOnce(disconnected);
+    await tree.refresh();
+    const removed = tree.getSnapshot();
+    expect(flatten(removed.folders, removed.open, false, "cached", removed.index)).toEqual([]);
+    expect(removed.folders.get("closed")?.offline).not.toBe(true);
+  },
+);
+
+it("marks the latest successfully relisted sibling offline when an older sibling request fails", async () => {
+  const { client, rows } = fixture();
+  rows.set("", [entry("a", "dir"), entry("b", "dir"), entry("denied", "dir")]);
+  rows.set("a", [entry("cached-a")]);
+  rows.set("b", [entry("old-b")]);
+  rows.set("denied", [entry("revoked-secret")]);
+  const tree = new ProjectTree({ ...project, host: "saved" }, client);
+  await tree.load();
+  await tree.toggle("a");
+  await tree.toggle("b");
+  await tree.toggle("denied");
+  const failing = deferred<FsListingView>();
+  vi.mocked(client.list).mockReturnValueOnce(failing.promise);
+  const pending = tree.relist("a");
+  rows.set("b", [entry("latest-b")]);
+  await tree.relist("b");
+  vi.mocked(client.list).mockRejectedValueOnce(new Error("Permission denied"));
+  await tree.relist("denied");
+  failing.reject(new SessionCommandError({ code: "connect_failed", message: "Disconnected" }));
+  await pending;
+  const state = tree.getSnapshot();
+  expect(state.folders.get("b")?.state).toBe("stale");
+  expect(state.folders.get("b")?.offline).toBe(true);
+  expect(state.folders.get("b")?.entries.map((e) => e.rawName)).toEqual(["latest-b"]);
+  expect(state.folders.get("a")?.entries.map((e) => e.rawName)).toEqual(["cached-a"]);
+  expect(state.folders.get("denied")?.offline).not.toBe(true);
+  expect(flatten(state.folders, state.open, false, "revoked", state.index)).toEqual([]);
+  expect([...state.folders.values()].some((folder) => folder.state === "loading")).toBe(false);
+});
+
+it("caches pending children against their latest verified parent and excludes removed or retyped siblings", async () => {
+  const { client, rows } = fixture();
+  rows.set("", [
+    entry("src", "dir"),
+    entry("waiting", "dir"),
+    entry("removed", "dir"),
+    entry("retyped", "dir"),
+  ]);
+  rows.set("src", [entry("latest-child")]);
+  rows.set("waiting", [entry("cached-waiting")]);
+  rows.set("removed", [entry("revoked-removed")]);
+  rows.set("retyped", [entry("revoked-retyped")]);
+  const tree = new ProjectTree({ ...project, host: "saved" }, client);
+  await tree.load();
+  await tree.toggle("src");
+  await tree.toggle("waiting");
+  await tree.toggle("removed");
+  await tree.toggle("retyped");
+  const failing = deferred<FsListingView>();
+  const superseded = deferred<FsListingView>();
+  vi.mocked(client.list)
+    .mockReturnValueOnce(failing.promise)
+    .mockReturnValueOnce(superseded.promise);
+  const child = tree.relist("src");
+  const waiting = tree.relist("waiting");
+  rows.set("", [
+    entry("src", "dir"),
+    entry("waiting", "dir"),
+    entry("retyped"),
+    entry("latest-root"),
+  ]);
+  await tree.list("", true);
+  failing.reject(new SessionCommandError({ code: "connect_failed", message: "Disconnected" }));
+  await child;
+  superseded.resolve({ path: "waiting", entries: [entry("obsolete")] });
+  await waiting;
+  const state = tree.getSnapshot();
+  expect(state.folders.get("")?.offline).toBe(true);
+  expect(state.folders.get("")?.entries.some((e) => e.rawName === "latest-root")).toBe(true);
+  expect(state.folders.get("src")?.offline).toBe(true);
+  expect(state.folders.get("src")?.entries.map((e) => e.rawName)).toEqual(["latest-child"]);
+  expect(state.folders.get("waiting")?.offline).toBe(true);
+  expect(state.folders.get("waiting")?.entries.map((e) => e.rawName)).toEqual(["cached-waiting"]);
+  expect(state.folders.get("removed")?.offline).not.toBe(true);
+  expect(state.folders.get("retyped")?.offline).not.toBe(true);
+  expect(flatten(state.folders, state.open, false, "revoked", state.index)).toEqual([]);
+  expect([...state.folders.values()].some((folder) => folder.state === "loading")).toBe(false);
 });
 
 it("settles overlapping sibling requests on disconnect and permits reconnect before an old sibling reply", async () => {

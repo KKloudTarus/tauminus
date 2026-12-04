@@ -212,7 +212,7 @@ impl ProjectGit {
     /// expires are counted in `skipped` and the partial status is still returned.
     pub async fn status(&self, scope: &ProjectScope) -> Result<GitStatus, String> {
         let started = tokio::time::Instant::now();
-        let (index, head, format, untracked, branch) =
+        let (index, head, format, untracked, branch, file_mode) =
             tokio::time::timeout(TIMEOUT, self.metadata(scope))
                 .await
                 .map_err(|_| "Git did not finish in time.".to_owned())??;
@@ -221,7 +221,7 @@ impl ProjectGit {
                 .saturating_sub(started.elapsed())
                 .min(self.working_budget);
         let (mut records, skipped) = self
-            .worktree_changes(scope, &index, &head, &format, deadline)
+            .worktree_changes(scope, &index, &head, &format, file_mode, deadline)
             .await?;
         for path in untracked {
             records.entry(path).or_insert(('?', '?'));
@@ -243,11 +243,48 @@ impl ProjectGit {
         })
     }
 
+    async fn file_mode(&self, scope: &ProjectScope) -> Result<bool, String> {
+        Ok(if scope.root.family() == OsFamily::Posix {
+            let value = self
+                .run(
+                    scope,
+                    &[
+                        "config".into(),
+                        "--type=bool".into(),
+                        "--default=true".into(),
+                        "--get".into(),
+                        "core.fileMode".into(),
+                    ],
+                    32,
+                    false,
+                )
+                .await?;
+            match value.as_slice() {
+                b"true\n" | b"true\r\n" => true,
+                b"false\n" | b"false\r\n" => false,
+                _ => return Err("Git file mode configuration could not be verified.".into()),
+            }
+        } else {
+            false
+        })
+    }
+
     async fn metadata(
         &self,
         scope: &ProjectScope,
-    ) -> Result<(ObjectMap, ObjectMap, String, Vec<String>, Option<String>), String> {
+    ) -> Result<
+        (
+            ObjectMap,
+            ObjectMap,
+            String,
+            Vec<String>,
+            Option<String>,
+            bool,
+        ),
+        String,
+    > {
         self.supported(scope).await?;
+        let file_mode = self.file_mode(scope).await?;
         let prefix_owned = self.project_prefix(scope).await?;
         let prefix = prefix_owned.as_str();
         let (index, head) = self.index_head(scope, prefix).await?;
@@ -320,6 +357,7 @@ impl ProjectGit {
             format,
             untracked,
             (!branch.is_empty()).then(|| branch.to_owned()),
+            file_mode,
         ))
     }
 
@@ -412,12 +450,13 @@ impl ProjectGit {
         index: &ObjectMap,
         head: &ObjectMap,
         format: &str,
+        file_mode: bool,
         deadline: tokio::time::Instant,
     ) -> Result<(StatusMap, usize), String> {
         let mut records = BTreeMap::<String, (char, char)>::new();
         let mut remaining = STATUS_LIMIT;
         let mut skipped = 0usize;
-        let mut expired = false;
+        let mut expired = tokio::time::Instant::now() >= deadline;
         for (path, entry) in index {
             if entry.conflict != 0 {
                 // Unmerged paths are reported from their index stages; the file is never hashed.
@@ -450,10 +489,21 @@ impl ProjectGit {
                             skipped += 1;
                             ' '
                         }
-                        Ok(Ok(mut bytes)) => {
+                        Ok(Ok((mut bytes, executable))) => {
                             let oid = blob_hash(&bytes, format);
                             bytes.zeroize();
-                            if oid == entry.oid { ' ' } else { 'M' }
+                            if oid != entry.oid
+                                || (file_mode
+                                    && executable
+                                        .is_some_and(|bit| bit != (entry.mode == "100755")))
+                            {
+                                'M'
+                            } else {
+                                if file_mode && executable.is_none() {
+                                    skipped += 1;
+                                }
+                                ' '
+                            }
                         }
                         Ok(Err(crate::ProjectFilesError::Fs(crate::ports::FsError::NotFound(
                             _,
@@ -511,8 +561,10 @@ impl ProjectGit {
                 pathspec.clone(),
             ]);
             let index = self.run(scope, &args, 16 * 1024, false).await?;
-            let index_oid = object_id(&index, false, path)?;
-            let (old, new) = if staged {
+            let index_object = object_id(&index, false, path)?;
+            let index_mode = index_object.map(|(_, mode)| mode);
+            let index_oid = index_object.map(|(oid, _)| oid);
+            let (old, new, old_mode, new_mode) = if staged {
                 let head = self
                     .run(
                         scope,
@@ -526,8 +578,8 @@ impl ProjectGit {
                         true,
                     )
                     .await?;
-                let old = if head.is_empty() {
-                    Vec::new()
+                let (old, old_mode) = if head.is_empty() {
+                    (Vec::new(), None)
                 } else {
                     let mut args = config;
                     args.extend([
@@ -538,27 +590,42 @@ impl ProjectGit {
                         pathspec,
                     ]);
                     let tree = self.run(scope, &args, 16 * 1024, false).await?;
-                    self.blob(scope, object_id(&tree, true, path)?).await?
+                    let object = object_id(&tree, true, path)?;
+                    (
+                        self.blob(scope, object.map(|(oid, _)| oid)).await?,
+                        object.map(|(_, mode)| mode.to_owned()),
+                    )
                 };
-                (old, self.blob(scope, index_oid).await?)
+                (
+                    old,
+                    self.blob(scope, index_oid).await?,
+                    old_mode,
+                    index_mode.map(str::to_owned),
+                )
             } else {
                 let old = self.blob(scope, index_oid).await?;
+                let file_mode = self.file_mode(scope).await?;
                 let mut budget = DIFF_LIMIT;
-                let new = match self
+                let (new, executable) = match self
                     .files
                     .live_only()
                     .comparison_snapshot(scope, path, DIFF_LIMIT, &mut budget)
                     .await
                 {
-                    Ok(bytes) => bytes,
+                    Ok(snapshot) => snapshot,
                     Err(crate::ProjectFilesError::Fs(crate::ports::FsError::NotFound(_))) => {
-                        Vec::new()
+                        (Vec::new(), None)
                     }
                     _ => return Err("This file cannot be previewed as text.".into()),
                 };
-                (old, new)
+                let new_mode = if file_mode {
+                    executable.map(|bit| if bit { "100755" } else { "100644" }.to_owned())
+                } else {
+                    None
+                };
+                (old, new, index_mode.map(str::to_owned), new_mode)
             };
-            text_diff(name, &old, &new)
+            text_diff(name, &old, &new, old_mode.as_deref(), new_mode.as_deref())
         })
         .await
         .map_err(|_| "Git did not finish in time.".to_owned())?
@@ -687,7 +754,13 @@ fn blob_hash(bytes: &[u8], format: &str) -> String {
     })
 }
 
-fn text_diff(name: &str, old: &[u8], new: &[u8]) -> Result<Vec<u8>, String> {
+fn text_diff(
+    name: &str,
+    old: &[u8],
+    new: &[u8],
+    old_mode: Option<&str>,
+    new_mode: Option<&str>,
+) -> Result<Vec<u8>, String> {
     for bytes in [old, new] {
         if bytes.len() > DIFF_LIMIT
             || tauminus_domain::project_files::is_private_key(name, bytes)
@@ -698,8 +771,12 @@ fn text_diff(name: &str, old: &[u8], new: &[u8]) -> Result<Vec<u8>, String> {
     }
     let old = std::str::from_utf8(old).map_err(|_| "The original file is not UTF-8 text.")?;
     let new = std::str::from_utf8(new).map_err(|_| "The file is not UTF-8 text.")?;
+    let modes = match (old_mode, new_mode) {
+        (Some(old), Some(new)) if old != new => format!("old mode {old}\nnew mode {new}\n"),
+        _ => String::new(),
+    };
     if old == new {
-        return Ok(Vec::new());
+        return Ok(modes.into_bytes());
     }
     let old_lines: Vec<_> = old.split_inclusive('\n').collect();
     let new_lines: Vec<_> = new.split_inclusive('\n').collect();
@@ -733,7 +810,7 @@ fn text_diff(name: &str, old: &[u8], new: &[u8]) -> Result<Vec<u8>, String> {
         format!("Line endings changed: {} -> {}\n", ending(old), ending(new))
     };
     let mut diff = format!(
-        "{endings}--- original\n+++ current\n@@ -{},{} +{},{} @@\n",
+        "{modes}{endings}--- original\n+++ current\n@@ -{},{} +{},{} @@\n",
         if old_span.is_empty() {
             prefix
         } else {
@@ -762,7 +839,11 @@ fn text_diff(name: &str, old: &[u8], new: &[u8]) -> Result<Vec<u8>, String> {
     Ok(diff.into_bytes())
 }
 
-fn object_id<'a>(bytes: &'a [u8], tree: bool, path: &str) -> Result<Option<&'a str>, String> {
+fn object_id<'a>(
+    bytes: &'a [u8],
+    tree: bool,
+    path: &str,
+) -> Result<Option<(&'a str, &'a str)>, String> {
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -799,7 +880,7 @@ fn object_id<'a>(bytes: &'a [u8], tree: bool, path: &str) -> Result<Option<&'a s
     if tree && fields.get(1) != Some(&"blob") {
         return Err("Choose a regular Git file.".into());
     }
-    Ok(Some(oid))
+    Ok(Some((oid, fields[0])))
 }
 
 fn relative(path: &str) -> bool {

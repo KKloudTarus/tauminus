@@ -437,6 +437,44 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mode_only_working_changes_honor_effective_file_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let repo = Repo::new().await;
+        let path = repo.0.join("script");
+        std::fs::write(&path, "hi\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        repo.git(&["config", "core.fileMode", "true"]).await;
+        repo.git(&["add", "script"]).await;
+        repo.git(&["commit", "--quiet", "-m", "mode fixture"]).await;
+        for config in [Some("true"), None, Some("false")] {
+            if let Some(value) = config {
+                repo.git(&["config", "core.fileMode", value]).await;
+            } else {
+                repo.git(&["config", "--unset", "core.fileMode"]).await;
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let status = Repo::reader().status(&repo.scope("")).await.unwrap();
+            assert_eq!(status.skipped, 0);
+            if config == Some("false") {
+                assert!(status.changes.is_empty());
+            } else {
+                assert_eq!(status.changes.len(), 1);
+                assert_eq!(status.changes[0].status, " M");
+            }
+        }
+        repo.git(&["config", "core.fileMode", "true"]).await;
+        repo.git(&["add", "script"]).await;
+        repo.git(&["commit", "--quiet", "-m", "executable fixture"])
+            .await;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let status = Repo::reader().status(&repo.scope("")).await.unwrap();
+        assert_eq!(status.changes.len(), 1);
+        assert_eq!(status.changes[0].status, " M");
+        assert_eq!(status.skipped, 0);
+    }
+
     struct ConfigRace {
         root: PathBuf,
         changed: std::sync::atomic::AtomicBool,

@@ -12,6 +12,9 @@ import { type Folder, type TreeIndex, createTreeIndex, sorted, traversable } fro
 const UNSAVED_NOTICE =
   "Open folders are kept for this session only. Saved preferences could not be read; changes will not be saved until they can be read.";
 
+type VerifiedListing = Pick<Folder, "entries" | "more"> & { readonly dirs: ReadonlySet<string> };
+type OfflineFallback = ReadonlyMap<string, VerifiedListing>;
+
 export interface TreeSnapshot {
   readonly index: TreeIndex;
   readonly folders: ReadonlyMap<string, Folder>;
@@ -30,10 +33,8 @@ export class ProjectTree {
   readonly project: ProjectView;
   readonly client: InspectorClient;
   readonly #listeners = new Set<() => void>();
-  readonly #pending = new Map<
-    string,
-    { revision: number; task: Promise<boolean>; fallback: ReadonlySet<string> }
-  >();
+  readonly #pending = new Map<string, { revision: number; task: Promise<boolean> }>();
+  readonly #verified = new Map<string, VerifiedListing>();
   #branches: Promise<BranchSnapshot | undefined> | undefined;
   #limits: Omit<BranchSnapshot, "paths"> | undefined;
   #branchesApplied = false;
@@ -93,6 +94,14 @@ export class ProjectTree {
     this.#desired.clear();
     this.#activation++;
     this.#revision++;
+    const folders = new Map(this.#state.folders);
+    for (const path of this.#pending.keys()) {
+      const folder = folders.get(path);
+      if (folder?.state === "loading")
+        folders.set(path, { ...folder, state: "stale", offline: false });
+    }
+    this.#pending.clear();
+    this.#set({ folders });
   }
   /** Visible but not on Files: stops automatic listing; explicit user actions still run. */
   suspend(): void {
@@ -158,7 +167,7 @@ export class ProjectTree {
     if (snapshot) this.#unreadClosed.clear();
     if (!current()) return;
     const intent = this.#intent;
-    await this.list("", this.project.host !== null, activation, this.#offlinePaths());
+    await this.list("", this.project.host !== null, activation);
     await this.#restore(activation, intent);
   }
   /** Lists saved open folders whose parents are listed; stops on any cancellation. */
@@ -187,16 +196,11 @@ export class ProjectTree {
   async relist(path: string): Promise<boolean> {
     const activation = this.#activation;
     const intent = this.#intent;
-    const ok = await this.list(path, true, undefined, this.#offlinePaths());
+    const ok = await this.list(path, true);
     if (ok) await this.#restore(activation, intent, path);
     return ok;
   }
-  list(
-    path: string,
-    force = false,
-    activation?: number,
-    offlineFallback?: ReadonlySet<string>,
-  ): Promise<boolean> {
+  list(path: string, force = false, activation?: number): Promise<boolean> {
     if (
       this.#disposed ||
       !this.#active ||
@@ -206,10 +210,8 @@ export class ProjectTree {
     const pending = this.#pending.get(path);
     if (pending) {
       if (pending.revision !== this.#revision)
-        return pending.task.then(() => this.list(path, force, activation, offlineFallback));
-      return force
-        ? pending.task.then(() => this.list(path, true, activation, offlineFallback))
-        : pending.task;
+        return pending.task.then(() => this.list(path, force, activation));
+      return force ? pending.task.then(() => this.list(path, true, activation)) : pending.task;
     }
     if (
       !force &&
@@ -218,7 +220,6 @@ export class ProjectTree {
     )
       return Promise.resolve(true);
     const prior = this.#state.folders.get(path);
-    const fallback = offlineFallback ?? this.#offlinePaths();
     const loadingFolders = new Map(this.#state.folders);
     loadingFolders.set(path, { entries: prior?.entries ?? [], state: "loading" });
     this.#set({ folders: loadingFolders });
@@ -226,27 +227,65 @@ export class ProjectTree {
     const task = this.client
       .list(this.project.id, path)
       .then((listing) => {
-        if (revision !== this.#revision) return false;
+        if (revision !== this.#revision || this.#pending.get(path)?.task !== task) return false;
         const folders = new Map(this.#state.folders);
+        // A successful parent listing revokes removed/retyped branches and offline
+        // descendants. Loading alone never revokes a previously verified listing.
+        const entries = sorted(listing.entries).slice(0, 5000);
+        const dirs = new Set(
+          entries.filter((entry) => entry.kind === "dir").map((entry) => entry.rawName),
+        );
+        for (const child of folders.keys()) {
+          if (child === path || (path && !child.startsWith(`${path}/`))) continue;
+          const relative = child.slice(path ? path.length + 1 : 0);
+          const name = relative.split("/")[0];
+          if (
+            !dirs.has(name!) ||
+            folders.get(child)?.offline ||
+            folders.get(child)?.state === "stale"
+          ) {
+            this.#verified.delete(child);
+            this.#pending.delete(child);
+            const folder = folders.get(child);
+            if (folder) folders.set(child, { ...folder, state: "stale", offline: false });
+          }
+        }
         // Online revalidation cannot certify cached descendants from the disconnected session.
         for (const [child, folder] of folders)
           if (child !== path && (!path || child.startsWith(`${path}/`)) && folder.offline)
             folders.set(child, { ...folder, state: "stale", offline: false });
         folders.set(path, {
-          entries: sorted(listing.entries).slice(0, 5000),
+          entries,
           state: "ready",
           more: Math.max(0, listing.entries.length - 5000),
+        });
+        this.#verified.set(path, {
+          entries,
+          more: Math.max(0, listing.entries.length - 5000),
+          dirs,
         });
         this.#set({ folders });
         return true;
       })
       .catch((error: unknown) => {
-        if (revision !== this.#revision) return false;
+        if (revision !== this.#revision || this.#pending.get(path)?.task !== task) return false;
         const folders = new Map(this.#state.folders);
         this.#gitRevision++;
         const offline = error instanceof SessionCommandError && error.code === "connect_failed";
+        // Requests may have started before another folder or ancestor was verified.
+        // The connection-wide transition must use the latest authoritative proof.
+        const connectionCache = offline ? this.#offlinePaths() : new Map<string, VerifiedListing>();
+        const cached = connectionCache.get(path);
+        if (!offline)
+          for (const [child, folder] of folders)
+            if (!path || child === path || child.startsWith(`${path}/`)) {
+              this.#verified.delete(child);
+              if (child !== path) this.#pending.delete(child);
+              folders.set(child, { ...folder, state: "stale", offline: false });
+            }
         folders.set(path, {
-          entries: offline && fallback.has(path) ? (prior?.entries ?? []) : [],
+          entries: cached?.entries ?? [],
+          more: cached?.more ?? 0,
           state: "failed",
           error: error instanceof Error ? error.message : "The folder could not be listed.",
           offline,
@@ -254,34 +293,34 @@ export class ProjectTree {
         // Offline caches remain visible, but never become current or bypass a later relist.
         if (offline) {
           this.#revision++;
-          const invalidated = new Map<string, ReadonlySet<string>>([[path, fallback]]);
+          const invalidated = new Set([path]);
           // A connection-wide revision invalidates every overlapping request. Settle each
           // loading row now, so its obsolete response cannot strand it without Reconnect.
           for (const [pendingPath, request] of this.#pending) {
             const folder = folders.get(pendingPath);
             if (request.revision !== revision || folder?.state !== "loading") continue;
-            invalidated.set(pendingPath, request.fallback);
+            invalidated.add(pendingPath);
+            const pendingCache = connectionCache.get(pendingPath);
             folders.set(pendingPath, {
               ...folder,
               state: "failed",
               offline: true,
-              entries: request.fallback.has(pendingPath) ? folder.entries : [],
+              entries: pendingCache?.entries ?? [],
+              more: pendingCache?.more ?? 0,
               error: error instanceof Error ? error.message : "The connection was lost.",
             });
           }
           for (const [child, folder] of folders) {
             if (invalidated.has(child)) continue;
-            const affected = [...invalidated].filter(
-              ([parent]) => !parent || child.startsWith(`${parent}/`),
-            );
-            if (affected.length)
+            const proof = connectionCache.get(child);
+            if (proof)
               folders.set(child, {
                 ...folder,
                 state: "stale",
-                offline: affected.some(([, cached]) => cached.has(child)),
+                offline: true,
               });
           }
-          for (const parent of invalidated.keys()) {
+          for (const parent of invalidated) {
             this.#cancelBelow(parent);
             this.#pending.delete(parent);
           }
@@ -300,7 +339,7 @@ export class ProjectTree {
       .finally(() => {
         if (this.#pending.get(path)?.task === task) this.#pending.delete(path);
       });
-    this.#pending.set(path, { revision, task, fallback });
+    this.#pending.set(path, { revision, task });
     return task;
   }
   async toggle(path: string): Promise<void> {
@@ -409,13 +448,34 @@ export class ProjectTree {
     });
     return this.#refresh;
   }
-  #offlinePaths(): ReadonlySet<string> {
-    // Eligibility already excludes stale/unverified listings and invalid ancestor chains.
-    // Preserve every verified cached listing independently of transient filter projection.
-    return new Set(this.#state.index.folders.keys());
+  #cached(
+    fallback: OfflineFallback,
+    path: string,
+    eligible = new Map<string, VerifiedListing | undefined>(),
+  ): VerifiedListing | undefined {
+    if (eligible.has(path)) return eligible.get(path);
+    const listing = fallback.get(path);
+    if (!listing || this.#verified.get(path) !== listing) return undefined;
+    if (path) {
+      const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+      if (
+        !this.#cached(fallback, parent, eligible)?.dirs.has(
+          path.slice(parent ? parent.length + 1 : 0),
+        )
+      )
+        return undefined;
+    }
+    eligible.set(path, listing);
+    return listing;
+  }
+  #offlinePaths(): OfflineFallback {
+    // Visibility changes and superseded requests only change the rendering projection.
+    // Authoritative results revoke proof in #verified, independently of that projection.
+    const fallback = new Map(this.#verified);
+    const eligible = new Map<string, VerifiedListing | undefined>();
+    return new Map([...fallback].filter(([path]) => this.#cached(fallback, path, eligible)));
   }
   async #doRefresh(): Promise<void> {
-    const offlineFallback = this.#offlinePaths();
     const activation = this.#activation;
     this.#intent++;
     this.#desired.clear();
@@ -432,12 +492,14 @@ export class ProjectTree {
     const open = [...this.#state.open].toSorted(
       (a, b) => a.split("/").length - b.split("/").length,
     );
-    const ok = await this.list("", true, undefined, offlineFallback);
+    const current = this.captureIntent();
+    const ok = await this.list("", true);
     if (!ok) return;
     const reachable = new Set([""]);
     const unavailable = new Set<string>();
     for (const path of open) {
       if (!this.#active || activation !== this.#activation) return;
+      if (!current(path) || !this.#state.open.has(path)) continue;
       const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
       // A failed ancestor proves nothing about its descendants; retain their saved intent.
       if (unavailable.has(parent)) {
@@ -452,7 +514,7 @@ export class ProjectTree {
             (e) => e.kind === "dir" && e.rawName === path.slice(path.lastIndexOf("/") + 1),
           )
       ) {
-        if (await this.list(path, true, undefined, offlineFallback)) reachable.add(path);
+        if (await this.list(path, true)) reachable.add(path);
         else unavailable.add(path);
       } else {
         const folders = new Map(this.#state.folders);

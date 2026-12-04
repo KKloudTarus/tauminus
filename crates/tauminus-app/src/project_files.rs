@@ -374,13 +374,14 @@ impl ProjectFiles {
     /// Backend-only exact bytes for a bounded comparison. One anchored handle
     /// prevents path replacements from redirecting reads; previews must classify
     /// the returned bytes before crossing IPC.
+    /// The owner executable bit is unknown if absent or changed during the read.
     pub(crate) async fn comparison_snapshot(
         &self,
         scope: &ProjectScope,
         path: &str,
         max: usize,
         budget: &mut usize,
-    ) -> Result<Vec<u8>, ProjectFilesError> {
+    ) -> Result<(Vec<u8>, Option<bool>), ProjectFilesError> {
         let fs = self.open_root(scope).await?;
         let (original, resolved) = confine_existing(fs.as_ref(), &scope.root, path).await?;
         if fs.lstat(original.as_str()).await?.entry.kind != EntryKind::File {
@@ -403,7 +404,8 @@ impl ProjectFiles {
                 .checked_sub(requested)
                 .ok_or(ProjectFilesError::TooLargeToEdit)?;
             let bytes = handle.read_at(0, size).await?;
-            if handle.stat().await?.known_size != Some(size) {
+            let after = handle.stat().await?;
+            if after.known_size != Some(size) {
                 return Err(ProjectFilesError::Fs(FsError::Io(
                     "File changed during comparison".into(),
                 )));
@@ -413,7 +415,9 @@ impl ProjectFiles {
                     "File changed during comparison".into(),
                 )));
             }
-            Ok(bytes)
+            let executable = stat.entry.mode.map(|mode| mode & 0o100 != 0);
+            let after_executable = after.entry.mode.map(|mode| mode & 0o100 != 0);
+            Ok((bytes, executable.filter(|_| executable == after_executable)))
         }
         .await;
         let closed = handle.close().await;

@@ -355,7 +355,14 @@ export function flatten(
       const path = join(parent, entry.rawName);
       const ready = traversable(folders.get(path));
       const expanded =
-        entry.kind === "dir" && ready && (q ? !!matchedChildren?.has(path) : open.has(path));
+        entry.kind === "dir" &&
+        ready &&
+        (q
+          ? !!matchedChildren?.has(path) ||
+            (open.has(path) &&
+              folders.get(path)?.state === "ready" &&
+              folders.get(path)?.entries.length === 0)
+          : open.has(path));
       const mark = index.marks.get(path);
       rows.push({
         path,
