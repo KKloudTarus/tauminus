@@ -240,7 +240,10 @@ function Clean($value) { ("$value" -replace '[\t\r]', ' ') -replace '\n', [strin
 function Found($name, $path, $version, $signed = 'unknown', $login = 'no') {
   [Console]::WriteLine("found`t$name`t$path`t$version`t$signed`t$login")
 }
-function Quote($value) { [string][char]34 + ("$value" -replace [string][char]34, ('\' + [char]34)) + [char]34 }
+# Fixed flags and simple values need no quoting. In particular cmd.exe parses /c's
+# command specially: a quoted "ver" becomes a literal command name, not its builtin.
+# Everything containing spaces or shell metacharacters still takes the quoted path.
+function Quote($value) { if ("$value" -match '^[A-Za-z0-9_./:=+-]+$') { return "$value" }; [string][char]34 + ("$value" -replace [string][char]34, ('\' + [char]34)) + [char]34 }
 function Native($path, $arguments) {
   $limit = 4000
   $unit = [char]31
@@ -332,10 +335,10 @@ function Discover($name, $flag) {
   # Every match, then one by a fixed preference: a real executable, then the command
   # shims, and a PowerShell script last because an execution policy may refuse it while a
   # .cmd shim of the same package still runs.
-  $all = @(Get-Command $name -All -CommandType Application,ExternalScript -ErrorAction SilentlyContinue)
   $command = $null
   foreach ($wanted in @('.exe','.com','.cmd','.bat','.ps1')) {
-    $command = $all | Where-Object { [System.IO.Path]::GetExtension($_.Source).ToLowerInvariant() -eq $wanted } | Select-Object -First 1
+    # Explicit extensions keep the preference deterministic even without PATHEXT.
+    $command = Get-Command ($name + $wanted) -All -CommandType Application,ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($command) { break }
   }
   if (!$command) { return }

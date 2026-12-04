@@ -118,8 +118,8 @@ impl HostInventory {
             .find(|shell| shell.path == path)
     }
 
-    /// Required tmux control-mode capabilities came in 3.2. An unparseable
-    /// version is a failed capability check, never proof of compatibility.
+    /// A version can prove the required minimum is missing, but cannot prove the
+    /// control protocol works. The explicit runtime handshake owns positive evidence.
     pub fn tmux_control(&self) -> Capability {
         let Some(probe) = self.probe("runtimes") else {
             return Self::capability(false, false, "runtime has not been checked");
@@ -141,11 +141,13 @@ impl HostInventory {
         let Some(version) = crate::TmuxVersion::parse(version) else {
             return Self::capability(false, false, "tmux version check is unavailable");
         };
-        let compatible = version >= crate::TmuxVersion::MIN;
+        if version < crate::TmuxVersion::MIN {
+            return Self::capability(true, false, "tmux control mode requires tmux 3.2 or later");
+        }
         Self::capability(
-            true,
-            compatible,
-            "tmux control mode requires tmux 3.2 or later",
+            false,
+            false,
+            "tmux control protocol requires an explicit runtime handshake",
         )
     }
 
@@ -235,7 +237,9 @@ mod runtime_tests {
         });
         assert!(inventory.tmux_control().needs_update);
         inventory.probes[0].data[0].version = Some("tmux 3.6a".into());
-        assert!(inventory.tmux_control().enabled);
+        let unverified = inventory.tmux_control();
+        assert!(!unverified.enabled && !unverified.needs_update);
+        assert!(unverified.reason.unwrap().contains("handshake"));
         let optional = inventory.herdr_background_sessions();
         assert!(!optional.enabled && !optional.needs_update && optional.reason.is_some());
     }

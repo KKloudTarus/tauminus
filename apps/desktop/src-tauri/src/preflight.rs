@@ -27,19 +27,20 @@ const MAX_OUTSTANDING_CHECKS: usize = 4;
 /// Filesystem checks of cached shells, bounded across requests. A check on a mount that stopped
 /// answering holds its blocking thread until the mount answers; a request that gave up does not
 /// free it. So a path with a check still outstanding is never submitted again (single flight),
-/// and no more than a few checks are outstanding in total. A path that is not checked in a
-/// request, because its earlier check is still outstanding or the pool is full, has an unknown
-/// state and is not offered in that request; it is checked again once a slot is free.
+/// and no more than a few checks are outstanding in total. Requests wait asynchronously for
+/// paths and capacity, replenishing checks within their whole-list deadline. A path that still
+/// has no answer at that deadline is unknown and is not offered in that request.
 pub(crate) struct ShellChecks {
     in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
     permits: Arc<tokio::sync::Semaphore>,
+    changed: tokio::sync::Notify,
 }
 
 /// One outstanding check: its permit, and its path in the in-flight set until it ends.
 struct Outstanding {
     checks: Arc<ShellChecks>,
     path: String,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Drop for Outstanding {
@@ -49,6 +50,8 @@ impl Drop for Outstanding {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.path);
+        drop(self.permit.take());
+        self.checks.changed.notify_waiters();
     }
 }
 
@@ -57,6 +60,7 @@ impl ShellChecks {
         Self {
             in_flight: std::sync::Mutex::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(cap)),
+            changed: tokio::sync::Notify::new(),
         }
     }
 
@@ -70,15 +74,19 @@ impl ShellChecks {
     }
 
     fn start(self: &Arc<Self>, path: &str) -> Option<Outstanding> {
-        let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
         let mut in_flight = self
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        in_flight.insert(path.to_owned()).then(|| Outstanding {
+        if in_flight.contains(path) {
+            return None;
+        }
+        let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
+        in_flight.insert(path.to_owned());
+        Some(Outstanding {
             checks: Arc::clone(self),
             path: path.to_owned(),
-            _permit: permit,
+            permit: Some(permit),
         })
     }
 
@@ -91,21 +99,41 @@ impl ShellChecks {
         deadline: tokio::time::Instant,
     ) -> Vec<bool> {
         let mut pending = tokio::task::JoinSet::new();
-        for (index, path) in paths.iter().enumerate() {
-            let Some(slot) = self.start(path) else {
-                continue;
-            };
-            let check = Arc::clone(check);
-            pending.spawn_blocking(move || {
-                let answer = check(&slot.path);
-                drop(slot);
-                (index, answer)
-            });
-        }
         let mut runnable = vec![false; paths.len()];
-        while let Ok(Some(done)) = tokio::time::timeout_at(deadline, pending.join_next()).await {
-            if let Ok((index, true)) = done {
-                runnable[index] = true;
+        let mut remaining: std::collections::VecDeque<_> = paths.into_iter().enumerate().collect();
+        loop {
+            // Register before checking capacity, including slots held by another request.
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            let count = remaining.len();
+            for _ in 0..count {
+                let (index, path) = remaining.pop_front().expect("queued path");
+                let Some(slot) = self.start(&path) else {
+                    remaining.push_back((index, path));
+                    continue;
+                };
+                let check = Arc::clone(check);
+                pending.spawn_blocking(move || {
+                    let answer = check(&slot.path);
+                    drop(slot);
+                    (index, answer)
+                });
+            }
+            if remaining.is_empty() && pending.is_empty() {
+                break;
+            }
+            tokio::select! {
+                done = pending.join_next(), if !pending.is_empty() => {
+                    if let Some(Ok((index, true))) = done {
+                        runnable[index] = true;
+                    }
+                }
+                () = &mut changed => {}
+                () = tokio::time::sleep_until(deadline) => break,
             }
         }
         // What did not answer in time is not offered; its thread ends when its check does.
@@ -837,6 +865,72 @@ mod tests {
             launch.shell("/mnt/dead/zsh").is_some(),
             "checked again, and answering now"
         );
+    }
+
+    #[tokio::test]
+    async fn healthy_shells_beyond_the_pool_cap_keep_the_saved_default() {
+        let memory = Arc::new(MemoryStateStore::default());
+        let paths: Vec<_> = (0..12).map(|i| format!("/bin/shell{i}")).collect();
+        let stored = inventory(
+            CheckStatus::Found,
+            paths.iter().map(|path| shell(path, false)).collect(),
+            Some(&paths[11]),
+        );
+        tauminus_store::preflight::StateInventory::new(Arc::clone(&memory) as Arc<dyn StateStore>)
+            .put(&HostRef::Local, &stored, 1)
+            .await
+            .unwrap();
+        let state = state_over(&memory, None);
+        let checks = Arc::new(ShellChecks::new(4));
+        let check: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| true);
+        let launch = state
+            .local_for_launch_with(&checks, check, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(launch.launch_shells().len(), paths.len());
+        assert_eq!(
+            launch.default_launch().map(|s| s.path.as_str()),
+            Some(paths[11].as_str())
+        );
+        assert_eq!(checks.outstanding(), 0);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_requests_keep_their_shared_healthy_shell() {
+        let checks = Arc::new(ShellChecks::new(4));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&active);
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let started = std::sync::Mutex::new(Some(started));
+        let (release, blocked) = std::sync::mpsc::channel();
+        let blocked = std::sync::Mutex::new(blocked);
+        let check: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |_| {
+            assert_eq!(counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
+            if let Some(started) = started.lock().unwrap().take() {
+                started.send(()).unwrap();
+                blocked
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+            }
+            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let (first, second, ()) = tokio::join!(
+            checks.run(vec!["/bin/shared".into()], &check, deadline),
+            checks.run(vec!["/bin/shared".into()], &check, deadline),
+            async {
+                entered.await.unwrap();
+                // Both requests have polled while the first check owns this path.
+                tokio::task::yield_now().await;
+                release.send(()).unwrap();
+            },
+        );
+        assert_eq!(first, vec![true]);
+        assert_eq!(second, vec![true]);
+        assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// Several blocked paths cannot take more than the cap of the shared pool.

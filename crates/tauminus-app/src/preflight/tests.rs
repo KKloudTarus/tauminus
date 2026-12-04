@@ -1859,7 +1859,10 @@ async fn the_windows_launcher_refuses_unknown_types_and_unsafe_shim_paths() {
 #[test]
 fn a_tool_with_several_installed_forms_is_chosen_by_a_fixed_preference() {
     let script = scripts::windows("gemini");
-    assert!(script.contains("Get-Command $name -All -CommandType Application,ExternalScript"));
+    assert!(
+        script
+            .contains("Get-Command ($name + $wanted) -All -CommandType Application,ExternalScript")
+    );
     let order = ["'.exe'", "'.com'", "'.cmd'", "'.bat'", "'.ps1'"];
     let list = script
         .lines()
@@ -1898,7 +1901,7 @@ fn a_policy_that_refuses_scripts_fails_the_group_with_a_fixed_reason() {
 
 /// Windows only: an npm install gives gemini.ps1 and gemini.cmd side by side. The probe
 /// must pick the .cmd shim and report its version, whatever the execution policy says of
-/// scripts. No other platform runs it, and no Windows host has run it for this change.
+/// scripts. This fixture runs the exact probe on Windows.
 #[cfg(windows)]
 #[tokio::test]
 async fn a_windows_install_with_ps1_and_cmd_shims_reports_the_cmd_version() {
@@ -1933,7 +1936,12 @@ async fn a_windows_install_with_ps1_and_cmd_shims_reports_the_cmd_version() {
     );
     let (status, _, found) = parse("gemini", &output.stdout).unwrap();
     assert_eq!(status, CheckStatus::Found);
-    assert_eq!(found[0].version.as_deref(), Some("9.9"));
+    assert_eq!(
+        found[0].version.as_deref(),
+        Some("9.9"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     assert!(found[0].path.to_ascii_lowercase().ends_with("gemini.cmd"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -2811,7 +2819,7 @@ fn korn_shell_banners_need_their_known_form_and_version_shape() {
     let real = "Version AJM 93u+m/1.0.8 2020-06-26";
     let secret = "1ghp_abcdefSECRETtoken";
     // A diagnostic before the genuine banner is discarded, and the banner gives exactly its version.
-    let before = format!("Version warning token={secret}\u{1e}{real}");
+    let before = format!("Version warning {secret}\u{1e}{real}");
     assert_eq!(
         parse_version("ksh", &before).as_deref(),
         Some("93u+m/1.0.8")
