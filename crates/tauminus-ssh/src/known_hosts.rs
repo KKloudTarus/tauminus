@@ -427,6 +427,50 @@ pub fn without_host(contents: &[u8], host: &str, port: u16) -> Vec<u8> {
     kept
 }
 
+/// Whether `ssh-keygen -R` for `host` on `port` would take out a line of
+/// `contents` that pins another host too: one whose host field matches by a
+/// pattern, or among other names. Like OpenSSH it reads only each line's
+/// host field, as bytes, so a comment that is not UTF-8 or a key that does
+/// not decode hides no such line. Comments and marker lines stay, as
+/// `ssh-keygen -R` keeps them. A hashed name, `|1|…`, matches no name as a
+/// pattern, and is one host's alone anyway. O(n).
+pub fn removal_unpins_others(contents: &[u8], host: &str, port: u16) -> bool {
+    let name = host_name(host, port);
+    let name = name.as_bytes();
+    contents.split(|&b| b == b'\n').any(|line| {
+        let field = line
+            .trim_ascii_start()
+            .split(|&b| b == b' ' || b == b'\t')
+            .next()
+            .unwrap_or_default();
+        if matches!(field.first(), None | Some(b'#' | b'@')) {
+            return false;
+        }
+        let patterns: Vec<(bool, Vec<u8>)> = field
+            .split(|&b| b == b',')
+            .filter(|p| !p.is_empty())
+            .map(|p| match p.strip_prefix(b"!") {
+                Some(negated) => (true, negated.to_ascii_lowercase()),
+                None => (false, p.to_ascii_lowercase()),
+            })
+            .collect();
+        // OpenSSH ignores a line with a pattern this long, as the reader does.
+        if patterns.iter().any(|(_, p)| p.len() >= MAX_PATTERN) {
+            return false;
+        }
+        let mut matched = false;
+        for (negated, pattern) in &patterns {
+            if wildcard(pattern, name) {
+                if *negated {
+                    return false;
+                }
+                matched = true;
+            }
+        }
+        matched && !matches!(&patterns[..], [(false, only)] if only == name)
+    })
+}
+
 /// A new line recording `key` for `host`, with the host name hashed so a
 /// stolen file does not list every server the user visits. The salt comes
 /// from the operating system's random source. O(1).

@@ -383,3 +383,40 @@ fn saved_keys_say_which_lines_name_the_host_alone() {
         .collect();
     assert_eq!(saved, [(1, true), (2, true), (3, false)]);
 }
+
+#[test]
+fn removal_reads_each_host_field_as_ssh_keygen_does_whatever_follows_it() {
+    let unpins = |lines: &[u8], host: &str, port: u16| removal_unpins_others(lines, host, port);
+    let line = |hosts: &str, rest: &[u8]| [hosts.as_bytes(), b" ", rest, b"\n"].concat();
+    let not_utf8 = [ED1.as_bytes(), b" \xff\xfe old comment"].concat();
+    let bad_key = b"ssh-ed25519 AAAA-not-a-key".as_slice();
+
+    // The reader skips both of these lines; `ssh-keygen -R db` still drops them.
+    assert!(unpins(&line("db,web", &not_utf8), "db", 22));
+    assert!(unpins(&line("db,web", bad_key), "db", 22));
+    // A pattern pins every host it matches, in any case.
+    assert!(unpins(&line("d*", ED1.as_bytes()), "db", 22));
+    assert!(unpins(&line("DB,Web", ED1.as_bytes()), "db", 22));
+    assert!(unpins(&line("[db]:2222,web", ED1.as_bytes()), "db", 2222));
+
+    // The host's own line, whatever follows its name, pins no other.
+    assert!(!unpins(&line("db", &not_utf8), "db", 22));
+    assert!(!unpins(&line("  db", ED1.as_bytes()), "db", 22));
+    // Lines `ssh-keygen -R db` leaves: markers, other hosts, a negated
+    // match, another port, a hashed name, comments, an ignored pattern.
+    let kept = [
+        line("@cert-authority db,web", CA1.as_bytes()),
+        line("@revoked db,web", ED1.as_bytes()),
+        line("web,mail", &not_utf8),
+        line("!db,*", ED1.as_bytes()),
+        line("[db]:2222,web", ED1.as_bytes()),
+        line(OPENSSH_HASHED, ED1.as_bytes()),
+        b"# db,web are behind the gateway \xff\n".to_vec(),
+        line("#web,db", ED1.as_bytes()),
+        line("@later,db", ED1.as_bytes()),
+        line(&format!("db,{}", "a".repeat(MAX_PATTERN)), ED1.as_bytes()),
+    ]
+    .concat();
+    assert!(!unpins(&kept, "db", 22));
+    assert!(!unpins(b"", "db", 22));
+}

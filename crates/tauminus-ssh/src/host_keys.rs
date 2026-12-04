@@ -173,9 +173,21 @@ impl HostKeyStore {
             Verdict::Known(_) => return Ok(()),
             Verdict::Changed { recorded } => {
                 let saved = known.saved_keys(host, port);
+                // Any line for the host in that file, not only the first and
+                // not only the ones read here: `ssh-keygen -R` drops every one
+                // by its host field, and with it other pins. A file that
+                // cannot be read again counts as shared, so the advice names
+                // its lines instead of a command.
+                let shared = saved
+                    .iter()
+                    .any(|s| s.location.file == recorded.file && !s.only_this_host)
+                    || tokio::fs::read(&recorded.file).await.map_or(true, |bytes| {
+                        known_hosts::removal_unpins_others(&bytes, host, port)
+                    });
                 // Every line Tauminus may rewrite: its own, naming this host
                 // alone. One in `~/.ssh`, or shared, is the user's to remove.
-                let replaceable = !saved.is_empty()
+                let replaceable = !shared
+                    && !saved.is_empty()
                     && saved
                         .iter()
                         .all(|s| s.only_this_host && s.location.file == self.remember_in);
@@ -192,11 +204,6 @@ impl HostKeyStore {
                     .iter()
                     .find(|s| *s.location == recorded)
                     .map(|s| s.key);
-                // Any line for the host in that file, not only the first:
-                // `ssh-keygen -R` drops every one, and with it other pins.
-                let shared = saved
-                    .iter()
-                    .any(|s| s.location.file == recorded.file && !s.only_this_host);
                 return Err(ConnectError::HostKeyChanged {
                     host: host.to_owned(),
                     port,
