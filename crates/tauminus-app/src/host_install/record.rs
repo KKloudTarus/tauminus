@@ -35,12 +35,19 @@ pub struct RunRecord {
     /// `user@host:port` of that endpoint, as the panel names it. Empty for This computer.
     pub endpoint: String,
     /// The names and the canonical path of the manager the plan ran, joined by `|`: what the stop
-    /// check matches a process against when a restart has lost the pid. Empty for a row written
+    /// check matches a process against beside the step token. Empty for a row written
     /// before this was kept, which falls back to the fixed names.
     pub programs: String,
-    /// The last command of the run was sent and never said which process it is. A restart cannot
-    /// tell its installer gone by any pid, so it holds the slot on this alone.
-    pub unmarked: bool,
+    /// The token of the step the run recorded as possibly running. It is in that step's command
+    /// line, so a check, after a restart too, finds the step in the process list by it. Empty
+    /// before any step was prepared.
+    pub step_token: String,
+    /// When the record of that step was acknowledged by the store, which is before the step is
+    /// sent: the step is prepared, and a command may be running from here on.
+    pub step_sent_ms: Option<u64>,
+    /// When the step was seen to start: its marker arrived or the adapter took it. `None` with a
+    /// `step_sent_ms` is a step prepared and not known to have been dispatched.
+    pub dispatched_ms: Option<u64>,
     /// The installer ran as root or through `sudo`.
     pub root: bool,
     pub started_ms: u64,
@@ -130,7 +137,9 @@ impl HostInstalls {
             binding: plan.binding.clone(),
             endpoint: plan.endpoint.clone(),
             programs: plan.programs.clone(),
-            unmarked: false,
+            step_token: String::new(),
+            step_sent_ms: None,
+            dispatched_ms: None,
             // Every install runs as root or through `sudo`: the stop check must see root.
             root: true,
             started_ms: self.clock.unix_ms(),
@@ -428,10 +437,9 @@ impl HostInstalls {
         let held = Held {
             binding: record.binding.clone(),
             root: record.root,
-            pid: None,
             programs: record.programs.clone(),
-            // What the record kept: a step was sent and its marker never came.
-            unmarked: record.unmarked,
+            // The step the record kept as possibly running: found by its token, sent or not.
+            token: record.step_token.clone(),
         };
         let mut slots = locked(&self.slots);
         let slot = slots.entry(host.clone()).or_insert_with(Slot::new);
@@ -447,9 +455,8 @@ impl HostInstalls {
                 Held {
                     binding: shown.binding.clone(),
                     root: shown.root,
-                    pid: None,
                     programs: shown.programs.clone(),
-                    unmarked: shown.unmarked,
+                    token: shown.step_token.clone(),
                 },
             ));
             slot.pending.push(Pending {

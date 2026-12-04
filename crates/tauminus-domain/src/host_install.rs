@@ -205,6 +205,8 @@ pub enum Refusal {
     Finishing,
     /// The result is not ready to dismiss.
     NotEnded,
+    /// No install is held on this host, so there is nothing to look at again.
+    NotHeld,
 }
 
 impl Refusal {
@@ -233,6 +235,7 @@ impl Refusal {
             Self::Stopping => "stopping",
             Self::Finishing => "finishing",
             Self::NotEnded => "not-ended",
+            Self::NotHeld => "not-held",
         }
     }
 
@@ -275,6 +278,7 @@ impl Refusal {
             }
             Self::Finishing => "The install is finishing and can no longer be cancelled.",
             Self::NotEnded => "The install has not ended.",
+            Self::NotHeld => "No install is held on this host.",
         }
     }
 
@@ -372,17 +376,20 @@ pub enum Interruption {
     PolicyChanged,
     /// Tauminus was closed while the install ran. Found at the next start from the stored run.
     AppClosed,
+    /// The next step could not be recorded, so it was not sent. The steps before it ran.
+    Unrecorded,
 }
 
 impl Interruption {
     /// Every interruption.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::LinkLost,
         Self::Deadline,
         Self::Cancelled,
         Self::HostChanged,
         Self::PolicyChanged,
         Self::AppClosed,
+        Self::Unrecorded,
     ];
 
     /// A closed code for a store.
@@ -395,6 +402,7 @@ impl Interruption {
             Self::HostChanged => "host-changed",
             Self::PolicyChanged => "policy-changed",
             Self::AppClosed => "app-closed",
+            Self::Unrecorded => "unrecorded",
         }
     }
 
@@ -414,6 +422,9 @@ impl Interruption {
                 "The guard of the host changed during the install. The commands after that point did not run."
             }
             Self::AppClosed => "Tauminus was closed during the install.",
+            Self::Unrecorded => {
+                "The next step could not be recorded, so it was not sent. The steps before it ran."
+            }
         }
     }
 }

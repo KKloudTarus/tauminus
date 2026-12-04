@@ -237,8 +237,13 @@ pub struct InstallRunRecord {
     pub endpoint: String,
     /// The names and the canonical path of the manager the plan ran, joined by `|`.
     pub programs: String,
-    /// The last command was sent and never said which process it is.
-    pub unmarked: bool,
+    /// The token of the step the run recorded as possibly running: carried in that step's command
+    /// line, so a restart finds the step in the process list. Empty before any step.
+    pub step_token: String,
+    /// When the record of that step was acknowledged, before the step was sent.
+    pub step_sent_ms: Option<i64>,
+    /// When the step was seen to start (its marker arrived).
+    pub dispatched_ms: Option<i64>,
     /// The installer ran as root or through `sudo`, so a check must see root's processes.
     pub root: bool,
     pub started_ms: i64,
@@ -710,6 +715,18 @@ impl InstallRunRecord {
         opt_text("install binding", self.binding.as_deref(), MAX_NAME_BYTES)?;
         text("install endpoint", &self.endpoint, MAX_NAME_BYTES)?;
         text("install programs", &self.programs, MAX_INSTALL_ARGV_BYTES)?;
+        if !(self.step_token.is_empty()
+            || self.step_token.len() == 32
+                && self
+                    .step_token
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        {
+            return Err(StateError::Invalid {
+                what: "install step token",
+                why: "it is not 32 lowercase hex digits",
+            });
+        }
         let bad = |why| StateError::Invalid {
             what: "install run",
             why,

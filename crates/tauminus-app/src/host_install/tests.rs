@@ -94,6 +94,18 @@ struct Host {
     gate_lost: AtomicBool,
     /// Stoppable calls that the dispatch check refused: the channel was closed, nothing sent.
     refused: AtomicUsize,
+    /// The tokens of the steps the host was asked to run, in order.
+    tokens: Mutex<Vec<String>>,
+    /// The steps whose process is still on the host: its shell, with the token in its command
+    /// line. A step that exits is taken out; one whose link dropped or that was stopped stays,
+    /// when `survive` is set.
+    live: Mutex<std::collections::HashSet<String>>,
+    /// A step the client lost keeps running on the host, as a real one does.
+    survive: AtomicBool,
+    /// The check cannot see the process list: the answer is `unknown`.
+    blind: AtomicBool,
+    /// Before each step the connection prints a marker-shaped line that carries no step token.
+    forge: AtomicBool,
 }
 
 /// A reply cut at `cap` bytes and flagged truncated, as the adapters cut one. A streamed call keeps
@@ -136,6 +148,11 @@ impl Host {
             gate_exit: std::sync::atomic::AtomicI32::new(0),
             gate_lost: AtomicBool::new(false),
             refused: AtomicUsize::new(0),
+            tokens: Mutex::default(),
+            live: Mutex::default(),
+            survive: AtomicBool::new(false),
+            blind: AtomicBool::new(false),
+            forge: AtomicBool::new(false),
         })
     }
 
@@ -157,6 +174,15 @@ impl Host {
 
     fn during_runtimes(&self, hook: impl Fn() + Send + Sync + 'static) {
         *locked(&self.on_runtimes) = Some(Arc::new(hook));
+    }
+
+    /// The processes of every step the host was asked to run have ended.
+    fn end_steps(&self) {
+        locked(&self.live).clear();
+    }
+
+    fn step_tokens(&self) -> Vec<String> {
+        locked(&self.tokens).clone()
     }
 
     fn answer_idle(&self, replies: &[&'static str]) {
@@ -227,6 +253,10 @@ impl Host {
         panic!("a request no test expects: {:?}", request.argv);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fake host answers every kind of request, in one match"
+    )]
     async fn answer(
         &self,
         request: ExecRequest,
@@ -234,7 +264,19 @@ impl Host {
     ) -> Result<ExecOutput, ExecError> {
         let seen = Self::classify(&request);
         let token = request.argv.get(4).cloned().unwrap_or_default();
-        let request_unmarked = request.argv.get(7).cloned();
+        // The step token of an idle check, joined from its two halves as the script does.
+        let step_looked_for = format!(
+            "{}{}",
+            request.argv.get(6).map_or("", String::as_str),
+            request.argv.get(7).map_or("", String::as_str)
+        );
+        // The token of a step is the `$0` of its shell.
+        let step_token = request
+            .argv
+            .get(3)
+            .and_then(|name| name.strip_prefix(commands::STEP_NAME))
+            .unwrap_or_default()
+            .to_owned();
         locked(&self.seen).push(seen.clone());
         let cap = request.max_output;
         locked(&self.requests).push(request);
@@ -269,11 +311,14 @@ impl Host {
                     hook();
                 }
                 let mut reply = locked(&self.idle).pop_front().unwrap_or("idle");
-                // A check told the last command never said which process it is cannot answer idle:
-                // the script holds the slot on that alone.
-                let unmarked = request_unmarked.as_deref() == Some("1");
-                if unmarked && reply == "idle" {
-                    reply = "unknown";
+                // As the script answers: a view that cannot see is unknown, a process that carries
+                // the step's token is busy, and nothing of it with a good view is idle.
+                if !step_looked_for.is_empty() {
+                    if self.blind.load(Ordering::SeqCst) {
+                        reply = "unknown";
+                    } else if locked(&self.live).contains(&step_looked_for) {
+                        reply = "busy";
+                    }
                 }
                 Ok(done(
                     0,
@@ -295,10 +340,23 @@ impl Host {
             Seen::Step(words) => {
                 let table = Arc::clone(&locked(&self.steps));
                 let reply = table(&words);
-                // Every step prints its pid first, unless the link drops before it can.
+                locked(&self.tokens).push(step_token.clone());
+                if self.survive.load(Ordering::SeqCst) {
+                    locked(&self.live).insert(step_token.clone());
+                }
+                // What the connection printed before the step could know its token.
+                if self.forge.load(Ordering::SeqCst) {
+                    emit(format!("tauminus-marker {} 4242\n", "f".repeat(32)).as_bytes());
+                }
+                // Every step prints its marker first, unless the link drops before it can.
                 if self.marker.load(Ordering::SeqCst) && !matches!(reply, Reply::LostUnmarked) {
                     let pid = self.next_pid.fetch_add(1, Ordering::SeqCst);
-                    emit(format!("tauminus-pid {pid}\n").as_bytes());
+                    emit(format!("tauminus-marker {step_token} {pid}\n").as_bytes());
+                }
+                // A step that ends on its own is gone from the host with its shell.
+                let exits = matches!(reply, Reply::Exit(..) | Reply::Big(..) | Reply::SpawnFails);
+                if exits {
+                    locked(&self.live).remove(&step_token);
                 }
                 match reply {
                     Reply::Exit(code, text) => {
@@ -330,6 +388,7 @@ impl Host {
                         if self.gate_lost.load(Ordering::SeqCst) {
                             return Err(ExecError::Unreachable("the link dropped".into()));
                         }
+                        locked(&self.live).remove(&step_token);
                         Ok(done(self.gate_exit.load(Ordering::SeqCst), "done\n"))
                     }
                     Reply::SpawnFails => Err(ExecError::Spawn("no such program".into())),
@@ -556,6 +615,14 @@ pub(super) struct Runs {
     calls: AtomicUsize,
     /// The write (counted from 1) that fails, once.
     fail_at: Mutex<Option<usize>>,
+    /// While set, the write that records a new step waits for `release_step`.
+    hold_steps: AtomicBool,
+    release_step: Notify,
+    /// Step records written so far, and the one (counted from 1) that is refused, once.
+    step_writes: AtomicUsize,
+    /// Step records refused so far.
+    step_refusals: AtomicUsize,
+    fail_step: Mutex<Option<usize>>,
     /// Each write that failed: whether it created a row that did not exist, and the ids in it.
     failed: Mutex<Vec<Failure>>,
     /// The next writes that close an interruption are refused, this many of them.
@@ -630,6 +697,35 @@ impl Runs {
 impl InstallRuns for Runs {
     fn put(&self, run: StoredRun) -> BoxFuture<'_, Result<(), ()>> {
         Box::pin(async move {
+            // The write that records a new step: the row is running and carries a token the
+            // stored row does not.
+            let recorded = locked(&self.rows)
+                .iter()
+                .find(|r| r.record.id == run.record.id)
+                .map(|r| r.record.step_token.clone());
+            if run.phase == RunPhase::Running
+                && !run.record.step_token.is_empty()
+                && recorded.as_ref() != Some(&run.record.step_token)
+            {
+                let n = self.step_writes.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.hold_steps.load(Ordering::SeqCst) {
+                    self.release_step.notified().await;
+                }
+                let mut at = locked(&self.fail_step);
+                if *at == Some(n) {
+                    *at = None;
+                    self.step_refusals.fetch_add(1, Ordering::SeqCst);
+                    return Err(());
+                }
+                // A step record is counted by `fail_step` and not by `fail_at`: the writes that
+                // `fail_at` numbers are the same as before steps were recorded first.
+                if self.fail_puts.load(Ordering::SeqCst) {
+                    return Err(());
+                }
+                drop(at);
+                self.keep(run);
+                return Ok(());
+            }
             if self.fails(std::slice::from_ref(&run)) {
                 return Err(());
             }

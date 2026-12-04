@@ -16,10 +16,18 @@
 use super::run::Held;
 use super::{
     Arc, Claimed, Difference, Event, HostInstalls, HostRef, InstallRuns, Interruption, Mutex,
-    Outcome, Pending, Phase, PlanId, RunPhase, RunRecord, Slot, StepState, StoredOutcome,
-    StoredRun, locked, record,
+    Outcome, Pending, Phase, PlanId, RunPhase, RunRecord, Slot, StoredOutcome, StoredRun, locked,
+    record,
 };
 use tokio::sync::{mpsc, oneshot};
+
+/// What recording a step before it is sent came to.
+pub(super) enum Prepared {
+    /// The slot no longer runs this plan (a cancel came in): nothing is recorded or sent.
+    NotRunning,
+    /// The row is queued; the step may be sent only when it is acknowledged.
+    Writing(Ack),
+}
 
 /// The result of one queued write.
 pub(super) type Ack = oneshot::Receiver<Result<(), ()>>;
@@ -359,35 +367,72 @@ impl HostInstalls {
         }
     }
 
-    /// The command of the run said which process it became.
-    pub(super) fn set_installer_pid(&self, host: &HostRef, pid: u32) {
+    /// The step named by `token` was seen to start: its marker arrived, or the adapter took it. The
+    /// row is rewritten with the time, behind everything queued, and nobody waits for it: the row
+    /// already says the step may be running, and a restart looks for the token either way.
+    pub(super) fn step_started(&self, host: &HostRef, token: &str) {
         let mut slots = locked(&self.slots);
-        if let Some(slot) = slots.get_mut(host) {
-            slot.command.pid = Some(pid);
-            slot.command.marker_seen = true;
-            self.record_step_state(slot, false);
-        }
-    }
-
-    /// A step begins: nothing is known of it yet, whatever the step before it announced. The record
-    /// says so until the marker comes, so that a restart in between holds the slot.
-    pub(super) fn begin_step(&self, host: &HostRef) {
-        let mut slots = locked(&self.slots);
-        if let Some(slot) = slots.get_mut(host) {
-            slot.command = StepState::default();
-            self.record_step_state(slot, true);
-        }
-    }
-
-    /// Keeps the record's flag, and its row while the run is running, in step with the step.
-    fn record_step_state(&self, slot: &mut Slot, unmarked: bool) {
-        let Some(record) = slot.record.as_mut() else {
+        let Some(slot) = slots.get_mut(host) else {
             return;
         };
-        record.unmarked = unmarked;
+        let now = self.clock.unix_ms();
+        let Some(record) = slot
+            .record
+            .as_mut()
+            .filter(|r| r.step_token == token && r.dispatched_ms.is_none())
+        else {
+            return;
+        };
+        record.dispatched_ms = Some(now);
         if matches!(slot.phase, Phase::Running { .. }) {
-            let row = row(record.clone(), RunPhase::Running, None, None, None);
-            drop(self.queue(vec![row]));
+            drop(self.queue_running(slot));
+        }
+    }
+
+    /// Queues the running row of the slot's record. A row decided while the close of an
+    /// interruption this run carries is in flight is written as still carrying it, and without it
+    /// only if that close lands: the writer knows how the close ended when it gets to the row.
+    fn queue_running(&self, slot: &Slot) -> Option<Ack> {
+        let record = slot.record.clone()?;
+        let closing = slot
+            .pending
+            .iter()
+            .find(|p| p.carries(&record.id) && p.closing && p.closing_job.is_some());
+        let plain = row(record.clone(), RunPhase::Running, None, None, None);
+        Some(match closing {
+            Some(entry) => {
+                let mut carrying = record;
+                carrying.inherits_since_ms = Some(entry.since_ms);
+                let on = entry.closing_job.unwrap_or_default();
+                let carried = row(carrying, RunPhase::Running, None, None, None);
+                self.writer
+                    .push(&self.runs, vec![carried], false, Some((on, plain)))
+                    .1
+            }
+            None => self.queue(vec![plain]),
+        })
+    }
+
+    /// Records the step that is about to be sent: its token, and that a command may be running
+    /// from here. The caller waits for the acknowledgement of this very write before it sends.
+    pub(super) fn prepare_step(&self, host: &HostRef, token: &str) -> Prepared {
+        let mut slots = locked(&self.slots);
+        let Some(slot) = slots.get_mut(host) else {
+            return Prepared::NotRunning;
+        };
+        if !matches!(slot.phase, Phase::Running { .. }) {
+            return Prepared::NotRunning;
+        }
+        let now = self.clock.unix_ms();
+        let Some(record) = slot.record.as_mut() else {
+            return Prepared::NotRunning;
+        };
+        token.clone_into(&mut record.step_token);
+        record.step_sent_ms = Some(now);
+        record.dispatched_ms = None;
+        match self.queue_running(slot) {
+            Some(ack) => Prepared::Writing(ack),
+            None => Prepared::NotRunning,
         }
     }
 
@@ -451,8 +496,11 @@ impl HostInstalls {
         Some(Held {
             binding,
             root,
-            pid: slot.command.pid,
-            unmarked: slot.command.unmarked() || slot.record.as_ref().is_some_and(|r| r.unmarked),
+            token: slot
+                .record
+                .as_ref()
+                .map(|r| r.step_token.clone())
+                .unwrap_or_default(),
             programs: slot
                 .record
                 .as_ref()

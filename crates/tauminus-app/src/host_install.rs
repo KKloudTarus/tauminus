@@ -59,8 +59,12 @@ pub const RUN_DEADLINE: Duration = Duration::from_secs(600);
 pub const PLAN_TTL_MS: u64 = 5 * 60 * 1000;
 /// The read of the host's guard.
 pub const GUARD_TIMEOUT: Duration = Duration::from_secs(5);
-/// What the view says while a stop could not be confirmed.
-pub const UNCONFIRMED_NOTE: &str = "Tauminus could not confirm that the installer stopped. This host stays locked for installs until it is confirmed gone or Tauminus restarts.";
+/// What the view says while a stop could not be confirmed and nothing has been read since.
+pub const UNCONFIRMED_NOTE: &str = "Tauminus could not confirm that the installer stopped. This host stays locked for installs until a check finds nothing of it running.";
+/// A held slot whose last look found a step, or a package manager, still running.
+pub const RUNNING_NOTE: &str = "A step of the install, or a package manager, is still running on the host. The host stays locked until it has ended. Tauminus keeps looking.";
+/// A held slot whose last look could not see whether a step is running.
+pub const UNSEEN_NOTE: &str = "A step may still be running: its process could not be seen on the host. The host stays locked. Check the host yourself, then check again.";
 /// Added to what the dialog says changes when a packaged tmux is already on the host.
 const REPAIR_NOTE: &str = "A packaged tmux is already on this host and this app has not checked it. The same command completes a package that an earlier install left half done.";
 /// The read-only probe of the host.
@@ -279,29 +283,8 @@ struct Slot {
     /// The endpoint of the run whose result the slot holds: the last run claimed, or the last one
     /// found at start. The result is that endpoint's, and is shown only for it.
     result_binding: Option<Binding>,
-    /// The pid the last command announced: the installer, or the `sudo` that runs it. It lives as
-    /// long as the installer does, so its absence confirms the stop.
-    command: StepState,
-}
-
-/// What the run knows of the command that is running, or ran last. It is scoped to that one step:
-/// when a step begins, nothing is known of it, and the pid of an earlier step, which has exited,
-/// says nothing of this one.
-#[derive(Debug, Clone, Copy, Default)]
-struct StepState {
-    /// The step the adapter took (it may have run, and may still).
-    sent: bool,
-    /// The pid the step announced, once its marker arrived.
-    pid: Option<u32>,
-    marker_seen: bool,
-}
-
-impl StepState {
-    /// A step was sent and has not said which process it is: its installer cannot be told gone by
-    /// any pid, and the listing alone cannot free the slot.
-    fn unmarked(self) -> bool {
-        self.sent && !self.marker_seen
-    }
+    /// What the last look at the held slot found, `None` before any.
+    seen: Option<facts::Idle>,
 }
 
 /// An interruption that no check has resolved: the host is unknown on `binding` since `since_ms`.
@@ -363,7 +346,7 @@ impl Slot {
             pending: Vec::new(),
             sent: false,
             result_binding: None,
-            command: StepState::default(),
+            seen: None,
         }
     }
 }
@@ -773,7 +756,11 @@ impl HostInstalls {
             log_cut,
             note: match slot.phase {
                 Phase::Stopping { .. } => Some(Refusal::Stopping.message()),
-                Phase::Unconfirmed { .. } => Some(UNCONFIRMED_NOTE),
+                Phase::Unconfirmed { .. } => Some(match slot.seen {
+                    Some(facts::Idle::Running) => RUNNING_NOTE,
+                    Some(facts::Idle::Unseen) => UNSEEN_NOTE,
+                    _ => UNCONFIRMED_NOTE,
+                }),
                 _ => None,
             },
             // The time of an interrupted run, while its host is still unknown: held, or gone and
@@ -805,6 +792,23 @@ impl HostInstalls {
         locked(&self.slots).remove(host);
         let _ = machine::written(self.queue(Vec::new())).await;
         let _ = self.runs.delete_host(host).await;
+    }
+
+    /// Looks again, now, at a held slot: the same check the watcher makes every few seconds. A
+    /// slot whose step is gone is released by it, and the view says what the look found.
+    ///
+    /// # Errors
+    /// [`Refusal::NotHeld`] when no install is held on the host.
+    pub async fn recheck(&self, host: &HostRef) -> Result<StatusView, Refusal> {
+        let plan = match locked(&self.slots).get(host).map(|slot| &slot.phase) {
+            Some(Phase::Unconfirmed { plan, .. }) => plan.clone(),
+            _ => return Err(Refusal::NotHeld),
+        };
+        let held = self.stopped(host, &plan, None).ok_or(Refusal::NotHeld)?;
+        if self.installer_gone(host, &held).await {
+            self.watched_gone(host, &plan).await;
+        }
+        Ok(self.status_now(host).await)
     }
 
     /// Withdraws an offer, or asks a running install to stop. A stopping install holds the slot
@@ -861,7 +865,7 @@ impl HostInstalls {
         let (stop, watcher) = watch::channel(false);
         slot.stop = Some(stop);
         slot.result_binding = Some(plan.binding.clone());
-        slot.command = StepState::default();
+        slot.seen = None;
         Ok(Claimed {
             plan,
             stopped: watcher,
@@ -880,7 +884,7 @@ pub(crate) fn sample_requests(
 ) -> Vec<(String, crate::ports::ExecRequest)> {
     commands::tmux_steps(manager, program, sudo)
         .iter()
-        .map(|step| (display(step), request(step, RUN_DEADLINE)))
+        .map(|step| (display(step), request(step, RUN_DEADLINE, &"0".repeat(32))))
         .collect()
 }
 

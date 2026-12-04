@@ -26,9 +26,24 @@ pub(super) struct Step {
     pub(super) role: StepRole,
 }
 
-/// The fixed script of every step: stderr joins the output so the log shows the manager's
-/// own messages, then the words run as they are, with no shell between. One line, no host text.
-pub(super) const STEP_SCRIPT: &str = r#"exec 2>&1; echo "tauminus-pid $$"; exec "$@""#;
+/// The words every step script ends with: the program runs as a child and the shell stays above
+/// it, so the token in the shell's command line (its `$0`) is in the process list for as long as
+/// the program runs, whatever the program makes of its own arguments. A signal the shell gets is
+/// passed to the program (one that came before the program started is passed as soon as it has),
+/// and the shell leaves only when the program has.
+pub(super) const STEP_TAIL: &str = r#""$@" & c=$!; [ -z "$t" ] || kill -TERM "$c" 2>/dev/null; wait "$c"; r=$?; while kill -0 "$c" 2>/dev/null; do wait "$c"; r=$?; done; exit "$r""#;
+
+/// The first words of every step script: stderr joins the output so the log shows the manager's
+/// own messages, and the shell says which step it is. `$0` is `tauminus-step-` and the token of
+/// the step, and the marker carries that token and the shell's pid.
+pub(super) const STEP_HEAD: &str = r#"exec 2>&1; trap 'kill -TERM "$c" 2>/dev/null; t=1' TERM INT HUP; echo "tauminus-marker ${0#tauminus-step-} $$""#;
+
+/// The prefix of the `$0` of a step, followed by its token.
+pub(super) const STEP_NAME: &str = "tauminus-step-";
+
+/// The fixed script of a step that writes nothing: [`STEP_HEAD`], then [`STEP_TAIL`]. One line, no
+/// host text.
+pub(super) const STEP_SCRIPT: &str = r#"exec 2>&1; trap 'kill -TERM "$c" 2>/dev/null; t=1' TERM INT HUP; echo "tauminus-marker ${0#tauminus-step-} $$"; "$@" & c=$!; [ -z "$t" ] || kill -TERM "$c" 2>/dev/null; wait "$c"; r=$?; while kill -0 "$c" 2>/dev/null; do wait "$c"; r=$?; done; exit "$r""#;
 
 /// The fixed script a step of `role` runs. A writing step looks for a manual tmux first, in the
 /// same remote action ([`super::facts::guarded_step_script`]).
@@ -158,13 +173,14 @@ pub(super) fn display(step: &Step) -> String {
         .join(" ")
 }
 
-/// The request that runs a step. Its tail is [`display`]'s text; the words are not changed.
-pub(super) fn request(step: &Step, timeout: Duration) -> ExecRequest {
+/// The request that runs a step, named by its `token`. Its tail is [`display`]'s text; the words
+/// are not changed. The token is the shell's `$0`, which shows in the process list.
+pub(super) fn request(step: &Step, timeout: Duration, token: &str) -> ExecRequest {
     let mut argv = vec![
         "sh".to_owned(),
         "-c".to_owned(),
         step_script(step.role),
-        "tauminus".to_owned(),
+        format!("{STEP_NAME}{token}"),
     ];
     argv.extend(step.words.iter().cloned());
     let mut request = ExecRequest::new(argv);
@@ -274,10 +290,15 @@ mod tests {
     #[test]
     fn the_request_carries_the_shown_words_after_one_fixed_line() {
         let step = &tmux_steps(PackageManager::Apk, "/sbin/apk", false)[0];
-        let request = request(step, Duration::from_secs(9));
+        let request = request(step, Duration::from_secs(9), &"a".repeat(32));
         assert_eq!(
             request.argv[..4],
-            ["sh", "-c", &step_script(StepRole::Install), "tauminus"]
+            [
+                "sh",
+                "-c",
+                &step_script(StepRole::Install),
+                &format!("tauminus-step-{}", "a".repeat(32))
+            ]
         );
         assert_eq!(request.argv[4..], step.words[..]);
         assert!(!STEP_SCRIPT.contains('\n'));
@@ -288,11 +309,95 @@ mod tests {
                 role: StepRole::SudoCheck,
             },
             Duration::from_secs(1),
+            &"b".repeat(32),
         );
         assert_eq!(check.argv[2], STEP_SCRIPT);
         assert!(request.live_only);
         assert_eq!(request.timeout, Duration::from_secs(9));
         assert_eq!(request.env.len(), 0);
+    }
+
+    #[test]
+    fn the_step_script_is_its_head_and_its_tail() {
+        assert_eq!(STEP_SCRIPT, format!("{STEP_HEAD}; {STEP_TAIL}"));
+        // The program is a child and the shell stays above it, so the token stays in the process
+        // list: nothing replaces the shell.
+        assert!(!STEP_SCRIPT.contains("exec \"$@\""));
+        assert!(STEP_SCRIPT.contains("wait \"$c\""));
+    }
+
+    /// Runs the real step script in a real shell with `words` as its program.
+    #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test runs a fixed script on this machine, with no async runtime to block"
+    )]
+    fn run_step(token: &str, words: &[&str]) -> (String, Option<i32>) {
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(STEP_SCRIPT)
+            .arg(format!("{STEP_NAME}{token}"))
+            .args(words)
+            .output()
+            .unwrap();
+        (String::from_utf8(out.stdout).unwrap(), out.status.code())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_real_step_script_prints_its_marker_first_and_keeps_the_programs_exit_code() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let (out, code) = run_step(token, &["sh", "-c", "echo hello; exit 7"]);
+        let mut lines = out.lines();
+        let marker = lines.next().unwrap();
+        let pid = marker
+            .strip_prefix(&format!("tauminus-marker {token} "))
+            .unwrap();
+        assert!(pid.bytes().all(|b| b.is_ascii_digit()), "{marker}");
+        assert_eq!(lines.next(), Some("hello"));
+        assert_eq!(code, Some(7));
+        let (out, code) = run_step(token, &["true"]);
+        assert!(out.starts_with("tauminus-marker "), "{out}");
+        assert_eq!(code, Some(0));
+    }
+
+    /// While the program runs, the shell is above it with the token in its command line, and a
+    /// signal the shell gets reaches the program: the token is still there when the program is, and
+    /// the shell leaves only after it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_real_step_script_keeps_its_token_in_the_process_list_and_passes_a_signal_on() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let token = "fedcba9876543210fedcba9876543210";
+        let mut shell = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(STEP_SCRIPT)
+            .arg(format!("{STEP_NAME}{token}"))
+            .args(["sleep", "30"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut first = String::new();
+        let mut reader = BufReader::new(shell.stdout.take().unwrap());
+        reader.read_line(&mut first).unwrap();
+        let pid = shell.id();
+        assert!(first.starts_with("tauminus-marker "), "{first}");
+        assert!(first.trim_end().ends_with(&format!(" {pid}")), "{first}");
+        // The command line of the shell, as `ps` reads it, holds the token.
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        assert!(
+            String::from_utf8_lossy(&cmdline).contains(&format!("{STEP_NAME}{token}")),
+            "{cmdline:?}"
+        );
+        // TERM to the shell stops the program and then the shell, with the program's status.
+        Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap();
+        let status = shell.wait().unwrap();
+        assert_eq!(status.code(), Some(143), "{status:?}");
+        drop(reader);
     }
 
     #[test]

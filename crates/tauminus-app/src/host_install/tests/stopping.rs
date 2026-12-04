@@ -64,7 +64,7 @@ async fn an_installer_that_never_ends_leaves_the_slot_held_with_a_fixed_message(
     let status = run.await.unwrap().unwrap();
     // The bound passed without a confirmation: held, with the sentence, never success.
     assert_eq!(status.phase, PhaseName::Held);
-    assert_eq!(status.note, Some(UNCONFIRMED_NOTE));
+    assert_eq!(status.note, Some(RUNNING_NOTE));
     assert!(!status.ready && status.outcome.is_none());
     assert!(r.host.idle_checks() >= 2);
     assert_eq!(r.plan().await.unwrap_err().refusal, Refusal::InProgress);
@@ -265,13 +265,11 @@ async fn a_lease_bound_to_another_endpoint_never_frees_a_held_slot_whatever_the_
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_stop_check_carries_the_pid_the_installer_announced_and_the_log_never_shows_it() {
+async fn the_stop_check_carries_the_step_token_in_halves_and_the_log_never_shows_the_marker() {
     let r = rig(FACTS_APT_USER).checked().await;
     r.host.answer_idle(&["busy"; 1000]);
-    // The step announces its pid itself, in its own output.
-    r.host.marker.store(false, Ordering::SeqCst);
     r.host
-        .on_step(|_| Reply::SayThenHang("tauminus-pid 4242\nreading package lists\n"));
+        .on_step(|_| Reply::SayThenHang("reading package lists\n"));
     let plan = r.plan().await.unwrap();
     let installs = Arc::clone(&r.installs);
     let events = Arc::clone(&r.events);
@@ -283,7 +281,7 @@ async fn the_stop_check_carries_the_pid_the_installer_announced_and_the_log_neve
     }
     r.installs.cancel(&r.web).unwrap();
     run.await.unwrap().unwrap();
-    // The check that decides the stop names the pid, as its own word.
+    let token = r.host.step_tokens().pop().unwrap();
     let asked: Vec<Vec<String>> = locked(&r.host.requests)
         .iter()
         .filter(|req| {
@@ -293,13 +291,12 @@ async fn the_stop_check_carries_the_pid_the_installer_announced_and_the_log_neve
         .map(|req| req.argv.clone())
         .collect();
     assert_ne!(asked.len(), 0);
-    assert!(
-        asked
-            .iter()
-            .all(|argv| argv.get(5).map(String::as_str) == Some("4242"))
-    );
+    for argv in &asked {
+        assert_eq!(format!("{}{}", argv[6], argv[7]), token, "{argv:?}");
+        assert!(argv.iter().all(|w| !w.contains(&token)), "{argv:?}");
+    }
     // The line is not log text, and the manager's output is.
     let log = r.installs.status(&r.web).log;
     assert!(log.contains("reading package lists"), "{log}");
-    assert!(!log.contains("tauminus-pid"), "{log}");
+    assert!(!log.contains("tauminus-marker"), "{log}");
 }

@@ -774,7 +774,9 @@ fn stored(r: &Rig, id: &str, binding: &str, started_ms: u64, phase: RunPhase) ->
             inherits_since_ms: None,
             endpoint: format!("ops@{binding}.example:22"),
             programs: String::new(),
-            unmarked: false,
+            step_token: String::new(),
+            step_sent_ms: None,
+            dispatched_ms: None,
         },
         phase,
         outcome: awaiting.then_some(StoredOutcome::Interrupted),
@@ -1606,21 +1608,29 @@ async fn a_close_of_the_first_interruption_never_ends_the_one_a_dispatching_retr
                 .unwrap();
         });
         settle().await;
-        // The handoff commits and the retry sends its command.
+        // The handoff commits. The record of the step queues behind the close that is held, and
+        // the command goes out only when its record is acknowledged: not while the close is in
+        // flight.
         r.runs.hold_batches.store(false, Ordering::SeqCst);
         r.runs.release_batch.notify_one();
+        settle().await;
+        assert_eq!(
+            r.host.steps_run().len(),
+            1,
+            "{refused}: the command waits behind the held close"
+        );
+        // The close lands, or is refused; the step's record follows and the command is sent.
+        r.runs.hold_closes.store(false, Ordering::SeqCst);
+        r.runs.release_close.notify_one();
         settle().await;
         assert_eq!(
             r.host.steps_run().len(),
             2,
             "{refused}: the command was sent"
         );
-        // It is cancelled, and its installer is gone: its end is queued while the close is held.
+        // It is cancelled, and its installer is gone.
         r.host.answer_idle(&["idle"; 1000]);
         r.installs.cancel(&r.web).unwrap();
-        settle().await;
-        r.runs.hold_closes.store(false, Ordering::SeqCst);
-        r.runs.release_close.notify_one();
         settle().await;
         run.await.unwrap().unwrap();
         check.await.unwrap();
@@ -1648,11 +1658,24 @@ async fn a_close_of_the_first_interruption_never_ends_the_one_a_dispatching_retr
     }
 }
 
+/// The idle checks the host was asked, by their words.
+fn idle_asks(r: &Rig) -> Vec<Vec<String>> {
+    locked(&r.host.requests)
+        .iter()
+        .filter(|req| {
+            let script = req.argv.get(2).map_or("", String::as_str);
+            script == facts::idle_script(true) || script == facts::idle_script(false)
+        })
+        .map(|req| req.argv.clone())
+        .collect()
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_restart_asks_the_stop_check_with_the_programs_of_the_runs_record() {
+async fn a_restart_asks_the_stop_check_with_the_programs_and_the_step_token_of_the_runs_record() {
     let r = rig(FACTS_APT_USER).checked().await;
     let mut held = stored(&r, "run-a", "b1", 5_000, RunPhase::Held);
     held.record.programs = "dnf|dnf5|microdnf|rpm|yum|/usr/bin/dnf5".into();
+    held.record.step_token = "0123456789abcdef0123456789abcdef".into();
     *locked(&r.runs.rows) = vec![held];
     r.host.answer_idle(&["busy"; 1000]);
     let after = restarted(&r);
@@ -1660,64 +1683,160 @@ async fn a_restart_asks_the_stop_check_with_the_programs_of_the_runs_record() {
     settle().await;
     tokio::time::advance(Duration::from_secs(25)).await;
     settle().await;
-    // No pid survived the restart: the check carries no pid, and the names and the path of the
-    // record, as its own word.
-    let asked: Vec<Vec<String>> = locked(&r.host.requests)
-        .iter()
-        .filter(|req| {
-            let script = req.argv.get(2).map_or("", String::as_str);
-            script == facts::idle_script(true) || script == facts::idle_script(false)
-        })
-        .map(|req| req.argv.clone())
-        .collect();
+    let asked = idle_asks(&r);
     assert_ne!(asked.len(), 0);
     for argv in asked {
-        assert_eq!(argv.get(5).map(String::as_str), Some(""), "{argv:?}");
         assert_eq!(
-            argv.get(6).map(String::as_str),
+            argv.get(5).map(String::as_str),
             Some("dnf|dnf5|microdnf|rpm|yum|/usr/bin/dnf5"),
             "{argv:?}"
         );
+        // The token goes in two halves, so that it is whole in no command line of the check.
+        assert_eq!(argv[6], "0123456789abcdef", "{argv:?}");
+        assert_eq!(argv[7], "0123456789abcdef", "{argv:?}");
+        assert!(
+            argv.iter()
+                .all(|w| !w.contains("0123456789abcdef0123456789abcdef"))
+        );
+        assert_eq!(argv[8], facts::IDLE_END);
     }
     assert_eq!(after.status(&r.web).phase, PhaseName::Held);
 }
 
-/// The install step is sent, and the link drops before the pid marker of that step arrives. The
-/// earlier step (the index refresh) announced a pid that is gone: it says nothing of this step.
+/// A step is recorded and acknowledged before it is sent, with its token, and the token is the one
+/// the step carries in its own command line.
 #[tokio::test(start_paused = true)]
-async fn a_step_sent_without_its_marker_holds_the_slot_whatever_the_earlier_pid_says() {
+async fn a_step_is_recorded_with_its_token_before_it_is_sent() {
     let r = rig(FACTS_APT_USER).checked().await;
-    // Every probe reads idle: the earlier pid is gone and no process is listed.
-    r.host.answer_idle(&["idle"; 1000]);
+    let plan = r.plan().await.unwrap();
     r.host.on_step(|words| {
         if words.iter().any(|w| w == "install") {
-            Reply::LostUnmarked
+            Reply::Hang
         } else {
             Reply::Exit(0, "")
         }
     });
-    let status = r.install().await;
-    assert_eq!(status.phase, PhaseName::Held, "{status:?}");
-    // It stays held through the confirmation and the watcher.
-    tokio::time::advance(Duration::from_secs(120)).await;
+    let installs = Arc::clone(&r.installs);
+    let events = Arc::clone(&r.events);
+    let web = r.web.clone();
+    let run = tokio::spawn(async move { installs.run(&web, &plan.id, None, &*events).await });
     settle().await;
-    assert_eq!(r.installs.status(&r.web).phase, PhaseName::Held);
-    // The row says the last step was sent without a marker, and a restart holds the slot too.
+    let tokens = r.host.step_tokens();
+    assert_eq!(tokens.len(), 3, "{tokens:?}");
     let row = r.runs.rows().pop().unwrap();
-    assert_eq!(row.phase, RunPhase::Held);
-    assert!(row.record.unmarked, "{row:?}");
-    let after = restarted(&r);
-    after.recover().await;
-    settle().await;
-    tokio::time::advance(Duration::from_secs(120)).await;
-    settle().await;
-    assert_eq!(after.status(&r.web).phase, PhaseName::Held);
+    assert_eq!(row.record.step_token, tokens[2]);
+    assert_eq!(row.record.step_token.len(), 32);
+    assert!(row.record.step_sent_ms.is_some(), "{row:?}");
+    // Its marker arrived: it was seen to start.
+    assert!(row.record.dispatched_ms.is_some(), "{row:?}");
+    // The token of each step is its own.
+    assert_ne!(tokens[0], tokens[1]);
+    assert_ne!(tokens[1], tokens[2]);
+    run.abort();
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_step_with_its_marker_and_a_pid_that_is_gone_frees_the_slot() {
+async fn a_step_whose_record_the_store_refuses_is_never_sent() {
     let r = rig(FACTS_APT_USER).checked().await;
+    let plan = r.plan().await.unwrap();
+    // The first write of the run lands. The write of the first step is refused.
+    *locked(&r.runs.fail_step) = Some(1);
+    let status = r.run(&plan.id).await.unwrap();
+    assert!(r.host.steps_run().is_empty(), "nothing was sent");
+    assert_eq!(
+        status.outcome.as_ref().map(|o| &o.outcome),
+        Some(&Outcome::Rejected(Difference::Record)),
+        "{status:?}"
+    );
+    assert_eq!(status.phase, PhaseName::Ended);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_step_whose_record_is_refused_is_not_sent_and_the_run_is_interrupted() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    let plan = r.plan().await.unwrap();
+    // The first step is recorded and runs; the record of the second is refused.
+    *locked(&r.runs.fail_step) = Some(2);
     r.host.answer_idle(&["idle"; 1000]);
+    let status = r.run(&plan.id).await.unwrap();
+    assert_eq!(r.host.steps_run().len(), 1, "only the first step was sent");
+    assert_eq!(
+        status.outcome.as_ref().map(|o| &o.outcome),
+        Some(&Outcome::Interrupted(Interruption::Unrecorded)),
+        "{status:?}"
+    );
+    // The first step ran, so the host is unknown until a check reads it.
+    assert!(status.unknown_since_ms.is_some(), "{status:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_is_not_sent_until_its_record_is_acknowledged_and_the_gate_is_read_again_after() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    let plan = r.plan().await.unwrap();
+    // The store holds the write that records the step: the first write of the run is atomic, the
+    // step's is a single row.
+    let installs = Arc::clone(&r.installs);
+    let events = Arc::clone(&r.events);
+    let web = r.web.clone();
+    let id = plan.id.clone();
+    // The policy edit lands while the write is in flight: the guard now confirms by typing a name.
+    r.runs.hold_steps.store(true, Ordering::SeqCst);
+    let run = tokio::spawn(async move { installs.run(&web, &id, None, &*events).await });
+    settle().await;
+    assert!(
+        r.host.steps_run().is_empty(),
+        "not sent before the acknowledgement"
+    );
+    *locked(&r.guard.read) = Ok(GuardRead {
+        label: "web".into(),
+        confirm_name: Some("web".into()),
+        revision: 2,
+    });
+    r.runs.hold_steps.store(false, Ordering::SeqCst);
+    r.runs.release_step.notify_one();
+    let status = run.await.unwrap().unwrap();
+    assert!(
+        r.host.steps_run().is_empty(),
+        "the guard was read again after the wait"
+    );
+    assert_eq!(
+        status.outcome.as_ref().map(|o| &o.outcome),
+        Some(&Outcome::Rejected(Difference::GuardPolicy)),
+        "{status:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_whose_record_is_never_acknowledged_is_given_up_unsent() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    let plan = r.plan().await.unwrap();
+    r.runs.hold_steps.store(true, Ordering::SeqCst);
+    let installs = Arc::clone(&r.installs);
+    let events = Arc::clone(&r.events);
+    let web = r.web.clone();
+    let id = plan.id.clone();
+    let run = tokio::spawn(async move { installs.run(&web, &id, None, &*events).await });
+    settle().await;
+    tokio::time::advance(run::RECORD_BOUND + Duration::from_secs(1)).await;
+    settle().await;
+    // The store answers at last: the rows queued behind the stuck write land, and the run, which
+    // already gave the step up, ends.
+    r.runs.release_step.notify_one();
+    let status = run.await.unwrap().unwrap();
+    assert!(r.host.steps_run().is_empty(), "nothing was sent");
+    assert_eq!(
+        status.outcome.as_ref().map(|o| &o.outcome),
+        Some(&Outcome::Rejected(Difference::Record)),
+        "{status:?}"
+    );
+}
+
+/// The link drops after the step was sent, and the step keeps running on the host. Whatever the
+/// marker said, the token process holds the slot, now and through a restart, until it ends.
+#[tokio::test(start_paused = true)]
+async fn a_step_whose_token_process_is_on_the_host_holds_the_slot_until_it_ends() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    r.host.survive.store(true, Ordering::SeqCst);
     r.host.on_step(|words| {
         if words.iter().any(|w| w == "install") {
             Reply::Lost
@@ -1726,26 +1845,110 @@ async fn a_step_with_its_marker_and_a_pid_that_is_gone_frees_the_slot() {
         }
     });
     let status = r.install().await;
+    assert_eq!(status.phase, PhaseName::Held, "{status:?}");
+    assert_eq!(status.note, Some(RUNNING_NOTE));
+    tokio::time::advance(Duration::from_secs(120)).await;
+    settle().await;
+    assert_eq!(r.installs.status(&r.web).phase, PhaseName::Held);
+    // A restart reads the token from the row and finds the same process.
+    let after = restarted(&r);
+    after.recover().await;
+    settle().await;
+    tokio::time::advance(Duration::from_secs(120)).await;
+    settle().await;
+    assert_eq!(after.status(&r.web).phase, PhaseName::Held);
+    // The step ends: the watcher of the restarted slot releases it.
+    r.host.end_steps();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    settle().await;
+    assert_ne!(after.status(&r.web).phase, PhaseName::Held);
+}
+
+/// The same drop, and the step exited with it: no process carries the token and the view is good.
+/// The step is gone even though it never said anything, and a restart reads the same.
+#[tokio::test(start_paused = true)]
+async fn a_step_sent_without_its_marker_is_confirmed_gone_when_no_process_carries_its_token() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    r.host.marker.store(false, Ordering::SeqCst);
+    r.host.on_step(|words| {
+        if words.iter().any(|w| w == "install") {
+            Reply::LostUnmarked
+        } else {
+            Reply::Exit(0, "")
+        }
+    });
+    let status = r.install().await;
     assert_ne!(status.phase, PhaseName::Held, "{status:?}");
-    assert_eq!(r.installs.status(&r.web).phase, PhaseName::Ended);
     let row = r.runs.rows().pop().unwrap();
-    assert!(!row.record.unmarked, "{row:?}");
+    assert_ne!(row.phase, RunPhase::Running, "{row:?}");
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_crash_between_a_dispatch_and_its_marker_leaves_the_record_unmarked() {
+async fn a_restart_over_a_prepared_step_that_never_ran_releases_the_slot() {
     let r = rig(FACTS_APT_USER).checked().await;
-    r.host.marker.store(false, Ordering::SeqCst);
+    // The adapter waits for a channel: the step is recorded and not dispatched.
+    let gate = Arc::new(Notify::new());
+    *locked(&r.host.open_gate) = Some(Arc::clone(&gate));
     let run = running(&r).await;
-    // The row says a step was sent and said nothing of its process yet.
     let row = r.runs.rows().pop().unwrap();
-    assert!(row.record.unmarked, "{row:?}");
+    assert!(row.record.step_sent_ms.is_some(), "{row:?}");
+    assert_eq!(row.record.dispatched_ms, None, "{row:?}");
+    assert!(r.host.step_tokens().is_empty(), "nothing was sent");
     run.abort();
     let after = restarted(&r);
     after.recover().await;
     settle().await;
-    r.host.answer_idle(&["idle"; 1000]);
-    tokio::time::advance(Duration::from_secs(120)).await;
-    settle().await;
     assert_eq!(after.status(&r.web).phase, PhaseName::Held);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    settle().await;
+    // No process carries the token and the view is good: released.
+    assert_ne!(after.status(&r.web).phase, PhaseName::Held);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_view_that_cannot_see_keeps_the_slot_held_with_its_cause_and_a_look_again_releases_it() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    r.host.survive.store(true, Ordering::SeqCst);
+    r.host.blind.store(true, Ordering::SeqCst);
+    r.host.on_step(|words| {
+        if words.iter().any(|w| w == "install") {
+            Reply::Lost
+        } else {
+            Reply::Exit(0, "")
+        }
+    });
+    let status = r.install().await;
+    assert_eq!(status.phase, PhaseName::Held, "{status:?}");
+    assert_eq!(status.note, Some(UNSEEN_NOTE));
+    // Looking again with the same view changes nothing and says the same.
+    let again = r.installs.recheck(&r.web).await.unwrap();
+    assert_eq!(again.phase, PhaseName::Held);
+    assert_eq!(again.note, Some(UNSEEN_NOTE));
+    // The process ends and the view clears: the look releases the slot at once.
+    r.host.end_steps();
+    r.host.blind.store(false, Ordering::SeqCst);
+    let after = r.installs.recheck(&r.web).await.unwrap();
+    assert_ne!(after.phase, PhaseName::Held, "{after:?}");
+    // Nothing is held now.
+    assert_eq!(
+        r.installs.recheck(&r.web).await.unwrap_err(),
+        Refusal::NotHeld
+    );
+}
+
+/// The connection printed a marker-shaped line before the step could know its token: it is log
+/// text, the step is not seen to start by it, and a drop after it still holds the slot.
+#[tokio::test(start_paused = true)]
+async fn a_marker_shaped_line_the_connection_printed_never_stands_for_the_step() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    r.host.survive.store(true, Ordering::SeqCst);
+    r.host.forge.store(true, Ordering::SeqCst);
+    r.host.marker.store(false, Ordering::SeqCst);
+    r.host.on_step(|_| Reply::Hang);
+    let run = running(&r).await;
+    let row = r.runs.rows().pop().unwrap();
+    assert_eq!(row.record.dispatched_ms, None, "{row:?}");
+    let log = r.installs.status(&r.web).log;
+    assert!(log.contains("tauminus-marker ffff"), "{log}");
+    run.abort();
 }

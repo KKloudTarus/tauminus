@@ -29,6 +29,8 @@ const CONFIRM_EVERY: Duration = Duration::from_secs(2);
 const WATCH_EVERY: Duration = Duration::from_secs(10);
 /// One check that no package manager runs.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the record of a step may take to be acknowledged before the step is given up unsent.
+pub(super) const RECORD_BOUND: Duration = Duration::from_secs(10);
 
 /// What a finished run publishes and shows. The one place the rule lives.
 #[derive(Debug, PartialEq, Eq)]
@@ -239,14 +241,18 @@ impl HostInstalls {
         let deadline = tokio::time::Instant::now() + RUN_DEADLINE;
         let total = plan.steps.len();
         let ring = &claimed.log;
-        let marker = Mutex::new(log::PidMarker::default());
+        let marker = Mutex::new(log::StepMarker::new(""));
         let sink = |bytes: &[u8]| {
-            let (shown, pid) = {
+            let (shown, started) = {
                 let mut marker = locked(&marker);
-                (marker.feed(bytes), marker.take_pid())
+                let shown = marker.feed(bytes);
+                (
+                    shown,
+                    marker.take_started().then(|| marker.token().to_owned()),
+                )
             };
-            if let Some(pid) = pid {
-                self.set_installer_pid(host, pid);
+            if let Some(token) = started {
+                self.step_started(host, &token);
             }
             if shown.is_empty() {
                 return;
@@ -272,6 +278,11 @@ impl HostInstalls {
             if let Some(ending) = declined(index, &gate) {
                 return ending;
             }
+            let token = self.new_id().to_string();
+            *locked(&marker) = log::StepMarker::new(&token);
+            if let Some(ending) = self.prepare(host, plan, index, &token).await {
+                return ending;
+            }
             let text = display(step);
             self.set_step(host, index + 1, total);
             events.step(index + 1, total, &text);
@@ -280,14 +291,13 @@ impl HostInstalls {
             // The adapter may wait for a channel or a permit after the gate above. It awaits this
             // once the program can start and sends in the next statement: the same checks, read
             // again, decide that last moment.
-            self.begin_step(host);
             let decided = Arc::new(Mutex::new(None));
             let dispatch = self.dispatch(host, claimed, &decided);
             let called = tokio::time::timeout_at(
                 deadline,
                 lease.exec.run_stoppable(
                     host,
-                    request(step, remaining),
+                    request(step, remaining, &token),
                     &sink,
                     claimed.stopped.clone(),
                     escalate,
@@ -295,27 +305,16 @@ impl HostInstalls {
                 ),
             )
             .await;
-            // What the marker still held (a step that said less than a line) is log text.
-            let held = {
-                let mut marker = locked(&marker);
-                let rest = marker.flush();
-                *marker = log::PidMarker::default();
-                rest
-            };
-            for line in locked(ring).push(&held) {
-                events.log(&line);
-            }
-            if let Some(line) = locked(ring).finish() {
-                events.log(&line);
-            }
-            events.flush();
+            end_step_log(&marker, ring, events);
             // The adapter took the step unless it said nothing was sent: from here a command
             // may have run, and the host is no longer exactly as it was.
             if !matches!(called, Ok(Ok(Run::NotSent)))
                 && let Some(slot) = locked(&self.slots).get_mut(host)
             {
                 slot.sent = true;
-                slot.command.sent = true;
+            }
+            if !matches!(called, Ok(Ok(Run::NotSent))) {
+                self.step_started(host, &token);
             }
             if matches!(called, Ok(Ok(Run::NotSent))) {
                 // Nothing was sent. A refusal the check left unrecorded denies.
@@ -335,6 +334,39 @@ impl HostInstalls {
             }
         }
         Ending::Done(self.conclude(host, claimed, &lease, failure, events).await)
+    }
+
+    /// Records the step that is about to be sent, with its token, and waits for the store to
+    /// acknowledge that very write: a restart then knows what to look for. The step is sent only
+    /// after it, and only if the binding and the guard, read again because time passed, still
+    /// allow it. `Some` ends the run, with nothing sent for this step.
+    async fn prepare(
+        &self,
+        host: &HostRef,
+        plan: &InstallPlan,
+        index: usize,
+        token: &str,
+    ) -> Option<Ending> {
+        match self.prepare_step(host, token) {
+            machine::Prepared::NotRunning => {
+                return Some(
+                    declined(index, &Gate::Stop)
+                        .unwrap_or(Ending::Done(Outcome::Rejected(Difference::Host))),
+                );
+            }
+            machine::Prepared::Writing(ack) => {
+                let written = tokio::time::timeout(RECORD_BOUND, machine::written(ack)).await;
+                if !matches!(written, Ok(Ok(()))) {
+                    return Some(Ending::Done(if index == 0 {
+                        Outcome::Rejected(Difference::Record)
+                    } else {
+                        Outcome::Interrupted(Interruption::Unrecorded)
+                    }));
+                }
+            }
+        }
+        let gate = self.gate(host, plan).await;
+        declined(index, &gate)
     }
 
     /// The check the adapter awaits right before it sends a command. It reads what [`gate`]
@@ -469,7 +501,7 @@ impl HostInstalls {
     /// for the run's own `binding`. A lease for another endpoint (the saved host was edited to
     /// point elsewhere), no lease, and a binding that changed while the check ran all read as
     /// not gone, so an idle answer from another machine never frees the slot.
-    async fn installer_gone(&self, host: &HostRef, held: &Held) -> bool {
+    pub(super) async fn installer_gone(&self, host: &HostRef, held: &Held) -> bool {
         let binding = &held.binding;
         let Ok(lease) = self.leases.lease(host).await else {
             return false;
@@ -478,25 +510,34 @@ impl HostInstalls {
             return false;
         }
         let token = self.new_id().to_string();
+        // The step token goes in two halves: the whole of it is in no command line of the check,
+        // so the check cannot find itself.
+        let (first, second) = held.token.split_at(held.token.len() / 2);
         let mut idle = crate::ports::ExecRequest::new(vec![
             "sh".to_owned(),
             "-c".to_owned(),
             facts::idle_script(held.root),
             "tauminus".to_owned(),
             token.clone(),
-            held.pid.map(|p| p.to_string()).unwrap_or_default(),
             held.programs.clone(),
-            if held.unmarked { "1" } else { "" }.to_owned(),
+            first.to_owned(),
+            second.to_owned(),
+            facts::IDLE_END.to_owned(),
         ]);
         idle.max_output = facts::IDLE_REPLY_CAP;
         idle.timeout = IDLE_TIMEOUT;
         idle.live_only = true;
-        let idle = match tokio::time::timeout(IDLE_TIMEOUT, lease.exec.run(host, idle)).await {
+        let read = match tokio::time::timeout(IDLE_TIMEOUT, lease.exec.run(host, idle)).await {
             Ok(Ok(output)) if output.code == Some(0) && !output.truncated => {
-                facts::parse_idle(&output.stdout, &token) == Some(true)
+                facts::read_idle(&output.stdout, &token)
             }
-            _ => false,
+            _ => None,
         };
+        let idle = read == Some(facts::Idle::Gone);
+        // What the look found, for the view: a reply that is not one of the words is not seen.
+        if let Some(slot) = locked(&self.slots).get_mut(host) {
+            slot.seen = Some(read.unwrap_or_default());
+        }
         // The answer counts only if the host still points where the run was when it ends.
         idle && self
             .preflight
@@ -564,13 +605,33 @@ pub(super) struct Held {
     pub(super) binding: Binding,
     /// The installer ran as root (uid 0 or `sudo -n`), so the check must see root's processes.
     pub(super) root: bool,
-    /// The pid the installer's command announced, when this process saw it.
-    pub(super) pid: Option<u32>,
-    /// The last step was sent and never said which process it is: a restart, a dropped link, or a
-    /// banner before its marker. Nothing but its own pid can free the slot.
-    pub(super) unmarked: bool,
+    /// The token of the step that may be running: in that step's command line, so the check finds
+    /// it in the process list. Empty for a run that never recorded one.
+    pub(super) token: String,
     /// The names and the canonical path of the manager, from the record of the run.
     pub(super) programs: String,
+}
+
+/// What the marker still held (a step that said less than a line) is log text, and the line the
+/// step left unfinished ends here.
+fn end_step_log(
+    marker: &Mutex<log::StepMarker>,
+    ring: &Mutex<log::LogRing>,
+    events: &dyn InstallEvents,
+) {
+    let held = {
+        let mut marker = locked(marker);
+        let rest = marker.flush();
+        *marker = log::StepMarker::new("");
+        rest
+    };
+    for line in locked(ring).push(&held) {
+        events.log(&line);
+    }
+    if let Some(line) = locked(ring).finish() {
+        events.log(&line);
+    }
+    events.flush();
 }
 
 /// What one command's result means for the run.

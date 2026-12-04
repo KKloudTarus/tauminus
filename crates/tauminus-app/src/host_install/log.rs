@@ -22,26 +22,42 @@ const PENDING: usize = 4096;
 /// What the status view carries of the log: the tail of it.
 pub const VIEW_CAP: usize = 64 * 1024;
 
-/// A step prints `tauminus-pid N` first, from its own shell, just before it becomes the program: the
-/// pid is the program's (or `sudo`'s), and it stays that pid while the installer runs. A login banner
-/// may come before it, so the first few lines are looked at. The marker line is taken out of the
-/// log and its number kept, so the stop of the run can be confirmed by that pid and not by what any
-/// process is named; the lines before it are log text.
-#[derive(Debug, Default)]
-pub(super) struct PidMarker {
+/// A step prints `tauminus-marker TOKEN PID` first, from its own shell, where TOKEN is the token
+/// this run gave that step and PID is the shell's. A login banner may come before it, so the first
+/// few lines are looked at, and only the line with this step's own token is the marker: a line
+/// that has the shape of one but not the token (anything the connection printed before the step
+/// could know the token) is log text. The marker line is taken out of the log. Seeing it says the
+/// step started; nothing is decided by the pid.
+#[derive(Debug)]
+pub(super) struct StepMarker {
+    token: String,
+    /// The exact line that is the marker, without its newline.
+    line: Vec<u8>,
     head: Vec<u8>,
     done: bool,
-    pid: Option<u32>,
+    started: bool,
     /// Complete lines passed on so far.
     seen: usize,
 }
 
-/// The longest partial line held back: the word, a space and ten digits fit well inside.
-const MARKER_CAP: usize = 48;
+/// The longest partial line held back: the word, the token, a space and ten digits fit well inside.
+const MARKER_CAP: usize = 96;
 /// The most lines looked at.
 const MARKER_LINES: usize = 16;
 
-impl PidMarker {
+impl StepMarker {
+    /// A marker for the step named by `token`.
+    pub(super) fn new(token: &str) -> Self {
+        Self {
+            token: token.to_owned(),
+            line: format!("tauminus-marker {token} ").into_bytes(),
+            head: Vec::new(),
+            done: false,
+            started: false,
+            seen: 0,
+        }
+    }
+
     /// What `bytes` leaves for the log. Complete lines go on as they come, the marker line aside;
     /// only the end of an unfinished line waits for its newline.
     pub(super) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
@@ -52,13 +68,13 @@ impl PidMarker {
         let mut shown = Vec::new();
         while let Some(at) = self.head.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = self.head.drain(..=at).collect();
-            let number = line[..line.len() - 1]
-                .strip_prefix(b"tauminus-pid ")
-                .and_then(|n| std::str::from_utf8(n).ok())
-                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|n| n.parse::<u32>().ok());
-            if let Some(pid) = number {
-                self.pid = Some(pid);
+            let is_marker = line[..line.len() - 1]
+                .strip_prefix(self.line.as_slice())
+                .is_some_and(|n| {
+                    !n.is_empty() && n.len() <= 10 && n.iter().all(u8::is_ascii_digit)
+                });
+            if is_marker {
+                self.started = true;
                 self.done = true;
                 shown.append(&mut self.head);
                 return shown;
@@ -84,9 +100,14 @@ impl PidMarker {
         std::mem::take(&mut self.head)
     }
 
-    /// The pid the step announced, once.
-    pub(super) fn take_pid(&mut self) -> Option<u32> {
-        self.pid.take()
+    /// The token of the step this marker belongs to.
+    pub(super) fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Whether the step's own marker arrived, once.
+    pub(super) fn take_started(&mut self) -> bool {
+        std::mem::take(&mut self.started)
     }
 }
 
@@ -464,55 +485,104 @@ mod tests {
         assert_eq!(ring.finish(), None);
     }
 
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn marker_line(pid: &str) -> String {
+        format!("tauminus-marker {TOKEN} {pid}\n")
+    }
+
     #[test]
-    fn the_pid_line_is_taken_out_of_the_log_and_its_number_kept() {
-        let mut marker = PidMarker::default();
-        assert_eq!(marker.feed(b"tauminus-pid 42"), b"");
+    fn the_marker_line_is_taken_out_of_the_log_and_the_step_is_known_started() {
+        let mut marker = StepMarker::new(TOKEN);
+        assert_eq!(
+            marker.feed(format!("tauminus-marker {TOKEN} 42").as_bytes()),
+            b""
+        );
         assert_eq!(marker.feed(b"42\nhello\n"), b"hello\n");
-        assert_eq!(marker.take_pid(), Some(4242));
-        assert_eq!(marker.feed(b"tauminus-pid 7\n"), b"tauminus-pid 7\n");
-        assert_eq!(marker.take_pid(), None);
+        assert!(marker.take_started());
+        assert!(!marker.take_started());
+        // Once found it is log text: nothing is looked for again.
+        assert_eq!(
+            marker.feed(marker_line("7").as_bytes()),
+            marker_line("7").as_bytes()
+        );
+        assert!(!marker.take_started());
     }
 
     #[test]
     fn a_banner_before_the_marker_is_log_text_and_the_marker_is_still_found() {
-        let mut marker = PidMarker::default();
+        let mut marker = StepMarker::new(TOKEN);
+        let input = format!(
+            "Welcome to host\nLast login: now\n{}reading lists\n",
+            marker_line("99")
+        );
         assert_eq!(
-            marker.feed(b"Welcome to host\nLast login: now\ntauminus-pid 99\nreading lists\n"),
+            marker.feed(input.as_bytes()),
             b"Welcome to host\nLast login: now\nreading lists\n"
         );
-        assert_eq!(marker.take_pid(), Some(99));
+        assert!(marker.take_started());
         // Lines go on as they come, with the marker aside, even in pieces.
-        let mut marker = PidMarker::default();
+        let mut marker = StepMarker::new(TOKEN);
         assert_eq!(marker.feed(b"banner\ntauminus"), b"banner\n");
-        assert_eq!(marker.feed(b"-pid 5\nout\n"), b"out\n");
-        assert_eq!(marker.take_pid(), Some(5));
+        assert_eq!(
+            marker.feed(format!("-marker {TOKEN} 5\nout\n").as_bytes()),
+            b"out\n"
+        );
+        assert!(marker.take_started());
+    }
+
+    #[test]
+    fn a_marker_shaped_line_without_this_steps_token_is_log_text_and_never_the_marker() {
+        // What the connection printed before the step could know its token: a forged marker, a
+        // marker of another token, the old pid form, a token with something after it.
+        let other = "f".repeat(32);
+        for forged in [
+            format!("tauminus-marker {other} 4242\n"),
+            "tauminus-pid 4242\n".to_owned(),
+            "tauminus-marker 4242\n".to_owned(),
+            format!("tauminus-marker {TOKEN}\n"),
+            format!("tauminus-marker {TOKEN} 4242 x\n"),
+            format!("tauminus-marker {TOKEN} x\n"),
+            format!("tauminus-marker {TOKEN}  4242\n"),
+            format!(" tauminus-marker {TOKEN} 4242\n"),
+        ] {
+            let mut marker = StepMarker::new(TOKEN);
+            assert_eq!(
+                marker.feed(forged.as_bytes()),
+                forged.as_bytes(),
+                "{forged:?}"
+            );
+            assert!(!marker.take_started(), "{forged:?}");
+        }
+        // The forged line first and the real marker after it: only the real one counts.
+        let mut marker = StepMarker::new(TOKEN);
+        let input = format!("tauminus-marker {other} 1\n{}out\n", marker_line("2"));
+        assert_eq!(
+            marker.feed(input.as_bytes()),
+            format!("tauminus-marker {other} 1\nout\n").as_bytes()
+        );
+        assert!(marker.take_started());
     }
 
     #[test]
     fn a_marker_that_does_not_come_in_the_first_lines_is_not_looked_for() {
-        let mut marker = PidMarker::default();
+        let mut marker = StepMarker::new(TOKEN);
         let noise: Vec<u8> = (0..20)
             .flat_map(|n| format!("line {n}\n").into_bytes())
             .collect();
-        assert_eq!(
-            marker.feed(&noise),
-            noise[..noise.iter().position(|_| false).unwrap_or(noise.len())]
-        );
-        assert_eq!(marker.take_pid(), None);
+        assert_eq!(marker.feed(&noise), noise);
+        assert!(!marker.take_started());
         // After the lines that are looked at, a marker is log text.
-        assert_eq!(marker.feed(b"tauminus-pid 7\n"), b"tauminus-pid 7\n");
-        assert_eq!(marker.take_pid(), None);
-        for bad in [&b"tauminus-pid x\n"[..], b"tauminus-pid \n"] {
-            let mut marker = PidMarker::default();
-            assert_eq!(marker.feed(bad), bad);
-            assert_eq!(marker.take_pid(), None);
-        }
+        assert_eq!(
+            marker.feed(marker_line("7").as_bytes()),
+            marker_line("7").as_bytes()
+        );
+        assert!(!marker.take_started());
         // A long unfinished line is released, and a step that said less than a line gives it back.
-        let mut marker = PidMarker::default();
-        let long = vec![b'a'; 64];
+        let mut marker = StepMarker::new(TOKEN);
+        let long = vec![b'a'; 128];
         assert_eq!(marker.feed(&long), long);
-        let mut marker = PidMarker::default();
+        let mut marker = StepMarker::new(TOKEN);
         assert_eq!(marker.feed(b"done"), b"");
         assert_eq!(marker.flush(), b"done");
     }

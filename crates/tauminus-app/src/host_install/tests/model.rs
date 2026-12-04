@@ -65,15 +65,28 @@ enum Ev {
     /// The same, but the retry sends its command before it is cancelled: it changed the host, so
     /// its stop is a new interruption that the close of the first cannot end.
     HeldCloseDispatchCancel,
-    /// The steps that begin from now on never get their pid marker through.
+    /// The steps that begin from now on never get their marker through.
     MarkerOff,
-    /// The steps that begin from now on announce their pid first.
+    /// The steps that begin from now on print their marker first.
     MarkerOn,
+    /// The store refuses the write that records the step of the next claim: the step is not sent.
+    TokenWriteFails,
+    /// A claim whose step is recorded and acknowledged, and the process dies before the adapter
+    /// sends it: a restart finds a prepared step that never ran.
+    DispatchCrash,
+    /// The steps' processes are on the host with their token in their command line, and a lost or
+    /// stopped client does not end them. Also puts the one that is alive there now.
+    ProbeSeesToken,
+    /// The check cannot see the process list (or its own line whole): its answer is unknown. Flips.
+    ProbeBlind,
+    /// From now on the connection prints a marker-shaped line without the step's token before each
+    /// step.
+    ForgedMarker,
     /// A claim whose first write is slow: a check in flight completes while it is pending.
     ClaimSlow,
 }
 
-const EVENTS: [Ev; 26] = [
+const EVENTS: [Ev; 31] = [
     Ev::Claim,
     Ev::Retry,
     Ev::Cancel,
@@ -100,6 +113,11 @@ const EVENTS: [Ev; 26] = [
     Ev::MarkerOn,
     Ev::CloseFailsOnce,
     Ev::CloseFailsTwice,
+    Ev::TokenWriteFails,
+    Ev::DispatchCrash,
+    Ev::ProbeSeesToken,
+    Ev::ProbeBlind,
+    Ev::ForgedMarker,
 ];
 
 async fn settle() {
@@ -127,9 +145,6 @@ struct Hold {
     binding: &'static str,
     /// A cancel was asked, or the process restarted: only a confirmation frees the slot.
     stopped: bool,
-    /// The command was sent and never said which process it is (its marker did not come), so
-    /// nothing can tell its installer gone and the slot stays held.
-    unmarked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +195,10 @@ fn view(status: &StatusView) -> View {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one independent switch of the simulated host or of the next claim"
+)]
 struct Sim {
     r: Rig,
     installs: Arc<HostInstalls>,
@@ -192,8 +211,16 @@ struct Sim {
     log: Vec<Ev>,
     /// Bindings with a row that a refused write left behind the memory: their rows may lag.
     ghost: Vec<&'static str>,
-    /// Steps print their pid marker (the fake host does as the step script does).
+    /// Steps print their marker (the fake host does as the step script does).
     marker: bool,
+    /// The steps' processes are on the host with their token, whatever happens to the client.
+    survive: bool,
+    /// The check cannot see the process list.
+    blind: bool,
+    /// The next claim's step record is refused.
+    token_fails: bool,
+    /// Step record refusals already looked at.
+    refusals_seen: usize,
     /// The interruptions the last event resolved: put back if the store refused the close.
     removed: Vec<Open>,
     /// The endpoints whose interruption the last event closed for good.
@@ -232,6 +259,10 @@ impl Sim {
             log: Vec::new(),
             ghost: Vec::new(),
             marker: true,
+            survive: false,
+            blind: false,
+            token_fails: false,
+            refusals_seen: 0,
             removed: Vec::new(),
             closed: Vec::new(),
             failures_seen: 0,
@@ -240,9 +271,17 @@ impl Sim {
         }
     }
 
-    /// What the idle check of the confirmation reads from now on.
+    /// What the idle check of the confirmation reads from now on. With the processes on the host,
+    /// the queue says idle and only the tokens decide: alive is the step's process being there.
     fn answers(&self, word: &'static str) {
-        self.r.host.answer_idle(&vec![word; 20_000]);
+        if self.survive {
+            self.r.host.answer_idle(&vec!["idle"; 20_000]);
+            if word == "idle" {
+                self.r.host.end_steps();
+            }
+        } else {
+            self.r.host.answer_idle(&vec![word; 20_000]);
+        }
     }
 
     async fn drain(&self) {
@@ -262,9 +301,9 @@ impl Sim {
         let Some(hold) = self.model.hold.clone() else {
             return;
         };
-        // A command sent without its marker is never confirmed gone: no pid, and a listing cannot
-        // free it.
-        if hold.stopped && !hold.unmarked && !self.model.alive && self.model.now == hold.binding {
+        // A view that cannot see never confirms; one that can frees a slot whose step process is not
+        // there, with or without a marker.
+        if hold.stopped && !self.blind && !self.model.alive && self.model.now == hold.binding {
             self.model.hold = None;
             self.model.open.retain(|o| o.binding != hold.binding);
             self.model.open.push(Open {
@@ -292,6 +331,14 @@ impl Sim {
                 self.marker = ev == Ev::MarkerOn;
                 self.r.host.marker.store(self.marker, Ordering::SeqCst);
             }
+            Ev::TokenWriteFails => self.token_fails = true,
+            Ev::DispatchCrash => self.dispatch_crash().await,
+            Ev::ProbeSeesToken => self.probe_sees_token(),
+            Ev::ProbeBlind => {
+                self.blind = !self.blind;
+                self.r.host.blind.store(self.blind, Ordering::SeqCst);
+            }
+            Ev::ForgedMarker => self.r.host.forge.store(true, Ordering::SeqCst),
             Ev::HeldCloseCancel => self.held_close_cancel(false).await,
             Ev::HeldCloseDispatchCancel => self.held_close_cancel(true).await,
             Ev::OfferOnly => {
@@ -321,8 +368,11 @@ impl Sim {
                     hold.stopped = true;
                 }
                 settle().await;
-                // The confirmation reads the host at once, before any time passes.
-                self.confirm();
+                // The confirmation of a run that was running reads the host at once, before any
+                // time passes. A hold that was already stopped waits for its watcher.
+                if running {
+                    self.confirm();
+                }
             }
             Ev::Withdraw => {
                 if self.plannable() {
@@ -440,6 +490,11 @@ impl Sim {
             self.model.results = vec![self.model.now];
             let gate = Arc::clone(&self.gate);
             self.r.host.on_step(move |_| Reply::Gate(Arc::clone(&gate)));
+            if self.token_fails {
+                self.token_fails = false;
+                let next = self.r.runs.step_writes.load(Ordering::SeqCst) + 1;
+                *locked(&self.r.runs.fail_step) = Some(next);
+            }
             self.answers("busy");
             if slow {
                 self.r.runs.hold_batches.store(true, Ordering::SeqCst);
@@ -454,14 +509,17 @@ impl Sim {
             if slow {
                 self.release_first_write().await;
             }
-            // A refused first write means the run never began: nothing was sent.
-            if self.absorb_failures() {
+            // A refused first write means the run never began: nothing was sent. A refused step
+            // record ends the run the same way: the step is not sent.
+            let refusals = self.r.runs.step_refusals.load(Ordering::SeqCst);
+            let step_refused = refusals > self.refusals_seen;
+            self.refusals_seen = refusals;
+            if self.absorb_failures() || step_refused {
                 self.answers("idle");
             } else {
                 self.model.hold = Some(Hold {
                     binding: self.model.now,
                     stopped: false,
-                    unmarked: !self.marker,
                 });
                 self.model.alive = true;
             }
@@ -550,9 +608,9 @@ impl Sim {
     /// and the close then lands or is refused, as the store was told. Nothing was sent, so no
     /// installer exists after it.
     async fn held_close_cancel(&mut self, dispatch: bool) {
-        // A retry that dispatches without its marker would stay held, which the other events
-        // cover: this one is about a retry whose installer is known gone.
-        if !self.plannable() || (dispatch && !self.marker) {
+        // A retry that sent its command is stopped with a look at the host, and a view that cannot
+        // see leaves that stop unconfirmed: the other events cover that case.
+        if !self.plannable() || (dispatch && self.blind) {
             return;
         }
         if self.model.check.is_none() {
@@ -593,18 +651,28 @@ impl Sim {
             self.r.runs.hold_batches.store(false, Ordering::SeqCst);
             self.r.runs.release_batch.notify_one();
             settle().await;
-            // The retry is cancelled, before its first command or (when it dispatched) after it
-            // was sent and the installer is gone, and its end is queued while the close is held.
             if dispatch {
+                // The record of the step queues behind the close that is held, and the command
+                // goes out only when that record is acknowledged: the close lands (or is refused)
+                // first, then the command is sent, then the retry is cancelled with its installer
+                // gone.
+                self.r.runs.hold_closes.store(false, Ordering::SeqCst);
+                self.r.runs.release_close.notify_one();
+                settle().await;
                 self.answers("idle");
+                let _ = self.installs.cancel(&self.r.web);
+                settle().await;
+            } else {
+                // The retry is cancelled before its first command, while the record of its step
+                // waits behind the held close, and the close then lands or is refused.
+                let _ = self.installs.cancel(&self.r.web);
+                *locked(&self.r.host.open_gate) = None;
+                open.notify_waiters();
+                settle().await;
+                self.r.runs.hold_closes.store(false, Ordering::SeqCst);
+                self.r.runs.release_close.notify_one();
+                settle().await;
             }
-            let _ = self.installs.cancel(&self.r.web);
-            *locked(&self.r.host.open_gate) = None;
-            open.notify_waiters();
-            settle().await;
-            self.r.runs.hold_closes.store(false, Ordering::SeqCst);
-            self.r.runs.release_close.notify_one();
-            settle().await;
             task.await.unwrap();
         }
         self.r.runs.hold_batches.store(false, Ordering::SeqCst);
@@ -625,6 +693,66 @@ impl Sim {
                 blocked: false,
             });
         }
+    }
+
+    /// From now on the steps' processes are on the host with their token, and the one alive now is
+    /// there too.
+    fn probe_sees_token(&mut self) {
+        self.survive = true;
+        self.r.host.survive.store(true, Ordering::SeqCst);
+        if self.model.alive {
+            if let Some(token) = self.r.host.step_tokens().pop() {
+                locked(&self.r.host.live).insert(token);
+            }
+            self.answers("busy");
+        } else {
+            self.answers("idle");
+        }
+    }
+
+    /// A run whose step is recorded and acknowledged, and the process ends before the adapter sends
+    /// it. A restart reads a prepared step that never ran, and a clean view of the host releases
+    /// the slot: no process carries the token.
+    async fn dispatch_crash(&mut self) {
+        if !self.plannable() {
+            return;
+        }
+        let gate = Arc::new(Notify::new());
+        *locked(&self.r.host.open_gate) = Some(Arc::clone(&gate));
+        let plan = self
+            .installs
+            .plan(&self.r.web, InstallRuntime::Tmux)
+            .await
+            .expect("plannable");
+        self.model.offered = false;
+        self.model.results = vec![self.model.now];
+        let running = Arc::clone(&self.gate);
+        self.r
+            .host
+            .on_step(move |_| Reply::Gate(Arc::clone(&running)));
+        let installs = Arc::clone(&self.installs);
+        let events = Arc::clone(&self.r.events);
+        let web = self.r.web.clone();
+        self.run = Some(tokio::spawn(async move {
+            let _ = installs.run(&web, &plan.id, None, &*events).await;
+        }));
+        settle().await;
+        // Nothing was sent: no installer exists, whatever the record says.
+        self.answers("idle");
+        self.model.alive = false;
+        if self.absorb_failures() {
+            // The first write was refused: the run never began.
+            *locked(&self.r.host.open_gate) = None;
+            gate.notify_waiters();
+            settle().await;
+            return;
+        }
+        self.model.hold = Some(Hold {
+            binding: self.model.now,
+            stopped: false,
+        });
+        self.restart().await;
+        *locked(&self.r.host.open_gate) = None;
     }
 
     /// The installer's command ends on its own, with a failure or a dropped link.
@@ -826,6 +954,10 @@ impl Sim {
             Ev::Dismiss,
             Ev::MarkerOff,
             Ev::MarkerOn,
+            Ev::TokenWriteFails,
+            Ev::ProbeSeesToken,
+            Ev::ProbeBlind,
+            Ev::ForgedMarker,
         ];
         if self.plannable() {
             events.extend([
@@ -837,6 +969,7 @@ impl Sim {
                 Ev::CancelWhileOpening,
                 Ev::HeldCloseCancel,
                 Ev::HeldCloseDispatchCancel,
+                Ev::DispatchCrash,
             ]);
         }
         if self.model.offered {
@@ -897,6 +1030,10 @@ impl Sim {
             slot.phase,
             PhaseName::Running | PhaseName::Stopping | PhaseName::Held
         );
+        // I8: a step whose process may be on the host never frees the slot.
+        if self.model.alive {
+            assert!(holds, "I8 {log}: {:?}", slot.phase);
+        }
         // I1
         assert_eq!(
             holds,
@@ -1068,7 +1205,11 @@ impl Sim {
             task.abort();
         }
         if let Some(hold) = self.model.hold.clone() {
+            // Every installer exits and the view clears: the way out of a hold is a positive look.
+            self.blind = false;
+            self.r.host.blind.store(false, Ordering::SeqCst);
             self.answers("idle");
+            self.r.host.end_steps();
             *locked(&self.leases.binding) = Some(hold.binding.into());
             *locked(&self.r.bind.0) = Some(hold.binding.into());
             self.model.now = hold.binding;
@@ -1086,16 +1227,6 @@ impl Sim {
             }
         }
         let status = self.installs.status(&self.r.web);
-        if self
-            .model
-            .hold
-            .as_ref()
-            .is_some_and(|h| h.stopped && h.unmarked)
-        {
-            // I8: a step that was sent without a confirmed exit never frees the slot.
-            assert_eq!(status.phase, PhaseName::Held, "I8 {log}");
-            return;
-        }
         assert!(
             !matches!(
                 status.phase,
@@ -1460,34 +1591,87 @@ fn a_dispatching_retry_keeps_its_own_interruption_whatever_becomes_of_the_close(
     ]);
 }
 
-/// A step is sent and its marker never comes (the link drops, a banner hides it): the pid of any
-/// earlier step says nothing of it, and nothing frees the slot, in this process or after a restart.
-/// With the marker the same ordering frees it.
+/// A step is sent and its marker never comes (the link drops, a banner hides it). The marker
+/// decides nothing: a step process that is on the host holds the slot, with or without it, in this
+/// process and after a restart, and one that is not there frees it.
 #[test]
-fn a_sent_step_without_its_marker_never_frees_the_slot() {
-    use Ev::{Cancel, Claim, ConfirmStop, LostLink, MarkerOff, MarkerOn, Restart, WatcherTick};
+fn a_sent_step_without_its_marker_is_held_by_its_token_and_freed_when_it_is_gone() {
+    use Ev::{
+        Cancel, Claim, ConfirmStop, DispatchCrash, ForgedMarker, LostLink, MarkerOff, ProbeBlind,
+        ProbeSeesToken, Restart, Retry, TokenWriteFails, WatcherTick,
+    };
     run_all(vec![
+        // The token process is there: held with no marker, in this process and after a restart.
+        vec![
+            MarkerOff,
+            ProbeSeesToken,
+            Claim,
+            LostLink,
+            WatcherTick,
+            Restart,
+            WatcherTick,
+        ],
+        // It exits: the confirmation frees the slot with no marker.
+        vec![
+            MarkerOff,
+            ProbeSeesToken,
+            Claim,
+            LostLink,
+            ConfirmStop,
+            Restart,
+            WatcherTick,
+        ],
         vec![
             MarkerOff,
             Claim,
             LostLink,
             ConfirmStop,
-            WatcherTick,
             Restart,
-            ConfirmStop,
+            WatcherTick,
         ],
+        vec![MarkerOff, Claim, Cancel, ConfirmStop, Restart, WatcherTick],
+        // A view that cannot see holds the slot and one that can frees it.
         vec![
-            MarkerOff,
+            ProbeSeesToken,
             Claim,
             Cancel,
+            ProbeBlind,
             ConfirmStop,
+            WatcherTick,
+            ProbeBlind,
+            WatcherTick,
+        ],
+        // A prepared step that never ran: a restart and a clean view free the slot.
+        vec![DispatchCrash, WatcherTick, Restart, WatcherTick],
+        vec![
+            ProbeBlind,
+            DispatchCrash,
+            WatcherTick,
+            ProbeBlind,
+            WatcherTick,
+        ],
+        // A forged marker decides nothing.
+        vec![
+            ForgedMarker,
+            MarkerOff,
+            ProbeSeesToken,
+            Claim,
+            LostLink,
+            WatcherTick,
             Restart,
             WatcherTick,
+        ],
+        vec![ForgedMarker, Claim, LostLink, ConfirmStop, WatcherTick],
+        // A step record the store refuses: nothing is sent.
+        vec![TokenWriteFails, Claim, Restart],
+        vec![Claim, Cancel, ConfirmStop, TokenWriteFails, Retry, Restart],
+        vec![
+            TokenWriteFails,
+            ProbeSeesToken,
+            Claim,
+            Claim,
+            LostLink,
             ConfirmStop,
         ],
-        // With the marker, the stop is confirmed and the slot is free.
-        vec![MarkerOff, MarkerOn, Claim, LostLink, ConfirmStop, Restart],
-        // The marker turns off after a run began with it: that run is marked.
-        vec![Claim, MarkerOff, Cancel, ConfirmStop, Restart],
     ]);
 }

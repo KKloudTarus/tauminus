@@ -45,18 +45,20 @@ async fn the_command_the_channel_gets_ends_with_the_text_the_dialog_showed() {
                 let commands = r.conn.commands.lock().unwrap();
                 let sent = commands.last().unwrap();
                 // Byte for byte: the quoted words after the fixed wrapper are the shown text.
-                assert!(sent.ends_with(&format!(" 'tauminus' {shown}")), "{sent}");
+                assert!(
+                    sent.ends_with(&format!(" 'tauminus-step-{}' {shown}", "0".repeat(32))),
+                    "{sent}"
+                );
                 // One plain line: a csh or fish login shell refuses a control character.
                 assert!(!sent.chars().any(char::is_control), "{sent:?}");
                 // A writing step runs the guard first, on the same wire; the sudo check does not.
-                if sent.contains("tauminus-managed-outside") {
-                    assert!(sent.contains(r#"exec "$@""#), "{sent}");
-                } else {
-                    assert!(
-                        sent.contains(r#"exec 2>&1; echo "tauminus-pid $$"; exec "$@""#),
-                        "{sent}"
-                    );
-                }
+                // Both end with the program as a child of the shell that holds the step token.
+                assert!(
+                    sent.contains(r"tauminus-marker ${0#tauminus-step-} $$"),
+                    "{sent}"
+                );
+                // The wire quotes the `!` of `$!`, so the check stops before it.
+                assert!(sent.contains(r#""$@" & c=$"#), "{sent}");
                 assert!(sent.starts_with("sh -c 'exec \"$@\" 2>/dev/null' sh 'env' 'sh' '-c' "));
             }
         }
