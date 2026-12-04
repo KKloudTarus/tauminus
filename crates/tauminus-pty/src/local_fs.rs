@@ -390,6 +390,22 @@ fn apply_mode(file: &File, mode: Option<u32>, path: &Path) -> Result<(), FsError
         .map_err(|error| map_io(error, path))
 }
 
+#[cfg(unix)]
+fn make_stage_private(file: &File, path: &Path) -> Result<(), FsError> {
+    #[cfg(target_os = "linux")]
+    let stripped = platform::strip_posix_acl(file).map_err(|error| map_io(error, path));
+    // Apply the private mode even if ACL removal failed.
+    let mode = apply_mode(file, Some(0o600), path);
+    #[cfg(target_os = "linux")]
+    {
+        stripped?;
+        mode?;
+        platform::verify_no_posix_acl(file).map_err(|error| map_io(error, path))
+    }
+    #[cfg(not(target_os = "linux"))]
+    mode
+}
+
 fn write_staged_file(
     root: &Arc<Root>,
     staged: &Located,
@@ -404,7 +420,7 @@ fn write_staged_file(
     let result = (|| {
         // Even an umask that strips owner bits leaves the stage at 0600.
         #[cfg(unix)]
-        apply_mode(&file, Some(0o600), staged.path())?;
+        make_stage_private(&file, staged.path())?;
         write(&mut file)?;
         file.sync_all()
             .map_err(|error| map_io(error, staged.path()))?;
@@ -508,10 +524,19 @@ impl LocalStage {
                 .locate(&self.path)
                 .map_err(|_| stage_changed(&self.path))?;
             let source_stat = staged.verify_stage(&self.file, self.identity)?;
+            #[cfg(target_os = "linux")]
+            let mut access = None;
             if let RenameMode::PublishReplace(expected) = mode {
+                #[cfg(target_os = "linux")]
+                let (target_stat, identity) = target.lstat_with_identity()?;
+                #[cfg(not(target_os = "linux"))]
                 let target_stat = target.lstat()?;
                 check_publish_target(self.desired_mode, &target_stat, expected, target.path())?;
                 check_replacement(&source_stat, &target_stat, target.path())?;
+                #[cfg(target_os = "linux")]
+                if expected.kind == EntryKind::File {
+                    access = Some(target.capture_publish_acl(target_stat, identity)?);
+                }
             } else if matches!(mode, RenameMode::NoReplace) {
                 match target.lstat() {
                     Ok(_) => {
@@ -521,9 +546,23 @@ impl LocalStage {
                     Err(error) => return Err(error),
                 }
             }
-            apply_mode(&self.file, self.desired_mode, staged.path())?;
-            if let Err(error) = staged.rename(&target, mode) {
-                return Err(match apply_mode(&self.file, Some(0o600), staged.path()) {
+            let result = (|| {
+                #[cfg(target_os = "linux")]
+                {
+                    platform::strip_posix_acl(&self.file)
+                        .and_then(|()| platform::verify_no_posix_acl(&self.file))
+                        .map_err(|error| map_io(error, staged.path()))?;
+                }
+                apply_mode(&self.file, self.desired_mode, staged.path())?;
+                #[cfg(target_os = "linux")]
+                if let Some(access) = &access {
+                    access.apply_to(&self.file, &target)?;
+                    access.verify(&target)?;
+                }
+                staged.rename(&target, mode)
+            })();
+            if let Err(error) = result {
+                return Err(match make_stage_private(&self.file, staged.path()) {
                     Ok(()) => error,
                     Err(rollback) => attach_cleanup_error(
                         error,
@@ -991,6 +1030,201 @@ mod tests {
             0o600
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux_acl_tests {
+        use std::fs::{self, File, Permissions};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+
+        use nix::errno::Errno;
+        use tauminus_app::ports::{
+            BoxFuture, DecodedFileText, FileCodec, FsError, HostFs, ProjectFs,
+        };
+        use tauminus_app::project_files::{ProjectFiles, ProjectScope, WriteOptions};
+        use tauminus_domain::project_files::FileEncoding;
+        use tauminus_domain::{HostPath, HostRef, OsFamily};
+        use xattr::FileExt as _;
+
+        use super::{LocalProjectFs, temp_dir};
+
+        const ACCESS: &str = "system.posix_acl_access";
+        const DEFAULT: &str = "system.posix_acl_default";
+
+        struct LocalFiles(Arc<LocalProjectFs>);
+
+        impl HostFs for LocalFiles {
+            fn open<'a>(
+                &'a self,
+                _: &'a HostRef,
+            ) -> BoxFuture<'a, Result<Arc<dyn ProjectFs>, FsError>> {
+                Box::pin(async { Ok(Arc::clone(&self.0) as Arc<dyn ProjectFs>) })
+            }
+        }
+
+        struct Utf8;
+
+        impl FileCodec for Utf8 {
+            fn decode(
+                &self,
+                bytes: &[u8],
+                _: Option<FileEncoding>,
+            ) -> Result<DecodedFileText, String> {
+                Ok(DecodedFileText {
+                    text: std::str::from_utf8(bytes)
+                        .map_err(|error| error.to_string())?
+                        .into(),
+                    encoding: FileEncoding::Utf8,
+                    bom: false,
+                })
+            }
+
+            fn encode(&self, text: &str, _: FileEncoding, _: bool) -> Result<Vec<u8>, String> {
+                Ok(text.as_bytes().to_vec())
+            }
+        }
+
+        fn named_read_acl(uid: u32) -> Vec<u8> {
+            let entries = [
+                (0x01_u16, 6_u16, u32::MAX), // ACL_USER_OBJ
+                (0x02, 4, uid),              // ACL_USER
+                (0x04, 4, u32::MAX),         // ACL_GROUP_OBJ
+                (0x10, 4, u32::MAX),         // ACL_MASK
+                (0x20, 0, u32::MAX),         // ACL_OTHER
+            ];
+            let mut bytes = 2_u32.to_le_bytes().to_vec();
+            for (tag, perm, id) in entries {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(perm.to_le_bytes());
+                bytes.extend(id.to_le_bytes());
+            }
+            bytes
+        }
+
+        struct AclDirectory(PathBuf);
+
+        impl AclDirectory {
+            #[expect(
+                clippy::print_stderr,
+                reason = "the uncaptured test run distinguishes unsupported filesystems from exercised ACLs"
+            )]
+            fn new() -> Option<Self> {
+                let dir = Self(temp_dir("linux-posix-acl"));
+                let file = File::open(&dir.0).unwrap();
+                match file.set_xattr(DEFAULT, &named_read_acl(65_534)) {
+                    Ok(()) => Some(dir),
+                    Err(error)
+                        if matches!(
+                            error.raw_os_error().map(Errno::from_raw),
+                            Some(Errno::EOPNOTSUPP | Errno::ENOSYS)
+                        ) =>
+                    {
+                        eprintln!("skipping Linux POSIX ACL test: {error}");
+                        None
+                    }
+                    Err(error) => panic!("failed to create a Linux default ACL: {error}"),
+                }
+            }
+
+            fn project(&self, after_copy: Option<fn(&Path)>) -> (ProjectFiles, ProjectScope) {
+                let fs = Arc::new(LocalProjectFs {
+                    after_copy,
+                    ..LocalProjectFs::new()
+                });
+                (
+                    ProjectFiles::new(Arc::new(LocalFiles(fs)), Arc::new(Utf8)),
+                    ProjectScope {
+                        host: HostRef::Local,
+                        root: HostPath::parse(OsFamily::Posix, self.0.to_str().unwrap()).unwrap(),
+                    },
+                )
+            }
+        }
+
+        impl Drop for AclDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn assert_private_stage(source: &Path) {
+            let stage = fs::read_dir(source.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .contains(".tauminus-save-")
+                })
+                .expect("copy must have an unpublished stage");
+            let file = File::open(stage).unwrap();
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(file.get_xattr(ACCESS).unwrap(), None);
+        }
+
+        #[tokio::test]
+        async fn save_and_copy_do_not_grant_an_inherited_named_user_access() {
+            let Some(dir) = AclDirectory::new() else {
+                return;
+            };
+            let target = dir.0.join("target.txt");
+            fs::write(&target, b"original").unwrap();
+            fs::set_permissions(&target, Permissions::from_mode(0o640)).unwrap();
+            File::open(&target).unwrap().remove_xattr(ACCESS).unwrap();
+            fs::write(dir.0.join("source.txt"), b"copied").unwrap();
+            let (project, scope) = dir.project(Some(assert_private_stage));
+            project
+                .write(&scope, "target.txt", "written", WriteOptions::default())
+                .await
+                .unwrap();
+            let written_acl = File::open(&target).unwrap().get_xattr(ACCESS).unwrap();
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            project
+                .copy(&scope, "source.txt", "target.txt", true)
+                .await
+                .unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"copied");
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            assert_eq!(written_acl, None);
+            assert_eq!(
+                File::open(&target).unwrap().get_xattr(ACCESS).unwrap(),
+                None
+            );
+        }
+
+        #[tokio::test]
+        async fn save_preserves_the_destinations_distinct_named_user_acl() {
+            let Some(dir) = AclDirectory::new() else {
+                return;
+            };
+            let target = dir.0.join("target.txt");
+            fs::write(&target, b"original").unwrap();
+            let acl = named_read_acl(65_533);
+            File::open(&target)
+                .unwrap()
+                .set_xattr(ACCESS, &acl)
+                .unwrap();
+            let (project, scope) = dir.project(None);
+            project
+                .write(&scope, "target.txt", "replacement", WriteOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                File::open(&target).unwrap().get_xattr(ACCESS).unwrap(),
+                Some(acl)
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"replacement");
+        }
     }
 
     #[cfg(unix)]

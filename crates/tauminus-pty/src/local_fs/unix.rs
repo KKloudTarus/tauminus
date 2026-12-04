@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -14,6 +15,8 @@ use nix::fcntl::{self, AtFlags, OFlag};
 use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use tauminus_app::ports::{EntryKind, FsError, FsStat, RemoteEntry};
+#[cfg(target_os = "linux")]
+use xattr::FileExt as _;
 
 use super::{RenameMode, map_io, read_listing, relative_path, stage_changed, utf8_name};
 
@@ -35,6 +38,83 @@ pub(super) type StageIdentity = (nix::libc::dev_t, nix::libc::ino_t);
 pub(super) fn stage_identity(file: &File, path: &Path) -> Result<StageIdentity, FsError> {
     let stat = fstat(file.as_raw_fd()).map_err(|_| stage_changed(path))?;
     Ok((stat.st_dev, stat.st_ino))
+}
+
+#[cfg(target_os = "linux")]
+const POSIX_ACL_ACCESS: &str = "system.posix_acl_access";
+
+#[cfg(target_os = "linux")]
+fn acl_unavailable(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(Errno::from_raw),
+        Some(Errno::ENODATA | Errno::EOPNOTSUPP | Errno::ENOSYS)
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_posix_acl(file: &File) -> io::Result<Option<Vec<u8>>> {
+    match file.get_xattr(POSIX_ACL_ACCESS) {
+        Err(error) if acl_unavailable(&error) => Ok(None),
+        result => result,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn strip_posix_acl(file: &File) -> io::Result<()> {
+    match file.remove_xattr(POSIX_ACL_ACCESS) {
+        Err(error) if acl_unavailable(&error) => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn verify_no_posix_acl(file: &File) -> io::Result<()> {
+    if read_posix_acl(file)?.is_some() {
+        return Err(io::Error::other("staged file still has a POSIX access ACL"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct PublishAcl {
+    target: File,
+    identity: StageIdentity,
+    stat: FsStat,
+    bytes: Option<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+impl PublishAcl {
+    pub(super) fn apply_to(&self, stage: &File, target: &Located) -> Result<(), FsError> {
+        let cannot_preserve = || target.acl_error("cannot preserve target access control list");
+        if let Some(bytes) = &self.bytes {
+            stage
+                .set_xattr(POSIX_ACL_ACCESS, bytes)
+                .map_err(|_| cannot_preserve())?;
+        }
+        if read_posix_acl(stage).map_err(|_| cannot_preserve())? != self.bytes {
+            return Err(cannot_preserve());
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify(&self, target: &Located) -> Result<(), FsError> {
+        let cannot_verify = || target.acl_error("cannot verify target access control list");
+        if read_posix_acl(&self.target).map_err(|_| cannot_verify())? != self.bytes {
+            return Err(cannot_verify());
+        }
+        let (current, identity) = target.lstat_with_identity().map_err(|_| cannot_verify())?;
+        if identity != self.identity
+            || current.entry.kind != EntryKind::File
+            || current.entry.mode != self.stat.entry.mode
+            || current.entry.uid != self.stat.entry.uid
+            || current.entry.gid != self.stat.entry.gid
+            || current.hard_links != self.stat.hard_links
+        {
+            return Err(cannot_verify());
+        }
+        Ok(())
+    }
 }
 
 const DIR_FLAGS: OFlag = OFlag::O_DIRECTORY.union(OFlag::O_NOFOLLOW);
@@ -161,6 +241,58 @@ impl Located {
     pub(super) fn lstat(&self) -> Result<FsStat, FsError> {
         let name = self.path.file_name().unwrap_or(self.path.as_os_str());
         stat_at(self.parent.as_raw_fd(), &self.leaf, name, &self.path)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn lstat_with_identity(&self) -> Result<(FsStat, StageIdentity), FsError> {
+        let metadata = fstatat(
+            Some(self.parent.as_raw_fd()),
+            self.leaf.as_os_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .map_err(|error| map_errno(error, &self.path))?;
+        let stat = stat_from_metadata(&metadata, &self.leaf, &self.path)?;
+        Ok((stat, (metadata.st_dev, metadata.st_ino)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_publish_target(&self, identity: StageIdentity) -> Result<File, FsError> {
+        let cannot_verify = || self.acl_error("cannot verify target access control list");
+        // open() also supplies O_NOFOLLOW and pins the file in the located directory.
+        let file = self
+            .open(OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty())
+            .map_err(|_| cannot_verify())?;
+        let metadata = fstat(file.as_raw_fd()).map_err(|_| cannot_verify())?;
+        if file_kind(&metadata) != EntryKind::File || (metadata.st_dev, metadata.st_ino) != identity
+        {
+            return Err(cannot_verify());
+        }
+        Ok(file)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn capture_publish_acl(
+        &self,
+        stat: FsStat,
+        identity: StageIdentity,
+    ) -> Result<PublishAcl, FsError> {
+        let target = self.open_publish_target(identity)?;
+        let bytes = read_posix_acl(&target)
+            .map_err(|_| self.acl_error("cannot verify target access control list"))?;
+        Ok(PublishAcl {
+            target,
+            identity,
+            stat,
+            bytes,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn acl_error(&self, reason: &str) -> FsError {
+        FsError::CannotReplace {
+            path: self.path.display().to_string(),
+            reason: reason.into(),
+        }
     }
 
     pub(super) fn list(&self) -> Result<Vec<RemoteEntry>, FsError> {
@@ -309,7 +441,7 @@ fn map_errno(error: Errno, path: &Path) -> FsError {
     if error == Errno::ELOOP {
         return FsError::EscapesRoot;
     }
-    map_io(std::io::Error::from_raw_os_error(error as i32), path)
+    map_io(io::Error::from_raw_os_error(error as i32), path)
 }
 
 fn stat_at(parent: RawFd, leaf: &OsStr, name: &OsStr, path: &Path) -> Result<FsStat, FsError> {

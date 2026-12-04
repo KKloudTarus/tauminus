@@ -431,7 +431,10 @@ current DACL at publication, applies it to the staged file, and verifies the
 destination's identity and DACL again while holding the original handle.
 Changes observed in those pre-commit checks return `CannotReplace` or
 `NotFound`. In particular, a change during staging that disagrees with the
-saved kind or mode is refused before publication.
+saved kind or mode is refused before publication. On Linux, Tauminus removes
+any inherited access ACL from the private stage. For replacements it copies
+the verified destination's access ACL and rechecks the destination ACL,
+identity, and mode before renaming.
 
 POSIX `renameat`, Windows `FileRenameInformationEx` with
 `FILE_RENAME_POSIX_SEMANTICS`, and SFTP v3 `posix-rename@openssh.com` commit
@@ -444,10 +447,11 @@ in a shared writable directory on a local or remote host) remains an accepted
 residual risk.
 
 After checking the destination, SFTP applies its ordinary permission bits to
-the open stage with `FSETSTAT` and verifies them before renaming. It restores
-private permissions on that handle after a failed rename before attempting
-cleanup. SFTP v3 provides no inode or stable file ID and no handle-bound rename
-or remove. `SftpStage` compares the staged file's size, mode, uid, gid and mtime
+the open stage with `FSETSTAT` and verifies them. Publication requires an
+acknowledged `CLOSE` before rename, since the server can report deferred write
+errors on close. Cleanup restores private permissions through the handle while
+it is open, or through the verified stage pathname after close. SFTP v3
+provides no inode or stable file ID and no handle-bound rename or remove. `SftpStage` compares the staged file's size, mode, uid, gid and mtime
 before sending `posix-rename@openssh.com`, a no-replace rename, or `remove`.
 A substitution with identical metadata by an actor with write access to the
 containing directory remains an accepted protocol limitation alongside the

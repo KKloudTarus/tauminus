@@ -647,6 +647,73 @@ async fn cleanup_preserves_a_replacement_after_permission_rollback() {
 }
 
 #[tokio::test]
+async fn post_close_rollback_refuses_a_stage_swapped_before_open() {
+    let mut peer = Peer::new(true, false);
+    peer.failure = Some(PeerFailure::RenameRollbackBeforeOpen);
+    let remove_calls = Arc::clone(&peer.remove_calls);
+    let mode_changes = Arc::clone(&peer.mode_changes);
+    let fs = connect(peer).await;
+    let staged = "/project/staged";
+    let stage = fs
+        .write_staged(staged, b"staged", Some(0o644))
+        .await
+        .unwrap();
+
+    let error = stage
+        .publish_no_replace("/project/new")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("staged file changed before permission rollback"),
+        "{error}"
+    );
+    assert_eq!(*mode_changes.lock().unwrap(), [0o644]);
+    assert_eq!(remove_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fs.lstat(staged).await.unwrap().entry.mode, Some(0o640));
+    assert_eq!(read_file(&fs, staged).await, b"foreign");
+}
+
+#[tokio::test(start_paused = true)]
+async fn publish_refuses_destination_permissions_tightened_during_close() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    let closing = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    peer.tighten_during_close = Some((Arc::clone(&closing), Arc::clone(&release)));
+    let rename_calls = Arc::clone(&peer.rename_calls);
+    let fs = connect(peer).await;
+    let staged = "/project/staged";
+    let original = "/project/original";
+    let stage = fs
+        .write_staged(staged, b"replacement", Some(0o644))
+        .await
+        .unwrap();
+    let mut publish = stage.publish_replace(
+        original,
+        PublishTarget {
+            kind: EntryKind::File,
+            mode: Some(0o644),
+        },
+    );
+
+    tokio::select! {
+        () = closing.notified() => {}
+        result = &mut publish => panic!("publish completed before the close reply: {result:?}"),
+    }
+    release.notify_one();
+    let result = publish.await;
+    assert!(
+        matches!(result, Err(FsError::CannotReplace { .. })),
+        "{result:?}"
+    );
+    assert_eq!(rename_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fs.lstat(original).await.unwrap().entry.mode, Some(0o600));
+    assert_eq!(read_file(&fs, original).await, b"original bytes");
+    assert!(matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))));
+}
+
+#[tokio::test]
 async fn failed_rename_reports_failed_rollback_and_remove() {
     let mut peer = Peer::new(true, false);
     peer.original();
@@ -670,18 +737,20 @@ async fn failed_rename_reports_failed_rollback_and_remove() {
         .to_string();
     assert!(
         error.contains(staged)
+            && error.contains("remove failed")
             && error.contains("rollback")
             && error.contains("permissions may remain widened"),
         "{error}"
     );
-    assert_eq!(fs.lstat(staged).await.unwrap().entry.mode, Some(0o644));
+    assert_eq!(fs.lstat(staged).await.unwrap().entry.mode, Some(0o600));
     assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
 }
 
 #[tokio::test]
-async fn failed_rename_reports_failed_rollback_when_remove_succeeds() {
+async fn failed_rename_does_not_remove_a_stage_when_rollback_leaves_its_mode_widened() {
     let mut peer = Peer::new(true, false);
     peer.failure = Some(PeerFailure::RenameRollback);
+    let remove_calls = Arc::clone(&peer.remove_calls);
     let fs = connect(peer).await;
     let staged = "/project/staged";
     let stage = fs
@@ -697,7 +766,8 @@ async fn failed_rename_reports_failed_rollback_when_remove_succeeds() {
         error.contains("rollback") && error.contains(staged),
         "{error}"
     );
-    assert!(matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))));
+    assert_eq!(fs.lstat(staged).await.unwrap().entry.mode, Some(0o644));
+    assert_eq!(remove_calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -762,14 +832,14 @@ async fn failed_rename_leaves_a_replacement_at_the_staged_path_untouched() {
             error.contains(&format!("staged file may remain at {staged}")),
             "{error}"
         );
-        assert_eq!(*mode_changes.lock().unwrap(), [0o644, 0o600]);
+        assert_eq!(*mode_changes.lock().unwrap(), [0o644]);
         let stat = fs.lstat(staged).await.unwrap();
         assert_eq!(stat.entry.mode, Some(0o640));
         assert_eq!(stat.entry.uid, Some(2000));
         assert_eq!(read_file(&fs, staged).await, b"foreign");
         assert_eq!(
             fs.lstat("/project/retired-stage").await.unwrap().entry.mode,
-            Some(0o600)
+            Some(0o644)
         );
     }
 }
@@ -901,23 +971,92 @@ async fn failed_write_and_copy_close_and_remove_staged_files() {
 }
 
 #[tokio::test]
-async fn a_close_error_cannot_undo_a_published_stage() {
+async fn a_deferred_close_error_prevents_both_kinds_of_publish() {
+    for replace in [true, false] {
+        let mut peer = Peer::new(true, false);
+        peer.original();
+        peer.failure = Some(PeerFailure::StageClose);
+        let rename_calls = Arc::clone(&peer.rename_calls);
+        let fs = connect(peer).await;
+        let staged = "/project/staged";
+        let original = "/project/original";
+        let new = "/project/new";
+        let stage = fs
+            .write_staged(staged, b"replacement", Some(0o644))
+            .await
+            .unwrap();
+        let result = if replace {
+            stage
+                .publish_replace(
+                    original,
+                    PublishTarget {
+                        kind: EntryKind::File,
+                        mode: Some(0o644),
+                    },
+                )
+                .await
+        } else {
+            stage.publish_no_replace(new).await
+        };
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(rename_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))));
+        assert!(matches!(fs.lstat(new).await, Err(FsError::NotFound(_))));
+        assert_eq!(fs.lstat(original).await.unwrap().entry.mode, Some(0o644));
+        assert_eq!(read_file(&fs, original).await, b"original bytes");
+    }
+}
+
+#[tokio::test]
+async fn a_source_close_error_discards_the_unpublished_copy() {
     let mut peer = Peer::new(true, false);
     peer.original();
     peer.failed_closes = Some(Arc::new(AtomicUsize::new(0)));
     let fs = connect(peer).await;
     let stage = "/project/staged";
-
-    let writing = fs.write_staged(stage, b"bytes", None).await.unwrap();
-    writing.publish_no_replace("/project/new").await.unwrap();
-    assert_eq!(fs.lstat("/project/new").await.unwrap().known_size, Some(5));
-    assert!(matches!(fs.lstat(stage).await, Err(FsError::NotFound(_))));
     assert!(
         fs.copy_to_staged("/project/original", stage, None)
             .await
             .is_err()
     );
     assert!(matches!(fs.lstat(stage).await, Err(FsError::NotFound(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_after_rename_preserves_the_published_mode() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    let applied = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let checked = Arc::new(Notify::new());
+    peer.pause_rename = Some((Arc::clone(&applied), Arc::clone(&release)));
+    peer.missing_stage_checked = Some(Arc::clone(&checked));
+    let fs = connect(peer).await;
+    let staged = "/project/staged";
+    let destination = "/project/original";
+    let stage = fs
+        .write_staged(staged, b"replacement", Some(0o644))
+        .await
+        .unwrap();
+    let mut publish = stage.publish_replace(
+        destination,
+        PublishTarget {
+            kind: EntryKind::File,
+            mode: Some(0o644),
+        },
+    );
+    tokio::select! {
+        () = applied.notified() => {}
+        result = &mut publish => panic!("published before the rename reply: {result:?}"),
+    }
+    drop(publish);
+    release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(1), checked.notified())
+        .await
+        .unwrap();
+    assert_eq!(fs.lstat(destination).await.unwrap().entry.mode, Some(0o644));
+    assert_eq!(read_file(&fs, destination).await, b"replacement");
+    assert!(matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))));
 }
 
 #[tokio::test]
@@ -1305,6 +1444,7 @@ enum PeerFailure {
     Write,
     Rename,
     RenameWithReplacement,
+    StageClose,
     StageModeWithReplacement,
     StageFstatWithReplacement,
     StageFstatWithMatchingReplacement,
@@ -1319,6 +1459,7 @@ enum PeerFailure {
     RenameRollback,
     RenameRollbackRemove,
     RenameRollbackWithReplacement,
+    RenameRollbackBeforeOpen,
     RenameIgnoredRollback,
 }
 
@@ -1334,10 +1475,14 @@ struct Peer {
     failure: Option<PeerFailure>,
     mode_changes: Arc<std::sync::Mutex<Vec<u32>>>,
     pause_mode_change: Option<(Arc<Notify>, Arc<Notify>)>,
+    pause_rename: Option<(Arc<Notify>, Arc<Notify>)>,
+    missing_stage_checked: Option<Arc<Notify>>,
+    rename_calls: Arc<AtomicUsize>,
     removed: Arc<Notify>,
     remove_calls: Arc<AtomicUsize>,
     extended_size: Arc<AtomicUsize>,
     tighten_on_write: Option<&'static str>,
+    tighten_during_close: Option<(Arc<Notify>, Arc<Notify>)>,
     lstat_status: Option<StatusCode>,
     readdir_statuses: VecDeque<StatusCode>,
     failed_closes: Option<Arc<AtomicUsize>>,
@@ -1363,10 +1508,14 @@ impl Peer {
             failure: None,
             mode_changes: Arc::default(),
             pause_mode_change: None,
+            pause_rename: None,
+            missing_stage_checked: None,
+            rename_calls: Arc::default(),
             removed: Arc::default(),
             remove_calls: Arc::default(),
             extended_size: Arc::default(),
             tighten_on_write: None,
+            tighten_during_close: None,
             lstat_status: None,
             readdir_statuses: VecDeque::new(),
             failed_closes: None,
@@ -1459,6 +1608,7 @@ impl Peer {
     }
 
     fn check_rename(&mut self, from: &str) -> Result<(), StatusReply> {
+        self.rename_calls.fetch_add(1, Ordering::SeqCst);
         match self.failure {
             Some(PeerFailure::RenameWithReplacement) => {
                 self.swap_stage(from)?;
@@ -1469,6 +1619,7 @@ impl Peer {
                 | PeerFailure::RenameRollback
                 | PeerFailure::RenameRollbackRemove
                 | PeerFailure::RenameRollbackWithReplacement
+                | PeerFailure::RenameRollbackBeforeOpen
                 | PeerFailure::RenameIgnoredRollback,
             ) => Err(StatusCode::PermissionDenied.into()),
             _ => Ok(()),
@@ -1528,6 +1679,13 @@ impl Handler for Peer {
         } else {
             "open"
         });
+        if flags.contains(OpenFlags::WRITE)
+            && !flags.contains(OpenFlags::CREATE)
+            && path == "/project/staged"
+            && self.failure == Some(PeerFailure::RenameRollbackBeforeOpen)
+        {
+            self.swap_stage(&path)?;
+        }
         if flags.contains(OpenFlags::READ) {
             self.read_opens.fetch_add(1, Ordering::SeqCst);
         }
@@ -1560,6 +1718,22 @@ impl Handler for Peer {
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
         self.record("close");
         let closed = self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
+        if matches!(&closed, OpenHandle::File(_, flags) if flags.contains(OpenFlags::WRITE))
+            && let Some((closing, release)) = self.tighten_during_close.take()
+        {
+            self.files
+                .get_mut("/project/original")
+                .unwrap()
+                .attrs
+                .permissions = Some(0o100_600);
+            closing.notify_one();
+            release.notified().await;
+        }
+        if matches!(&closed, OpenHandle::File(_, flags) if flags.contains(OpenFlags::WRITE | OpenFlags::CREATE))
+            && self.failure == Some(PeerFailure::StageClose)
+        {
+            return Err(StatusCode::Failure.into());
+        }
         if let OpenHandle::File(path, flags) = closed
             && flags.contains(OpenFlags::WRITE)
             && self.failure == Some(PeerFailure::StageFstatWithReplacement)
@@ -1666,6 +1840,12 @@ impl Handler for Peer {
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
         self.record("lstat");
+        if path == "/project/staged"
+            && !self.files.contains_key(&path)
+            && let Some(checked) = &self.missing_stage_checked
+        {
+            checked.notify_one();
+        }
         if self.failure == Some(PeerFailure::StageLstat) && path == "/project/staged" {
             return Err(StatusCode::PermissionDenied.into());
         }
@@ -1743,34 +1923,9 @@ impl Handler for Peer {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         self.record("setstat");
-        if self.failure == Some(PeerFailure::StageModeWithReplacement) {
-            self.failure = None;
-            self.swap_stage(&path)?;
-        }
-        if attrs.permissions == Some(0o600) {
-            match self.failure {
-                Some(PeerFailure::RenameRollback | PeerFailure::RenameRollbackRemove) => {
-                    return Err(StatusCode::PermissionDenied.into());
-                }
-                Some(PeerFailure::RenameIgnoredRollback) => return Ok(ok(id)),
-                _ => {}
-            }
-        }
         let node = self.files.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
         self.mode_changes.lock().unwrap().extend(attrs.permissions);
         node.attrs.permissions = attrs.permissions.map(|mode| 0o100_000 | mode);
-        if self.failure == Some(PeerFailure::RenameRollbackWithReplacement)
-            && attrs.permissions == Some(0o600)
-        {
-            let mut foreign = Node::new(0o100_600);
-            foreign.attrs.uid = Some(2000);
-            foreign.data = b"foreign".to_vec();
-            self.files.insert(path, foreign);
-        }
-        if let Some((applied, release_ack)) = self.pause_mode_change.take() {
-            applied.notify_one();
-            release_ack.notified().await;
-        }
         Ok(ok(id))
     }
 
@@ -1789,7 +1944,7 @@ impl Handler for Peer {
         }
         if mode == 0o600 {
             match self.failure {
-                Some(PeerFailure::RenameRollback | PeerFailure::RenameRollbackRemove) => {
+                Some(PeerFailure::RenameRollback) => {
                     return Err(StatusCode::PermissionDenied.into());
                 }
                 Some(PeerFailure::RenameIgnoredRollback) => return Ok(ok(id)),
@@ -1800,6 +1955,9 @@ impl Handler for Peer {
         self.mode_changes.lock().unwrap().push(mode);
         assert_eq!(mode & !0o777, 0);
         self.files.get_mut(&path).unwrap().attrs.permissions = Some(0o100_000 | mode);
+        if mode == 0o600 && self.failure == Some(PeerFailure::RenameRollbackRemove) {
+            return Err(StatusCode::PermissionDenied.into());
+        }
         if mode == 0o600 && self.failure == Some(PeerFailure::RenameRollbackWithReplacement) {
             self.swap_stage(&path)?;
         }
@@ -1918,6 +2076,10 @@ impl Handler for Peer {
                 let to = take_string(&mut data);
                 self.check_rename(&from)?;
                 self.move_node(&from, to)?;
+                if let Some((applied, release)) = self.pause_rename.take() {
+                    applied.notify_one();
+                    release.notified().await;
+                }
             }
             russh_sftp::extensions::FSYNC if self.fsync => {
                 let handle = take_string(&mut data);

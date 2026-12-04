@@ -469,22 +469,7 @@ impl SftpProjectFs {
         Ok(current)
     }
 
-    async fn set_stage_mode(&self, path: &str, mode: u32) -> Result<(), FsError> {
-        self.sftp
-            .raw
-            .setstat(
-                path,
-                FileAttributes {
-                    permissions: Some(mode),
-                    ..FileAttributes::default()
-                },
-            )
-            .await
-            .map(drop)
-            .map_err(|error| self.raw_error(path, error))
-    }
-
-    async fn fset_stage_mode(&self, path: &str, handle: &str, mode: u32) -> Result<(), FsError> {
+    async fn set_handle_mode(&self, path: &str, handle: &str, mode: u32) -> Result<(), FsError> {
         self.sftp
             .raw
             .fsetstat(
@@ -497,6 +482,55 @@ impl SftpProjectFs {
             .await
             .map(drop)
             .map_err(|error| self.raw_error(path, error))
+    }
+
+    async fn rollback_closed_stage(
+        &self,
+        path: &str,
+        current: &FsStat,
+    ) -> Result<Option<FsError>, FsError> {
+        let handle = match self
+            .open_file(path, OpenFlags::WRITE, FileAttributes::default())
+            .await
+        {
+            Ok(handle) => handle,
+            Err(error @ FsError::NotFound(_)) => return Err(error),
+            Err(error) => {
+                return Err(cannot_replace(
+                    path,
+                    &format!("could not open stage for permission rollback: {error}"),
+                ));
+            }
+        };
+        let verification = match self.file_stat(path, &handle).await {
+            Ok(stat) if stat == *current => None,
+            Ok(_) => Some(cannot_replace(
+                path,
+                "staged file changed before permission rollback",
+            )),
+            Err(error) => Some(cannot_replace(
+                path,
+                &format!("could not verify stage for permission rollback: {error}"),
+            )),
+        };
+        if let Some(error) = verification {
+            let _ = self.close(path, handle).await;
+            return Err(error);
+        }
+        let rollback = self
+            .set_handle_mode(path, &handle, PRIVATE_STAGE_MODE)
+            .await
+            .err();
+        self.close(path, handle).await.map_err(|error| {
+            with_rollback_failure(
+                cannot_replace(
+                    path,
+                    &format!("could not close the permission rollback handle: {error}"),
+                ),
+                rollback.as_ref(),
+            )
+        })?;
+        Ok(rollback)
     }
 
     async fn write_cleanup_token(
@@ -589,7 +623,7 @@ impl SftpProjectFs {
             if pending.alternate_mode.is_some() {
                 // The pathname may now belong to a different file.
                 rollback = self
-                    .fset_stage_mode(path, &handle, PRIVATE_STAGE_MODE)
+                    .set_handle_mode(path, &handle, PRIVATE_STAGE_MODE)
                     .await
                     .err();
                 match self.file_stat(path, &handle).await {
@@ -648,14 +682,13 @@ impl SftpProjectFs {
             .await
             .map_err(|error| with_rollback_failure(error, rollback.as_ref()))?;
         if needs_path_rollback {
-            rollback = self
-                .set_stage_mode(&checked, PRIVATE_STAGE_MODE)
-                .await
-                .err();
+            rollback = match self.rollback_closed_stage(&checked, &current).await {
+                Ok(rollback) => rollback,
+                Err(FsError::NotFound(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            };
             let mut expected = current;
-            if rollback.is_none() {
-                expected.entry.mode = Some(PRIVATE_STAGE_MODE);
-            }
+            expected.entry.mode = Some(PRIVATE_STAGE_MODE);
             match self.lstat_wire(&checked).await {
                 Ok(attrs) if same_stage_identity(&expected, &Self::fs_stat(&checked, &attrs)) => {}
                 Ok(_) => {
@@ -855,6 +888,21 @@ impl SftpStage {
         check_replacement_owner(&source, &target, to)
     }
 
+    async fn check_publish(
+        &self,
+        from: &str,
+        to: &str,
+        expected: Option<PublishTarget>,
+    ) -> Result<(), FsError> {
+        if let Some(expected) = expected {
+            self.check_publish_replace(from, to, expected).await
+        } else {
+            self.fs.ensure_absent(to).await?;
+            self.fs.verify_stage(from, self.stat()).await?;
+            Ok(())
+        }
+    }
+
     fn publish(
         mut self: Box<Self>,
         to: &str,
@@ -866,17 +914,12 @@ impl SftpStage {
                 let from = self.fs.checked_entry(&self.path).await?;
                 let to = self.fs.checked_entry(&to).await?;
                 let replace = expected.is_some();
-                if let Some(expected) = expected {
-                    self.check_publish_replace(&from, &to, expected).await?;
-                } else {
-                    self.fs.ensure_absent(&to).await?;
-                    self.fs.verify_stage(&from, self.stat()).await?;
-                }
+                self.check_publish(&from, &to, expected).await?;
                 if let Some(mode) = self.desired_mode
                     && self.stat().entry.mode != Some(mode)
                 {
                     self.pending.alternate_mode = Some(mode);
-                    self.fs.fset_stage_mode(&from, self.handle(), mode).await?;
+                    self.fs.set_handle_mode(&from, self.handle(), mode).await?;
                     let stat = self.fs.file_stat(&from, self.handle()).await?;
                     let mut expected = self.stat().clone();
                     expected.entry.mode = Some(mode);
@@ -889,6 +932,15 @@ impl SftpStage {
                     self.pending.stat = Some(stat);
                     self.fs.verify_stage(&from, self.stat()).await?;
                 }
+                // CLOSE can report deferred write failures. Once publication
+                // begins, cleanup must only address the unpublished pathname.
+                let handle = self
+                    .pending
+                    .handle
+                    .take()
+                    .expect("stage owns the open handle");
+                self.fs.close(&self.path, handle).await?;
+                self.check_publish(&from, &to, expected).await?;
                 let renamed = if replace {
                     self.fs.sftp.posix_rename(&from, &to).await
                 } else {
@@ -907,9 +959,6 @@ impl SftpStage {
             match result {
                 Ok(()) => {
                     self.pending.stat.take();
-                    if let Some(handle) = self.pending.handle.take() {
-                        let _ = self.fs.close(&self.path, handle).await;
-                    }
                     Ok(())
                 }
                 Err(primary) => Err(self.cleanup_after_error(primary).await),

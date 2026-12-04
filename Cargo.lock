@@ -5727,6 +5727,7 @@ dependencies = [
  "tauminus-domain",
  "tokio",
  "tracing",
+ "xattr",
 ]
 
 [[package]]
