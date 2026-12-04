@@ -95,7 +95,12 @@ fn tmux_loop(each: &str, skipped: &str) -> String {
 # comparison below is an exact test of two whole values, so a path that contains another as text
 # (a space, a glob character, a quote, a newline) is never taken for it.
 n=0
-for q in "$(command -v tmux 2>/dev/null)" {TMUX_PLACES}; do
+NL='
+'
+ct=$(command -v tmux 2>/dev/null && printf x) || ct=''
+ct=${{ct%x}}
+case "$ct" in *"$NL") ct=${{ct%"$NL"}};; esac
+for q in "$ct" {TMUX_PLACES}; do
   case "$q" in /*) ;; *) continue;; esac
   # A path with a control character, a tab or a space could forge a record: it is never printed.
   # It could also be a manual copy, so the read says it skipped one and the plan is refused.
@@ -184,6 +189,9 @@ rec() {{ printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }}
 # a test that runs the script in a sandbox.
 T=''
 U=0
+# A newline, for taking exactly one off the end of a captured path.
+NL='
+'
 # `trusted` succeeds when `$1` and the file it resolves to are closed to everyone but `$U`.
 # What runs as root is named by its canonical path: the path with no link left in it, from
 # `readlink -f` (or `realpath`). The plan shows and runs that path, so the file that was checked is
@@ -205,8 +213,17 @@ chain() {{
 }}
 # `canon NAME` sets `c` to the canonical path of NAME (under the root prefix `T`, which is empty
 # but for a test) and succeeds when that is a regular file with a checked chain.
+#
+# The path is captured with a sentinel inside the substitution (a substitution drops every trailing
+# newline, and a name that ends in one could then be read as its clean sibling), and only the one
+# newline the resolver itself adds is removed. A path with any control character (a newline, a tab,
+# an escape, a delete) is refused before it is checked or run.
 canon() {{
-  r=$(readlink -f "$T$1" 2>/dev/null) || r=$(realpath "$T$1" 2>/dev/null) || return 1
+  r=$(readlink -f -- "$T$1" 2>/dev/null && printf x) ||
+    r=$(realpath -- "$T$1" 2>/dev/null && printf x) || return 1
+  r=${{r%x}}
+  case "$r" in *"$NL") r=${{r%"$NL"}};; esac
+  case "$r" in *[[:cntrl:]]*) return 1;; esac
   case "$r" in "$T"/*) c=${{r#"$T"}};; *) return 1;; esac
   [ -f "$T$c" ] && [ ! -L "$T$c" ] && chain "$T$c"
 }}
@@ -2530,5 +2547,93 @@ mod tests {
             vec![(PackageManager::Apk, "/usr/sbin/apk".to_owned())]
         );
         assert_eq!(facts.untrusted, Vec::new());
+    }
+
+    /// A link in /sbin to a file whose NAME has a control character in it, beside a clean sibling.
+    /// A substitution that drops trailing newlines would read the first as the sibling and check
+    /// and run the wrong file.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_whose_name_holds_a_control_character_is_refused_and_its_sibling_never_used() {
+        for odd in [
+            "apk-real\n",
+            "apk\nreal",
+            "apk\treal",
+            "apk\u{1b}[31mreal",
+            "apk-real\u{7f}",
+        ] {
+            let box_ = Sandbox::new("odd-target");
+            // The clean sibling the stripped name would be taken for, and the odd target.
+            place(&box_, "/usr/sbin/apk-real", 0o755, 0o755);
+            let target = box_.dir.join("usr/sbin").join(odd);
+            std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::create_dir_all(box_.dir.join("sbin")).unwrap();
+            std::os::unix::fs::symlink(&target, box_.dir.join("sbin/apk")).unwrap();
+            let facts = read_of(&box_);
+            assert_eq!(facts.managers, Vec::new(), "{odd:?}");
+            assert_eq!(facts.untrusted, vec![PackageManager::Apk], "{odd:?}");
+            assert_eq!(
+                decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
+                Refusal::UntrustedProgram,
+                "{odd:?}"
+            );
+        }
+        // A normal name still plans.
+        let box_ = Sandbox::new("plain-target");
+        place(&box_, "/usr/sbin/apk-real", 0o755, 0o755);
+        std::fs::create_dir_all(box_.dir.join("sbin")).unwrap();
+        std::os::unix::fs::symlink(
+            box_.dir.join("usr/sbin/apk-real"),
+            box_.dir.join("sbin/apk"),
+        )
+        .unwrap();
+        assert_eq!(
+            read_of(&box_).managers,
+            vec![(PackageManager::Apk, "/usr/sbin/apk-real".to_owned())]
+        );
+    }
+
+    /// No script captures a path the resolver prints through a bare substitution, which drops the
+    /// trailing newlines of the name: each capture of readlink, realpath, dirname or `command -v`
+    /// ends with a sentinel inside the substitution.
+    #[test]
+    fn no_script_captures_a_path_without_a_sentinel() {
+        let scripts = [
+            script(),
+            guarded_step_script(),
+            idle_script(true),
+            super::super::commands::STEP_SCRIPT.to_owned(),
+        ];
+        for text in scripts {
+            // Comments say what the code does; only code is scanned.
+            let text = text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for tool in [
+                "$(readlink",
+                "$(realpath",
+                "$(dirname",
+                "$(command -v",
+                "`readlink",
+                "`dirname",
+            ] {
+                let mut rest = text.as_str();
+                while let Some(at) = rest.find(tool) {
+                    let end = rest[at..].find(')').map_or(rest.len(), |e| at + e);
+                    let capture = &rest[at..end];
+                    assert!(
+                        capture.contains("printf x") || capture.contains("; printf x"),
+                        "an unprotected capture: {capture}"
+                    );
+                    rest = &rest[end..];
+                }
+            }
+        }
     }
 }
