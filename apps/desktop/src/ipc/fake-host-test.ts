@@ -86,7 +86,10 @@ export async function fakeHostTest(
   }
   if (host === "auth.test") {
     const agent = settings.methods?.length === 1 && settings.methods[0] === "agent";
-    if (agent || settings.identity) return { kind: "connected" };
+    // As the real sign-in: a vault key is offered only when the methods
+    // take a key (`publicKey` or `agent`).
+    const keys = settings.methods?.some((m) => m === "publicKey" || m === "agent") ?? true;
+    if (agent || (settings.identity && keys)) return { kind: "connected" };
     throw fail("auth_failed", `authentication to ${endpoint} failed after trying public key`);
   }
   if (host === "kbd.test") {

@@ -47,6 +47,8 @@ export {
   type GuardSpec,
   type GuardVerdict,
   type HostInput,
+  type HostLoginView,
+  type LoginIdentityView,
   type HostMoveResult,
   type HostMoveTarget,
   type HostTestView,

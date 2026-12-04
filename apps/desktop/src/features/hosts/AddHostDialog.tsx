@@ -7,7 +7,7 @@
 // (host_test); the host is saved only by Save host or after a try that
 // signed in. Preflight and the steps after it come with a later change.
 
-import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import type { AppShell } from "@/app/shell.ts";
 import { Button } from "@/design/Button.tsx";
@@ -20,6 +20,7 @@ import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import type {
   AnswerSpec,
   HostInput,
+  HostLoginView,
   HostTestView,
   HostView,
   IdentityView,
@@ -32,6 +33,7 @@ import {
   ADVANCED_FIELDS,
   AUTH_METHODS,
   type Failure,
+  type FieldErrors,
   type FormField,
   type HostForm,
   KEY_FILE,
@@ -45,11 +47,12 @@ import {
   failureOf,
   formFrom,
   identitiesFor,
-  identityUser,
   importedCommand,
   limitsOf,
   otherIdentities,
   savedMessage,
+  type SignsAs,
+  signsAs,
   toInput,
   validate,
   withAuth,
@@ -60,6 +63,10 @@ import {
 import { messageOf } from "./hosts-store.ts";
 
 const CANCEL: AnswerSpec = { kind: "cancel" };
+/** A wrong field inside Advanced shows only with Advanced open. */
+const insideAdvanced = (found: FieldErrors) => ADVANCED_FIELDS.some((field) => found[field]);
+/** How long the form rests before who it signs in as is read again. */
+const LOGIN_DELAY_MS = 150;
 
 type Changed = Extract<HostTestView, { kind: "hostKeyChanged" }>;
 type NewKey = Extract<PromptKind, { kind: "unknownHostKey" }>;
@@ -87,15 +94,29 @@ export interface AddHostDialogProps {
 }
 
 export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialogProps) {
-  // An empty User name takes the chosen identity's user, which signs in anyway.
+  // A new host's empty User name takes the chosen identity's user, which
+  // signs in anyway. A saved host shows its own, or none when it inherits.
   const [form, setForm] = useState<HostForm>(() =>
-    withIdentityUser(host ? formFrom(host, identities) : emptyForm(identities), identities),
+    host ? formFrom(host, identities) : withIdentityUser(emptyForm(identities), identities),
   );
-  // The form as shown now, for a try that ends after it changed.
-  const latest = useRef(form);
+  const draft = useMemo(() => toInput(form, host, identities), [form, host, identities]);
+  // Who the form signs in as, read from the backend a moment after each
+  // change: an identity a group or the Connections settings give applies too.
+  const [login, setLogin] = useState<HostLoginView>();
   useEffect(() => {
-    latest.current = form;
-  }, [form]);
+    let current = true;
+    const timer = setTimeout(() => {
+      shell.hosts.login(draft).then(
+        (read) => current && setLogin(read),
+        // A form the backend cannot read yet says nothing of its login.
+        () => current && setLogin(undefined),
+      );
+    }, LOGIN_DELAY_MS);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [shell, draft]);
   const [initial] = useState(form);
   const [touched, setTouched] = useState<ReadonlySet<FormField>>(new Set());
   const [submitted, setSubmitted] = useState(false);
@@ -134,18 +155,40 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     [],
   );
 
-  const errors = validate(form, identities);
+  const errors = validate(form, identities, { saved: host, login });
   const shown = (field: FormField) => (submitted || touched.has(field) ? errors[field] : undefined);
   const touch = (field: FormField) => () =>
     setTouched((seen) => (seen.has(field) ? seen : new Set(seen).add(field)));
   const set = (patch: Partial<HostForm>) => setForm((f) => ({ ...f, ...patch }));
-  const valid = (): boolean => {
-    setSubmitted(true);
-    // A wrong field inside Advanced shows only with Advanced open.
-    if (ADVANCED_FIELDS.some((field) => errors[field])) setAdvanced(true);
-    return Object.keys(errors).length === 0;
+  /** `user@host:port` as the host signs in: the identity's user first (ADR 0007). */
+  const targetOf = (read: HostLoginView | undefined) => {
+    const user = signsAs(form, identities, read)?.user ?? (form.user.trim() || read?.user || "");
+    return `${user}@${form.host.trim()}:${form.port.trim() || String(read?.port ?? "")}`;
   };
-  const target = `${form.user.trim()}@${form.host.trim()}:${form.port.trim()}`;
+  const target = targetOf(login);
+
+  /**
+   * Checks every field, then who the form signs in as, read again now: an
+   * identity's user that differs stops the try or save at User name. The
+   * form stays read-only from here until the try or save ends. The login
+   * read, or undefined when the form may not go on.
+   */
+  const ready = async (): Promise<{ login: HostLoginView | undefined } | undefined> => {
+    setSubmitted(true);
+    setFailure(undefined);
+    if (insideAdvanced(errors)) setAdvanced(true);
+    if (Object.keys(errors).length > 0) return undefined;
+    setBusy("Checking who signs in…");
+    const read = await shell.hosts.login(draft).catch(() => undefined);
+    setLogin(read);
+    const found = validate(form, identities, { saved: host, login: read });
+    if (Object.keys(found).length > 0) {
+      if (insideAdvanced(found)) setAdvanced(true);
+      setBusy(undefined);
+      return undefined;
+    }
+    return { login: read };
+  };
 
   const ask =
     (mine: number): PromptHandler =>
@@ -209,34 +252,21 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
   };
 
   const connect = async (replace: KeyReplacementSpec | null = null): Promise<void> => {
-    if (busy !== undefined || !valid()) return;
+    if (busy !== undefined) return;
+    const checked = await ready();
+    if (!checked) return;
     const mine = ++attempt.current;
-    const input = toInput(form, host);
-    const sent = (now: HostForm) =>
-      JSON.stringify([toInput(now, host), limitsOf(now)]) ===
-      JSON.stringify([input, limitsOf(form)]);
-    setFailure(undefined);
-    setBusy(`Connecting to ${target}…`);
+    setBusy(`Connecting to ${targetOf(checked.login)}…`);
     try {
-      const result = await shell.hosts.test(input, limitsOf(form), replace, ask(mine));
+      const result = await shell.hosts.test(draft, limitsOf(form), replace, ask(mine));
       if (mine !== attempt.current) return;
       if (result.kind === "hostKeyChanged") {
         setVerify({ kind: "changed", view: result });
         setStep("verify");
         return;
       }
-      if (!sent(latest.current)) {
-        // Edited while the try ran: saving the values tried would drop the edit.
-        setVerify(undefined);
-        setStep("connection");
-        setFailure({
-          kind: "other",
-          title: "The form changed while connecting",
-          message: "Nothing was saved. Connect again to try what it holds now.",
-        });
-        return;
-      }
-      await persist(input);
+      // The form was read-only throughout, so what was tried is what it shows.
+      await persist(draft);
     } catch (error) {
       if (mine !== attempt.current) return;
       // Offline, a refused credential or a cancel: back on Connection with
@@ -253,8 +283,8 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
   };
 
   const saveOnly = async (): Promise<void> => {
-    if (busy !== undefined || !valid()) return;
-    await persist(toInput(form, host));
+    if (busy !== undefined || !(await ready())) return;
+    await persist(draft);
   };
 
   const back = () => {
@@ -297,7 +327,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     const reason = view.replaceable
       ? undefined
       : view.shared
-        ? "The saved line pins other hosts too, so Tauminus leaves it to you"
+        ? "A saved line pins other hosts too, so Tauminus leaves it to you"
         : `The saved key is in ${fileOf(view.recorded)}, which Tauminus never edits`;
     body = <ChangedKey view={view} />;
     footer = (
@@ -339,6 +369,8 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
         shown={shown}
         failure={failure}
         identities={identities}
+        login={login}
+        saved={host}
         imported={importedCommand(host)}
         advanced={advanced}
         setAdvanced={setAdvanced}
@@ -548,8 +580,9 @@ function KeyAdvice({ view, name }: { view: Changed; name: string }) {
   if (view.shared) {
     return (
       <p className="m-0 text-xs text-muted">
-        Line {line} of {file} pins other hosts too. If the new key is right, edit that line and take
-        out only {name}, so the other hosts stay pinned, then connect again.
+        {file} pins {name} on a line that names other hosts too, and <code>ssh-keygen -R</code>{" "}
+        would unpin them as well. If the new key is right, edit the lines for {name} there, from
+        line {line}, and take out only {name}, then connect again.
       </p>
     );
   }
@@ -572,6 +605,10 @@ interface ConnectionStepProps {
   shown: (field: FormField) => string | undefined;
   failure: Failure | undefined;
   identities: readonly IdentityView[];
+  /** Who the form signs in as, from the backend. */
+  login: HostLoginView | undefined;
+  /** The saved host being checked, whose inherited fields may stay empty. */
+  saved: HostView | undefined;
   imported: string | undefined;
   advanced: boolean;
   setAdvanced: (open: boolean) => void;
@@ -589,6 +626,8 @@ function ConnectionStep({
   shown,
   failure,
   identities,
+  login,
+  saved,
   imported,
   advanced,
   setAdvanced,
@@ -612,7 +651,13 @@ function ConnectionStep({
     { value: KEY_FILE, label: "Key file on this computer" },
   ];
   const others = failure?.kind === "auth" ? otherIdentities(form, identities) : [];
-  const signs = identityUser(form, identities);
+  const signs = signsAs(form, identities, login);
+  // Read-only while a try or a save runs: what it sends is what shows.
+  const locked = busy !== undefined;
+  const lock = locked
+    ? { disabled: true, reason: "Read-only while Tauminus connects or saves" }
+    : {};
+  const inherits = saved?.settings;
   return (
     <form id={formId} noValidate onSubmit={onSubmit}>
       {failure && (
@@ -658,6 +703,7 @@ function ConnectionStep({
         {(control) => (
           <TextInput
             {...control}
+            readOnly={locked}
             data-autofocus
             className="font-mono"
             spellCheck={false}
@@ -677,6 +723,7 @@ function ConnectionStep({
             {(control) => (
               <TextInput
                 {...control}
+                readOnly={locked}
                 spellCheck={false}
                 autoComplete="off"
                 value={form.host}
@@ -689,7 +736,9 @@ function ConnectionStep({
             {(control) => (
               <TextInput
                 {...control}
+                readOnly={locked}
                 inputMode="numeric"
+                {...(inherits?.port == null && login && { placeholder: String(login.port) })}
                 value={form.port}
                 onBlur={touch("port")}
                 onChange={(e) => set({ port: e.target.value })}
@@ -701,14 +750,16 @@ function ConnectionStep({
           <Field
             className="min-w-0 flex-1"
             label="User name"
-            {...(signs && { hint: `${signs.name} signs in as ${signs.user}` })}
+            {...(signsHint(signs) !== undefined && { hint: signsHint(signs) })}
             error={shown("user")}
           >
             {(control) => (
               <TextInput
                 {...control}
+                readOnly={locked}
                 spellCheck={false}
                 autoComplete="off"
+                {...(inherits && inherits.user == null && login && { placeholder: login.user })}
                 value={form.user}
                 onBlur={touch("user")}
                 onChange={(e) => set({ user: e.target.value })}
@@ -724,6 +775,7 @@ function ConnectionStep({
             {(control) => (
               <TextInput
                 {...control}
+                readOnly={locked}
                 autoComplete="off"
                 value={form.name}
                 onBlur={touch("name")}
@@ -741,6 +793,7 @@ function ConnectionStep({
             </span>
             <Select
               aria-labelledby={methodId}
+              {...lock}
               value={form.auth}
               options={AUTH_METHODS.map(([value, label]) => ({ value, label }))}
               onChange={(value) => {
@@ -757,6 +810,7 @@ function ConnectionStep({
               </span>
               <Select
                 aria-labelledby={identityId}
+                {...lock}
                 value={form.identity}
                 options={identityOptions}
                 placeholder="Choose an identity"
@@ -777,6 +831,7 @@ function ConnectionStep({
             {(control) => (
               <TextInput
                 {...control}
+                readOnly={locked}
                 className="font-mono"
                 spellCheck={false}
                 autoComplete="off"
@@ -823,6 +878,7 @@ function ConnectionStep({
               {(control) => (
                 <TextInput
                   {...control}
+                  readOnly={locked}
                   className="font-mono"
                   spellCheck={false}
                   autoComplete="off"
@@ -853,6 +909,7 @@ function ConnectionStep({
               {(control) => (
                 <TextInput
                   {...control}
+                  readOnly={locked}
                   inputMode="numeric"
                   value={form.keepalive}
                   onBlur={touch("keepalive")}
@@ -869,6 +926,7 @@ function ConnectionStep({
               {(control) => (
                 <TextInput
                   {...control}
+                  readOnly={locked}
                   inputMode="numeric"
                   value={form.timeout}
                   onBlur={touch("timeout")}
@@ -885,6 +943,7 @@ function ConnectionStep({
             {(control) => (
               <Textarea
                 {...control}
+                readOnly={locked}
                 rows={2}
                 className="font-mono"
                 spellCheck={false}
@@ -900,6 +959,14 @@ function ConnectionStep({
       )}
     </form>
   );
+}
+
+/** What the User name field says of the identity that signs in, if any. */
+function signsHint(signs: SignsAs | undefined): string | undefined {
+  if (!signs) return undefined;
+  const who = signs.inherited ? `${signs.name}, which this host inherits,` : signs.name;
+  if (signs.locked) return `${who} is in the locked vault: a user it names signs in instead`;
+  return signs.user === undefined ? undefined : `${who} signs in as ${signs.user}`;
 }
 
 function Fieldset({ legend, children }: { legend: string; children: ReactNode }) {

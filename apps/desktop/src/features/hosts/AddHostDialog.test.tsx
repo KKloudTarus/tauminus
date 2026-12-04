@@ -125,15 +125,24 @@ const EVERY = {
   "Other options": "ForwardAgent yes",
 } as const;
 
+/** Typed in Quick connect first: the fields typed after it change the form, not it. */
+const QUICK = "ops@lab.internal:2222";
+
 async function fillEvery(host: string) {
+  await quick(QUICK);
   await field("Host name or IP").fill(host);
   await button("Advanced").click();
-  for (const [name, value] of Object.entries(EVERY)) await field(name).fill(value);
+  for (const [name, value] of Object.entries(EVERY)) {
+    // oxlint-disable-next-line no-await-in-loop -- one field after another, as a person types
+    await field(name).fill(value);
+  }
 }
 
 async function expectEvery(host: string) {
+  await expect.element(field("Quick connect")).toHaveValue(QUICK);
   await expect.element(field("Host name or IP")).toHaveValue(host);
   for (const [name, value] of Object.entries(EVERY)) {
+    // oxlint-disable-next-line no-await-in-loop -- each failure names its field
     await expect.element(field(name)).toHaveValue(value);
   }
   await expect
@@ -299,12 +308,9 @@ describe("Add host, Connection", () => {
     });
   });
 
-  it("saves nothing when the form changes while a try runs, then saves what it tried", async () => {
-    const resolvers: (() => void)[] = [];
-    const gate = new Promise<void>((resolve) => resolvers.push(resolve));
-    const release = () => {
-      for (const resolve of resolvers) resolve();
-    };
+  it("keeps the form read-only while a try runs, so the host saved is the one tried", async () => {
+    const opened: (() => void)[] = [];
+    const gate = new Promise<void>((resolve) => opened.push(resolve));
     const sent: HostInput[] = [];
     const made = await setup({
       wrap: (client) => ({
@@ -320,18 +326,180 @@ describe("Add host, Connection", () => {
     await quick("vinh@slow.test");
     await connectButton().click();
     await expect.poll(() => sent.length).toBe(1);
-    await field("Name").fill("renamed");
-    release();
-    await expect.element(page.getByText("The form changed while connecting")).toBeVisible();
-    expect(savedHosts(made)).toEqual([]);
-    expect(made.closed).toEqual([]);
-    await expect.element(field("Name")).toHaveValue("renamed");
-    await button("Connect again").click();
+    for (const name of ["Quick connect", "Host name or IP", "Port", "User name", "Name"]) {
+      // oxlint-disable-next-line no-await-in-loop -- each failure names its field
+      await expect.element(field(name)).toHaveAttribute("readonly");
+    }
+    await expect
+      .element(page.getByRole("button", { name: "Method" }))
+      .toHaveAttribute("aria-disabled", "true");
+    // Typing in a field changes nothing while the try runs.
+    await field("Name").click();
+    await userEvent.keyboard("renamed");
+    await expect.element(field("Name")).toHaveValue("slow");
+    for (const resolve of opened) resolve();
     await expect.poll(() => made.closed).toEqual(["closed"]);
     const [host] = savedHosts(made);
-    expect(sent[1]).toMatchObject({ label: "renamed", address: "slow.test" });
-    expect(host).toMatchObject({ label: sent[1]?.label, address: sent[1]?.address });
-    expect(host?.settings).toMatchObject(sent[1]?.settings ?? {});
+    expect(host).toMatchObject({ label: sent[0]?.label, address: sent[0]?.address });
+    expect(host?.settings).toMatchObject(sent[0]?.settings ?? {});
+  });
+
+  it("keeps the form read-only while the save runs", async () => {
+    const opened: (() => void)[] = [];
+    const gate = new Promise<void>((resolve) => opened.push(resolve));
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        saveHost: async (host) => {
+          await gate;
+          return client.saveHost(host);
+        },
+      }),
+    });
+    await open(made);
+    await quick("vinh@build.internal");
+    await button("Save host").click();
+    await expect.element(page.getByText("Saving build…")).toBeVisible();
+    await expect.element(field("Name")).toHaveAttribute("readonly");
+    await expect.element(field("User name")).toHaveAttribute("readonly");
+    for (const resolve of opened) resolve();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    expect(savedHosts(made).map((h) => h.label)).toEqual(["build"]);
+  });
+
+  it("refuses a User name other than the user of an identity the host inherits", async () => {
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        // The Connections settings give every host the identity Deploy.
+        login: async (host) => ({
+          user: host.settings?.user ?? "me",
+          port: 22,
+          identity: { id: "deploy", inherited: true, name: "Deploy", user: "alice", locked: false },
+        }),
+      }),
+    });
+    await open(made);
+    await quick("bob@prompt.test");
+    await page.getByRole("button", { name: "Method" }).click();
+    await page.getByRole("option", { name: "SSH agent" }).click();
+    await expect
+      .element(
+        page.getByText("Deploy, which this host inherits, signs in as alice", { exact: true }),
+      )
+      .toBeVisible();
+    await connectButton().click();
+    await expect
+      .element(
+        page.getByText("Deploy, which this host inherits, signs in as alice: enter alice", {
+          exact: true,
+        }),
+      )
+      .toBeVisible();
+    expect(made.tried).toEqual([]);
+    await field("User name").fill("alice");
+    await connectButton().click();
+    await expect.poll(() => made.tried.map((h) => h.settings?.user)).toEqual(["alice"]);
+  });
+
+  it("reads who signs in again on submit, before a slow read in the background lands", async () => {
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        login: async (host) => {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          return {
+            user: host.settings?.user ?? "me",
+            port: 22,
+            identity: {
+              id: "deploy",
+              inherited: true,
+              name: "Deploy",
+              user: "alice",
+              locked: false,
+            },
+          };
+        },
+      }),
+    });
+    await open(made);
+    // A key file sets no identity: the inherited one applies. Sent at once.
+    await quick("bob@prompt.test");
+    await connectButton().click();
+    await expect
+      .element(
+        page.getByText("Deploy, which this host inherits, signs in as alice: enter alice", {
+          exact: true,
+        }),
+      )
+      .toBeVisible();
+    // Once the check on submit has read who signs in, nothing was tried.
+    await expect.element(page.getByText("Checking who signs in…")).not.toBeInTheDocument();
+    expect(made.tried).toEqual([]);
+  });
+
+  it("says when the identity is in the locked vault, whose user is not known yet", async () => {
+    const made = await setup({
+      saved: {
+        label: "db",
+        address: "db.test",
+        tags: [],
+        settings: { user: "bob", identity: "work" },
+      },
+      wrap: (client) => ({
+        ...client,
+        login: async () => ({
+          user: "bob",
+          port: 22,
+          identity: { id: "work", inherited: false, name: null, user: null, locked: true },
+        }),
+      }),
+    });
+    const [host] = savedHosts(made);
+    if (!host) throw new Error("no host");
+    await open(made, { host });
+    await expect
+      .element(
+        page.getByText("work is in the locked vault: a user it names signs in instead", {
+          exact: true,
+        }),
+      )
+      .toBeVisible();
+  });
+
+  it("checks and saves a saved host left as shown exactly as it was, its inherited port too", async () => {
+    const made = await setup({
+      saved: {
+        label: "edge",
+        address: "edge.test",
+        tags: [],
+        settings: {
+          identityFiles: ["~/.ssh/a", "~/.ssh/b"],
+          identitiesOnly: true,
+          methods: ["publicKey"],
+        },
+      },
+      wrap: (client) => ({
+        ...client,
+        // Its group gives it port 2200, as the backend resolves it.
+        login: async () => ({ user: "me", port: 2200, identity: null }),
+        test: async (host, limits, replace, ask) => {
+          await client.test(host, limits, replace, ask).catch(() => undefined);
+          return { kind: "connected" };
+        },
+      }),
+    });
+    const [host] = savedHosts(made);
+    if (!host) throw new Error("no host");
+    await open(made, { host });
+    // The port it inherits stays empty, and says what it inherits.
+    await expect.element(field("Port")).toHaveValue("");
+    await expect.element(field("Port")).toHaveAttribute("placeholder", "2200");
+    await connectButton().click();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    // Both key files, the methods and the inherited port, in the try and the save.
+    expect(made.tried.map((h) => h.settings)).toEqual([host.settings]);
+    expect(savedHosts(made)[0]?.settings).toEqual(host.settings);
   });
 
   it("sends the connect timeout Advanced sets with the try", async () => {
@@ -507,7 +675,10 @@ describe("Add host, Verify identity", () => {
     await expect.element(replace).toHaveAttribute("aria-disabled", "true");
     await expect.element(replace).toHaveAccessibleDescription(/pins other hosts too/);
     await expect
-      .element(page.getByText(/Line 3 of ~\/.ssh\/known_hosts pins other hosts too/))
+      .element(page.getByText(/pins changed-shared.test on a line that names other hosts too/))
+      .toBeVisible();
+    await expect
+      .element(page.getByText(/from line 3, and take out only changed-shared.test/))
       .toBeVisible();
     await expect.element(page.getByTestId("remove-key-command")).not.toBeInTheDocument();
   });

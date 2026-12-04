@@ -877,7 +877,8 @@ pub(crate) enum HostTestView {
         /// The saved line, as `file:line`.
         recorded: String,
         replaceable: bool,
-        /// That line also names other hosts, or a pattern.
+        /// A line for the host in that file also names other hosts, or is a
+        /// pattern, so removing the host's lines there would unpin them.
         shared: bool,
     },
 }
@@ -937,18 +938,7 @@ pub(crate) async fn host_test(
     if host.protocol == Protocol::Telnet {
         return Err(invalid("a Telnet host has no SSH sign-in to try"));
     }
-    let me = UserName::parse(&local_user()?).map_err(invalid)?;
-    let mut draft = tauminus_app::Login::draft(book, &me, |inventory| {
-        let id = host.id.clone();
-        let keep = Keep {
-            forwards: true,
-            startup: true,
-        };
-        put_host(inventory, host, keep)?;
-        Ok(id)
-    })
-    .await
-    .map_err(invalid)?;
+    let mut draft = draft_of(book, host).await?;
     apply_limits(limits.unwrap_or_default(), &mut draft.target.tuning)?;
     // Before the credentials are read: an identity waiting for review
     // reads nothing of the vault.
@@ -988,6 +978,92 @@ pub(crate) async fn host_test(
         }),
         Err(error) => Err(crate::ssh::connect_failed(&error)),
     }
+}
+
+/// `host` resolved as `host_save` would store it, in a copy of the saved
+/// list, so its groups and the Connections settings apply. Nothing is saved.
+async fn draft_of(book: &HostBook, host: Host) -> Result<tauminus_app::Draft, CommandError> {
+    let me = UserName::parse(&local_user()?).map_err(invalid)?;
+    tauminus_app::Login::draft(book, &me, |inventory| {
+        let id = host.id.clone();
+        let keep = Keep {
+            forwards: true,
+            startup: true,
+        };
+        put_host(inventory, host, keep)?;
+        Ok(id)
+    })
+    .await
+    .map_err(invalid)
+}
+
+/// Who a host signs in as, before it is tried or saved.
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostLoginView {
+    /// The user from the host, its groups or the Connections settings. A
+    /// vault identity that names a user signs in as that one instead
+    /// (ADR 0007).
+    user: String,
+    /// The port, the host's own or the one it inherits.
+    port: u16,
+    /// The vault identity the host signs in with, if any.
+    identity: Option<LoginIdentityView>,
+}
+
+/// The vault identity a host signs in with, as far as it can be read now.
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LoginIdentityView {
+    id: String,
+    /// From a group or the Connections settings, not the host's own.
+    inherited: bool,
+    /// Its name and user. Absent while the vault is locked, or when no
+    /// identity has the id.
+    name: Option<String>,
+    user: Option<String>,
+    /// The vault is locked, so what the identity holds is not known yet.
+    locked: bool,
+}
+
+/// Resolves `host` as `host_test` would try it, without connecting, and
+/// says who it signs in as: the user and port, and the vault identity that
+/// applies, read without counting as use of the vault. Nothing is saved.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn host_login(
+    hosts: State<'_, Hosts>,
+    vault: State<'_, Arc<tauminus_app::vault::Vault>>,
+    host: HostInput,
+) -> Result<HostLoginView, CommandError> {
+    let book = hosts.book()?;
+    let host = parse_host(book, host)?;
+    let own = host.settings.identity.is_some();
+    let draft = draft_of(book, host).await?;
+    let destination = &draft.target.destination;
+    let identity = match draft.identity {
+        None => None,
+        Some(id) => {
+            let (summary, locked) = match vault.peek(id.as_str()).await {
+                Ok(summary) => (summary, false),
+                Err(tauminus_app::vault::VaultError::Locked) => (None, true),
+                // No vault, or one that cannot be read: nothing to show.
+                Err(_) => (None, false),
+            };
+            Some(LoginIdentityView {
+                id: id.as_str().to_owned(),
+                inherited: !own,
+                name: summary.as_ref().map(|s| s.name.clone()),
+                user: summary.and_then(|s| s.user),
+                locked,
+            })
+        }
+    };
+    Ok(HostLoginView {
+        user: destination.user.as_str().to_owned(),
+        port: destination.port,
+        identity,
+    })
 }
 
 /// Copies an existing saved record without trusting settings from the view.

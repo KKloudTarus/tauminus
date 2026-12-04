@@ -8,6 +8,7 @@
 
 import {
   type HostInput,
+  type HostLoginView,
   type HostView,
   type IdentityView,
   SessionCommandError,
@@ -174,6 +175,53 @@ export function identityUser(
   return chosen?.user ? { name: chosen.name, user: chosen.user } : undefined;
 }
 
+/** The vault identity a host signs in with, and the user it names, if known. */
+export interface SignsAs {
+  name: string;
+  /** Absent when the identity names no user, or the vault is locked. */
+  user: string | undefined;
+  /** From a group or the Connections settings, not chosen in the form. */
+  inherited: boolean;
+  /** The vault is locked, so the identity's user is not known yet. */
+  locked: boolean;
+}
+
+/**
+ * The vault identity the form signs in with: the one chosen in
+ * Authentication, else one the host inherits, as `login` resolved it. Its
+ * user replaces the host's (ADR 0007). A `login` read for an earlier form,
+ * which disagrees with the method chosen now, is not used. O(n).
+ */
+export function signsAs(
+  form: HostForm,
+  identities: readonly IdentityView[],
+  login?: HostLoginView,
+): SignsAs | undefined {
+  const seen = login?.identity ?? undefined;
+  const chosen = (form.auth === "key" || form.auth === "fido2") && form.identity !== KEY_FILE;
+  if (chosen && form.identity !== "") {
+    const known = identities.find((i) => i.id === form.identity);
+    if (known)
+      return { name: known.name, user: known.user ?? undefined, inherited: false, locked: false };
+    // Not listed: the vault is locked, which lists nothing, or the id is gone.
+    const read = seen && !seen.inherited && seen.id === form.identity ? seen : undefined;
+    return {
+      name: read?.name ?? form.identity,
+      user: read?.user ?? undefined,
+      inherited: false,
+      locked: read ? read.locked : identities.length === 0,
+    };
+  }
+  if (chosen || !seen?.inherited) return undefined;
+  const known = identities.find((i) => i.id === seen.id);
+  return {
+    name: known?.name ?? seen.name ?? seen.id,
+    user: (known ? known.user : seen.user) ?? undefined,
+    inherited: true,
+    locked: !known && seen.locked,
+  };
+}
+
 /** Fills an empty User name with the user of the chosen identity. */
 export function withIdentityUser(form: HostForm, identities: readonly IdentityView[]): HostForm {
   const signs = identityUser(form, identities);
@@ -191,7 +239,7 @@ export function hostOf(text: string): string {
   return bracketed ? (bracketed[1] ?? "") : host;
 }
 
-/** Why `text` is not an address alone, or undefined when it is one. */
+/** Why `text` is not an address alone, or undefined when it is one. O(n). */
 function hostProblem(text: string): string | undefined {
   if (text.trim() === "") return "Enter a host name or IP address";
   if (text.includes("@")) return "Enter the user in User name, and only the host here";
@@ -199,11 +247,46 @@ function hostProblem(text: string): string | undefined {
   if (/^[^:]+:\d*$/.test(host) || /^\[[^\]]*\]:\d*$/.test(host)) {
     return "Enter the port in Port, and only the host here";
   }
-  const parsed = parseDestination(host.includes(":") ? `[${host}]` : host, 0);
-  const alone = parsed.ok && parsed.value.user === "" && parsed.value.port === 0;
-  return alone && parsed.value.host === host
-    ? undefined
-    : "Use a host name, an IPv4 address or an IPv6 address";
+  return isHostName(host) ? undefined : "Use a host name, an IPv4 address or an IPv6 address";
+}
+
+/**
+ * As the backend's `HostName::parse` takes a new name: an IPv6 literal, or
+ * labels of letters, digits, `-` and `_` joined by dots. O(n).
+ */
+function isHostName(host: string): boolean {
+  if (host === "" || host.length > 253) return false;
+  if (host.includes(":")) return isIpv6(host);
+  if (!/^[\w.-]+$/.test(host)) return false;
+  return host
+    .replace(/\.+$/, "")
+    .split(".")
+    .every((label) => label !== "" && label.length <= 63 && !/^-|-$/.test(label));
+}
+
+const HEX_GROUP = /^[\dA-Fa-f]{1,4}$/;
+const OCTET = /^(0|[1-9]\d{0,2})$/;
+
+/**
+ * An IPv6 literal as the standard library reads one: eight groups, or
+ * fewer around a single `::`, the last two maybe an IPv4 address. No zone
+ * (`%eth0`): `%` starts a `ProxyCommand` token. O(n).
+ */
+function isIpv6(text: string): boolean {
+  let groups = text;
+  const v4 = /^(.*:)([^:]*\.[^:]*)$/.exec(text);
+  if (v4) {
+    const octets = (v4[2] ?? "").split(".");
+    if (octets.length !== 4 || !octets.every((o) => OCTET.test(o) && Number(o) <= 255)) {
+      return false;
+    }
+    groups = `${v4[1] ?? ""}0:0`;
+  }
+  const halves = groups.split("::");
+  if (halves.length > 2) return false;
+  const all = halves.flatMap((half) => (half === "" ? [] : half.split(":")));
+  if (!all.every((group) => HEX_GROUP.test(group))) return false;
+  return halves.length === 2 ? all.length <= 7 : all.length === 8;
 }
 
 /**
@@ -260,23 +343,38 @@ function seconds(text: string, min: number, max: number): boolean {
 }
 
 /** Each field's message, or none when the field is right. O(n). */
-export function validate(form: HostForm, identities: readonly IdentityView[] = []): FieldErrors {
+export function validate(
+  form: HostForm,
+  identities: readonly IdentityView[] = [],
+  context: {
+    /** The saved host the form checks: a field it inherits may stay empty. */
+    saved?: HostView | undefined;
+    /** Who the form signs in as, from the backend. */
+    login?: HostLoginView | undefined;
+  } = {},
+): FieldErrors {
   const errors: FieldErrors = {};
   if (form.name.trim() === "") errors.name = "Enter a name for this host";
   const host = hostProblem(form.host);
   if (host) errors.host = host;
+  const inherits = context.saved?.settings;
   const port = form.port.trim();
-  if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65_535) {
+  if (port === "" && inherits && inherits.port == null) {
+    // Empty, as saved: the host keeps the port it inherits.
+  } else if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65_535) {
     errors.port = "Port must be 1 to 65535";
   }
   const user = form.user.trim();
-  if (user === "") errors.user = "Enter the user name to log in as";
-  else if (!USER.test(user) || user.startsWith("-")) {
+  if (user === "") {
+    if (!inherits || inherits.user != null) errors.user = "Enter the user name to log in as";
+  } else if (!USER.test(user) || user.startsWith("-")) {
     errors.user = "Use letters, digits, dot, dash, underscore or @, not starting with a dash";
   } else {
-    const signs = identityUser(form, identities);
-    if (signs && signs.user !== user) {
-      errors.user = `${signs.name} signs in as ${signs.user}: enter ${signs.user}, or choose another identity`;
+    const signs = signsAs(form, identities, context.login);
+    if (signs?.user !== undefined && signs.user !== user) {
+      errors.user = signs.inherited
+        ? `${signs.name}, which this host inherits, signs in as ${signs.user}: enter ${signs.user}`
+        : `${signs.name} signs in as ${signs.user}: enter ${signs.user}, or choose another identity`;
     }
   }
   if (form.auth === "key" || form.auth === "fido2") {
@@ -364,7 +462,7 @@ function words(text: string): string[] | undefined {
 
 /** An agent `IdentityAgent` names, or why the backend would refuse it. */
 function agentProblem(value: string): string | undefined {
-  if (value === "" || value.length > 4096 || CONTROL.test(value)) {
+  if (value === "" || new TextEncoder().encode(value).length > 4096 || CONTROL.test(value)) {
     return "IdentityAgent takes none, SSH_AUTH_SOCK, $NAME or an absolute path";
   }
   if (value.startsWith("$")) {
@@ -373,7 +471,9 @@ function agentProblem(value: string): string | undefined {
       : `${value} is not a variable name`;
   }
   if (/^none$/i.test(value) || value === "SSH_AUTH_SOCK") return undefined;
-  const absolute = value.startsWith("/") || value === "~" || value.startsWith("~/");
+  // Absolute on any OS, as the backend reads it: `/…`, `~` or `~/…`, a
+  // Windows pipe or UNC path (`\\…`), or a drive (`C:\…`).
+  const absolute = /^(\/|~$|~\/|\\\\)/.test(value) || /^[A-Za-z]:[\\/]/.test(value);
   return absolute ? undefined : `${value} is not an absolute path`;
 }
 
@@ -450,7 +550,8 @@ export function formFrom(host: HostView, identities: readonly IdentityView[]): H
     ...emptyForm(identities),
     name: host.label,
     host: host.address,
-    port: String(s.port ?? 22),
+    // Empty when inherited, so a check that changes nothing keeps it so.
+    port: s.port == null ? "" : String(s.port),
     user: s.user ?? "",
     jump: jumpText(s),
     options: optionsText(s),
@@ -497,19 +598,32 @@ export function importedCommand(host: HostView | undefined): string | undefined 
  * What a save or a try sends. Settings Add host does not show keep the
  * saved host's values; a `ProxyCommand` stays as imported (ADR 0005).
  */
-export function toInput(form: HostForm, saved?: HostView): HostInput {
+export function toInput(
+  form: HostForm,
+  saved?: HostView,
+  identities: readonly IdentityView[] = [],
+): HostInput {
   const settings: SettingsSpec = { ...saved?.settings };
-  settings.user = form.user.trim();
-  settings.port = Number(form.port.trim());
-  Object.assign(settings, authSettings(form));
-  if (importedCommand(saved) === undefined) Object.assign(settings, routeSettings(form, saved));
-  // What Other options leaves out is unset, so the group's value applies.
-  const options = parseOptions(form.options);
-  Object.assign(
-    settings,
-    { forwardAgent: null, env: null, identityAgent: null },
-    options.ok ? options.settings : {},
-  );
+  // A saved host keeps what the form left as it showed it: an empty field
+  // still inherits, and the key files, methods or options the form cannot
+  // show stay as saved. Only a field the user changed is written.
+  const was = saved ? formFrom(saved, identities) : undefined;
+  const changed = (...fields: (keyof HostForm)[]) => !was || fields.some((f) => form[f] !== was[f]);
+  if (changed("user")) settings.user = form.user.trim() || null;
+  if (changed("port")) settings.port = form.port.trim() === "" ? null : Number(form.port.trim());
+  if (changed("auth", "identity", "keyFile")) Object.assign(settings, authSettings(form));
+  if (importedCommand(saved) === undefined && changed("jump")) {
+    Object.assign(settings, routeSettings(form, saved));
+  }
+  if (changed("options")) {
+    // What Other options leaves out is unset, so the group's value applies.
+    const options = parseOptions(form.options);
+    Object.assign(
+      settings,
+      { forwardAgent: null, env: null, identityAgent: null },
+      options.ok ? options.settings : {},
+    );
+  }
   return {
     id: saved?.id ?? null,
     label: form.name.trim(),
@@ -527,15 +641,15 @@ function authSettings(form: HostForm): SettingsSpec {
   if (form.auth === "agent") return { ...none, methods: ["agent"] };
   if (form.auth === "password") return { ...none, methods: ["password", "keyboardInteractive"] };
   // Only the chosen key: no agent key or default key file in its place.
+  // A vault key needs `publicKey` to be offered at all; under
+  // IdentitiesOnly with no file listed, it is the only key tried.
   // Keyboard-interactive stays for a second factor after the key.
-  return form.identity === KEY_FILE
-    ? {
-        identity: null,
-        identityFiles: [form.keyFile.trim()],
-        identitiesOnly: true,
-        methods: ["publicKey", "keyboardInteractive"],
-      }
-    : { ...none, identity: form.identity, methods: ["keyboardInteractive"] };
+  return {
+    identity: form.identity === KEY_FILE ? null : form.identity,
+    identityFiles: form.identity === KEY_FILE ? [form.keyFile.trim()] : [],
+    identitiesOnly: true,
+    methods: ["publicKey", "keyboardInteractive"],
+  };
 }
 
 function routeSettings(form: HostForm, saved?: HostView): SettingsSpec {

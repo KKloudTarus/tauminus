@@ -125,6 +125,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         host_links::link_wake,
         hosts::host_save,
         hosts::host_test,
+        hosts::host_login,
         hosts::host_duplicate,
         hosts::host_move,
         hosts::host_delete,
