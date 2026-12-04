@@ -254,8 +254,10 @@ for spec in apt-get:/usr/bin/apt-get apt-get:/bin/apt-get dnf:/usr/bin/dnf dnf:/
     rec untrusted "$m" "$p"
   fi
 done
+# Homebrew is recorded once, whichever prefixes hold it (Apple Silicon and Intel both can): it only
+# says that the way is manual.
 for p in /opt/homebrew/bin/brew /usr/local/bin/brew /home/linuxbrew/.linuxbrew/bin/brew; do
-  [ -f "$T$p" ] && rec manager brew "$p"
+  if [ -f "$T$p" ]; then rec manager brew "$p"; break; fi
 done
 S=/usr/bin/sudo
 [ "$(uname -s)" = FreeBSD ] && S=/usr/local/bin/sudo
@@ -424,9 +426,7 @@ impl Draft {
             "manager" => {
                 let path = program_path(b)?;
                 if a == "brew" {
-                    if self.homebrew {
-                        return None;
-                    }
+                    // Several prefixes are one fact: Homebrew is there.
                     self.homebrew = true;
                 } else {
                     let manager = PackageManager::from_program(a)?;
@@ -2786,5 +2786,54 @@ mod tests {
         assert_eq!(idle_with_programs(&b, &programs), "idle");
         // A record with anything but names and paths is ignored: the fixed names stand.
         assert_eq!(idle_with_programs(&b, "dnf; id"), "idle");
+    }
+
+    fn mac(managers: &str) -> Result<(PackageManager, String, Privilege), Refusal> {
+        let text = format!("uid\t501\t\nuser\tme\t\nos\tDarwin\t\n{managers}sudo\tno\t\n");
+        let facts = parse(text.as_bytes()).expect("the read parses");
+        decide(&facts, InstallRuntime::Tmux, false)
+    }
+
+    #[test]
+    fn homebrew_on_one_prefix_or_two_gets_the_manual_way_and_never_a_failed_read() {
+        let apple = "manager\tbrew\t/opt/homebrew/bin/brew\n";
+        let intel = "manager\tbrew\t/usr/local/bin/brew\n";
+        let port = "manager\tport\t/opt/local/bin/port\n";
+        // One prefix, and both: the manual guidance, the same either way.
+        assert_eq!(mac(apple).unwrap_err(), Refusal::HomebrewManual);
+        assert_eq!(
+            mac(&format!("{apple}{intel}")).unwrap_err(),
+            Refusal::HomebrewManual
+        );
+        // The same record twice reads as one.
+        assert_eq!(
+            mac(&format!("{apple}{apple}")).unwrap_err(),
+            Refusal::HomebrewManual
+        );
+        // No prefix and no MacPorts: no method.
+        assert_eq!(mac("").unwrap_err(), Refusal::NoMethod);
+        // MacPorts alone is its method, as before; MacPorts beside Homebrew, on one prefix or on
+        // two, is the same ambiguity it always was.
+        // (This account has no passwordless sudo, so the method it finds asks for root.)
+        assert_eq!(mac(port).unwrap_err(), Refusal::NeedsRoot);
+        assert_eq!(
+            mac(&format!("{apple}{port}")).unwrap_err(),
+            Refusal::AmbiguousManager
+        );
+        assert_eq!(
+            mac(&format!("{apple}{intel}{port}")).unwrap_err(),
+            Refusal::AmbiguousManager
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_script_names_homebrew_once_for_two_prefixes() {
+        let box_ = Sandbox::new("two-brews");
+        place(&box_, "/opt/homebrew/bin/brew", 0o755, 0o755);
+        place(&box_, "/usr/local/bin/brew", 0o755, 0o755);
+        let out = box_.run(&sandboxed(&script()));
+        assert_eq!(out.matches("manager\tbrew\t").count(), 1, "{out:?}");
+        assert!(read_of(&box_).homebrew);
     }
 }
