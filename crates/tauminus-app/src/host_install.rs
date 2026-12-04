@@ -310,6 +310,20 @@ struct Pending {
     /// interruption is then carried by that retry's row, since the older row is already ended: a
     /// refused close puts the entry under it.
     acked: Option<RunRecord>,
+    /// The queued write of that close, so that a write decided meanwhile for the row that may carry
+    /// the interruption can wait on how it ended.
+    closing_job: Option<u64>,
+}
+
+impl Pending {
+    /// The row of `run` is, or may become, the one that carries this interruption: the row it is
+    /// under, the retry whose handoff is in flight and the retry whose handoff was acknowledged
+    /// while it was being closed. This decides which row a run may end.
+    fn carries(&self, run: &str) -> bool {
+        self.run == run
+            || self.handoff.as_ref().is_some_and(|h| h.id == run)
+            || self.acked.as_ref().is_some_and(|a| a.id == run)
+    }
 }
 
 impl Slot {
@@ -340,6 +354,9 @@ pub struct HostInstalls {
     runs: Arc<dyn InstallRuns>,
     /// The ordered queue to `runs`: every row is written in the order its transition ran.
     writer: machine::Writer,
+    /// What the transition in progress decided to write if the close it waits on lands, taken by
+    /// the queueing of its rows in the same critical section.
+    alternative: Mutex<Option<(u64, StoredRun)>>,
     /// The record of earlier runs could not be read at start: no install starts.
     recovery_failed: std::sync::atomic::AtomicBool,
 }
@@ -455,6 +472,7 @@ impl HostInstalls {
             counter: std::sync::atomic::AtomicU64::new(0),
             runs,
             writer: machine::Writer::default(),
+            alternative: Mutex::new(None),
             recovery_failed: std::sync::atomic::AtomicBool::new(false),
         }
     }

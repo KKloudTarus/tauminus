@@ -632,6 +632,19 @@ impl InstallRuns for Runs {
             if self.hold_batches.load(Ordering::SeqCst) {
                 self.release_batch.notified().await;
             }
+            // A batch that closes an interruption of a row that exists waits when asked to.
+            let closes = runs.iter().any(|r| {
+                r.phase == RunPhase::Ended
+                    && r.why.is_none()
+                    && r.outcome == Some(StoredOutcome::Interrupted)
+            }) && runs.iter().all(|r| {
+                locked(&self.rows)
+                    .iter()
+                    .any(|k| k.record.id == r.record.id)
+            });
+            if closes && self.hold_closes.load(Ordering::SeqCst) {
+                self.release_close.notified().await;
+            }
             if self.fails(&runs) {
                 return Err(());
             }

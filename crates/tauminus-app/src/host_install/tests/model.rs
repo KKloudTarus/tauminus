@@ -58,11 +58,15 @@ enum Ev {
     LostLink,
     /// A claim whose channel is still opening when the person cancels.
     CancelWhileOpening,
+    /// A retry whose handoff commits while a check closes the interruption, held in the store;
+    /// the retry is cancelled before its first command and queues its final write, and the close
+    /// then lands or is refused.
+    HeldCloseCancel,
     /// A claim whose first write is slow: a check in flight completes while it is pending.
     ClaimSlow,
 }
 
-const EVENTS: [Ev; 22] = [
+const EVENTS: [Ev; 23] = [
     Ev::Claim,
     Ev::Retry,
     Ev::Cancel,
@@ -83,6 +87,7 @@ const EVENTS: [Ev; 22] = [
     Ev::FailedFinish,
     Ev::LostLink,
     Ev::CancelWhileOpening,
+    Ev::HeldCloseCancel,
     Ev::CloseFailsOnce,
     Ev::CloseFailsTwice,
 ];
@@ -265,6 +270,7 @@ impl Sim {
             Ev::Claim | Ev::Retry => self.claim(ev, false).await,
             Ev::ClaimSlow => self.claim(ev, true).await,
             Ev::CancelWhileOpening => self.cancel_while_opening().await,
+            Ev::HeldCloseCancel => self.held_close_cancel().await,
             Ev::OfferOnly => {
                 let planned = self.installs.plan(&self.r.web, InstallRuntime::Tmux).await;
                 assert_eq!(planned.is_ok(), self.plannable(), "{:?}", self.log);
@@ -515,6 +521,69 @@ impl Sim {
         self.answers("idle");
     }
 
+    /// A retry whose handoff commits while a check closes the interruption (held in the store),
+    /// cancelled before its first command; its final write is queued while the close is held,
+    /// and the close then lands or is refused, as the store was told. Nothing was sent, so no
+    /// installer exists after it.
+    async fn held_close_cancel(&mut self) {
+        if !self.plannable() {
+            return;
+        }
+        if self.model.check.is_none() {
+            self.check_start().await;
+        }
+        let Some(check) = self.model.check.take() else {
+            return;
+        };
+        let open = Arc::new(Notify::new());
+        *locked(&self.r.host.open_gate) = Some(Arc::clone(&open));
+        let plan = self
+            .installs
+            .plan(&self.r.web, InstallRuntime::Tmux)
+            .await
+            .expect("plannable");
+        self.model.offered = false;
+        self.model.results = vec![self.model.now];
+        let running = Arc::clone(&self.gate);
+        self.r
+            .host
+            .on_step(move |_| Reply::Gate(Arc::clone(&running)));
+        self.r.runs.hold_batches.store(true, Ordering::SeqCst);
+        self.r.runs.hold_closes.store(true, Ordering::SeqCst);
+        let installs = Arc::clone(&self.installs);
+        let events = Arc::clone(&self.r.events);
+        let web = self.r.web.clone();
+        self.run = Some(tokio::spawn(async move {
+            let _ = installs.run(&web, &plan.id, None, &*events).await;
+        }));
+        settle().await;
+        // The check completes: its close queues behind the handoff and is held.
+        if let Some((task, gate)) = self.check.take() {
+            *locked(&self.r.host.probe_gate) = None;
+            gate.notify_waiters();
+            settle().await;
+            self.r.runs.hold_batches.store(false, Ordering::SeqCst);
+            self.r.runs.release_batch.notify_one();
+            settle().await;
+            // The retry is cancelled before its first command, and its end is queued.
+            let _ = self.installs.cancel(&self.r.web);
+            *locked(&self.r.host.open_gate) = None;
+            open.notify_waiters();
+            settle().await;
+            self.r.runs.hold_closes.store(false, Ordering::SeqCst);
+            self.r.runs.release_close.notify_one();
+            settle().await;
+            task.await.unwrap();
+        }
+        self.r.runs.hold_batches.store(false, Ordering::SeqCst);
+        self.r.runs.hold_closes.store(false, Ordering::SeqCst);
+        *locked(&self.r.host.open_gate) = None;
+        self.apply_check(&check);
+        self.absorb_failures();
+        self.model.alive = false;
+        self.answers("idle");
+    }
+
     /// The installer's command ends on its own, with a failure or a dropped link.
     async fn end_running(&mut self, ev: Ev) {
         let Some(hold) = self.model.hold.clone() else {
@@ -721,6 +790,7 @@ impl Sim {
                 Ev::ClaimSlow,
                 Ev::OfferOnly,
                 Ev::CancelWhileOpening,
+                Ev::HeldCloseCancel,
             ]);
         }
         if self.model.offered {
@@ -1255,4 +1325,51 @@ fn a_refused_close_after_the_handoff_keeps_the_interruption_on_the_retry_row() {
         FailedFinish,
         Restart,
     ]]);
+}
+
+/// The retry's handoff commits while a check closes the interruption (held in the store), the retry
+/// is cancelled before its first command and queues its final write, and the close is refused: the
+/// only durable row that carries the warning stays open through a restart.
+#[test]
+fn a_held_close_refused_after_a_cancel_keeps_the_warning_through_a_restart() {
+    use Ev::{Cancel, CheckStart, Claim, CloseFailsOnce, ConfirmStop, HeldCloseCancel, Restart};
+    run_all(vec![vec![
+        Claim,
+        Cancel,
+        ConfirmStop,
+        CheckStart,
+        CloseFailsOnce,
+        HeldCloseCancel,
+        Restart,
+    ]]);
+}
+
+/// Every order, up to six events, of the handoff, the close with and without a refusal, the end of
+/// the retry (cancelled before a command, failed) and a restart.
+#[test]
+fn every_order_of_the_handoff_close_and_retry_end_up_to_six_events_keeps_the_invariants() {
+    use Ev::{ClaimSlow, CloseFailsOnce, FailedFinish, HeldCloseCancel, Restart};
+    let pool = [
+        ClaimSlow,
+        HeldCloseCancel,
+        CloseFailsOnce,
+        FailedFinish,
+        Restart,
+    ];
+    let prefix = vec![Ev::Claim, Ev::Cancel, Ev::ConfirmStop, Ev::CheckStart];
+    let mut all: Vec<Vec<Ev>> = Vec::new();
+    let mut layer: Vec<Vec<Ev>> = vec![prefix];
+    for _ in 0..6 {
+        let mut next = Vec::new();
+        for base in &layer {
+            for ev in pool {
+                let mut extended = base.clone();
+                extended.push(ev);
+                next.push(extended);
+            }
+        }
+        all.extend(next.iter().cloned());
+        layer = next;
+    }
+    run_all(all);
 }

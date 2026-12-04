@@ -1457,3 +1457,115 @@ async fn a_refused_close_after_the_handoff_keeps_the_warning_on_the_retry_row_th
         .collect();
     assert_eq!(open.len(), 1, "{open:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_held_close_that_fails_after_a_cancel_keeps_the_warning_on_the_retry_row() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    awaiting_a_check(&r).await;
+    r.installs.dismiss(&r.web).unwrap();
+    let gate = Arc::new(Notify::new());
+    *locked(&r.host.open_gate) = Some(Arc::clone(&gate));
+    let plan = r.plan().await.unwrap();
+    // The retry's first write is in flight, and the close of the interruption will be refused.
+    r.runs.hold_batches.store(true, Ordering::SeqCst);
+    r.runs.hold_closes.store(true, Ordering::SeqCst);
+    r.runs.fail_closes.store(1, Ordering::SeqCst);
+    let installs = Arc::clone(&r.installs);
+    let events = Arc::clone(&r.events);
+    let web = r.web.clone();
+    let id = plan.id.clone();
+    let run = tokio::spawn(async move { installs.run(&web, &id, None, &*events).await });
+    settle().await;
+    // A check that began after the installer was gone closes it: the close waits behind the
+    // handoff, and is itself held in the store.
+    let preflight = Arc::clone(&r.preflight);
+    let host = Arc::clone(&r.host);
+    let web = r.web.clone();
+    let check = tokio::spawn(async move {
+        preflight
+            .run_with(&web, OsFamily::Posix, 9, Some("b1".into()), &*host)
+            .await
+            .unwrap();
+    });
+    settle().await;
+    // The handoff commits and the retry reaches the channel. It is cancelled before any command,
+    // and its final write is queued while the close is still held.
+    r.runs.hold_batches.store(false, Ordering::SeqCst);
+    r.runs.release_batch.notify_one();
+    settle().await;
+    r.installs.cancel(&r.web).unwrap();
+    *locked(&r.host.open_gate) = None;
+    gate.notify_waiters();
+    settle().await;
+    // The close fails now. The only durable row that carries the warning must stay open.
+    r.runs.hold_closes.store(false, Ordering::SeqCst);
+    r.runs.release_close.notify_one();
+    settle().await;
+    run.await.unwrap().unwrap();
+    check.await.unwrap();
+    settle().await;
+    let status = r.installs.status_now(&r.web).await;
+    assert!(status.unknown_since_ms.is_some(), "{status:?}");
+    let open: Vec<_> = r
+        .runs
+        .rows()
+        .into_iter()
+        .filter(|row| row.phase != RunPhase::Ended)
+        .collect();
+    assert_eq!(open.len(), 1, "{:?}", r.runs.rows());
+    assert!(open[0].record.inherits_since_ms.is_some() || open[0].phase == RunPhase::AwaitingCheck);
+    let after = restarted(&r);
+    after.recover().await;
+    assert!(after.status(&r.web).unknown_since_ms.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_close_that_lands_after_a_cancel_leaves_nothing_open() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    awaiting_a_check(&r).await;
+    r.installs.dismiss(&r.web).unwrap();
+    let gate = Arc::new(Notify::new());
+    *locked(&r.host.open_gate) = Some(Arc::clone(&gate));
+    let plan = r.plan().await.unwrap();
+    r.runs.hold_batches.store(true, Ordering::SeqCst);
+    r.runs.hold_closes.store(true, Ordering::SeqCst);
+    let installs = Arc::clone(&r.installs);
+    let events = Arc::clone(&r.events);
+    let web = r.web.clone();
+    let id = plan.id.clone();
+    let run = tokio::spawn(async move { installs.run(&web, &id, None, &*events).await });
+    settle().await;
+    let preflight = Arc::clone(&r.preflight);
+    let host = Arc::clone(&r.host);
+    let web = r.web.clone();
+    let check = tokio::spawn(async move {
+        preflight
+            .run_with(&web, OsFamily::Posix, 9, Some("b1".into()), &*host)
+            .await
+            .unwrap();
+    });
+    settle().await;
+    r.runs.hold_batches.store(false, Ordering::SeqCst);
+    r.runs.release_batch.notify_one();
+    settle().await;
+    r.installs.cancel(&r.web).unwrap();
+    *locked(&r.host.open_gate) = None;
+    gate.notify_waiters();
+    settle().await;
+    r.runs.hold_closes.store(false, Ordering::SeqCst);
+    r.runs.release_close.notify_one();
+    settle().await;
+    run.await.unwrap().unwrap();
+    check.await.unwrap();
+    settle().await;
+    // The close landed: the interruption is resolved, and no row of the retry reopens it.
+    assert_eq!(r.installs.status_now(&r.web).await.unknown_since_ms, None);
+    assert!(
+        r.runs.rows().iter().all(|row| row.phase == RunPhase::Ended),
+        "{:?}",
+        r.runs.rows()
+    );
+    let after = restarted(&r);
+    after.recover().await;
+    assert_eq!(after.status(&r.web).phase, PhaseName::Idle);
+}

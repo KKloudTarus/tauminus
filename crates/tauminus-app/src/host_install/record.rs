@@ -254,8 +254,10 @@ impl HostInstalls {
                 .collect();
             let mut rows = Vec::new();
             let mut closing = Vec::new();
+            let mut marked = Vec::new();
             for i in due {
                 slot.pending[i].closing = true;
+                marked.push(i);
                 let entry = slot.pending[i].clone();
                 closing.push((entry.run.clone(), entry.since_ms, entry.binding.clone()));
                 let current = slot
@@ -293,7 +295,11 @@ impl HostInstalls {
             if rows.is_empty() {
                 return;
             }
-            (closing, self.queue(rows))
+            let (job, ack) = self.queue_numbered(rows);
+            for i in marked {
+                slot.pending[i].closing_job = Some(job);
+            }
+            (closing, ack)
         };
         let closed = machine::written(ack).await.is_ok();
         // The entries leave the slot only now that the store has the close. A refused close puts
@@ -307,13 +313,15 @@ impl HostInstalls {
                 continue;
             };
             if closed {
+                let carried = slot.pending[at].acked.as_ref().map(|a| a.id.clone());
                 slot.pending.remove(at);
                 // The result of that interruption said the host was unknown. A check has read
                 // it since, so the slot no longer holds the result: the record of it stays in
                 // its row, and the message comes only from what is still pending.
                 if matches!(
                     &slot.phase,
-                    Phase::Ended { plan, outcome: Outcome::Interrupted(_) } if plan.as_str() == run
+                    Phase::Ended { plan, outcome: Outcome::Interrupted(_) }
+                        if plan.as_str() == run || Some(plan.as_str()) == carried.as_deref()
                 ) && slot.result_binding.as_ref() == Some(&binding)
                 {
                     slot.phase = Phase::Idle;
@@ -321,6 +329,7 @@ impl HostInstalls {
                 }
             } else {
                 slot.pending[at].closing = false;
+                slot.pending[at].closing_job = None;
                 // The close failed. The entry goes under the row that carries the interruption
                 // now: the retry's when its handoff was acknowledged (the older row is already
                 // ended), else the entry's own.
@@ -422,6 +431,7 @@ impl HostInstalls {
                 handoff: None,
                 closing: false,
                 acked: None,
+                closing_job: None,
             });
         }
         slot.phase = Phase::Unconfirmed {
@@ -447,6 +457,7 @@ impl HostInstalls {
                 handoff: None,
                 closing: false,
                 acked: None,
+                closing_job: None,
             });
         }
         slot.step = None;
@@ -493,6 +504,7 @@ impl HostInstalls {
             handoff: None,
             closing: false,
             acked: None,
+            closing_job: None,
         });
     }
 

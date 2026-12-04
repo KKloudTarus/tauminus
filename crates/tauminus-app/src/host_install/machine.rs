@@ -28,6 +28,10 @@ struct Job {
     rows: Vec<StoredRun>,
     /// Written with `put_all` even when it holds one row: the first write of a run.
     atomic: bool,
+    /// This job's number, so a later one can wait on how it ended.
+    seq: u64,
+    /// Written instead of `rows` when the job `.0` was acknowledged: the same row, the other way.
+    unless: Option<(u64, StoredRun)>,
     ack: oneshot::Sender<Result<(), ()>>,
 }
 
@@ -35,6 +39,7 @@ struct Job {
 #[derive(Default)]
 pub(super) struct Writer {
     queue: Mutex<Option<mpsc::UnboundedSender<Job>>>,
+    next: std::sync::atomic::AtomicU64,
 }
 
 impl Writer {
@@ -45,7 +50,9 @@ impl Writer {
         runs: &Arc<dyn InstallRuns>,
         rows: Vec<StoredRun>,
         atomic: bool,
-    ) -> Ack {
+        unless: Option<(u64, StoredRun)>,
+    ) -> (u64, Ack) {
+        let seq = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (ack, done) = oneshot::channel();
         let mut queue = locked(&self.queue);
         let sender = queue.get_or_insert_with(|| {
@@ -55,11 +62,20 @@ impl Writer {
                 // The runs whose first write failed: no row of theirs exists, and none may be
                 // created by a later write that was decided while the first was in flight.
                 let mut never_written = std::collections::HashSet::<String>::new();
+                // How the recent jobs ended, for a job that waits on one.
+                let mut ended = std::collections::HashMap::<u64, bool>::new();
                 while let Some(mut job) = jobs.recv().await {
                     // A barrier: everything queued before it has been written.
                     if job.rows.is_empty() {
                         let _ = job.ack.send(Ok(()));
                         continue;
+                    }
+                    // A row decided while a close was in flight is written as it must be once
+                    // the close is known: the way for a close that landed, else as decided.
+                    if let Some((on, closed)) = job.unless.take()
+                        && ended.get(&on) == Some(&true)
+                    {
+                        job.rows = vec![closed];
                     }
                     let first = job
                         .atomic
@@ -82,13 +98,21 @@ impl Writer {
                     if let (Err(()), Some(Some(id))) = (&result, first) {
                         never_written.insert(id);
                     }
+                    ended.insert(job.seq, result.is_ok());
+                    ended.retain(|seq, _| *seq + 256 > job.seq);
                     let _ = job.ack.send(result);
                 }
             });
             sender
         });
-        let _ = sender.send(Job { rows, atomic, ack });
-        done
+        let _ = sender.send(Job {
+            rows,
+            atomic,
+            seq,
+            unless,
+            ack,
+        });
+        (seq, done)
     }
 }
 
@@ -136,18 +160,24 @@ pub(super) fn ended_row(record: RunRecord, now_ms: u64) -> StoredRun {
 impl HostInstalls {
     /// Queues `rows` behind every write queued before.
     pub(super) fn queue(&self, rows: Vec<StoredRun>) -> Ack {
-        self.writer.push(&self.runs, rows, false)
+        self.writer.push(&self.runs, rows, false, None).1
+    }
+
+    /// The same, with the number of the job.
+    pub(super) fn queue_numbered(&self, rows: Vec<StoredRun>) -> (u64, Ack) {
+        self.writer.push(&self.runs, rows, false, None)
     }
 
     /// Queues the first write of a run, always as one atomic write.
     pub(super) fn queue_atomic(&self, rows: Vec<StoredRun>) -> Ack {
-        self.writer.push(&self.runs, rows, true)
+        self.writer.push(&self.runs, rows, true, None).1
     }
 
     /// Queues what a transition decided, while the slot lock is still held, and returns the
     /// receipt to wait on after it is released.
     fn queued(&self, rows: Vec<StoredRun>) -> Option<Ack> {
-        (!rows.is_empty()).then(|| self.queue(rows))
+        let alternative = locked(&self.alternative).take();
+        (!rows.is_empty()).then(|| self.writer.push(&self.runs, rows, false, alternative).1)
     }
 
     /// The row of the run `run` in `phase`, when the slot keeps that run's record.
@@ -181,9 +211,30 @@ impl HostInstalls {
         let own = slot.record.clone().filter(|r| r.id == run.as_str())?;
         // A run that sent nothing changed nothing: with no interruption of its own endpoint to
         // carry, it leaves nothing pending and its row ends. It does not make the host unknown.
+        // The row that carries an interruption is the only one that may stay open for it, and the
+        // entry says which that is. A run whose row is, or is about to be, that carrier while the
+        // close of the interruption is in flight is written as carrying it, and as ended only if
+        // that close lands: the writer decides when it knows how the close ended.
+        if let Some(entry) = slot
+            .pending
+            .iter()
+            .find(|p| p.carries(&own.id) && p.closing && p.closing_job.is_some())
+        {
+            let mut carrying = own.clone();
+            carrying.inherits_since_ms = Some(entry.since_ms);
+            let on = entry.closing_job.unwrap_or_default();
+            *locked(&self.alternative) = Some((on, ended_row(own, self.clock.unix_ms())));
+            return Some(row(
+                carrying,
+                RunPhase::AwaitingCheck,
+                Some(StoredOutcome::Interrupted),
+                Some(self.clock.unix_ms()),
+                Some(why),
+            ));
+        }
         if !slot.sent
             && own.inherits_since_ms.is_none()
-            && !slot.pending.iter().any(|p| p.run == own.id)
+            && !slot.pending.iter().any(|p| p.carries(&own.id))
         {
             return Some(row(
                 own,
@@ -209,6 +260,7 @@ impl HostInstalls {
             handoff: None,
             closing: false,
             acked: None,
+            closing_job: None,
         });
         Some(row(
             own,
@@ -397,7 +449,7 @@ impl HostInstalls {
                     let pending = slot
                         .pending
                         .iter()
-                        .find(|p| p.run == plan.id.as_str())
+                        .find(|p| p.carries(plan.id.as_str()))
                         .map(|p| p.why);
                     match interrupted.or(pending) {
                         Some(why) => self.awaiting(slot, &plan.id, why),
