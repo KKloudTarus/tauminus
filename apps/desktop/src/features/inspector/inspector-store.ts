@@ -197,8 +197,10 @@ export class ProjectTree {
           error: error instanceof Error ? error.message : "The folder could not be listed.",
           offline,
         });
-        // Read failures close the current view without overwriting the user's saved branches.
-        const open = offline ? new Set(this.#state.open) : this.#prune(path);
+        // A failed root has no visible children, but its saved expansion intent must survive
+        // Retry and subsequent saves. Non-root failures close their current visible subtree.
+        if (!offline && !path) this.#cancelBelow(path);
+        const open = offline || !path ? new Set(this.#state.open) : this.#prune(path);
         this.#set({
           folders,
           open,
@@ -234,12 +236,16 @@ export class ProjectTree {
       this.#save();
     }
   }
-  #prune(path: string): Set<string> {
+  #cancelBelow(path: string): void {
     this.#closed.set(path, ++this.#collapseSequence);
+    for (const child of this.#desired.keys())
+      if (!path || child === path || child.startsWith(`${path}/`)) this.#desired.delete(child);
+  }
+  #prune(path: string): Set<string> {
+    this.#cancelBelow(path);
     const belongs = (child: string) => !path || child === path || child.startsWith(`${path}/`);
     const open = new Set(this.#state.open);
     for (const child of open) if (belongs(child)) open.delete(child);
-    for (const child of this.#desired.keys()) if (belongs(child)) this.#desired.delete(child);
     return open;
   }
   collapse(): void {

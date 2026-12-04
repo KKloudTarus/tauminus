@@ -587,3 +587,35 @@ function scrollToLast() {
   expect(last.bottom).toBeLessThanOrEqual(bounds.bottom + 1);
   return body;
 }
+
+it("keeps an enabled tab reachable by keyboard after Changes refresh fails offline", async () => {
+  const f = await fixture();
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await view.getByRole("tab", { name: "Changes", exact: true }).click();
+  vi.mocked(f.client.status).mockRejectedValueOnce(new Error("Git needs an available connection."));
+  await view.getByRole("button", { name: "Refresh Git status", exact: true }).click();
+  await expect.element(view.getByRole("tab", { name: "Changes", exact: true })).toBeDisabled();
+  await expect
+    .element(view.getByRole("tab", { name: "Files", exact: true }))
+    .toHaveAttribute("tabindex", "0");
+  expect(document.querySelectorAll('[role="tab"][tabindex="0"]:not(:disabled)')).toHaveLength(1);
+  await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+  expect(document.activeElement?.textContent).toBe("Files");
+  await userEvent.keyboard("{ArrowRight}");
+  await expect
+    .element(view.getByRole("tab", { name: "Ports", exact: true }))
+    .toHaveAttribute("aria-selected", "true");
+  expect(document.activeElement?.textContent).toBe("Ports");
+  await userEvent.keyboard("{ArrowLeft}");
+  await expect
+    .element(view.getByRole("tab", { name: "Files", exact: true }))
+    .toHaveAttribute("aria-selected", "true");
+  expect(document.activeElement?.textContent).toBe("Files");
+  await view.unmount();
+});

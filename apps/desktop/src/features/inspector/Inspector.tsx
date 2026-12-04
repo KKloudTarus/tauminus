@@ -170,6 +170,9 @@ function TreePane({
     () => filterLimited(state.index, query, hidden),
     [state.index, query, hidden],
   );
+  // A failed Git refresh keeps the reason and Retry action visible on Changes, but
+  // disabled tabs cannot own the keyboard's only entry point into the tab list.
+  const tabbableTab = tab === "changes" && state.git !== "ready" ? "files" : tab;
   const root = state.folders.get("");
   const host = tree.project.host
     ? (shell.hosts.getSnapshot().view.hosts.find((h) => h.id === tree.project.host)?.label ??
@@ -403,7 +406,7 @@ function TreePane({
           <button
             key={t}
             role="tab"
-            tabIndex={tab === t ? 0 : -1}
+            tabIndex={tabbableTab === t ? 0 : -1}
             aria-selected={tab === t}
             aria-controls={panelId}
             aria-describedby={

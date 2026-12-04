@@ -849,3 +849,29 @@ it("a cancelled old toggle cannot clear the first new expansion after hide and r
       ?.entries.map((e) => e.rawName),
   ).toEqual(["a", "b", "c"]);
 });
+
+it("retains saved nested expansion intent through a temporary root failure, Retry, and later saves", async () => {
+  const { client, saved, rows } = nested();
+  rows.get("")!.push(entry("sibling", "dir"));
+  rows.set("sibling", [entry("other")]);
+  saved.set("p", ["deep", "deep/inner"]);
+  vi.mocked(client.list).mockRejectedValueOnce(
+    new SessionCommandError({ code: "not_allowed", message: "Temporary permission failure" }),
+  );
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  expect(tree.getSnapshot().folders.get("")?.state).toBe("failed");
+  expect([...tree.getSnapshot().open]).toEqual(["deep", "deep/inner"]);
+  expect(client.saveBranches).not.toHaveBeenCalled();
+  expect(await tree.relist("")).toBe(true);
+  expect(tree.getSnapshot().folders.get("deep/inner")?.state).toBe("ready");
+  expect([...tree.getSnapshot().open]).toEqual(["deep", "deep/inner"]);
+  await tree.toggle("sibling");
+  await vi.waitFor(() =>
+    expect(saved.get("p")?.toSorted()).toEqual(["deep", "deep/inner", "sibling"]),
+  );
+  const restarted = new ProjectTree(project, client);
+  await restarted.load();
+  expect(restarted.getSnapshot().folders.get("deep/inner")?.state).toBe("ready");
+  expect(restarted.getSnapshot().open.has("deep/inner")).toBe(true);
+});
