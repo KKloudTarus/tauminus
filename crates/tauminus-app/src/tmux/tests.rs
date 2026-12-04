@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tauminus_domain::SshTarget;
@@ -914,13 +914,19 @@ const ORDERS: [Order; 4] = [
 /// One ordering of the page loads, the lookup and the output with the attach,
 /// whose four points and end are moves of their own. The rule: once the attach
 /// has gone through, its sink gets the redraw and what the pane prints next.
-async fn run_order(moves: &[Order]) {
+async fn run_order(moves: &[Order], start_evicted: bool) {
     let lines = many_windows(400);
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     let world = Arc::new(world("3.4", &refs));
     let opened = full_with_the_oldest_extra(&world).await;
     let control = opened.control;
     let pane = PaneId(300);
+    if start_evicted {
+        // The window the list offered is no longer tracked: the attach has to
+        // look it up and track it again.
+        page_load(&world, control).await;
+        assert!(!lock(&lock(&world.tmuxes.controls)[&control].panes).contains_key(&pane));
+    }
     let reached = Arc::new(AtomicUsize::new(0));
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     {
@@ -936,7 +942,7 @@ async fn run_order(moves: &[Order]) {
     let sink = Sink::default();
     let mut attach: Option<tokio::task::JoinHandle<Result<SessionId, TmuxError>>> = None;
     let mut expected = 0;
-    let label = format!("{moves:?}");
+    let label = format!("{moves:?} (evicted at start: {start_evicted})");
     for mv in moves {
         match mv {
             Order::Resolve => {
@@ -1004,7 +1010,7 @@ async fn every_ordering_of_a_page_load_the_lookup_the_attach_and_output_keeps_th
             for mv in ORDERS {
                 let mut sequence = prefix.clone();
                 sequence.push(mv);
-                run_order(&sequence).await;
+                run_order(&sequence, false).await;
                 checked += 1;
                 next.push(sequence);
             }
@@ -1012,6 +1018,131 @@ async fn every_ordering_of_a_page_load_the_lookup_the_attach_and_output_keeps_th
         frontier = next;
     }
     assert_eq!(checked, 4 + 16 + 64 + 256 + 1024);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_ordering_with_the_pane_dropped_at_the_start_still_opens_a_live_window() {
+    let mut frontier: Vec<Vec<Order>> = vec![vec![]];
+    let mut checked = 0;
+    for _length in 1..=5 {
+        let mut next = Vec::new();
+        for prefix in &frontier {
+            for mv in ORDERS {
+                let mut sequence = prefix.clone();
+                sequence.push(mv);
+                // The attach goes through the look-up and the track again, and
+                // a window that is live never fails to open.
+                run_order(&sequence, true).await;
+                checked += 1;
+                next.push(sequence);
+            }
+        }
+        frontier = next;
+    }
+    assert_eq!(checked, 4 + 16 + 64 + 256 + 1024);
+}
+
+/// [`until`] for a run that loads the machine on purpose: ten seconds.
+async fn patiently(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..2000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("never: {what}");
+}
+
+fn target_window() -> TabWindow {
+    TabWindow {
+        window: WindowId(300),
+        pane: PaneId(300),
+        name: "w300".to_owned(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_check_and_the_pin_of_a_tracked_window_are_one_step_against_eviction() {
+    let lines = many_windows(400);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    let opened = full_with_the_oldest_extra(&world).await;
+    let control = Arc::clone(&lock(&world.tmuxes.controls)[&opened.control]);
+    // Window 300 is tracked, as a window a list offered is.
+    drop(control.track(&target_window(), true).ok().flatten());
+    assert!(lock(&control.windows).contains_key(&WindowId(300)));
+    // Between the check that window 300 is tracked and the pin of its pane,
+    // another task reads pages that drop every extra that may be dropped.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let done_rx = StdMutex::new(done_rx);
+    let evicted_meanwhile = Arc::new(AtomicBool::new(false));
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    {
+        let (inner, flag) = (Arc::clone(&control), Arc::clone(&evicted_meanwhile));
+        let ran = Arc::clone(&hook_ran);
+        *lock(&control.track_hook) = Some(Arc::new(move |_: &Control| {
+            ran.store(true, Ordering::SeqCst);
+            let control = Arc::clone(&inner);
+            let (control, done_tx) = (Arc::clone(&control), done_tx.clone());
+            std::thread::spawn(move || {
+                for n in (260..400).filter(|n| *n != 300) {
+                    control.track_extra(&TabWindow {
+                        window: WindowId(n),
+                        pane: PaneId(n),
+                        name: format!("w{n}"),
+                    });
+                }
+                let _ = done_tx.send(());
+            });
+            // The eviction ran inside the check and the pin only when the
+            // lock does not hold it back.
+            if lock(&done_rx)
+                .recv_timeout(Duration::from_millis(300))
+                .is_ok()
+            {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }));
+    }
+    let pinned = control.track(&target_window(), true);
+    assert!(hook_ran.load(Ordering::SeqCst), "the check ran");
+    let pin = pinned.ok().flatten();
+    assert!(
+        pin.is_some(),
+        "a tracked live window is pinned (evicted in between: {})",
+        evicted_meanwhile.load(Ordering::SeqCst)
+    );
+    // The eviction finished after the pin, and left the pinned pane alone.
+    *lock(&control.track_hook) = None;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(lock(&control.panes).contains_key(&PaneId(300)));
+    drop(pin);
+}
+
+#[tokio::test]
+async fn a_tracked_window_whose_pane_left_the_map_is_tracked_again_in_the_same_step() {
+    let lines = many_windows(400);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    let opened = full_with_the_oldest_extra(&world).await;
+    let control = Arc::clone(&lock(&world.tmuxes.controls)[&opened.control]);
+    // The window is tracked, and then another task drops the pane and leaves
+    // the window's entry: the check passes and the pin finds nothing.
+    drop(control.track(&target_window(), true).ok().flatten());
+    lock(&control.panes).remove(&PaneId(300));
+    assert!(lock(&control.windows).contains_key(&WindowId(300)));
+    let pin = control.track(&target_window(), true).ok().flatten();
+    assert!(pin.is_some());
+    assert!(lock(&control.panes).contains_key(&PaneId(300)));
+    // The window is in the extras once, not once per look-up.
+    drop(pin);
+    let again = control.track(&target_window(), true).ok().flatten();
+    assert!(again.is_some());
+    let count = lock(&control.extras)
+        .iter()
+        .filter(|w| **w == WindowId(300))
+        .count();
+    assert_eq!(count, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1027,6 +1158,19 @@ async fn older_results_chosen_while_pages_load_concurrently_each_draw_and_follow
             .insert(n, vec![format!("screen of {n}")]);
     }
     let opened = world.open().await.unwrap();
+    // A pane stays shown throughout, as a tab does: with none shown the client
+    // detaches itself after its grace, which a slow machine can reach between
+    // two choices.
+    let keep = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(1),
+            TerminalSize::default(),
+            Sink::default(),
+        )
+        .await
+        .unwrap();
     // Pages are read without pause, over every window.
     let pager = {
         let world = Arc::clone(&world);
@@ -1045,7 +1189,7 @@ async fn older_results_chosen_while_pages_load_concurrently_each_draw_and_follow
             }
         })
     };
-    for round in 0..30 {
+    for round in 0..50 {
         for n in [257_u32, 300, 399, 257] {
             let sink = Sink::default();
             let shown = world
@@ -1063,7 +1207,7 @@ async fn older_results_chosen_while_pages_load_concurrently_each_draw_and_follow
                 )
                 .await
                 .unwrap_or_else(|e| panic!("round {round} window {n}: {e:?}"));
-            until(&format!("window {n} drawn in round {round}"), || {
+            patiently(&format!("window {n} drawn in round {round}"), || {
                 sink.text().contains(&format!("screen of {n}"))
             })
             .await;
@@ -1072,11 +1216,12 @@ async fn older_results_chosen_while_pages_load_concurrently_each_draw_and_follow
                 .tmux
                 .emit(format!("%output %{n} {token}\n").as_bytes())
                 .await;
-            until("its output", || sink.text().contains(&token)).await;
+            patiently("its output", || sink.text().contains(&token)).await;
             world.sessions.close(session).unwrap();
         }
     }
     pager.abort();
+    world.sessions.close(keep).unwrap();
     let controls = lock(&world.tmuxes.controls);
     let control = &controls[&opened.control];
     assert!(lock(&control.panes).len() <= MAX_WINDOWS + EXTRA_TRACKED);

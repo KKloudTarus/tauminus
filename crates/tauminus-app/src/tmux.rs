@@ -230,7 +230,18 @@ enum HandoffStep {
     Capturing,
     /// The session exists and its sink is installed, before its output was asked for.
     Attached,
+    /// The window of a dropped pane is about to be listed.
+    BeforeList,
+    /// The window is listed, before it is tracked and pinned.
+    AfterList,
+    /// The pin found no pane, and the window is about to be looked up again.
+    AfterTrack,
 }
+
+/// How many times a dropped pane's window is looked up and tracked again.
+const TRACK_TRIES: usize = 8;
+const NO_ROOM: &str = "tmux has too many windows open to show another.";
+const KEPT_CHANGING: &str = "The tmux window kept changing while it was opened.";
 
 /// What a test runs at each point of an attach.
 #[cfg(test)]
@@ -285,6 +296,30 @@ enum Outgoing {
     Capture(PaneId, u32),
 }
 
+/// Every access to the tracking maps (`windows`, `panes`, `extras`) and what it
+/// holds while it acts. A map is read to find something and then acted on in
+/// the same step, or the thing acted on is held (an `Arc`, a pin) so that its
+/// removal from the map changes nothing it does.
+///
+/// | Access                                  | Locks held                                         |
+/// |-----------------------------------------|----------------------------------------------------|
+/// | `Control::pin`                          | `panes`: get and pin are one step                  |
+/// | `Control::track`, tracked window        | `extras`, then `windows` (check), `panes` (pin)    |
+/// | `Control::track`, eviction              | `extras`; `panes` for the check and the drop       |
+/// | `Control::track`, adding                | `extras`; `panes` (entry, pin), then `windows`     |
+/// | `attach_pane`                           | `pin`, else `track_pane`: both atomic; then the `Arc` |
+/// | `track_pane`                            | none across the list; `track` is atomic; retried   |
+/// | `resolve_window`, `windows_page`        | `track` (one step per window)                      |
+/// | `start`                                 | before the client is published: no other task      |
+/// | reader: output, cursor, screen          | `panes` to clone the `Arc`; a shown or pinned pane |
+/// |                                         | is never dropped, a hidden one's output is not kept|
+/// | reader: relisted windows                | `windows` check, then `add` (pane first)           |
+/// | reader: window closed                   | `windows`, then `panes`: the window is gone        |
+/// | `shows_any`, `nothing_shown`            | read only                                          |
+///
+/// Eviction takes `extras`, so no tracked-window check and pin can fall
+/// between an eviction's check and its drop. Lock order: `extras`, `windows`,
+/// `panes`, a pane's state. A pane's pin and phase decide whether it may go.
 struct Control {
     outgoing: mpsc::Sender<Outgoing>,
     panes: StdMutex<HashMap<PaneId, Arc<Pane>>>,
@@ -306,6 +341,9 @@ struct Control {
     /// Windows beyond the first [`MAX_WINDOWS`] that a page made trackable,
     /// oldest first, at most [`EXTRA_TRACKED`].
     extras: StdMutex<VecDeque<WindowId>>,
+    /// A test acts between the check and the pin of [`Control::track`].
+    #[cfg(test)]
+    track_hook: StdMutex<Option<TrackHook>>,
 }
 
 struct StartingControl<'a>(Option<&'a dyn Terminator>);
@@ -325,6 +363,10 @@ struct Pane {
     /// A session stopped showing the pane.
     released: Notify,
 }
+
+/// What a test runs between the check and the pin of a tracked window.
+#[cfg(test)]
+type TrackHook = Arc<dyn Fn(&Control) + Send + Sync>;
 
 /// No tracked extra can be dropped to make room.
 struct NoRoom;
@@ -417,6 +459,8 @@ impl TmuxSessions {
             closing: AtomicBool::new(false),
             total: AtomicUsize::new(0),
             extras: StdMutex::default(),
+            #[cfg(test)]
+            track_hook: StdMutex::default(),
         });
         let mut cancellation = StartingControl(Some(control.terminator.as_ref()));
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -777,33 +821,54 @@ impl TmuxSessions {
             name: found.name,
         };
         if !control.track_extra(&shown) {
-            return Err(TmuxError::NoSuchPane);
+            return Err(TmuxError::AttachUnavailable(NO_ROOM.to_owned()));
         }
         Ok(shown)
     }
 
     /// Tracks the window that holds `pane`, found in tmux's list now.
+    ///
+    /// The window is looked up by its pane the first time and by its id after
+    /// that. When the tracked entry is gone by the time it is pinned, the
+    /// window is looked up and tracked again, up to [`TRACK_TRIES`] times:
+    /// only a window that tmux no longer lists is gone, and a live one is
+    /// never refused as a missing pane.
     async fn track_pane(&self, control: &Control, pane: PaneId) -> Result<PanePin, TmuxError> {
-        let found = control
-            .ask(TmuxCommand::ListWindows)
-            .await?
-            .iter()
-            .filter_map(|line| WindowInfo::parse(line))
-            .find(|w| w.pane == pane)
+        let mut window: Option<WindowId> = None;
+        for _ in 0..TRACK_TRIES {
+            self.handoff(HandoffStep::BeforeList).await;
+            let found = match window {
+                None => control
+                    .ask(TmuxCommand::ListWindows)
+                    .await?
+                    .iter()
+                    .filter_map(|line| WindowInfo::parse(line))
+                    .find(|w| w.pane == pane),
+                Some(id) => control
+                    .ask(TmuxCommand::ListWindow { window: id })
+                    .await?
+                    .iter()
+                    .filter_map(|line| WindowInfo::parse(line))
+                    .find(|w| w.window == id),
+            }
             .ok_or(TmuxError::WindowGone)?;
-        if found.panes != 1 {
-            return Err(TmuxError::Split);
+            window = Some(found.window);
+            if found.panes != 1 {
+                return Err(TmuxError::Split);
+            }
+            self.handoff(HandoffStep::AfterList).await;
+            let shown = TabWindow {
+                window: found.window,
+                pane: found.pane,
+                name: found.name,
+            };
+            match control.track(&shown, true) {
+                Ok(Some(pin)) => return Ok(pin),
+                Ok(None) => self.handoff(HandoffStep::AfterTrack).await,
+                Err(NoRoom) => return Err(TmuxError::AttachUnavailable(NO_ROOM.to_owned())),
+            }
         }
-        let shown = TabWindow {
-            window: found.window,
-            pane: found.pane,
-            name: found.name,
-        };
-        control
-            .track(&shown, true)
-            .ok()
-            .flatten()
-            .ok_or(TmuxError::NoSuchPane)
+        Err(TmuxError::AttachUnavailable(KEPT_CHANGING.to_owned()))
     }
 
     /// Closes a local control connection whose result never reached its view.
@@ -874,11 +939,29 @@ impl Control {
     /// adds or finds the pane, so no eviction falls between. `None` when
     /// there is no room. A pane is dropped only while it is hidden and no
     /// attach holds it, and the check and the drop are one step.
+    ///
+    /// The whole of it runs under the `extras` lock, which every eviction
+    /// takes: the check that the window is tracked and the pin of its pane
+    /// are one step with respect to eviction, with no lock released between.
+    /// With `pin` the answer is always a pin: a tracked window whose pane is
+    /// missing from the map is tracked again in the same step.
     fn track(&self, window: &TabWindow, pin: bool) -> Result<Option<PanePin>, NoRoom> {
-        if lock(&self.windows).contains_key(&window.window) {
-            return Ok(if pin { self.pin(window.pane) } else { None });
-        }
         let mut extras = lock(&self.extras);
+        if lock(&self.windows).contains_key(&window.window) {
+            #[cfg(test)]
+            if let Some(hook) = lock(&self.track_hook).clone() {
+                hook(self);
+            }
+            if !pin {
+                return Ok(None);
+            }
+            if let Some(held) = self.pin(window.pane) {
+                return Ok(Some(held));
+            }
+            // Tracked by id but its pane is not in the map: a window that was
+            // closed and listed again, or one whose pane changed. It is
+            // tracked again below, in this same step.
+        }
         let mut tries = extras.len();
         while extras.len() >= EXTRA_TRACKED && tries > 0 {
             tries -= 1;
@@ -904,7 +987,9 @@ impl Control {
             return Err(NoRoom);
         }
         let held = self.add(window, pin);
-        extras.push_back(window.window);
+        if !extras.contains(&window.window) {
+            extras.push_back(window.window);
+        }
         Ok(held)
     }
 
@@ -920,7 +1005,8 @@ impl Control {
     /// Starts tracking `window`'s pane, not shown yet: paused, so its
     /// output does not cross the link until a tab shows it.
     fn add(&self, window: &TabWindow, pin: bool) -> Option<PanePin> {
-        lock(&self.windows).insert(window.window, window.pane);
+        // The pane first, so a window that can be seen in the map has its
+        // pane there too.
         let held = {
             let mut panes = lock(&self.panes);
             let shared = panes.entry(window.pane).or_default();
@@ -929,6 +1015,7 @@ impl Control {
             }
             pin.then(|| PanePin(Arc::clone(shared)))
         };
+        lock(&self.windows).insert(window.window, window.pane);
         self.send(TmuxCommand::Pause { pane: window.pane });
         held
     }
