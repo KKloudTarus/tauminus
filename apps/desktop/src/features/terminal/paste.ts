@@ -42,14 +42,15 @@ export function pasteBody(data: string): string {
 }
 
 /**
- * Number of lines in a pasted chunk. Leading and trailing empty newlines do
- * not turn a single line (such as `"\rdrop\r"`) into a multi-line paste, while
- * `"a\nb"` and `"a\nb\nc\n"` count as 2 and 3 lines.
+ * Number of lines in a pasted chunk. A single trailing newline ends the last
+ * line rather than adding an extra empty line; leading blank lines and extra
+ * trailing newlines are counted because each newline submits a line to the
+ * shell (for example `"\n\necho pasted\n"` counts as 3 lines).
  */
 export function pasteLineCount(data: string): number {
   const body = pasteBody(data);
   if (body.length === 0) return 0;
-  const trimmed = body.replace(/^\n+|\n+$/gu, "");
+  const trimmed = body.endsWith("\n") ? body.slice(0, -1) : body;
   if (trimmed.length === 0) return body.length;
   return trimmed.split("\n").length;
 }

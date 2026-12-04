@@ -40,6 +40,9 @@ describe("isMultiLinePaste", () => {
     expect(isMultiLinePaste("echo 1\r\necho 2")).toBe(true);
     expect(isMultiLinePaste("\u001b[31mhello\nrm -rf /")).toBe(true);
     expect(isMultiLinePaste("\u001b[31mhello\rworld")).toBe(true);
+    expect(pasteLineCount("\n\necho pasted\n")).toBe(3);
+    expect(isMultiLinePaste("\n\necho pasted\n")).toBe(true);
+    expect(isMultiLinePaste("\necho pasted")).toBe(true);
   });
 
   it("ignores single keys, single-line pastes, escape sequences and IME input", () => {

@@ -598,6 +598,33 @@ describe("multi-line paste confirmation and targets", () => {
     expect(sessions.writes.get(controller.sessionId!)).toEqual([]);
   });
 
+  it("prompts for an unbracketed paste with leading blank lines without writing to the session", async () => {
+    const sessions = new FakeSessions();
+    const feed = new Feed({ paste: "ask" });
+    const controller = new TerminalController(sessions, {
+      spec: hostSpec("h-dev", "dev-box"),
+      config: feed,
+    });
+    controllers.push(controller);
+
+    const screen = await render(
+      <div style={{ width: 640, height: 320 }}>
+        <TerminalView controller={controller} className="h-full w-full" />
+      </div>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(controller.terminal.modes.bracketedPasteMode).toBe(false);
+
+    controller.terminal.paste("\n\necho pasted\n");
+
+    await expect.element(screen.getByTestId("paste-dialog")).toBeVisible();
+    expect(sessions.writes.get(controller.sessionId!)).toEqual([]);
+
+    await screen.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(screen.getByTestId("paste-dialog")).not.toBeInTheDocument();
+    expect(sessions.writes.get(controller.sessionId!)).toEqual([]);
+  });
+
   it("runs multiple startup snippets on an unguarded host without queuing a paste confirmation", async () => {
     const sessions = new FakeSessions();
     const feed = new Feed({ paste: "ask" });
