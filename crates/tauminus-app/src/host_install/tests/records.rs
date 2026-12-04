@@ -774,6 +774,7 @@ fn stored(r: &Rig, id: &str, binding: &str, started_ms: u64, phase: RunPhase) ->
             inherits_since_ms: None,
             endpoint: format!("ops@{binding}.example:22"),
             programs: String::new(),
+            unmarked: false,
         },
         phase,
         outcome: awaiting.then_some(StoredOutcome::Interrupted),
@@ -1678,5 +1679,73 @@ async fn a_restart_asks_the_stop_check_with_the_programs_of_the_runs_record() {
             "{argv:?}"
         );
     }
+    assert_eq!(after.status(&r.web).phase, PhaseName::Held);
+}
+
+/// The install step is sent, and the link drops before the pid marker of that step arrives. The
+/// earlier step (the index refresh) announced a pid that is gone: it says nothing of this step.
+#[tokio::test(start_paused = true)]
+async fn a_step_sent_without_its_marker_holds_the_slot_whatever_the_earlier_pid_says() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    // Every probe reads idle: the earlier pid is gone and no process is listed.
+    r.host.answer_idle(&["idle"; 1000]);
+    r.host.on_step(|words| {
+        if words.iter().any(|w| w == "install") {
+            Reply::LostUnmarked
+        } else {
+            Reply::Exit(0, "")
+        }
+    });
+    let status = r.install().await;
+    assert_eq!(status.phase, PhaseName::Held, "{status:?}");
+    // It stays held through the confirmation and the watcher.
+    tokio::time::advance(Duration::from_secs(120)).await;
+    settle().await;
+    assert_eq!(r.installs.status(&r.web).phase, PhaseName::Held);
+    // The row says the last step was sent without a marker, and a restart holds the slot too.
+    let row = r.runs.rows().pop().unwrap();
+    assert_eq!(row.phase, RunPhase::Held);
+    assert!(row.record.unmarked, "{row:?}");
+    let after = restarted(&r);
+    after.recover().await;
+    settle().await;
+    tokio::time::advance(Duration::from_secs(120)).await;
+    settle().await;
+    assert_eq!(after.status(&r.web).phase, PhaseName::Held);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_with_its_marker_and_a_pid_that_is_gone_frees_the_slot() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    r.host.answer_idle(&["idle"; 1000]);
+    r.host.on_step(|words| {
+        if words.iter().any(|w| w == "install") {
+            Reply::Lost
+        } else {
+            Reply::Exit(0, "")
+        }
+    });
+    let status = r.install().await;
+    assert_ne!(status.phase, PhaseName::Held, "{status:?}");
+    assert_eq!(r.installs.status(&r.web).phase, PhaseName::Ended);
+    let row = r.runs.rows().pop().unwrap();
+    assert!(!row.record.unmarked, "{row:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_crash_between_a_dispatch_and_its_marker_leaves_the_record_unmarked() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    r.host.marker.store(false, Ordering::SeqCst);
+    let run = running(&r).await;
+    // The row says a step was sent and said nothing of its process yet.
+    let row = r.runs.rows().pop().unwrap();
+    assert!(row.record.unmarked, "{row:?}");
+    run.abort();
+    let after = restarted(&r);
+    after.recover().await;
+    settle().await;
+    r.host.answer_idle(&["idle"; 1000]);
+    tokio::time::advance(Duration::from_secs(120)).await;
+    settle().await;
     assert_eq!(after.status(&r.web).phase, PhaseName::Held);
 }

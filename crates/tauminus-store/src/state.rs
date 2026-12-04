@@ -906,9 +906,9 @@ fn delete_by_key(conn: &Connection, sql: &str, key: &str) -> Result<bool, StateE
 fn upsert_install_run(tx: &Transaction<'_>, run: &InstallRunRecord) -> Result<(), StateError> {
     db(tx.execute(
         "INSERT INTO install_runs (id, host_id, runtime, account, argv, argv_digest,
-            binding, root, started_ms, ended_ms, phase, outcome, why, inherits_since_ms, endpoint, programs,
+            binding, root, started_ms, ended_ms, phase, outcome, why, inherits_since_ms, endpoint, programs, unmarked,
             seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
             (SELECT COALESCE(MAX(seq), 0) + 1 FROM install_runs))
          ON CONFLICT (id) DO UPDATE SET
             host_id = excluded.host_id, runtime = excluded.runtime,
@@ -917,7 +917,8 @@ fn upsert_install_run(tx: &Transaction<'_>, run: &InstallRunRecord) -> Result<()
             root = excluded.root, started_ms = excluded.started_ms,
             ended_ms = excluded.ended_ms, phase = excluded.phase,
             outcome = excluded.outcome, why = excluded.why,
-            inherits_since_ms = excluded.inherits_since_ms, endpoint = excluded.endpoint, programs = excluded.programs",
+            inherits_since_ms = excluded.inherits_since_ms, endpoint = excluded.endpoint, programs = excluded.programs,
+            unmarked = excluded.unmarked",
         params![
             run.id,
             run.host_id,
@@ -934,7 +935,8 @@ fn upsert_install_run(tx: &Transaction<'_>, run: &InstallRunRecord) -> Result<()
             run.why,
             run.inherits_since_ms,
             run.endpoint,
-            run.programs
+            run.programs,
+            run.unmarked
         ],
     ))?;
     Ok(())
@@ -1679,7 +1681,7 @@ impl StateStore for SqliteStateStore {
         self.run_sized(0, move |conn| {
             let mut statement = db(conn.prepare(
                 "SELECT id, host_id, runtime, account, argv, argv_digest, binding, root,
-                        started_ms, ended_ms, phase, outcome, why, inherits_since_ms, endpoint, programs
+                        started_ms, ended_ms, phase, outcome, why, inherits_since_ms, endpoint, programs, unmarked
                  FROM install_runs WHERE phase != 'ended' ORDER BY seq",
             ))?;
             let rows = db(statement.query_map([], |r| {
@@ -1700,6 +1702,7 @@ impl StateStore for SqliteStateStore {
                     inherits_since_ms: r.get(13)?,
                     endpoint: r.get(14)?,
                     programs: r.get(15)?,
+                    unmarked: r.get(16)?,
                 })
             }))?;
             let mut runs = Vec::new();

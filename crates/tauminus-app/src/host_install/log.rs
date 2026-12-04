@@ -22,48 +22,60 @@ const PENDING: usize = 4096;
 /// What the status view carries of the log: the tail of it.
 pub const VIEW_CAP: usize = 64 * 1024;
 
-/// The first line a step prints is `tauminus-pid N`, written by the step's own shell just before it
-/// becomes the program: the pid is the program's (or `sudo`'s), and it stays that pid while the
-/// installer runs. The line is taken out of the log and its number kept, so the stop of the run can
-/// be confirmed by that pid and not by what any process is named.
+/// A step prints `tauminus-pid N` first, from its own shell, just before it becomes the program: the
+/// pid is the program's (or `sudo`'s), and it stays that pid while the installer runs. A login banner
+/// may come before it, so the first few lines are looked at. The marker line is taken out of the
+/// log and its number kept, so the stop of the run can be confirmed by that pid and not by what any
+/// process is named; the lines before it are log text.
 #[derive(Debug, Default)]
 pub(super) struct PidMarker {
     head: Vec<u8>,
     done: bool,
     pid: Option<u32>,
+    /// Complete lines passed on so far.
+    seen: usize,
 }
 
-/// The longest first line looked at: the word, a space and ten digits fit well inside.
-const MARKER_CAP: usize = 40;
+/// The longest partial line held back: the word, a space and ten digits fit well inside.
+const MARKER_CAP: usize = 48;
+/// The most lines looked at.
+const MARKER_LINES: usize = 16;
 
 impl PidMarker {
-    /// What `bytes` leaves for the log, and whether the marker was just read.
+    /// What `bytes` leaves for the log. Complete lines go on as they come, the marker line aside;
+    /// only the end of an unfinished line waits for its newline.
     pub(super) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         if self.done {
             return bytes.to_vec();
         }
         self.head.extend_from_slice(bytes);
-        let line_end = self.head.iter().position(|b| *b == b'\n');
-        if line_end.is_none() && self.head.len() < MARKER_CAP {
-            return Vec::new();
-        }
-        self.done = true;
-        let head = std::mem::take(&mut self.head);
-        let Some(end) = line_end else {
-            return head;
-        };
-        let number = head[..end]
-            .strip_prefix(b"tauminus-pid ")
-            .and_then(|n| std::str::from_utf8(n).ok())
-            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|n| n.parse::<u32>().ok());
-        match number {
-            Some(pid) => {
+        let mut shown = Vec::new();
+        while let Some(at) = self.head.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.head.drain(..=at).collect();
+            let number = line[..line.len() - 1]
+                .strip_prefix(b"tauminus-pid ")
+                .and_then(|n| std::str::from_utf8(n).ok())
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|n| n.parse::<u32>().ok());
+            if let Some(pid) = number {
                 self.pid = Some(pid);
-                head[end + 1..].to_vec()
+                self.done = true;
+                shown.append(&mut self.head);
+                return shown;
             }
-            None => head,
+            shown.extend_from_slice(&line);
+            self.seen += 1;
+            if self.seen >= MARKER_LINES {
+                // Not announced in the first lines: it is not coming.
+                self.done = true;
+                shown.append(&mut self.head);
+                return shown;
+            }
         }
+        if self.head.len() >= MARKER_CAP {
+            shown.append(&mut self.head);
+        }
+        shown
     }
 
     /// What is still held at the end of the step.
@@ -463,21 +475,43 @@ mod tests {
     }
 
     #[test]
-    fn anything_but_the_pid_line_first_is_log_text() {
-        for first in [
-            &b"E: Could not get lock\n"[..],
-            b"tauminus-pid x\n",
-            b"tauminus-pid \n",
-        ] {
+    fn a_banner_before_the_marker_is_log_text_and_the_marker_is_still_found() {
+        let mut marker = PidMarker::default();
+        assert_eq!(
+            marker.feed(b"Welcome to host\nLast login: now\ntauminus-pid 99\nreading lists\n"),
+            b"Welcome to host\nLast login: now\nreading lists\n"
+        );
+        assert_eq!(marker.take_pid(), Some(99));
+        // Lines go on as they come, with the marker aside, even in pieces.
+        let mut marker = PidMarker::default();
+        assert_eq!(marker.feed(b"banner\ntauminus"), b"banner\n");
+        assert_eq!(marker.feed(b"-pid 5\nout\n"), b"out\n");
+        assert_eq!(marker.take_pid(), Some(5));
+    }
+
+    #[test]
+    fn a_marker_that_does_not_come_in_the_first_lines_is_not_looked_for() {
+        let mut marker = PidMarker::default();
+        let noise: Vec<u8> = (0..20)
+            .flat_map(|n| format!("line {n}\n").into_bytes())
+            .collect();
+        assert_eq!(
+            marker.feed(&noise),
+            noise[..noise.iter().position(|_| false).unwrap_or(noise.len())]
+        );
+        assert_eq!(marker.take_pid(), None);
+        // After the lines that are looked at, a marker is log text.
+        assert_eq!(marker.feed(b"tauminus-pid 7\n"), b"tauminus-pid 7\n");
+        assert_eq!(marker.take_pid(), None);
+        for bad in [&b"tauminus-pid x\n"[..], b"tauminus-pid \n"] {
             let mut marker = PidMarker::default();
-            assert_eq!(marker.feed(first), first);
+            assert_eq!(marker.feed(bad), bad);
             assert_eq!(marker.take_pid(), None);
         }
-        // A first line that never ends is released once it is too long to be the marker.
+        // A long unfinished line is released, and a step that said less than a line gives it back.
         let mut marker = PidMarker::default();
         let long = vec![b'a'; 64];
         assert_eq!(marker.feed(&long), long);
-        // And a step that said less than a line gives it back at the end.
         let mut marker = PidMarker::default();
         assert_eq!(marker.feed(b"done"), b"");
         assert_eq!(marker.flush(), b"done");

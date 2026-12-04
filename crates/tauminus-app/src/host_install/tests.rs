@@ -32,6 +32,8 @@ enum Reply {
     /// This many bytes of output in chunks, then this exit code.
     Big(usize, i32),
     Lost,
+    /// The link drops after the command was sent and before its pid marker arrived.
+    LostUnmarked,
     /// The channel closed with no exit report from the server: what the adapter returns for it.
     ClosedWithoutExit,
     Hang,
@@ -82,6 +84,10 @@ struct Host {
     /// adapter waits for a channel to open. `opening` is told when a call starts to wait.
     open_gate: Mutex<Option<Arc<Notify>>>,
     opening: Notify,
+    /// Each step prints its pid marker first, as the step script does. Off, a step says nothing of
+    /// its pid: a link that dropped, or a banner, before the marker.
+    marker: AtomicBool,
+    next_pid: std::sync::atomic::AtomicU32,
     /// The exit code of a step that waits on a gate, once it is released.
     gate_exit: std::sync::atomic::AtomicI32,
     /// A step that waits on a gate loses its link when it is released.
@@ -125,6 +131,8 @@ impl Host {
             confirm_stops: AtomicBool::new(false),
             open_gate: Mutex::new(None),
             opening: Notify::new(),
+            marker: AtomicBool::new(true),
+            next_pid: std::sync::atomic::AtomicU32::new(1000),
             gate_exit: std::sync::atomic::AtomicI32::new(0),
             gate_lost: AtomicBool::new(false),
             refused: AtomicUsize::new(0),
@@ -226,6 +234,7 @@ impl Host {
     ) -> Result<ExecOutput, ExecError> {
         let seen = Self::classify(&request);
         let token = request.argv.get(4).cloned().unwrap_or_default();
+        let request_unmarked = request.argv.get(7).cloned();
         locked(&self.seen).push(seen.clone());
         let cap = request.max_output;
         locked(&self.requests).push(request);
@@ -259,7 +268,13 @@ impl Host {
                 if let Some(hook) = hook {
                     hook();
                 }
-                let reply = locked(&self.idle).pop_front().unwrap_or("idle");
+                let mut reply = locked(&self.idle).pop_front().unwrap_or("idle");
+                // A check told the last command never said which process it is cannot answer idle:
+                // the script holds the slot on that alone.
+                let unmarked = request_unmarked.as_deref() == Some("1");
+                if unmarked && reply == "idle" {
+                    reply = "unknown";
+                }
                 Ok(done(
                     0,
                     &format!(
@@ -279,7 +294,13 @@ impl Host {
             }
             Seen::Step(words) => {
                 let table = Arc::clone(&locked(&self.steps));
-                match table(&words) {
+                let reply = table(&words);
+                // Every step prints its pid first, unless the link drops before it can.
+                if self.marker.load(Ordering::SeqCst) && !matches!(reply, Reply::LostUnmarked) {
+                    let pid = self.next_pid.fetch_add(1, Ordering::SeqCst);
+                    emit(format!("tauminus-pid {pid}\n").as_bytes());
+                }
+                match reply {
                     Reply::Exit(code, text) => {
                         emit(text.as_bytes());
                         Ok(done(code, text))
@@ -295,7 +316,7 @@ impl Host {
                         }
                         Ok(done(code, ""))
                     }
-                    Reply::Lost => Err(ExecError::Unreachable("gone".into())),
+                    Reply::Lost | Reply::LostUnmarked => Err(ExecError::Unreachable("gone".into())),
                     Reply::ClosedWithoutExit => Err(ExecError::Unreachable(
                         "the channel closed without an exit report".into(),
                     )),

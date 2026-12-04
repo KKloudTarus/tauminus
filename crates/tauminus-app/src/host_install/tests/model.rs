@@ -65,11 +65,15 @@ enum Ev {
     /// The same, but the retry sends its command before it is cancelled: it changed the host, so
     /// its stop is a new interruption that the close of the first cannot end.
     HeldCloseDispatchCancel,
+    /// The steps that begin from now on never get their pid marker through.
+    MarkerOff,
+    /// The steps that begin from now on announce their pid first.
+    MarkerOn,
     /// A claim whose first write is slow: a check in flight completes while it is pending.
     ClaimSlow,
 }
 
-const EVENTS: [Ev; 24] = [
+const EVENTS: [Ev; 26] = [
     Ev::Claim,
     Ev::Retry,
     Ev::Cancel,
@@ -92,6 +96,8 @@ const EVENTS: [Ev; 24] = [
     Ev::CancelWhileOpening,
     Ev::HeldCloseCancel,
     Ev::HeldCloseDispatchCancel,
+    Ev::MarkerOff,
+    Ev::MarkerOn,
     Ev::CloseFailsOnce,
     Ev::CloseFailsTwice,
 ];
@@ -121,6 +127,9 @@ struct Hold {
     binding: &'static str,
     /// A cancel was asked, or the process restarted: only a confirmation frees the slot.
     stopped: bool,
+    /// The command was sent and never said which process it is (its marker did not come), so
+    /// nothing can tell its installer gone and the slot stays held.
+    unmarked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +192,8 @@ struct Sim {
     log: Vec<Ev>,
     /// Bindings with a row that a refused write left behind the memory: their rows may lag.
     ghost: Vec<&'static str>,
+    /// Steps print their pid marker (the fake host does as the step script does).
+    marker: bool,
     /// The interruptions the last event resolved: put back if the store refused the close.
     removed: Vec<Open>,
     /// The endpoints whose interruption the last event closed for good.
@@ -220,6 +231,7 @@ impl Sim {
             n: 0,
             log: Vec::new(),
             ghost: Vec::new(),
+            marker: true,
             removed: Vec::new(),
             closed: Vec::new(),
             failures_seen: 0,
@@ -250,7 +262,9 @@ impl Sim {
         let Some(hold) = self.model.hold.clone() else {
             return;
         };
-        if hold.stopped && !self.model.alive && self.model.now == hold.binding {
+        // A command sent without its marker is never confirmed gone: no pid, and a listing cannot
+        // free it.
+        if hold.stopped && !hold.unmarked && !self.model.alive && self.model.now == hold.binding {
             self.model.hold = None;
             self.model.open.retain(|o| o.binding != hold.binding);
             self.model.open.push(Open {
@@ -274,6 +288,10 @@ impl Sim {
             Ev::Claim | Ev::Retry => self.claim(ev, false).await,
             Ev::ClaimSlow => self.claim(ev, true).await,
             Ev::CancelWhileOpening => self.cancel_while_opening().await,
+            Ev::MarkerOff | Ev::MarkerOn => {
+                self.marker = ev == Ev::MarkerOn;
+                self.r.host.marker.store(self.marker, Ordering::SeqCst);
+            }
             Ev::HeldCloseCancel => self.held_close_cancel(false).await,
             Ev::HeldCloseDispatchCancel => self.held_close_cancel(true).await,
             Ev::OfferOnly => {
@@ -443,6 +461,7 @@ impl Sim {
                 self.model.hold = Some(Hold {
                     binding: self.model.now,
                     stopped: false,
+                    unmarked: !self.marker,
                 });
                 self.model.alive = true;
             }
@@ -531,7 +550,9 @@ impl Sim {
     /// and the close then lands or is refused, as the store was told. Nothing was sent, so no
     /// installer exists after it.
     async fn held_close_cancel(&mut self, dispatch: bool) {
-        if !self.plannable() {
+        // A retry that dispatches without its marker would stay held, which the other events
+        // cover: this one is about a retry whose installer is known gone.
+        if !self.plannable() || (dispatch && !self.marker) {
             return;
         }
         if self.model.check.is_none() {
@@ -803,6 +824,8 @@ impl Sim {
             Ev::CloseFailsOnce,
             Ev::CloseFailsTwice,
             Ev::Dismiss,
+            Ev::MarkerOff,
+            Ev::MarkerOn,
         ];
         if self.plannable() {
             events.extend([
@@ -1063,6 +1086,16 @@ impl Sim {
             }
         }
         let status = self.installs.status(&self.r.web);
+        if self
+            .model
+            .hold
+            .as_ref()
+            .is_some_and(|h| h.stopped && h.unmarked)
+        {
+            // I8: a step that was sent without a confirmed exit never frees the slot.
+            assert_eq!(status.phase, PhaseName::Held, "I8 {log}");
+            return;
+        }
         assert!(
             !matches!(
                 status.phase,
@@ -1424,5 +1457,37 @@ fn a_dispatching_retry_keeps_its_own_interruption_whatever_becomes_of_the_close(
             HeldCloseDispatchCancel,
             Restart,
         ],
+    ]);
+}
+
+/// A step is sent and its marker never comes (the link drops, a banner hides it): the pid of any
+/// earlier step says nothing of it, and nothing frees the slot, in this process or after a restart.
+/// With the marker the same ordering frees it.
+#[test]
+fn a_sent_step_without_its_marker_never_frees_the_slot() {
+    use Ev::{Cancel, Claim, ConfirmStop, LostLink, MarkerOff, MarkerOn, Restart, WatcherTick};
+    run_all(vec![
+        vec![
+            MarkerOff,
+            Claim,
+            LostLink,
+            ConfirmStop,
+            WatcherTick,
+            Restart,
+            ConfirmStop,
+        ],
+        vec![
+            MarkerOff,
+            Claim,
+            Cancel,
+            ConfirmStop,
+            Restart,
+            WatcherTick,
+            ConfirmStop,
+        ],
+        // With the marker, the stop is confirmed and the slot is free.
+        vec![MarkerOff, MarkerOn, Claim, LostLink, ConfirmStop, Restart],
+        // The marker turns off after a run began with it: that run is marked.
+        vec![Claim, MarkerOff, Cancel, ConfirmStop, Restart],
     ]);
 }

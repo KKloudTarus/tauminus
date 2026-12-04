@@ -280,6 +280,7 @@ impl HostInstalls {
             // The adapter may wait for a channel or a permit after the gate above. It awaits this
             // once the program can start and sends in the next statement: the same checks, read
             // again, decide that last moment.
+            self.begin_step(host);
             let decided = Arc::new(Mutex::new(None));
             let dispatch = self.dispatch(host, claimed, &decided);
             let called = tokio::time::timeout_at(
@@ -314,6 +315,7 @@ impl HostInstalls {
                 && let Some(slot) = locked(&self.slots).get_mut(host)
             {
                 slot.sent = true;
+                slot.command.sent = true;
             }
             if matches!(called, Ok(Ok(Run::NotSent))) {
                 // Nothing was sent. A refusal the check left unrecorded denies.
@@ -484,6 +486,7 @@ impl HostInstalls {
             token.clone(),
             held.pid.map(|p| p.to_string()).unwrap_or_default(),
             held.programs.clone(),
+            if held.unmarked { "1" } else { "" }.to_owned(),
         ]);
         idle.max_output = facts::IDLE_REPLY_CAP;
         idle.timeout = IDLE_TIMEOUT;
@@ -563,6 +566,9 @@ pub(super) struct Held {
     pub(super) root: bool,
     /// The pid the installer's command announced, when this process saw it.
     pub(super) pid: Option<u32>,
+    /// The last step was sent and never said which process it is: a restart, a dropped link, or a
+    /// banner before its marker. Nothing but its own pid can free the slot.
+    pub(super) unmarked: bool,
     /// The names and the canonical path of the manager, from the record of the run.
     pub(super) programs: String,
 }

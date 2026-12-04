@@ -699,6 +699,10 @@ case $pid in ''|*[!0-9]*) pid='';; esac
 # joined by `|`: what a restarted process knows of the installer, from its record. It adds to the
 # fixed names below and can only hold the slot.
 progs=${{3:-}}
+# The fourth word, when set, says the last command was sent and never said which process it is: no
+# pid is believed, and the listing can only hold the slot.
+unmarked=${{4:-}}
+[ -z "$unmarked" ] || pid=''
 case $progs in *[!A-Za-z0-9._+/|-]*) progs='';; esac
 extra=''
 paths=''
@@ -716,6 +720,7 @@ say() {{ printf '%s\ntauminus-end %s\n' "$1" "$tok"; exit 0; }}
 # any process is named and whoever owns it. Only a ps that can show pid 1 is believed. The listing
 # below is then a check that can hold the slot and never free it.
 only_holds=''
+[ -z "$unmarked" ] || only_holds=1
 if [ -n "$pid" ]; then
   only_holds=1
   p1=$(ps -p 1 -o pid= 2>/dev/null)

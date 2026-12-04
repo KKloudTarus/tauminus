@@ -237,6 +237,8 @@ pub struct InstallRunRecord {
     pub endpoint: String,
     /// The names and the canonical path of the manager the plan ran, joined by `|`.
     pub programs: String,
+    /// The last command was sent and never said which process it is.
+    pub unmarked: bool,
     /// The installer ran as root or through `sudo`, so a check must see root's processes.
     pub root: bool,
     pub started_ms: i64,

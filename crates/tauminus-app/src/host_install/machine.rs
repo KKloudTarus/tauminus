@@ -16,8 +16,8 @@
 use super::run::Held;
 use super::{
     Arc, Claimed, Difference, Event, HostInstalls, HostRef, InstallRuns, Interruption, Mutex,
-    Outcome, Pending, Phase, PlanId, RunPhase, RunRecord, Slot, StoredOutcome, StoredRun, locked,
-    record,
+    Outcome, Pending, Phase, PlanId, RunPhase, RunRecord, Slot, StepState, StoredOutcome,
+    StoredRun, locked, record,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -361,8 +361,33 @@ impl HostInstalls {
 
     /// The command of the run said which process it became.
     pub(super) fn set_installer_pid(&self, host: &HostRef, pid: u32) {
-        if let Some(slot) = locked(&self.slots).get_mut(host) {
-            slot.installer_pid = Some(pid);
+        let mut slots = locked(&self.slots);
+        if let Some(slot) = slots.get_mut(host) {
+            slot.command.pid = Some(pid);
+            slot.command.marker_seen = true;
+            self.record_step_state(slot, false);
+        }
+    }
+
+    /// A step begins: nothing is known of it yet, whatever the step before it announced. The record
+    /// says so until the marker comes, so that a restart in between holds the slot.
+    pub(super) fn begin_step(&self, host: &HostRef) {
+        let mut slots = locked(&self.slots);
+        if let Some(slot) = slots.get_mut(host) {
+            slot.command = StepState::default();
+            self.record_step_state(slot, true);
+        }
+    }
+
+    /// Keeps the record's flag, and its row while the run is running, in step with the step.
+    fn record_step_state(&self, slot: &mut Slot, unmarked: bool) {
+        let Some(record) = slot.record.as_mut() else {
+            return;
+        };
+        record.unmarked = unmarked;
+        if matches!(slot.phase, Phase::Running { .. }) {
+            let row = row(record.clone(), RunPhase::Running, None, None, None);
+            drop(self.queue(vec![row]));
         }
     }
 
@@ -426,7 +451,8 @@ impl HostInstalls {
         Some(Held {
             binding,
             root,
-            pid: slot.installer_pid,
+            pid: slot.command.pid,
+            unmarked: slot.command.unmarked() || slot.record.as_ref().is_some_and(|r| r.unmarked),
             programs: slot
                 .record
                 .as_ref()

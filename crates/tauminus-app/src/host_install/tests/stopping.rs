@@ -268,6 +268,8 @@ async fn a_lease_bound_to_another_endpoint_never_frees_a_held_slot_whatever_the_
 async fn the_stop_check_carries_the_pid_the_installer_announced_and_the_log_never_shows_it() {
     let r = rig(FACTS_APT_USER).checked().await;
     r.host.answer_idle(&["busy"; 1000]);
+    // The step announces its pid itself, in its own output.
+    r.host.marker.store(false, Ordering::SeqCst);
     r.host
         .on_step(|_| Reply::SayThenHang("tauminus-pid 4242\nreading package lists\n"));
     let plan = r.plan().await.unwrap();

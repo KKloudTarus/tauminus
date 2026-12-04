@@ -38,6 +38,9 @@ pub struct RunRecord {
     /// check matches a process against when a restart has lost the pid. Empty for a row written
     /// before this was kept, which falls back to the fixed names.
     pub programs: String,
+    /// The last command of the run was sent and never said which process it is. A restart cannot
+    /// tell its installer gone by any pid, so it holds the slot on this alone.
+    pub unmarked: bool,
     /// The installer ran as root or through `sudo`.
     pub root: bool,
     pub started_ms: u64,
@@ -127,6 +130,7 @@ impl HostInstalls {
             binding: plan.binding.clone(),
             endpoint: plan.endpoint.clone(),
             programs: plan.programs.clone(),
+            unmarked: false,
             // Every install runs as root or through `sudo`: the stop check must see root.
             root: true,
             started_ms: self.clock.unix_ms(),
@@ -426,6 +430,8 @@ impl HostInstalls {
             root: record.root,
             pid: None,
             programs: record.programs.clone(),
+            // What the record kept: a step was sent and its marker never came.
+            unmarked: record.unmarked,
         };
         let mut slots = locked(&self.slots);
         let slot = slots.entry(host.clone()).or_insert_with(Slot::new);
@@ -443,6 +449,7 @@ impl HostInstalls {
                     root: shown.root,
                     pid: None,
                     programs: shown.programs.clone(),
+                    unmarked: shown.unmarked,
                 },
             ));
             slot.pending.push(Pending {

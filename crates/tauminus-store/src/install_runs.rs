@@ -75,6 +75,7 @@ fn encode(run: &StoredRun) -> Option<InstallRunRecord> {
         binding: record.binding.clone(),
         endpoint: record.endpoint.clone(),
         programs: record.programs.clone(),
+        unmarked: record.unmarked,
         root: record.root,
         started_ms: i64::try_from(record.started_ms).ok()?,
         ended_ms: run.ended_ms.map(i64::try_from).transpose().ok()?,
@@ -116,6 +117,7 @@ fn decode(row: &InstallRunRecord) -> Option<StoredRun> {
             binding: row.binding.clone(),
             endpoint: row.endpoint.clone(),
             programs: row.programs.clone(),
+            unmarked: row.unmarked,
             root: row.root,
             started_ms: u64::try_from(row.started_ms).ok()?,
             inherits_since_ms: row.inherits_since_ms.map(u64::try_from).transpose().ok()?,
@@ -199,6 +201,7 @@ mod tests {
                 inherits_since_ms: None,
                 endpoint: "ops@web.example:22".into(),
                 programs: "apt|apt-get|dpkg|/usr/bin/apt-get".into(),
+                unmarked: false,
             },
             phase,
             outcome: if awaiting {

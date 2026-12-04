@@ -281,7 +281,27 @@ struct Slot {
     result_binding: Option<Binding>,
     /// The pid the last command announced: the installer, or the `sudo` that runs it. It lives as
     /// long as the installer does, so its absence confirms the stop.
-    installer_pid: Option<u32>,
+    command: StepState,
+}
+
+/// What the run knows of the command that is running, or ran last. It is scoped to that one step:
+/// when a step begins, nothing is known of it, and the pid of an earlier step, which has exited,
+/// says nothing of this one.
+#[derive(Debug, Clone, Copy, Default)]
+struct StepState {
+    /// The step the adapter took (it may have run, and may still).
+    sent: bool,
+    /// The pid the step announced, once its marker arrived.
+    pid: Option<u32>,
+    marker_seen: bool,
+}
+
+impl StepState {
+    /// A step was sent and has not said which process it is: its installer cannot be told gone by
+    /// any pid, and the listing alone cannot free the slot.
+    fn unmarked(self) -> bool {
+        self.sent && !self.marker_seen
+    }
 }
 
 /// An interruption that no check has resolved: the host is unknown on `binding` since `since_ms`.
@@ -343,7 +363,7 @@ impl Slot {
             pending: Vec::new(),
             sent: false,
             result_binding: None,
-            installer_pid: None,
+            command: StepState::default(),
         }
     }
 }
@@ -841,7 +861,7 @@ impl HostInstalls {
         let (stop, watcher) = watch::channel(false);
         slot.stop = Some(stop);
         slot.result_binding = Some(plan.binding.clone());
-        slot.installer_pid = None;
+        slot.command = StepState::default();
         Ok(Claimed {
             plan,
             stopped: watcher,
