@@ -117,6 +117,15 @@ export type SessionSpec =
    */
   | { kind: "unavailable"; label: string; message: string; saved: PaneLaunchSpec };
 
+/** One page of a session's windows. */
+export interface WindowPage {
+  /** Every window the session has. */
+  total: number;
+  /** How many match the query. */
+  matched: number;
+  windows: TabWindowView[];
+}
+
 /** How a session reached the view, once the backend confirmed its key. */
 export type RuntimeAttached = {
   key: SessionKeyView;
@@ -126,8 +135,10 @@ export type RuntimeAttached = {
   | {
       path: "control";
       control: number;
-      /** Every window of the session; the first one is shown in the pane that attached. */
+      /** The first 256 windows of the session; the first one is shown in the pane that attached. */
       windows: TabWindowView[];
+      /** How many windows the session has: past 256, the rest are found with `windowsPage`. */
+      total: number;
     }
 );
 
@@ -433,7 +444,7 @@ async function openRuntime(
     runtime?.attached({ path: "pty", key: view.key, witness: view.witness ?? 0 });
     return { status: "ok", data: view.session };
   }
-  const { control, windows } = view;
+  const { control, windows, total } = view;
   // The session exists from here on. Its key goes to the pane before the
   // first window attaches, so a link that drops in between leaves a retry
   // that attaches this session and never creates another.
@@ -473,6 +484,7 @@ async function openRuntime(
         witness: view.witness ?? 0,
         control,
         windows,
+        total,
       });
       adopted = true;
       receive = publish;
@@ -496,9 +508,17 @@ export interface RuntimeClient {
   newWindow(control: number): Promise<void>;
   /** Leaves the session running in tmux and stops showing it. */
   detach(control: number): Promise<void>;
+  /**
+   * A page of the session's windows whose name or number holds `query`, read
+   * from tmux now: the way to a window the bar does not list. Each window on
+   * the page can be shown.
+   */
+  windowsPage(control: number, query: string, offset: number, limit: number): Promise<WindowPage>;
 }
 
 export const tauriRuntime: RuntimeClient = {
   newWindow: (control) => done(commands.runtimeWindowNew(control)),
   detach: (control) => done(commands.runtimeDetach(control)),
+  windowsPage: (control, query, offset, limit) =>
+    unwrap(commands.runtimeWindows(control, query, offset, limit)),
 };

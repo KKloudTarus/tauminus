@@ -503,6 +503,178 @@ async fn a_flood_of_windows_is_counted_not_stored_and_costs_few_listings() {
     );
 }
 
+fn many_windows(count: usize) -> Vec<String> {
+    (1..=count).map(|n| format!("@{n} %{n} 1 w{n}")).collect()
+}
+
+fn totals(world: &World) -> Vec<usize> {
+    world
+        .topology
+        .events()
+        .iter()
+        .filter_map(|e| match e {
+            TopologyEvent::Total { total } => Some(*total),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn windows_past_the_limit_are_counted_listed_by_page_and_can_be_shown() {
+    for count in [257, 1000] {
+        let lines = many_windows(count);
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let world = world("3.4", &refs);
+        let opened = world.open().await.unwrap();
+        // The bar gets the first 256 and the count of all.
+        assert_eq!(opened.windows.len(), MAX_WINDOWS, "{count}");
+        assert_eq!(opened.total, count);
+        assert_eq!(
+            world.tmuxes.omitted_windows(opened.control).unwrap(),
+            count - MAX_WINDOWS
+        );
+        // A search finds a window past the limit, by name or by number.
+        for query in ["w257", "257"] {
+            let page = world
+                .tmuxes
+                .windows_page(opened.control, query, 0, 10)
+                .await
+                .unwrap();
+            assert_eq!(page.total, count);
+            assert!(
+                page.items.iter().any(|w| w.window == WindowId(257)),
+                "{query}"
+            );
+        }
+        // Showing it works: the pane attaches and its screen is read.
+        let page = world
+            .tmuxes
+            .windows_page(opened.control, "w257", 0, 10)
+            .await
+            .unwrap();
+        let target = page
+            .items
+            .iter()
+            .find(|w| w.window == WindowId(257))
+            .unwrap();
+        let shown = world
+            .tmuxes
+            .attach_pane(
+                opened.control,
+                target.pane,
+                TerminalSize::default(),
+                Sink::default(),
+            )
+            .await;
+        assert!(shown.is_ok(), "{count}: {shown:?}");
+        until("its screen was read", || {
+            world
+                .tmux
+                .commands()
+                .iter()
+                .any(|c| c.starts_with("capture-pane") && c.contains("%257"))
+        })
+        .await;
+        // The count is exact on a page, and a page is bounded.
+        let all = world
+            .tmuxes
+            .windows_page(opened.control, "", 0, 100_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            (all.total, all.matched, all.items.len()),
+            (count, count, MAX_PAGE)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_window_added_at_the_limit_and_one_closed_or_renamed_past_it_are_followed() {
+    let lines = many_windows(MAX_WINDOWS);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    let opened = world.open().await.unwrap();
+    assert_eq!(
+        (opened.windows.len(), opened.total),
+        (MAX_WINDOWS, MAX_WINDOWS)
+    );
+    // New window at 256: not in the bar's list, counted, and found by a page.
+    world.tmuxes.new_window(opened.control).unwrap();
+    until("the count", || totals(&world).contains(&(MAX_WINDOWS + 1))).await;
+    let page = world
+        .tmuxes
+        .windows_page(opened.control, "new", 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(
+        world
+            .tmuxes
+            .attach_pane(
+                opened.control,
+                page.items[0].pane,
+                TerminalSize::default(),
+                Sink::default()
+            )
+            .await
+            .is_ok()
+    );
+    // A window past the limit renamed on the host reaches the bar as an event,
+    // and one closed there lowers the count.
+    world
+        .tmux
+        .emit(format!("%window-renamed @{} renamed\n", page.items[0].window.0).as_bytes())
+        .await;
+    until("the rename", || {
+        world
+            .topology
+            .events()
+            .iter()
+            .any(|e| matches!(e, TopologyEvent::Renamed { name, .. } if name == "renamed"))
+    })
+    .await;
+    world
+        .tmux
+        .emit(format!("%window-close @{}\n", page.items[0].window.0).as_bytes())
+        .await;
+    until("the lower count", || {
+        totals(&world).last() == Some(&MAX_WINDOWS)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn what_a_client_tracks_stays_bounded_however_many_windows_are_paged() {
+    let lines = many_windows(1000);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    let opened = world.open().await.unwrap();
+    let bound = MAX_WINDOWS + EXTRA_TRACKED;
+    // Page through every window, ten times over.
+    for _ in 0..10 {
+        let mut offset = 0;
+        while offset < 1000 {
+            let page = world
+                .tmuxes
+                .windows_page(opened.control, "", offset, MAX_PAGE)
+                .await
+                .unwrap();
+            offset += MAX_PAGE;
+            let controls = lock(&world.tmuxes.controls);
+            let control = &controls[&opened.control];
+            assert!(lock(&control.windows).len() <= bound);
+            assert!(lock(&control.panes).len() <= bound);
+            assert!(lock(&control.extras).len() <= EXTRA_TRACKED);
+            // Each window of the page just offered can be shown.
+            assert!(
+                page.items
+                    .iter()
+                    .all(|w| lock(&control.windows).contains_key(&w.window))
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn windows_added_closed_renamed_and_replaced_reach_the_view() {
     let world = world("3.4", &["@1 %1 1 shell"]);
@@ -1489,6 +1661,71 @@ mod real {
                 .any(|e| matches!(e, TopologyEvent::Ended { .. })),
             "tmux kept running"
         );
+        tmuxes.detach(opened.control).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "runs tmux, in a folder of its own"]
+    async fn real_tmux_reaches_and_shows_a_window_past_the_limit() {
+        let rig = rig("tauminus-many");
+        rig.server
+            .tmux(&[
+                "new-session",
+                "-d",
+                "-s",
+                "work",
+                "-x",
+                "100",
+                "-y",
+                "30",
+                "-n",
+                "w1",
+            ])
+            .await;
+        // 300 windows, the last of which the bar cannot list.
+        for n in 2..=300 {
+            rig.server
+                .tmux(&["new-window", "-d", "-t", "work:", "-n", &format!("w{n}")])
+                .await;
+        }
+        let identity = rig.server.identity("work").await;
+        let topology = Topology::default();
+        let opened = control(
+            rig.attach(&identity, &topology, &Sink::default())
+                .await
+                .unwrap(),
+        );
+        let (sessions, tmuxes) = (&rig.sessions, &rig.tmuxes);
+        assert_eq!((opened.windows.len(), opened.total), (MAX_WINDOWS, 300));
+        let page = tmuxes
+            .windows_page(opened.control, "w300", 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 300);
+        let last = page
+            .items
+            .iter()
+            .find(|w| w.name == "w300")
+            .expect("window 300 is listed")
+            .clone();
+        let sink = Sink::default();
+        let id = tmuxes
+            .attach_pane(
+                opened.control,
+                last.pane,
+                TerminalSize::new(100, 30).unwrap(),
+                sink.clone(),
+            )
+            .await
+            .unwrap();
+        sessions
+            .write(id, "echo past-the-limit-$((6*7))\r".into())
+            .await
+            .unwrap();
+        until("the echo of window 300", || {
+            sink.text().contains("past-the-limit-42")
+        })
+        .await;
         tmuxes.detach(opened.control).unwrap();
     }
 

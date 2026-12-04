@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import type { AppShell } from "@/app/shell.ts";
 import { cx } from "@/design/cx.ts";
@@ -14,36 +14,166 @@ import { cx } from "@/design/cx.ts";
 export function WindowBar({ shell, tabId }: { shell: AppShell; tabId: string }) {
   const bars = useSyncExternalStore(shell.runtimeTabs.subscribe, shell.runtimeTabs.getBars);
   const bar = bars.get(tabId);
+  const [listing, setListing] = useState(false);
   if (!bar) return null;
   return (
+    <>
+      <div
+        role="tablist"
+        aria-label={`tmux windows in ${bar.label}`}
+        data-testid="window-bar"
+        className="mb-1 flex min-w-0 shrink-0 items-center gap-1 overflow-x-auto rounded-[var(--tm-radius)] border border-line bg-surface-1 px-2 py-1 text-xs"
+      >
+        <span className="shrink-0 pr-1 text-muted">{bar.windows.length} windows</span>
+        {bar.windows.map((w) => (
+          <button
+            key={w.window}
+            type="button"
+            role="tab"
+            aria-selected={bar.active === w.window}
+            data-window={w.window}
+            className={cx(
+              "shrink-0 rounded px-2 py-0.5 outline-none focus-visible:ring-2 focus-visible:ring-focus-border",
+              bar.active === w.window
+                ? "bg-terminal text-foreground"
+                : "text-muted hover:bg-hover hover:text-foreground",
+            )}
+            onClick={() => {
+              shell.runtimeTabs.switchWindow(tabId, w.window);
+              shell.focusActivePane();
+            }}
+          >
+            <span className="font-mono">{w.window}</span> {w.name}
+          </button>
+        ))}
+        {bar.more > 0 && (
+          <button
+            type="button"
+            data-testid="window-overflow"
+            aria-expanded={listing}
+            className="shrink-0 rounded border border-line px-2 py-0.5 text-muted outline-none hover:bg-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-focus-border"
+            onClick={() => setListing((open) => !open)}
+          >
+            {bar.more} more {bar.more === 1 ? "window" : "windows"}
+          </button>
+        )}
+      </div>
+      {listing && bar.more > 0 && (
+        <WindowList shell={shell} tabId={tabId} onClose={() => setListing(false)} />
+      )}
+    </>
+  );
+}
+
+/** Windows asked for at a time. */
+const PAGE = 50;
+
+/**
+ * The windows the bar does not list: a search over the session's windows by
+ * name or number, read from the host a page at a time, and a way to show any
+ * of them.
+ */
+function WindowList({
+  shell,
+  tabId,
+  onClose,
+}: {
+  shell: AppShell;
+  tabId: string;
+  onClose: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [found, setFound] = useState<{
+    windows: readonly { window: number; pane: number; name: string }[];
+    matched: number;
+    asked: number;
+  }>({ windows: [], matched: 0, asked: 0 });
+  const [problem, setProblem] = useState<string | undefined>();
+  const [loading, setLoading] = useState(false);
+
+  const ask = (text: string, offset: number, replace: boolean) => {
+    setLoading(true);
+    shell.runtimeTabs
+      .windowsPage(tabId, text, offset, PAGE)
+      .then((page) => {
+        if (!page) {
+          setProblem("This session is not attached.");
+          return;
+        }
+        setProblem(undefined);
+        setFound((before) => ({
+          windows: replace ? page.windows : [...before.windows, ...page.windows],
+          matched: page.matched,
+          asked: offset + PAGE,
+        }));
+      })
+      .catch((error: unknown) => setProblem(error instanceof Error ? error.message : String(error)))
+      .finally(() => setLoading(false));
+  };
+
+  // A search starts over from its first page, after a short pause in typing.
+  useEffect(() => {
+    const timer = setTimeout(() => ask(query, 0, true), query === "" ? 0 : 150);
+    return () => clearTimeout(timer);
+    // oxlint-disable-next-line react-hooks-js/exhaustive-deps, react/exhaustive-effect-dependencies -- `ask` only reads props that do not change
+  }, [query]);
+
+  return (
     <div
-      role="tablist"
-      aria-label={`tmux windows in ${bar.label}`}
-      data-testid="window-bar"
-      className="mb-1 flex min-w-0 shrink-0 items-center gap-1 overflow-x-auto rounded-[var(--tm-radius)] border border-line bg-surface-1 px-2 py-1 text-xs"
+      data-testid="window-list"
+      className="mb-1 flex max-h-64 min-w-0 shrink-0 flex-col gap-1 overflow-hidden rounded-[var(--tm-radius)] border border-line bg-surface-1 p-2 text-xs"
     >
-      <span className="shrink-0 pr-1 text-muted">{bar.windows.length} windows</span>
-      {bar.windows.map((w) => (
+      <input
+        // oxlint-disable-next-line jsx-a11y/no-autofocus -- the list opens on the user's request
+        autoFocus
+        aria-label="Search windows"
+        placeholder="Search windows by name or number"
+        value={query}
+        onChange={(event) => setQuery(event.target.value)}
+        onKeyDown={(event) => {
+          event.stopPropagation();
+          if (event.key === "Escape") onClose();
+        }}
+        className="h-6 min-w-0 rounded border border-line bg-surface-1 px-1.5 text-foreground outline-none focus-visible:border-focus-border"
+      />
+      {problem ? (
+        <p role="alert" className="text-muted">
+          {problem}
+        </p>
+      ) : (
+        <p className="text-muted" aria-live="polite">
+          {found.matched} {found.matched === 1 ? "window" : "windows"}
+          {query === "" ? "" : ` match ${query}`}
+        </p>
+      )}
+      <ul className="flex min-h-0 flex-col gap-0.5 overflow-y-auto">
+        {found.windows.map((w) => (
+          <li key={w.window}>
+            <button
+              type="button"
+              data-window={w.window}
+              className="w-full rounded px-2 py-0.5 text-left text-muted outline-none hover:bg-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-focus-border"
+              onClick={() => {
+                shell.runtimeTabs.showWindow(tabId, w);
+                onClose();
+                shell.focusActivePane();
+              }}
+            >
+              <span className="font-mono">{w.window}</span> {w.name}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {found.asked < found.matched && (
         <button
-          key={w.window}
           type="button"
-          role="tab"
-          aria-selected={bar.active === w.window}
-          data-window={w.window}
-          className={cx(
-            "shrink-0 rounded px-2 py-0.5 outline-none focus-visible:ring-2 focus-visible:ring-focus-border",
-            bar.active === w.window
-              ? "bg-terminal text-foreground"
-              : "text-muted hover:bg-hover hover:text-foreground",
-          )}
-          onClick={() => {
-            shell.runtimeTabs.switchWindow(tabId, w.window);
-            shell.focusActivePane();
-          }}
+          disabled={loading}
+          className="self-start rounded border border-line px-2 py-0.5 text-muted outline-none hover:bg-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-focus-border"
+          onClick={() => ask(query, found.asked, false)}
         >
-          <span className="font-mono">{w.window}</span> {w.name}
+          Show more
         </button>
-      ))}
+      )}
     </div>
   );
 }

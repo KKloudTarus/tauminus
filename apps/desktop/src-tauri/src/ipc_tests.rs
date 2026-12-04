@@ -774,6 +774,13 @@ fn runtime_windows_name_a_control_client_and_a_pane() {
     assert_eq!(missing["code"], "not_found");
     let missing = call(&app, "runtime_detach", json!({"control": 999})).unwrap_err();
     assert_eq!(missing["code"], "not_found");
+    let missing = call(
+        &app,
+        "runtime_windows",
+        json!({"control": 999, "query": "", "offset": 0, "limit": 10}),
+    )
+    .unwrap_err();
+    assert_eq!(missing["code"], "not_found");
 }
 
 #[test]

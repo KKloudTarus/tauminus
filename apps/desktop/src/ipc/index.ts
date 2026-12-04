@@ -268,6 +268,7 @@ export {
   type TerminalSession,
   type RuntimeAttached,
   type RuntimeClient,
+  type WindowPage,
   type RuntimeEvents,
   type SessionKeyView,
   type TopologyView,

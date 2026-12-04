@@ -177,6 +177,11 @@ pub(crate) enum TopologyView {
     Closed {
         window: u32,
     },
+    /// How many windows the session has: more than the bar lists when it is
+    /// past 256, the rest found through `runtime_windows`.
+    Total {
+        total: u32,
+    },
     /// Detached, the session gone, or the link lost.
     Ended {
         reason: Option<String>,
@@ -195,6 +200,9 @@ impl TopologySink for ChannelTopology {
                 name,
             },
             TopologyEvent::Closed { window } => TopologyView::Closed { window: window.0 },
+            TopologyEvent::Total { total } => TopologyView::Total {
+                total: u32::try_from(total).unwrap_or(u32::MAX),
+            },
             TopologyEvent::Ended { reason, lost } => TopologyView::Ended { reason, lost },
         };
         self.0.send(view).map_err(|_| SinkClosed)
@@ -224,6 +232,8 @@ pub(crate) enum RuntimeAttachedView {
         witness: f64,
         control: u32,
         windows: Vec<TabWindowView>,
+        /// How many windows the session has: `windows` lists the first 256.
+        total: u32,
     },
     /// tmux's own client on a PTY: one session streams to the channels given.
     #[serde(rename_all = "camelCase")]
@@ -309,6 +319,7 @@ fn attached_view(attached: tauminus_app::Attached) -> Result<RuntimeAttachedView
                 CommandError::new(ErrorCode::Internal, "control id space exhausted")
             })?,
             windows: opened.windows.into_iter().map(Into::into).collect(),
+            total: u32::try_from(opened.total).unwrap_or(u32::MAX),
         },
         AttachedHow::Pty(session) => RuntimeAttachedView::Pty {
             key,
@@ -576,6 +587,40 @@ pub(crate) async fn runtime_pane_attach(
         .attach_pane(control_id(control), PaneId(pane), size.try_into()?, sink)
         .await?;
     SessionHandle::try_from(session)
+}
+
+/// One page of the windows of an attached session, for the overflow list.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowPageView {
+    /// Every window the session has.
+    pub(crate) total: u32,
+    /// How many match the query.
+    pub(crate) matched: u32,
+    /// The page. Each window on it can be shown with `runtime_pane_attach`.
+    pub(crate) windows: Vec<TabWindowView>,
+}
+
+/// The windows of an attached session whose name or number holds `query`
+/// (all when it is empty), `limit` at most 100 from `offset`, read from tmux
+/// now. A window on the page can be shown like any other.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn runtime_windows(
+    tmux: State<'_, Arc<TmuxSessions>>,
+    control: u32,
+    query: String,
+    offset: u32,
+    limit: u32,
+) -> Result<WindowPageView, CommandError> {
+    let page = tmux
+        .windows_page(control_id(control), &query, offset as usize, limit as usize)
+        .await?;
+    Ok(WindowPageView {
+        total: u32::try_from(page.total).unwrap_or(u32::MAX),
+        matched: u32::try_from(page.matched).unwrap_or(u32::MAX),
+        windows: page.items.into_iter().map(Into::into).collect(),
+    })
 }
 
 /// A new window in the attached session; it comes back as a topology event.

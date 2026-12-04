@@ -131,8 +131,16 @@ function host(id: string): HostState {
 const keyOf = (hostId: string, instance: string, id: string) =>
   `${hostId}\u0000${instance}\u0000${id}`;
 
+/** Most windows the backend tracks and lists for the bar; the rest are paged. */
+const MAX_WINDOWS = 256;
+/** Most windows one page holds. */
+const MAX_PAGE = 100;
+
+/** The windows the bar lists: the first 256, as the backend's attach gives them. */
 function windowViews(session: FakeSession): TabWindowView[] {
-  return session.windows.map((w) => ({ window: w.index, pane: w.index + 1, name: w.name }));
+  return session.windows
+    .slice(0, MAX_WINDOWS)
+    .map((w) => ({ window: w.index, pane: w.index + 1, name: w.name }));
 }
 
 /** What tests may change in, or read from, the fake tmux. */
@@ -213,6 +221,19 @@ export const fakeRuntimeControls = {
     const session = host(client.host).sessions.find((s) => s.id === client.session);
     if (session) session.windows = session.windows.filter((w) => w.index !== window);
     client.topology?.({ kind: "closed", window });
+    client.topology?.({ kind: "total", total: session?.windows.length ?? 0 });
+  },
+  /**
+   * Gives a session of the host `count` windows in all, named `w<index>`:
+   * before it is attached, to test a session past the bar's limit.
+   */
+  growSession(hostId: string, sessionId: string, count: number) {
+    const session = host(hostId).sessions.find((s) => s.id === sessionId);
+    if (!session) return;
+    const first = Math.max(-1, ...session.windows.map((w) => w.index)) + 1;
+    for (let index = first; session.windows.length < count; index += 1) {
+      session.windows.push({ index, name: `w${index}`, panes: 1 });
+    }
   },
   /** The next create makes its session on the host, and its reply never arrives. */
   loseNextCreateReply() {
@@ -494,6 +515,7 @@ export const fakeRuntime = {
     controls.set(control, client);
     held.set(key, () => release(client, key));
     const windows = windowViews(session);
+    const total = session.windows.length;
     const [first] = session.windows;
     if (!first) throw fail("not_found", "the tmux session has no window");
     const shell = await showWindow(spec.hostId, control, first.index, newShell, events);
@@ -502,6 +524,7 @@ export const fakeRuntime = {
       ...info,
       control,
       windows,
+      total,
     });
     return shell;
   },
@@ -517,7 +540,30 @@ export const fakeRuntimeClient: RuntimeClient = {
     if (!session) return;
     const index = Math.max(-1, ...session.windows.map((w) => w.index)) + 1;
     session.windows.push({ index, name: "new", panes: 1 });
-    client.topology?.({ kind: "window", window: index, pane: index + 1, name: "new" });
+    // As the backend: the count first, and the window only when it tracks it.
+    client.topology?.({ kind: "total", total: session.windows.length });
+    if (session.windows.length <= MAX_WINDOWS) {
+      client.topology?.({ kind: "window", window: index, pane: index + 1, name: "new" });
+    }
+  },
+  async windowsPage(control, query, offset, limit) {
+    const client = controls.get(control);
+    if (!client?.alive) throw fail("not_found", "the tmux session ended");
+    log.push(`windows ${control} ${JSON.stringify(query)} ${offset}`);
+    const session = host(client.host).sessions.find((s) => s.id === client.session);
+    const all = session?.windows ?? [];
+    const needle = query.trim().toLowerCase();
+    const matching = all.filter(
+      (w) => needle === "" || w.name.toLowerCase().includes(needle) || String(w.index) === needle,
+    );
+    return {
+      total: all.length,
+      matched: matching.length,
+      windows: matching
+        .slice(offset, offset + Math.min(limit, MAX_PAGE))
+        .filter((w) => w.panes === 1)
+        .map((w) => ({ window: w.index, pane: w.index + 1, name: w.name })),
+    };
   },
   async detach(control) {
     const client = controls.get(control);

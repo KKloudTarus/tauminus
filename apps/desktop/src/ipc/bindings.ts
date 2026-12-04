@@ -75,6 +75,12 @@ export const commands = {
 	/**  A new window in the attached session; it comes back as a topology event. */
 	runtimeWindowNew: (control: number) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_window_new", { control })),
 	/**
+	 *  The windows of an attached session whose name or number holds `query`
+	 *  (all when it is empty), `limit` at most 100 from `offset`, read from tmux
+	 *  now. A window on the page can be shown like any other.
+	 */
+	runtimeWindows: (control: number, query: string, offset: number, limit: number) => typedError<WindowPageView, CommandError>(__TAURI_INVOKE("runtime_windows", { control, query, offset, limit })),
+	/**
 	 *  Leaves the session running and stops showing it (control mode; a session
 	 *  attached with tmux's own client detaches when its terminal closes).
 	 */
@@ -2008,7 +2014,9 @@ export type RuntimeAttachedView =
  *  Control mode: the view shows each window's pane with
  *  `runtime_pane_attach`.
  */
-{ path: "control"; key: SessionKeyView; witness: number | null; control: number; windows: TabWindowView[] } | 
+{ path: "control"; key: SessionKeyView; witness: number | null; control: number; windows: TabWindowView[]; 
+/**  How many windows the session has: `windows` lists the first 256. */
+total: number } | 
 /**  tmux's own client on a PTY: one session streams to the channels given. */
 { path: "pty"; key: SessionKeyView; witness: number | null; session: SessionHandle };
 
@@ -2398,9 +2406,14 @@ export type TargetKind = "folder" | "git" | "s3";
 /**  What changes in a session attached through control mode. */
 export type TopologyView = {
 	kind: "window",
-} & TabWindowView | ({ kind: "renamed"; window: number; name: string }) & { lost?: never; reason?: never } | ({ kind: "closed"; window: number }) & { lost?: never; name?: never; reason?: never } | 
+} & TabWindowView | ({ kind: "renamed"; window: number; name: string }) & { lost?: never; reason?: never; total?: never } | ({ kind: "closed"; window: number }) & { lost?: never; name?: never; reason?: never; total?: never } | 
+/**
+ *  How many windows the session has: more than the bar lists when it is
+ *  past 256, the rest found through `runtime_windows`.
+ */
+({ kind: "total"; total: number }) & { lost?: never; name?: never; reason?: never; window?: never } | 
 /**  Detached, the session gone, or the link lost. */
-({ kind: "ended"; reason: string | null; lost: boolean }) & { name?: never; window?: never };
+({ kind: "ended"; reason: string | null; lost: boolean }) & { name?: never; total?: never; window?: never };
 
 /**  Which protocol an offer came in. */
 export type TransferProtocolView = "zmodem" | 
@@ -2500,6 +2513,16 @@ export type VaultStatusSpec = {
 	presence: PresenceSpec,
 	/**  Minutes unused before the vault locks itself. */
 	idleMinutes: number,
+};
+
+/**  One page of the windows of an attached session, for the overflow list. */
+export type WindowPageView = {
+	/**  Every window the session has. */
+	total: number,
+	/**  How many match the query. */
+	matched: number,
+	/**  The page. Each window on it can be shown with `runtime_pane_attach`. */
+	windows: TabWindowView[],
 };
 
 export type WindowView = {

@@ -76,6 +76,7 @@ const control = (id: number, windows = [FIRST_WINDOW]): RuntimeAttachedView => (
   witness: 1700000005,
   control: id,
   windows,
+  total: windows.length,
 });
 const SIZE = { cols: 80, rows: 24 };
 
@@ -388,6 +389,7 @@ describe("opening a saved host", () => {
         witness: 1700000008,
         control: 7,
         windows: [{ window: 0, pane: 1, name: "shell" }],
+        total: 1,
       },
     });
     const order: string[] = [];

@@ -21,6 +21,7 @@
     "allow-runtime-create",
     "allow-runtime-pane-attach",
     "allow-runtime-window-new",
+    "allow-runtime-windows",
     "allow-runtime-detach",
     "allow-runtime-rename",
     "allow-runtime-end",

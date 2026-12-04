@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Root } from "@/app/Root.tsx";
@@ -364,6 +365,107 @@ describe("names the host wrote", () => {
     await waitFor(() => expect(bar()?.windows.length).toBe(256));
     await settle();
     expect(bar()?.windows.length).toBe(256);
+  });
+});
+
+/** Attaches `$2` grown to `count` windows, and returns what a test needs. */
+async function attachedWith(count: number) {
+  const { app, host } = await setup();
+  fakeRuntimeControls.growSession(host.id, "$2", count);
+  app.attachRuntimeSession(host.id, keyOf(host.id, "$2"), witness("$2"));
+  await waitFor(() => expect(app.runtimeTabs.getBars().size).toBe(1));
+  const tabId = app.workspace.activeTab!.id;
+  const bar = () => app.runtimeTabs.getBars().get(tabId);
+  const control = Number(
+    fakeRuntimeControls
+      .commands()
+      .find((c) => c.startsWith("pane "))!
+      .split(" ")[1],
+  );
+  return { app, host, tabId, bar, control };
+}
+
+describe("a session with more windows than the bar lists", () => {
+  it.each([257, 1000])(
+    "lists 256 of %i windows, counts the rest and shows any of them",
+    async (count) => {
+      const { app, tabId, bar } = await attachedWith(count);
+      expect(bar()?.windows).toHaveLength(256);
+      expect(bar()?.more).toBe(count - 256);
+      // The overflow control says how many, and opens a searchable list.
+      const open = document.querySelector<HTMLButtonElement>("[data-testid=window-overflow]")!;
+      expect(open.textContent).toContain(`${count - 256} more`);
+      open.click();
+      await waitFor(() =>
+        expect(document.querySelector("[data-testid=window-list]")).not.toBeNull(),
+      );
+      const search = document.querySelector<HTMLInputElement>("[aria-label='Search windows']")!;
+      expect(search).not.toBeNull();
+      // Window 300 of the 1000, the last window of the 257.
+      const target = count === 1000 ? 300 : 256;
+      const page = await app.runtimeTabs.windowsPage(tabId, `w${target}`, 0, 10);
+      expect(page?.total).toBe(count);
+      const view = page!.windows.find((w) => w.window === target)!;
+      expect(view).toBeDefined();
+      app.runtimeTabs.showWindow(tabId, view);
+      await waitFor(() => expect(bar()?.active).toBe(target));
+      const focused = app.workspace.terminal(app.workspace.activeTab!.focused)!;
+      await waitFor(() => expect(screen(focused)).toContain(`window ${target}`));
+      // The bar never holds more than 256 windows, and every window is still counted.
+      expect(bar()!.windows.length).toBeLessThanOrEqual(256);
+      expect(bar()!.windows.length + bar()!.more).toBe(count);
+    },
+  );
+
+  it("selects a window from the list the person searches", async () => {
+    const { app, tabId, bar } = await attachedWith(1000);
+    document.querySelector<HTMLButtonElement>("[data-testid=window-overflow]")!.click();
+    await waitFor(() =>
+      expect(document.querySelector("[aria-label='Search windows']")).not.toBeNull(),
+    );
+    const search = document.querySelector<HTMLInputElement>("[aria-label='Search windows']")!;
+    await userEvent.fill(search, "w300");
+    await waitFor(() =>
+      expect(
+        document.querySelector("[data-testid=window-list] button[data-window='300']"),
+      ).not.toBeNull(),
+    );
+    document
+      .querySelector<HTMLButtonElement>("[data-testid=window-list] button[data-window='300']")!
+      .click();
+    await waitFor(() => expect(bar()?.active).toBe(300));
+    await waitFor(() => expect(document.querySelector("[data-testid=window-list]")).toBeNull());
+    void app;
+    void tabId;
+  });
+
+  it("follows a window added at 256, and one renamed or closed past the limit", async () => {
+    const { app, tabId, bar, control } = await attachedWith(256);
+    expect(bar()?.more).toBe(0);
+    await fakeRuntimeClient.newWindow(control);
+    await waitFor(() => expect(bar()?.more).toBe(1));
+    const page = await app.runtimeTabs.windowsPage(tabId, "new", 0, 10);
+    expect(page?.windows).toHaveLength(1);
+    const added = page!.windows[0]!;
+    fakeRuntimeControls.remoteRename(control, added.window, "renamed-past-the-limit");
+    // A window the bar does not list is not tracked by name: the list reads it.
+    const again = await app.runtimeTabs.windowsPage(tabId, "renamed-past", 0, 10);
+    expect(again?.windows).toHaveLength(1);
+    fakeRuntimeControls.remoteClose(control, added.window);
+    await waitFor(() => expect(bar()?.more).toBe(0));
+    expect(bar()?.windows).toHaveLength(256);
+  });
+
+  it("keeps what a tab tracks bounded however many windows are shown from the list", async () => {
+    const { app, tabId, bar } = await attachedWith(1000);
+    for (let n = 256; n < 700; n += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- one window at a time
+      const page = await app.runtimeTabs.windowsPage(tabId, `w${n}`, 0, 5);
+      const view = page!.windows.find((w) => w.window === n)!;
+      app.runtimeTabs.showWindow(tabId, view);
+      expect(bar()!.windows.length).toBeLessThanOrEqual(256);
+    }
+    expect(bar()!.windows.length + bar()!.more).toBe(1000);
   });
 });
 

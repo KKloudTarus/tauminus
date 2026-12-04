@@ -169,6 +169,12 @@ pub enum TopologyEvent {
     Closed {
         window: WindowId,
     },
+    /// How many windows the session has now. The client tracks fewer when
+    /// there are more than [`MAX_WINDOWS`]: the bar offers the rest through
+    /// [`TmuxSessions::windows_page`].
+    Total {
+        total: usize,
+    },
     /// The client ended: detached, the session gone, or the link lost.
     Ended {
         reason: Option<String>,
@@ -185,8 +191,28 @@ pub trait TopologySink: Send + Sync + 'static {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
     pub control: ControlId,
+    /// The first [`MAX_WINDOWS`] windows of the session.
     pub windows: Vec<TabWindow>,
+    /// How many windows the session has.
+    pub total: usize,
 }
+
+/// One page of the windows of a session, as the overflow list asks for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowPage {
+    /// Every window the session has.
+    pub total: usize,
+    /// How many of them match the query.
+    pub matched: usize,
+    /// The page: single-pane windows, each ready to be shown.
+    pub items: Vec<TabWindow>,
+}
+
+/// The most windows a page returns.
+pub const MAX_PAGE: usize = 100;
+/// The most windows beyond the first [`MAX_WINDOWS`] a client tracks at once,
+/// those a page offered. The oldest that is not shown goes first.
+const EXTRA_TRACKED: usize = 128;
 
 /// Opens tmux sessions as tabs.
 pub struct TmuxSessions {
@@ -251,8 +277,11 @@ struct Control {
     /// The person detached it. The client ends when tmux says so, a round
     /// trip later, and until then its key is free for the next attach.
     closing: AtomicBool,
-    /// Windows beyond [`MAX_WINDOWS`]: counted, not kept.
-    omitted: AtomicUsize,
+    /// Every window the session has, as last listed or announced.
+    total: AtomicUsize,
+    /// Windows beyond the first [`MAX_WINDOWS`] that a page made trackable,
+    /// oldest first, at most [`EXTRA_TRACKED`].
+    extras: StdMutex<VecDeque<WindowId>>,
 }
 
 struct StartingControl<'a>(Option<&'a dyn Terminator>);
@@ -342,7 +371,8 @@ impl TmuxSessions {
             started: AtomicBool::new(false),
             grace: AtomicBool::new(false),
             closing: AtomicBool::new(false),
-            omitted: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+            extras: StdMutex::default(),
         });
         let mut cancellation = StartingControl(Some(control.terminator.as_ref()));
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -405,10 +435,12 @@ impl TmuxSessions {
         cancellation.0 = None;
         drop(cancellation);
         let windows = started?;
+        let total = control.total.load(Ordering::Relaxed);
         lock(&self.controls).insert(id, control);
         Ok(Opened {
             control: id,
             windows,
+            total,
         })
     }
 
@@ -436,9 +468,7 @@ impl TmuxSessions {
             cols: size.cols(),
             rows: size.rows(),
         });
-        control
-            .omitted
-            .store(listed.len().saturating_sub(MAX_WINDOWS), Ordering::Relaxed);
+        control.total.store(listed.len(), Ordering::Relaxed);
         let windows: Vec<TabWindow> = listed
             .into_iter()
             .take(MAX_WINDOWS)
@@ -448,8 +478,20 @@ impl TmuxSessions {
                 name: w.name,
             })
             .collect();
+        // One at a time, waiting for room: a session of 256 windows is 256
+        // commands, as many as the queue holds, and a command dropped for
+        // want of room is a pane left unpaused or a later request lost.
         for window in &windows {
-            control.add(window);
+            lock(&control.windows).insert(window.window, window.pane);
+            lock(&control.panes).entry(window.pane).or_default();
+            control
+                .outgoing
+                .send(Outgoing::Command(
+                    TmuxCommand::Pause { pane: window.pane },
+                    None,
+                ))
+                .await
+                .map_err(|_| TmuxError::Ended)?;
         }
         control.started.store(true, Ordering::Relaxed);
         Ok(windows)
@@ -567,7 +609,67 @@ impl TmuxSessions {
     /// # Errors
     /// [`TmuxError::Ended`] when the client is gone.
     pub fn omitted_windows(&self, id: ControlId) -> Result<usize, TmuxError> {
-        Ok(self.control(id)?.omitted.load(Ordering::Relaxed))
+        let control = self.control(id)?;
+        let tracked = lock(&control.windows).len();
+        Ok(control
+            .total
+            .load(Ordering::Relaxed)
+            .saturating_sub(tracked))
+    }
+
+    /// A page of the session's windows whose name or number holds `query`
+    /// (all of them when it is empty), read from tmux now, so the list is
+    /// the session's and not a copy that went stale. Every window on the page
+    /// can be shown: it is tracked, up to [`EXTRA_TRACKED`] beyond the
+    /// first [`MAX_WINDOWS`], the oldest of those that is not shown making
+    /// room. At most [`MAX_PAGE`] a page. O(W) for W windows, which tmux
+    /// lists in at most [`tauminus_domain::MAX_REPLY_LINES`] lines.
+    ///
+    /// # Errors
+    /// [`TmuxError::Ended`] when the client is gone, or tmux's refusal.
+    pub async fn windows_page(
+        &self,
+        id: ControlId,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<WindowPage, TmuxError> {
+        let control = self.control(id)?;
+        let listed: Vec<WindowInfo> = control
+            .ask(TmuxCommand::ListWindows)
+            .await?
+            .iter()
+            .filter_map(|line| WindowInfo::parse(line))
+            .collect();
+        control.total.store(listed.len(), Ordering::Relaxed);
+        let needle = query.trim().to_lowercase();
+        let matching: Vec<&WindowInfo> = listed
+            .iter()
+            .filter(|w| {
+                needle.is_empty()
+                    || w.name.to_lowercase().contains(&needle)
+                    || w.window.0.to_string() == needle
+            })
+            .collect();
+        let items: Vec<TabWindow> = matching
+            .iter()
+            .skip(offset)
+            .take(limit.min(MAX_PAGE))
+            .filter(|w| w.panes == 1)
+            .map(|w| TabWindow {
+                window: w.window,
+                pane: w.pane,
+                name: w.name.clone(),
+            })
+            .collect();
+        for item in &items {
+            control.track_extra(item);
+        }
+        Ok(WindowPage {
+            total: listed.len(),
+            matched: matching.len(),
+            items,
+        })
     }
 
     /// Closes a local control connection whose result never reached its view.
@@ -625,6 +727,40 @@ impl Control {
     /// full, which only a stalled channel fills.
     fn send(&self, command: TmuxCommand) {
         let _ = self.outgoing.try_send(Outgoing::Command(command, None));
+    }
+
+    /// Tracks a window of a page when it is not tracked, making room by
+    /// dropping the oldest tracked extra that no session shows. `false` when
+    /// there is no room. O(E) for E extras.
+    fn track_extra(&self, window: &TabWindow) -> bool {
+        if lock(&self.windows).contains_key(&window.window) {
+            return true;
+        }
+        let mut extras = lock(&self.extras);
+        let mut tries = extras.len();
+        while extras.len() >= EXTRA_TRACKED && tries > 0 {
+            tries -= 1;
+            let Some(old) = extras.pop_front() else { break };
+            let pane = lock(&self.windows).get(&old).copied();
+            let hidden = pane.is_none_or(|p| {
+                lock(&self.panes)
+                    .get(&p)
+                    .is_none_or(|shared| lock(&shared.state).phase == Phase::Hidden)
+            });
+            if hidden {
+                if let Some(pane) = lock(&self.windows).remove(&old) {
+                    lock(&self.panes).remove(&pane);
+                }
+            } else {
+                extras.push_back(old);
+            }
+        }
+        if extras.len() >= EXTRA_TRACKED {
+            return false;
+        }
+        self.add(window);
+        extras.push_back(window.window);
+        true
     }
 
     /// Starts tracking `window`'s pane, not shown yet: paused, so its
@@ -868,6 +1004,13 @@ impl Reader {
                     shared.end(TerminalEvent::Exited { code: None });
                 }
                 let _ = self.topology.send(TopologyEvent::Closed { window });
+                let total = control
+                    .total
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+                        Some(t.saturating_sub(1))
+                    })
+                    .map_or(0, |t| t.saturating_sub(1));
+                let _ = self.topology.send(TopologyEvent::Total { total });
                 self.detach_if_unseen(&control);
             }
             ControlEvent::WindowRenamed { window, name } => {
@@ -909,6 +1052,10 @@ impl Reader {
     /// The windows as listed now: new ones are shown, and `replace` shows
     /// the pane it has now, its old one having gone.
     fn windows(&mut self, control: &Control, lines: &[String], replace: Option<WindowId>) {
+        let total = lines.iter().filter_map(|l| WindowInfo::parse(l)).count();
+        if control.total.swap(total, Ordering::Relaxed) != total {
+            let _ = self.topology.send(TopologyEvent::Total { total });
+        }
         for info in lines.iter().filter_map(|l| WindowInfo::parse(l)) {
             let known = lock(&control.windows).get(&info.window).copied();
             match known {
@@ -920,8 +1067,9 @@ impl Reader {
                 }
                 Some(_) => continue,
             }
+            // Past the limit the window is counted and not tracked: the bar
+            // reaches it through a page.
             if known.is_none() && lock(&control.windows).len() >= MAX_WINDOWS {
-                control.omitted.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let window = TabWindow {

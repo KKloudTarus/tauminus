@@ -42,6 +42,8 @@ export interface RuntimeBar {
   readonly label: string;
   readonly windows: readonly { readonly window: number; readonly name: string }[];
   readonly active: number;
+  /** Windows the session has that the bar does not list: reached through the overflow list. */
+  readonly more: number;
 }
 
 export type RuntimeBars = ReadonlyMap<string, RuntimeBar>;
@@ -65,6 +67,8 @@ interface Record {
   control: number | undefined;
   path: "control" | "pty" | undefined;
   windows: TabWindowView[];
+  /** How many windows the session has: more than `windows` lists past 256. */
+  total: number;
   /** The window shown under a window bar. */
   active: number | undefined;
   /** The pane each shown window has. */
@@ -220,6 +224,7 @@ export class RuntimeTabs {
       control: undefined,
       path: undefined,
       windows: [],
+      total: 0,
       active: undefined,
       shown: new Map(),
       ended: false,
@@ -278,6 +283,7 @@ export class RuntimeTabs {
         control: undefined,
         path: undefined,
         windows: [],
+        total: 0,
         active: undefined,
         shown: new Map(),
         ended: false,
@@ -300,6 +306,7 @@ export class RuntimeTabs {
     if (info.path === "control") {
       record.control = info.control;
       record.windows = info.windows.slice(0, MAX_WINDOWS).map(cleaned);
+      record.total = Math.max(info.total, record.windows.length);
       const [first] = info.windows;
       record.shown = new Map(first ? [[first.window, paneId]] : []);
       // The window the person had chosen stays when the session still has
@@ -326,11 +333,22 @@ export class RuntimeTabs {
         record.windows.push(view);
       }
       this.#reconcile(record);
+    } else if (event.kind === "total") {
+      const hadMore = record.total > record.windows.length;
+      record.total = Math.max(event.total, record.windows.length);
+      // Whether the session has windows the bar does not list changes the
+      // layout rule, so the panes follow it.
+      if (hadMore !== record.total > record.windows.length) this.#reconcile(record);
     } else if (event.kind === "renamed") {
       const window = record.windows.find((w) => w.window === event.window);
       if (window) window.name = hostText(event.name);
     } else if (event.kind === "closed") {
+      const listed = record.windows.length;
       record.windows = record.windows.filter((w) => w.window !== event.window);
+      // A window the tab lists closed: it is not one of the rest.
+      if (record.windows.length < listed) {
+        record.total = Math.max(record.windows.length, record.total - 1);
+      }
       const pane = record.shown.get(event.window);
       record.shown.delete(event.window);
       if (record.active === event.window) record.active = record.windows[0]?.window;
@@ -402,7 +420,7 @@ export class RuntimeTabs {
     let want = shownWindows(
       record.windows.map((w) => w.window),
       record.active,
-      false,
+      record.total > record.windows.length,
     );
     if (record.windows.length > 0 && record.active === undefined) record.active = want[0];
     const anchor =
@@ -471,7 +489,11 @@ export class RuntimeTabs {
 
   /** Whether a session shows a window bar: too many windows, or too few slots. */
   #bar(record: Record): boolean {
-    return record.degraded === true || windowLayout(record.windows.length) === "bar";
+    return (
+      record.degraded === true ||
+      windowLayout(record.windows.length) === "bar" ||
+      record.total > record.windows.length
+    );
   }
 
   /**
@@ -630,6 +652,62 @@ export class RuntimeTabs {
     return tab ? { tab, pane } : undefined;
   }
 
+  /**
+   * A page of the windows of the session `tabId` shows, from the host now:
+   * the list behind the bar's overflow control, for the windows it does not
+   * list. `undefined` when the tab has no control client to ask. O(1).
+   */
+  async windowsPage(
+    tabId: string,
+    query: string,
+    offset: number,
+    limit: number,
+  ): Promise<{ total: number; matched: number; windows: TabWindowView[] } | undefined> {
+    const record = this.#recordOfTab(tabId);
+    const client = this.#host.client;
+    if (!record || record.control === undefined || !client) return undefined;
+    const page = await client.windowsPage(record.control, query, offset, limit);
+    if (record.control !== undefined) record.total = Math.max(page.total, record.windows.length);
+    this.#publish();
+    return {
+      total: page.total,
+      matched: page.matched,
+      windows: page.windows.map(cleaned),
+    };
+  }
+
+  /**
+   * Shows a window the bar does not list, one a page offered. The tab keeps
+   * at most 256 windows: the bar's last one that is not shown makes room, and
+   * the window is then shown like any other. O(w).
+   */
+  showWindow(tabId: string, view: TabWindowView): void {
+    const record = this.#recordOfTab(tabId);
+    if (!record) return;
+    if (!record.windows.some((w) => w.window === view.window)) {
+      if (record.windows.length >= MAX_WINDOWS) {
+        const at = record.windows.findLastIndex(
+          (w) => w.window !== record.active && !record.shown.has(w.window),
+        );
+        if (at < 0) return;
+        record.windows.splice(at, 1);
+      }
+      record.windows.push(cleaned(view));
+      this.#publish();
+    }
+    this.switchWindow(tabId, view.window);
+  }
+
+  /** The record whose panes are in tab `tabId`. O(K * P). */
+  #recordOfTab(tabId: string): Record | undefined {
+    const tab = this.#host.workspace.tab(tabId);
+    if (!tab) return undefined;
+    const inTab = new Set(paneIds(tab.root));
+    return [...this.#byKey.values()].find((r) =>
+      [...r.shown.values()].some((pane) => inTab.has(pane)),
+    );
+  }
+
   /** Opens a tab for a session by its key: attach only, never create. */
   open(
     hostId: string,
@@ -729,6 +807,7 @@ export class RuntimeTabs {
         label: record.label,
         windows: record.windows.map((w) => ({ window: w.window, name: w.name })),
         active: record.active,
+        more: Math.max(0, record.total - record.windows.length),
       });
     }
     const before = this.#bars;
@@ -739,6 +818,7 @@ export class RuntimeTabs {
         return (
           old !== undefined &&
           old.active === bar.active &&
+          old.more === bar.more &&
           old.label === bar.label &&
           old.windows.length === bar.windows.length &&
           old.windows.every(
