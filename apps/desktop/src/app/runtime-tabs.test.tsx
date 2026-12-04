@@ -604,6 +604,34 @@ describe("a session with more windows than the bar lists", () => {
     await waitFor(() => expect(bar()?.active).toBe(10));
   });
 
+  it("keeps the results of the search typed while a lookup was pending", async () => {
+    const { app, bar, control } = await attachedWith(400);
+    document.querySelector<HTMLButtonElement>("[data-testid=window-overflow]")!.click();
+    await waitFor(() => expect(row(10)).not.toBeNull());
+    const search = document.querySelector<HTMLInputElement>("[aria-label='Search windows']")!;
+    await userEvent.fill(search, "w3");
+    await waitFor(() => expect(row(300)).not.toBeNull());
+    // A row is clicked and its window closes while the host looks it up.
+    fakeRuntimeControls.holdResolves(true);
+    fakeRuntimeControls.remoteClose(control, 300);
+    row(300)!.click();
+    // A new search is typed while that lookup is pending, and answered.
+    await userEvent.fill(search, "w39");
+    await waitFor(() => expect(row(390)).not.toBeNull());
+    await waitFor(() => expect(row(300)).toBeNull());
+    // The lookup comes back: window gone. The results stay those of "w39".
+    fakeRuntimeControls.holdResolves(false);
+    await settle();
+    await settle();
+    expect(search.value).toBe("w39");
+    expect(row(390)).not.toBeNull();
+    expect(row(399)).not.toBeNull();
+    // Not a row of the old search "w3" that "w39" does not match.
+    expect(row(301)).toBeNull();
+    expect(bar()?.active).not.toBe(300);
+    void app;
+  });
+
   it("selects a window from the list the person searches", async () => {
     const { app, tabId, bar } = await attachedWith(1000);
     document.querySelector<HTMLButtonElement>("[data-testid=window-overflow]")!.click();

@@ -99,6 +99,9 @@ function WindowList({
   onClose: () => void;
 }) {
   const [query, setQuery] = useState("");
+  // What the input holds now, for a reply that comes back later: it refreshes
+  // this, not the search that was there when the click was made.
+  const current = useRef(query);
   const [found, setFound] = useState<{
     windows: readonly { window: number; pane: number; name: string }[];
     matched: number;
@@ -163,7 +166,7 @@ function WindowList({
             ...before,
             windows: before.windows.filter((x) => x.window !== w.window),
           }));
-          ask(query, 0, true);
+          ask(current.current, 0, true);
         } else {
           setProblem("This session is not attached.");
         }
@@ -191,7 +194,10 @@ function WindowList({
         aria-label="Search windows"
         placeholder="Search windows by name or number"
         value={query}
-        onChange={(event) => setQuery(event.target.value)}
+        onChange={(event) => {
+          current.current = event.target.value;
+          setQuery(event.target.value);
+        }}
         onKeyDown={(event) => {
           event.stopPropagation();
           if (event.key === "Escape") onClose();

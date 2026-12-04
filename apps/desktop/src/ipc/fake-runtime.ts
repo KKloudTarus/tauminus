@@ -93,6 +93,9 @@ let nextControl = 1;
 /** One entry per command the app sent, in order: `attach $0`, `create work`, and so on. */
 const log: string[] = [];
 let checkFailure: string | null = null;
+/** Window lookups wait for `releaseResolves`. */
+let holdingResolves = false;
+const resolveWaiters: (() => void)[] = [];
 /** Page requests wait for `releasePages`. */
 let holdingPages = false;
 const pageWaiters: (() => void)[] = [];
@@ -183,6 +186,8 @@ export const fakeRuntimeControls = {
     failFirstPaneAttach = false;
     holdingPages = false;
     pageWaiters.length = 0;
+    holdingResolves = false;
+    resolveWaiters.length = 0;
     nextControl = 1;
   },
   /** The server restarts: another instance, no sessions, ids from `$0` again. */
@@ -263,6 +268,14 @@ export const fakeRuntimeControls = {
   holdPages(hold: boolean) {
     holdingPages = hold;
     if (!hold) fakeRuntimeControls.releasePages();
+  },
+  /** Window lookups wait, as a slow host answers, until `releaseResolves`. */
+  holdResolves(hold: boolean) {
+    holdingResolves = hold;
+    if (!hold) fakeRuntimeControls.releaseResolves();
+  },
+  releaseResolves() {
+    for (const answer of resolveWaiters.splice(0)) answer();
   },
   /** Answers every page request that waited. */
   releasePages() {
@@ -587,6 +600,7 @@ export const fakeRuntimeClient: RuntimeClient = {
     const client = controls.get(control);
     if (!client?.alive) throw fail("not_found", "the tmux session ended");
     log.push(`resolve ${control} ${window}`);
+    if (holdingResolves) await new Promise<void>((resolve) => resolveWaiters.push(resolve));
     const session = host(client.host).sessions.find((s) => s.id === client.session);
     const found = session?.windows.find((w) => w.index === window);
     if (!found) throw fail("window_gone", "that tmux window no longer exists");
