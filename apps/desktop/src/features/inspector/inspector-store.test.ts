@@ -1086,9 +1086,9 @@ it("retries reading authoritative limits on a later activation after the initial
   const tree = new ProjectTree(project, client);
   await tree.load();
   await tree.toggle("src");
-  expect(tree.getSnapshot().open.size).toBe(0);
+  expect(tree.getSnapshot().open.has("src")).toBe(true);
+  expect(client.saveBranches).not.toHaveBeenCalled();
   await tree.load();
-  await tree.toggle("src");
   expect(tree.getSnapshot().open.has("src")).toBe(true);
   expect(client.branches).toHaveBeenCalledTimes(2);
 });
@@ -1140,4 +1140,171 @@ it("Refresh before the initial snapshot resolves does not consume saved restorat
   expect(tree.getSnapshot().folders.get("deep/inner")?.state).toBe("ready");
   await tree.toggle("sibling");
   await vi.waitFor(() => expect(saved.get("p")).toEqual(["deep", "deep/inner", "sibling"]));
+});
+
+it("allows session-only browse, reveal and links while saved preferences stay unread, without writing", async () => {
+  const { client } = nested();
+  vi.mocked(client.branches).mockRejectedValue(new Error("Database unavailable"));
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.toggle("deep");
+  expect(await tree.reveal("deep/inner/leaf")).toBe(true);
+  expect(await tree.openDirectory("deep/inner")).toBe(true);
+  expect([...tree.getSnapshot().open]).toEqual(["deep", "deep/inner"]);
+  expect(tree.getSnapshot().notice).toContain("this session only");
+  tree.collapse();
+  await tree.load();
+  expect(client.saveBranches).not.toHaveBeenCalled();
+});
+
+it("merges unread session changes after recovery while preserving unseen saved paths and explicit subtree collapse", async () => {
+  const { client, rows, saved } = nested();
+  rows.get("")!.push(entry("other", "dir"), entry("sibling", "dir"));
+  saved.set("p", ["deep", "deep/inner", "other"]);
+  vi.mocked(client.branches).mockRejectedValueOnce(new Error("Database unavailable"));
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.openDirectory("deep/inner");
+  await tree.toggle("deep");
+  await tree.toggle("sibling");
+  expect(client.saveBranches).not.toHaveBeenCalled();
+  await tree.load();
+  expect([...tree.getSnapshot().open]).toEqual(["other", "sibling"]);
+  await vi.waitFor(() => expect(saved.get("p")).toEqual(["other", "sibling"]));
+});
+
+it("restores the valid saved set with an explicit notice if session-only openings exceed recovered limits", async () => {
+  const { client, rows, saved } = nested();
+  rows.get("")!.push(entry("other", "dir"));
+  saved.set("p", ["other"]);
+  vi.mocked(client.branches)
+    .mockRejectedValueOnce(new Error("Database unavailable"))
+    .mockImplementation(async (id) => ({ ...branches(saved.get(id)), maxCount: 1 }));
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.openDirectory("deep/inner");
+  expect(client.saveBranches).not.toHaveBeenCalled();
+  await tree.load();
+  expect([...tree.getSnapshot().open]).toEqual(["other"]);
+  expect(tree.getSnapshot().notice).toContain("Session-only open folders exceeded");
+  await vi.waitFor(() => expect(saved.get("p")).toEqual(["other"]));
+});
+
+it("preserves explicit unread Collapse all and later local openings when preferences recover", async () => {
+  const { client, rows, saved } = nested();
+  rows.get("")!.push(entry("other", "dir"));
+  saved.set("p", ["other"]);
+  vi.mocked(client.branches).mockRejectedValueOnce(new Error("Database unavailable"));
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.toggle("deep");
+  tree.collapse();
+  await tree.toggle("deep");
+  expect(client.saveBranches).not.toHaveBeenCalled();
+  await tree.load();
+  expect([...tree.getSnapshot().open]).toEqual(["deep"]);
+  await vi.waitFor(() => expect(saved.get("p")).toEqual(["deep"]));
+});
+
+it("keeps expanded offline cache visible and collapsible, then revalidates it after reconnect", async () => {
+  const { client, rows, saved } = nested();
+  saved.set("p", ["deep", "deep/inner"]);
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  vi.mocked(client.list).mockRejectedValueOnce(
+    new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+  );
+  await tree.refresh();
+  const offline = tree.getSnapshot();
+  expect(offline.folders.get("")?.offline).toBe(true);
+  expect(
+    flatten(offline.folders, offline.open, false, "", offline.index).map((r) => r.path),
+  ).toEqual(["deep", "deep/inner", "deep/inner/file"]);
+  await tree.toggle("deep");
+  expect(tree.getSnapshot().open.size).toBe(0);
+  rows.set("deep/inner", [entry("after.txt")]);
+  await tree.relist("");
+  const online = tree.getSnapshot();
+  expect(flatten(online.folders, online.open, false, "file", online.index)).toEqual([]);
+  await tree.toggle("deep");
+  await tree.toggle("deep/inner");
+  expect(
+    tree
+      .getSnapshot()
+      .folders.get("deep/inner")
+      ?.entries.map((e) => e.rawName),
+  ).toEqual(["after.txt"]);
+});
+
+it("successful Refresh excludes stale collapsed caches from matching and synthetic ancestors", async () => {
+  const { client } = nested();
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.openDirectory("deep/inner");
+  await tree.toggle("deep");
+  await tree.refresh();
+  const state = tree.getSnapshot();
+  expect(flatten(state.folders, state.open, false, "file", state.index)).toEqual([]);
+  expect(
+    flatten(state.folders, state.open, false, "deep", state.index).map((r) => [r.path, r.open]),
+  ).toEqual([["deep", false]]);
+});
+
+it("an offline Refresh cannot resurrect a collapsed cache invalidated by an earlier online Refresh", async () => {
+  const { client } = nested();
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.openDirectory("deep/inner");
+  await tree.toggle("deep");
+  await tree.refresh();
+  let state = tree.getSnapshot();
+  expect(flatten(state.folders, state.open, false, "file", state.index)).toEqual([]);
+  vi.mocked(client.list).mockRejectedValueOnce(
+    new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+  );
+  await tree.refresh();
+  state = tree.getSnapshot();
+  expect(state.folders.get("")?.offline).toBe(true);
+  expect(flatten(state.folders, state.open, false, "file", state.index)).toEqual([]);
+  expect(flatten(state.folders, state.open, false, "", state.index).map((r) => r.path)).toEqual([
+    "deep",
+  ]);
+});
+
+it("a ready descendant behind a denied ancestor cannot create synthetic filter rows", async () => {
+  const folders = new Map([
+    ["", { entries: [entry("deep", "dir")], state: "ready" as const }],
+    ["deep", { entries: [], state: "failed" as const }],
+    ["deep/inner", { entries: [entry("needle.txt")], state: "ready" as const }],
+  ]);
+  const index = createTreeIndex(folders, []);
+  expect(flatten(folders, new Set(["deep", "deep/inner"]), false, "needle", index)).toEqual([]);
+  expect(
+    flatten(folders, new Set(["deep"]), false, "deep", index).map((r) => [r.path, r.open]),
+  ).toEqual([["deep", false]]);
+});
+
+it("remote hide, offline reopen and reconnect cannot reuse a collapsed cached listing", async () => {
+  const { client, rows } = nested();
+  const tree = new ProjectTree({ ...project, host: "saved" }, client);
+  await tree.load();
+  await tree.openDirectory("deep/inner");
+  await tree.toggle("deep");
+  rows.set("deep/inner", [entry("after.txt")]);
+  tree.deactivate();
+  vi.mocked(client.list).mockRejectedValueOnce(
+    new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+  );
+  await tree.load();
+  expect(tree.getSnapshot().folders.get("deep")?.state).toBe("stale");
+  expect(tree.getSnapshot().folders.get("deep")?.offline).toBe(false);
+  await tree.relist("");
+  await tree.toggle("deep");
+  await tree.toggle("deep/inner");
+  expect(
+    tree
+      .getSnapshot()
+      .folders.get("deep/inner")
+      ?.entries.map((e) => e.rawName),
+  ).toEqual(["after.txt"]);
 });

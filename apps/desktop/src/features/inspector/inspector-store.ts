@@ -7,7 +7,10 @@
 import type { InspectorClient, Change, BranchSnapshot } from "@/ipc/inspector.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
-import { type Folder, type TreeIndex, createTreeIndex, sorted } from "./tree.ts";
+import { type Folder, type TreeIndex, createTreeIndex, sorted, traversable } from "./tree.ts";
+
+const UNSAVED_NOTICE =
+  "Open folders are kept for this session only. Saved preferences could not be read; changes will not be saved until they can be read.";
 
 export interface TreeSnapshot {
   readonly index: TreeIndex;
@@ -31,6 +34,9 @@ export class ProjectTree {
   #branches: Promise<BranchSnapshot | undefined> | undefined;
   #limits: Omit<BranchSnapshot, "paths"> | undefined;
   #branchesApplied = false;
+  #preferencesRead = false;
+  #unsaved = false;
+  readonly #unreadClosed = new Set<string>();
   #active = true;
   #activation = 0;
   #writes: Promise<void> = Promise.resolve();
@@ -97,14 +103,16 @@ export class ProjectTree {
     this.#branches ??= this.client
       .branches(this.project.id, this.project.path, this.context)
       .catch(() => {
-        if (current()) this.#set({ notice: "The saved open folders could not be read." });
+        if (!this.#disposed && this.#active) this.#set({ notice: UNSAVED_NOTICE });
         this.#branches = undefined;
         return undefined;
       });
     const snapshot = await this.#branches;
-    this.#limits = snapshot;
-    const paths = snapshot?.paths ?? [];
     if (!current()) return;
+    this.#limits = snapshot;
+    if (!snapshot) this.#set({ notice: UNSAVED_NOTICE });
+    if (snapshot) this.#preferencesRead = true;
+    const paths = snapshot?.paths ?? [];
     if (!this.#branchesApplied && snapshot) {
       this.#branchesApplied = true;
       // Old saves may contain children of closed parents. Discard those orphaned bits.
@@ -119,9 +127,32 @@ export class ProjectTree {
           return !!path;
         }),
       );
-      this.#set({ open });
-      if (open.size !== saved.size) this.#save();
+      for (const path of open)
+        if (
+          [...this.#unreadClosed].some((closed) => path === closed || path.startsWith(`${closed}/`))
+        )
+          open.delete(path);
+      const base = new Set(open);
+      for (const path of this.#state.open) open.add(path);
+      const fits = this.#canOpen(open);
+      this.#set({
+        open: fits ? open : base,
+        notice: fits
+          ? ""
+          : "Saved folders were restored. Session-only open folders exceeded the saved limits and were closed.",
+      });
+      if (open.size !== saved.size || this.#unsaved) this.#save();
+    } else if (snapshot && this.#unsaved) {
+      if (!this.#canOpen(this.#state.open))
+        this.#set({
+          open: new Set(),
+          notice:
+            "Session-only open folders exceeded the saved limits and were closed. Your Collapse all choice was preserved.",
+        });
+      else this.#set({ notice: "" });
+      this.#save();
     }
+    if (snapshot) this.#unreadClosed.clear();
     if (!current()) return;
     const intent = this.#intent;
     await this.list("", this.project.host !== null, activation);
@@ -157,7 +188,12 @@ export class ProjectTree {
     if (ok) await this.#restore(activation, intent, path);
     return ok;
   }
-  list(path: string, force = false, activation?: number): Promise<boolean> {
+  list(
+    path: string,
+    force = false,
+    activation?: number,
+    offlineFallback?: ReadonlySet<string>,
+  ): Promise<boolean> {
     if (
       this.#disposed ||
       !this.#active ||
@@ -167,11 +203,19 @@ export class ProjectTree {
     const pending = this.#pending.get(path);
     if (pending) {
       if (pending.revision !== this.#revision)
-        return pending.task.then(() => this.list(path, force, activation));
-      return force ? pending.task.then(() => this.list(path, true, activation)) : pending.task;
+        return pending.task.then(() => this.list(path, force, activation, offlineFallback));
+      return force
+        ? pending.task.then(() => this.list(path, true, activation, offlineFallback))
+        : pending.task;
     }
-    if (!force && this.#state.folders.get(path)?.state === "ready") return Promise.resolve(true);
+    if (
+      !force &&
+      this.#state.folders.get(path)?.state === "ready" &&
+      !this.#state.folders.get(path)?.offline
+    )
+      return Promise.resolve(true);
     const prior = this.#state.folders.get(path);
+    const fallback = offlineFallback ?? this.#offlinePaths();
     const loadingFolders = new Map(this.#state.folders);
     loadingFolders.set(path, { entries: prior?.entries ?? [], state: "loading" });
     this.#set({ folders: loadingFolders });
@@ -181,6 +225,10 @@ export class ProjectTree {
       .then((listing) => {
         if (revision !== this.#revision) return false;
         const folders = new Map(this.#state.folders);
+        // Online revalidation cannot certify cached descendants from the disconnected session.
+        for (const [child, folder] of folders)
+          if (child !== path && (!path || child.startsWith(`${path}/`)) && folder.offline)
+            folders.set(child, { ...folder, state: "stale", offline: false });
         folders.set(path, {
           entries: sorted(listing.entries).slice(0, 5000),
           state: "ready",
@@ -195,11 +243,18 @@ export class ProjectTree {
         this.#gitRevision++;
         const offline = error instanceof SessionCommandError && error.code === "connect_failed";
         folders.set(path, {
-          entries: offline ? (prior?.entries ?? []) : [],
+          entries: offline && fallback.has(path) ? (prior?.entries ?? []) : [],
           state: "failed",
           error: error instanceof Error ? error.message : "The folder could not be listed.",
           offline,
         });
+        // Offline caches remain visible, but never become current or bypass a later relist.
+        if (offline) {
+          this.#revision++;
+          for (const [child, folder] of folders)
+            if (child !== path && (!path || child.startsWith(`${path}/`)))
+              folders.set(child, { ...folder, state: "stale", offline: fallback.has(child) });
+        }
         // Failed folders render closed, while desired branches survive Retry and later saves.
         if (!offline) this.#cancelBelow(path);
         this.#set({
@@ -221,7 +276,7 @@ export class ProjectTree {
     const current = this.captureIntent();
     const activation = this.#activation;
     const intent = this.#intent;
-    const expanded = this.#state.open.has(path) && this.#state.folders.get(path)?.state === "ready";
+    const expanded = this.#state.open.has(path) && traversable(this.#state.folders.get(path));
     const want = !(this.#desired.get(path) ?? expanded);
     this.#desired.set(path, want);
     if (!want && !this.#state.open.has(path)) return;
@@ -252,9 +307,9 @@ export class ProjectTree {
     const limits = this.#limits;
     if (!limits) {
       this.#set({
-        notice: "Open-folder limits could not be read. Reopen the Inspector to try again.",
+        notice: UNSAVED_NOTICE,
       });
-      return false;
+      return true;
     }
     const encoder = new TextEncoder();
     if (
@@ -282,6 +337,7 @@ export class ProjectTree {
       if (!path || child === path || child.startsWith(`${path}/`)) this.#desired.delete(child);
   }
   #prune(path: string): Set<string> {
+    if (!this.#preferencesRead) this.#unreadClosed.add(path);
     this.#cancelBelow(path);
     const belongs = (child: string) => !path || child === path || child.startsWith(`${path}/`);
     const open = new Set(this.#state.open);
@@ -296,6 +352,16 @@ export class ProjectTree {
     this.#save();
   }
   #save(): void {
+    if (!this.#preferencesRead) {
+      this.#unsaved = true;
+      this.#canOpen(this.#state.open);
+      return;
+    }
+    if (!this.#canOpen(this.#state.open)) {
+      this.#unsaved = true;
+      return;
+    }
+    this.#unsaved = false;
     const paths = [...this.#state.open];
     this.#writes = this.#writes
       .catch(() => {})
@@ -312,7 +378,13 @@ export class ProjectTree {
     });
     return this.#refresh;
   }
+  #offlinePaths(): ReadonlySet<string> {
+    return new Set(
+      [...this.#state.index.folders.keys()].filter((path) => !path || this.#state.open.has(path)),
+    );
+  }
   async #doRefresh(): Promise<void> {
+    const offlineFallback = this.#offlinePaths();
     const activation = this.#activation;
     this.#intent++;
     this.#desired.clear();
@@ -322,14 +394,14 @@ export class ProjectTree {
       folders: new Map(
         [...this.#state.folders].map(([path, folder]) => [
           path,
-          { ...folder, state: "stale" as const },
+          { ...folder, state: "stale" as const, offline: false },
         ]),
       ),
     });
     const open = [...this.#state.open].toSorted(
       (a, b) => a.split("/").length - b.split("/").length,
     );
-    const ok = await this.list("", true);
+    const ok = await this.list("", true, undefined, offlineFallback);
     if (!ok) return;
     const reachable = new Set([""]);
     const unavailable = new Set<string>();
@@ -349,7 +421,7 @@ export class ProjectTree {
             (e) => e.kind === "dir" && e.rawName === path.slice(path.lastIndexOf("/") + 1),
           )
       ) {
-        if (await this.list(path, true)) reachable.add(path);
+        if (await this.list(path, true, undefined, offlineFallback)) reachable.add(path);
         else unavailable.add(path);
       } else {
         const folders = new Map(this.#state.folders);
@@ -403,8 +475,23 @@ export class ProjectTree {
     const parts = path.split("/").slice(0, includeTarget ? undefined : -1);
     for (const part of parts) {
       if (!(await this.list(parent)) || !current(path)) return false;
+      const ancestor = parent;
       parent = parent ? `${parent}/${part}` : part;
-      if (!(await this.list(parent)) || !current(path)) return false;
+      const listed = await this.list(parent);
+      if (!listed) {
+        // A denied target still needs its verified parents visible so its Retry is reachable.
+        // The failure cancels the target's traversal; ancestor intent detects user cancellation.
+        if (
+          this.#state.folders.get(parent)?.state !== "failed" ||
+          !current(ancestor) ||
+          !this.#canOpen(this.#opening(parent, false))
+        )
+          return false;
+        this.#set({ open: this.#opening(parent, false) });
+        this.#save();
+        return true;
+      }
+      if (!current(path)) return false;
     }
     // Another expansion may have consumed the remaining budget while listings were pending.
     // Commit the whole branch only after its final intent and budget checks.

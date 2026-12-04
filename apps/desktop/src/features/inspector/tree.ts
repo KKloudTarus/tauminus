@@ -11,6 +11,9 @@ export interface Folder {
   readonly offline?: boolean;
   readonly more?: number;
 }
+export const traversable = (folder: Folder | undefined): boolean =>
+  folder?.state === "ready" || !!folder?.offline;
+
 export interface Row {
   readonly path: string;
   readonly entry: FsEntryView;
@@ -170,12 +173,30 @@ export function createTreeIndex(
           rest: previous.rest,
         }
       : { folders: new Map<string, IndexedFolder>(), visible: new Map(), rest: new Map() };
+    const eligible = new Map<string, boolean>();
+    const canTraverse = (path: string): boolean => {
+      const known = eligible.get(path);
+      if (known !== undefined) return known;
+      const folder = folders.get(path);
+      const parent = parentOf(path);
+      const valid =
+        traversable(folder) &&
+        (!path ||
+          (canTraverse(parent) &&
+            !!folders.get(parent) &&
+            indexFolder(folders.get(parent)!.entries).dirs.has(
+              path.slice(parent ? parent.length + 1 : 0),
+            )));
+      eligible.set(path, valid);
+      return valid;
+    };
     for (const [path, old] of reuse.folders)
-      if (!folders.has(path)) {
+      if (!canTraverse(path)) {
         updateSets(reuse, path, old, false);
         reuse.folders.delete(path);
       }
     for (const [path, folder] of folders) {
+      if (!canTraverse(path)) continue;
       const index = indexFolder(folder.entries);
       const old = reuse.folders.get(path);
       if (old?.index === index) continue;
@@ -332,7 +353,7 @@ export function flatten(
         : (index.folders.get(parent)?.index.visibleEntries ?? []);
     for (const entry of entries) {
       const path = join(parent, entry.rawName);
-      const ready = folders.get(path)?.state === "ready";
+      const ready = traversable(folders.get(path));
       const expanded =
         entry.kind === "dir" && ready && (q ? !!matchedChildren?.has(path) : open.has(path));
       const mark = index.marks.get(path);

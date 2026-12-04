@@ -702,3 +702,38 @@ it.each(["count", "bytes"])(
     await restarted.unmount();
   },
 );
+
+it("a directory link exposes its denied nested target closed with an actionable Retry", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/inner", "dir");
+  await f.files.create("p", "src/inner/leaf.txt", "file");
+  const original = vi.mocked(f.client.list).getMockImplementation()!;
+  let denied = true;
+  vi.mocked(f.client.list).mockImplementation(async (id, path) => {
+    if (path === "src/inner" && denied) throw new Error("Target permission denied");
+    const listing = await original(id, path);
+    return path
+      ? listing
+      : {
+          ...listing,
+          entries: [...listing.entries, { ...listed("alias", "file"), kind: "link" as const }],
+        };
+  });
+  f.client.linkTarget = async () => ({ path: "src/inner", directory: true });
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("alias")).not.toBeNull());
+  await userEvent.click(row("alias"));
+  await expect.element(view.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
+  expect(row("src").getAttribute("aria-expanded")).toBe("true");
+  expect(row("src/inner").getAttribute("aria-expanded")).toBe("false");
+  await expect.element(view.getByText("Target permission denied")).toBeVisible();
+  denied = false;
+  await view.getByRole("button", { name: "Retry", exact: true }).click();
+  await vi.waitFor(() => expect(row("src/inner/leaf.txt")).not.toBeNull());
+  expect(row("src/inner").getAttribute("aria-expanded")).toBe("true");
+  await view.unmount();
+});
