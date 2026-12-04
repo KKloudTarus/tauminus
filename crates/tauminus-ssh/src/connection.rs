@@ -385,7 +385,7 @@ fn selected_shell(options: &SessionOptions) -> String {
     // A selected shell, given by absolute path, that is no longer an executable file here (removed after the
     // inventory saved it) falls back to the account's login shell, as a connection without a
     // selection starts it, so the terminal still opens.
-    let script = r#"sh -c 'folder=$1; shift; n=$#; while [ "$n" -gt 0 ]; do word=$1; shift; set -- "$@" "$(printf %b "$word")"; n=$((n-1)); done; if [ -n "$folder" ]; then cd -- "$(printf %b "$folder")" || exit 1; fi; case "$1" in /*) [ -x "$1" ] || set -- "${SHELL:-/bin/sh}" -l;; esac; exec "$@"' sh"#;
+    let script = r#"sh -c 'folder=$1; shift; n=$#; while [ "$n" -gt 0 ]; do word=$1; shift; set -- "$@" "$(printf %b "$word")"; n=$((n-1)); done; if [ -n "$folder" ]; then cd -- "$(printf %b "$folder")" || exit 1; fi; case "$1" in /*) [ -f "$1" ] && [ -x "$1" ] || set -- "${SHELL:-/bin/sh}" -l;; esac; exec "$@"' sh"#;
 
     let folder = options.folder.as_ref().map_or("", HostPath::as_str);
 
@@ -468,42 +468,68 @@ mod selected_shell_tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_removed_selected_shell_falls_back_to_the_login_shell() {
+        let outer = if cfg!(windows) {
+            "C:/Program Files/Git/bin/sh.exe"
+        } else {
+            "/bin/sh"
+        };
+        if !std::path::Path::new(outer).is_file() {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("tauminus-126-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let posix_dir = if cfg!(windows) {
+            let output = tokio::process::Command::new(outer)
+                .args(["-c", "cygpath -u \"$1\"", "sh"])
+                .arg(&dir)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .trim_end()
+                .to_owned()
+        } else {
+            dir.to_str().unwrap().to_owned()
+        };
         let login = dir.join("login-shell");
         std::fs::write(&login, "#!/bin/sh\necho login-shell-started \"$@\"\n").unwrap();
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let missing = dir.join("removed").join("fish");
         let present = dir.join("present-shell");
         std::fs::write(&present, "#!/bin/sh\necho chosen-shell-started \"$@\"\n").unwrap();
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&present, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let directory = dir.join("searchable-directory");
+        std::fs::create_dir_all(&directory).unwrap();
         for (path, expected) in [
-            (&missing, "login-shell-started -l\n"),
-            (&present, "chosen-shell-started -l\n"),
+            ("removed/fish", "login-shell-started -l\n"),
+            ("present-shell", "chosen-shell-started -l\n"),
+            ("searchable-directory", "login-shell-started -l\n"),
         ] {
             let options = SessionOptions {
-                shell: Some((path.to_str().unwrap().into(), vec!["-l".into()])),
+                shell: Some((format!("{posix_dir}/{path}"), vec!["-l".into()])),
                 ..Default::default()
             };
-            let output = tokio::process::Command::new("/bin/sh")
+            let output = tokio::process::Command::new(outer)
                 .args(["-c", &selected_shell(&options)])
-                .env("SHELL", &login)
+                .env("SHELL", format!("{posix_dir}/login-shell"))
                 .output()
                 .await
                 .unwrap();
             assert!(
                 output.status.success(),
                 "{}: {}",
-                path.display(),
+                path,
                 String::from_utf8_lossy(&output.stderr)
             );
             assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
