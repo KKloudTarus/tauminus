@@ -4,6 +4,7 @@
 //! Composition root: builds the adapters, hands them to the use cases, and
 //! exposes the use cases to the webview as IPC commands.
 
+mod agents;
 mod clipboard;
 mod cloud;
 mod commands;
@@ -117,6 +118,10 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         projects::project_check,
         projects::project_forge,
         projects::forge_avatar,
+        projects::project_browse,
+        projects::project_check_path,
+        projects::project_connect,
+        agents::agent_capabilities,
         workspaces::workspace_load,
         workspaces::workspace_save,
         workspaces::workspace_import_legacy,
@@ -445,6 +450,7 @@ fn manage_projects<R: tauri::Runtime>(
     let hosts = match &*app.state::<hosts::Hosts>() {
         hosts::Hosts::Ready(book) => Arc::clone(book),
         hosts::Hosts::Unavailable(reason) => {
+            app.manage(projects::ProjectLogins(None));
             app.manage(projects::ProjectsState::Unavailable(format!(
                 "the saved hosts could not be read: {reason}"
             )));
@@ -488,6 +494,7 @@ fn manage_projects<R: tauri::Runtime>(
     )));
     let saved = Arc::new(tauminus_app::SshHosts::new(logins, connections));
     app.manage(Arc::clone(&saved));
+    app.manage(projects::ProjectLogins(Some(Arc::clone(&saved))));
     let access = Arc::new(tauminus_app::Routed {
         local: Arc::new(LocalHost::new()),
         saved: Arc::clone(&saved),

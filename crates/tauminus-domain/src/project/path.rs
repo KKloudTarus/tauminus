@@ -28,6 +28,38 @@ pub enum OsFamily {
     Windows,
 }
 
+/// Windows OpenSSH spells its login directory as `/C:/Users/me`.
+#[must_use]
+pub fn family_of_login_dir(dir: &str) -> OsFamily {
+    let bytes = dir.strip_prefix('/').unwrap_or(dir).as_bytes();
+    if matches!(bytes, [letter, b':', ..] if letter.is_ascii_alphabetic()) {
+        OsFamily::Windows
+    } else {
+        OsFamily::Posix
+    }
+}
+
+/// Converts a host path into the spelling accepted by its SFTP server.
+#[must_use]
+pub fn to_sftp_path(path: &HostPath) -> String {
+    match path.family() {
+        OsFamily::Posix => path.as_str().to_owned(),
+        OsFamily::Windows => format!("/{}", path.as_str().replace('\\', "/")),
+    }
+}
+
+/// Parses an absolute path returned by the host's SFTP server.
+///
+/// # Errors
+/// Returns a [`PathError`] if the path is invalid on this host.
+pub fn from_sftp_path(family: OsFamily, path: &str) -> Result<HostPath, PathError> {
+    let path = match family {
+        OsFamily::Posix => path,
+        OsFamily::Windows => path.strip_prefix('/').unwrap_or(path),
+    };
+    HostPath::parse(family, path)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PathError {
     #[error("the path is empty")]
@@ -48,6 +80,9 @@ pub enum PathError {
     NotAbsolute,
     #[error("the path has a name Windows does not allow: {0}")]
     Name(String),
+    /// A folder name to join that is empty, `.`, `..` or holds a separator.
+    #[error("{0:?} is not one folder name")]
+    NotAName(String),
 }
 
 /// A normalised absolute path with the family that reads it.
@@ -183,6 +218,60 @@ impl HostPath {
             .split(self.separator())
             .filter(|s| !s.is_empty())
             .count()
+    }
+
+    /// The folder that holds this one, or `None` for a root (`/`, `C:\`,
+    /// `\\server\share`). Lexical, as everything here: for a symlinked
+    /// folder it is the folder that holds the link. O(length).
+    #[must_use]
+    pub fn parent(&self) -> Option<Self> {
+        let name = self.file_name()?;
+        let cut = self.text.len() - name.len() - 1;
+        let text = match self.family {
+            // `/srv` drops to `/`, `C:\Work` to `C:\`.
+            OsFamily::Posix if cut == 0 => "/".to_owned(),
+            OsFamily::Windows if !self.text.starts_with("\\\\") && cut == 2 => {
+                format!("{}\\", &self.text[..2])
+            }
+            _ => self.text[..cut].to_owned(),
+        };
+        Self::parse(self.family, &text).ok()
+    }
+
+    /// The folder `name` inside this one. `name` is one name as a listing
+    /// gives it: not empty, not `.` or `..`, and without a separator of the
+    /// family, so it can never climb out or point elsewhere. The result
+    /// passes every check of [`HostPath::parse`]. O(length).
+    ///
+    /// # Errors
+    /// [`PathError::NotAName`], or what [`HostPath::parse`] refuses.
+    pub fn join(&self, name: &str) -> Result<Self, PathError> {
+        let separator = match self.family {
+            OsFamily::Posix => name.contains('/'),
+            OsFamily::Windows => name.contains(['/', '\\']),
+        };
+        if name.is_empty() || name == "." || name == ".." || separator {
+            return Err(PathError::NotAName(name.to_owned()));
+        }
+        let sep = self.separator();
+        let text = if self.text.ends_with(sep) {
+            format!("{}{name}", self.text)
+        } else {
+            format!("{}{sep}{name}", self.text)
+        };
+        Self::parse(self.family, &text)
+    }
+
+    /// The root and every folder down to this one, root first. O(d * length)
+    /// for depth d.
+    #[must_use]
+    pub fn ancestors(&self) -> Vec<Self> {
+        let mut out = vec![self.clone()];
+        while let Some(up) = out.last().and_then(Self::parent) {
+            out.push(up);
+        }
+        out.reverse();
+        out
     }
 
     /// Whether this path is `root` or lies under it, compared on directory

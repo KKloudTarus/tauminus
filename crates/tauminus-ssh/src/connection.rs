@@ -245,7 +245,7 @@ impl SshConnection for Connection {
     fn open_project_fs(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, ConnectError>> {
         Box::pin(async move {
             let sftp = crate::sftp::open(self.lease()).await?;
-            Ok(Arc::new(crate::SftpProjectFs::new(sftp)) as Arc<dyn ProjectFs>)
+            Ok(Arc::new(crate::SftpProjectFs::open(sftp).await) as Arc<dyn ProjectFs>)
         })
     }
 

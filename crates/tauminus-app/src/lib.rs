@@ -54,7 +54,7 @@ pub use forwards::{
     CheckError, Failure, Forwards, HostMark, Phase, PreviewSource, PreviewSourceError, RuleSource,
     RuleState, StartError, Ticket,
 };
-pub use host_access::{BookLogins, LoginSource, Routed, SshHosts};
+pub use host_access::{BookLogins, HostLoginError, LoginSource, Routed, SshHosts};
 pub use hosts::{Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, Reading};
 pub use local::{LocalShells, UnknownShell};
 pub use mosh::{MoshOpenError, MoshSessions};
@@ -67,7 +67,10 @@ pub use project_files::{
     CreateKind, FsEntry, MetadataReason, ProjectFiles, ProjectFilesError, ProjectListing,
     ProjectScope, RangeOutcome, ReadOutcome, WriteOptions, WriteOutcome,
 };
-pub use projects::{AddedProject, ForgeLookup, GitInfo, ProjectEntry, Projects, ProjectsError};
+pub use projects::{
+    AddedProject, BROWSE_LIMIT, Browse, BrowsedFolder, ForgeLookup, GitInfo, PathRefusal,
+    ProjectEntry, ProjectMark, Projects, ProjectsError,
+};
 pub use serial::SerialSessions;
 pub use session::{
     RECENT_OUTPUT, SessionConfig, SessionError, SessionManager, SessionSlot, TapKind,

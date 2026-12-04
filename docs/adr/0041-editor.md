@@ -317,6 +317,14 @@ and **Save as** is offered. Remote hard links, ACLs and extended attributes
 cannot be read over SFTP 3, so a replace drops them. That limit is stated in
 the file's info row.
 
+Win32 OpenSSH ignores mode bits when opening a staged file. SFTP 3 cannot read
+or set Windows DACLs, so the unpublished staged file inherits its parent
+folder's ACL and carries that ACL across replacement. Its `REALPATH` is also
+lexical (`_wfullpath`), so confinement checks each ancestor and component with
+`LSTAT` and refuses symlinks (`IO_REPARSE_TAG_SYMLINK`); Win32 OpenSSH reports
+directory junctions (`IO_REPARSE_TAG_MOUNT_POINT`) as ordinary directories over
+SFTP 3.
+
 Save as writes a staged file and then renames without replacing. SFTP rename
 refuses an existing name. Locally the rename is a hard link followed by removal
 of the staged name, with the fallback downloads use on file systems without

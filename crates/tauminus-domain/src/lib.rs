@@ -7,6 +7,7 @@
 //! session. It depends on no runtime, driver, or framework, so every rule here is
 //! testable without I/O.
 
+pub mod agent_launch;
 pub mod agent_status;
 mod flow;
 pub mod forge;
@@ -78,6 +79,7 @@ pub use preview::{
 pub use project::{
     HOME_ID, HostPath, HostRef, MAX_PATH, MAX_PROJECTS, MAX_PROJECTS_PER_HOST, OsFamily, PathError,
     Project, ProjectError, ProjectId, ProjectList, ProjectMoveTarget, ProjectOrigin, default_name,
+    family_of_login_dir, from_sftp_path, to_sftp_path,
 };
 pub use recording::{
     Bookmark, MAX_BOOKMARK_TEXT, MAX_BOOKMARKS, RecordingMeta, Utf8Carry, cast_header, cast_output,

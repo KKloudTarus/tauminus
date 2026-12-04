@@ -460,9 +460,9 @@ impl ProjectFiles {
             fs.probe_writable(&target.full_path).await?;
         }
 
-        let mode = match (&scope.host, &existing) {
-            (HostRef::Local, None) => None,
-            (host, target) => {
+        let mode = match (fs.family(), &scope.host, &existing) {
+            (OsFamily::Windows, _, _) | (_, HostRef::Local, None) => None,
+            (_, host, target) => {
                 let default = if matches!(host, HostRef::Local) {
                     0o644
                 } else {
@@ -502,9 +502,7 @@ impl ProjectFiles {
                 kind: EntryKind::File,
                 size: bytes_written,
                 modified: None,
-                mode: mode
-                    .filter(|_| fs.family() != OsFamily::Windows)
-                    .map(|mode| mode & 0o777),
+                mode: mode.map(|mode| mode & 0o777),
                 uid: None,
                 gid: None,
                 owner: None,
@@ -661,12 +659,13 @@ impl ProjectFiles {
             .as_ref()
             .filter(|stat| stat.entry.kind == EntryKind::File)
             .and_then(|stat| stat.entry.mode);
-        let mode = preserve_mode(target_mode, source_stat.entry.mode, default_mode);
+        let mode = (fs.family() != OsFamily::Windows)
+            .then(|| preserve_mode(target_mode, source_stat.entry.mode, default_mode));
         let staged_name = staged_file_name(&target.file_name, self.next_nonce());
         let staged_path = join_child(&target.parent, &staged_name);
 
         let stage = fs
-            .copy_to_staged(from_resolved.as_str(), &staged_path, Some(mode))
+            .copy_to_staged(from_resolved.as_str(), &staged_path, mode)
             .await?;
 
         let staged_entry = stage.stat().entry.clone();
@@ -682,7 +681,7 @@ impl ProjectFiles {
             Ok(stat) => stat.entry,
             Err(_) => RemoteEntry {
                 name: target.file_name,
-                mode: (fs.family() != OsFamily::Windows).then_some(mode & 0o777),
+                mode: mode.map(|mode| mode & 0o777),
                 ..staged_entry
             },
         };

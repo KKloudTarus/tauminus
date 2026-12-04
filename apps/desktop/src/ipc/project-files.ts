@@ -119,6 +119,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<ErrorCode>([
   "unsupported_platform",
   "already_exists",
   "cannot_replace",
+  "timed_out",
   "stale",
   "internal",
 ]);

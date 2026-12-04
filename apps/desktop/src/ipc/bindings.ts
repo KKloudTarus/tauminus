@@ -176,6 +176,29 @@ export const commands = {
 	 *  webview never contacts the forge.
 	 */
 	forgeAvatar: (owner: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("forge_avatar", { owner })),
+	/**
+	 *  The folders inside `path` on a host (absent: This computer), or inside
+	 *  the account's home folder when `path` is absent. One listing per call; a
+	 *  host that cannot be reached is `unavailable`.
+	 */
+	projectBrowse: (host: string | null, path: string | null) => typedError<BrowseView, CommandError>(__TAURI_INVOKE("project_browse", { host, path })),
+	/**
+	 *  Checks a typed folder without saving anything: valid for the host, not
+	 *  another project's, and a folder the host lists.
+	 */
+	projectCheckPath: (target: CheckFor, path: string) => typedError<PathCheckView, CommandError>(__TAURI_INVOKE("project_check_path", { target, path })),
+	/**
+	 *  Logs in to a saved host for browsing, with any question on `on_prompt`,
+	 *  and keeps the connection for the browse and checks that follow. The
+	 *  webview names the host by id; the login comes from the host book.
+	 */
+	projectConnect: (host: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("project_connect", { host, onPrompt })),
+	/**
+	 *  Every agent CLI's capabilities on a host of `family`, in the order the
+	 *  launcher lists them. Without a family (the host's OS is not known yet),
+	 *  a capability that depends on it is `limited` with the condition.
+	 */
+	agentCapabilities: (family: "posix" | "windows" | null) => __TAURI_INVOKE<AgentCapabilitiesView[]>("agent_capabilities", { family }),
 	/**  The current workspace; empty when none was saved. */
 	workspaceLoad: () => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_load")),
 	/**
@@ -665,6 +688,20 @@ export type AddedProjectView = {
 	git: GitView | null,
 };
 
+/**  One agent CLI's row of the matrix. */
+export type AgentCapabilitiesView = {
+	/**  `claude-code`, `codex`, `opencode`, `gemini-cli` or `custom`. */
+	id: string,
+	name: string,
+	launch: SupportView,
+	status: StatusSourceView,
+	/**  What limits the status source. */
+	statusNote: string | null,
+	structured: SupportView,
+	resume: SupportView,
+	preToolHook: SupportView,
+};
+
 /**  The user's reply to a prompt. */
 export type AnswerSpec = { kind: "trustHostKey"; remember: boolean } | { kind: "secret"; value: string } | { kind: "responses"; values: string[] } | { kind: "cancel" };
 
@@ -678,12 +715,45 @@ export type BookmarkSpec = {
 	comment: string,
 };
 
+/**  One opened folder of the folder browser. */
+export type BrowseView = {
+	family: FamilyView,
+	path: string,
+	/**  `null` at a root. */
+	parent: string | null,
+	/**  From the root down to `path`. */
+	crumbs: CrumbView[],
+	/**  The project that already uses this folder. */
+	project: ProjectMarkView | null,
+	/**  Sorted by name, at most 5 000. */
+	folders: FolderView[],
+	/**  Folders found and not shown. */
+	more: number,
+	/**
+	 *  `false` when the host held too many entries to read them all, so
+	 *  folders may be neither shown nor counted.
+	 */
+	complete: boolean,
+	/**  Links that were not followed, so they are not shown. */
+	linksSkipped: number,
+};
+
 export type ChallengeFieldSpec = {
 	text: string,
 	echo: boolean,
 };
 
 export type ChangeSpec = { kind: "mkdir"; path: string } | { kind: "removeFile"; path: string } | { kind: "removeDir"; path: string } | { kind: "rename"; from: string; to: string } | { kind: "chmod"; path: string; mode: number };
+
+/**  Whose folder a typed path is checked for. */
+export type CheckFor = 
+/**
+ *  A new project of a saved host, or of This computer when `host` is
+ *  absent.
+ */
+{ kind: "host"; host?: string | null } | 
+/**  A new folder for this project, on its own host. Its own folder passes. */
+{ kind: "project"; id: string };
 
 export type ClashView = {
 	record: string,
@@ -762,6 +832,13 @@ export type CommandError = {
 };
 
 export type CreateKindSpec = "file" | "dir";
+
+/**  One step of the path above an opened folder. */
+export type CrumbView = {
+	/**  The folder's own name; the whole root for a root. */
+	name: string,
+	path: string,
+};
 
 /**  Which way an offer's files go. */
 export type Direction = 
@@ -881,7 +958,9 @@ export type ErrorCode = "invalid_argument" | "not_found" | "limit_reached" | "la
  *  The transport or filesystem cannot replace the destination atomically
  *  without removing it first or changing ownership / detaching hard links.
  */
-"cannot_replace" | "internal";
+"cannot_replace" | 
+/**  The host took longer than the limit to answer. Trying again may work. */
+"timed_out" | "internal";
 
 export type ExitFilterSpec = "any" | "success" | "failure";
 
@@ -902,6 +981,8 @@ export type FailedTabView = {
 	 */
 	kept: boolean,
 };
+
+export type FamilyView = "posix" | "windows";
 
 /**  What a pane may offer at a password prompt. */
 export type FillOfferView = {
@@ -929,6 +1010,21 @@ export type FlowSpec = "none" |
 "software" | 
 /**  RTS/CTS. */
 "hardware";
+
+export type FolderView = {
+	/**  As the host wrote it. Show it as text only. */
+	name: string,
+	/**  `null` when the name cannot be opened from here; `denied` says why. */
+	path: string | null,
+	link: boolean,
+	denied: string | null,
+	/**
+	 *  Why it probably cannot be opened, from mode bits alone. A hint: the
+	 *  folder stays usable and the check when it is picked decides.
+	 */
+	likelyDenied: string | null,
+	project: ProjectMarkView | null,
+};
 
 /**
  *  The forge of a project's `origin` remote. The remote itself stays in the
@@ -1189,6 +1285,9 @@ export type HitView = {
 	end: number,
 };
 
+/**  The OS of the host an agent would run on. */
+export type HostFamilyView = "posix" | "windows";
+
 export type HostInput = {
 	/**  Absent for a new host. */
 	id?: string | null,
@@ -1431,6 +1530,22 @@ export type PaneTreeSpec = { kind: "pane"; launch: PaneLaunchSpec } | { kind: "s
 
 export type ParitySpec = "none" | "odd" | "even";
 
+/**  What the path field shows under a typed folder. */
+export type PathCheckView = 
+/**  The folder can be used; `path` is how the host writes it. */
+{ kind: "ok"; path: string } | 
+/**
+ *  The text is not a path for this host. Refused before any host call
+ *  (the text is parsed first), so it says nothing about the host.
+ */
+{ kind: "invalid"; reason: PathReason; message: string } | 
+/**  Another project uses the folder. */
+{ kind: "taken"; project: ProjectMarkView } | 
+/**  The host was asked and said no, or did not answer. */
+{ kind: "problem"; problem: ProblemView };
+
+export type PathReason = "empty" | "notAbsolute" | "other";
+
 export type PreparedView = {
 	handle: number,
 	/**
@@ -1495,7 +1610,7 @@ export type PreviewOpenedSpec = {
 	origin: string,
 };
 
-export type ProblemKind = "missing" | "notADirectory" | "unreadable" | "unreachable";
+export type ProblemKind = "missing" | "notADirectory" | "unreadable" | "unreachable" | "timedOut";
 
 /**  Why a project's folder cannot be used now. */
 export type ProblemView = {
@@ -1532,6 +1647,12 @@ export type ProjectForge = {
 	 *  not absent.
 	 */
 	reachable: boolean,
+};
+
+/**  A project named next to a folder it already uses. */
+export type ProjectMarkView = {
+	id: string,
+	name: string,
 };
 
 /**  Outcome of a relative or keyboard project move. */
@@ -1930,6 +2051,12 @@ export type StartupView = {
 };
 
 /**
+ *  The strongest status source a launch has. With `process` alone the
+ *  status stays Unknown.
+ */
+export type StatusSourceView = "hook" | "osc7501" | "screen" | "process";
+
+/**
  *  How a rule colours. Colours are `"0"` to `"15"` for the theme's
  *  palette, or `"#rrggbb"`.
  */
@@ -1939,6 +2066,13 @@ export type StyleSpec = {
 	/**  The whole line, not only the match. */
 	line?: boolean,
 };
+
+/**  Whether a capability can be used, and why not. */
+export type SupportView = { state: "available" } | 
+/**  Available on some hosts only; the reason names which. */
+{ state: "limited"; reason: string } | 
+/**  Needs the user's yes first. */
+{ state: "needsConsent"; reason: string } | { state: "unavailable"; reason: string };
 
 export type SyncStatusView = {
 	setup: SetupSpec,

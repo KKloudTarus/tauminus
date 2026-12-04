@@ -127,7 +127,14 @@ export {
   type AddOrigin,
   type AddedProjectView,
   type ForgeView,
+  type BrowseView,
+  type CheckFor,
+  type CrumbView,
+  type FamilyView,
+  type FolderView,
   type GitView,
+  type PathCheckView,
+  type PathReason,
   type ProblemKind,
   type ProblemView,
   type ProjectAddInput,
@@ -135,9 +142,11 @@ export {
   type ProjectMoveResult,
   type ProjectMoveTarget,
   type ProjectForge,
+  type ProjectMarkView,
   type ProjectOriginView,
   type ProjectView,
   type ProjectsClient,
+  BROWSE_LIMIT,
   MAX_PATH_BYTES,
   MAX_PROJECTS,
   MAX_PROJECTS_PER_HOST,
@@ -161,6 +170,7 @@ export {
   MAX_FLIPPED,
   tauriLayout,
 } from "./layout.ts";
+export { type AgentsClient, tauriAgents } from "./agents.ts";
 export { type RecentsClient, tauriRecents } from "./recents.ts";
 export {
   type SkippedView,

@@ -138,6 +138,8 @@ pub(crate) enum ErrorCode {
     /// The transport or filesystem cannot replace the destination atomically
     /// without removing it first or changing ownership / detaching hard links.
     CannotReplace,
+    /// The host took longer than the limit to answer. Trying again may work.
+    TimedOut,
     Internal,
 }
 
