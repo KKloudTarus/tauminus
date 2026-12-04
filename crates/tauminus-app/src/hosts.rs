@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
 use tauminus_domain::{
     EnvVar, ForwardError, ForwardId, ForwardRule, Group, GroupId, Hop, Host, HostId,
     HostMoveTarget, HostName, HostsError, IdentityAgent, IdentityId, Inventory, Label,
-    LinkSettings, MAX_GROUP_DEPTH, MAX_GROUPS, MAX_HOSTS, Policy, PolicyRevision, Route, Settings,
-    SnippetId, SshTarget, TelnetTarget, TriggerSetId, UserName, env_list,
+    LinkSettings, MAX_GROUP_DEPTH, MAX_GROUPS, MAX_HOSTS, Policy, PolicyRevision, Protocol, Route,
+    Settings, SnippetId, SshTarget, TelnetTarget, TriggerSetId, UserName, env_list,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, watch};
@@ -43,6 +43,76 @@ pub struct ImportReport {
 
 /// Name of the group that hosts imported from `~/.ssh/config` go into.
 pub const IMPORT_GROUP: &str = "SSH config";
+
+/// What importing one config entry would do, as the hosts are saved now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigState {
+    /// No saved host repeats it: an import adds it.
+    New,
+    /// The name of the saved host it repeats: one named as its alias, or
+    /// one that connects the same way. An import skips it.
+    Added(String),
+    /// Why it cannot be saved. An import skips it with this reason.
+    Problem(String),
+}
+
+/// Where a host connects, and as whom: its address in lower case, its
+/// port and its user.
+type Target = (String, u16, Option<UserName>);
+
+/// The hosts saved before an import, by where each connects. An entry that
+/// reaches the same address, port and user by the same jump hosts or route
+/// is a saved host imported again. Entries of one import never repeat each
+/// other this way: aliases sharing an address stay apart.
+struct Saved {
+    by_target: HashMap<Target, Vec<Way>>,
+}
+
+/// How a saved host at a target is reached, and its name.
+struct Way {
+    protocol: Protocol,
+    jumps: Option<Vec<Hop>>,
+    route: Option<Route>,
+    label: String,
+}
+
+impl Saved {
+    /// O(H).
+    fn of(inventory: &Inventory) -> Self {
+        let mut by_target: HashMap<Target, Vec<Way>> = HashMap::new();
+        for host in inventory.hosts() {
+            by_target.entry(target_of(host)).or_default().push(Way {
+                protocol: host.protocol,
+                jumps: host.settings.jumps.clone(),
+                route: host.settings.route.clone(),
+                label: host.label.as_str().to_owned(),
+            });
+        }
+        Self { by_target }
+    }
+
+    /// The name of the saved host that connects as `host` does. O(k) for
+    /// the k saved hosts at its address, port and user.
+    fn find(&self, host: &Host) -> Option<&str> {
+        self.by_target
+            .get(&target_of(host))?
+            .iter()
+            .find(|way| {
+                way.protocol == host.protocol
+                    && way.jumps == host.settings.jumps
+                    && way.route == host.settings.route
+            })
+            .map(|way| way.label.as_str())
+    }
+}
+
+fn target_of(host: &Host) -> Target {
+    (
+        host.address.as_str().to_ascii_lowercase(),
+        host.settings.port.unwrap_or(22),
+        host.settings.user.clone(),
+    )
+}
 
 /// A book's contents, read under its lock, never written through.
 pub struct Reading<'a, T>(tokio::sync::MutexGuard<'a, T>);
@@ -513,11 +583,8 @@ impl HostBook {
         self.inventory.lock().await.policy_revision(id)
     }
 
-    /// Adds the hosts `source` defines to its group (`source.group()`), in
-    /// one save, each in groups for the folder it was kept in. A host whose
-    /// alias is already a saved name is skipped, so importing twice adds
-    /// nothing. Aliases sharing an address stay apart: they often differ in
-    /// user or jump host. O(H + G + n·d) for n entries d folders deep.
+    /// Adds the hosts `source` defines to its group (`source.group()`); see
+    /// [`HostBook::import_entries`].
     pub async fn import(
         &self,
         source: &dyn SshConfigSource,
@@ -529,6 +596,52 @@ impl HostBook {
                 what: source.what().to_owned(),
                 error,
             })?;
+        self.import_entries(source.group(), entries).await
+    }
+
+    /// What importing each of `entries` would do, in their order (spec
+    /// 4.4-R2): the checks [`HostBook::import_entries`] makes, against the
+    /// hosts as saved now. Nothing is saved. O(H + n).
+    pub async fn config_states(&self, entries: &[ConfigHost]) -> Vec<ConfigState> {
+        let inventory = self.inventory.lock().await;
+        let saved = Saved::of(&inventory);
+        let labels: std::collections::HashSet<&str> =
+            inventory.hosts().map(|h| h.label.as_str()).collect();
+        // An entry is only read here; the id it would get is made on import.
+        let placeholder = HostId::parse("preview");
+        entries
+            .iter()
+            .map(|entry| {
+                if let Some(problem) = &entry.problem {
+                    return ConfigState::Problem(problem.clone());
+                }
+                match placeholder
+                    .clone()
+                    .and_then(|id| host_from_config(id, entry.clone()))
+                {
+                    Err(reason) => ConfigState::Problem(reason.to_string()),
+                    Ok(host) if labels.contains(host.label.as_str()) => {
+                        ConfigState::Added(host.label.as_str().to_owned())
+                    }
+                    Ok(host) => saved.find(&host).map_or(ConfigState::New, |label| {
+                        ConfigState::Added(label.to_owned())
+                    }),
+                }
+            })
+            .collect()
+    }
+
+    /// Adds `entries` to the group named `group`, in one save, each in
+    /// groups for the folder it was kept in. An entry is skipped when its
+    /// alias is already a saved name, so importing twice adds nothing, or
+    /// when a host saved before connects the same way (`Saved`). Aliases
+    /// sharing an address stay apart: they often differ in user or jump
+    /// host. O(H + G + n·d) for n entries d folders deep.
+    pub async fn import_entries(
+        &self,
+        group: &str,
+        entries: Vec<ConfigHost>,
+    ) -> Result<(ImportReport, Inventory), HostBookError> {
         let mut ids = Vec::with_capacity(entries.len() + 1);
         for _ in 0..=entries.len() {
             ids.push(self.new_host_id()?);
@@ -545,7 +658,7 @@ impl HostBook {
         for _ in 0..=folders {
             group_ids.push(self.new_group_id()?);
         }
-        let name = source.group().to_owned();
+        let name = group.to_owned();
         let mut report = ImportReport::default();
         let inventory = self
             .edit(|inventory| {
@@ -562,6 +675,7 @@ impl HostBook {
                     .hosts()
                     .map(|h| h.label.as_str().to_owned())
                     .collect();
+                let saved = Saved::of(inventory);
                 for (mut entry, id) in entries.into_iter().zip(ids) {
                     let alias = entry.alias.clone();
                     if let Some(problem) = entry.problem {
@@ -576,10 +690,17 @@ impl HostBook {
                             continue;
                         }
                     };
-                    if !labels.insert(host.label.as_str().to_owned()) {
+                    if labels.contains(host.label.as_str()) {
                         report.skipped.push((alias, "already saved".into()));
                         continue;
                     }
+                    if let Some(label) = saved.find(&host) {
+                        report
+                            .skipped
+                            .push((alias, format!("already added as {label}")));
+                        continue;
+                    }
+                    labels.insert(host.label.as_str().to_owned());
                     // Groups are made for a host that is saved, not before.
                     if inventory.hosts().count() >= MAX_HOSTS {
                         report.skipped.push((alias, "the host list is full".into()));
