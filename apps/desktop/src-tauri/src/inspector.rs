@@ -336,6 +336,16 @@ pub(crate) async fn inspector_reveal(
 fn reveal_command(
     path: &tauminus_domain::HostPath,
 ) -> Result<tokio::process::Command, CommandError> {
+    let native_family = if cfg!(windows) {
+        tauminus_domain::OsFamily::Windows
+    } else {
+        tauminus_domain::OsFamily::Posix
+    };
+    if path.family() != native_family {
+        return Err(unavailable(
+            "The file path does not match the desktop operating system.",
+        ));
+    }
     // Fixed executable + arguments: frontend text is never an OS command or shell program.
     #[cfg(windows)]
     let mut command = tokio::process::Command::new(
@@ -458,7 +468,7 @@ mod tests {
             let status = Repo::reader().status(&repo.scope("")).await.unwrap();
             assert_eq!(status.skipped, 0);
             if config == Some("false") {
-                assert!(status.changes.is_empty());
+                assert_eq!(status.changes.len(), 0);
             } else {
                 assert_eq!(status.changes.len(), 1);
                 assert_eq!(status.changes[0].status, " M");
@@ -823,6 +833,20 @@ mod tests {
         )
         .unwrap();
         let command = reveal_command(&path).unwrap();
+        let mismatched = HostPath::parse(
+            if cfg!(windows) {
+                OsFamily::Posix
+            } else {
+                OsFamily::Windows
+            },
+            if cfg!(windows) {
+                "/work/file"
+            } else {
+                "C:/work/file"
+            },
+        )
+        .unwrap();
+        assert!(reveal_command(&mismatched).is_err());
         let command = command.as_std();
         let args = command.get_args().collect::<Vec<_>>();
         #[cfg(windows)]

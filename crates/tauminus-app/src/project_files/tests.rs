@@ -39,6 +39,13 @@ impl FileCodec for TestCodec {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum ModeOnRead {
+    #[default]
+    Unchanged,
+    Set(Option<u32>),
+}
+
 #[derive(Default)]
 struct FakeFsState {
     entries: HashMap<String, (EntryKind, Vec<u8>, Option<u32>)>,
@@ -47,7 +54,7 @@ struct FakeFsState {
     reported_size: HashMap<String, u64>,
     modified_on_range_read: Option<u64>,
     size_on_read: Option<u64>,
-    mode_on_read: Option<Option<u32>>,
+    mode_on_read: ModeOnRead,
     /// Symlink map: `link_path` -> `canonical_target`.
     symlinks: HashMap<String, String>,
     /// Entries returned by `list(dir)` verbatim (for `NoAccess` / hostile names).
@@ -521,7 +528,7 @@ struct FakeRead {
     data: Vec<u8>,
     modified_on_range_read: Option<u64>,
     size_on_read: Option<u64>,
-    mode_on_read: Option<Option<u32>>,
+    mode_on_read: ModeOnRead,
 }
 
 impl ProjectReadHandle for FakeRead {
@@ -531,7 +538,7 @@ impl ProjectReadHandle for FakeRead {
 
     fn read_at(&self, offset: u64, len: u64) -> BoxFuture<'_, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
-            if let Some(mode) = self.mode_on_read {
+            if let ModeOnRead::Set(mode) = self.mode_on_read {
                 self.stat.lock().unwrap().entry.mode = mode;
             }
             if let Some(size) = self.size_on_read {
@@ -580,7 +587,7 @@ fn scope() -> ProjectScope {
 }
 
 struct GitMetadata {
-    file_mode: &'static str,
+    core_file_mode_value: &'static str,
     index_mode: &'static str,
     head_mode: &'static str,
 }
@@ -599,7 +606,7 @@ impl crate::ports::HostExec for GitMetadata {
                 b"git version 2.45.0\n".to_vec()
             } else if has("config") {
                 assert!(has("--type=bool") && has("--default=true") && has("core.fileMode"));
-                self.file_mode.as_bytes().to_vec()
+                self.core_file_mode_value.as_bytes().to_vec()
             } else if has("--show-prefix") {
                 b"\n".to_vec()
             } else if has("--stage") {
@@ -629,37 +636,45 @@ impl crate::ports::HostExec for GitMetadata {
     }
 }
 
+fn git_mode_fixture(
+    metadata: GitMetadata,
+    mode: Option<u32>,
+    mode_on_read: ModeOnRead,
+) -> (crate::project_git::ProjectGit, Arc<Mutex<FakeFsState>>) {
+    let (fs, state) = FakeFs::new();
+    {
+        let mut state = state.lock().unwrap();
+        state
+            .entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        state.entries.insert(
+            "/srv/project/script".into(),
+            (EntryKind::File, b"hi\n".to_vec(), mode),
+        );
+        state.mode_on_read = mode_on_read;
+    }
+    let files = Arc::new(ProjectFiles::new(
+        Arc::new(FakeHostFs(fs)),
+        Arc::new(TestCodec),
+    ));
+    (
+        crate::project_git::ProjectGit::new(Arc::new(metadata), files),
+        state,
+    )
+}
+
 #[tokio::test]
 async fn git_diff_describes_verified_mode_transitions_after_classifying_snapshots() {
-    use crate::project_git::ProjectGit;
     for staged in [false, true] {
         for (old, new) in [("100644", "100755"), ("100755", "100644")] {
-            let (fs, state) = FakeFs::new();
-            {
-                let mut state = state.lock().unwrap();
-                state
-                    .entries
-                    .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
-                state.entries.insert(
-                    "/srv/project/script".into(),
-                    (
-                        EntryKind::File,
-                        b"hi\n".to_vec(),
-                        Some(if new == "100755" { 0o755 } else { 0o644 }),
-                    ),
-                );
-            }
-            let files = Arc::new(ProjectFiles::new(
-                Arc::new(FakeHostFs(fs)),
-                Arc::new(TestCodec),
-            ));
-            let reader = ProjectGit::new(
-                Arc::new(GitMetadata {
-                    file_mode: "true\n",
+            let (reader, state) = git_mode_fixture(
+                GitMetadata {
+                    core_file_mode_value: "true\n",
                     index_mode: if staged { new } else { old },
                     head_mode: old,
-                }),
-                files,
+                },
+                Some(if new == "100755" { 0o755 } else { 0o644 }),
+                ModeOnRead::Unchanged,
             );
             let expected = format!("old mode {old}\nnew mode {new}\n");
             assert_eq!(
@@ -699,56 +714,64 @@ async fn git_diff_describes_verified_mode_transitions_after_classifying_snapshot
 
 #[tokio::test]
 async fn git_diff_omits_unverified_or_disabled_working_mode_changes() {
-    use crate::project_git::ProjectGit;
+    use ModeOnRead::{Set, Unchanged};
     for (config, mode, after) in [
-        ("false\n", Some(0o755), None),
-        ("true\n", None, None),
-        ("true\n", Some(0o755), Some(Some(0o644))),
+        ("false\n", Some(0o755), Unchanged),
+        ("true\n", None, Unchanged),
+        ("true\n", Some(0o755), Set(Some(0o644))),
     ] {
-        let (fs, state) = FakeFs::new();
-        {
-            let mut state = state.lock().unwrap();
-            state
-                .entries
-                .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
-            state.entries.insert(
-                "/srv/project/script".into(),
-                (EntryKind::File, b"hi\n".to_vec(), mode),
-            );
-            state.mode_on_read = after;
-        }
-        let files = Arc::new(ProjectFiles::new(
-            Arc::new(FakeHostFs(fs)),
-            Arc::new(TestCodec),
-        ));
-        let reader = ProjectGit::new(
-            Arc::new(GitMetadata {
-                file_mode: config,
+        let (reader, _) = git_mode_fixture(
+            GitMetadata {
+                core_file_mode_value: config,
                 index_mode: "100644",
                 head_mode: "100644",
-            }),
-            files,
+            },
+            mode,
+            after,
         );
-        assert!(
-            reader
-                .diff(&scope(), "script", false)
-                .await
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            reader.diff(&scope(), "script", false).await.unwrap(),
+            Vec::<u8>::new()
         );
     }
 }
 
+async fn assert_git_mode_status(
+    reader: &crate::project_git::ProjectGit,
+    changed: Option<&str>,
+    skipped: usize,
+) {
+    let mut target = scope();
+    target.host = HostRef::Saved(tauminus_domain::HostId::parse("remote-posix").unwrap());
+    let status = reader.status(&target).await.unwrap();
+    assert_eq!(
+        status
+            .changes
+            .iter()
+            .find(|c| c.path == "script")
+            .map(|c| c.status.as_str()),
+        changed
+    );
+    assert_eq!(status.skipped, skipped);
+    assert_eq!(status.branch.as_deref(), Some("main"));
+    assert!(
+        status
+            .changes
+            .iter()
+            .any(|c| c.path == "loose" && c.status == "??")
+    );
+}
+
 #[tokio::test]
 async fn posix_git_status_compares_owner_exec_from_bounded_handle_snapshots() {
-    use crate::project_git::ProjectGit;
+    use ModeOnRead::{Set, Unchanged};
     for (config, index, head, mode, after, changed, skipped) in [
         (
             "true\n",
             "100644",
             "100644",
             Some(0o755),
-            None,
+            Unchanged,
             Some(" M"),
             0,
         ),
@@ -757,30 +780,46 @@ async fn posix_git_status_compares_owner_exec_from_bounded_handle_snapshots() {
             "100755",
             "100755",
             Some(0o644),
-            None,
+            Unchanged,
             Some(" M"),
             0,
         ),
-        ("false\n", "100644", "100644", Some(0o755), None, None, 0),
-        ("true\n", "100644", "100644", Some(0o655), None, None, 0),
+        (
+            "false\n",
+            "100644",
+            "100644",
+            Some(0o755),
+            Unchanged,
+            None,
+            0,
+        ),
+        (
+            "true\n",
+            "100644",
+            "100644",
+            Some(0o655),
+            Unchanged,
+            None,
+            0,
+        ),
         (
             "true\n",
             "100755",
             "100644",
             Some(0o644),
-            None,
+            Unchanged,
             Some("MM"),
             0,
         ),
-        ("true\n", "100644", "100644", None, None, None, 1),
-        ("false\n", "100644", "100644", None, None, None, 0),
-        ("true\n", "100644", "100755", None, None, Some("M "), 1),
+        ("true\n", "100644", "100644", None, Unchanged, None, 1),
+        ("false\n", "100644", "100644", None, Unchanged, None, 0),
+        ("true\n", "100644", "100755", None, Unchanged, Some("M "), 1),
         (
             "true\n",
             "100644",
             "100644",
             Some(0o644),
-            Some(Some(0o755)),
+            Set(Some(0o755)),
             None,
             1,
         ),
@@ -789,54 +828,21 @@ async fn posix_git_status_compares_owner_exec_from_bounded_handle_snapshots() {
             "100644",
             "100644",
             Some(0o644),
-            Some(None),
+            Set(None),
             None,
             1,
         ),
     ] {
-        let (fs, state) = FakeFs::new();
-        {
-            let mut state = state.lock().unwrap();
-            state
-                .entries
-                .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
-            state.entries.insert(
-                "/srv/project/script".into(),
-                (EntryKind::File, b"hi\n".to_vec(), mode),
-            );
-            state.mode_on_read = after;
-        }
-        let files = Arc::new(ProjectFiles::new(
-            Arc::new(FakeHostFs(fs)),
-            Arc::new(TestCodec),
-        ));
-        let reader = ProjectGit::new(
-            Arc::new(GitMetadata {
-                file_mode: config,
+        let (reader, state) = git_mode_fixture(
+            GitMetadata {
+                core_file_mode_value: config,
                 index_mode: index,
                 head_mode: head,
-            }),
-            files,
+            },
+            mode,
+            after,
         );
-        let mut target = scope();
-        target.host = HostRef::Saved(tauminus_domain::HostId::parse("remote-posix").unwrap());
-        let status = reader.status(&target).await.unwrap();
-        assert_eq!(
-            status
-                .changes
-                .iter()
-                .find(|c| c.path == "script")
-                .map(|c| c.status.as_str()),
-            changed
-        );
-        assert_eq!(status.skipped, skipped);
-        assert_eq!(status.branch.as_deref(), Some("main"));
-        assert!(
-            status
-                .changes
-                .iter()
-                .any(|c| c.path == "loose" && c.status == "??")
-        );
+        assert_git_mode_status(&reader, changed, skipped).await;
         assert!(
             state
                 .lock()
@@ -850,36 +856,23 @@ async fn posix_git_status_compares_owner_exec_from_bounded_handle_snapshots() {
 
 #[tokio::test]
 async fn git_mode_inspection_limits_preserve_metadata_and_count_each_skip_once() {
-    use crate::project_git::ProjectGit;
     for expired in [false, true] {
-        let (fs, state) = FakeFs::new();
-        {
-            let mut state = state.lock().unwrap();
-            state
-                .entries
-                .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
-            state.entries.insert(
-                "/srv/project/script".into(),
-                (EntryKind::File, b"hi\n".to_vec(), None),
-            );
-            if !expired {
-                state
-                    .reported_size
-                    .insert("/srv/project/script".into(), 2 * 1024 * 1024 + 1);
-            }
-        }
-        let files = Arc::new(ProjectFiles::new(
-            Arc::new(FakeHostFs(fs)),
-            Arc::new(TestCodec),
-        ));
-        let reader = ProjectGit::new(
-            Arc::new(GitMetadata {
-                file_mode: "true\n",
+        let (reader, state) = git_mode_fixture(
+            GitMetadata {
+                core_file_mode_value: "true\n",
                 index_mode: "100755",
                 head_mode: "100644",
-            }),
-            files,
+            },
+            None,
+            ModeOnRead::Unchanged,
         );
+        if !expired {
+            state
+                .lock()
+                .unwrap()
+                .reported_size
+                .insert("/srv/project/script".into(), 2 * 1024 * 1024 + 1);
+        }
         let reader = if expired {
             reader.with_working_budget(std::time::Duration::ZERO)
         } else {
