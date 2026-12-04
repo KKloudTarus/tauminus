@@ -1473,27 +1473,57 @@ it("renames with F2 and validates names next to the inline input", async () => {
   await expect.element(view.getByRole("textbox", { name: "New file" })).not.toBeInTheDocument();
 });
 
-it("retries Keep both without replacement when the host claims the proposed name", async () => {
-  const f = await fixture();
-  await f.files.create("p", "src/README", "file");
-  const mutate = vi.spyOn(f.client, "mutate");
-  const view = await render(<Inspector {...f} project={project} visible />);
-  await vi.waitFor(() => expect(row("src")).not.toBeNull());
-  await userEvent.click(row("src"));
-  await vi.waitFor(() => expect(row("src/README")).not.toBeNull());
-  await view.getByRole("button", { name: "Actions for README", exact: true }).last().click();
-  await view.getByRole("menuitem", { name: "Copy", exact: true }).click();
-  await view.getByRole("button", { name: "Actions for src", exact: true }).click();
-  await view.getByRole("menuitem", { name: "Paste", exact: true }).click();
-  expect(mutate).not.toHaveBeenCalled();
-  await f.files.create("p", "src/README (1)", "file");
-  await view.getByRole("button", { name: "Keep both" }).click();
-  await vi.waitFor(() => expect(row("src/README (2)")).not.toBeNull());
-  expect(mutate.mock.calls.map((call) => call[2])).toEqual([
-    { kind: "copy", from: "README", to: "src/README (1)", replace: false },
-    { kind: "copy", from: "README", to: "src/README (2)", replace: false },
-  ]);
-});
+it.each([
+  ["Copy", "README", "README (2)", "README (3)"],
+  ["Move", "report.tar.gz", "report.tar (2).gz", "report.tar (3).gz"],
+  ["Copy", ".env", ".env (2)", ".env (3)"],
+] as const)(
+  "confirms the displayed %s destination for %s after every collision",
+  async (operation, raw, first, second) => {
+    const f = await fixture();
+    if (raw !== "README") await f.files.create("p", raw, "file");
+    await f.files.create("p", "src/" + raw, "file");
+    await f.files.create("p", "src/" + first.replace("(2)", "(1)"), "file");
+    const mutate = vi.spyOn(f.client, "mutate");
+    const view = await render(<Inspector {...f} project={project} visible />);
+    await vi.waitFor(() => expect(row("src")).not.toBeNull());
+    await userEvent.click(row("src"));
+    await view.getByRole("button", { name: "Show hidden" }).click();
+    await vi.waitFor(() => expect(row("src/" + raw)).not.toBeNull());
+    await userEvent.click(row(raw).querySelector("button")!);
+    await view.getByRole("menuitem", { name: operation, exact: true }).click();
+    const paste = async () => {
+      await view.getByRole("button", { name: "Actions for src", exact: true }).click();
+      await view
+        .getByRole("menuitem", { name: operation === "Move" ? "Move here" : "Paste", exact: true })
+        .click();
+      await view.getByRole("button", { name: "Keep both" }).click();
+    };
+    await paste();
+    await expect.element(view.getByText("To /work/src/" + first, { exact: true })).toBeVisible();
+    await view.getByRole("button", { name: "Cancel", exact: true }).click();
+    expect(mutate).not.toHaveBeenCalled();
+    await paste();
+    await f.files.create("p", "src/" + first, "file");
+    const displayed = () =>
+      view
+        .getByRole("region", { name: "Confirm file transfer" })
+        .element()
+        .querySelectorAll("p")[1]!
+        .textContent.replace("To /work/", "");
+    const tried = displayed();
+    await view.getByRole("button", { name: "Confirm", exact: true }).click();
+    await expect.element(view.getByText("To /work/src/" + second, { exact: true })).toBeVisible();
+    const kind = operation === "Move" ? "rename" : "copy";
+    expect(mutate.mock.calls.map((call) => call[2])).toEqual([
+      { kind, from: raw, to: tried, replace: false },
+    ]);
+    const confirmed = displayed();
+    await view.getByRole("button", { name: "Confirm", exact: true }).click();
+    await vi.waitFor(() => expect(row("src/" + second)).not.toBeNull());
+    expect(mutate.mock.calls[1]?.[2]).toEqual({ kind, from: raw, to: confirmed, replace: false });
+  },
+);
 
 it("reconciles folders after a host failure and displays its reason", async () => {
   const f = await fixture();
@@ -1612,3 +1642,26 @@ it.each(["copy", "rename"] as const)(
     await expect.element(view.getByRole("alert")).not.toBeInTheDocument();
   },
 );
+
+it("drops a numbered destination when the project host changes before confirmation", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/README", "file");
+  const mutate = vi.spyOn(f.client, "mutate");
+  const view = await render(<Inspector {...f} project={project} visible />);
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await userEvent.click(row("src"));
+  await vi.waitFor(() => expect(row("src/README")).not.toBeNull());
+  await userEvent.click(row("README").querySelector("button")!);
+  await view.getByRole("menuitem", { name: "Copy", exact: true }).click();
+  await view.getByRole("button", { name: "Actions for src", exact: true }).click();
+  await view.getByRole("menuitem", { name: "Paste", exact: true }).click();
+  await view.getByRole("button", { name: "Keep both" }).click();
+  await expect.element(view.getByText("To /work/src/README (1)", { exact: true })).toBeVisible();
+  await view.rerender(
+    <Inspector {...f} project={{ ...project, host: "different-host" }} visible />,
+  );
+  await expect
+    .element(view.getByRole("button", { name: "Confirm", exact: true }))
+    .not.toBeInTheDocument();
+  expect(mutate).not.toHaveBeenCalled();
+});

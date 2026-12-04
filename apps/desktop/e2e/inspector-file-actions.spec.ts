@@ -57,6 +57,10 @@ test("dragging onto a name conflict confirms host and paths and keeps both files
   await expect(confirm).toContainText("/home/me/archive/report.txt");
   await expect(source).toBeVisible();
   await confirm.getByRole("button", { name: "Keep both" }).click();
+  await expect(confirm).toContainText("To /home/me/archive/report (1).txt");
+  await expect(source).toBeVisible();
+  await expect(row(page, "archive/report (1).txt")).toHaveCount(0);
+  await confirm.getByRole("button", { name: "Confirm", exact: true }).click();
   await expect(row(page, "archive/report (1).txt")).toBeVisible();
   await expect(existing).toBeVisible();
   await expect(source).toHaveCount(0);

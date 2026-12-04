@@ -34,6 +34,7 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
     source: Transfer;
     folder: string;
     conflict: boolean;
+    candidate?: { path: string; number: number };
   }>();
   const drag = useRef<{ token: string; source: Transfer } | undefined>(undefined);
   const busy = useRef(false);
@@ -98,51 +99,65 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
     });
     setTransferError("");
   };
-  const apply = async (choice: "default" | "both" | "replace") => {
-    if (!transfer || busy.current) return;
-    const { source, folder } = transfer;
-    if (!source.current()) return setTransfer(undefined);
+  const nextCandidate = (source: Transfer, folder: string, start: number) => {
     const raw = source.row.entry.rawName;
     const dot = source.row.entry.kind === "dir" ? -1 : raw.lastIndexOf(".");
     const base = dot > 0 ? raw.slice(0, dot) : raw;
     const ext = dot > 0 ? raw.slice(dot) : "";
+    const occupied = new Set(entries(folder).map((entry) => entry.rawName));
+    let number = start;
+    while (occupied.has(base + " (" + number + ")" + ext)) number++;
+    return { number, path: join(folder, base + " (" + number + ")" + ext) };
+  };
+  const destination =
+    transfer &&
+    (transfer.candidate?.path ?? join(transfer.folder, transfer.source.row.entry.rawName));
+  const keepBoth = () => {
+    if (!transfer || busy.current || !transfer.source.current()) return;
+    setTransferError("");
+    setTransfer({
+      ...transfer,
+      conflict: false,
+      candidate: nextCandidate(transfer.source, transfer.folder, 1),
+    });
+  };
+  const apply = async (choice: "default" | "replace") => {
+    if (!transfer || !destination || busy.current) return;
+    const { source, folder } = transfer;
+    if (!source.current()) return setTransfer(undefined);
     busy.current = true;
     setPending(true);
     try {
-      for (let n = 1; source.current(); n++) {
-        const leaf = choice === "both" ? base + " (" + n + ")" + ext : raw;
-        const to = join(folder, leaf);
-        if (to === source.row.path) throw new Error("Source and destination are the same.");
-        try {
-          // oxlint-disable-next-line no-await-in-loop -- each numbered name must be claimed exclusively before trying the next.
-          const count = await tree.client.mutate(tree.project.id, scope, {
-            kind: source.kind,
-            from: source.row.path,
-            to,
-            replace: choice === "replace",
-          });
-          if (source.current()) {
-            report(
-              source.kind === "copy"
-                ? "Copied " + count + (count === 1 ? " file." : " files.")
-                : "Moved " + source.row.entry.name + ".",
-            );
-            setTransfer(undefined);
-            if (source.kind === "rename") setClipboard(undefined);
-          }
-          break;
-        } catch (e) {
-          if (!source.current()) break;
-          if (collision(e) && choice === "both") continue;
-          if (collision(e) && choice === "default") {
-            setTransfer({ ...transfer, conflict: true });
-            break;
-          }
-          throw e;
-        }
+      if (destination === source.row.path) throw new Error("Source and destination are the same.");
+      const count = await tree.client.mutate(tree.project.id, scope, {
+        kind: source.kind,
+        from: source.row.path,
+        to: destination,
+        replace: choice === "replace",
+      });
+      if (source.current()) {
+        report(
+          source.kind === "copy"
+            ? "Copied " + count + (count === 1 ? " file." : " files.")
+            : "Moved " + source.row.entry.name + ".",
+        );
+        setTransfer(undefined);
+        if (source.kind === "rename") setClipboard(undefined);
       }
     } catch (e) {
-      if (source.current()) setTransferError(message(e));
+      if (source.current()) {
+        if (collision(e) && transfer.candidate) {
+          setTransferError(
+            fullPath(destination) + " already exists. Confirm the new destination to continue.",
+          );
+          setTransfer({
+            ...transfer,
+            candidate: nextCandidate(source, folder, transfer.candidate.number + 1),
+          });
+        } else if (collision(e) && choice === "default") {
+          setTransfer({ ...transfer, conflict: true });
+        } else setTransferError(message(e));
+      }
     } finally {
       for (const dir of new Set([folder, parentOf(source.row.path)]))
         if (source.current()) await tree.relist(dir);
@@ -260,7 +275,7 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
         {transfer.source.kind === "copy" ? "Copy" : "Move"} on {host}
       </strong>
       <p>From {fullPath(transfer.source.row.path)}</p>
-      <p>To {fullPath(join(transfer.folder, transfer.source.row.entry.rawName))}</p>
+      <p>To {fullPath(destination ?? "")}</p>
       {transferError && <p role="alert">{transferError}</p>}
       {transfer.conflict ? (
         <>
@@ -279,7 +294,7 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
           <button disabled={pending} onClick={() => setTransfer(undefined)}>
             Skip
           </button>
-          <button disabled={pending} onClick={() => void apply("both")}>
+          <button disabled={pending} onClick={keepBoth}>
             Keep both
           </button>
         </>
