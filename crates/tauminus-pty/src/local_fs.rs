@@ -425,14 +425,49 @@ fn write_staged_file(
             stat,
             finished: false,
         })),
-        Err(error) => {
+        Err(primary) => {
             #[cfg(unix)]
-            let _ = staged.discard_stage(&file, identity);
+            let cleanup = staged.discard_stage(&file, identity);
             #[cfg(windows)]
-            let _ = staged.discard_stage(&file);
-            Err(error)
+            let cleanup = staged.discard_stage(&file);
+            Err(match cleanup {
+                Ok(()) => primary,
+                Err(error) => attach_cleanup_error(primary, staged.path(), &error.to_string()),
+            })
         }
     }
+}
+
+fn attach_cleanup_error(primary: FsError, stage_path: &Path, detail: &str) -> FsError {
+    append_error_detail(
+        primary,
+        &format!(
+            "; staged file may remain at {}: {detail}",
+            stage_path.display()
+        ),
+    )
+}
+
+fn append_error_detail(mut primary: FsError, detail: &str) -> FsError {
+    match &mut primary {
+        FsError::CannotReplace { reason, .. }
+        | FsError::NotFound(reason)
+        | FsError::PermissionDenied(reason)
+        | FsError::AlreadyExists(reason)
+        | FsError::NotADirectory(reason)
+        | FsError::NotAFile(reason)
+        | FsError::Disconnected(reason)
+        | FsError::Unsupported(reason)
+        | FsError::WithContext { detail: reason, .. }
+        | FsError::Io(reason) => reason.push_str(detail),
+        FsError::EscapesRoot | FsError::CrossDevice | FsError::TooManyEntries(_) => {
+            return FsError::WithContext {
+                primary: Box::new(primary),
+                detail: detail.to_owned(),
+            };
+        }
+    }
+    primary
 }
 
 struct LocalStage {
@@ -455,40 +490,52 @@ impl LocalStage {
     ) -> BoxFuture<'static, Result<(), FsError>> {
         let to = PathBuf::from(to);
         run_blocking_future(move || {
-            let target = self.root.locate(&to)?;
-            #[cfg(unix)]
-            {
-                let staged = self
-                    .root
-                    .locate(&self.path)
-                    .map_err(|_| stage_changed(&self.path))?;
-                let source_stat = staged.verify_stage(&self.file, self.identity)?;
-                if let RenameMode::PublishReplace(expected) = mode {
-                    let target_stat = target.lstat()?;
-                    check_publish_target(self.desired_mode, &target_stat, expected, target.path())?;
-                    check_replacement(&source_stat, &target_stat, target.path())?;
-                } else if matches!(mode, RenameMode::NoReplace) {
-                    match target.lstat() {
-                        Ok(_) => {
-                            return Err(FsError::AlreadyExists(
-                                target.path().display().to_string(),
-                            ));
-                        }
-                        Err(FsError::NotFound(_)) => {}
-                        Err(error) => return Err(error),
+            let result = self.publish_to(&to, mode);
+            self.finished = true;
+            result.map_err(|primary| match self.cleanup() {
+                Ok(()) => primary,
+                Err(error) => attach_cleanup_error(primary, &self.path, &error.to_string()),
+            })
+        })
+    }
+
+    fn publish_to(&self, to: &Path, mode: RenameMode) -> Result<(), FsError> {
+        let target = self.root.locate(to)?;
+        #[cfg(unix)]
+        {
+            let staged = self
+                .root
+                .locate(&self.path)
+                .map_err(|_| stage_changed(&self.path))?;
+            let source_stat = staged.verify_stage(&self.file, self.identity)?;
+            if let RenameMode::PublishReplace(expected) = mode {
+                let target_stat = target.lstat()?;
+                check_publish_target(self.desired_mode, &target_stat, expected, target.path())?;
+                check_replacement(&source_stat, &target_stat, target.path())?;
+            } else if matches!(mode, RenameMode::NoReplace) {
+                match target.lstat() {
+                    Ok(_) => {
+                        return Err(FsError::AlreadyExists(target.path().display().to_string()));
                     }
-                }
-                apply_mode(&self.file, self.desired_mode, staged.path())?;
-                if let Err(error) = staged.rename(&target, mode) {
-                    let _ = apply_mode(&self.file, Some(0o600), staged.path());
-                    return Err(error);
+                    Err(FsError::NotFound(_)) => {}
+                    Err(error) => return Err(error),
                 }
             }
-            #[cfg(windows)]
-            target.publish_stage(&self.file, mode)?;
-            self.finished = true;
-            Ok(())
-        })
+            apply_mode(&self.file, self.desired_mode, staged.path())?;
+            if let Err(error) = staged.rename(&target, mode) {
+                return Err(match apply_mode(&self.file, Some(0o600), staged.path()) {
+                    Ok(()) => error,
+                    Err(rollback) => attach_cleanup_error(
+                        error,
+                        staged.path(),
+                        &format!("permission rollback failed: {rollback}"),
+                    ),
+                });
+            }
+        }
+        #[cfg(windows)]
+        target.publish_stage(&self.file, mode)?;
+        Ok(())
     }
 
     fn cleanup(&self) -> Result<(), FsError> {
@@ -833,6 +880,24 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn cleanup_details_keep_a_primary_error_without_a_message() {
+        use std::path::Path;
+        use tauminus_app::ports::FsError;
+
+        let error = super::attach_cleanup_error(
+            FsError::EscapesRoot,
+            Path::new("/project/stage"),
+            "could not verify stage identity",
+        );
+        assert!(matches!(
+            &error,
+            FsError::WithContext { primary, .. } if **primary == FsError::EscapesRoot
+        ));
+        assert!(error.to_string().contains("/project/stage"));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn swapped_stage_is_neither_published_nor_removed() {
         use tauminus_app::ports::{EntryKind, FsError, PublishTarget};
@@ -863,10 +928,18 @@ mod tests {
                 kind: EntryKind::File,
                 mode: fs.lstat(target_path).await.unwrap().entry.mode,
             };
-            assert!(matches!(
-                stage.publish_replace(target_path, expected).await,
-                Err(FsError::CannotReplace { .. })
-            ));
+            let error = stage
+                .publish_replace(target_path, expected)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    FsError::CannotReplace { ref reason, .. }
+                        if reason.contains("staged file may remain at") && reason.contains(staged_path)
+                ),
+                "{error}"
+            );
             assert_eq!(std::fs::read(&target).unwrap(), b"original");
             assert_eq!(std::fs::read(&staged).unwrap(), b"foreign");
             std::fs::remove_file(&staged).unwrap();

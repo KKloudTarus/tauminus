@@ -24,6 +24,7 @@ use super::*;
 #[derive(Default)]
 struct Logins {
     locked: AtomicBool,
+    review: Option<watch::Receiver<u64>>,
     after_lookup: Option<Box<dyn Fn(Login) -> Login + Send + Sync>>,
 }
 
@@ -50,7 +51,7 @@ impl LoginSource for Logins {
             if self.locked.load(Ordering::SeqCst) {
                 return Err("the vault is locked".into());
             }
-            let login = Self::configured_login(host);
+            let login = Self::configured_login(host).with_sign_in_sources(self.review.clone());
             Ok(match &self.after_lookup {
                 Some(hook) => hook(login),
                 None => login,
@@ -59,7 +60,10 @@ impl LoginSource for Logins {
     }
 
     fn live_key<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<LiveKey, String>> {
-        Box::pin(async move { Ok(LiveKey::of(&Self::configured_login(host))) })
+        Box::pin(async move {
+            let login = Self::configured_login(host).with_sign_in_sources(self.review.clone());
+            Ok(LiveKey::of(&login))
+        })
     }
 }
 
@@ -166,6 +170,73 @@ async fn sftp_fallback_drops_an_in_flight_login_when_review_changes() {
     );
 }
 
+#[tokio::test]
+async fn sftp_open_revalidates_review_after_waiting_for_a_cached_slot() {
+    let (mut hosts, connector, _, host) = setup();
+    let (review, revision) = watch::channel(0);
+    hosts.logins = Arc::new(Logins {
+        review: Some(revision),
+        ..Logins::default()
+    });
+    let existing = hosts.open(&host).await.unwrap();
+    let HostRef::Saved(id) = &host else {
+        unreachable!()
+    };
+    let slot = Arc::clone(&hosts.hosts.lock().unwrap()[id]);
+    let locked = slot.lock().await;
+    let mut request = hosts.open(&host);
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(request.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    review.send_replace(2);
+    drop(locked);
+    assert_eq!(
+        request.await.err(),
+        Some(FsError::Disconnected(
+            ConnectError::LoginChanged.to_string()
+        ))
+    );
+    assert!(Arc::ptr_eq(
+        &existing,
+        &slot.lock().await.as_ref().unwrap().fs
+    ));
+    assert_eq!(connector.opens.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn sftp_open_revalidates_review_before_caching_a_new_channel() {
+    let (mut hosts, connector, _, host) = setup();
+    let (review, revision) = watch::channel(0);
+    hosts.logins = Arc::new(Logins {
+        review: Some(revision),
+        ..Logins::default()
+    });
+    let opening = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    *connector.pause_open.lock().unwrap() = Some((Arc::clone(&opening), Arc::clone(&resume)));
+    let mut request = hosts.open(&host);
+    tokio::select! {
+        () = opening.notified() => {}
+        _ = &mut request => panic!("the channel opened before the review changed"),
+    }
+    review.send_replace(2);
+    resume.notify_one();
+    assert_eq!(
+        request.await.err(),
+        Some(FsError::Disconnected(
+            ConnectError::LoginChanged.to_string()
+        ))
+    );
+    let HostRef::Saved(id) = &host else {
+        unreachable!()
+    };
+    let slot = Arc::clone(&hosts.hosts.lock().unwrap()[id]);
+    assert!(slot.lock().await.is_none());
+    assert_eq!(connector.opens.load(Ordering::SeqCst), 1);
+}
+
 #[derive(Default)]
 struct Connector {
     logins: AtomicUsize,
@@ -174,6 +245,7 @@ struct Connector {
     last_closed: Mutex<Option<watch::Sender<bool>>>,
     channel: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     dialed: Option<Arc<Notify>>,
+    pause_open: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 impl SshConnector for Connector {
@@ -206,6 +278,7 @@ impl SshConnector for Connector {
                 closed: rx,
                 opens: Arc::clone(&self.opens),
                 channel: Arc::clone(&self.channel),
+                pause_open: self.pause_open.lock().unwrap().take(),
             }) as Arc<dyn SshConnection>)
         })
     }
@@ -222,6 +295,7 @@ impl SshConnector for Connector {
 }
 
 struct Connection {
+    pause_open: Option<(Arc<Notify>, Arc<Notify>)>,
     closed: watch::Receiver<bool>,
     channel: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     opens: Arc<AtomicUsize>,
@@ -257,6 +331,10 @@ impl SshConnection for Connection {
     fn open_project_fs(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, ConnectError>> {
         self.opens.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
+            if let Some((opening, resume)) = &self.pause_open {
+                opening.notify_one();
+                resume.notified().await;
+            }
             let (client, peer) = tokio::io::duplex(1024);
             *self.channel.lock().unwrap() = Some(tokio::spawn(idle_test_peer(peer)));
             let fs = SftpProjectFs::new(Sftp::from_stream(client, None).await?);

@@ -1711,6 +1711,15 @@ pub enum FsError {
     #[error("cross-device rename required")]
     CrossDevice,
     #[error("{0}")]
+    Unsupported(String),
+    /// Extra detail for a filesystem error whose variant has no message field.
+    #[error("{primary}{detail}")]
+    WithContext {
+        #[source]
+        primary: Box<Self>,
+        detail: String,
+    },
+    #[error("{0}")]
     Io(String),
 }
 

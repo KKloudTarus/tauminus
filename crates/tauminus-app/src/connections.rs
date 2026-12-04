@@ -606,6 +606,19 @@ impl Connections {
         *self.gate(host).mode.borrow()
     }
 
+    /// Revalidates a previously admitted host operation after awaiting I/O.
+    ///
+    /// # Errors
+    /// Returns an error if sign-in approval changed or the host epoch is no
+    /// longer enabled and current.
+    pub fn check_authorized(&self, key: &LiveKey, admitted: u64) -> Result<(), ConnectError> {
+        let _authorized = sign_in_guards(&key.sign_in_sources)?;
+        if *self.gate(&key.host).mode.borrow() != admitted || !admitted.is_multiple_of(2) {
+            return Err(ConnectError::HostDisabled);
+        }
+        Ok(())
+    }
+
     /// Takes a lease only from the current enabled host epoch and review.
     pub fn authorized_live_by(
         &self,

@@ -845,6 +845,14 @@ async fn range_open(
             if after.known_size != Some(entry.size) || after.entry.modified != entry.modified {
                 return Err(FsError::Io("file changed during range read".into()).into());
             }
+            let received = bytes.len() as u64;
+            if received < count
+                && after
+                    .known_size
+                    .is_some_and(|size| offset.saturating_add(received) < size)
+            {
+                return Err(FsError::Io("incomplete range read".into()).into());
+            }
             bytes
         }
     };

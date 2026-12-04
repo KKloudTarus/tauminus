@@ -104,6 +104,9 @@ impl SshHostFs {
                 .or_default(),
         );
         let mut cached = slot.lock().await;
+        self.connections
+            .check_authorized(&key, admitted)
+            .map_err(|error| FsError::Disconnected(error.to_string()))?;
         if !connection.is_open() {
             return Err(FsError::Disconnected(id.to_string()));
         }
@@ -119,6 +122,9 @@ impl SshHostFs {
         let fs = connection
             .open_project_fs()
             .await
+            .map_err(|error| FsError::Disconnected(error.to_string()))?;
+        self.connections
+            .check_authorized(&key, admitted)
             .map_err(|error| FsError::Disconnected(error.to_string()))?;
         if !connection.is_open() || !fs.is_open() {
             return Err(FsError::Disconnected(id.to_string()));

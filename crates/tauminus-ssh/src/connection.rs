@@ -42,6 +42,7 @@ pub(crate) struct Connection {
     pub(crate) probe_opens: Arc<tokio::sync::Semaphore>,
     /// Whether the last hop serves agent channels for a shell that asks.
     forward_agent: bool,
+    is_windows_server: bool,
     runtime: tokio::runtime::Handle,
     /// The destination's address, when it was reached straight over TCP.
     peer: Option<std::net::IpAddr>,
@@ -65,6 +66,7 @@ impl Connection {
         forward_agent: bool,
         ledger: crate::pipe::Ledger,
         peer: Option<std::net::IpAddr>,
+        is_windows_server: bool,
     ) -> Arc<Self> {
         assert!(!hops.is_empty(), "a connection has at least one hop");
         Arc::new_cyclic(|me| Self {
@@ -78,6 +80,7 @@ impl Connection {
             )),
             probe_opens: Arc::new(tokio::sync::Semaphore::new(crate::preview::MAX_PROBES)),
             forward_agent,
+            is_windows_server,
             runtime: tokio::runtime::Handle::current(),
             peer,
         })
@@ -245,7 +248,8 @@ impl SshConnection for Connection {
     fn open_project_fs(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, ConnectError>> {
         Box::pin(async move {
             let sftp = crate::sftp::open(self.lease()).await?;
-            Ok(Arc::new(crate::SftpProjectFs::open(sftp).await) as Arc<dyn ProjectFs>)
+            let fs = crate::SftpProjectFs::open(sftp, self.is_windows_server).await;
+            Ok(Arc::new(fs) as Arc<dyn ProjectFs>)
         })
     }
 

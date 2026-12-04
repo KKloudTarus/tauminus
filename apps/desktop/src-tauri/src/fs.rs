@@ -573,17 +573,43 @@ fn fs_error_code(error: &ProjectFilesError) -> ErrorCode {
         }
         ProjectFilesError::PrivateKey | ProjectFilesError::BinaryFile => ErrorCode::NotAllowed,
         ProjectFilesError::CleanupFailed { primary, .. } => fs_error_code(primary),
-        ProjectFilesError::Fs(fs) => match fs {
-            FsError::NotFound(_) => ErrorCode::NotFound,
-            FsError::PermissionDenied(_) => ErrorCode::NotAllowed,
-            FsError::AlreadyExists(_) => ErrorCode::AlreadyExists,
-            FsError::EscapesRoot | FsError::NotADirectory(_) | FsError::NotAFile(_) => {
-                ErrorCode::InvalidArgument
-            }
-            FsError::CannotReplace { .. } => ErrorCode::CannotReplace,
-            FsError::TooManyEntries(_) => ErrorCode::LimitReached,
-            FsError::Disconnected(_) => ErrorCode::ConnectFailed,
-            FsError::CrossDevice | FsError::Io(_) => ErrorCode::Internal,
-        },
+        ProjectFilesError::Fs(fs) => filesystem_error_code(fs),
+    }
+}
+
+fn filesystem_error_code(error: &FsError) -> ErrorCode {
+    match error {
+        FsError::NotFound(_) => ErrorCode::NotFound,
+        FsError::PermissionDenied(_) => ErrorCode::NotAllowed,
+        FsError::AlreadyExists(_) => ErrorCode::AlreadyExists,
+        FsError::EscapesRoot | FsError::NotADirectory(_) | FsError::NotAFile(_) => {
+            ErrorCode::InvalidArgument
+        }
+        FsError::CannotReplace { .. } => ErrorCode::CannotReplace,
+        FsError::TooManyEntries(_) => ErrorCode::LimitReached,
+        FsError::Disconnected(_) => ErrorCode::ConnectFailed,
+        FsError::Unsupported(_) => ErrorCode::Unsupported,
+        FsError::CrossDevice | FsError::Io(_) => ErrorCode::Internal,
+        FsError::WithContext { primary, .. } => filesystem_error_code(primary),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_context_preserves_the_primary_filesystem_error_code() {
+        let error = FsError::WithContext {
+            primary: Box::new(FsError::EscapesRoot),
+            detail: "; could not clean up stage".into(),
+        };
+        assert_eq!(fs_error_code(&error.into()), ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn unsupported_project_filesystem_uses_unsupported_error_code() {
+        let error = ProjectFilesError::Fs(FsError::Unsupported("unsupported transport".into()));
+        assert_eq!(fs_error_code(&error), ErrorCode::Unsupported);
     }
 }

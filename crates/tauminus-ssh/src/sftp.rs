@@ -554,10 +554,10 @@ impl Sftp {
             let handle = handle.to_owned();
             tokio::spawn(async move { raw.readdir(handle).await })
         };
-        let mut ended = false;
+        let mut eof_seen = false;
         let mut outcome = Ok(());
         loop {
-            while !ended && ahead.len() < LIST_AHEAD {
+            while !eof_seen && !capped && outcome.is_ok() && ahead.len() < LIST_AHEAD {
                 ahead.push_back(ask());
             }
             let Some(next) = ahead.pop_front() else {
@@ -574,9 +574,8 @@ impl Sftp {
             match reply {
                 Ok(name) if name.files.is_empty() => {
                     empty += 1;
-                    if !ended && empty == MAX_EMPTY_BATCHES {
+                    if !eof_seen && empty == MAX_EMPTY_BATCHES {
                         outcome = Err(ListError::NeverEnded);
-                        ended = true;
                     }
                 }
                 Ok(name) => {
@@ -599,7 +598,6 @@ impl Sftp {
                         bytes = bytes.saturating_add(wire_len);
                         if seen > MAX_ENTRIES || bytes > MAX_NAME_BYTES {
                             capped = true;
-                            ended = true;
                             break;
                         }
                         if invalid_utf8
@@ -613,12 +611,8 @@ impl Sftp {
                         entries.push(listed_entry(file, &mut owner_bytes));
                     }
                 }
-                Err(error) if is_eof(&error) => ended = true,
-                Err(_) if ended => {}
-                Err(error) => {
-                    outcome = Err(ListError::Raw(error));
-                    ended = true;
-                }
+                Err(error) if is_eof(&error) => eof_seen = true,
+                Err(error) => outcome = Err(ListError::Raw(error)),
             }
         }
         outcome.map(|()| (entries, !capped))

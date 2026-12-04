@@ -849,6 +849,28 @@ async fn zero_length_range_returns_no_bytes_before_eof() {
 }
 
 #[tokio::test]
+async fn range_read_refuses_an_incomplete_reply_with_unchanged_size() {
+    // Small files are read whole while sniffing. Larger files use a separate
+    // range request after sniffing.
+    for (size, expected) in [
+        (100, "file size changed during read"),
+        (MAX_EDIT_BYTES + 1, "incomplete range read"),
+    ] {
+        let (pf, state) = disconnecting_project_files();
+        {
+            let mut state = state.lock().unwrap();
+            let path = "/srv/project/target.txt";
+            state.entries.get_mut(path).unwrap().1 = b"abcd".to_vec();
+            state.reported_size.insert(path.into(), size);
+        }
+        assert!(matches!(
+            pf.read_range(&scope(), "target.txt", 0, 10).await,
+            Err(ProjectFilesError::Fs(FsError::Io(message))) if message == expected
+        ));
+    }
+}
+
+#[tokio::test]
 async fn range_read_refuses_a_file_that_changed_during_the_read() {
     let (pf, state) = disconnecting_project_files();
     {

@@ -277,7 +277,7 @@ arrive during a write coalesce into one more write of the latest text.
 | 1 | Encode the snapshot. Refuse over 10 MB. | Not saved with the reason. Nothing on the host. |
 | 2 | Eligibility, first check: policy read from the backend for this host. `lstat` of the target: if it is missing, go to Recreate below and skip the rest of this step. Otherwise write permission by opening the target for write without truncation, then closing it. | Not saved. An auto save also stops. If the policy cannot be read or times out, the answer is deny. |
 | 3 | Conflict check against the baseline (next section). It records the identity it observed: size, modification time, mode and hash. | Conflict, edits kept, Reload, Compare or Overwrite. A target that vanished since step 2 goes to Recreate. |
-| 4 | Create `.<name>.tauminus-save-<random>` in the target's folder with `EXCL`, mode 0600. Write in chunks. Ask the server to flush (`fsync@openssh.com`) when it offers it. Set the target's mode on the handle, without setuid, setgid or sticky, as an upload does (ADR 0010). Close. | Remove the staged file, report Not saved. If the connection is gone the removal cannot run: see disconnect below. |
+| 4 | Create `.<name>.tauminus-save-<random>` in the target's folder with `EXCL`, mode 0600. Write in chunks. Ask the server to flush (`fsync@openssh.com`) when it offers it. Keep the stage handle open for publication or cleanup. | Remove the staged file, report Not saved. If the connection is gone the removal cannot run: see disconnect below. |
 | 5 | Eligibility, second check: same policy version as step 2. Then the content recheck: `stat` of the target, a read of it and its SHA-256, then `stat` again. Size, modification time and hash must equal the baseline in force (see Conflicts: the last confirmed one, or the one the user approved with Overwrite). Mode is not compared. | Remove the staged file. Conflict if the target differs or changed during the read, Recreate if it is gone. Not saved on a policy change. |
 | 6 | Recheck that the existing destination is an editable regular file. Verify its kind and applicable ownership, hard-link and access restrictions, then replace using `renameat` on POSIX, `FileRenameInformationEx` with `FILE_RENAME_POSIX_SEMANTICS` on Windows, or `posix-rename@openssh.com` on SFTP. | Remove the staged file if the editability check fails and report the reason. The replacement can also fail with `CannotReplace` (below), `NotFound` if the destination is already gone when first checked, or the host's error. |
 | 7 | `stat` the target, record the new baseline (size, time and mode from that `stat`, hash from the bytes written), show Saved with the time. | The write is done. A failed `stat` keeps the old baseline, so the next save reports a conflict instead of overwriting blindly. |
@@ -317,13 +317,15 @@ and **Save as** is offered. Remote hard links, ACLs and extended attributes
 cannot be read over SFTP 3, so a replace drops them. That limit is stated in
 the file's info row.
 
-Win32 OpenSSH ignores mode bits when opening a staged file. SFTP 3 cannot read
-or set Windows DACLs, so the unpublished staged file inherits its parent
-folder's ACL and carries that ACL across replacement. Its `REALPATH` is also
-lexical (`_wfullpath`), so confinement checks each ancestor and component with
-`LSTAT` and refuses symlinks (`IO_REPARSE_TAG_SYMLINK`); Win32 OpenSSH reports
-directory junctions (`IO_REPARSE_TAG_MOUNT_POINT`) as ordinary directories over
-SFTP 3.
+Project file operations over SFTP v3 to Windows SSH hosts are refused
+(`Unsupported`). Tauminus detects Win32 OpenSSH by its SSH identification or
+a Windows drive path from SFTP. Win32 OpenSSH returns a lexical `REALPATH`
+(`_wfullpath`) and reports directory junctions (`IO_REPARSE_TAG_MOUNT_POINT`) as ordinary
+directories in `LSTAT`. The client therefore cannot verify that a junction
+stays inside the project. Win32 OpenSSH also ignores the requested `0600`
+stage permissions. The staged file inherits its parent folder's Windows DACL,
+and SFTP v3 cannot read or set that DACL to keep the stage private or preserve
+the destination's access restrictions on replacement.
 
 Save as writes a staged file and then renames without replacing. SFTP rename
 refuses an existing name. Locally the rename is a hard link followed by removal
@@ -441,8 +443,11 @@ modify the destination or its containing directory (including another account
 in a shared writable directory on a local or remote host) remains an accepted
 residual risk.
 
-SFTP v3 provides no inode or stable file ID and no handle-bound rename or
-remove. `SftpStage` compares the staged file's size, mode, uid, gid and mtime
+After checking the destination, SFTP applies its ordinary permission bits to
+the open stage with `FSETSTAT` and verifies them before renaming. It restores
+private permissions on that handle after a failed rename before attempting
+cleanup. SFTP v3 provides no inode or stable file ID and no handle-bound rename
+or remove. `SftpStage` compares the staged file's size, mode, uid, gid and mtime
 before sending `posix-rename@openssh.com`, a no-replace rename, or `remove`.
 A substitution with identical metadata by an actor with write access to the
 containing directory remains an accepted protocol limitation alongside the

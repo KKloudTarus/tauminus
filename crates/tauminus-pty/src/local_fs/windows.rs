@@ -517,14 +517,19 @@ impl Located<'_> {
         before_commit();
         self.verify_publish_target(&target, info.identity(), kind, dacl.as_ref(), &owner_group)?;
         let private_dacl = if let Some(dacl) = &dacl {
-            let private = Dacl::read(source).ok();
+            let private = Dacl::read(source).map_err(|error| {
+                cannot_replace(
+                    &self.path,
+                    format!("cannot capture stage access restrictions: {error}"),
+                )
+            })?;
             dacl.apply(source).map_err(|error| {
                 cannot_replace(
                     &self.path,
                     format!("cannot preserve target access restrictions: {error}"),
                 )
             })?;
-            private
+            Some(private)
         } else {
             None
         };
@@ -533,14 +538,19 @@ impl Located<'_> {
             FILE_RENAME_INFORMATION_EX,
             FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
         );
-        if result.is_err()
-            && let Some(private) = &private_dacl
-        {
-            let _ = private.apply(source);
-        }
         // Keep the original destination handle alive through the rename.
         drop(target);
-        result
+        result.map_err(|primary| {
+            if let Some(private) = &private_dacl
+                && let Err(error) = private.apply(source)
+            {
+                return super::append_error_detail(
+                    primary,
+                    &format!("; could not restore private stage access restrictions: {error}"),
+                );
+            }
+            primary
+        })
     }
 
     fn open_publish_target(&self) -> Result<File, FsError> {

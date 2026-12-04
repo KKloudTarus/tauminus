@@ -9,9 +9,7 @@ use tauminus_app::ports::{
     BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, ProjectStage,
     PublishTarget, RemoteEntry, SftpError,
 };
-use tauminus_domain::{
-    HostPath, OsFamily, family_of_login_dir, from_sftp_path, remote_join, to_sftp_path,
-};
+use tauminus_domain::{HostPath, OsFamily, family_of_login_dir, from_sftp_path, remote_join};
 
 use super::{
     FileAttributes, InFlight, LIST_AHEAD, ListError, MAX_CHUNK, RawError, Sftp, StatusCode,
@@ -26,9 +24,9 @@ const CLEANUP_TOKEN_LEN: usize = 32;
 
 /// The filesystem operations used by the project tree and editor over SFTP.
 ///
-/// ADR 0041 section 3 accepts same-user symlink swaps on SFTP v3. REALPATH
-/// and the Windows LSTAT checks narrow that race. FSTAT verifies the opened
-/// file's type and size. SFTP v3 has no directory-relative open.
+/// ADR 0041 section 3 accepts same-user symlink swaps on POSIX SFTP v3.
+/// REALPATH narrows that race, and FSTAT verifies the opened file's type and size.
+/// SFTP v3 has no directory-relative open.
 #[derive(Clone, Debug)]
 pub struct SftpProjectFs {
     sftp: Arc<Sftp>,
@@ -51,15 +49,24 @@ impl SftpProjectFs {
         }
     }
 
-    pub(crate) async fn open(sftp: Sftp) -> Self {
+    pub(crate) async fn open(sftp: Sftp, is_windows_server: bool) -> Self {
         let mut fs = Self::new(sftp);
-        if let Ok(dir) = fs.realpath(".").await {
+        if is_windows_server {
+            fs.detected_family = Some(OsFamily::Windows);
+        } else if let Ok(dir) = fs.realpath(".").await {
             let family = family_of_login_dir(&dir);
             if from_sftp_path(family, &dir).is_ok() {
                 fs.detected_family = Some(family);
             }
         }
         fs
+    }
+
+    fn ensure_supported(&self) -> Result<(), FsError> {
+        if self.family() == OsFamily::Windows {
+            return Err(windows_sftp_unsupported());
+        }
+        Ok(())
     }
 
     fn raw_error(&self, path: &str, error: RawError) -> FsError {
@@ -97,90 +104,47 @@ impl SftpProjectFs {
         {
             return Err(FsError::EscapesRoot);
         }
-        let resolved = self.realpath(&to_sftp_path(input)).await?;
-        let resolved = from_sftp_path(self.family(), &resolved)
+        let resolved = self.realpath(input.as_str()).await?;
+        let resolved = HostPath::parse(OsFamily::Posix, &resolved)
             .map_err(|error| FsError::Io(error.to_string()))?;
-        if let Some(root) = &self.root {
-            if !resolved.within(&root.canonical) {
-                return Err(FsError::EscapesRoot);
-            }
-            if self.family() == OsFamily::Windows {
-                self.verify_windows_no_links(
-                    &root.canonical,
-                    &resolved,
-                    root.canonical.depth(),
-                    true,
-                )
-                .await?;
-            }
+        if let Some(root) = &self.root
+            && !resolved.within(&root.canonical)
+        {
+            return Err(FsError::EscapesRoot);
         }
         Ok(resolved)
     }
 
-    // Win32 OpenSSH's REALPATH normalizes the spelling without following reparse points.
-    async fn verify_windows_no_links(
-        &self,
-        root: &HostPath,
-        target: &HostPath,
-        skip: usize,
-        include_leaf: bool,
-    ) -> Result<(), FsError> {
-        for step in target.ancestors().into_iter().skip(skip) {
-            let is_leaf = step == *target && step != *root;
-            if is_leaf && !include_leaf {
-                break;
-            }
-            let wire = to_sftp_path(&step);
-            let attrs = self.lstat_wire(&wire).await?;
-            match super::kind(&attrs) {
-                EntryKind::Link => return Err(FsError::EscapesRoot),
-                EntryKind::Dir => {}
-                _ if !is_leaf => return Err(FsError::NotADirectory(step.as_str().to_owned())),
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     async fn checked_existing(&self, path: &str) -> Result<String, FsError> {
-        let input =
-            HostPath::parse(self.family(), path).map_err(|error| FsError::Io(error.to_string()))?;
+        let input = HostPath::parse(OsFamily::Posix, path)
+            .map_err(|error| FsError::Io(error.to_string()))?;
         if self.root.is_none() {
-            return Ok(to_sftp_path(&input));
+            return Ok(input.as_str().to_owned());
         }
-        Ok(to_sftp_path(&self.resolve_existing(&input).await?))
+        Ok(self.resolve_existing(&input).await?.as_str().to_owned())
     }
 
     async fn checked_entry(&self, path: &str) -> Result<String, FsError> {
-        let input =
-            HostPath::parse(self.family(), path).map_err(|error| FsError::Io(error.to_string()))?;
+        let input = HostPath::parse(OsFamily::Posix, path)
+            .map_err(|error| FsError::Io(error.to_string()))?;
         let Some(root) = &self.root else {
-            return Ok(to_sftp_path(&input));
+            return Ok(input.as_str().to_owned());
         };
         if input == root.canonical || input == root.original {
-            return Ok(to_sftp_path(&self.resolve_existing(&input).await?));
+            return Ok(self.resolve_existing(&input).await?.as_str().to_owned());
         }
         let parent = input.parent().ok_or(FsError::EscapesRoot)?;
         let name = input.file_name().ok_or(FsError::EscapesRoot)?;
         let parent = self.resolve_existing(&parent).await?;
-        Ok(to_sftp_path(
-            &parent
-                .join(name)
-                .map_err(|error| FsError::Io(error.to_string()))?,
-        ))
+        let entry = parent
+            .join(name)
+            .map_err(|error| FsError::Io(error.to_string()))?;
+        Ok(entry.as_str().to_owned())
     }
 
-    fn fs_stat(&self, path: &str, attrs: &FileAttributes) -> FsStat {
-        let name = if self.family() == OsFamily::Windows {
-            path.trim_end_matches(['/', '\\'])
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or_default()
-        } else {
-            base_name(path)
-        };
+    fn fs_stat(path: &str, attrs: &FileAttributes) -> FsStat {
         FsStat {
-            entry: entry(name.to_owned(), attrs),
+            entry: entry(base_name(path).to_owned(), attrs),
             known_size: attrs.size,
             hard_links: None,
         }
@@ -194,7 +158,7 @@ impl SftpProjectFs {
             .await
             .map_err(|error| self.raw_error(path, error))?
             .attrs;
-        Ok(self.fs_stat(path, &attrs))
+        Ok(Self::fs_stat(path, &attrs))
     }
 
     async fn open_regular(&self, path: &str, flags: OpenFlags) -> Result<SftpRead, FsError> {
@@ -353,8 +317,6 @@ impl SftpProjectFs {
         self.create_file(
             path,
             FileAttributes {
-                // Win32 OpenSSH ignores OPEN mode bits and inherits the parent ACL.
-                // SFTP v3 cannot set Windows ACLs.
                 permissions: Some(PRIVATE_STAGE_MODE),
                 ..FileAttributes::default()
             },
@@ -436,16 +398,12 @@ impl SftpProjectFs {
         path: &str,
         desired_mode: Option<u32>,
     ) -> Result<Box<SftpStage>, FsError> {
-        let checked = self.checked_entry(path).await?;
-        let path = from_sftp_path(self.family(), &checked)
-            .map_err(|error| FsError::Io(error.to_string()))?;
-        let handle = self.open_staged(&checked).await?;
+        let path = self.checked_entry(path).await?;
+        let handle = self.open_staged(&path).await?;
         Ok(Box::new(SftpStage {
             fs: self.clone(),
-            path: path.as_str().to_owned(),
-            desired_mode: desired_mode
-                .filter(|_| self.family() == OsFamily::Posix)
-                .map(|mode| mode & 0o777),
+            path,
+            desired_mode: desired_mode.map(|mode| mode & 0o777),
             pending: StageCleanup {
                 handle: Some(handle),
                 stat: None,
@@ -493,7 +451,7 @@ impl SftpProjectFs {
             return Err(FsError::NotAFile(to.to_owned()));
         }
         let source = self.lstat_wire(from).await?;
-        check_replacement_owner(self.family(), &source, &target, to)?;
+        check_replacement_owner(&source, &target, to)?;
         self.sftp
             .posix_rename(from, to)
             .await
@@ -505,7 +463,7 @@ impl SftpProjectFs {
             reason: "staged file changed before publication".into(),
         };
         let current = self.lstat_wire(path).await.map_err(|_| changed())?;
-        if !same_stage_identity(self.family(), staged, &self.fs_stat(path, &current)) {
+        if !same_stage_identity(staged, &Self::fs_stat(path, &current)) {
             return Err(changed());
         }
         Ok(current)
@@ -516,6 +474,21 @@ impl SftpProjectFs {
             .raw
             .setstat(
                 path,
+                FileAttributes {
+                    permissions: Some(mode),
+                    ..FileAttributes::default()
+                },
+            )
+            .await
+            .map(drop)
+            .map_err(|error| self.raw_error(path, error))
+    }
+
+    async fn fset_stage_mode(&self, path: &str, handle: &str, mode: u32) -> Result<(), FsError> {
+        self.sftp
+            .raw
+            .fsetstat(
+                handle,
                 FileAttributes {
                     permissions: Some(mode),
                     ..FileAttributes::default()
@@ -578,7 +551,7 @@ impl SftpProjectFs {
             if pending.alternate_mode.is_some() && current.entry.mode == pending.alternate_mode {
                 stat.entry.mode = pending.alternate_mode;
             }
-            return if same_stage_identity(self.family(), &stat, current) {
+            return if same_stage_identity(&stat, current) {
                 Ok(())
             } else {
                 Err(unverified())
@@ -588,13 +561,12 @@ impl SftpProjectFs {
         if !current
             .known_size
             .is_some_and(|size| (token.min_size..=token.max_size).contains(&size))
-            || (self.family() == OsFamily::Posix
-                && current.entry.mode.map(|mode| mode & 0o777) != Some(PRIVATE_STAGE_MODE))
+            || current.entry.mode.map(|mode| mode & 0o777) != Some(PRIVATE_STAGE_MODE)
             || !self
                 .matches_cleanup_token(path, token)
                 .await
                 .map_err(|_| unverified())?
-            || self.fs_stat(
+            || Self::fs_stat(
                 path,
                 &self.lstat_wire(path).await.map_err(|_| unverified())?,
             ) != *current
@@ -611,7 +583,43 @@ impl SftpProjectFs {
         mut pending: StageCleanup,
     ) -> Result<Option<FsError>, FsError> {
         let mut cleanup_token = None;
+        let mut rollback = None;
+        let closed_before_cleanup = pending.handle.is_none();
         if let Some(handle) = pending.handle.take() {
+            if pending.alternate_mode.is_some() {
+                // The pathname may now belong to a different file.
+                rollback = self
+                    .fset_stage_mode(path, &handle, PRIVATE_STAGE_MODE)
+                    .await
+                    .err();
+                match self.file_stat(path, &handle).await {
+                    Ok(stat)
+                        if rollback.is_none() && stat.entry.mode != Some(PRIVATE_STAGE_MODE) =>
+                    {
+                        let _ = self.close(path, handle).await;
+                        return Err(cannot_replace(
+                            path,
+                            "the server did not restore private stage permissions; permissions may remain widened",
+                        ));
+                    }
+                    Ok(stat) => {
+                        if stat.entry.mode == Some(PRIVATE_STAGE_MODE) {
+                            rollback = None;
+                        }
+                        pending.stat = Some(stat);
+                        pending.alternate_mode = None;
+                    }
+                    Err(_) if rollback.is_none() => {
+                        // LSTAT below still verifies this expected mode and the
+                        // staged file's other metadata before removing it.
+                        if let Some(stat) = &mut pending.stat {
+                            stat.entry.mode = Some(PRIVATE_STAGE_MODE);
+                        }
+                        pending.alternate_mode = None;
+                    }
+                    Err(_) => {}
+                }
+            }
             if pending.stat.is_none() {
                 pending.stat = self.file_stat(path, &handle).await.ok();
             }
@@ -623,19 +631,24 @@ impl SftpProjectFs {
             }
             let _ = self.close(path, handle).await;
         }
-        let checked = self.checked_entry(path).await?;
+        let checked = self
+            .checked_entry(path)
+            .await
+            .map_err(|error| with_rollback_failure(error, rollback.as_ref()))?;
         let current = match self.lstat_wire(&checked).await {
-            Ok(current) => self.fs_stat(&checked, &current),
-            Err(FsError::NotFound(_)) => return Ok(None),
-            Err(error) => return Err(error),
+            Ok(current) => Self::fs_stat(&checked, &current),
+            Err(FsError::NotFound(_)) => return Ok(rollback),
+            Err(error) => return Err(with_rollback_failure(error, rollback.as_ref())),
         };
-        let needs_rollback = pending
-            .alternate_mode
-            .is_some_and(|mode| mode != PRIVATE_STAGE_MODE && current.entry.mode == Some(mode));
+        let needs_path_rollback = closed_before_cleanup
+            && pending
+                .alternate_mode
+                .is_some_and(|mode| mode != PRIVATE_STAGE_MODE && current.entry.mode == Some(mode));
         self.verify_stage_for_cleanup(&checked, pending, &current, cleanup_token.as_ref())
-            .await?;
-        let rollback = if needs_rollback {
-            let rollback = self
+            .await
+            .map_err(|error| with_rollback_failure(error, rollback.as_ref()))?;
+        if needs_path_rollback {
+            rollback = self
                 .set_stage_mode(&checked, PRIVATE_STAGE_MODE)
                 .await
                 .err();
@@ -644,26 +657,20 @@ impl SftpProjectFs {
                 expected.entry.mode = Some(PRIVATE_STAGE_MODE);
             }
             match self.lstat_wire(&checked).await {
-                Ok(attrs)
-                    if same_stage_identity(
-                        self.family(),
-                        &expected,
-                        &self.fs_stat(&checked, &attrs),
-                    ) => {}
+                Ok(attrs) if same_stage_identity(&expected, &Self::fs_stat(&checked, &attrs)) => {}
                 Ok(_) => {
-                    let reason = rollback.as_ref().map_or_else(
-                        || "staged file metadata changed after permission rollback; permissions may remain widened".to_owned(),
-                        |error| format!("staged file metadata changed; permissions may remain widened after rollback failed: {error}"),
-                    );
-                    return Err(cannot_replace(&checked, &reason));
+                    return Err(with_rollback_failure(
+                        cannot_replace(
+                            &checked,
+                            "staged file metadata changed after permission rollback; permissions may remain widened",
+                        ),
+                        rollback.as_ref(),
+                    ));
                 }
                 Err(FsError::NotFound(_)) => return Ok(rollback),
-                Err(error) => return Err(error),
+                Err(error) => return Err(with_rollback_failure(error, rollback.as_ref())),
             }
-            rollback
-        } else {
-            None
-        };
+        }
         match self.sftp.raw.remove(&checked).await {
             Ok(_) => Ok(rollback),
             Err(error) if has_status(&error, StatusCode::NoSuchFile) => Ok(rollback),
@@ -680,6 +687,15 @@ impl SftpProjectFs {
     }
 }
 
+fn with_rollback_failure(error: FsError, rollback: Option<&FsError>) -> FsError {
+    if let Some(rollback) = rollback {
+        return FsError::Io(format!(
+            "{error}; permissions may remain widened after rollback failed: {rollback}"
+        ));
+    }
+    error
+}
+
 fn cannot_replace(path: &str, reason: &str) -> FsError {
     FsError::CannotReplace {
         path: path.to_owned(),
@@ -687,41 +703,27 @@ fn cannot_replace(path: &str, reason: &str) -> FsError {
     }
 }
 
-fn replacement_metadata_matches(
-    family: OsFamily,
-    expected: Option<u32>,
-    actual: Option<u32>,
-) -> bool {
-    match (expected, actual) {
-        (Some(expected), Some(actual)) => expected == actual,
-        _ => family == OsFamily::Windows,
-    }
+fn windows_sftp_unsupported() -> FsError {
+    FsError::Unsupported(
+        "project file operations over SFTP to Windows hosts are unsupported because SFTP v3 cannot verify Windows directory junctions or enforce private Windows ACLs".into(),
+    )
 }
 
-fn same_stage_identity(family: OsFamily, expected: &FsStat, current: &FsStat) -> bool {
-    if family == OsFamily::Posix {
-        return expected.known_size.is_some()
-            && expected.entry.mode.is_some()
-            && expected == current;
-    }
-    // Win32 OpenSSH synthesizes permissions separately for open handles and paths.
-    expected.entry.kind == EntryKind::File
-        && current.entry.kind == EntryKind::File
-        && expected.known_size.is_some()
-        && expected.known_size == current.known_size
-        && expected.entry.modified == current.entry.modified
-        && replacement_metadata_matches(family, expected.entry.uid, current.entry.uid)
-        && replacement_metadata_matches(family, expected.entry.gid, current.entry.gid)
+fn replacement_metadata_matches(expected: Option<u32>, actual: Option<u32>) -> bool {
+    expected.is_some() && expected == actual
+}
+
+fn same_stage_identity(expected: &FsStat, current: &FsStat) -> bool {
+    expected.known_size.is_some() && expected.entry.mode.is_some() && expected == current
 }
 
 fn check_replacement_owner(
-    family: OsFamily,
     source: &FileAttributes,
     target: &FileAttributes,
     path: &str,
 ) -> Result<(), FsError> {
-    if !replacement_metadata_matches(family, source.uid, target.uid)
-        || !replacement_metadata_matches(family, source.gid, target.gid)
+    if !replacement_metadata_matches(source.uid, target.uid)
+        || !replacement_metadata_matches(source.gid, target.gid)
     {
         return Err(cannot_replace(
             path,
@@ -757,7 +759,7 @@ impl SftpStage {
         self.pending
             .handle
             .as_deref()
-            .expect("unsealed stage owns the open handle")
+            .expect("unpublished stage owns the open handle")
     }
 
     async fn write_chunk(&mut self, offset: u64, chunk: Vec<u8>) -> Result<u64, FsError> {
@@ -779,9 +781,7 @@ impl SftpStage {
         let result = async {
             written?;
             self.pending.stat = Some(self.fs.staged_stat(&self.path, self.handle()).await?);
-            let closed = self.fs.close(&self.path, self.handle().to_owned()).await;
-            self.pending.handle.take();
-            closed
+            Ok(())
         }
         .await;
         match result {
@@ -840,8 +840,8 @@ impl SftpStage {
         }
         if kind == EntryKind::File {
             let mode = target.permissions.map(|mode| mode & 0o777);
-            if !replacement_metadata_matches(self.fs.family(), expected.mode, mode)
-                || !replacement_metadata_matches(self.fs.family(), self.desired_mode, mode)
+            if !replacement_metadata_matches(expected.mode, mode)
+                || !replacement_metadata_matches(self.desired_mode, mode)
             {
                 return Err(cannot_replace(
                     to,
@@ -852,7 +852,7 @@ impl SftpStage {
         if kind == EntryKind::Dir {
             return Err(FsError::NotAFile(to.to_owned()));
         }
-        check_replacement_owner(self.fs.family(), &source, &target, to)
+        check_replacement_owner(&source, &target, to)
     }
 
     fn publish(
@@ -876,7 +876,18 @@ impl SftpStage {
                     && self.stat().entry.mode != Some(mode)
                 {
                     self.pending.alternate_mode = Some(mode);
-                    self.fs.set_stage_mode(&from, mode).await?;
+                    self.fs.fset_stage_mode(&from, self.handle(), mode).await?;
+                    let stat = self.fs.file_stat(&from, self.handle()).await?;
+                    let mut expected = self.stat().clone();
+                    expected.entry.mode = Some(mode);
+                    if !same_stage_identity(&expected, &stat) {
+                        return Err(cannot_replace(
+                            &from,
+                            "could not verify the staged file after setting its permissions",
+                        ));
+                    }
+                    self.pending.stat = Some(stat);
+                    self.fs.verify_stage(&from, self.stat()).await?;
                 }
                 let renamed = if replace {
                     self.fs.sftp.posix_rename(&from, &to).await
@@ -896,6 +907,9 @@ impl SftpStage {
             match result {
                 Ok(()) => {
                     self.pending.stat.take();
+                    if let Some(handle) = self.pending.handle.take() {
+                        let _ = self.fs.close(&self.path, handle).await;
+                    }
                     Ok(())
                 }
                 Err(primary) => Err(self.cleanup_after_error(primary).await),
@@ -1037,23 +1051,17 @@ impl ProjectFs for SftpProjectFs {
             let family = self
                 .detected_family
                 .unwrap_or_else(|| family_of_login_dir(root));
-            let original =
-                HostPath::parse(family, root).map_err(|error| FsError::Io(error.to_string()))?;
-            let wire = self.realpath(&to_sftp_path(&original)).await?;
-            if self.detected_family.is_none()
-                && family == OsFamily::Windows
-                && family_of_login_dir(&wire) != family
-            {
-                return Err(FsError::Io(
-                    "SFTP root did not resolve to a Windows drive".into(),
-                ));
-            }
-            let canonical =
-                from_sftp_path(family, &wire).map_err(|error| FsError::Io(error.to_string()))?;
             if family == OsFamily::Windows {
-                self.verify_windows_no_links(&canonical, &canonical, 0, true)
-                    .await?;
+                return Err(windows_sftp_unsupported());
             }
+            let original = HostPath::parse(OsFamily::Posix, root)
+                .map_err(|error| FsError::Io(error.to_string()))?;
+            let wire = self.realpath(original.as_str()).await?;
+            if self.detected_family.is_none() && family_of_login_dir(&wire) == OsFamily::Windows {
+                return Err(windows_sftp_unsupported());
+            }
+            let canonical = HostPath::parse(OsFamily::Posix, &wire)
+                .map_err(|error| FsError::Io(error.to_string()))?;
             Ok(Arc::new(Self {
                 sftp: Arc::clone(&self.sftp),
                 root: Some(Arc::new(RemoteRoot {
@@ -1066,16 +1074,13 @@ impl ProjectFs for SftpProjectFs {
     }
 
     fn family(&self) -> OsFamily {
-        self.root
-            .as_ref()
-            .map(|root| root.canonical.family())
-            .or(self.detected_family)
-            .unwrap_or(OsFamily::Posix)
+        self.detected_family.unwrap_or(OsFamily::Posix)
     }
 
     fn canonicalize<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<String, FsError>> {
         Box::pin(async move {
-            let input = HostPath::parse(self.family(), path)
+            self.ensure_supported()?;
+            let input = HostPath::parse(OsFamily::Posix, path)
                 .map_err(|error| FsError::Io(error.to_string()))?;
             Ok(self.resolve_existing(&input).await?.as_str().to_owned())
         })
@@ -1083,6 +1088,7 @@ impl ProjectFs for SftpProjectFs {
 
     fn stat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
+            self.ensure_supported()?;
             let checked = self.checked_existing(path).await?;
             let attrs = self
                 .sftp
@@ -1091,12 +1097,13 @@ impl ProjectFs for SftpProjectFs {
                 .await
                 .map_err(|error| self.raw_error(path, error))?
                 .attrs;
-            Ok(self.fs_stat(path, &attrs))
+            Ok(Self::fs_stat(path, &attrs))
         })
     }
 
     fn lstat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
+            self.ensure_supported()?;
             let checked = self.checked_entry(path).await?;
             let attrs = self
                 .sftp
@@ -1105,12 +1112,13 @@ impl ProjectFs for SftpProjectFs {
                 .await
                 .map_err(|error| self.raw_error(path, error))?
                 .attrs;
-            Ok(self.fs_stat(path, &attrs))
+            Ok(Self::fs_stat(path, &attrs))
         })
     }
 
     fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, FsError>> {
         Box::pin(async move {
+            self.ensure_supported()?;
             let checked = self.checked_existing(dir).await?;
             let mut entries = self
                 .sftp
@@ -1120,11 +1128,6 @@ impl ProjectFs for SftpProjectFs {
                     ListError::Raw(error) => self.raw_error(dir, error),
                     error => self.observe_error(mapped_error(dir, error.into())),
                 })?;
-            if self.family() == OsFamily::Windows {
-                let parent = from_sftp_path(self.family(), &checked)
-                    .map_err(|error| FsError::Io(error.to_string()))?;
-                entries.retain(|entry| parent.join(&entry.name).is_ok());
-            }
             self.resolve_missing_kinds(dir, &checked, &mut entries)
                 .await?;
             Ok(entries)
@@ -1136,6 +1139,7 @@ impl ProjectFs for SftpProjectFs {
         path: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn ProjectReadHandle>, FsError>> {
         Box::pin(async move {
+            self.ensure_supported()?;
             Ok(Box::new(self.open_regular(path, OpenFlags::READ).await?)
                 as Box<dyn ProjectReadHandle>)
         })
@@ -1143,6 +1147,7 @@ impl ProjectFs for SftpProjectFs {
 
     fn probe_writable<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            self.ensure_supported()?;
             Box::new(self.open_regular(path, OpenFlags::WRITE).await?)
                 .close()
                 .await
@@ -1156,6 +1161,7 @@ impl ProjectFs for SftpProjectFs {
         mode: Option<u32>,
     ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
         Box::pin(async move {
+            self.ensure_supported()?;
             let mut stage = self.new_stage(path, mode).await?;
             let written = self.write_chunks(&mut stage, data).await;
             stage.seal(written).await?;
@@ -1170,6 +1176,7 @@ impl ProjectFs for SftpProjectFs {
         mode: Option<u32>,
     ) -> BoxFuture<'a, Result<Box<dyn ProjectStage>, FsError>> {
         Box::pin(async move {
+            self.ensure_supported()?;
             let source = Box::new(self.open_regular(from, OpenFlags::READ).await?);
             let mut stage = self.new_stage(to, mode).await?;
             let copied = self.copy_chunks(&source, &mut stage).await;
@@ -1185,6 +1192,7 @@ impl ProjectFs for SftpProjectFs {
         to: &'a str,
     ) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            self.ensure_supported()?;
             let from = &self.checked_entry(from).await?;
             let to = &self.checked_entry(to).await?;
             self.ensure_absent(to).await?;
@@ -1201,6 +1209,7 @@ impl ProjectFs for SftpProjectFs {
         to: &'a str,
     ) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            self.ensure_supported()?;
             let from = self.checked_entry(from).await?;
             let to = self.checked_entry(to).await?;
             self.replace(&from, &to).await
@@ -1209,6 +1218,7 @@ impl ProjectFs for SftpProjectFs {
 
     fn mkdir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            self.ensure_supported()?;
             let path = &self.checked_entry(path).await?;
             self.ensure_absent(path).await?;
             match self.sftp.raw.mkdir(path, FileAttributes::default()).await {
@@ -1220,6 +1230,7 @@ impl ProjectFs for SftpProjectFs {
 
     fn create_empty_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            self.ensure_supported()?;
             let path = &self.checked_entry(path).await?;
             self.ensure_absent(path).await?;
             let handle = self.create_file(path, FileAttributes::default()).await?;

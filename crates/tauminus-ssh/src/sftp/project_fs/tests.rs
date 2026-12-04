@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,7 +9,9 @@ use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Packet, Status, Vers
 use russh_sftp::server::{self, Handler, StatusReply};
 use tauminus_app::ports::{DecodedFileText, FileCodec, HostFs, SftpPort as _};
 use tauminus_app::project_files::contract::run_project_fs_contract;
-use tauminus_app::project_files::{ProjectFiles, ProjectFilesError, ProjectScope, WriteOptions};
+use tauminus_app::project_files::{
+    CreateKind, ProjectFiles, ProjectFilesError, ProjectScope, WriteOptions,
+};
 use tauminus_domain::project_files::FileEncoding;
 use tauminus_domain::{HostPath, HostRef};
 use tokio::sync::Notify;
@@ -136,7 +138,7 @@ async fn confirmed_posix_family_keeps_a_drive_like_project_path() {
     peer.files.insert("/C:/work".into(), Node::new(0o040_755));
     peer.files
         .insert("/C:/work/notes.txt".into(), Node::new(0o100_644));
-    let fs = SftpProjectFs::open(connect_sftp(peer).await).await;
+    let fs = SftpProjectFs::open(connect_sftp(peer).await, false).await;
     assert_eq!(fs.family(), OsFamily::Posix);
     let fs = Arc::new(fs).bind_root("/C:/work").await.unwrap();
     assert_eq!(fs.family(), OsFamily::Posix);
@@ -146,88 +148,163 @@ async fn confirmed_posix_family_keeps_a_drive_like_project_path() {
 }
 
 #[tokio::test]
-async fn windows_sftp_project_fs_contract() {
+async fn windows_project_operations_refuse_directory_junctions_before_any_request() {
     let peer = Peer::windows();
-    let stage_modes = Arc::clone(&peer.mode_changes);
-    let fs = SftpProjectFs::open(connect_sftp(peer).await).await;
+    let requests = Arc::clone(&peer.requests);
+    let fs = Arc::new(SftpProjectFs::open(connect_sftp(peer).await, false).await);
     assert_eq!(fs.family(), OsFamily::Windows);
-    let root = HostPath::parse(OsFamily::Windows, r"C:\work\reports").unwrap();
-    let fs = Arc::new(fs).bind_root(root.as_str()).await.unwrap();
-    assert_eq!(fs.family(), OsFamily::Windows);
-    assert_eq!(fs.canonicalize(root.as_str()).await.unwrap(), root.as_str());
-    run_project_fs_contract(fs, root, Some("escape-link")).await;
-    assert_eq!(stage_modes.lock().unwrap().as_slice(), &[0o600; 4]);
+    assert_eq!(requests.lock().unwrap().as_slice(), &["realpath"]);
+    requests.lock().unwrap().clear();
+    let project = ProjectFiles::new(Arc::new(Files(fs)), Arc::new(Utf8));
+
+    for root in [r"C:\work\reports", r"C:\"] {
+        let scope = windows_scope(root);
+        let junction = r"C:\work\reports\outward-junction";
+        let secret = r"C:\work\reports\outward-junction\secret.txt";
+        let new = r"C:\work\reports\outward-junction\new.txt";
+        assert_windows_project_unsupported(project.read(&scope, secret, None).await);
+        assert_windows_project_unsupported(project.list(&scope, junction).await);
+        assert_windows_project_unsupported(project.stat(&scope, secret).await);
+        assert_windows_project_unsupported(project.create(&scope, new, CreateKind::File).await);
+        assert_windows_project_unsupported(project.create(&scope, new, CreateKind::Dir).await);
+        assert_windows_project_unsupported(
+            project
+                .write(&scope, secret, "replacement", replace_options())
+                .await,
+        );
+        assert_windows_project_unsupported(project.copy(&scope, secret, new, false).await);
+        assert_windows_project_unsupported(project.rename(&scope, secret, new, false).await);
+    }
+    assert!(requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn windows_refuses_link_roots_and_checks_every_project_path_component() {
-    let fs = Arc::new(SftpProjectFs::open(connect_sftp(Peer::windows()).await).await);
-    let junction = r"C:\work\reports\dir-link";
-    assert!(matches!(
-        fs.clone().bind_root(junction).await,
-        Err(FsError::EscapesRoot)
-    ));
-    assert!(matches!(
-        fs.clone().bind_root(r"C:\outside\secret.txt").await,
-        Err(FsError::NotADirectory(_))
-    ));
-    let fs = fs.bind_root(r"C:\work\reports").await.unwrap();
-    assert_eq!(
-        fs.lstat(junction).await.unwrap().entry.kind,
-        EntryKind::Link
-    );
-    let child = r"C:\work\reports\dir-link\nested\child.txt";
-    assert!(matches!(fs.stat(child).await, Err(FsError::EscapesRoot)));
-    assert!(matches!(fs.lstat(child).await, Err(FsError::EscapesRoot)));
-    assert!(matches!(
-        fs.create_empty_file(r"C:\work\reports\dir-link\nested\other.txt")
-            .await,
-        Err(FsError::EscapesRoot)
-    ));
-    assert!(matches!(
-        fs.stat(r"C:\work\reports\missing.txt").await,
-        Err(FsError::NotFound(_))
-    ));
-}
-
-#[tokio::test]
-async fn windows_failed_write_cleans_up_despite_fstat_lstat_differences() {
+async fn windows_writes_and_copies_refuse_to_stage_in_a_shared_folder() {
     let mut peer = Peer::windows();
-    peer.failure = Some(PeerFailure::Write);
-    let fs = Arc::new(SftpProjectFs::open(connect_sftp(peer).await).await);
-    let fs = fs.bind_root(r"C:\work\reports").await.unwrap();
-    let stage = r"C:\work\reports\staged";
-    assert!(fs.write_staged(stage, b"data", None).await.is_err());
-    assert!(matches!(fs.lstat(stage).await, Err(FsError::NotFound(_))));
-}
+    // Win32 SFTP reports mode bits without exposing the private file's DACL.
+    let mut private = Node::new(0o100_666);
+    private.data = b"original bytes".to_vec();
+    let mut source = Node::new(0o100_666);
+    source.data = b"source bytes".to_vec();
+    let wire_private = "/C:/work/reports/private.txt";
+    peer.files.insert(wire_private.into(), private);
+    peer.files
+        .insert("/C:/work/reports/source.txt".into(), source);
 
-#[tokio::test]
-async fn windows_drive_root_supports_direct_children() {
-    let fs = Arc::new(connect(Peer::windows()).await);
-    let root = fs.bind_root(r"C:\").await.unwrap();
-    assert_eq!(root.canonicalize(r"C:\").await.unwrap(), r"C:\");
-    root.create_empty_file(r"C:\new.txt").await.unwrap();
-    root.rename_no_replace(r"C:\new.txt", r"C:\moved.txt")
+    let requests = Arc::clone(&peer.requests);
+    let fs = Arc::new(SftpProjectFs::open(connect_sftp(peer).await, false).await);
+    let project = ProjectFiles::new(Arc::new(Files(Arc::clone(&fs))), Arc::new(Utf8));
+    let scope = windows_scope(r"C:\work\reports");
+    let private = r"C:\work\reports\private.txt";
+    let source = r"C:\work\reports\source.txt";
+    let stage = r"C:\work\reports\staged";
+
+    assert_windows_project_unsupported(
+        project
+            .write(&scope, private, "replacement", replace_options())
+            .await,
+    );
+    assert_windows_project_unsupported(project.copy(&scope, source, private, true).await);
+    assert_windows_unsupported(fs.write_staged(stage, b"replacement", Some(0o600)).await);
+    assert_windows_unsupported(fs.copy_to_staged(source, stage, Some(0o600)).await);
+    assert_eq!(requests.lock().unwrap().as_slice(), &["realpath"]);
+
+    // Inspect the peer through the underlying SFTP session after checking the request log.
+    let entries = fs
+        .sftp
+        .list_dir("/C:/work/reports")
+        .await
+        .unwrap_or_else(|_| panic!("could not inspect the Windows peer's project directory"));
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .count(),
+        2
+    );
+    let handle = fs
+        .sftp
+        .raw
+        .open(wire_private, OpenFlags::READ, FileAttributes::default())
         .await
         .unwrap();
-    assert!(
-        root.list(r"C:\")
-            .await
-            .unwrap()
-            .iter()
-            .any(|e| e.name == "moved.txt")
-    );
+    let bytes = fs
+        .read_chunks(wire_private, &handle.handle, 0, 14)
+        .await
+        .unwrap();
+    fs.close(wire_private, handle.handle).await.unwrap();
+    assert_eq!(bytes, b"original bytes");
 }
 
 #[tokio::test]
-async fn windows_bind_root_rejects_symlink_ancestor() {
-    let mut peer = Peer::windows();
-    peer.files.insert("/C:/work".into(), Node::new(0o120_000));
+async fn detected_windows_refuses_unbound_project_filesystem_calls() {
+    let peer = Peer::windows();
+    let requests = Arc::clone(&peer.requests);
+    let fs = SftpProjectFs::open(connect_sftp(peer).await, false).await;
+    let dir = r"C:\work\reports";
+    let file = r"C:\work\reports\outward-junction\secret.txt";
+    let new = r"C:\work\reports\new.txt";
+    assert_windows_unsupported(fs.canonicalize(dir).await);
+    assert_windows_unsupported(fs.stat(file).await);
+    assert_windows_unsupported(fs.lstat(file).await);
+    assert_windows_unsupported(fs.list(dir).await);
+    assert_windows_unsupported(fs.open_read(file).await);
+    assert_windows_unsupported(fs.probe_writable(file).await);
+    assert_windows_unsupported(fs.rename_no_replace(file, new).await);
+    assert_windows_unsupported(fs.rename_replace(file, new).await);
+    assert_windows_unsupported(fs.mkdir(new).await);
+    assert_windows_unsupported(fs.create_empty_file(new).await);
+    assert_eq!(requests.lock().unwrap().as_slice(), &["realpath"]);
+}
+
+#[tokio::test]
+async fn unprobed_windows_root_is_refused_without_requests() {
+    let peer = Peer::windows();
+    let requests = Arc::clone(&peer.requests);
     let fs = Arc::new(connect(peer).await);
-    assert!(matches!(
-        fs.bind_root(r"C:\work\reports").await,
-        Err(FsError::EscapesRoot)
-    ));
+    for root in [r"C:\work\reports", r"C:\"] {
+        assert_windows_unsupported(fs.clone().bind_root(root).await);
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unprobed_root_resolving_to_a_windows_path_is_refused_after_realpath() {
+    let mut peer = Peer::windows();
+    peer.realpath_override = Some(("/work/reports", "/C:/work/reports"));
+    let requests = Arc::clone(&peer.requests);
+    let fs = Arc::new(connect(peer).await);
+    assert_windows_unsupported(fs.bind_root("/work/reports").await);
+    assert_eq!(requests.lock().unwrap().as_slice(), &["realpath"]);
+}
+
+fn windows_scope(root: &str) -> ProjectScope {
+    ProjectScope {
+        host: HostRef::Local,
+        root: HostPath::parse(OsFamily::Windows, root).unwrap(),
+    }
+}
+
+fn replace_options() -> WriteOptions {
+    WriteOptions {
+        replace: true,
+        ..WriteOptions::default()
+    }
+}
+
+#[track_caller]
+fn assert_windows_project_unsupported<T>(result: Result<T, ProjectFilesError>) {
+    let error = result.err();
+    assert!(
+        matches!(error, Some(ProjectFilesError::Fs(FsError::Unsupported(_)))),
+        "{error:?}"
+    );
+}
+
+#[track_caller]
+fn assert_windows_unsupported<T>(result: Result<T, FsError>) {
+    let error = result.err();
+    assert!(matches!(error, Some(FsError::Unsupported(_))), "{error:?}");
 }
 
 #[tokio::test]
@@ -564,7 +641,7 @@ async fn cleanup_preserves_a_replacement_after_permission_rollback() {
     );
     assert_eq!(remove_calls.load(Ordering::Relaxed), 0);
     let stat = fs.lstat(staged).await.unwrap();
-    assert_eq!(stat.entry.mode, Some(0o600));
+    assert_eq!(stat.entry.mode, Some(0o640));
     assert_eq!(stat.entry.uid, Some(2000));
     assert_eq!(read_file(&fs, staged).await, b"foreign");
 }
@@ -624,6 +701,34 @@ async fn failed_rename_reports_failed_rollback_when_remove_succeeds() {
 }
 
 #[tokio::test]
+async fn staging_does_not_widen_a_foreign_file_swapped_in_before_fsetstat() {
+    let mut peer = Peer::new(true, false);
+    peer.failure = Some(PeerFailure::StageModeWithReplacement);
+    let fs = connect(peer).await;
+    let staged = "/project/staged";
+    let stage = fs
+        .write_staged(staged, b"staged", Some(0o644))
+        .await
+        .unwrap();
+
+    let result = stage.publish_no_replace("/project/new").await;
+    assert_eq!(fs.lstat(staged).await.unwrap().entry.mode, Some(0o640));
+    assert_eq!(read_file(&fs, staged).await, b"foreign");
+    assert_eq!(
+        fs.lstat("/project/retired-stage").await.unwrap().entry.mode,
+        Some(0o600)
+    );
+    assert!(
+        matches!(result, Err(FsError::CannotReplace { .. })),
+        "{result:?}"
+    );
+    assert!(matches!(
+        fs.lstat("/project/new").await,
+        Err(FsError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
 async fn failed_rename_leaves_a_replacement_at_the_staged_path_untouched() {
     for replace in [false, true] {
         let mut peer = Peer::new(true, false);
@@ -657,11 +762,15 @@ async fn failed_rename_leaves_a_replacement_at_the_staged_path_untouched() {
             error.contains(&format!("staged file may remain at {staged}")),
             "{error}"
         );
-        assert_eq!(*mode_changes.lock().unwrap(), [0o644]);
+        assert_eq!(*mode_changes.lock().unwrap(), [0o644, 0o600]);
         let stat = fs.lstat(staged).await.unwrap();
-        assert_eq!(stat.entry.mode, Some(0o644));
+        assert_eq!(stat.entry.mode, Some(0o640));
         assert_eq!(stat.entry.uid, Some(2000));
-        assert_eq!(read_file(&fs, staged).await, b"staged");
+        assert_eq!(read_file(&fs, staged).await, b"foreign");
+        assert_eq!(
+            fs.lstat("/project/retired-stage").await.unwrap().entry.mode,
+            Some(0o600)
+        );
     }
 }
 
@@ -702,7 +811,7 @@ async fn cancelled_publish_reverts_the_mode_and_cleans_up_the_stage() {
     peer.original();
     let applied = Arc::new(Notify::new());
     let release_ack = Arc::new(Notify::new());
-    peer.pause_setstat = Some((Arc::clone(&applied), Arc::clone(&release_ack)));
+    peer.pause_mode_change = Some((Arc::clone(&applied), Arc::clone(&release_ack)));
     let removed = Arc::clone(&peer.removed);
     let mode_changes = Arc::clone(&peer.mode_changes);
     let fs = connect(peer).await;
@@ -720,7 +829,7 @@ async fn cancelled_publish_reverts_the_mode_and_cleans_up_the_stage() {
     );
     tokio::select! {
         () = applied.notified() => {}
-        result = &mut publish => panic!("publish completed before SETSTAT was acknowledged: {result:?}"),
+        result = &mut publish => panic!("publish completed before FSETSTAT was acknowledged: {result:?}"),
     }
     drop(publish);
     release_ack.notify_one();
@@ -792,14 +901,16 @@ async fn failed_write_and_copy_close_and_remove_staged_files() {
 }
 
 #[tokio::test]
-async fn failed_close_still_rejects_unpublished_writes_and_copies() {
+async fn a_close_error_cannot_undo_a_published_stage() {
     let mut peer = Peer::new(true, false);
     peer.original();
     peer.failed_closes = Some(Arc::new(AtomicUsize::new(0)));
     let fs = connect(peer).await;
     let stage = "/project/staged";
 
-    assert!(fs.write_staged(stage, b"bytes", None).await.is_err());
+    let writing = fs.write_staged(stage, b"bytes", None).await.unwrap();
+    writing.publish_no_replace("/project/new").await.unwrap();
+    assert_eq!(fs.lstat("/project/new").await.unwrap().known_size, Some(5));
     assert!(matches!(fs.lstat(stage).await, Err(FsError::NotFound(_))));
     assert!(
         fs.copy_to_staged("/project/original", stage, None)
@@ -829,6 +940,23 @@ async fn listing_keeps_numeric_ids_and_names_and_maps_sftp_statuses() {
         fs.list("/restricted").await,
         Err(FsError::PermissionDenied(_))
     ));
+}
+
+#[tokio::test]
+async fn listing_preserves_permission_errors_regardless_of_eof_order() {
+    for statuses in [
+        [StatusCode::Eof, StatusCode::PermissionDenied],
+        [StatusCode::PermissionDenied, StatusCode::Eof],
+    ] {
+        let mut peer = Peer::new(true, false);
+        peer.readdir_statuses = statuses.into();
+        let fs = connect(peer).await;
+        let result = fs.list("/project").await;
+        assert!(
+            matches!(result, Err(FsError::PermissionDenied(_))),
+            "{result:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1177,6 +1305,7 @@ enum PeerFailure {
     Write,
     Rename,
     RenameWithReplacement,
+    StageModeWithReplacement,
     StageFstatWithReplacement,
     StageFstatWithMatchingReplacement,
     StageFstatPermanent,
@@ -1196,18 +1325,21 @@ enum PeerFailure {
 struct Peer {
     files: HashMap<String, Node>,
     windows: bool,
+    requests: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    realpath_override: Option<(&'static str, &'static str)>,
     handles: HashMap<String, OpenHandle>,
     posix_rename: bool,
     fsync: bool,
     syncs: Arc<AtomicUsize>,
     failure: Option<PeerFailure>,
     mode_changes: Arc<std::sync::Mutex<Vec<u32>>>,
-    pause_setstat: Option<(Arc<Notify>, Arc<Notify>)>,
+    pause_mode_change: Option<(Arc<Notify>, Arc<Notify>)>,
     removed: Arc<Notify>,
     remove_calls: Arc<AtomicUsize>,
     extended_size: Arc<AtomicUsize>,
     tighten_on_write: Option<&'static str>,
     lstat_status: Option<StatusCode>,
+    readdir_statuses: VecDeque<StatusCode>,
     failed_closes: Option<Arc<AtomicUsize>>,
     reads: Arc<AtomicUsize>,
     read_opens: Arc<AtomicUsize>,
@@ -1222,18 +1354,21 @@ impl Peer {
                 ("/project/outside-link".into(), Node::new(0o120_777)),
             ]),
             windows: false,
+            requests: Arc::default(),
+            realpath_override: None,
             handles: HashMap::new(),
             posix_rename,
             fsync,
             syncs: Arc::default(),
             failure: None,
             mode_changes: Arc::default(),
-            pause_setstat: None,
+            pause_mode_change: None,
             removed: Arc::default(),
             remove_calls: Arc::default(),
             extended_size: Arc::default(),
             tighten_on_write: None,
             lstat_status: None,
+            readdir_statuses: VecDeque::new(),
             failed_closes: None,
             reads: Arc::default(),
             read_opens: Arc::default(),
@@ -1248,18 +1383,25 @@ impl Peer {
             ("/C:/Users/ops".into(), Node::new(0o040_000)),
             ("/C:/work".into(), Node::new(0o040_000)),
             ("/C:/work/reports".into(), Node::new(0o040_000)),
-            ("/C:/work/reports/escape-link".into(), Node::new(0o120_000)),
-            ("/C:/work/reports/dir-link".into(), Node::new(0o120_000)),
+            (
+                "/C:/work/reports/outward-junction".into(),
+                Node::new(0o040_000),
+            ),
             ("/C:/outside".into(), Node::new(0o040_000)),
-            ("/C:/outside/nested".into(), Node::new(0o040_000)),
-            ("/C:/outside/nested/child.txt".into(), Node::new(0o100_666)),
             ("/C:/outside/secret.txt".into(), Node::new(0o100_666)),
         ]);
         for node in peer.files.values_mut() {
             node.attrs.uid = None;
             node.attrs.gid = None;
         }
+        peer.files.get_mut("/C:/outside/secret.txt").unwrap().data = b"outside data".to_vec();
         peer
+    }
+
+    fn record(&self, request: &'static str) {
+        if self.windows {
+            self.requests.lock().unwrap().push(request);
+        }
     }
 
     fn original(&mut self) -> &mut Node {
@@ -1288,28 +1430,38 @@ impl Peer {
         match path {
             "/project/outside-link" => "/outside",
             "/project/edit-link" => "/project/original",
-            "/C:/work/reports/escape-link" => "/C:/outside/secret.txt",
-            "/C:/work/reports/dir-link" => "/C:/outside",
-            "/C:/work/reports/dir-link/nested" => "/C:/outside/nested",
-            "/C:/work/reports/dir-link/nested/child.txt" => "/C:/outside/nested/child.txt",
+            "/C:/work/reports/outward-junction/secret.txt" => "/C:/outside/secret.txt",
             _ => path,
         }
     }
 
     fn move_node(&mut self, from: &str, to: String) -> Result<(), StatusReply> {
         let node = self.files.remove(from).ok_or(StatusCode::NoSuchFile)?;
+        // Open handles follow the object when the fixture moves it out of the way.
+        for handle in self.handles.values_mut() {
+            if let OpenHandle::File(path, _) = handle
+                && path == from
+            {
+                path.clone_from(&to);
+            }
+        }
         self.files.insert(to, node);
+        Ok(())
+    }
+
+    fn swap_stage(&mut self, path: &str) -> Result<(), StatusReply> {
+        self.move_node(path, "/project/retired-stage".into())?;
+        let mut foreign = Node::new(0o100_640);
+        foreign.attrs.uid = Some(2000);
+        foreign.data = b"foreign".to_vec();
+        self.files.insert(path.into(), foreign);
         Ok(())
     }
 
     fn check_rename(&mut self, from: &str) -> Result<(), StatusReply> {
         match self.failure {
             Some(PeerFailure::RenameWithReplacement) => {
-                let mut foreign = Node::new(0o100_644);
-                foreign.attrs.uid = Some(2000);
-                foreign.attrs.mtime = Some(11);
-                foreign.data = b"staged".to_vec();
-                self.files.insert(from.to_owned(), foreign);
+                self.swap_stage(from)?;
                 Err(StatusCode::PermissionDenied.into())
             }
             Some(
@@ -1371,6 +1523,11 @@ impl Handler for Peer {
         flags: OpenFlags,
         attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        self.record(if flags.contains(OpenFlags::WRITE) {
+            "open_write"
+        } else {
+            "open"
+        });
         if flags.contains(OpenFlags::READ) {
             self.read_opens.fetch_add(1, Ordering::SeqCst);
         }
@@ -1392,7 +1549,7 @@ impl Handler for Peer {
             }
             self.files.insert(path.clone(), node);
         }
-        self.existing(&path)?;
+        self.existing(Self::referent(&path))?;
         assert!(!flags.contains(OpenFlags::TRUNCATE));
         let handle = id.to_string();
         self.handles
@@ -1401,6 +1558,7 @@ impl Handler for Peer {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+        self.record("close");
         let closed = self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
         if let OpenHandle::File(path, flags) = closed
             && flags.contains(OpenFlags::WRITE)
@@ -1426,8 +1584,9 @@ impl Handler for Peer {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        self.record("read");
         self.reads.fetch_add(1, Ordering::SeqCst);
-        let node = self.existing(self.file_handle(&handle, OpenFlags::READ)?)?;
+        let node = self.existing(Self::referent(self.file_handle(&handle, OpenFlags::READ)?))?;
         let start = usize::try_from(offset).unwrap().min(node.data.len());
         if start == node.data.len() {
             return Err(StatusCode::Eof.into());
@@ -1447,6 +1606,7 @@ impl Handler for Peer {
         offset: u64,
         mut data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
+        self.record("write");
         if matches!(
             self.failure,
             Some(PeerFailure::Write | PeerFailure::WriteWithoutFstat)
@@ -1482,7 +1642,11 @@ impl Handler for Peer {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        self.record("realpath");
         let path = match (self.windows, path.as_str()) {
+            (_, path) if self.realpath_override.is_some_and(|(from, _)| from == path) => {
+                self.realpath_override.unwrap().1
+            }
             (true, ".") => "/C:/Users/ops",
             (false, ".") => "/home/ops",
             (true, path) => path,
@@ -1496,10 +1660,12 @@ impl Handler for Peer {
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        self.record("stat");
         Ok(self.existing(Self::referent(&path))?.stat(id))
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        self.record("lstat");
         if self.failure == Some(PeerFailure::StageLstat) && path == "/project/staged" {
             return Err(StatusCode::PermissionDenied.into());
         }
@@ -1509,10 +1675,16 @@ impl Handler for Peer {
         if path == "/project/denied" {
             return Err(StatusCode::PermissionDenied.into());
         }
-        Ok(self.existing(&path)?.stat(id))
+        let path = if self.windows {
+            Self::referent(&path)
+        } else {
+            &path
+        };
+        Ok(self.existing(path)?.stat(id))
     }
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+        self.record("fstat");
         let path = self.file_handle(&handle, OpenFlags::empty())?.to_owned();
         if matches!(
             self.failure,
@@ -1555,7 +1727,7 @@ impl Handler for Peer {
                 return Err(StatusCode::PermissionDenied.into());
             }
         }
-        let mut reply = self.existing(&path)?.stat(id);
+        let mut reply = self.existing(Self::referent(&path))?.stat(id);
         if self.windows {
             reply.attrs.permissions = Some(0o100_600);
             reply.attrs.uid = Some(0);
@@ -1570,6 +1742,11 @@ impl Handler for Peer {
         path: String,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        self.record("setstat");
+        if self.failure == Some(PeerFailure::StageModeWithReplacement) {
+            self.failure = None;
+            self.swap_stage(&path)?;
+        }
         if attrs.permissions == Some(0o600) {
             match self.failure {
                 Some(PeerFailure::RenameRollback | PeerFailure::RenameRollbackRemove) => {
@@ -1590,7 +1767,7 @@ impl Handler for Peer {
             foreign.data = b"foreign".to_vec();
             self.files.insert(path, foreign);
         }
-        if let Some((applied, release_ack)) = self.pause_setstat.take() {
+        if let Some((applied, release_ack)) = self.pause_mode_change.take() {
             applied.notify_one();
             release_ack.notified().await;
         }
@@ -1603,16 +1780,38 @@ impl Handler for Peer {
         handle: String,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
-        let path = self.file_handle(&handle, OpenFlags::WRITE)?.to_owned();
+        self.record("fsetstat");
         let mode = attrs.permissions.unwrap();
+        if self.failure == Some(PeerFailure::StageModeWithReplacement) {
+            let path = self.file_handle(&handle, OpenFlags::WRITE)?.to_owned();
+            self.failure = None;
+            self.swap_stage(&path)?;
+        }
+        if mode == 0o600 {
+            match self.failure {
+                Some(PeerFailure::RenameRollback | PeerFailure::RenameRollbackRemove) => {
+                    return Err(StatusCode::PermissionDenied.into());
+                }
+                Some(PeerFailure::RenameIgnoredRollback) => return Ok(ok(id)),
+                _ => {}
+            }
+        }
+        let path = self.file_handle(&handle, OpenFlags::WRITE)?.to_owned();
         self.mode_changes.lock().unwrap().push(mode);
         assert_eq!(mode & !0o777, 0);
-        let node = self.files.get_mut(&path).unwrap();
-        node.attrs.permissions = Some(0o100_000 | mode);
+        self.files.get_mut(&path).unwrap().attrs.permissions = Some(0o100_000 | mode);
+        if mode == 0o600 && self.failure == Some(PeerFailure::RenameRollbackWithReplacement) {
+            self.swap_stage(&path)?;
+        }
+        if let Some((applied, release_ack)) = self.pause_mode_change.take() {
+            applied.notify_one();
+            release_ack.notified().await;
+        }
         Ok(ok(id))
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        self.record("opendir");
         if path == "/restricted" {
             return Err(StatusCode::PermissionDenied.into());
         }
@@ -1646,6 +1845,10 @@ impl Handler for Peer {
     }
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        self.record("readdir");
+        if let Some(status) = self.readdir_statuses.pop_front() {
+            return Err(status.into());
+        }
         match self.handles.get_mut(&handle) {
             Some(OpenHandle::Dir(listing)) => listing
                 .take()
@@ -1662,6 +1865,7 @@ impl Handler for Peer {
         path: String,
         _: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        self.record("mkdir");
         if self.files.contains_key(&path) {
             return Err(StatusCode::Failure.into());
         }
@@ -1670,6 +1874,7 @@ impl Handler for Peer {
     }
 
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+        self.record("remove");
         self.remove_calls.fetch_add(1, Ordering::Relaxed);
         if matches!(
             self.failure,
@@ -1690,6 +1895,7 @@ impl Handler for Peer {
     }
 
     async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, Self::Error> {
+        self.record("rename");
         self.check_rename(&from)?;
         if self.files.contains_key(&to) {
             return Err(StatusCode::Failure.into());
@@ -1704,6 +1910,7 @@ impl Handler for Peer {
         request: String,
         data: Vec<u8>,
     ) -> Result<Packet, Self::Error> {
+        self.record("extended");
         let mut data = data.as_slice();
         match request.as_str() {
             POSIX_RENAME if self.posix_rename => {
