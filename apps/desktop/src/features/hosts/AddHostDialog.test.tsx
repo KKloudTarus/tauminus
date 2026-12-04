@@ -15,14 +15,15 @@ import { fakeLayout } from "@/ipc/fake-layout.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
-import type {
-  AnswerSpec,
-  HostInput,
-  HostView,
-  HostsClient,
-  IdentityView,
-  PromptKind,
-  SettingsClient,
+import {
+  type AnswerSpec,
+  type HostInput,
+  type HostView,
+  type HostsClient,
+  type IdentityView,
+  type PromptKind,
+  SessionCommandError,
+  type SettingsClient,
 } from "@/ipc/index.ts";
 
 import { AddHostDialog } from "./AddHostDialog.tsx";
@@ -569,6 +570,37 @@ describe("Add host, Connection", () => {
     expect(savedHosts(made)).toEqual([]);
   });
 
+  it("never offers again the inherited vault key a saved host was refused with", async () => {
+    const deploy: IdentityView = { ...WORK, id: "deploy", name: "Deploy" };
+    const spare: IdentityView = { ...WORK, id: "spare", name: "Spare" };
+    const made = await setup({
+      saved: { label: "edge", address: "edge.test", tags: [], settings: { user: "vinh" } },
+      wrap: (client) => ({
+        ...client,
+        // Deploy comes from the Connections settings, and the host refuses it.
+        login: async () => ({
+          user: "vinh",
+          port: 22,
+          identity: { id: "deploy", inherited: true, name: null, user: null, locked: false },
+        }),
+        test: async () => {
+          throw new SessionCommandError({
+            code: "auth_failed",
+            message: "Permission denied (publickey)",
+          });
+        },
+      }),
+    });
+    const [host] = savedHosts(made);
+    if (!host) throw new Error("no host");
+    await open(made, { host, identities: [deploy, spare] });
+    await connectButton().click();
+    await expect.element(page.getByText("Authentication failed")).toBeVisible();
+    await expect.element(button("Spare")).toBeVisible();
+    await expect.element(button("SSH agent")).toBeVisible();
+    await expect.element(button("Deploy")).not.toBeInTheDocument();
+  });
+
   it("sends the connect timeout Advanced sets with the try", async () => {
     const made = await setup();
     await open(made);
@@ -941,5 +973,31 @@ describe("Add host, closed while it reads who signs in", () => {
     // Only the first try, which found the changed key.
     expect(made.tried).toHaveLength(1);
     expect(savedHosts(made)).toEqual([]);
+  });
+
+  it("keeps a changed key on screen until its replacement ends, so none goes on behind Connection", async () => {
+    const held = heldLogin();
+    const made = await setup({ wrap: held.wrap });
+    await open(made);
+    await quick("vinh@changed.test");
+    await connectButton().click();
+    await expect.element(button("Replace saved key and continue")).toBeVisible();
+    held.hold();
+    await button("Replace saved key and continue").click();
+    await expect.element(button("Back")).toHaveAttribute("aria-disabled", "true");
+    // A click on it, which Playwright would wait out, does nothing.
+    button("Back")
+      .element()
+      .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    // Still the changed key, its replacement under way, not Connection.
+    await expect
+      .element(button("Replace saved key and continue"))
+      .toHaveAttribute("aria-busy", "true");
+    await expect.element(connectButton()).not.toBeInTheDocument();
+    held.release();
+    // The replacement the user chose ends, then saves the host it tried.
+    await expect.poll(() => savedHosts(made).map((h) => h.label)).toEqual(["changed"]);
+    expect(made.tried).toHaveLength(2);
+    expect(made.tried[1]?.address).toBe("changed.test");
   });
 });

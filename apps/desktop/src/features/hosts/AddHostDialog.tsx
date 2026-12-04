@@ -50,6 +50,7 @@ import {
   importedCommand,
   limitsOf,
   otherIdentities,
+  triedIdentity,
   savedMessage,
   type SignsAs,
   keyFirst,
@@ -307,6 +308,9 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
       verify.answer(CANCEL);
       return;
     }
+    // Back is disabled while a replacement runs. Should one not have taken
+    // its number yet, it is no longer the latest, so it starts nothing.
+    attempt.current += 1;
     setVerify(undefined);
     setStep("connection");
   };
@@ -344,9 +348,13 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
         ? "A saved line pins other hosts too, so Tauminus leaves it to you"
         : `The saved key is in ${fileOf(view.recorded)}, which Tauminus never edits`;
     body = <ChangedKey view={view} />;
+    // Once Replace is pressed, Back waits for the try to end: leaving now
+    // would let it replace the key and save the host behind Connection.
     footer = (
       <>
-        <Button onClick={back}>Back</Button>
+        <Button disabled={busy !== undefined} reason="Replacing the saved key" onClick={back}>
+          Back
+        </Button>
         <Button variant="primary" data-autofocus onClick={close}>
           Cancel
         </Button>
@@ -668,7 +676,9 @@ function ConnectionStep({
       : []),
     { value: KEY_FILE, label: "Key file on this computer" },
   ];
-  const others = failure?.kind === "auth" ? otherIdentities(form, identities) : [];
+  // The key the refused try offered, chosen or inherited, is not offered again.
+  const others =
+    failure?.kind === "auth" ? otherIdentities(triedIdentity(draft, login), identities) : [];
   const signs = signsAs(draft, identities, login);
   const first = keyFirst(form, draft, identities, login);
   // Read-only while a try or a save runs: what it sends is what shows.

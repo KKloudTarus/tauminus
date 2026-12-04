@@ -789,12 +789,25 @@ export function failureOf(error: unknown): Failure | undefined {
   }
 }
 
-/** The vault keys to offer after a refused credential: all but the one tried. */
+/**
+ * The vault identity whose key a try of `draft` offered: the one the draft
+ * sets, else the one it inherits as `login` read it (ADR 0007). Its key is
+ * offered whenever the methods let a key sign in. Methods the draft leaves
+ * to its group or the Connections settings are not known here; the default
+ * ones offer keys.
+ */
+export function triedIdentity(draft: HostInput, login?: HostLoginView): string | undefined {
+  const methods = draft.settings?.methods;
+  if (methods && !methods.some((m) => m === "publicKey" || m === "agent")) return undefined;
+  const seen = login?.identity;
+  return draft.settings?.identity ?? (seen?.inherited ? seen.id : undefined);
+}
+
+/** The vault keys to offer after a refused credential: all but the one `tried`. */
 export function otherIdentities(
-  form: HostForm,
+  tried: string | undefined,
   identities: readonly IdentityView[],
 ): IdentityView[] {
-  const tried = form.auth === "key" || form.auth === "fido2" ? form.identity : undefined;
   return identities.filter((i) => i.hasKey && i.id !== tried);
 }
 
