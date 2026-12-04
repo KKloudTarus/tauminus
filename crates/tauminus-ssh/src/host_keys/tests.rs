@@ -429,6 +429,96 @@ async fn a_shared_line_after_the_host_s_own_still_counts_as_shared() {
 }
 
 #[tokio::test]
+async fn a_shared_line_tauminus_cannot_read_still_counts_as_shared() {
+    // The shared line's comment is not UTF-8, so the reader skips it, but
+    // `ssh-keygen -R db` reads only its host field and drops it, and web's
+    // pin with it.
+    let fixture = Fixture::new("own-then-unreadable-shared", "");
+    let system = fixture.dir.join("system_known_hosts");
+    let contents = [
+        format!(
+            "db {ED1}
+"
+        )
+        .as_bytes(),
+        format!("db,web {ED1} ").as_bytes(),
+        b"\xff\xfe old comment\n",
+    ]
+    .concat();
+    std::fs::write(&system, &contents).unwrap();
+    let result = replacing(
+        &fixture.store,
+        "db",
+        22,
+        &key(ED2),
+        ("db", 22, &fingerprint(ED2)),
+    )
+    .await;
+    match &result {
+        Err(ConnectError::HostKeyChanged {
+            recorded, detail, ..
+        }) => {
+            assert!(recorded.ends_with("system_known_hosts:1"), "{recorded}");
+            assert!(detail.shared && !detail.replaceable, "{detail:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The same line in Tauminus's own file: replacing db's line would leave
+    // it, so the key is not replaced there either.
+    let fixture = Fixture::new("own-file-unreadable-shared", "");
+    std::fs::create_dir_all(fixture.own().parent().unwrap()).unwrap();
+    std::fs::write(fixture.own(), &contents).unwrap();
+    let result = replacing(
+        &fixture.store,
+        "db",
+        22,
+        &key(ED2),
+        ("db", 22, &fingerprint(ED2)),
+    )
+    .await;
+    assert!(
+        matches!(&result, Err(ConnectError::HostKeyChanged { detail, .. })
+            if detail.shared && !detail.replaceable),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(fixture.own()).unwrap(), contents);
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_read_again_counts_as_shared() {
+    let fixture = Fixture::new("gone-before-check", "");
+    std::fs::create_dir_all(fixture.own().parent().unwrap()).unwrap();
+    std::fs::write(fixture.own(), format!("{}\n", own_line("db", 22, ED1))).unwrap();
+    let known = fixture.store.load().await.unwrap();
+    // Gone between the read and the check: what its lines pin is not known.
+    std::fs::remove_file(fixture.own()).unwrap();
+    let replace = KeyReplacement {
+        host: "db".to_owned(),
+        port: 22,
+        fingerprint: fingerprint(ED2),
+    };
+    let prompter: Arc<dyn Prompter> = ScriptedPrompter::answering(vec![]);
+    let result = fixture
+        .store
+        .check(
+            &known,
+            "db",
+            22,
+            &Presented::Key(&key(ED2)),
+            &prompter,
+            Some(&replace),
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(ConnectError::HostKeyChanged { detail, .. })
+            if detail.shared && !detail.replaceable),
+        "{result:?}"
+    );
+    assert!(!fixture.own().exists());
+}
+
+#[tokio::test]
 async fn a_line_shared_with_other_hosts_is_never_replaced() {
     let fixture = Fixture::new("shared", "");
     std::fs::create_dir_all(fixture.own().parent().unwrap()).unwrap();
