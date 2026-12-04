@@ -634,11 +634,7 @@ function TreePane({
                       {row.entry.name}
                       {row.entry.kind === "link" ? " ↗" : ""}
                     </span>
-                    {row.open &&
-                      state.folders.get(row.path)?.state === "ready" &&
-                      state.folders.get(row.path)?.entries.length === 0 && (
-                        <span>Empty folder</span>
-                      )}
+                    {row.emptyLabel && <span>{row.emptyLabel}</span>}
                     {state.folders.get(parentOf(row.path))?.offline && (
                       <span aria-label="Cached offline listing">Cached</span>
                     )}

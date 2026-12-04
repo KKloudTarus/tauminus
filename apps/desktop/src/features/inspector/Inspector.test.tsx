@@ -1293,13 +1293,14 @@ it("expands and collapses a filtered ready empty folder after real row clicks", 
   await vi.waitFor(() => expect(row("empty").getAttribute("aria-expanded")).toBe("false"));
   expect(row("empty").textContent).not.toContain("Empty folder");
 
-  // A nonempty directory with no matching children stays closed in the projection.
+  // Opening the matching folder keeps unrelated children out of the projection.
   await filter.fill("src");
   await userEvent.click(row("src"));
   await vi.waitFor(() =>
     expect(f.client.saveBranches).toHaveBeenCalledWith("p", ["src"], project.path, "test"),
   );
-  expect(row("src").getAttribute("aria-expanded")).toBe("false");
+  expect(row("src").getAttribute("aria-expanded")).toBe("true");
+  expect(row("src").textContent).toContain("No listed children match");
   expect(row("src").textContent).not.toContain("Empty folder");
   vi.mocked(f.client.saveBranches).mockClear();
   row("src").focus();
@@ -1320,6 +1321,62 @@ it("expands and collapses a filtered ready empty folder after real row clicks", 
   await vi.waitFor(() => expect(row("empty").getAttribute("aria-expanded")).toBe("false"));
   expect(row("empty").textContent).not.toContain("Empty folder");
   await view.unmount();
+});
+
+it("restores a matching folder expanded without displaying unrelated or hidden children", async () => {
+  const f = await fixture();
+  await f.files.create("p", "docs", "dir");
+  await f.files.create("p", "docs/.private", "file");
+  let saved: readonly string[] = [];
+  vi.mocked(f.client.branches).mockImplementation(async () => branches(saved));
+  vi.mocked(f.client.saveBranches).mockImplementation(async (_id, paths) => {
+    saved = [...paths];
+  });
+  const pane = (store: InspectorStore) => (
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} store={store} project={project} visible />
+    </div>
+  );
+  const view = await render(pane(f.store));
+  const filter = view.getByRole("textbox", { name: "Filter listed files" });
+  await filter.fill("docs");
+  await vi.waitFor(() => expect(row("docs")?.getAttribute("aria-expanded")).toBe("false"));
+  vi.mocked(f.client.list).mockClear();
+  vi.mocked(f.client.saveBranches).mockClear();
+  await userEvent.click(row("docs"));
+  await vi.waitFor(() => expect(saved).toEqual(["docs"]));
+  const expanded = () => {
+    expect(row("docs").getAttribute("aria-expanded")).toBe("true");
+    expect(row("docs").textContent).toContain("No listed children match");
+    expect(row("docs").textContent).not.toContain("Empty folder");
+    expect(row("docs/.private")).toBeNull();
+  };
+  expanded();
+  await userEvent.keyboard("{ArrowRight}");
+  expect(document.activeElement).toBe(row("docs"));
+  expect(f.client.saveBranches).toHaveBeenCalledTimes(1);
+  await userEvent.keyboard("{ArrowLeft}");
+  await vi.waitFor(() => expect(saved).toEqual([]));
+  expect(row("docs").getAttribute("aria-expanded")).toBe("false");
+  expect(row("docs").textContent).not.toContain("No listed children match");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(saved).toEqual(["docs"]));
+  expanded();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  await view.getByRole("menuitem", { name: "Open", exact: true }).click();
+  await vi.waitFor(() => expect(saved).toEqual([]));
+  row("docs").focus();
+  await userEvent.keyboard("{ArrowRight}");
+  await vi.waitFor(() => expect(saved).toEqual(["docs"]));
+  expanded();
+  expect(vi.mocked(f.client.list).mock.calls).toEqual([["p", "docs"]]);
+  expect(f.client.saveBranches).toHaveBeenCalledTimes(5);
+  await view.unmount();
+  const restarted = await render(pane(new InspectorStore(f.client)));
+  await vi.waitFor(() => expect(row("docs")?.getAttribute("aria-expanded")).toBe("true"));
+  await restarted.getByRole("textbox", { name: "Filter listed files" }).fill("docs");
+  expanded();
+  await restarted.unmount();
 });
 
 it.each(["denied", "offline"])(

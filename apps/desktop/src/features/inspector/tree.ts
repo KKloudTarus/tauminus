@@ -19,6 +19,7 @@ export interface Row {
   readonly entry: FsEntryView;
   readonly depth: number;
   readonly open: boolean;
+  readonly emptyLabel?: "Empty folder" | "No listed children match";
   readonly count: number;
   readonly mark?: string;
 }
@@ -353,22 +354,24 @@ export function flatten(
         : (index.folders.get(parent)?.index.visibleEntries ?? []);
     for (const entry of entries) {
       const path = join(parent, entry.rawName);
-      const ready = traversable(folders.get(path));
+      const folder = folders.get(path);
+      const matchingChildren = matchedChildren?.has(path);
       const expanded =
         entry.kind === "dir" &&
-        ready &&
-        (q
-          ? !!matchedChildren?.has(path) ||
-            (open.has(path) &&
-              folders.get(path)?.state === "ready" &&
-              folders.get(path)?.entries.length === 0)
-          : open.has(path));
+        traversable(folder) &&
+        (q ? matchingChildren || (open.has(path) && folder?.state === "ready") : open.has(path));
+      let emptyLabel: Row["emptyLabel"];
+      if (expanded && folder?.state === "ready") {
+        if (folder.entries.length === 0) emptyLabel = "Empty folder";
+        else if (q && !matchingChildren) emptyLabel = "No listed children match";
+      }
       const mark = index.marks.get(path);
       rows.push({
         path,
         entry,
         depth,
         open: expanded,
+        ...(emptyLabel ? { emptyLabel } : {}),
         count: index.counts.get(path) ?? 0,
         ...(mark ? { mark } : {}),
       });
