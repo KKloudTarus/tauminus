@@ -144,7 +144,8 @@ const hostSpec = (hostId: string, label: string): SessionSpec => ({
   },
 });
 
-const clipboardSequence = (text: string) => new TextEncoder().encode(`\u001b]52;c;${btoa(text)}\u0007`);
+const clipboardSequence = (text: string) =>
+  new TextEncoder().encode(`\u001b]52;c;${btoa(text)}\u0007`);
 
 const writeOut = (controller: TerminalController, text: string) =>
   new Promise<void>((resolve) => {
