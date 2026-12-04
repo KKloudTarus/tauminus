@@ -107,6 +107,130 @@ afterEach(() => {
 });
 
 describe("TerminalController with TerminalView", () => {
+  it("keeps a host suggestion out of the terminal and accepts only its next word", async () => {
+    let unlocked = true;
+    let changed: (() => void) | undefined;
+    const { sessions, controller } = setup({
+      suggestions: {
+        current: () => (unlocked ? "host" : undefined),
+        read: async () => ({ history: ["git status --short"], snippets: [] }),
+        subscribe: (fn) => {
+          changed = fn;
+          return () => {};
+        },
+      },
+    });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    sessions.events.onOutput(new TextEncoder().encode("\x1b]133;A\x07$ \x1b]133;B\x07git"));
+    await vi.waitFor(() =>
+      expect(document.querySelector(".terminal-history-suggestion")?.textContent).toBe(
+        " status --short",
+      ),
+    );
+    const buffer = controller.terminal.buffer.active;
+    expect(buffer.getLine(buffer.cursorY)?.translateToString(true)).toBe("$ git");
+    expect(controller.screenSnapshot()).not.toContain("status --short");
+    controller.focus();
+    await userEvent.keyboard("{Control>}{ArrowRight}{/Control}");
+    await vi.waitFor(() =>
+      expect(sessions.session.write.mock.calls.map(([text]) => text)).toContain(" status"),
+    );
+    sessions.events.onOutput(new TextEncoder().encode(" status"));
+    await vi.waitFor(() =>
+      expect(document.querySelector(".terminal-history-suggestion")?.textContent).toBe(" --short"),
+    );
+    unlocked = false;
+    changed?.();
+    await vi.waitFor(() =>
+      expect(document.querySelector(".terminal-history-suggestion")).toBeNull(),
+    );
+    expect(sessions.session.write.mock.calls.map(([text]) => text)).not.toContain("\r");
+  });
+  it.each([
+    ["{ArrowRight}", " status"],
+    ["{End}", " status"],
+    ["{Tab}", "\t"],
+    ["{ArrowUp}", "\x1b[A"],
+    ["{ArrowDown}", "\x1b[B"],
+    ["{Control>}r{/Control}", "\x12"],
+  ])("handles %s at a ghost without taking the shell's other keys", async (keys, expected) => {
+    const { sessions, controller } = setup({
+      suggestions: {
+        current: () => "a",
+        read: async () => ({ history: ["git status"], snippets: [] }),
+        subscribe: () => () => {},
+      },
+    });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    sessions.events.onOutput(new TextEncoder().encode("\x1b]133;A\x07$ \x1b]133;B\x07git"));
+    await vi.waitFor(() =>
+      expect(document.querySelector(".terminal-history-suggestion")?.textContent).toBe(" status"),
+    );
+    controller.focus();
+    await userEvent.keyboard(keys);
+    await vi.waitFor(() =>
+      expect(sessions.session.write.mock.calls.map(([text]) => text)).toContain(expected),
+    );
+  });
+  it("drops the ghost when the cursor moves before a literal space or the alternate screen opens", async () => {
+    const { sessions, controller } = setup({
+      suggestions: {
+        current: () => "a",
+        read: async () => ({ history: ["git status"], snippets: [] }),
+        subscribe: () => () => {},
+      },
+    });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const echo = (text: string) => sessions.events.onOutput(new TextEncoder().encode(text));
+    const suffix = () =>
+      controller.terminal.element?.querySelector(".terminal-history-suggestion")?.textContent;
+    echo("\x1b]133;A\x07$ \x1b]133;B\x07git ");
+    await vi.waitFor(() => expect(suffix()).toBe("status"));
+    echo("\x1b[D");
+    await vi.waitFor(() => expect(suffix()).toBeUndefined());
+    echo("\x1b[C");
+    await vi.waitFor(() => expect(suffix()).toBe("status"));
+    echo("\x1b[?1049h");
+    await vi.waitFor(() => expect(suffix()).toBeUndefined());
+  });
+
+  it("ignores delayed history after a new prompt even when the same prefix is echoed", async () => {
+    let finish!: (data: { history: string[]; snippets: string[] }) => void;
+    const read = vi
+      .fn<() => Promise<{ history: string[]; snippets: string[] }>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockResolvedValue({ history: [], snippets: [] });
+    const { sessions, controller } = setup({
+      suggestions: { current: () => "a", read, subscribe: () => () => {} },
+    });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const echo = (s: string) => sessions.events.onOutput(new TextEncoder().encode(s));
+    const prompt = "\x1b]133;A\x07$ \x1b]133;B\x07git";
+    echo(prompt);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    echo("\r\n" + prompt);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    finish({ history: ["git secret"], snippets: [] });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(document.querySelector(".terminal-history-suggestion")).toBeNull();
+    controller.focus();
+    await userEvent.keyboard("{End}");
+    expect(sessions.session.write.mock.calls.map(([text]) => text)).not.toContain(" secret");
+  });
+
   it("opens one session sized to the terminal grid on first attach", async () => {
     const { sessions, controller } = setup();
     expect(sessions.opened).toHaveLength(0);
