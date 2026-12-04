@@ -238,7 +238,8 @@ pub struct AuthOptions {
     /// Explicit key files. Empty means the default `~/.ssh/id_*` names.
     pub identity_files: Vec<PathBuf>,
     /// Offer only the key files, never other keys the agent holds, like
-    /// OpenSSH `IdentitiesOnly`. With none listed, the default names.
+    /// OpenSSH `IdentitiesOnly`. With none listed, the default names, unless
+    /// a vault identity holds a key: then that key alone.
     pub identities_only: bool,
     /// The agent to sign with and to forward, like OpenSSH `IdentityAgent`;
     /// `None` is the app's default (`SSH_AUTH_SOCK`, or the Windows agents).

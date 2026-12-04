@@ -1180,6 +1180,84 @@ async fn identities_only_with_no_files_uses_the_default_key_names() {
     assert_eq!(code, Some(0));
 }
 
+/// The login Add host saves for a vault key: the key and keyboard-interactive
+/// for a second factor, under `IdentitiesOnly`, with no file listed.
+fn vault_key_only() -> AuthOptions {
+    AuthOptions {
+        methods: vec![AuthMethod::PublicKey, AuthMethod::KeyboardInteractive],
+        identity_files: vec![],
+        identities_only: true,
+        identity_agent: None,
+    }
+}
+
+#[tokio::test]
+async fn a_vault_key_signs_in_with_the_login_add_host_saves() {
+    let Some(sshd_bin) = sshd_binary() else {
+        return;
+    };
+    let client = Client::new("");
+    let key = client.user_key("vault", "");
+    let pem = std::fs::read_to_string(&key).unwrap();
+    std::fs::remove_file(&key).unwrap();
+    let sshd = Sshd::start(
+        &sshd_bin,
+        &[&client.scratch.path("vault.pub")],
+        None,
+        SshdOptions::default(),
+    );
+    let target = target(sshd.endpoint(), vec![], Route::Direct, vault_key_only());
+    let mut stream = client
+        .connector
+        .connect_with(
+            &target,
+            SIZE(),
+            prompter(&ScriptedPrompter::trust()),
+            identity_credentials(pem),
+        )
+        .await
+        .unwrap();
+    let (_, code) = run_shell(&mut stream, "exit 0\n").await;
+    assert_eq!(code, Some(0));
+}
+
+#[tokio::test]
+async fn a_vault_key_under_identities_only_never_falls_back_to_a_default_key() {
+    let Some(sshd_bin) = sshd_binary() else {
+        return;
+    };
+    let client = Client::new("");
+    // The server takes the default key in ~/.ssh, never the vault's.
+    let dot_ssh = client.scratch.path(".ssh");
+    std::fs::create_dir_all(&dot_ssh).unwrap();
+    keygen(
+        &dot_ssh,
+        &["-q", "-t", "ed25519", "-N", "", "-f", "id_ed25519"],
+    );
+    let pem = std::fs::read_to_string(client.user_key("vault", "")).unwrap();
+    let sshd = Sshd::start(
+        &sshd_bin,
+        &[&dot_ssh.join("id_ed25519.pub")],
+        None,
+        SshdOptions::default(),
+    );
+    let target = target(sshd.endpoint(), vec![], Route::Direct, vault_key_only());
+    let result = client
+        .connector
+        .connect_with(
+            &target,
+            SIZE(),
+            prompter(&ScriptedPrompter::trust()),
+            identity_credentials(pem),
+        )
+        .await
+        .map(|_| ());
+    assert!(
+        matches!(result, Err(ConnectError::AuthFailed { .. })),
+        "{result:?}"
+    );
+}
+
 /// Starts ssh-agent on a socket in `dir`, holding the key at `key`, which is
 /// then removed so only the agent has it.
 async fn start_agent(

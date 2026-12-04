@@ -733,6 +733,12 @@ impl Authenticator<'_> {
                 .map(|path| expand_home(path, self.home))
                 .collect();
         }
+        // With IdentitiesOnly, a vault identity's key is the identity
+        // configured: as with an IdentityFile, no default file stands in
+        // for it, and no agent key but one a listed file names.
+        if self.options.identities_only && self.credentials.holds(SecretSlot::PrivateKey) {
+            return Vec::new();
+        }
         // With no files listed, the default ones, as OpenSSH does whether or
         // not IdentitiesOnly is set.
         let Some(home) = self.home else {
