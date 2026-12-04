@@ -2818,6 +2818,8 @@ async fn a_failed_lease_carries_the_binding_of_the_one_login_it_resolved() {
 }
 
 /// Runs `command` as a login shell would, with a fixed environment, and returns its stdout.
+/// Unix only: it needs a POSIX shell at a known place.
+#[cfg(unix)]
 async fn shell_output(shell: &str, command: &str) -> Vec<u8> {
     match tokio::process::Command::new(shell)
         .args(["-c", command])
@@ -2831,13 +2833,55 @@ async fn shell_output(shell: &str, command: &str) -> Vec<u8> {
     }
 }
 
+/// Unix only: the wire word decodes back to exactly the script by the host's own `printf`, and
+/// the command that was sent gives the same output under `sh` (and `bash` and `tcsh` where they
+/// are installed and keep the fixed PATH) as the script run directly.
+#[cfg(unix)]
+async fn assert_runs_like_the_script(group: &str, argv: &[String], sent: &str) {
+    use crate::preflight::wire_argv;
+    let wrapper = &wire_argv(argv)[2];
+    let decode = wrapper
+        .strip_prefix("eval \"$(")
+        .unwrap()
+        .strip_suffix(")\"")
+        .unwrap();
+    assert_eq!(
+        shell_output("sh", decode).await,
+        argv[2].as_bytes(),
+        "{group}: the script does not round trip"
+    );
+    let mut direct = vec![argv[2].clone()];
+    direct.extend(argv[3..].iter().cloned());
+    let expected = tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .args(&direct)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .await
+        .unwrap()
+        .stdout;
+    for shell in ["sh", "bash", "tcsh"] {
+        // A shell that a machine wraps to extend its PATH would find the host's own tools.
+        if shell_output(shell, "echo \"$PATH\"").await != b"/usr/bin:/bin\n" {
+            continue;
+        }
+        assert_eq!(
+            shell_output(shell, sent).await,
+            expected,
+            "{group} under {shell}: the output differs from the script run directly"
+        );
+    }
+}
+
 /// Every probe group, both families, through every layer between the script generator and the
-/// wire: the lease, the command layer and the exec port. A POSIX group must reach the channel as
-/// one plain command that decodes to exactly its script and runs to the same output as the
-/// script run directly. A Windows group is refused by the lease before anything is sent.
+/// wire: the lease, the command layer and the exec port. A POSIX group must reach the channel
+/// as one plain command without a control character (and, on Unix, decode to exactly its
+/// script and run to the same output as the script run directly). A Windows group is refused
+/// by the lease before anything is sent. The channel and refusal checks run on every platform.
 #[tokio::test]
 async fn every_probe_group_of_both_families_passes_every_layer_to_the_wire() {
-    use crate::preflight::{probe_argv, probe_groups, wire_argv};
+    use crate::preflight::{probe_argv, probe_groups};
     let r = rig();
     // Any reply: the fake only has to see the command.
     r.conn.reply_with("printf", Reply::Out("", 0));
@@ -2857,42 +2901,8 @@ async fn every_probe_group_of_both_families_passes_every_layer_to_the_wire() {
             !sent.chars().any(char::is_control),
             "{group}: a control character was sent"
         );
-        // The wire word decodes back to exactly the script, by the host's own printf.
-        let wrapper = &wire_argv(&argv)[2];
-        let decode = wrapper
-            .strip_prefix("eval \"$(")
-            .unwrap()
-            .strip_suffix(")\"")
-            .unwrap();
-        assert_eq!(
-            shell_output("sh", decode).await,
-            argv[2].as_bytes(),
-            "{group}: the script does not round trip"
-        );
-        // Run as a login shell runs it, the output equals the script run directly.
-        let mut direct = vec![argv[2].clone()];
-        direct.extend(argv[3..].iter().cloned());
-        let expected = tokio::process::Command::new("/bin/sh")
-            .arg("-c")
-            .args(&direct)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .output()
-            .await
-            .unwrap()
-            .stdout;
-        for shell in ["sh", "bash", "tcsh"] {
-            // Only a shell that is installed and keeps the fixed PATH takes part: one that a
-            // machine wraps to extend its PATH would find the host's own tools.
-            if shell_output(shell, "echo \"$PATH\"").await != b"/usr/bin:/bin\n" {
-                continue;
-            }
-            assert_eq!(
-                shell_output(shell, &sent).await,
-                expected,
-                "{group} under {shell}: the output differs from the script run directly"
-            );
-        }
+        #[cfg(unix)]
+        assert_runs_like_the_script(group, &argv, &sent).await;
     }
     // A host-derived argument with a control character is still refused.
     let hostile = probe_argv(OsFamily::Posix, "shells", Some("/bin/a\nb"));

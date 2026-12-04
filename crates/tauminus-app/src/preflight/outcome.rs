@@ -136,16 +136,123 @@ fn token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '/' | '_')
 }
 
+/// The digits at the start of `text`, as a count.
+fn digit_run(text: &str) -> usize {
+    text.bytes().take_while(u8::is_ascii_digit).count()
+}
+
+/// `1.2` to `1.2.3.4`: two to four numbers separated by dots, and nothing else.
+fn dotted(text: &str) -> Option<&str> {
+    let (mut end, mut parts) = (0, 0);
+    loop {
+        let run = digit_run(&text[end..]);
+        if run == 0 {
+            break;
+        }
+        end += run;
+        parts += 1;
+        if text[end..].starts_with('.') && digit_run(&text[end + 1..]) > 0 {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    ((2..=4).contains(&parts)).then(|| &text[end..])
+}
+
+/// A version in the form tools print: a dotted number, an optional lowercase letter (tmux
+/// `3.3a`) and up to three short build parts (`4.0.2-1-g1a2b3c`). A token that merely starts
+/// with a digit is not one.
+fn strict_version(token: &str) -> bool {
+    if token.len() > 64 {
+        return false;
+    }
+    let Some(mut rest) = dotted(token) else {
+        return false;
+    };
+    if rest.starts_with(|c: char| c.is_ascii_lowercase()) {
+        rest = &rest[1..];
+    }
+    let mut builds = 0;
+    while let Some(after) = rest.strip_prefix('-') {
+        let n = after
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || *b == b'.')
+            .count();
+        if !(1..=16).contains(&n) || builds == 3 {
+            return false;
+        }
+        rest = &after[n..];
+        builds += 1;
+    }
+    rest.is_empty()
+}
+
+/// A Korn shell version: three plain numbers (`1.0.8`), or the ksh93 release form of two digits,
+/// a lowercase letter, an optional `+` and `m`, and an optional `/` with three plain numbers
+/// (`93u`, `93u+`, `93u+m/1.0.8`).
+fn ksh_version(token: &str) -> bool {
+    let plain3 = |text: &str| {
+        let parts: Vec<_> = text.split('.').collect();
+        parts.len() == 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if plain3(token) {
+        return true;
+    }
+    let bytes = token.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+        || !bytes[2].is_ascii_lowercase()
+    {
+        return false;
+    }
+    let mut rest = &token[3..];
+    rest = rest.strip_prefix('+').unwrap_or(rest);
+    rest = rest.strip_prefix('m').unwrap_or(rest);
+    rest.is_empty() || rest.strip_prefix('/').is_some_and(plain3)
+}
+
+/// `2020-06-26` or `2020/10/31`.
+fn long_date(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 10
+        && matches!(b[4], b'-' | b'/')
+        && b[4] == b[7]
+        && [0, 1, 2, 3, 5, 6, 8, 9]
+            .iter()
+            .all(|i| b[*i].is_ascii_digit())
+}
+
+/// `06/26/20` and the pdksh form `99/07/13.2`.
+fn short_date(text: &str, build: bool) -> bool {
+    let (date, tail) = text
+        .split_once('.')
+        .map_or((text, None), |(d, t)| (d, Some(t)));
+    let b = date.as_bytes();
+    let numbers = b.len() == 8
+        && b[2] == b'/'
+        && b[5] == b'/'
+        && [0, 1, 3, 4, 6, 7].iter().all(|i| b[*i].is_ascii_digit());
+    numbers && tail.is_none_or(|t| build && !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Matches a whole line against a banner pattern and returns what its `{v}` captured. Text
 /// outside the capture must match exactly, so a line that only starts like a banner does not.
 ///
 /// | piece | matches |
 /// |---|---|
-/// | `{v}` | the version, captured: a token of the shape above |
+/// | `{v}` | the version, captured: a dotted number as tools print it (`strict_version`) |
+/// | `{kv}` | the version of a Korn shell, captured: `93u+m/1.0.8` or `1.0.8` (`ksh_version`) |
 /// | `{rv}` | the captured version of mksh: `R` and digits |
+/// | `{kw}` | the ksh93 flavour word: `A`, `AJM`, `JM` or `M` |
 /// | `{w}` | one word of 1 to 16 letters, digits, dot, underscore or hyphen |
-/// | `{date}` | a date of ten characters: digits with `-` or `/` |
-/// | `{date2}` | digits, `/` and `.`, as in `99/07/13.2` |
+/// | `{date}` | a date such as `2023-03-14` or `2020/10/31` |
+/// | `{kdate}` | a ksh93 date: `2020-06-26` or `06/26/20` |
+/// | `{date2}` | a pdksh date such as `99/07/13.2` |
 /// | `{paren}` | a parenthesized group of short printable text, as in `(x86_64-pc-linux-gnu)` |
 /// | `{tail}` | the rest of the line, printable ASCII, 160 characters at most |
 /// | `{sp}` | one or more spaces |
@@ -164,10 +271,20 @@ fn match_banner<'a>(pattern: &str, line: &'a str) -> Option<&'a str> {
         pat = after;
         let run = |ok: fn(char) -> bool| rest.find(|c| !ok(c)).unwrap_or(rest.len());
         match name {
-            "v" => {
+            "v" | "kv" => {
                 let n = run(token_char);
-                token_shape(&rest[..n]).then_some(())?;
+                let ok = if name == "v" {
+                    strict_version(&rest[..n])
+                } else {
+                    ksh_version(&rest[..n])
+                };
+                ok.then_some(())?;
                 capture = Some(&rest[..n]);
+                rest = &rest[n..];
+            }
+            "kw" => {
+                let n = run(|c| c.is_ascii_uppercase());
+                matches!(&rest[..n], "A" | "AJM" | "JM" | "M").then_some(())?;
                 rest = &rest[n..];
             }
             "rv" => {
@@ -182,14 +299,15 @@ fn match_banner<'a>(pattern: &str, line: &'a str) -> Option<&'a str> {
                 (1..=16).contains(&n).then_some(())?;
                 rest = &rest[n..];
             }
-            "date" => {
-                let n = run(|c| c.is_ascii_digit() || matches!(c, '-' | '/'));
-                (n == 10).then_some(())?;
-                rest = &rest[n..];
-            }
-            "date2" => {
-                let n = run(|c| c.is_ascii_digit() || matches!(c, '/' | '.'));
-                (1..=12).contains(&n).then_some(())?;
+            "date" | "kdate" | "date2" => {
+                let n = run(|c| c.is_ascii_digit() || matches!(c, '-' | '/' | '.'));
+                let text = &rest[..n];
+                let ok = match name {
+                    "date" => long_date(text),
+                    "kdate" => long_date(text) || short_date(text, false),
+                    _ => short_date(text, true),
+                };
+                ok.then_some(())?;
                 rest = &rest[n..];
             }
             "paren" => {
@@ -228,7 +346,7 @@ fn match_banner<'a>(pattern: &str, line: &'a str) -> Option<&'a str> {
 /// | zsh | `zsh {v} {paren}` | `zsh 5.9 (x86_64-ubuntu-linux-gnu)` |
 /// | fish | `fish, version {v}` | `fish, version 3.7.1` |
 /// | tcsh, csh | `tcsh {v} ({w}) {date} {paren} options {tail}` | `tcsh 6.24.10 (Astron) 2023-03-14 (x86_64-unknown-linux) options wide,nls,dl` |
-/// | ksh93 | `version{sp}sh (AT&T Research) {v}`, `Version {w} {v} {date}`, `Version {w} {v}` | `  version         sh (AT&T Research) 93u+m/1.0.8`, `Version AJM 93u+m/1.0.8 2020-06-26` |
+/// | ksh93 | `version{sp}sh (AT&T Research) {kv}` (optionally ` {kdate}`), `Version {kw} {kv} {kdate}` | `  version         sh (AT&T Research) 93u+m/1.0.8`, `Version AJM 93u+m/1.0.8 2020-06-26` |
 /// | mksh | `@(#)MIRBSD KSH {rv} {date}`, `@(#)LEGACY KSH {rv} {date}` | `@(#)MIRBSD KSH R59 2020/10/31` |
 /// | pdksh | `@(#)PD KSH v{v} {date2}` | `@(#)PD KSH v5.2.14 99/07/13.2` |
 /// | oksh | `oksh {v}` | `oksh 7.5` |
@@ -239,7 +357,7 @@ fn match_banner<'a>(pattern: &str, line: &'a str) -> Option<&'a str> {
 /// | claude | `{v} (Claude Code)` | `1.0.30 (Claude Code)` |
 /// | codex | `codex-cli {v}` | `codex-cli 0.20.0` |
 /// | tmux | `tmux {v}` | `tmux 3.4` |
-/// | opencode, gemini, herdr-core | `{v}` alone on a one-line output; herdr-core also `herdr-core {v}` | `0.15.3` |
+/// | gemini, opencode, herdr-core | `gemini {v}`, `opencode {v}`, `herdr-core {v}`, or `{v}` alone on a one-line output | `gemini 0.1.5`, `0.15.3` |
 /// | nu, elvish, powershell | `{v}` alone on a one-line output | `0.99.1` |
 fn banner_patterns(tool: &str) -> &'static [&'static str] {
     const BASH: &str = "GNU bash, version {v}({w})-{w} {paren}";
@@ -263,14 +381,16 @@ fn banner_patterns(tool: &str) -> &'static [&'static str] {
         "codex" => &["codex-cli {v}"],
         "tmux" => &["tmux {v}"],
         "herdr-core" => &["herdr-core {v}"],
+        "gemini" => &["gemini {v}"],
+        "opencode" => &["opencode {v}"],
         _ => &[],
     }
 }
 
 const KSH93: [&str; 3] = [
-    "version{sp}sh (AT&T Research) {v}",
-    "Version {w} {v} {date}",
-    "Version {w} {v}",
+    "version{sp}sh (AT&T Research) {kv}",
+    "version{sp}sh (AT&T Research) {kv} {kdate}",
+    "Version {kw} {kv} {kdate}",
 ];
 const MKSH: [&str; 2] = ["@(#)MIRBSD KSH {rv} {date}", "@(#)LEGACY KSH {rv} {date}"];
 
@@ -298,8 +418,9 @@ fn banner_version<'a>(tool: &str, line: &'a str, alone: bool) -> Option<&'a str>
 }
 
 /// The version of a tool from its output (lines joined by U+001E or newlines): the version of
-/// the first line that is the tool's banner. A line that is not a banner is discarded, so
-/// text a program prints around its banner never reaches the inventory. No banner, no version.
+/// the one line that is the tool's banner. A line that is not a banner is discarded, so text a
+/// program prints around its banner never reaches the inventory. No banner line, or two banner
+/// lines with different versions, means the version is unknown.
 pub(super) fn version(tool: &str, output: &str) -> Option<String> {
     let lines: Vec<_> = output
         .split(['\u{1e}', '\n'])
@@ -307,10 +428,16 @@ pub(super) fn version(tool: &str, output: &str) -> Option<String> {
         .filter(|line| !line.is_empty())
         .collect();
     let alone = lines.len() == 1;
-    lines
+    let mut found: Vec<&str> = lines
         .into_iter()
-        .find_map(|line| banner_version(tool, line, alone))
-        .map(str::to_owned)
+        .filter_map(|line| banner_version(tool, line, alone))
+        .collect();
+    found.dedup();
+    // Two banner lines that disagree are an anomaly, not a banner: the version is unknown.
+    match found.as_slice() {
+        [only] => Some((*only).to_owned()),
+        _ => None,
+    }
 }
 
 /// A kernel release printed by a fixed script: the whole value must have the token shape.

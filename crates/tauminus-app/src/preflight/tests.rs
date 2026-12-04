@@ -2803,3 +2803,162 @@ async fn live_shell_probe_reports_korn_shell_versions_from_real_banners() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Korn-shell banners are read only in their known forms and with the Korn version shape, so a
+/// diagnostic that starts with `Version` can never become the version.
+#[test]
+fn korn_shell_banners_need_their_known_form_and_version_shape() {
+    let real = "Version AJM 93u+m/1.0.8 2020-06-26";
+    let secret = "1ghp_abcdefSECRETtoken";
+    // A diagnostic before the genuine banner is discarded, and the banner gives exactly its version.
+    let before = format!("Version warning token={secret}\u{1e}{real}");
+    assert_eq!(
+        parse_version("ksh", &before).as_deref(),
+        Some("93u+m/1.0.8")
+    );
+    // The shapes of the version and the date are enforced, in every position.
+    for line in [
+        format!("Version AJM {secret} 2020-06-26"),
+        format!("Version AJM 93u+m/1.0.8 {secret}"),
+        format!("Version AJM 93u+m/1.0.8 2020-06-26 {secret}"),
+        format!("Version {secret} 93u+m/1.0.8 2020-06-26"),
+        format!("Version warning: {secret} 2020-06-26"),
+        format!("version: {secret}"),
+        "Version AJM 93 2020-06-26".to_owned(),
+        "Version AJM 1.0 2020-06-26".to_owned(),
+        "Version AJM 93u+m/1.0 2020-06-26".to_owned(),
+        "Version AJM 93u+m/1.0.8 20-06-26".to_owned(),
+    ] {
+        assert_eq!(parse_version("ksh", &line), None, "{line}");
+    }
+    // The known forms read.
+    for (line, expected) in [
+        ("Version A 93u+ 2012-08-01", "93u+"),
+        ("Version JM 93t 08/01/12", "93t"),
+        ("Version M 1.0.8 2020-06-26", "1.0.8"),
+        (
+            "  version         sh (AT&T Research) 93u+m/1.0.8",
+            "93u+m/1.0.8",
+        ),
+        (
+            "  version         sh (AT&T Research) 93u+m/1.0.8 2020-06-26",
+            "93u+m/1.0.8",
+        ),
+    ] {
+        assert_eq!(
+            parse_version("ksh", line).as_deref(),
+            Some(expected),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        parse_version("mksh", &format!("@(#)MIRBSD KSH R59 {secret}")),
+        None
+    );
+    assert_eq!(
+        parse_version("pdksh", &format!("@(#)PD KSH v5.2.14 {secret}")),
+        None
+    );
+    // Two banner lines that disagree are unknown, never the first or the last.
+    let two = "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)\u{1e}GNU bash, version 4.4.1(1)-release (x86_64-pc-linux-gnu)";
+    assert_eq!(parse_version("bash", two), None);
+    let same = "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)\u{1e}GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)";
+    assert_eq!(parse_version("bash", same).as_deref(), Some("5.2.21"));
+}
+
+/// The agent CLIs in the forms they print, prefixed and bare.
+#[test]
+fn agent_cli_versions_read_in_the_forms_the_tools_print() {
+    for (tool, output, expected) in [
+        ("gemini", "gemini 9.9", Some("9.9")),
+        ("gemini", "9.9", Some("9.9")),
+        ("gemini", "gemini 0.1.5", Some("0.1.5")),
+        ("gemini", "gemini 1ghp_abcSECRET", None),
+        ("gemini", "gemini 9.9 token=abc", None),
+        ("gemini", "warning 1ghp_abc\u{1e}9.9", None),
+        ("claude", "1.0.30 (Claude Code)", Some("1.0.30")),
+        ("claude", "1ghp_abc (Claude Code)", None),
+        ("codex", "codex-cli 0.20.0", Some("0.20.0")),
+        ("codex", "codex-cli 1ghp_abc", None),
+        ("opencode", "opencode 0.15.3", Some("0.15.3")),
+        ("opencode", "0.15.3", Some("0.15.3")),
+        ("opencode", "opencode 1ghp_abc", None),
+    ] {
+        assert_eq!(
+            parse_version(tool, output).as_deref(),
+            expected,
+            "{tool}: {output}"
+        );
+    }
+}
+
+/// Property-style: for every tool, hostile lines of several credential shapes are placed
+/// before, after and instead of its real banner. A credential never reaches the version, and the
+/// genuine version is always found when the banner is present.
+#[test]
+fn no_hostile_line_ever_reaches_a_parsed_version() {
+    let credentials = [
+        "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        "sk-abcdefghijklmnopqrstuvwxyz0123456789",
+        "AKIAIOSFODNN7EXAMPLE",
+        "1abcdefghijklmnop",
+        "3f2a9c7e1b4d8f60a5c3e9d2b7f41086",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV",
+    ];
+    let mut fixtures: Vec<(&str, &str, &str)> = hostile_banner_cases("x")
+        .into_iter()
+        .map(|(tool, _, banner, expected)| (tool, banner, expected))
+        .collect();
+    fixtures.extend([
+        ("gemini", "gemini 0.1.5", "0.1.5"),
+        ("opencode", "opencode 0.15.3", "0.15.3"),
+        ("ksh", "Version AJM 93u+m/1.0.8 2020-06-26", "93u+m/1.0.8"),
+        (
+            "tcsh",
+            "tcsh 6.24.10 (Astron) 2023-03-14 (x86_64-unknown-linux) options wide,nls",
+            "6.24.10",
+        ),
+    ]);
+    for (tool, banner, expected) in fixtures {
+        // The prefix is the banner's own text up to its version: what a hostile line imitates.
+        let prefix = &banner[..banner.find(expected).unwrap()];
+        for credential in credentials {
+            let hostile = [
+                format!("{prefix}{credential}"),
+                format!(
+                    "{prefix}{credential} {}",
+                    &banner[prefix.len() + expected.len()..]
+                ),
+                format!("{prefix}warning {credential}"),
+                format!("{prefix}{credential} token={credential}"),
+                banner.replacen(expected, credential, 1),
+                credential.to_owned(),
+            ];
+            for line in &hostile {
+                for output in [
+                    format!("{line}\u{1e}{banner}"),
+                    format!("{banner}\u{1e}{line}"),
+                    format!("{line}\u{1e}{line}\u{1e}{banner}"),
+                ] {
+                    let got = parse_version(tool, &output);
+                    assert!(
+                        got.as_deref() == Some(expected) || got.is_none(),
+                        "{tool}: {output:?} read as {got:?}"
+                    );
+                    assert!(
+                        !got.unwrap_or_default().contains(credential),
+                        "{tool}: {output:?}"
+                    );
+                }
+                // Instead of the banner, nothing is read.
+                assert_eq!(parse_version(tool, line), None, "{tool}: {line:?}");
+            }
+            // The genuine banner alone, and before a hostile line that cannot match, is found.
+            assert_eq!(
+                parse_version(tool, banner).as_deref(),
+                Some(expected),
+                "{tool}"
+            );
+        }
+    }
+}

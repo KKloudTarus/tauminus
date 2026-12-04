@@ -21,6 +21,99 @@ pub(crate) struct PreflightState(
     pub(crate) Option<(Arc<Preflight>, Arc<dyn HostFolders>)>,
     pub(crate) Option<Arc<tauminus_app::SshHosts>>,
 );
+/// The outstanding filesystem checks at one time, across all requests.
+const MAX_OUTSTANDING_CHECKS: usize = 4;
+
+/// Filesystem checks of cached shells, bounded across requests. A check on a mount that stopped
+/// answering holds its blocking thread until the mount answers; a request that gave up does not
+/// free it. So a path with a check still outstanding is never submitted again (single flight),
+/// and no more than a few checks are outstanding in total. A path that is not checked in a
+/// request, because its earlier check is still outstanding or the pool is full, has an unknown
+/// state and is not offered in that request; it is checked again once a slot is free.
+pub(crate) struct ShellChecks {
+    in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+/// One outstanding check: its permit, and its path in the in-flight set until it ends.
+struct Outstanding {
+    checks: Arc<ShellChecks>,
+    path: String,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for Outstanding {
+    fn drop(&mut self) {
+        self.checks
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.path);
+    }
+}
+
+impl ShellChecks {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            in_flight: std::sync::Mutex::default(),
+            permits: Arc::new(tokio::sync::Semaphore::new(cap)),
+        }
+    }
+
+    /// The checks that have not ended.
+    #[cfg(test)]
+    pub(crate) fn outstanding(&self) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    fn start(self: &Arc<Self>, path: &str) -> Option<Outstanding> {
+        let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        in_flight.insert(path.to_owned()).then(|| Outstanding {
+            checks: Arc::clone(self),
+            path: path.to_owned(),
+            _permit: permit,
+        })
+    }
+
+    /// Whether each path is runnable: `false` for a path that is not, did not answer by
+    /// `deadline`, or was not submitted. Each submitted check ends and frees its slot by itself.
+    async fn run(
+        self: &Arc<Self>,
+        paths: Vec<String>,
+        check: &Arc<dyn Fn(&str) -> bool + Send + Sync>,
+        deadline: tokio::time::Instant,
+    ) -> Vec<bool> {
+        let mut pending = tokio::task::JoinSet::new();
+        for (index, path) in paths.iter().enumerate() {
+            let Some(slot) = self.start(path) else {
+                continue;
+            };
+            let check = Arc::clone(check);
+            pending.spawn_blocking(move || {
+                let answer = check(&slot.path);
+                drop(slot);
+                (index, answer)
+            });
+        }
+        let mut runnable = vec![false; paths.len()];
+        while let Ok(Some(done)) = tokio::time::timeout_at(deadline, pending.join_next()).await {
+            if let Ok((index, true)) = done {
+                runnable[index] = true;
+            }
+        }
+        // What did not answer in time is not offered; its thread ends when its check does.
+        pending.detach_all();
+        runnable
+    }
+}
+
 /// The whole list of cached shells is checked within this budget at launch.
 const LAUNCH_CHECK_BUDGET: Duration = Duration::from_millis(500);
 
@@ -87,16 +180,18 @@ impl PreflightState {
     /// The inventory of This computer for a launch, or `None` when it is unavailable
     /// or unreadable (corrupt, or written by a newer version).
     pub(crate) async fn local_for_launch(&self) -> Option<HostInventory> {
-        self.local_for_launch_with(Arc::new(runnable_here), LAUNCH_CHECK_BUDGET)
+        static CHECKS: std::sync::LazyLock<Arc<ShellChecks>> =
+            std::sync::LazyLock::new(|| Arc::new(ShellChecks::new(MAX_OUTSTANDING_CHECKS)));
+        self.local_for_launch_with(&CHECKS, Arc::new(runnable_here), LAUNCH_CHECK_BUDGET)
             .await
     }
 
-    /// As [`Self::local_for_launch`], with the filesystem check and the time budget given.
-    /// A cached shell is offered only while it is still an executable file here. Each check
-    /// runs on the blocking pool, all at once, and the whole list has one budget: a path on an
-    /// unavailable mount is simply not offered, and a healthy one such as /bin/sh is.
+    /// As [`Self::local_for_launch`], with the check pool, the filesystem check and the time
+    /// budget given. A cached shell is offered only while it is still an executable file here,
+    /// and only when its check answers within the one budget of the whole list.
     pub(crate) async fn local_for_launch_with(
         &self,
+        checks: &Arc<ShellChecks>,
         check: Arc<dyn Fn(&str) -> bool + Send + Sync>,
         budget: Duration,
     ) -> Option<HostInventory> {
@@ -109,21 +204,9 @@ impl PreflightState {
             .ok()?;
         let deadline = tokio::time::Instant::now() + budget;
         for probe in inventory.probes.iter_mut().filter(|p| p.group == "shells") {
-            let mut checks = tokio::task::JoinSet::new();
-            for (index, shell) in probe.data.iter().enumerate() {
-                let (check, path) = (Arc::clone(&check), shell.path.clone());
-                checks.spawn_blocking(move || (index, check(&path)));
-            }
-            let mut runnable = vec![false; probe.data.len()];
-            while let Ok(Some(done)) = tokio::time::timeout_at(deadline, checks.join_next()).await {
-                if let Ok((index, true)) = done {
-                    runnable[index] = true;
-                }
-            }
-            // What did not answer in time is not offered; the blocked threads are left to end.
-            checks.detach_all();
-            let mut flags = runnable.into_iter();
-            probe.data.retain(|_| flags.next().unwrap_or(false));
+            let paths: Vec<String> = probe.data.iter().map(|s| s.path.clone()).collect();
+            let mut runnable = checks.run(paths, &check, deadline).await.into_iter();
+            probe.data.retain(|_| runnable.next().unwrap_or(false));
         }
         Some(inventory)
     }
@@ -699,11 +782,15 @@ mod tests {
             .await
             .unwrap();
         let state = state_over(&memory, None);
+        let checks = Arc::new(ShellChecks::new(4));
         // A check on an unavailable mount blocks until it is released or five seconds pass.
         let (release, blocked) = std::sync::mpsc::channel::<()>();
         let blocked = std::sync::Mutex::new(blocked);
+        let submitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&submitted);
         let check: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |path: &str| {
             if path.starts_with("/mnt/dead") {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = blocked
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -711,21 +798,68 @@ mod tests {
             }
             true
         });
-        let started = std::time::Instant::now();
+        // Twenty-five launches while the one path stays blocked: it is submitted once, and
+        // every launch answers within the bound with /bin/sh.
+        for launch_number in 0..25 {
+            let started = std::time::Instant::now();
+            let launch = state
+                .local_for_launch_with(&checks, Arc::clone(&check), Duration::from_millis(100))
+                .await
+                .unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "launch {launch_number} waited: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(
+                launch.default_launch().map(|s| s.path.as_str()),
+                Some("/bin/sh")
+            );
+            assert_eq!(crate::commands::inventory_shell_views(&launch).len(), 1);
+        }
+        assert_eq!(submitted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(checks.outstanding(), 1);
+        // When the blocked check finishes, the path is checked again on the next request.
+        drop(release);
+        let freed = tokio::time::timeout(Duration::from_secs(3), async {
+            while checks.outstanding() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(freed.is_ok(), "the blocked check never freed its slot");
         let launch = state
-            .local_for_launch_with(check, Duration::from_millis(300))
+            .local_for_launch_with(&checks, Arc::clone(&check), Duration::from_millis(500))
             .await
             .unwrap();
+        assert_eq!(submitted.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the launcher waited for the blocked check: {:?}",
-            started.elapsed()
+            launch.shell("/mnt/dead/zsh").is_some(),
+            "checked again, and answering now"
         );
-        assert_eq!(
-            launch.default_launch().map(|s| s.path.as_str()),
-            Some("/bin/sh")
-        );
-        assert_eq!(crate::commands::inventory_shell_views(&launch).len(), 1);
+    }
+
+    /// Several blocked paths cannot take more than the cap of the shared pool.
+    #[tokio::test]
+    async fn blocked_checks_are_capped_across_paths() {
+        let checks = Arc::new(ShellChecks::new(3));
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let submitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&submitted);
+        let check: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |_: &str| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = blocked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv_timeout(Duration::from_secs(5));
+            true
+        });
+        let paths: Vec<String> = (0..8).map(|i| format!("/mnt/dead/s{i}")).collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let answers = checks.run(paths, &check, deadline).await;
+        assert!(answers.iter().all(|a| !a));
+        assert_eq!(checks.outstanding(), 3);
         drop(release);
     }
 }
