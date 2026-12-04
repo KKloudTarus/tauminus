@@ -246,6 +246,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         settings::settings_import_legacy,
         settings::settings_settled,
         inspector::inspector_context,
+        inspector::inspector_read::<tauri::Wry>,
+        inspector::inspector_read_range::<tauri::Wry>,
         inspector::inspector_git_status,
         inspector::inspector_git_diff,
         inspector::inspector_branches_get,

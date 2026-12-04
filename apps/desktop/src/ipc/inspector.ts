@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { commands, type BranchSnapshot } from "./bindings.ts";
-export type { BranchSnapshot } from "./bindings.ts";
+import { commands, type BranchSnapshot, type InspectorReadScope } from "./bindings.ts";
+export type { BranchSnapshot, InspectorReadScope } from "./bindings.ts";
 import {
   createByteCollector,
   type FsReadResult,
@@ -18,13 +18,14 @@ export interface Change {
 export interface InspectorClient {
   context(this: void, project: string): Promise<string>;
   list(this: void, project: string, path: string): Promise<FsListingView>;
-  read(this: void, project: string, path: string): Promise<FsReadResult>;
+  read(this: void, project: string, path: string, scope: InspectorReadScope): Promise<FsReadResult>;
   readRange(
     this: void,
     project: string,
     path: string,
     offset: number,
     length: number,
+    scope: InspectorReadScope,
   ): Promise<FsRangeResult>;
   status(
     this: void,
@@ -65,10 +66,10 @@ async function unwrap<T>(
 export const tauriInspector: InspectorClient = {
   context: (project) => unwrap(commands.inspectorContext(project)),
   list: (project, path) => unwrap(commands.fsList(project, path, true)),
-  read: async (project, path) => {
+  read: async (project, path, scope) => {
     const collector = createByteCollector();
     try {
-      const meta = await unwrap(commands.fsRead(project, path, null, collector.channel, true));
+      const meta = await unwrap(commands.inspectorRead(project, scope, path, collector.channel));
       return meta.kind === "text"
         ? { ...meta, bytes: await collector.collect(meta.byteLength) }
         : meta;
@@ -76,11 +77,11 @@ export const tauriInspector: InspectorClient = {
       collector.dispose();
     }
   },
-  readRange: async (project, path, offset, length) => {
+  readRange: async (project, path, offset, length, scope) => {
     const collector = createByteCollector();
     try {
       const meta = await unwrap(
-        commands.fsReadRange(project, path, offset, length, collector.channel, true),
+        commands.inspectorReadRange(project, scope, path, { offset, length }, collector.channel),
       );
       return { ...meta, bytes: await collector.collect(meta.length) };
     } finally {

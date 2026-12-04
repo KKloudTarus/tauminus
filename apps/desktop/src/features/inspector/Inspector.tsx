@@ -676,11 +676,12 @@ function TreePane({
           }}
         />
       )}
-      {preview && (
+      {preview && visible && (
         <Preview
           tree={tree}
           path={preview.path}
           diff={preview.diff}
+          key={JSON.stringify([preview.path, preview.diff])}
           onClose={() => setPreview(undefined)}
           onReveal={() => {
             setPreview(undefined);
@@ -714,18 +715,20 @@ function Preview({
     const document = doc.current;
     const load = async () => {
       try {
+        const scope = { host: tree.project.host, root: tree.project.path, context: tree.context };
         let bytes: Uint8Array;
         if (diff) {
           const change = tree.getSnapshot().changes.find((c) => c.path === path);
           bytes = await tree.client.diff(tree.project.id, path, change?.status[1] === " ");
         } else {
-          const file = await tree.client.read(tree.project.id, path);
+          const file = await tree.client.read(tree.project.id, path, scope);
+          if (!active) return;
           if (file.kind === "metadataOnly") {
             if (active) setStatus(`Metadata only: ${file.reason}.`);
             return;
           }
           if (file.kind === "readOnlyRange") {
-            const range = await tree.client.readRange(tree.project.id, path, 0, 1024 * 1024);
+            const range = await tree.client.readRange(tree.project.id, path, 0, 1024 * 1024, scope);
             if (active && document) {
               document.value = new TextDecoder().decode(range.bytes);
               setStatus(`Read-only first ${range.length ?? 0} bytes of ${file.entry.size ?? 0}.`);

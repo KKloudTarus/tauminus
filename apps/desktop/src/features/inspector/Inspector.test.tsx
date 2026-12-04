@@ -226,7 +226,11 @@ it("does no hidden Inspector I/O and uses keyboard, filter Escape, menus and rea
         ?.value,
     ).toContain("hello read-only preview"),
   );
-  expect(f.client.read).toHaveBeenCalledWith("p", "src/a.txt");
+  expect(f.client.read).toHaveBeenCalledWith("p", "src/a.txt", {
+    host: null,
+    root: "/work",
+    context: "test",
+  });
   expect(f.client.status).not.toHaveBeenCalled();
   await view.getByRole("button", { name: "Close preview" }).click();
   row("README").focus();
@@ -737,6 +741,125 @@ it("a directory link exposes its denied nested target closed with an actionable 
   expect(row("src/inner").getAttribute("aria-expanded")).toBe("true");
   await view.unmount();
 });
+
+it.each(["visible", "hidden", "ports", "project"])(
+  "dispatches queued root Refresh after Collapse all only while %s remains current",
+  async (kind) => {
+    const f = await fixture();
+    vi.mocked(f.client.branches).mockResolvedValue(branches(["src"]));
+    let obsolete!: () => void;
+    let fresh!: () => void;
+    vi.mocked(f.client.list).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          obsolete = () => resolve({ path: "", entries: [listed("obsolete", "file")] });
+        }),
+    );
+    const remote = { ...project, host: "saved" };
+    const pane = (visible: boolean, selected = remote) => (
+      <div style={{ height: 500, width: 340 }}>
+        <Inspector {...f} project={selected} visible={visible} />
+      </div>
+    );
+    const view = await render(pane(true));
+    await vi.waitFor(() => expect(f.client.list).toHaveBeenCalledTimes(1));
+    await view.getByRole("button", { name: "Refresh", exact: true }).click();
+    await view.getByRole("button", { name: "Collapse all", exact: true }).click();
+    if (kind === "visible")
+      vi.mocked(f.client.list).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            fresh = () =>
+              resolve({ path: "", entries: [listed("fresh-root", "file"), listed("src", "dir")] });
+          }),
+      );
+    if (kind === "hidden") await view.rerender(pane(false));
+    if (kind === "ports") await view.getByRole("tab", { name: "Ports", exact: true }).click();
+    if (kind === "project")
+      await view.rerender(pane(true, { ...remote, id: "q", path: "/replacement" }));
+    obsolete();
+    await vi.waitFor(() =>
+      expect(vi.mocked(f.client.list).mock.calls.filter(([id]) => id === "p")).toHaveLength(
+        kind === "visible" ? 2 : 1,
+      ),
+    );
+    if (kind === "visible") {
+      fresh();
+      await vi.waitUntil(() => row("fresh-root") !== null);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(
+      vi
+        .mocked(f.client.list)
+        .mock.calls.filter(([id]) => id === "p")
+        .map(([, path]) => path),
+    ).toEqual(kind === "visible" ? ["", ""] : [""]);
+    expect(row("obsolete")).toBeNull();
+    expect(row("src/a.txt")).toBeNull();
+    expect(f.client.status).not.toHaveBeenCalled();
+    await view.unmount();
+  },
+);
+
+it.each(["unchanged", "root", "close", "switch", "hide", "unmount"])(
+  "dispatches a range preview only for the unchanged captured scope: %s",
+  async (kind) => {
+    const f = await fixture();
+    let initial!: () => void;
+    vi.mocked(f.client.read).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          initial = () =>
+            resolve({
+              kind: "readOnlyRange",
+              entry: listed("a.txt", "file"),
+              rangeSize: 1024 * 1024,
+            });
+        }),
+    );
+    f.client.readRange = vi.fn<InspectorClient["readRange"]>(async () => ({
+      entry: listed("a.txt", "file"),
+      offset: 0,
+      length: 5,
+      eof: true,
+      bytes: new TextEncoder().encode("scope"),
+    }));
+    const pane = (visible: boolean, selected = project) => (
+      <div style={{ height: 500, width: 340 }}>
+        <Inspector {...f} project={selected} visible={visible} />
+      </div>
+    );
+    const view = await render(pane(true));
+    await vi.waitFor(() => expect(row("src")).not.toBeNull());
+    await userEvent.click(row("src"));
+    await vi.waitFor(() => expect(row("src/a.txt")).not.toBeNull());
+    row("src/a.txt").focus();
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(f.client.read).toHaveBeenCalledTimes(1));
+    if (kind === "root") await view.rerender(pane(true, { ...project, path: "/replacement" }));
+    if (kind === "close") await view.getByRole("button", { name: "Close preview" }).click();
+    if (kind === "switch") {
+      row("README").focus();
+      await userEvent.keyboard("{Enter}");
+    }
+    if (kind === "hide") await view.rerender(pane(false));
+    if (kind === "unmount") await view.unmount();
+    initial();
+    if (kind === "unchanged")
+      await vi.waitUntil(() => vi.mocked(f.client.readRange).mock.calls.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(f.client.readRange).toHaveBeenCalledTimes(kind === "unchanged" ? 1 : 0);
+    expect(vi.mocked(f.client.read).mock.calls[0]?.[2]).toEqual({
+      host: null,
+      root: "/work",
+      context: "test",
+    });
+    expect(vi.mocked(f.client.readRange).mock.calls[0]?.[4]).toEqual(
+      kind === "unchanged" ? { host: null, root: "/work", context: "test" } : undefined,
+    );
+    if (kind !== "unmount") await view.unmount();
+  },
+);
 
 it("keeps partial Refresh proofs through a child disconnect and fully revalidates Reconnect", async () => {
   const f = await fixture();

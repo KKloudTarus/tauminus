@@ -30,20 +30,19 @@ async fn live_context_exposes_only_the_compatible_authorized_account_without_dia
     let mut key = LiveKey::of(&account);
     key.target.destination.user = UserName::parse("configured-fallback").unwrap();
     let epoch = connections.host_epoch(&key.host);
+    let authorized = connections
+        .authorized_live_target_by(&key, epoch)
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&live, &authorized.connection));
     assert_eq!(
-        connections
-            .authorized_target_by(&key, epoch)
-            .unwrap()
-            .unwrap()
-            .destination
-            .user
-            .as_str(),
+        authorized.target.destination.user.as_str(),
         "actual-account"
     );
     key.identity = Some(IdentityId::parse("identity-b").unwrap());
     assert!(
         connections
-            .authorized_target_by(&key, epoch)
+            .authorized_live_target_by(&key, epoch)
             .unwrap()
             .is_none()
     );
@@ -51,7 +50,7 @@ async fn live_context_exposes_only_the_compatible_authorized_account_without_dia
     let key = LiveKey::of(&account).with_sign_in_sources([changed]);
     approval.send_replace(2);
     assert!(matches!(
-        connections.authorized_target_by(&key, epoch),
+        connections.authorized_live_target_by(&key, epoch),
         Err(ConnectError::LoginChanged)
     ));
     assert!(live.is_open());

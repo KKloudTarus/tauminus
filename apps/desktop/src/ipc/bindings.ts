@@ -655,6 +655,8 @@ export const commands = {
 	settingsSettled: () => typedError<SettledView, CommandError>(__TAURI_INVOKE("settings_settled")),
 	/**  Resolves only effective connection metadata; never reads credentials or opens a link. */
 	inspectorContext: (projectId: string) => typedError<string, CommandError>(__TAURI_INVOKE("inspector_context", { projectId })),
+	inspectorRead: (projectId: string, scope: InspectorReadScope, path: string, onData: Channel<ArrayBuffer>) => typedError<FsReadView, CommandError>(__TAURI_INVOKE("inspector_read", { projectId, scope, path, onData })),
+	inspectorReadRange: (projectId: string, scope: InspectorReadScope, path: string, range: InspectorRange, onData: Channel<ArrayBuffer>) => typedError<FsRangeView, CommandError>(__TAURI_INVOKE("inspector_read_range", { projectId, scope, path, range, onData })),
 	inspectorGitStatus: (projectId: string) => typedError<InspectorGitView, CommandError>(__TAURI_INVOKE("inspector_git_status", { projectId })),
 	inspectorGitDiff: (projectId: string, path: string, staged: boolean, onData: Channel<ArrayBuffer>) => typedError<number, CommandError>(__TAURI_INVOKE("inspector_git_diff", { projectId, path, staged, onData })),
 	inspectorBranchesGet: (projectId: string, scopePath: string, scopeContext: string) => typedError<BranchSnapshot, CommandError>(__TAURI_INVOKE("inspector_branches_get", { projectId, scopePath, scopeContext })),
@@ -1503,6 +1505,17 @@ export type InspectorGitView = {
 	skipped: number,
 	changes: ChangeView[],
 	branch: string | null,
+};
+
+export type InspectorRange = {
+	offset: number | null,
+	length: number | null,
+};
+
+export type InspectorReadScope = {
+	host: string | null,
+	root: string,
+	context: string,
 };
 
 /**

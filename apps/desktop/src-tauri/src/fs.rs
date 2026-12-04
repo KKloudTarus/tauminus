@@ -311,8 +311,18 @@ pub(crate) async fn fs_read(
     let passive = live_only.unwrap_or(false).then(|| files.live_only());
     let files = passive.as_ref().unwrap_or(files.as_ref());
     let scope = resolve_scope(&projects, &project_id)?;
-    let forced = parse_encoding(encoding.as_deref())?;
-    match files.read(&scope, &path, forced).await.map_err(fs_error)? {
+    read_in_scope(files, &scope, &path, encoding.as_deref(), &on_data).await
+}
+
+pub(crate) async fn read_in_scope(
+    files: &ProjectFiles,
+    scope: &ProjectScope,
+    path: &str,
+    encoding: Option<&str>,
+    on_data: &Channel<OutputChunk>,
+) -> Result<FsReadView, CommandError> {
+    let forced = parse_encoding(encoding)?;
+    match files.read(scope, path, forced).await.map_err(fs_error)? {
         ReadOutcome::Text {
             entry,
             bytes,
@@ -323,7 +333,7 @@ pub(crate) async fn fs_read(
             sha256,
         } => {
             let byte_length = as_number(bytes.len() as u64);
-            stream_bytes(&on_data, &bytes)?;
+            stream_bytes(on_data, &bytes)?;
             Ok(FsReadView::Text {
                 entry: entry.into(),
                 encoding: encoding.label().to_owned(),
@@ -366,6 +376,17 @@ pub(crate) async fn fs_read_range(
     let passive = live_only.unwrap_or(false).then(|| files.live_only());
     let files = passive.as_ref().unwrap_or(files.as_ref());
     let scope = resolve_scope(&projects, &project_id)?;
+    range_in_scope(files, &scope, &path, offset, length, &on_data).await
+}
+
+pub(crate) async fn range_in_scope(
+    files: &ProjectFiles,
+    scope: &ProjectScope,
+    path: &str,
+    offset: f64,
+    length: f64,
+    on_data: &Channel<OutputChunk>,
+) -> Result<FsRangeView, CommandError> {
     let offset_u64 = parse_u64(offset, "offset")?;
     let len_u64 = parse_u64(length, "length")?;
     let RangeOutcome {
@@ -374,11 +395,11 @@ pub(crate) async fn fs_read_range(
         bytes,
         eof,
     } = files
-        .read_range(&scope, &path, offset_u64, len_u64)
+        .read_range(scope, path, offset_u64, len_u64)
         .await
         .map_err(fs_error)?;
     let length = bytes.len() as u64;
-    stream_bytes(&on_data, &bytes)?;
+    stream_bytes(on_data, &bytes)?;
     Ok(FsRangeView {
         entry: entry.into(),
         offset: as_number(offset),

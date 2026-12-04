@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::sync::Arc;
 use tauminus_app::{ProjectFiles, project_git::ProjectGit};
-use tauri::{State, ipc::Channel};
+use tauri::{Manager, State, ipc::Channel};
 
 pub(crate) struct GitState(pub Option<Arc<ProjectGit>>);
 
@@ -29,6 +29,33 @@ pub(crate) async fn inspector_context(
     gate: State<'_, crate::sync::Gate>,
 ) -> Result<String, CommandError> {
     let scope = fs::resolve_scope(&projects, &project_id)?;
+    Ok(
+        preview_context(&project_id, &scope, &hosts, &vault, &connections, &gate)
+            .await?
+            .context,
+    )
+}
+
+struct PreviewLease {
+    key: tauminus_app::LiveKey,
+    epoch: u64,
+    connection: Arc<dyn tauminus_app::ports::SshConnection>,
+}
+
+struct PreviewContext {
+    context: String,
+    lease: Option<PreviewLease>,
+}
+
+async fn preview_context(
+    project_id: &str,
+    scope: &tauminus_app::ProjectScope,
+    hosts: &crate::hosts::Hosts,
+    vault: &tauminus_app::vault::Vault,
+    connections: &tauminus_app::Connections,
+    gate: &crate::sync::Gate,
+) -> Result<PreviewContext, CommandError> {
+    let mut lease = None;
     let context = match &scope.host {
         tauminus_domain::HostRef::Local => String::new(),
         tauminus_domain::HostRef::Saved(id) => {
@@ -44,11 +71,16 @@ pub(crate) async fn inspector_context(
                 .map_err(|error| unavailable(error.message))?;
             let epoch = connections.host_epoch(id);
             let live = connections
-                .authorized_target_by(&key, epoch)
+                .authorized_live_target_by(&key, epoch)
                 .map_err(unavailable)?;
             let mut verified = true;
-            if let Some(target) = live {
-                key.target = target;
+            if let Some(live) = live {
+                lease = Some(PreviewLease {
+                    key: key.clone(),
+                    epoch,
+                    connection: live.connection,
+                });
+                key.target = live.target;
             } else if let Some(identity) = &key.identity {
                 match vault.peek(identity.as_str()).await {
                     Ok(Some(metadata)) => {
@@ -74,11 +106,196 @@ pub(crate) async fn inspector_context(
             )
         }
     };
-    Ok(tauminus_app::project_git::tree_state_key(
-        &project_id,
+    let context = tauminus_app::project_git::tree_state_key(project_id, scope, &context);
+    Ok(PreviewContext { context, lease })
+}
+
+#[derive(Clone, Deserialize, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InspectorReadScope {
+    host: Option<String>,
+    root: String,
+    context: String,
+}
+
+impl InspectorReadScope {
+    fn check(&self, scope: &tauminus_app::ProjectScope, context: &str) -> Result<(), CommandError> {
+        let host = match &scope.host {
+            tauminus_domain::HostRef::Local => None,
+            tauminus_domain::HostRef::Saved(id) => Some(id.as_str()),
+        };
+        if self.host.as_deref() != host
+            || self.root != scope.root.as_str()
+            || self.context != context
+        {
+            return Err(unavailable("The preview scope changed. Reopen the file."));
+        }
+        Ok(())
+    }
+
+    async fn read(
+        &self,
+        current: &tauminus_app::ProjectScope,
+        context: &str,
+        files: &ProjectFiles,
+        path: &str,
+        channel: &Channel<OutputChunk>,
+    ) -> Result<fs::FsReadView, CommandError> {
+        self.check(current, context)?;
+        fs::read_in_scope(files, current, path, None, channel).await
+    }
+    async fn range(
+        &self,
+        current: &tauminus_app::ProjectScope,
+        context: &str,
+        files: &ProjectFiles,
+        path: &str,
+        range: &InspectorRange,
+        channel: &Channel<OutputChunk>,
+    ) -> Result<fs::FsRangeView, CommandError> {
+        self.check(current, context)?;
+        fs::range_in_scope(files, current, path, range.offset, range.length, channel).await
+    }
+}
+
+struct PreviewFs {
+    host: tauminus_domain::HostRef,
+    lease: Option<PreviewLease>,
+    connections: Arc<tauminus_app::Connections>,
+}
+
+impl tauminus_app::ports::HostFs for PreviewFs {
+    fn open<'a>(
+        &'a self,
+        host: &'a tauminus_domain::HostRef,
+    ) -> tauminus_app::ports::BoxFuture<
+        'a,
+        Result<Arc<dyn tauminus_app::ports::ProjectFs>, tauminus_app::ports::FsError>,
+    > {
+        use tauminus_app::ports::{FsError, ProjectFs};
+        Box::pin(async move {
+            if *host != self.host {
+                return Err(FsError::PermissionDenied("Preview host changed".into()));
+            }
+            if matches!(host, tauminus_domain::HostRef::Local) {
+                return Ok(Arc::new(tauminus_pty::LocalProjectFs::new()) as Arc<dyn ProjectFs>);
+            }
+            let lease = self.lease.as_ref().ok_or_else(|| {
+                FsError::Disconnected("Reconnect before opening the preview.".into())
+            })?;
+            let authorized = || {
+                self.connections
+                    .check_authorized(&lease.key, lease.epoch)
+                    .map_err(|error| FsError::Disconnected(error.to_string()))
+            };
+            authorized()?;
+            let adapter = lease
+                .connection
+                .open_project_fs()
+                .await
+                .map_err(|error| FsError::Disconnected(error.to_string()))?;
+            authorized()?;
+            if !lease.connection.is_open() || !adapter.is_open() {
+                return Err(FsError::Disconnected(
+                    "The preview connection closed.".into(),
+                ));
+            }
+            Ok(adapter)
+        })
+    }
+}
+
+struct ResolvedPreview {
+    scope: tauminus_app::ProjectScope,
+    context: String,
+    files: ProjectFiles,
+}
+
+async fn resolve_preview<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    project_id: &str,
+) -> Result<ResolvedPreview, CommandError> {
+    let projects = app.state::<ProjectsState>();
+    let scope = fs::resolve_scope(&projects, project_id)?;
+    let connections = app.state::<Arc<tauminus_app::Connections>>();
+    let snapshot = preview_context(
+        project_id,
         &scope,
-        &context,
-    ))
+        &app.state::<crate::hosts::Hosts>(),
+        &app.state::<Arc<tauminus_app::vault::Vault>>(),
+        &connections,
+        &app.state::<crate::sync::Gate>(),
+    )
+    .await?;
+    // Metadata lookup can yield. Reject a root/host swap during that lookup as well.
+    let current = fs::resolve_scope(&projects, project_id)?;
+    if scope.root != current.root || scope.host != current.host {
+        return Err(unavailable("The preview scope changed. Reopen the file."));
+    }
+    let files = ProjectFiles::new(
+        Arc::new(PreviewFs {
+            host: scope.host.clone(),
+            lease: snapshot.lease,
+            connections: Arc::clone(&connections),
+        }),
+        Arc::new(fs::CharsetFileCodec),
+    );
+    Ok(ResolvedPreview {
+        scope,
+        files,
+        context: snapshot.context,
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inspector_read<R: tauri::Runtime>(
+    project_id: String,
+    scope: InspectorReadScope,
+    path: String,
+    on_data: Channel<OutputChunk>,
+    app: tauri::AppHandle<R>,
+) -> Result<fs::FsReadView, CommandError> {
+    let current = resolve_preview(&app, &project_id).await?;
+    scope
+        .read(
+            &current.scope,
+            &current.context,
+            &current.files,
+            &path,
+            &on_data,
+        )
+        .await
+}
+
+#[derive(Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InspectorRange {
+    offset: f64,
+    length: f64,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inspector_read_range<R: tauri::Runtime>(
+    project_id: String,
+    scope: InspectorReadScope,
+    path: String,
+    range: InspectorRange,
+    on_data: Channel<OutputChunk>,
+    app: tauri::AppHandle<R>,
+) -> Result<fs::FsRangeView, CommandError> {
+    let current = resolve_preview(&app, &project_id).await?;
+    scope
+        .range(
+            &current.scope,
+            &current.context,
+            &current.files,
+            &path,
+            &range,
+            &on_data,
+        )
+        .await
 }
 
 #[derive(Serialize, Type)]
@@ -445,6 +662,161 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    struct CountingPreviewFiles(Arc<std::sync::atomic::AtomicUsize>);
+    impl tauminus_app::ports::HostFs for CountingPreviewFiles {
+        fn open<'a>(
+            &'a self,
+            _host: &'a HostRef,
+        ) -> tauminus_app::ports::BoxFuture<
+            'a,
+            Result<Arc<dyn tauminus_app::ports::ProjectFs>, tauminus_app::ports::FsError>,
+        > {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(Arc::new(LocalProjectFs::new()) as Arc<dyn tauminus_app::ports::ProjectFs>)
+            })
+        }
+    }
+
+    fn preview_bytes() -> (Channel<OutputChunk>, Arc<std::sync::Mutex<Vec<u8>>>) {
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&bytes);
+        (
+            Channel::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Raw(chunk) = body {
+                    sink.lock().unwrap().extend(chunk);
+                }
+                Ok(())
+            }),
+            bytes,
+        )
+    }
+
+    #[tokio::test]
+    async fn preview_initial_and_range_reject_stale_root_host_and_context_before_io() {
+        let first = Repo::new().await;
+        let second = Repo::new().await;
+        std::fs::write(first.0.join("same.txt"), "first root").unwrap();
+        std::fs::write(second.0.join("same.txt"), "replacement root").unwrap();
+        let expected = InspectorReadScope {
+            host: None,
+            root: first.scope("").root.as_str().into(),
+            context: "captured".into(),
+        };
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let files = ProjectFiles::new(
+            Arc::new(CountingPreviewFiles(Arc::clone(&opens))),
+            Arc::new(fs::CharsetFileCodec),
+        );
+        for mode in ["initial", "range"] {
+            for mismatch in ["root", "host", "context"] {
+                let mut scope = if mismatch == "root" {
+                    second.scope("")
+                } else {
+                    first.scope("")
+                };
+                if mismatch == "host" {
+                    scope.host =
+                        HostRef::Saved(tauminus_domain::HostId::parse("other-host").unwrap());
+                }
+                let context = if mismatch == "context" {
+                    "replacement"
+                } else {
+                    "captured"
+                };
+                let (channel, bytes) = preview_bytes();
+                let failed = if mode == "initial" {
+                    expected
+                        .read(&scope, context, &files, "same.txt", &channel)
+                        .await
+                        .is_err()
+                } else {
+                    expected
+                        .range(
+                            &scope,
+                            context,
+                            &files,
+                            "same.txt",
+                            &InspectorRange {
+                                offset: 0.0,
+                                length: 4.0,
+                            },
+                            &channel,
+                        )
+                        .await
+                        .is_err()
+                };
+                assert!(failed, "{mode}: {mismatch}");
+                assert_eq!(opens.load(Ordering::SeqCst), 0);
+                assert_eq!(bytes.lock().unwrap().len(), 0);
+            }
+        }
+        let (channel, bytes) = preview_bytes();
+        assert!(matches!(
+            expected
+                .read(&first.scope(""), "captured", &files, "same.txt", &channel)
+                .await
+                .unwrap(),
+            fs::FsReadView::Text { .. }
+        ));
+        assert_eq!(*bytes.lock().unwrap(), b"first root");
+        assert!(opens.load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn preview_range_uses_captured_root_after_initial_range_metadata() {
+        let first = Repo::new().await;
+        let second = Repo::new().await;
+        std::fs::write(first.0.join("same.txt"), vec![b'a'; 11 * 1024 * 1024]).unwrap();
+        std::fs::write(second.0.join("same.txt"), vec![b'b'; 11 * 1024 * 1024]).unwrap();
+        let scope = first.scope("");
+        let expected = InspectorReadScope {
+            host: None,
+            root: scope.root.as_str().into(),
+            context: "captured".into(),
+        };
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let files = ProjectFiles::new(
+            Arc::new(CountingPreviewFiles(Arc::clone(&opens))),
+            Arc::new(fs::CharsetFileCodec),
+        );
+        let (channel, bytes) = preview_bytes();
+        assert!(matches!(
+            expected
+                .read(&scope, "captured", &files, "same.txt", &channel)
+                .await
+                .unwrap(),
+            fs::FsReadView::ReadOnlyRange { .. }
+        ));
+        let initial_opens = opens.load(Ordering::SeqCst);
+        let range = InspectorRange {
+            offset: 0.0,
+            length: 4.0,
+        };
+        assert!(
+            expected
+                .range(
+                    &second.scope(""),
+                    "captured",
+                    &files,
+                    "same.txt",
+                    &range,
+                    &channel
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), initial_opens);
+        assert_eq!(bytes.lock().unwrap().len(), 0);
+        assert!(
+            expected
+                .range(&scope, "captured", &files, "same.txt", &range, &channel)
+                .await
+                .is_ok()
+        );
+        assert_eq!(*bytes.lock().unwrap(), b"aaaa");
     }
 
     #[cfg(unix)]

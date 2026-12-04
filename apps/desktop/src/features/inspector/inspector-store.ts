@@ -283,12 +283,19 @@ export class ProjectTree {
     const pending = this.#pending.get(path);
     if (pending) {
       const pass = this.#pass();
+      const revision = this.#revision;
+      const generation = this.#activation;
+      const current = () =>
+        path
+          ? pass.current()
+          : !this.#disposed &&
+            this.#active &&
+            revision === this.#revision &&
+            generation === this.#activation;
       if (pending.revision !== this.#revision)
-        return pending.task.then(() =>
-          pass.current() ? this.list(path, force, activation) : false,
-        );
+        return pending.task.then(() => (current() ? this.list(path, force, activation) : false));
       return force
-        ? pending.task.then(() => (pass.current() ? this.list(path, true, activation) : false))
+        ? pending.task.then(() => (current() ? this.list(path, true, activation) : false))
         : pending.task;
     }
     if (

@@ -475,6 +475,20 @@ impl std::fmt::Debug for Connections {
     }
 }
 
+/// A live connection and its effective target, captured under one authorization guard.
+pub struct AuthorizedTarget {
+    pub connection: Arc<dyn SshConnection>,
+    pub target: SshTarget,
+}
+
+impl std::fmt::Debug for AuthorizedTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizedTarget")
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Connections {
     pub fn new(connector: Arc<dyn SshConnector>) -> Self {
         Self {
@@ -668,22 +682,34 @@ impl Connections {
     }
 
     /// Effective target metadata of a compatible, currently authorized live lease.
-    /// This neither reads credentials nor keeps the connection alive.
     pub fn authorized_target_by(
         &self,
         key: &LiveKey,
         admitted: u64,
     ) -> Result<Option<SshTarget>, ConnectError> {
+        Ok(self
+            .authorized_live_target_by(key, admitted)?
+            .map(|live| live.target))
+    }
+
+    /// Captures a live lease and its effective target under the same authorization guard.
+    pub fn authorized_live_target_by(
+        &self,
+        key: &LiveKey,
+        admitted: u64,
+    ) -> Result<Option<AuthorizedTarget>, ConnectError> {
         let _authorized = sign_in_guards(&key.sign_in_sources)?;
         let gate = self.gate(&key.host);
         let mode = gate.mode.borrow();
         if *mode != admitted || !admitted.is_multiple_of(2) {
             return Err(ConnectError::HostDisabled);
         }
-        let live = self.lock();
-        Ok(live.get(&key.host).and_then(|live| {
+        Ok(self.lock().get(&key.host).and_then(|live| {
             live.serves(&key.target, key.identity.as_ref(), live.user_from_identity)
-                .map(|_| live.target.clone())
+                .map(|connection| AuthorizedTarget {
+                    connection,
+                    target: live.target.clone(),
+                })
         }))
     }
 
