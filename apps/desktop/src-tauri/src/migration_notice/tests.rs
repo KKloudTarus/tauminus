@@ -13,6 +13,7 @@ async fn show(
     reported: Vec<TmuxLeftover>,
 ) -> Result<Option<String>, CommandError> {
     let report = (!reported.is_empty()).then_some(TmuxReport {
+        identity: "a".into(),
         generation: 1,
         items: reported,
     });
@@ -131,6 +132,7 @@ async fn a_dismissed_notice_stays_dismissed_when_the_same_old_file_reports_again
 async fn a_dismissal_is_for_the_report_that_was_shown_and_is_durable() {
     let store = MemoryStateStore::new();
     let first = TmuxReport {
+        identity: "a".into(),
         generation: 1,
         items: vec![left(false, "web", Some("work"))],
     };
@@ -139,6 +141,7 @@ async fn a_dismissal_is_for_the_report_that_was_shown_and_is_durable() {
         .unwrap();
     // A newer report replaces the row before the person dismisses what they saw.
     let second = TmuxReport {
+        identity: "b".into(),
         generation: 2,
         items: vec![left(false, "web", Some("later"))],
     };
@@ -198,6 +201,95 @@ async fn a_report_from_a_later_reload_of_the_hosts_file_is_surfaced() {
             .iter()
             .any(|i| i.session.as_deref() == Some("later"))
     );
+}
+
+/// One window's turn: it reads the notice and, when it shows words, the
+/// person dismisses them.
+async fn read_and_dismiss(
+    db: &MemoryStateStore,
+    inventory: &Inventory,
+    pending: &Pending,
+) -> Option<String> {
+    let shown = read(db, inventory, pending).await.unwrap();
+    if shown.is_some() {
+        dismiss(db, pending.shown()).await.unwrap();
+    }
+    shown
+}
+
+#[tokio::test]
+async fn a_dismissed_notice_stays_dismissed_when_the_same_old_file_is_read_again() {
+    let folder = Folder::new();
+    std::fs::write(folder.0.join("hosts.json"), OLD_HOSTS).unwrap();
+    let db = MemoryStateStore::new();
+    let (_, pending, inventory, _) = start(&folder).await;
+    assert!(read_and_dismiss(&db, &inventory, &pending).await.is_some());
+    // Quit without saving the host file, and open again, three times, each
+    // process with a later clock than the one before.
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let (_, again, inventory, _) = start(&folder).await;
+        assert_eq!(read(&db, &inventory, &again).await.unwrap(), None);
+        // The report is let go: nothing waits beside the file for it.
+        assert_eq!(again.peek(), None);
+    }
+}
+
+#[tokio::test]
+async fn another_state_of_the_old_file_after_a_dismissal_is_shown() {
+    let folder = Folder::new();
+    std::fs::write(folder.0.join("hosts.json"), OLD_HOSTS).unwrap();
+    let db = MemoryStateStore::new();
+    let (_, pending, inventory, _) = start(&folder).await;
+    assert!(read_and_dismiss(&db, &inventory, &pending).await.is_some());
+    // Another host was edited before the save: its value differs.
+    std::fs::write(
+        folder.0.join("hosts.json"),
+        OLD_HOSTS.replace("\"ops\"", "\"later\""),
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let (_, changed, inventory, _) = start(&folder).await;
+    let text = read(&db, &inventory, &changed)
+        .await
+        .unwrap()
+        .expect("shown");
+    assert!(text.contains("later"), "{text}");
+    // And that one, dismissed, stays dismissed for its own state.
+    dismiss(&db, changed.shown()).await.unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let (_, third, inventory, _) = start(&folder).await;
+    assert_eq!(read(&db, &inventory, &third).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn two_processes_that_read_the_same_old_file_share_one_dismissal() {
+    let folder = Folder::new();
+    std::fs::write(folder.0.join("hosts.json"), OLD_HOSTS).unwrap();
+    let db = MemoryStateStore::new();
+    let (_, first, first_inventory, _) = start(&folder).await;
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let (_, second, second_inventory, _) = start(&folder).await;
+    // The second process read the file later, so its generation is newer.
+    assert!(second.peek().unwrap().generation > first.peek().unwrap().generation);
+    assert_eq!(
+        second.peek().unwrap().identity,
+        first.peek().unwrap().identity
+    );
+    assert!(
+        read_and_dismiss(&db, &first_inventory, &first)
+            .await
+            .is_some()
+    );
+    assert_eq!(read(&db, &second_inventory, &second).await.unwrap(), None);
+    assert_eq!(second.peek(), None);
+    // The other order: the later reader dismisses, the earlier one stays quiet.
+    let db = MemoryStateStore::new();
+    let (_, a, a_inventory, _) = start(&folder).await;
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let (_, b, b_inventory, _) = start(&folder).await;
+    assert!(read_and_dismiss(&db, &b_inventory, &b).await.is_some());
+    assert_eq!(read(&db, &a_inventory, &a).await.unwrap(), None);
 }
 
 #[tokio::test]

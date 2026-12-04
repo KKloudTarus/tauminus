@@ -281,6 +281,11 @@ impl std::fmt::Debug for JsonHostStore {
 /// notice row, and is what ownership is decided by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TmuxReport {
+    /// What the report describes: a hash of the legacy fields and of the file
+    /// version they were read from. The same old file read again, by any
+    /// process at any time, gives the same identity, so a notice dismissed
+    /// for it is not shown for it again. A different state gives another one.
+    pub identity: String,
     pub generation: u64,
     pub items: Vec<TmuxLeftover>,
 }
@@ -469,6 +474,7 @@ impl HostStore for JsonHostStore {
                     notice.highest = notice.highest.max(kept.generation);
                 }
                 let read = TmuxReport {
+                    identity: report_identity(file_version(bytes), &dropped),
                     generation: notice.next_generation(clock()),
                     items: dropped,
                 };
@@ -962,6 +968,8 @@ struct KeptLeftover {
 /// What the sidecar holds: the report and its generation.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct KeptReport {
+    #[serde(default)]
+    identity: String,
     generation: u64,
     items: Vec<KeptLeftover>,
 }
@@ -970,6 +978,7 @@ struct KeptReport {
 /// crash leaves the old copy or the new one. O(n).
 fn write_notice_sidecar(path: &Path, report: &TmuxReport) -> std::io::Result<()> {
     let kept = KeptReport {
+        identity: report.identity.clone(),
         generation: report.generation,
         items: report
             .items
@@ -994,6 +1003,47 @@ fn write_notice_sidecar(path: &Path, report: &TmuxReport) -> std::io::Result<()>
 /// How far past the clock a report's generation may be, in milliseconds. A
 /// larger one cannot come from this app and would hide every later report.
 const GENERATION_SLACK: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// The `version` a hosts file declares, 0 when it does not.
+fn file_version(bytes: &[u8]) -> u64 {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("version").and_then(serde_json::Value::as_u64))
+        .unwrap_or(0)
+}
+
+/// FNV-1a over `bytes` from `basis`. Fixed by its definition, so a value kept
+/// on disk reads the same in any build. O(n).
+fn fnv1a(basis: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(basis, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The identity of a report: 128 bits as 32 hex digits, from the file version
+/// and the fields the report holds, in an order that does not depend on how
+/// the file listed them. Not the clock, not the process. O(n log n).
+fn report_identity(version: u64, items: &[TmuxLeftover]) -> String {
+    let mut lines: Vec<String> = items
+        .iter()
+        .map(|l| {
+            format!(
+                "{}|{}|{:?}|{:?}",
+                u8::from(l.owner == LeftoverOwner::Host),
+                l.id,
+                l.session,
+                l.tabs
+            )
+        })
+        .collect();
+    lines.sort();
+    let text = format!("v{version}\n{}", lines.join("\n"));
+    format!(
+        "{:016x}{:016x}",
+        fnv1a(0xcbf2_9ce4_8422_2325, text.as_bytes()),
+        fnv1a(0x8422_2325_cbf2_9ce4, text.as_bytes())
+    )
+}
 
 /// A control character, or one that reorders or hides the text around it.
 fn hides_text(c: char) -> bool {
@@ -1037,7 +1087,17 @@ fn read_notice_sidecar(path: &Path, now: u64) -> Option<TmuxReport> {
             tabs: k.tabs,
         })
         .collect();
+    // A copy from before reports had an identity gets the one its items give.
+    let identity = if kept.identity.is_empty() || kept.identity.len() > 64 {
+        report_identity(0, &items)
+    } else {
+        kept.identity
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .collect()
+    };
     (!items.is_empty()).then_some(TmuxReport {
+        identity,
         generation: kept.generation,
         items,
     })

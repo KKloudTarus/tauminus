@@ -122,6 +122,12 @@ struct Row {
     /// the same report stays dismissed.
     #[serde(default)]
     generation: u64,
+    /// What the report described, as the store hashed it from the file state.
+    /// A report of the same identity is this row's own, read again, whatever
+    /// its generation: it replaces nothing, and a dismissal of it stands. A
+    /// row from before identities has none, and is ordered by generation.
+    #[serde(default)]
+    identity: String,
     state: RowState,
     items: Vec<Item>,
     /// How many more hosts and groups held a value than `items` lists.
@@ -311,17 +317,29 @@ async fn show_report(
             Some(report) => write_row(store, report).await?,
         },
     };
-    // A newer report than the row replaces it, dismissed or not: it is not
-    // what the row was dismissed for.
+    // The same state of the old file, read again (a restart that saved
+    // nothing, another process), is the row's own report: it stays as it is,
+    // dismissed or not. A newer report of another state replaces it, dismissed
+    // or not: it is not what the row was dismissed for.
+    let same = reported.is_some_and(|r| !row.identity.is_empty() && r.identity == row.identity);
+    let replaced = reported.is_some_and(|r| !same && r.generation > row.generation);
     let row = match reported {
-        Some(report) if report.generation > row.generation => write_row(store, report).await?,
+        Some(report) if replaced => write_row(store, report).await?,
         _ => row,
     };
     // The only other copy of what an old file held goes after this, so the
     // check runs on every read until it passes, not only on the read that
     // wrote the row: a write that was not made durable leaves the row behind.
     store.make_durable().await.map_err(failed)?;
-    let stored = reported.map(|_| row.generation);
+    // What the row holds of the report: its own generation, or, for the same
+    // state read again, the newer reading it stands for.
+    let stored = reported.map(|r| {
+        if same || replaced {
+            row.generation.max(r.generation)
+        } else {
+            row.generation
+        }
+    });
     if row.state != RowState::Pending || row.v != 1 {
         return Ok(Shown {
             text: None,
@@ -342,6 +360,7 @@ async fn write_row(store: &dyn StateStore, report: &TmuxReport) -> Result<Row, C
     let row = Row {
         v: 1,
         generation: report.generation,
+        identity: report.identity.clone(),
         state: RowState::Pending,
         items,
         more,

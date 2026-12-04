@@ -458,6 +458,54 @@ async fn a_new_report_is_numbered_above_every_generation_seen_whatever_the_clock
 }
 
 #[tokio::test]
+async fn a_report_has_an_identity_of_the_file_state_and_not_of_the_process_or_clock() {
+    let dir = Dir::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("hosts.json");
+    let read = |clock: u64, text: String| {
+        let path = path.clone();
+        async move {
+            std::fs::write(&path, text).unwrap();
+            let window = Window::new(JsonHostStore::new(path).with_clock(move || clock));
+            window.load().await.unwrap();
+            window.store.take_tmux_report().expect("a report")
+        }
+    };
+    let file = old_file(15, r#"{"tmux": "work"}"#, r#"{"tmux": "ops"}"#);
+    // The same old file, in two processes started at different times.
+    let first = read(1_000, file.clone()).await;
+    let second = read(9_000_000, file.clone()).await;
+    assert_ne!(first.generation, second.generation);
+    assert_eq!(first.identity, second.identity);
+    assert_eq!(first.identity.len(), 32);
+    // Another host edited before the save: another state, another identity.
+    let edited = read(
+        20_000,
+        old_file(15, r#"{"tmux": "work"}"#, r#"{"tmux": "other"}"#),
+    )
+    .await;
+    assert_ne!(edited.identity, first.identity);
+    // The same fields in a file of another version are another state.
+    let versioned = read(
+        30_000,
+        old_file(16, r#"{"tmux": "work"}"#, r#"{"tmux": "ops"}"#),
+    )
+    .await;
+    assert_ne!(versioned.identity, first.identity);
+    // The identity travels beside the file and comes back as it was.
+    let window = Window::new(JsonHostStore::new(path.clone()).with_clock(|| 40_000));
+    std::fs::write(&path, &file).unwrap();
+    let loaded = window.load().await.unwrap();
+    window.save(&loaded).await.unwrap();
+    let restarted = Window::new(JsonHostStore::new(path).with_clock(|| 50_000));
+    restarted.load().await.unwrap();
+    assert_eq!(
+        restarted.store.take_tmux_report().expect("kept").identity,
+        first.identity
+    );
+}
+
+#[tokio::test]
 async fn an_older_file_with_tmux_settings_loads_drops_them_and_reports_once() {
     let dir = Dir::new();
     std::fs::create_dir_all(&dir.0).unwrap();
