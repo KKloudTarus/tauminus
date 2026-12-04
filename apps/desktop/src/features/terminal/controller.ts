@@ -17,6 +17,8 @@ import { formatEndpoint } from "@/features/ssh/destination.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import {
   type AnswerSpec,
+  type ClipboardAccess,
+  type ClipboardGateClient,
   type ErrorCode,
   type GridSize,
   type HostLinkClient,
@@ -25,6 +27,7 @@ import {
   type SessionClient,
   SessionCommandError,
   type SessionSpec,
+  type SettingView,
   type TerminalSession,
   type TmuxEvents,
 } from "@/ipc/index.ts";
@@ -55,7 +58,17 @@ import { startUnannouncedCompositions } from "./ime.ts";
 import { InputQueue, binaryStringToBytes } from "./input-queue.ts";
 import { asksToOpen, isOpenableLink } from "./links.ts";
 import { type Lane, type OutputScheduler, outputScheduler } from "./output-scheduler.ts";
-import { asPaste, defusePaste, pastedText } from "./paste.ts";
+import {
+  MAX_OSC52_PAYLOAD,
+  type PasteRequest,
+  asPaste,
+  defusePaste,
+  isMultiLinePaste,
+  parseOsc52,
+  pasteBody,
+  pasteLineCount,
+  pastedText,
+} from "./paste.ts";
 import { type RendererPreference, chooseRenderer } from "./renderer.ts";
 import { hardenParser } from "./repeat-guard.ts";
 import { TextareaPin } from "./textarea-pin.ts";
@@ -148,6 +161,14 @@ const CANCEL: AnswerSpec = { kind: "cancel" };
 /** A shell of This computer in Home. */
 const LOCAL: SessionSpec = { kind: "local", project: "home" };
 
+/** Quiet status bar notice shown when an OSC 52 clipboard request was denied. */
+export interface ClipboardBlocked {
+  readonly sessionId: number;
+  readonly hostId: string | null;
+  readonly access: ClipboardAccess;
+  readonly count: number;
+}
+
 type Listener = () => void;
 
 /**
@@ -232,6 +253,15 @@ export class TerminalController {
   readonly #parseWaiters = new Set<() => void>();
   /** The guard's question, while the user decides. */
   #guardRequest: { request: GuardRequest; resolve: (run: boolean) => void } | undefined;
+  /** Pending multi-line paste confirmations for non-guarded hosts, oldest first. */
+  #pasteQueue: { request: PasteRequest; data: string }[] = [];
+  /** Backend OSC 52 clipboard policy gate; absent means fail closed. */
+  readonly #clipboardGate: ClipboardGateClient | undefined;
+  readonly #onClipboardHostAllowed:
+    | ((hostId: string, settings: readonly SettingView[]) => void)
+    | undefined;
+  /** Quiet mark when this session's OSC 52 request was dropped by policy. */
+  #clipboardBlocked: ClipboardBlocked | undefined;
   /** Questions from the connect, oldest first; the view shows the first. */
   #prompts: { prompt: PromptKind; resolve: (answer: AnswerSpec) => void }[] = [];
   #disposed = false;
@@ -303,6 +333,10 @@ export class TerminalController {
       copy?: (text: string) => void;
       /** Plays the bell sound, for a host whose Bell setting is Sound. */
       ring?: () => void;
+      /** Backend-enforced OSC 52 clipboard policy gate. */
+      clipboardGate?: ClipboardGateClient;
+      /** Called after a per-host clipboard allow persists updated host settings. */
+      onClipboardHostAllowed?: (hostId: string, settings: readonly SettingView[]) => void;
     } = {},
   ) {
     this.#sessions = sessions;
@@ -326,6 +360,8 @@ export class TerminalController {
     if (this.#config.ligatures) this.#webglRetired = true;
     this.#copy = options.copy;
     this.#ring = options.ring;
+    this.#clipboardGate = options.clipboardGate;
+    this.#onClipboardHostAllowed = options.onClipboardHostAllowed;
     this.terminal = new Terminal({ allowProposedApi: true, ...startOptions(this.#config) });
     this.#stopConfig = this.#feed.subscribe(() => this.#configChanged());
     this.#output = (options.output ?? outputScheduler).lane(
@@ -462,6 +498,10 @@ export class TerminalController {
       if (!this.#config.copyOnSelect) return;
       const text = this.terminal.getSelection();
       if (text !== "") this.#copy?.(text);
+    });
+    this.terminal.parser.registerOscHandler(52, (data) => {
+      this.#handleOsc52(data);
+      return true;
     });
     this.terminal.onData((raw) => {
       if (this.#inputLocked()) return;
@@ -803,6 +843,7 @@ export class TerminalController {
   interrupt(): void {
     if (this.#inputLocked()) return;
     this.#used = true;
+    this.#clearPasteQueue();
     if (this.#guard) {
       this.#guard.interrupt();
     } else {
@@ -814,7 +855,8 @@ export class TerminalController {
   /**
    * Sends `data` as typed keys: through the prod guard when the host has
    * one, which asks before anything with Enter in it runs, and into the
-   * history as the user's own input would go.
+   * history as the user's own input would go. Multi-line pastes on non-guarded
+   * hosts ask when `terminal.paste` is `"ask"`.
    */
   type(data: string): void {
     if (this.#inputLocked()) return;
@@ -822,13 +864,126 @@ export class TerminalController {
     // Broadcast keys and snippets type on the line as the user's own do.
     this.#noteTyping(data);
     this.#checkFill();
-    if (this.#guard) {
+    if (this.#guard && this.#guardSource?.active()) {
+      this.#guard.input(data);
+    } else if (
+      (this.#config.paste === "ask" || this.#guardSource?.prod()) &&
+      isMultiLinePaste(data)
+    ) {
+      this.#enqueuePaste(data);
+    } else if (this.#guard) {
       this.#guard.input(data);
     } else {
-      this.#sent(data);
-      this.#recorder?.input(data);
-      this.#input.push({ kind: "text", data });
+      this.#deliver(data);
     }
+  }
+
+  #deliver(data: string): void {
+    this.#sent(data);
+    this.#recorder?.input(data);
+    this.#input.push({ kind: "text", data });
+  }
+
+  #enqueuePaste(data: string): void {
+    const request: PasteRequest = {
+      text: pasteBody(data),
+      lines: pasteLineCount(data),
+    };
+    this.#pasteQueue.push({ request, data });
+    this.#notify();
+  }
+
+  #clearPasteQueue(): void {
+    if (this.#pasteQueue.length === 0) return;
+    this.#pasteQueue = [];
+    this.#notify();
+  }
+
+  /** Pending multi-line paste confirmation, if any. For `useSyncExternalStore`. */
+  getPasteRequest = (): PasteRequest | undefined => this.#pasteQueue[0]?.request;
+
+  /** Answers the pending multi-line paste confirmation; true sends the paste. */
+  answerPaste(paste: boolean): void {
+    const pending = this.#pasteQueue.shift();
+    if (!pending) return;
+    if (paste && !this.#disposed && !this.#inputLocked()) {
+      if (this.#guard) {
+        this.#guard.input(pending.data);
+      } else {
+        this.#deliver(pending.data);
+      }
+    }
+    this.#notify();
+    if (this.#pasteQueue.length === 0) this.focus();
+  }
+
+  /** Quiet notice when an OSC 52 request was denied by clipboard policy. */
+  getClipboardBlocked = (): ClipboardBlocked | undefined => this.#clipboardBlocked;
+
+  /** Hides the quiet clipboard-blocked notice in the status bar. */
+  dismissClipboardNotice(): void {
+    if (!this.#clipboardBlocked) return;
+    this.#clipboardBlocked = undefined;
+    this.#notify();
+  }
+
+  /** Allows OSC 52 clipboard access for this session (in memory) or for this saved host (in settings). */
+  async allowClipboard(scope: "session" | "host"): Promise<void> {
+    const blocked = this.#clipboardBlocked;
+    if (!blocked || !this.#clipboardGate) return;
+    if (scope === "session") {
+      await this.#clipboardGate.allowSession(blocked.sessionId, blocked.access);
+    } else {
+      const updated = await this.#clipboardGate.allowHost(blocked.sessionId, blocked.access);
+      this.#onClipboardHostAllowed?.(updated.hostId, updated.settings);
+    }
+    if (this.#clipboardBlocked?.sessionId === blocked.sessionId) {
+      this.#clipboardBlocked = undefined;
+      this.#notify();
+    }
+  }
+
+  #handleOsc52(raw: string): void {
+    const parsed = parseOsc52(raw);
+    if (!parsed || parsed.payload.length > MAX_OSC52_PAYLOAD) return;
+    const sessionId = this.#session?.id;
+    const gate = this.#clipboardGate;
+    if (parsed.payload === "?") {
+      if (sessionId === undefined || !gate) return;
+      void gate
+        .osc52Read(sessionId)
+        .then((outcome) => {
+          if (this.#disposed || this.#session?.id !== sessionId) return;
+          if (outcome.kind === "allowed") {
+            const reply = `\u001b]52;${parsed.selection};${outcome.payload}\u001b\\`;
+            this.#input.push({ kind: "text", data: reply });
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+    if (sessionId === undefined || !gate) return;
+    void gate
+      .osc52Write(sessionId, parsed.payload)
+      .then((outcome) => {
+        if (this.#disposed || this.#session?.id !== sessionId) return;
+        if (outcome.kind === "allowed") {
+          if (this.#clipboardBlocked) {
+            this.#clipboardBlocked = undefined;
+            this.#notify();
+          }
+          return;
+        }
+        const prev = this.#clipboardBlocked;
+        this.#clipboardBlocked = {
+          sessionId,
+          hostId: outcome.hostId,
+          access: "write",
+          count: prev?.sessionId === sessionId ? prev.count + 1 : 1,
+        };
+        this.#notify();
+      })
+      .catch(() => {});
   }
 
   get status(): TerminalStatus {
@@ -1289,7 +1444,7 @@ export class TerminalController {
 
   /** Focuses the terminal, unless a prompt is open: the prompt keeps focus. */
   focus(): void {
-    if (this.#prompts.length > 0 || this.#guardRequest) return;
+    if (this.#prompts.length > 0 || this.#guardRequest || this.#pasteQueue.length > 0) return;
     this.terminal.focus();
   }
 
@@ -1316,6 +1471,8 @@ export class TerminalController {
     this.#recorder?.dispose();
     this.#guardRequest?.resolve(false);
     this.#guardRequest = undefined;
+    this.#pasteQueue = [];
+    this.#clipboardBlocked = undefined;
     this.#input.close();
     this.#stopImeFix?.();
     this.#pin?.dispose();
@@ -1439,6 +1596,8 @@ export class TerminalController {
     );
     this.#guardRequest?.resolve(false);
     this.#guardRequest = undefined;
+    this.#pasteQueue = [];
+    this.#clipboardBlocked = undefined;
     this.#guard?.reset();
     this.#closeCompletion();
     this.#input.clear();

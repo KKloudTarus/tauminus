@@ -1,0 +1,384 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { render } from "vitest-browser-react";
+
+import {
+  type ClipboardAccess,
+  type ClipboardGateClient,
+  type GridSize,
+  type SessionClient,
+  type SessionEvents,
+  type SessionSpec,
+  type TerminalSession,
+  settingFromSpec,
+} from "@/ipc/index.ts";
+import { fakeSettings } from "@/ipc/fake-settings.ts";
+
+import "@/app/styles.css";
+
+import type { GuardSource } from "./command-guard.ts";
+import { type ConfigFeed, DEFAULT_TERMINAL_CONFIG, type TerminalConfig } from "./config.ts";
+import { TerminalController } from "./controller.ts";
+import { MAX_OSC52_PAYLOAD } from "./paste.ts";
+import { TerminalView } from "./TerminalView.tsx";
+
+type Policy = "deny" | "write" | "both";
+
+function grant(policy: Policy, access: ClipboardAccess): Policy {
+  if (policy === "both" || access === "read") return "both";
+  return "write";
+}
+
+function merge(a: Policy, b: Policy): Policy {
+  if (a === "both" || b === "both") return "both";
+  if (a === "write" || b === "write") return "write";
+  return "deny";
+}
+
+/**
+ * Mirrors the backend `ClipboardGate` + OS clipboard for browser-level tests:
+ * per-host decisions are stored in `fakeSettings`, per-session decisions in
+ * memory only, and the OS clipboard is touched only when allowed.
+ */
+class FakeClipboardBackend {
+  systemClipboard = "initial-clipboard";
+  readonly settings = fakeSettings();
+  readonly #sessionHosts = new Map<number, string | null>();
+  readonly #sessionGrants = new Map<number, Policy>();
+
+  registerSession(sessionId: number, hostId: string | null): void {
+    this.#sessionHosts.set(sessionId, hostId);
+  }
+
+  async #policyFor(sessionId: number): Promise<{ policy: Policy; hostId: string | null }> {
+    const hostId = this.#sessionHosts.get(sessionId) ?? null;
+    const views = await this.settings.list(hostId ?? undefined);
+    const entry = views.find((v) => v.id === "terminal.clipboard");
+    const raw = entry ? settingFromSpec(entry.value) : "deny";
+    const hostPolicy: Policy = raw === "write" || raw === "both" ? raw : "deny";
+    const sessionPolicy = this.#sessionGrants.get(sessionId) ?? "deny";
+    return { policy: merge(hostPolicy, sessionPolicy), hostId };
+  }
+
+  readonly client: ClipboardGateClient = {
+    osc52Write: async (sessionId, payload) => {
+      if (payload.length > MAX_OSC52_PAYLOAD) throw new Error("OSC 52 payload is over 1 MiB");
+      const { policy, hostId } = await this.#policyFor(sessionId);
+      if (policy !== "write" && policy !== "both") {
+        return { kind: "denied", hostId };
+      }
+      this.systemClipboard = atob(payload);
+      return { kind: "allowed" };
+    },
+    osc52Read: async (sessionId) => {
+      const { policy, hostId } = await this.#policyFor(sessionId);
+      if (policy !== "both") {
+        return { kind: "denied", hostId };
+      }
+      return { kind: "allowed", payload: btoa(this.systemClipboard) };
+    },
+    allowSession: async (sessionId, access) => {
+      const current = this.#sessionGrants.get(sessionId) ?? "deny";
+      this.#sessionGrants.set(sessionId, grant(current, access));
+    },
+    allowHost: async (sessionId, access) => {
+      const hostId = this.#sessionHosts.get(sessionId);
+      if (!hostId) throw new Error("no saved host");
+      const { policy } = await this.#policyFor(sessionId);
+      const next = grant(policy, access);
+      const settings = await this.settings.override(hostId, "terminal.clipboard", next);
+      return { hostId, settings };
+    },
+  };
+}
+
+class FakeSessions implements SessionClient {
+  #nextId = 1;
+  readonly writes = new Map<number, string[]>();
+
+  open(_spec: SessionSpec, _size: GridSize, _events: SessionEvents): Promise<TerminalSession> {
+    const id = this.#nextId++;
+    this.writes.set(id, []);
+    const session: TerminalSession = {
+      id,
+      write: async (data) => {
+        this.writes.get(id)?.push(data);
+      },
+      writeBytes: async () => {},
+      resize: async () => {},
+      acknowledge: async () => {},
+      close: async () => {},
+    };
+    return Promise.resolve(session);
+  }
+}
+
+class Feed implements ConfigFeed {
+  config: TerminalConfig;
+  listeners = new Set<() => void>();
+  constructor(config: Partial<TerminalConfig> = {}) {
+    this.config = { ...DEFAULT_TERMINAL_CONFIG, ...config };
+  }
+  current = () => this.config;
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+}
+
+const controllers: TerminalController[] = [];
+afterEach(() => {
+  for (const controller of controllers.splice(0)) controller.dispose();
+});
+
+const hostSpec = (hostId: string, label: string): SessionSpec => ({
+  kind: "host",
+  hostId,
+  label,
+  target: {
+    destination: { user: "ops", host: label, port: 22 },
+    route: { kind: "direct" },
+  },
+});
+
+const writeOut = (controller: TerminalController, text: string) =>
+  new Promise<void>((resolve) => {
+    controller.terminal.write(text, resolve);
+  });
+
+describe("OSC 52 clipboard policy", () => {
+  it("denies OSC 52 write by default and leaves the system clipboard unchanged", async () => {
+    const backend = new FakeClipboardBackend();
+    const sessions = new FakeSessions();
+    const controller = new TerminalController(sessions, {
+      spec: hostSpec("h-1", "app-box"),
+      clipboardGate: backend.client,
+    });
+    controllers.push(controller);
+
+    await render(
+      <div style={{ width: 640, height: 320 }}>
+        <TerminalView controller={controller} className="h-full w-full" />
+      </div>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    backend.registerSession(controller.sessionId!, "h-1");
+
+    await writeOut(controller, `\u001b]52;c;${btoa("stolen-or-pushed")}\u0007`);
+
+    await vi.waitFor(() => expect(controller.getClipboardBlocked()).toBeDefined());
+    expect(backend.systemClipboard).toBe("initial-clipboard");
+    expect(controller.getClipboardBlocked()?.hostId).toBe("h-1");
+  });
+
+  it("allowing one session does not allow another session on the same host and stays in memory only", async () => {
+    const backend = new FakeClipboardBackend();
+    const sessions = new FakeSessions();
+    const c1 = new TerminalController(sessions, {
+      spec: hostSpec("h-1", "app-box"),
+      clipboardGate: backend.client,
+    });
+    const c2 = new TerminalController(sessions, {
+      spec: hostSpec("h-1", "app-box"),
+      clipboardGate: backend.client,
+    });
+    controllers.push(c1, c2);
+
+    await render(
+      <div style={{ width: 640, height: 320 }}>
+        <TerminalView controller={c1} className="h-1/2 w-full" />
+        <TerminalView controller={c2} className="h-1/2 w-full" />
+      </div>,
+    );
+    await vi.waitFor(() => {
+      expect(c1.status.kind).toBe("running");
+      expect(c2.status.kind).toBe("running");
+    });
+    backend.registerSession(c1.sessionId!, "h-1");
+    backend.registerSession(c2.sessionId!, "h-1");
+
+    // First attempt on c1 is denied and surfaces the quiet mark.
+    await writeOut(c1, `\u001b]52;c;${btoa("from-s1")}\u0007`);
+    await vi.waitFor(() => expect(c1.getClipboardBlocked()).toBeDefined());
+    expect(backend.systemClipboard).toBe("initial-clipboard");
+
+    // Allow for session c1 only.
+    await c1.allowClipboard("session");
+    expect(c1.getClipboardBlocked()).toBeUndefined();
+
+    // c1 can now write to the system clipboard.
+    await writeOut(c1, `\u001b]52;c;${btoa("from-s1")}\u0007`);
+    await vi.waitFor(() => expect(backend.systemClipboard).toBe("from-s1"));
+
+    // Settings still hold default deny (session allow is in memory only).
+    const hostSettings = await backend.settings.list("h-1");
+    expect(settingFromSpec(hostSettings.find((v) => v.id === "terminal.clipboard")!.value)).toBe(
+      "deny",
+    );
+
+    // Another session c2 on the same host is still denied.
+    await writeOut(c2, `\u001b]52;c;${btoa("from-s2")}\u0007`);
+    await vi.waitFor(() => expect(c2.getClipboardBlocked()).toBeDefined());
+    expect(backend.systemClipboard).toBe("from-s1");
+  });
+
+  it("stores Allow for this host in settings so other sessions on that host can write", async () => {
+    const backend = new FakeClipboardBackend();
+    const sessions = new FakeSessions();
+    const c1 = new TerminalController(sessions, {
+      spec: hostSpec("h-1", "app-box"),
+      clipboardGate: backend.client,
+    });
+    const c2 = new TerminalController(sessions, {
+      spec: hostSpec("h-1", "app-box"),
+      clipboardGate: backend.client,
+    });
+    controllers.push(c1, c2);
+
+    await render(
+      <div style={{ width: 640, height: 320 }}>
+        <TerminalView controller={c1} className="h-1/2 w-full" />
+        <TerminalView controller={c2} className="h-1/2 w-full" />
+      </div>,
+    );
+    await vi.waitFor(() => {
+      expect(c1.status.kind).toBe("running");
+      expect(c2.status.kind).toBe("running");
+    });
+    backend.registerSession(c1.sessionId!, "h-1");
+    backend.registerSession(c2.sessionId!, "h-1");
+
+    await writeOut(c1, `\u001b]52;c;${btoa("first")}\u0007`);
+    await vi.waitFor(() => expect(c1.getClipboardBlocked()).toBeDefined());
+
+    await c1.allowClipboard("host");
+    const hostSettings = await backend.settings.list("h-1");
+    const entry = hostSettings.find((v) => v.id === "terminal.clipboard")!;
+    expect(settingFromSpec(entry.value)).toBe("write");
+    expect(entry.source).toBe("host");
+
+    // Second session on the same host is now allowed to write.
+    await writeOut(c2, `\u001b]52;c;${btoa("from-s2")}\u0007`);
+    await vi.waitFor(() => expect(backend.systemClipboard).toBe("from-s2"));
+  });
+
+  it("refuses OSC 52 read queries by default and sends no clipboard content", async () => {
+    const backend = new FakeClipboardBackend();
+    const sessions = new FakeSessions();
+    const controller = new TerminalController(sessions, {
+      spec: hostSpec("h-1", "app-box"),
+      clipboardGate: backend.client,
+    });
+    controllers.push(controller);
+
+    await render(
+      <div style={{ width: 640, height: 320 }}>
+        <TerminalView controller={controller} className="h-full w-full" />
+      </div>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    backend.registerSession(controller.sessionId!, "h-1");
+
+    await writeOut(controller, "\u001b]52;c;?\u0007");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sessions.writes.get(controller.sessionId!)).toEqual([]);
+
+    // Once host policy is set to "both", the read query receives the encoded clipboard.
+    await backend.settings.override("h-1", "terminal.clipboard", "both");
+    await writeOut(controller, "\u001b]52;c;?\u0007");
+    await vi.waitFor(() =>
+      expect(sessions.writes.get(controller.sessionId!)).toContain(
+        `\u001b]52;c;${btoa("initial-clipboard")}\u001b\\`,
+      ),
+    );
+  });
+});
+
+describe("multi-line paste confirmation and targets", () => {
+  it("shows target host, project and tab for a 3-line paste and sends nothing until confirmed", async () => {
+    const sessions = new FakeSessions();
+    const feed = new Feed({ paste: "ask" });
+    const controller = new TerminalController(sessions, {
+      spec: hostSpec("h-dev", "dev-box"),
+      config: feed,
+    });
+    controllers.push(controller);
+
+    const screen = await render(
+      <div style={{ width: 640, height: 320 }}>
+        <TerminalView
+          controller={controller}
+          project="/srv/api"
+          tab="deploy"
+          className="h-full w-full"
+        />
+      </div>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+
+    controller.terminal.paste("echo one\necho two\necho three");
+
+    const dialog = screen.getByTestId("paste-dialog");
+    await expect.element(dialog).toBeVisible();
+    const target = screen.getByTestId("paste-target");
+    await expect.element(target).toHaveTextContent("Target: dev-box / /srv/api / deploy");
+
+    // Nothing has been sent before confirmation.
+    expect(sessions.writes.get(controller.sessionId!)).toEqual([]);
+
+    // Cancel sends nothing.
+    await screen.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(sessions.writes.get(controller.sessionId!)).toEqual([]);
+
+    // Confirming sends the 3-line paste.
+    controller.terminal.paste("echo one\necho two\necho three");
+    await expect.element(screen.getByTestId("paste-dialog")).toBeVisible();
+    await screen.getByRole("button", { name: "Paste" }).click();
+    await vi.waitFor(() =>
+      expect(sessions.writes.get(controller.sessionId!)?.join("")).toContain("echo one"),
+    );
+  });
+
+  it("still asks for multi-line paste on a prod host even when terminal.paste is always", async () => {
+    const sessions = new FakeSessions();
+    const feed = new Feed({ paste: "always" });
+    const guard: GuardSource = {
+      active: () => true,
+      prod: () => true,
+      name: () => "prod-db",
+      subscribe: () => () => {},
+      check: async () => ({ class: "clean", findings: [], incomplete: false }),
+    };
+    const controller = new TerminalController(sessions, {
+      spec: hostSpec("h-prod", "prod-db"),
+      config: feed,
+      guard,
+    });
+    controllers.push(controller);
+
+    const screen = await render(
+      <div style={{ width: 640, height: 320 }}>
+        <TerminalView
+          controller={controller}
+          project="/srv/prod"
+          tab="db-shell"
+          className="h-full w-full"
+        />
+      </div>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+
+    controller.terminal.paste("echo one\necho two\necho three");
+
+    const dialog = screen.getByTestId("guard-dialog");
+    await expect.element(dialog).toBeVisible();
+    const target = screen.getByTestId("paste-target");
+    await expect.element(target).toHaveTextContent("Target: prod-db / /srv/prod / db-shell");
+
+    // Nothing sent until confirmed.
+    expect(sessions.writes.get(controller.sessionId!)).toEqual([]);
+  });
+});
