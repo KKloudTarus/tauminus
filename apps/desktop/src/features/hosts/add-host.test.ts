@@ -12,14 +12,18 @@ import {
   emptyForm,
   failureOf,
   formFrom,
+  hostOf,
+  identityUser,
   importedCommand,
   limitsOf,
   otherIdentities,
+  parseOptions,
   toInput,
   validate,
   withAuth,
   withChoice,
   withIdentity,
+  withIdentityUser,
 } from "./add-host.ts";
 
 function identity(id: string, publicKey: string | null = "ssh-ed25519 AAAA"): IdentityView {
@@ -146,6 +150,39 @@ describe("Add host validation", () => {
     expect(validate({ ...emptyForm(), name: "x", host: "db", user: "me@corp.example" })).toEqual(
       {},
     );
+  });
+
+  it("takes the host alone: no user, no port, and an IPv6 address sent without brackets", () => {
+    const at = (host: string) => validate({ ...filled(), host }).host;
+    expect(at("ops@db")).toBe("Enter the user in User name, and only the host here");
+    expect(at("db:2222")).toBe("Enter the port in Port, and only the host here");
+    expect(at("[::1]:2222")).toBe("Enter the port in Port, and only the host here");
+    expect(at("[db]")).toBe("Use a host name, an IPv4 address or an IPv6 address");
+    expect(at(" [2001:db8::1] ")).toBeUndefined();
+    expect(hostOf(" [2001:db8::1] ")).toBe("2001:db8::1");
+    expect(hostOf("db.internal")).toBe("db.internal");
+    expect(toInput({ ...filled(), host: "[::1]" }).address).toBe("::1");
+  });
+
+  it("refuses a User name other than the one the chosen vault identity signs in as", () => {
+    const alice = { ...WORK, user: "alice" };
+    const form = { ...filled([alice]), user: "bob" };
+    expect(identityUser(form, [alice])).toEqual({ name: "work key", user: "alice" });
+    expect(validate(form, [alice])).toEqual({
+      user: "work key signs in as alice: enter alice, or choose another identity",
+    });
+    expect(validate({ ...form, user: "alice" }, [alice])).toEqual({});
+    // Only a vault identity names a user: the agent, a password or a key file never do.
+    expect(validate({ ...form, auth: "agent" }, [alice])).toEqual({});
+    expect(validate({ ...form, identity: KEY_FILE, keyFile: "~/.ssh/id" }, [alice])).toEqual({});
+    expect(validate({ ...form, identity: "work" }, [WORK])).toEqual({});
+  });
+
+  it("fills an empty User name with the chosen identity's, and keeps a typed one", () => {
+    const alice = { ...WORK, user: "alice" };
+    expect(withIdentityUser(emptyForm([alice]), [alice]).user).toBe("alice");
+    expect(withIdentityUser({ ...emptyForm([alice]), user: "bob" }, [alice]).user).toBe("bob");
+    expect(withIdentityUser(emptyForm([WORK]), [WORK]).user).toBe("");
   });
 
   it("asks for an identity, or a key file's path, only when a key signs in", () => {
@@ -356,6 +393,117 @@ describe("Add host saving", () => {
     expect(limitsOf(filled())).toBeNull();
     expect(limitsOf({ ...filled(), timeout: " 30 " })).toEqual({ timeout: 30, keepalive: null });
     expect(limitsOf({ ...filled(), keepalive: "0" })).toEqual({ timeout: null, keepalive: 0 });
+  });
+});
+
+const settingsOf = (text: string) => {
+  const parsed = parseOptions(text);
+  if (!parsed.ok) throw new Error(parsed.error);
+  return parsed.settings;
+};
+const errorOf = (text: string) => {
+  const parsed = parseOptions(text);
+  return parsed.ok ? undefined : parsed.error;
+};
+
+describe("Other options", () => {
+  it("takes ForwardAgent, SetEnv and IdentityAgent, as ssh -o writes them, in any case", () => {
+    expect(
+      settingsOf(
+        [
+          "# from the old config",
+          "forwardagent=yes",
+          "",
+          'SetEnv LANG=C.UTF-8 GREETING="hello there" LANG=ignored',
+          "IdentityAgent = ~/.1password/agent.sock",
+        ].join("\n"),
+      ),
+    ).toEqual({
+      forwardAgent: true,
+      env: [
+        { name: "LANG", value: "C.UTF-8" },
+        { name: "GREETING", value: "hello there" },
+      ],
+      identityAgent: "~/.1password/agent.sock",
+    });
+    expect(settingsOf("")).toEqual({});
+    for (const agent of ["none", "SSH_AUTH_SOCK", "$AGENT", "${AGENT}", "/run/agent.sock"]) {
+      expect(settingsOf(`IdentityAgent ${agent}`)).toEqual({ identityAgent: agent });
+    }
+  });
+
+  it("refuses what another field sets, any command, and options Tauminus does not use", () => {
+    expect(errorOf("User root")).toBe("Line 1: Set the user in User name");
+    expect(errorOf("ForwardAgent yes\nProxyJump bastion")).toBe(
+      "Line 2: Set jump hosts in Jump host / proxy",
+    );
+    for (const name of ["ProxyCommand", "LocalCommand", "RemoteCommand", "KnownHostsCommand"]) {
+      expect(errorOf(`${name} nc %h %p`)).toBe(
+        "Line 1: Tauminus never runs a command from a host's options",
+      );
+    }
+    expect(errorOf("StrictHostKeyChecking no")).toBe(
+      "Line 1: Host keys are always checked, in Verify identity",
+    );
+    expect(errorOf("Compression yes")).toBe("Line 1: Tauminus does not use Compression");
+    expect(errorOf("-oForwardAgent=yes")).toBe(
+      "Line 1: Write an option as Name value, or Name=value",
+    );
+  });
+
+  it("refuses values the backend would, at the line that holds them", () => {
+    expect(errorOf("ForwardAgent maybe")).toBe("Line 1: ForwardAgent takes yes or no");
+    expect(errorOf("SetEnv 1BAD=x")).toBe("Line 1: SetEnv takes NAME=value pairs");
+    expect(errorOf("SetEnv NOVALUE")).toBe("Line 1: SetEnv takes NAME=value pairs");
+    expect(errorOf('SetEnv A="open')).toBe("Line 1: A quote in SetEnv is not closed");
+    expect(errorOf(`SetEnv A=${"x".repeat(1025)}`)).toBe(
+      "Line 1: The value of A is too long, or holds a control character",
+    );
+    const many = Array.from({ length: 33 }, (_, i) => `V${i}=x`).join(" ");
+    expect(errorOf(`SetEnv ${many}`)).toBe("Line 1: SetEnv takes at most 32 variables");
+    expect(errorOf("IdentityAgent agent.sock")).toBe("Line 1: agent.sock is not an absolute path");
+    expect(errorOf("IdentityAgent $1x")).toBe("Line 1: $1x is not a variable name");
+    expect(validate({ ...filled(), options: "Compression yes" }).options).toBe(
+      "Line 1: Tauminus does not use Compression",
+    );
+  });
+
+  it("sends what it holds, and unsets what it leaves out, so the group's value applies", () => {
+    const input = toInput({ ...filled(), options: "ForwardAgent no\nSetEnv TZ=UTC" });
+    expect(input.settings).toMatchObject({
+      forwardAgent: false,
+      env: [{ name: "TZ", value: "UTC" }],
+      identityAgent: null,
+    });
+    const host = saved({ forwardAgent: true, identityAgent: "SSH_AUTH_SOCK" });
+    expect(toInput({ ...formFrom(host, []), options: "" }, host).settings).toMatchObject({
+      forwardAgent: null,
+      env: null,
+      identityAgent: null,
+    });
+  });
+
+  it("reads a saved host's options back, quoting a value with spaces, as they were", () => {
+    const env = [
+      { name: "GREETING", value: 'say "hi" \\ there' },
+      { name: "EMPTY", value: "" },
+    ];
+    const host = saved({ forwardAgent: false, env, identityAgent: "${AGENT}" });
+    const form = formFrom(host, []);
+    expect(form.options).toBe(
+      'ForwardAgent no\nSetEnv GREETING="say \\"hi\\" \\\\ there" EMPTY=\nIdentityAgent ${AGENT}',
+    );
+    expect(toInput(form, host).settings).toMatchObject({
+      forwardAgent: false,
+      env,
+      identityAgent: "${AGENT}",
+    });
+  });
+
+  it("keeps a saved host's protocol, which an absent one would turn to SSH", () => {
+    const mosh = { ...saved(), protocol: "mosh" as const };
+    expect(toInput(formFrom(mosh, []), mosh).protocol).toBe("mosh");
+    expect(toInput(filled()).protocol).toBeUndefined();
   });
 });
 

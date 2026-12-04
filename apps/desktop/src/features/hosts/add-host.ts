@@ -63,6 +63,8 @@ export interface HostForm {
   /** Seconds; empty keeps the Connections setting. */
   keepalive: string;
   timeout: string;
+  /** Other options, one `Name value` per line: see {@link parseOptions}. */
+  options: string;
 }
 
 /** A field that can be wrong, so its message shows at it (4.4-R4). */
@@ -75,8 +77,12 @@ export type FormField =
   | "keyFile"
   | "jump"
   | "keepalive"
-  | "timeout";
+  | "timeout"
+  | "options";
 export type FieldErrors = Partial<Record<FormField, string>>;
+
+/** The fields inside Advanced: a submit with one wrong opens it. */
+export const ADVANCED_FIELDS: readonly FormField[] = ["jump", "keepalive", "timeout", "options"];
 
 const SECURITY_KEY = /^sk-/;
 
@@ -113,6 +119,7 @@ export function emptyForm(identities: readonly IdentityView[] = []): HostForm {
       jump: "",
       keepalive: "",
       timeout: "",
+      options: "",
     },
     "key",
     identities,
@@ -152,6 +159,51 @@ export function withChoice(form: HostForm, identity: string): HostForm {
 /** Signs in with vault identity `id` next time, by the method its key needs. */
 export function withIdentity(form: HostForm, identity: IdentityView): HostForm {
   return { ...form, auth: isSecurityKey(identity) ? "fido2" : "key", identity: identity.id };
+}
+
+/**
+ * The vault identity the form signs in with, when it names a user: that
+ * user replaces the host's (ADR 0007), so the form must say the same.
+ */
+export function identityUser(
+  form: HostForm,
+  identities: readonly IdentityView[],
+): { name: string; user: string } | undefined {
+  if (form.auth !== "key" && form.auth !== "fido2") return undefined;
+  const chosen = identities.find((i) => i.id === form.identity);
+  return chosen?.user ? { name: chosen.name, user: chosen.user } : undefined;
+}
+
+/** Fills an empty User name with the user of the chosen identity. */
+export function withIdentityUser(form: HostForm, identities: readonly IdentityView[]): HostForm {
+  const signs = identityUser(form, identities);
+  return signs && form.user.trim() === "" ? { ...form, user: signs.user } : form;
+}
+
+/**
+ * The address the Host name or IP field holds, with the brackets an IPv6
+ * address may be typed in taken off: the host is saved without them. A
+ * name in brackets keeps them, and fails the check.
+ */
+export function hostOf(text: string): string {
+  const host = text.trim();
+  const bracketed = /^\[([^\]]*:[^\]]*)\]$/.exec(host);
+  return bracketed ? (bracketed[1] ?? "") : host;
+}
+
+/** Why `text` is not an address alone, or undefined when it is one. */
+function hostProblem(text: string): string | undefined {
+  if (text.trim() === "") return "Enter a host name or IP address";
+  if (text.includes("@")) return "Enter the user in User name, and only the host here";
+  const host = hostOf(text);
+  if (/^[^:]+:\d*$/.test(host) || /^\[[^\]]*\]:\d*$/.test(host)) {
+    return "Enter the port in Port, and only the host here";
+  }
+  const parsed = parseDestination(host.includes(":") ? `[${host}]` : host, 0);
+  const alone = parsed.ok && parsed.value.user === "" && parsed.value.port === 0;
+  return alone && parsed.value.host === host
+    ? undefined
+    : "Use a host name, an IPv4 address or an IPv6 address";
 }
 
 /**
@@ -208,17 +260,11 @@ function seconds(text: string, min: number, max: number): boolean {
 }
 
 /** Each field's message, or none when the field is right. O(n). */
-export function validate(form: HostForm): FieldErrors {
+export function validate(form: HostForm, identities: readonly IdentityView[] = []): FieldErrors {
   const errors: FieldErrors = {};
   if (form.name.trim() === "") errors.name = "Enter a name for this host";
-  const host = form.host.trim();
-  if (host === "") errors.host = "Enter a host name or IP address";
-  else {
-    const parsed = parseDestination(
-      host.includes(":") && !host.startsWith("[") ? `[${host}]` : host,
-    );
-    if (!parsed.ok) errors.host = "Use a host name, an IPv4 address or an IPv6 address";
-  }
+  const host = hostProblem(form.host);
+  if (host) errors.host = host;
   const port = form.port.trim();
   if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65_535) {
     errors.port = "Port must be 1 to 65535";
@@ -227,6 +273,11 @@ export function validate(form: HostForm): FieldErrors {
   if (user === "") errors.user = "Enter the user name to log in as";
   else if (!USER.test(user) || user.startsWith("-")) {
     errors.user = "Use letters, digits, dot, dash, underscore or @, not starting with a dash";
+  } else {
+    const signs = identityUser(form, identities);
+    if (signs && signs.user !== user) {
+      errors.user = `${signs.name} signs in as ${signs.user}: enter ${signs.user}, or choose another identity`;
+    }
   }
   if (form.auth === "key" || form.auth === "fido2") {
     if (form.identity === "") errors.identity = "Choose an identity";
@@ -247,7 +298,149 @@ export function validate(form: HostForm): FieldErrors {
     errors.keepalive = "Keepalive must be 0 to 300 seconds";
   }
   if (!seconds(form.timeout, 5, 120)) errors.timeout = "Timeout must be 5 to 120 seconds";
+  const options = parseOptions(form.options);
+  if (!options.ok) errors.options = options.error;
   return errors;
+}
+
+/** Where an option that Other options does not take is set instead. */
+const ELSEWHERE: Record<string, string> = {
+  hostname: "Set the host in Host name or IP",
+  user: "Set the user in User name",
+  port: "Set the port in Port",
+  proxyjump: "Set jump hosts in Jump host / proxy",
+  serveraliveinterval: "Set it in Keepalive",
+  connecttimeout: "Set it in Connect timeout",
+  identityfile: "Choose the key in Authentication",
+  identitiesonly: "Authentication sets it from the key you choose",
+  preferredauthentications: "Choose the method in Authentication",
+  pubkeyauthentication: "Choose the method in Authentication",
+  passwordauthentication: "Choose the method in Authentication",
+  stricthostkeychecking: "Host keys are always checked, in Verify identity",
+  userknownhostsfile: "Host keys are always checked, in Verify identity",
+  globalknownhostsfile: "Host keys are always checked, in Verify identity",
+  proxycommand: "Tauminus never runs a command from a host's options",
+  localcommand: "Tauminus never runs a command from a host's options",
+  permitlocalcommand: "Tauminus never runs a command from a host's options",
+  remotecommand: "Tauminus never runs a command from a host's options",
+  knownhostscommand: "Tauminus never runs a command from a host's options",
+};
+
+/** The backend's limits on a host's environment (`EnvVar::parse`). */
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const MAX_ENV = 32;
+const MAX_ENV_VALUE = 1024;
+// oxlint-disable-next-line no-control-regex -- the control characters ssh refuses
+const CONTROL = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/;
+
+/**
+ * `SetEnv`'s words, as ssh splits them: on spaces, but not inside double
+ * quotes, where `\"` and `\\` stand for `"` and `\`. Undefined when a quote
+ * is left open. O(n).
+ */
+function words(text: string): string[] | undefined {
+  const out: string[] = [];
+  let word: string | undefined;
+  let quoted = false;
+  for (let at = 0; at < text.length; at += 1) {
+    const c = text[at] ?? "";
+    if (quoted && c === "\\" && (text[at + 1] === '"' || text[at + 1] === "\\")) {
+      word = (word ?? "") + text[at + 1];
+      at += 1;
+    } else if (c === '"') {
+      quoted = !quoted;
+      word ??= "";
+    } else if (!quoted && /\s/.test(c)) {
+      if (word !== undefined) out.push(word);
+      word = undefined;
+    } else {
+      word = (word ?? "") + c;
+    }
+  }
+  if (quoted) return undefined;
+  if (word !== undefined) out.push(word);
+  return out;
+}
+
+/** An agent `IdentityAgent` names, or why the backend would refuse it. */
+function agentProblem(value: string): string | undefined {
+  if (value === "" || value.length > 4096 || CONTROL.test(value)) {
+    return "IdentityAgent takes none, SSH_AUTH_SOCK, $NAME or an absolute path";
+  }
+  if (value.startsWith("$")) {
+    return /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$/.test(value)
+      ? undefined
+      : `${value} is not a variable name`;
+  }
+  if (/^none$/i.test(value) || value === "SSH_AUTH_SOCK") return undefined;
+  const absolute = value.startsWith("/") || value === "~" || value.startsWith("~/");
+  return absolute ? undefined : `${value} is not an absolute path`;
+}
+
+/**
+ * Other options, as `ssh -o` writes them: `Name value` or `Name=value`, one
+ * per line, names in any case; blank lines and `#` comments are skipped.
+ * Only what the SSH backend honours is taken: `ForwardAgent yes|no`,
+ * `SetEnv NAME=value …` and `IdentityAgent`. Any other option is refused
+ * with where to set it, or why Tauminus does not use it (ADR 0005). O(n).
+ */
+export function parseOptions(
+  text: string,
+): { ok: true; settings: SettingsSpec } | { ok: false; error: string } {
+  const settings: SettingsSpec = {};
+  for (const [at, raw] of text.split("\n").entries()) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const match = /^([A-Za-z]+)\s*(?:=\s*|\s+)(.*)$/.exec(line);
+    const fail = (why: string) => ({ ok: false as const, error: `Line ${at + 1}: ${why}` });
+    if (!match) return fail("Write an option as Name value, or Name=value");
+    const name = match[1] ?? "";
+    const value = (match[2] ?? "").trim();
+    const key = name.toLowerCase();
+    if (key === "forwardagent") {
+      if (!/^(yes|no)$/i.test(value)) return fail("ForwardAgent takes yes or no");
+      settings.forwardAgent = value.toLowerCase() === "yes";
+    } else if (key === "setenv") {
+      const pairs = words(value);
+      if (pairs === undefined) return fail("A quote in SetEnv is not closed");
+      const env = [...(settings.env ?? [])];
+      for (const pair of pairs) {
+        const split = pair.indexOf("=");
+        const envName = split < 0 ? pair : pair.slice(0, split);
+        const envValue = pair.slice(split + 1);
+        if (split < 0 || !ENV_NAME.test(envName)) return fail("SetEnv takes NAME=value pairs");
+        if (envValue.length > MAX_ENV_VALUE || CONTROL.test(envValue)) {
+          return fail(`The value of ${envName} is too long, or holds a control character`);
+        }
+        // As OpenSSH does: the first value of a name is the one sent.
+        if (!env.some((e) => e.name === envName)) env.push({ name: envName, value: envValue });
+      }
+      if (env.length > MAX_ENV) return fail(`SetEnv takes at most ${MAX_ENV} variables`);
+      settings.env = env;
+    } else if (key === "identityagent") {
+      const problem = agentProblem(value);
+      if (problem) return fail(problem);
+      settings.identityAgent = value;
+    } else {
+      return fail(ELSEWHERE[key] ?? `Tauminus does not use ${name}`);
+    }
+  }
+  return { ok: true, settings };
+}
+
+/** A `SetEnv` value as {@link words} reads it back. */
+const envWord = (value: string) =>
+  /[\s"\\]/.test(value) ? `"${value.replaceAll(/["\\]/g, (c) => `\\${c}`)}"` : value;
+
+/** Other options from a saved host's settings, as {@link parseOptions} reads them. */
+function optionsText(s: SettingsSpec): string {
+  const lines: string[] = [];
+  if (s.forwardAgent != null) lines.push(`ForwardAgent ${s.forwardAgent ? "yes" : "no"}`);
+  if (s.env?.length) {
+    lines.push(`SetEnv ${s.env.map((e) => `${e.name}=${envWord(e.value)}`).join(" ")}`);
+  }
+  if (s.identityAgent) lines.push(`IdentityAgent ${s.identityAgent}`);
+  return lines.join("\n");
 }
 
 /** The fields Add host shows, from a saved host, as a later step reopens it. */
@@ -260,6 +453,7 @@ export function formFrom(host: HostView, identities: readonly IdentityView[]): H
     port: String(s.port ?? 22),
     user: s.user ?? "",
     jump: jumpText(s),
+    options: optionsText(s),
   };
   if (s.identity) return withIdentityId(base, s.identity, identities);
   if (s.identityFiles?.length) {
@@ -309,13 +503,22 @@ export function toInput(form: HostForm, saved?: HostView): HostInput {
   settings.port = Number(form.port.trim());
   Object.assign(settings, authSettings(form));
   if (importedCommand(saved) === undefined) Object.assign(settings, routeSettings(form, saved));
+  // What Other options leaves out is unset, so the group's value applies.
+  const options = parseOptions(form.options);
+  Object.assign(
+    settings,
+    { forwardAgent: null, env: null, identityAgent: null },
+    options.ok ? options.settings : {},
+  );
   return {
     id: saved?.id ?? null,
     label: form.name.trim(),
-    address: form.host.trim(),
+    address: hostOf(form.host),
     group: saved?.group ?? null,
     tags: saved?.tags ?? [],
     settings,
+    // Absent would be SSH: a saved Mosh host stays one.
+    ...(saved && { protocol: saved.protocol }),
   };
 }
 

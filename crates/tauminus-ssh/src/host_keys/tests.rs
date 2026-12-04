@@ -274,6 +274,7 @@ async fn a_changed_key_names_the_saved_key_too() {
                     saved_algorithm: "ssh-ed25519".into(),
                     saved_fingerprint: fingerprint(ED1),
                     replaceable: false,
+                    shared: false,
                 },
                 "the saved line is in a file Tauminus never writes"
             );
@@ -404,7 +405,8 @@ async fn a_line_shared_with_other_hosts_is_never_replaced() {
         )
         .await;
         assert!(
-            matches!(&result, Err(ConnectError::HostKeyChanged { detail, .. }) if !detail.replaceable),
+            matches!(&result, Err(ConnectError::HostKeyChanged { detail, .. })
+                if !detail.replaceable && detail.shared),
             "{shared}: {result:?}"
         );
         assert_eq!(std::fs::read_to_string(fixture.own()).unwrap(), shared);

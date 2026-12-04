@@ -13,7 +13,7 @@ import type { AppShell } from "@/app/shell.ts";
 import { Button } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { Dialog } from "@/design/Dialog.tsx";
-import { Field, TextInput } from "@/design/Field.tsx";
+import { Field, TextInput, Textarea } from "@/design/Field.tsx";
 import { Check, ChevronDown, ChevronRight, Warning, WarningCircle } from "@/design/icons.tsx";
 import { Select, type SelectOption } from "@/design/Select.tsx";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
@@ -29,6 +29,7 @@ import type {
 } from "@/ipc/index.ts";
 
 import {
+  ADVANCED_FIELDS,
   AUTH_METHODS,
   type Failure,
   type FormField,
@@ -44,6 +45,7 @@ import {
   failureOf,
   formFrom,
   identitiesFor,
+  identityUser,
   importedCommand,
   limitsOf,
   otherIdentities,
@@ -53,6 +55,7 @@ import {
   withAuth,
   withChoice,
   withIdentity,
+  withIdentityUser,
 } from "./add-host.ts";
 import { messageOf } from "./hosts-store.ts";
 
@@ -75,15 +78,24 @@ export interface AddHostDialogProps {
   shell: AppShell;
   /** Vault identities; empty while the vault is locked. */
   identities: readonly IdentityView[];
-  /** A saved host to set up, as an imported one, instead of a new host. */
+  /**
+   * A saved host to check, as an imported one, instead of a new host: its
+   * fields start filled, and an imported ProxyCommand shows read-only.
+   */
   host?: HostView;
   onClose: () => void;
 }
 
 export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialogProps) {
+  // An empty User name takes the chosen identity's user, which signs in anyway.
   const [form, setForm] = useState<HostForm>(() =>
-    host ? formFrom(host, identities) : emptyForm(identities),
+    withIdentityUser(host ? formFrom(host, identities) : emptyForm(identities), identities),
   );
+  // The form as shown now, for a try that ends after it changed.
+  const latest = useRef(form);
+  useEffect(() => {
+    latest.current = form;
+  }, [form]);
   const [initial] = useState(form);
   const [touched, setTouched] = useState<ReadonlySet<FormField>>(new Set());
   const [submitted, setSubmitted] = useState(false);
@@ -93,7 +105,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
   const [busy, setBusy] = useState<string>();
   const [asking, setAsking] = useState<Asking>();
   const [advanced, setAdvanced] = useState(
-    () => form.jump !== "" || importedCommand(host) !== undefined,
+    () => form.jump !== "" || form.options !== "" || importedCommand(host) !== undefined,
   );
   const formId = useId();
 
@@ -122,13 +134,15 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     [],
   );
 
-  const errors = validate(form);
+  const errors = validate(form, identities);
   const shown = (field: FormField) => (submitted || touched.has(field) ? errors[field] : undefined);
   const touch = (field: FormField) => () =>
     setTouched((seen) => (seen.has(field) ? seen : new Set(seen).add(field)));
   const set = (patch: Partial<HostForm>) => setForm((f) => ({ ...f, ...patch }));
   const valid = (): boolean => {
     setSubmitted(true);
+    // A wrong field inside Advanced shows only with Advanced open.
+    if (ADVANCED_FIELDS.some((field) => errors[field])) setAdvanced(true);
     return Object.keys(errors).length === 0;
   };
   const target = `${form.user.trim()}@${form.host.trim()}:${form.port.trim()}`;
@@ -198,6 +212,9 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     if (busy !== undefined || !valid()) return;
     const mine = ++attempt.current;
     const input = toInput(form, host);
+    const sent = (now: HostForm) =>
+      JSON.stringify([toInput(now, host), limitsOf(now)]) ===
+      JSON.stringify([input, limitsOf(form)]);
     setFailure(undefined);
     setBusy(`Connecting to ${target}…`);
     try {
@@ -206,6 +223,17 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
       if (result.kind === "hostKeyChanged") {
         setVerify({ kind: "changed", view: result });
         setStep("verify");
+        return;
+      }
+      if (!sent(latest.current)) {
+        // Edited while the try ran: saving the values tried would drop the edit.
+        setVerify(undefined);
+        setStep("connection");
+        setFailure({
+          kind: "other",
+          title: "The form changed while connecting",
+          message: "Nothing was saved. Connect again to try what it holds now.",
+        });
         return;
       }
       await persist(input);
@@ -268,7 +296,9 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     const { view } = verify;
     const reason = view.replaceable
       ? undefined
-      : `The saved key is in ${fileOf(view.recorded)}, which Tauminus never edits`;
+      : view.shared
+        ? "The saved line pins other hosts too, so Tauminus leaves it to you"
+        : `The saved key is in ${fileOf(view.recorded)}, which Tauminus never edits`;
     body = <ChangedKey view={view} />;
     footer = (
       <>
@@ -341,8 +371,12 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
   return (
     <Dialog
       size="md"
-      title="Add host"
-      description="Connect over SSH, check the environment, then open it as a host."
+      title={host ? `Check ${host.label}` : "Add host"}
+      description={
+        host
+          ? "Connect, verify its identity, and save what you changed."
+          : "Connect over SSH, check the environment, then open it as a host."
+      }
       dirty={dirty}
       onClose={onClose}
       footer={footer}
@@ -361,6 +395,15 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
 
 /** `~/.ssh/known_hosts` from `~/.ssh/known_hosts:3`. */
 const fileOf = (recorded: string) => recorded.replace(/:\d+$/, "");
+/** `3` from `~/.ssh/known_hosts:3`. */
+const lineOf = (recorded: string) => /:(\d+)$/.exec(recorded)?.[1] ?? "";
+/** `text` in single quotes, as a POSIX shell reads it. */
+const quoted = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
+/** `text` for a POSIX shell: as it is when safe, else quoted, with a leading `~/` outside. */
+const shellWord = (text: string) => {
+  if (/^[\w./:@%+=,~-]+$/.test(text) && !/^~[^/]/.test(text)) return text;
+  return text.startsWith("~/") ? `~/${quoted(text.slice(2))}` : quoted(text);
+};
 
 function Steps({ now, failed }: { now: Step; failed: boolean }) {
   const at = STEPS.indexOf(now);
@@ -489,15 +532,35 @@ function ChangedKey({ view }: { view: Changed }) {
             ],
           ]}
         />
-        {!view.replaceable && (
-          <p className="m-0 text-xs text-muted">
-            Tauminus never edits {fileOf(view.recorded)}. If the new key is right, remove the old
-            one there, as <code className="font-mono">ssh-keygen -R {JSON.stringify(name)}</code>{" "}
-            does, then connect again.
-          </p>
-        )}
+        {!view.replaceable && <KeyAdvice view={view} name={name} />}
       </div>
     </div>
+  );
+}
+
+/**
+ * What to do about a saved key Tauminus does not replace: the file and line
+ * that hold it, and a way to remove it that keeps other hosts' keys pinned.
+ */
+function KeyAdvice({ view, name }: { view: Changed; name: string }) {
+  const file = fileOf(view.recorded);
+  const line = lineOf(view.recorded);
+  if (view.shared) {
+    return (
+      <p className="m-0 text-xs text-muted">
+        Line {line} of {file} pins other hosts too. If the new key is right, edit that line and take
+        out only {name}, so the other hosts stay pinned, then connect again.
+      </p>
+    );
+  }
+  return (
+    <p className="m-0 text-xs text-muted">
+      Tauminus never edits {file}. If the new key is right, remove line {line} there, as{" "}
+      <code className="font-mono" data-testid="remove-key-command">
+        ssh-keygen -R {shellWord(name)} -f {shellWord(file)}
+      </code>{" "}
+      does, then connect again.
+    </p>
   );
 }
 
@@ -549,6 +612,7 @@ function ConnectionStep({
     { value: KEY_FILE, label: "Key file on this computer" },
   ];
   const others = failure?.kind === "auth" ? otherIdentities(form, identities) : [];
+  const signs = identityUser(form, identities);
   return (
     <form id={formId} noValidate onSubmit={onSubmit}>
       {failure && (
@@ -572,7 +636,9 @@ function ConnectionStep({
                   <Button
                     key={identity.id}
                     size="sm"
-                    onClick={() => onRetry(withIdentity(form, identity))}
+                    onClick={() =>
+                      onRetry(withIdentityUser(withIdentity(form, identity), identities))
+                    }
                   >
                     {identity.name}
                   </Button>
@@ -632,7 +698,12 @@ function ConnectionStep({
           </Field>
         </div>
         <div className="mt-3 flex gap-3">
-          <Field className="min-w-0 flex-1" label="User name" error={shown("user")}>
+          <Field
+            className="min-w-0 flex-1"
+            label="User name"
+            {...(signs && { hint: `${signs.name} signs in as ${signs.user}` })}
+            error={shown("user")}
+          >
             {(control) => (
               <TextInput
                 {...control}
@@ -674,7 +745,8 @@ function ConnectionStep({
               options={AUTH_METHODS.map(([value, label]) => ({ value, label }))}
               onChange={(value) => {
                 const method = authMethod(value);
-                if (method) setForm((f) => withAuth(f, method, identities));
+                if (method)
+                  setForm((f) => withIdentityUser(withAuth(f, method, identities), identities));
               }}
             />
           </div>
@@ -688,7 +760,9 @@ function ConnectionStep({
                 value={form.identity}
                 options={identityOptions}
                 placeholder="Choose an identity"
-                onChange={(value) => setForm((f) => withChoice(f, value))}
+                onChange={(value) =>
+                  setForm((f) => withIdentityUser(withChoice(f, value), identities))
+                }
               />
               {shown("identity") && (
                 <p className="tm-field-error" role="alert">
@@ -803,6 +877,25 @@ function ConnectionStep({
               )}
             </Field>
           </div>
+          <Field
+            label="Other options"
+            hint="One per line: ForwardAgent, SetEnv or IdentityAgent"
+            error={shown("options")}
+          >
+            {(control) => (
+              <Textarea
+                {...control}
+                rows={2}
+                className="font-mono"
+                spellCheck={false}
+                autoComplete="off"
+                placeholder="ForwardAgent=yes"
+                value={form.options}
+                onBlur={touch("options")}
+                onChange={(e) => set({ options: e.target.value })}
+              />
+            )}
+          </Field>
         </div>
       )}
     </form>

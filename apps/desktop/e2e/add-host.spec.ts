@@ -5,6 +5,7 @@
 // in `src/ipc/fake-host-test.ts`: `prompt.test` asks to trust its key, then
 // the password `secret`; `changed.test` presents a changed key Tauminus saved;
 // `changed-ssh.test` one saved in ~/.ssh; `offline.test` does not answer.
+// Any other host cannot be resolved.
 
 import { type Page, expect, test } from "@playwright/test";
 import { frame } from "./pages/index.ts";
@@ -86,5 +87,24 @@ test("a changed key saved in ~/.ssh cannot be replaced here", async ({ page }) =
   await page.keyboard.press("Enter");
   const replace = button(page, "Replace saved key and continue");
   await expect(replace).toHaveAttribute("aria-disabled", "true");
-  await expect(dialog(page)).toContainText("ssh-keygen -R");
+  await expect(dialog(page).getByTestId("remove-key-command")).toHaveText(
+    "ssh-keygen -R changed-ssh.test -f ~/.ssh/known_hosts",
+  );
+});
+
+test("a saved host's environment is checked from its menu, with its entries filled", async ({
+  page,
+}) => {
+  await frame(page).addHost({ name: "build", address: "offline.test", user: "alice", port: 2200 });
+  await frame(page).hostAction("build", "Check environment…");
+  const check = page.getByRole("dialog", { name: "Check build" });
+  const entry = (name: string) => check.getByRole("textbox", { name, exact: true });
+  await expect(entry("Host name or IP")).toHaveValue("offline.test");
+  await expect(entry("Port")).toHaveValue("2200");
+  await expect(entry("User name")).toHaveValue("alice");
+  await check.getByRole("button", { name: "Connect & check environment", exact: true }).click();
+  await expect(check.getByRole("alert")).toContainText("Host unreachable");
+  await check.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(check).toHaveCount(0);
+  await expect(frame(page).host("build")).toBeVisible();
 });

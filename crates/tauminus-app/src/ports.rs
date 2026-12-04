@@ -835,6 +835,9 @@ pub struct ChangedKey {
     /// [`SshConnector::probe`] may replace them. A line in `~/.ssh`, or one
     /// shared with other hosts, is never edited (ADR 0004).
     pub replaceable: bool,
+    /// The saved line also names other hosts, or a pattern: removing it
+    /// whole would unpin them too.
+    pub shared: bool,
 }
 
 /// The user's choice, after comparing the saved and the presented host key,

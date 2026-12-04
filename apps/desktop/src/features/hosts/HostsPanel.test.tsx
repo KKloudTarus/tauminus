@@ -408,6 +408,35 @@ describe("HostsPanel", () => {
     await page.getByRole("menuitem", { name: "Edit host" }).click();
     await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveValue("web");
   });
+  it("checks a saved host's environment in Add host, its imported ProxyCommand read-only", async () => {
+    const { app } = await setup();
+    const command = "cloudflared access ssh --hostname %h";
+    await app.hosts.saveHost({
+      label: "edge",
+      address: "edge.test",
+      tags: [],
+      settings: { user: "ops", route: { kind: "proxyCommand", command } },
+    });
+    await show(app);
+    await page.getByRole("button", { name: "More actions for edge" }).click();
+    await page.getByRole("menuitem", { name: "Check environment…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Check edge" });
+    await expect.element(dialog).toBeVisible();
+    await expect
+      .element(dialog.getByRole("textbox", { name: "Host name or IP" }))
+      .toHaveValue("edge.test");
+    await expect.element(dialog.getByRole("textbox", { name: "User name" })).toHaveValue("ops");
+    // Advanced starts open, as the host has a route of its own.
+    await expect
+      .element(dialog.getByRole("button", { name: "Advanced" }))
+      .toHaveAttribute("aria-expanded", "true");
+    const proxy = dialog.getByRole("textbox", { name: "Proxy command" });
+    await expect.element(proxy).toHaveValue(command);
+    await expect.element(proxy).toHaveAttribute("readonly");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(dialog).not.toBeInTheDocument();
+  });
+
   it("removes a remote project without running commands on the host", async () => {
     const { app, projects, api } = await setup();
     const home = app.workspace.activeTab?.id;

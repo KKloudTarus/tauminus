@@ -1735,7 +1735,9 @@ export type HostTestView =
  */
 { kind: "hostKeyChanged"; host: string; port: number; algorithm: string; fingerprint: string; savedAlgorithm: string; savedFingerprint: string; 
 /**  The saved line, as `file:line`. */
-recorded: string; replaceable: boolean };
+recorded: string; replaceable: boolean; 
+/**  That line also names other hosts, or a pattern. */
+shared: boolean };
 
 export type HostView = {
 	id: string,
