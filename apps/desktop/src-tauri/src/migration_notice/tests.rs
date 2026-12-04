@@ -22,6 +22,13 @@ async fn show(
         .map(|s| s.text)
 }
 
+fn token(generation: u64, identity: &str) -> Token {
+    Token {
+        generation,
+        identity: identity.to_owned(),
+    }
+}
+
 fn host(id: &str, label: &str, group: Option<&str>) -> Host {
     let mut host = Host::new(
         HostId::parse(id).unwrap(),
@@ -112,7 +119,7 @@ async fn a_dismissed_notice_stays_dismissed_when_the_same_old_file_reports_again
         .await
         .unwrap()
         .unwrap();
-    dismiss(&store, Some(1)).await.unwrap();
+    dismiss(&store, Some(token(1, "a"))).await.unwrap();
     assert_eq!(show(&store, &inventory(), vec![]).await.unwrap(), None);
     assert_eq!(
         show(
@@ -151,7 +158,7 @@ async fn a_dismissal_is_for_the_report_that_was_shown_and_is_durable() {
         .text
         .expect("the newer notice");
     assert!(text.contains("later"), "{text}");
-    dismiss(&store, Some(1)).await.unwrap();
+    dismiss(&store, Some(token(1, "a"))).await.unwrap();
     let still = show_report(&store, &inventory(), None).await.unwrap().text;
     assert_eq!(
         still.as_deref(),
@@ -169,9 +176,9 @@ async fn a_dismissal_is_for_the_report_that_was_shown_and_is_durable() {
     );
     // The row it names is dismissed, and only once that is durable.
     store.fail_make_durable(true);
-    assert!(dismiss(&store, Some(2)).await.is_err());
+    assert!(dismiss(&store, Some(token(2, "b"))).await.is_err());
     store.fail_make_durable(false);
-    dismiss(&store, Some(2)).await.unwrap();
+    dismiss(&store, Some(token(2, "b"))).await.unwrap();
     assert_eq!(
         show_report(&store, &inventory(), None).await.unwrap().text,
         None
@@ -227,7 +234,7 @@ async fn a_dismissed_notice_stays_dismissed_when_the_same_old_file_is_read_again
     // Quit without saving the host file, and open again, three times, each
     // process with a later clock than the one before.
     for _ in 0..3 {
-        std::thread::sleep(std::time::Duration::from_millis(3));
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
         let (_, again, inventory, _) = start(&folder).await;
         assert_eq!(read(&db, &inventory, &again).await.unwrap(), None);
         // The report is let go: nothing waits beside the file for it.
@@ -248,7 +255,7 @@ async fn another_state_of_the_old_file_after_a_dismissal_is_shown() {
         OLD_HOSTS.replace("\"ops\"", "\"later\""),
     )
     .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(3));
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
     let (_, changed, inventory, _) = start(&folder).await;
     let text = read(&db, &inventory, &changed)
         .await
@@ -257,7 +264,7 @@ async fn another_state_of_the_old_file_after_a_dismissal_is_shown() {
     assert!(text.contains("later"), "{text}");
     // And that one, dismissed, stays dismissed for its own state.
     dismiss(&db, changed.shown()).await.unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(3));
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
     let (_, third, inventory, _) = start(&folder).await;
     assert_eq!(read(&db, &inventory, &third).await.unwrap(), None);
 }
@@ -268,7 +275,7 @@ async fn two_processes_that_read_the_same_old_file_share_one_dismissal() {
     std::fs::write(folder.0.join("hosts.json"), OLD_HOSTS).unwrap();
     let db = MemoryStateStore::new();
     let (_, first, first_inventory, _) = start(&folder).await;
-    std::thread::sleep(std::time::Duration::from_millis(3));
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
     let (_, second, second_inventory, _) = start(&folder).await;
     // The second process read the file later, so its generation is newer.
     assert!(second.peek().unwrap().generation > first.peek().unwrap().generation);
@@ -286,10 +293,199 @@ async fn two_processes_that_read_the_same_old_file_share_one_dismissal() {
     // The other order: the later reader dismisses, the earlier one stays quiet.
     let db = MemoryStateStore::new();
     let (_, a, a_inventory, _) = start(&folder).await;
-    std::thread::sleep(std::time::Duration::from_millis(3));
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
     let (_, b, b_inventory, _) = start(&folder).await;
     assert!(read_and_dismiss(&db, &b_inventory, &b).await.is_some());
     assert_eq!(read(&db, &a_inventory, &a).await.unwrap(), None);
+}
+
+fn report(identity: &str, generation: u64, session: &str) -> TmuxReport {
+    TmuxReport {
+        identity: identity.into(),
+        generation,
+        items: vec![left(false, "web", Some(session))],
+    }
+}
+
+#[tokio::test]
+async fn a_dismissal_never_overwrites_a_report_stored_between_its_read_and_its_write() {
+    let db = MemoryStateStore::new();
+    let a = report("a", 1, "work");
+    let seen = show_report(&db, &inventory(), Some(&a)).await.unwrap();
+    assert!(seen.text.is_some());
+    // Report B is stored by another reload after the dismissal read the row
+    // and before it writes.
+    let b = row_of(&report("b", 2, "later"));
+    db.after_next_setting_read(move |settings| {
+        settings.insert(ROW.to_owned(), encode(&b));
+    });
+    dismiss(&db, seen.row.clone()).await.unwrap();
+    // B is still there, pending, and shows.
+    let row: Row =
+        serde_json::from_str(&db.setting(ROW.to_owned()).await.unwrap().unwrap()).unwrap();
+    assert_eq!((row.identity.as_str(), row.state), ("b", RowState::Pending));
+    let text = show_report(&db, &inventory(), None).await.unwrap().text;
+    assert!(text.is_some_and(|t| t.contains("later")));
+}
+
+#[tokio::test]
+async fn a_replacement_never_overwrites_a_dismissal_made_between_its_read_and_its_write() {
+    let db = MemoryStateStore::new();
+    let a = report("a", 1, "work");
+    let seen = show_report(&db, &inventory(), Some(&a)).await.unwrap();
+    // The person dismisses A after a reload read the row and before it
+    // writes B: B must still end up stored, and A's dismissal must not be
+    // taken for B's.
+    let mut dismissed = row_of(&a);
+    dismissed.state = RowState::Dismissed;
+    db.after_next_setting_read(move |settings| {
+        settings.insert(ROW.to_owned(), encode(&dismissed));
+    });
+    let b = report("b", 2, "later");
+    let shown = show_report(&db, &inventory(), Some(&b)).await.unwrap();
+    assert!(shown.text.is_some_and(|t| t.contains("later")), "B shows");
+    // The dismissal of A, made now, is for A only.
+    dismiss(&db, seen.row).await.unwrap();
+    let row: Row =
+        serde_json::from_str(&db.setting(ROW.to_owned()).await.unwrap().unwrap()).unwrap();
+    assert_eq!((row.identity.as_str(), row.state), ("b", RowState::Pending));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    ReadA,
+    ReadB,
+    /// State A read again later: same identity, newer generation.
+    ReadAAgain,
+    DismissA,
+    DismissB,
+    /// A dismissal of what A's window saw, with B stored between its read and
+    /// its write.
+    DismissAWhileBIsStored,
+}
+
+const MOVES: [Move; 6] = [
+    Move::ReadA,
+    Move::ReadB,
+    Move::ReadAAgain,
+    Move::DismissA,
+    Move::DismissB,
+    Move::DismissAWhileBIsStored,
+];
+
+/// The rule, written apart from the code: what the row holds after a move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Model {
+    row: Option<(String, u64, bool)>,
+}
+
+impl Model {
+    fn read(&mut self, identity: &str, generation: u64) {
+        self.row = match self.row.take() {
+            None => Some((identity.to_owned(), generation, false)),
+            Some(row) if row.0 == identity => Some(row),
+            Some(row) if generation > row.1 => Some((identity.to_owned(), generation, false)),
+            row => row,
+        };
+    }
+
+    fn dismiss(&mut self, seen: Option<&(String, u64)>) {
+        if let (Some(row), Some(seen)) = (&mut self.row, seen)
+            && row.0 == seen.0
+            && row.1 == seen.1
+        {
+            row.2 = true;
+        }
+    }
+}
+
+async fn run_moves(moves: &[Move]) {
+    let db = MemoryStateStore::new();
+    let mut model = Model { row: None };
+    // What each window last saw shown, as the row it saw.
+    let mut seen_a: Option<Token> = None;
+    let mut seen_b: Option<Token> = None;
+    let label = format!("{moves:?}");
+    let as_pair = |t: &Option<Token>| t.as_ref().map(|t| (t.identity.clone(), t.generation));
+    for mv in moves {
+        match mv {
+            Move::ReadA | Move::ReadAAgain | Move::ReadB => {
+                let (identity, generation, session) = match mv {
+                    Move::ReadA => ("a", 1, "work"),
+                    Move::ReadAAgain => ("a", 3, "work"),
+                    _ => ("b", 2, "later"),
+                };
+                let reported = report(identity, generation, session);
+                let shown = show_report(&db, &inventory(), Some(&reported))
+                    .await
+                    .unwrap();
+                model.read(identity, generation);
+                if shown.text.is_some() {
+                    if identity == "a" {
+                        seen_a = shown.row;
+                    } else {
+                        seen_b = shown.row;
+                    }
+                }
+            }
+            Move::DismissA => {
+                dismiss(&db, seen_a.clone()).await.unwrap();
+                model.dismiss(as_pair(&seen_a).as_ref());
+            }
+            Move::DismissB => {
+                dismiss(&db, seen_b.clone()).await.unwrap();
+                model.dismiss(as_pair(&seen_b).as_ref());
+            }
+            Move::DismissAWhileBIsStored => {
+                // Another reload stores B in the gap, as a replacement does:
+                // only over an older row of another state.
+                // A window that saw nothing dismisses nothing and reads nothing,
+                // so there is no gap to store into.
+                let stored =
+                    seen_a.is_some() && model.row.as_ref().is_none_or(|r| r.0 != "b" && 2 > r.1);
+                let b = row_of(&report("b", 2, "later"));
+                db.after_next_setting_read(move |settings| {
+                    if stored {
+                        settings.insert(ROW.to_owned(), encode(&b));
+                    }
+                });
+                dismiss(&db, seen_a.clone()).await.unwrap();
+                if stored {
+                    model.row = Some(("b".to_owned(), 2, false));
+                } else {
+                    model.dismiss(as_pair(&seen_a).as_ref());
+                }
+            }
+        }
+        let row = db
+            .setting(ROW.to_owned())
+            .await
+            .unwrap()
+            .and_then(|t| serde_json::from_str::<Row>(&t).ok())
+            .map(|r| (r.identity, r.generation, r.state == RowState::Dismissed));
+        assert_eq!(row, model.row, "{label}: after {mv:?}");
+    }
+}
+
+#[tokio::test]
+async fn every_sequence_of_five_reads_dismissals_and_stores_matches_the_rule() {
+    let mut frontier: Vec<Vec<Move>> = vec![vec![]];
+    let mut checked = 0_usize;
+    for _length in 1..=5 {
+        let mut next = Vec::new();
+        for prefix in &frontier {
+            for mv in MOVES {
+                let mut sequence = prefix.clone();
+                sequence.push(mv);
+                // oxlint-disable-next-line no-await-in-loop -- one sequence at a time
+                run_moves(&sequence).await;
+                checked += 1;
+                next.push(sequence);
+            }
+        }
+        frontier = next;
+    }
+    assert_eq!(checked, (1..=5).map(|n| 6_usize.pow(n)).sum::<usize>());
 }
 
 #[tokio::test]
@@ -309,7 +505,7 @@ async fn a_row_this_build_cannot_read_is_left_as_it_is() {
         .unwrap();
     let reported = vec![left(false, "web", Some("work"))];
     assert_eq!(show(&store, &inventory(), reported).await.unwrap(), None);
-    dismiss(&store, Some(1)).await.unwrap();
+    dismiss(&store, Some(token(1, "a"))).await.unwrap();
     assert_eq!(
         store.setting(ROW.to_owned()).await.unwrap().as_deref(),
         Some(r#"{"v":2,"surprise":1}"#)

@@ -37,10 +37,10 @@ const ROW: &str = "_migration.tmux-join";
 pub(crate) struct Pending {
     report: Mutex<Option<TmuxReport>>,
     store: Option<Arc<JsonHostStore>>,
-    /// The generation of the row whose words were last handed to a window. A
+    /// The row whose words were last handed to a window. A
     /// dismissal is for that notice only: a newer report that replaced the
     /// row since was never seen.
-    shown: Mutex<Option<u64>>,
+    shown: Mutex<Option<Token>>,
 }
 
 impl Pending {
@@ -76,24 +76,24 @@ impl Pending {
         held.clone()
     }
 
-    /// The row of this generation was read, and its words went to a window.
-    fn note_row(&self, generation: u64, shown: bool) {
+    /// The row was read, and its words went to a window when `shown`.
+    fn note_row(&self, row: &Token, shown: bool) {
         if let Some(store) = &self.store {
-            store.observe_tmux_generation(generation);
+            store.observe_tmux_generation(row.generation);
         }
         if shown {
             *self
                 .shown
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(generation);
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(row.clone());
         }
     }
 
-    fn shown(&self) -> Option<u64> {
-        *self
-            .shown
+    fn shown(&self) -> Option<Token> {
+        self.shown
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// A row of this generation or newer holds what was reported, durably:
@@ -135,7 +135,7 @@ struct Row {
     more: u32,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
 enum RowState {
     Pending,
@@ -281,8 +281,40 @@ fn group_hosts(inventory: &Inventory, id: &str) -> usize {
 struct Shown {
     text: Option<String>,
     stored: Option<u64>,
-    /// The generation of the row that was read.
-    row: Option<u64>,
+    /// The row that was read: what a dismissal of its words is for.
+    row: Option<Token>,
+}
+
+/// Which row a window saw: its generation and the identity of its report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Token {
+    generation: u64,
+    identity: String,
+}
+
+impl Row {
+    fn token(&self) -> Token {
+        Token {
+            generation: self.generation,
+            identity: self.identity.clone(),
+        }
+    }
+}
+
+/// How many times a read or a dismissal starts over when the row changed
+/// under it. Each start over means another writer won, so it is a few at most.
+const SWAP_TRIES: usize = 8;
+
+#[expect(clippy::needless_pass_by_value, reason = "passed to map_err by value")]
+fn state_failed(e: tauminus_app::state::StateError) -> CommandError {
+    CommandError::new(ErrorCode::StoreFailed, e.to_string())
+}
+
+fn kept_changing() -> CommandError {
+    CommandError::new(
+        ErrorCode::StoreFailed,
+        "the notice row kept changing under the write",
+    )
 }
 
 async fn show_report(
@@ -290,108 +322,137 @@ async fn show_report(
     inventory: &Inventory,
     reported: Option<&TmuxReport>,
 ) -> Result<Shown, CommandError> {
-    let failed = |e: tauminus_app::state::StateError| {
-        CommandError::new(ErrorCode::StoreFailed, e.to_string())
+    let nothing = |stored| Shown {
+        text: None,
+        stored,
+        row: None,
     };
-    let existing = store.setting(ROW.to_owned()).await.map_err(failed)?;
-    let row = match existing.as_deref().map(serde_json::from_str::<Row>) {
-        Some(Ok(row)) => row,
-        // A row this build cannot read is left as it is, and holds nothing of
-        // the report: it is not let go.
-        Some(Err(_)) => {
-            store.make_durable().await.map_err(failed)?;
+    // Read the row, decide, and write only over the exact text that was read:
+    // a dismissal or a newer report written meanwhile is never overwritten,
+    // the decision is made again on what is there.
+    for _ in 0..SWAP_TRIES {
+        let existing = store.setting(ROW.to_owned()).await.map_err(state_failed)?;
+        let (row, same, replaced) = match existing.as_deref().map(serde_json::from_str::<Row>) {
+            Some(Ok(row)) => {
+                // The same state of the old file, read again (a restart that
+                // saved nothing, another process), is the row's own report:
+                // it stays as it is, dismissed or not. A newer report of
+                // another state replaces it, dismissed or not: it is not what
+                // the row was dismissed for.
+                let same = reported
+                    .is_some_and(|r| !row.identity.is_empty() && r.identity == row.identity);
+                let replaced = reported.is_some_and(|r| !same && r.generation > row.generation);
+                match reported {
+                    Some(report) if replaced => {
+                        let fresh = row_of(report);
+                        if !swap_row(store, existing.clone(), &fresh).await? {
+                            continue;
+                        }
+                        (fresh, same, true)
+                    }
+                    _ => (row, same, false),
+                }
+            }
+            // A row this build cannot read is left as it is, and holds
+            // nothing of the report: it is not let go.
+            Some(Err(_)) => {
+                store.make_durable().await.map_err(state_failed)?;
+                return Ok(nothing(None));
+            }
+            None => {
+                let Some(report) = reported else {
+                    return Ok(nothing(None));
+                };
+                let fresh = row_of(report);
+                if !swap_row(store, None, &fresh).await? {
+                    continue;
+                }
+                (fresh, false, true)
+            }
+        };
+        // The only other copy of what an old file held goes after this, so
+        // the check runs on every read until it passes, not only on the read
+        // that wrote the row: a write that was not made durable leaves the
+        // row behind.
+        store.make_durable().await.map_err(state_failed)?;
+        // What the row holds of the report: its own generation, or, for the
+        // same state read again, the newer reading it stands for.
+        let stored = reported.map(|r| {
+            if same || replaced {
+                row.generation.max(r.generation)
+            } else {
+                row.generation
+            }
+        });
+        let token = Some(row.token());
+        if row.state != RowState::Pending || row.v != 1 {
             return Ok(Shown {
                 text: None,
-                stored: None,
-                row: None,
+                stored,
+                row: token,
             });
         }
-        None => match reported {
-            None => {
-                return Ok(Shown {
-                    text: None,
-                    stored: None,
-                    row: None,
-                });
-            }
-            Some(report) => write_row(store, report).await?,
-        },
-    };
-    // The same state of the old file, read again (a restart that saved
-    // nothing, another process), is the row's own report: it stays as it is,
-    // dismissed or not. A newer report of another state replaces it, dismissed
-    // or not: it is not what the row was dismissed for.
-    let same = reported.is_some_and(|r| !row.identity.is_empty() && r.identity == row.identity);
-    let replaced = reported.is_some_and(|r| !same && r.generation > row.generation);
-    let row = match reported {
-        Some(report) if replaced => write_row(store, report).await?,
-        _ => row,
-    };
-    // The only other copy of what an old file held goes after this, so the
-    // check runs on every read until it passes, not only on the read that
-    // wrote the row: a write that was not made durable leaves the row behind.
-    store.make_durable().await.map_err(failed)?;
-    // What the row holds of the report: its own generation, or, for the same
-    // state read again, the newer reading it stands for.
-    let stored = reported.map(|r| {
-        if same || replaced {
-            row.generation.max(r.generation)
-        } else {
-            row.generation
-        }
-    });
-    if row.state != RowState::Pending || row.v != 1 {
         return Ok(Shown {
-            text: None,
+            text: text_of(&row.items, row.more, inventory),
             stored,
-            row: Some(row.generation),
+            row: token,
         });
     }
-    Ok(Shown {
-        text: text_of(&row.items, row.more, inventory),
-        stored,
-        row: Some(row.generation),
-    })
+    Err(kept_changing())
 }
 
-/// Writes the row for `report`, pending. O(items).
-async fn write_row(store: &dyn StateStore, report: &TmuxReport) -> Result<Row, CommandError> {
+/// The row for `report`, pending. O(items).
+fn row_of(report: &TmuxReport) -> Row {
     let (items, more) = items_of(report.items.clone());
-    let row = Row {
+    Row {
         v: 1,
         generation: report.generation,
         identity: report.identity.clone(),
         state: RowState::Pending,
         items,
         more,
-    };
-    store
-        .put_setting(ROW.to_owned(), encode(&row))
-        .await
-        .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
-    Ok(row)
+    }
 }
 
-/// Marks the row dismissed, durably, if it is still the one `shown` names: a
-/// newer report may have replaced it since the window read it, and that one
-/// was never seen. With nothing shown, nothing is dismissed. O(1).
-async fn dismiss(store: &dyn StateStore, shown: Option<u64>) -> Result<(), CommandError> {
-    let failed = |e: tauminus_app::state::StateError| {
-        CommandError::new(ErrorCode::StoreFailed, e.to_string())
-    };
-    let existing = store.setting(ROW.to_owned()).await.map_err(failed)?;
-    let Some(Ok(mut row)) = existing.as_deref().map(serde_json::from_str::<Row>) else {
-        return Ok(());
-    };
-    if shown != Some(row.generation) {
-        return Ok(());
-    }
-    row.state = RowState::Dismissed;
+/// Writes `row` over the text the caller read, in one step. `false` when the
+/// row is not that text any more. O(1).
+async fn swap_row(
+    store: &dyn StateStore,
+    expected: Option<String>,
+    row: &Row,
+) -> Result<bool, CommandError> {
     store
-        .put_setting(ROW.to_owned(), encode(&row))
+        .swap_setting(ROW.to_owned(), expected, encode(row))
         .await
-        .map_err(failed)?;
-    store.make_durable().await.map_err(failed)
+        .map_err(state_failed)
+}
+
+/// Marks the row dismissed, durably, if it still is the one `shown` names: a
+/// newer report may have replaced it since the window read it, and that one
+/// was never seen. With nothing shown, nothing is dismissed. The write is
+/// over the exact text that was read, so a report stored between the read and
+/// the write is never overwritten by the dismissal of an older one. O(1).
+async fn dismiss(store: &dyn StateStore, shown: Option<Token>) -> Result<(), CommandError> {
+    let Some(shown) = shown else {
+        return Ok(());
+    };
+    for _ in 0..SWAP_TRIES {
+        let existing = store.setting(ROW.to_owned()).await.map_err(state_failed)?;
+        let Some(Ok(mut row)) = existing.as_deref().map(serde_json::from_str::<Row>) else {
+            return Ok(());
+        };
+        if row.token() != shown {
+            return Ok(());
+        }
+        if row.state == RowState::Dismissed {
+            return store.make_durable().await.map_err(state_failed);
+        }
+        row.state = RowState::Dismissed;
+        if swap_row(store, existing, &row).await? {
+            return store.make_durable().await.map_err(state_failed);
+        }
+    }
+    Err(kept_changing())
 }
 
 /// The notice for the first window that asks after a load that dropped tmux
@@ -421,7 +482,7 @@ async fn read(
     if let Some(generation) = shown.stored {
         pending.stored(generation);
     }
-    if let Some(row) = shown.row {
+    if let Some(row) = &shown.row {
         pending.note_row(row, shown.text.is_some());
     }
     Ok(shown.text)
