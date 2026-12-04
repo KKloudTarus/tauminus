@@ -149,6 +149,24 @@ describe("AppShell sidebar", () => {
       .toMatch(/^The sidebar layout could not be saved: /u);
   });
 
+  it("writes the same layout again after a failed save, and only then", async () => {
+    const layout = fakeLayout();
+    const app = shell(layout);
+    layout.fail(true);
+    app.setSidebar({ form: "tree", width: 300 });
+    await expect
+      .poll(() => app.hosts.getSnapshot().notice)
+      .toMatch(/^The sidebar layout could not be saved: /u);
+    layout.fail(false);
+    app.setSidebar({ form: "tree", width: 300 });
+    await expect.poll(() => layout.saves).toBe(1);
+    expect(await layout.sidebar()).toEqual({ form: "tree", width: 300 });
+    // Saved now, so the same layout again writes nothing.
+    app.setSidebar({ form: "tree", width: 300 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(layout.saves).toBe(1);
+  });
+
   it("clamps a width it sets, and writes saves one at a time, keeping only the latest waiting one", async () => {
     const held = heldLayout();
     const app = shell(held.client);
@@ -287,6 +305,23 @@ describe("AppShell Inspector width", () => {
     expect(app.getState().inspectorWidth).toBe(380);
   });
 
+  it("writes the same width again after a failed save, and only then", async () => {
+    const layout = fakeLayout();
+    const app = shell(layout);
+    layout.fail(true);
+    app.setInspectorWidth(400);
+    await expect
+      .poll(() => app.hosts.getSnapshot().notice)
+      .toMatch(/^The Inspector layout could not be saved: /u);
+    layout.fail(false);
+    app.setInspectorWidth(400);
+    await expect.poll(() => layout.saves).toBe(1);
+    expect(await layout.inspector()).toEqual({ width: 400 });
+    app.setInspectorWidth(400);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(layout.saves).toBe(1);
+  });
+
   it("clamps a width it sets to 200 to 460, and writes saves one at a time, keeping only the latest waiting one", async () => {
     const held = heldInspector();
     const app = shell(held.client);
@@ -351,11 +386,45 @@ describe("AppShell Reset layout", () => {
     expect(tabs.map((tab) => paneIds(tab.root))).toEqual(panes);
     expect(splitSizes(tabs[0]!.root)).toEqual([[50, 50]]);
     expect(app.tree.getSnapshot()).toBe(branches);
+    // The toast waits until both defaults are saved for this device.
+    await expect
+      .poll(() => toasts)
+      .toEqual([
+        "Layout reset: the sidebar, the Inspector and every split are back to their default sizes. Your tabs stay open.",
+      ]);
+    expect(await layout.sidebar()).toEqual({ form: "tree", width: 256 });
+    expect(await layout.inspector()).toEqual({ width: 320 });
+  });
+
+  it("says the sizes were not saved when a write fails, and Reset again writes the defaults it shows", async () => {
+    const layout = fakeLayout();
+    await layout.saveSidebar({ form: "rail", width: 400 });
+    await layout.saveInspector({ width: 440 });
+    const app = shell(layout);
+    await Promise.all([app.loadSidebar(), app.loadInspector()]);
+    const toasts: string[] = [];
+    app.onToast((message) => toasts.push(message));
+
+    layout.fail(true);
+    await app.resetLayout();
+    // The panels show the defaults, and the toast does not claim they are saved.
+    expect(app.getState().sidebar).toEqual({ form: "tree", width: 256 });
+    expect(app.getState().inspectorWidth).toBe(320);
     expect(toasts).toEqual([
-      "Layout reset: the sidebar, the Inspector and every split are back to their default sizes. Your tabs stay open.",
+      "Layout reset for now, but the panel sizes could not be saved, so a restart brings the old ones back. Choose Reset layout again to retry.",
     ]);
-    // The defaults are saved for this device.
-    await expect.poll(() => layout.sidebar()).toEqual({ form: "tree", width: 256 });
-    await expect.poll(() => layout.inspector()).toEqual({ width: 320 });
+    expect(app.hosts.getSnapshot().notice).toMatch(/ layout could not be saved: /u);
+
+    // The store recovers; the panels already show the defaults, and Reset
+    // writes them all the same.
+    layout.fail(false);
+    expect(await layout.sidebar()).toEqual({ form: "rail", width: 400 });
+    await app.resetLayout();
+    expect(toasts.at(-1)).toBe(
+      "Layout reset: the sidebar, the Inspector and every split are back to their default sizes. Your tabs stay open.",
+    );
+    // A restart reads the defaults back.
+    expect(await layout.sidebar()).toEqual({ form: "tree", width: 256 });
+    expect(await layout.inspector()).toEqual({ width: 320 });
   });
 });
