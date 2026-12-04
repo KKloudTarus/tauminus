@@ -146,3 +146,25 @@ fn a_header_must_be_the_exact_object() {
         );
     }
 }
+
+#[test]
+fn a_refused_staging_file_keeps_its_content() {
+    let dir = TestDir::new();
+    let journal = journal(&dir);
+    journal.repair(1).unwrap();
+    fs::write(journal.next(), b"not ours to empty\n").unwrap();
+    fs::set_permissions(journal.next(), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        journal.rotate(2),
+        Err(Refused::Unsafe(Unsafe::WrongMode))
+    ));
+    assert_eq!(fs::read(journal.next()).unwrap(), b"not ours to empty\n");
+    assert_eq!(
+        journal
+            .header_of(&journal.current())
+            .unwrap()
+            .unwrap()
+            .generation,
+        1
+    );
+}

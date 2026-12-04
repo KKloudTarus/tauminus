@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::collections::HashMap;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::Arc;
 use std::thread;
 
@@ -131,7 +131,7 @@ fn a_sequence_lock_timeout_leaves_a_marker_and_the_next_event_skips_a_number() {
     let input = r#"{"hook_event_name":"UserPromptSubmit"}"#;
     assert_eq!(hook(&env, input), Written::Line { seq: 1 });
     let held = sys::lock_until(
-        sys::open_private(&journal(&dir).seq(AGENT), false).unwrap(),
+        sys::open_private(&journal(&dir).seq_lock(AGENT), false).unwrap(),
         Instant::now(),
     )
     .unwrap();
@@ -166,6 +166,7 @@ fn session_end_removes_the_agents_sequence_file_after_its_line() {
         Written::Line { seq: 2 }
     );
     assert!(!journal(&dir).seq(AGENT).exists());
+    assert!(!journal(&dir).seq_lock(AGENT).exists());
     assert!(lines(&dir)[2].contains("SessionEnd"));
 }
 
@@ -239,4 +240,41 @@ fn concurrent_hooks_under_a_rotation_tear_no_line_and_keep_each_agents_order() {
         let expected: Vec<u64> = (1..=per_agent).collect();
         assert_eq!(seen[agent], expected, "{agent}");
     }
+}
+
+#[test]
+fn an_interrupted_update_keeps_the_last_number() {
+    let dir = TestDir::new();
+    let env = env(&dir);
+    let input = r#"{"hook_event_name":"PreToolUse"}"#;
+    for seq in 1..=3 {
+        assert_eq!(hook(&env, input), Written::Line { seq });
+    }
+    // A hook stopped while writing its next number leaves a partial staging
+    // file; the sequence file still holds the last number.
+    let journal = journal(&dir);
+    fs::write(journal.seq_next(AGENT), b"").unwrap();
+    fs::set_permissions(journal.seq_next(AGENT), fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read_to_string(journal.seq(AGENT)).unwrap(), "3");
+    assert_eq!(hook(&env, input), Written::Line { seq: 4 });
+    assert_eq!(fs::read_to_string(journal.seq(AGENT)).unwrap(), "4");
+    assert!(!journal.seq_next(AGENT).exists());
+}
+
+#[test]
+fn a_sequence_file_that_is_not_a_number_is_refused_not_restarted() {
+    let dir = TestDir::new();
+    let env = env(&dir);
+    let input = r#"{"hook_event_name":"Stop"}"#;
+    assert_eq!(hook(&env, input), Written::Line { seq: 1 });
+    let journal = journal(&dir);
+    for bad in [&b""[..], b"x"] {
+        fs::write(journal.seq(AGENT), bad).unwrap();
+        assert_eq!(
+            hook(&env, input),
+            Written::Skipped(Skip::Refused),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(lines(&dir).len(), 2);
 }

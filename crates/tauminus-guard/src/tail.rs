@@ -5,20 +5,27 @@
 //! desktop runs over one exec channel per host to read the hook journal
 //! (ADR 0037, D47).
 //!
-//! On start, under `journal.lock` exclusive, it repairs a missing journal
-//! and rotates one over 8 MiB. It then prints one start line,
-//! `{"start":"continue"}` or `{"start":"restart"}`, followed by the
-//! journal's bytes from the stored position on, and follows the file as
-//! hooks append to it:
+//! On start, under `journal.lock` exclusive, it repairs a missing journal.
+//! It then prints one start line, `{"start":"continue"}` or
+//! `{"start":"restart"}`, followed by the journal's bytes from the stored
+//! position on, and follows the file as hooks append to it:
 //!
 //! - The same generation continues at its offset. One generation behind
 //!   prints the rest of the previous file, then the current file from its
 //!   header. Anything else restarts: both files from their start, and the
 //!   host's sessions are stale until their next event.
+//! - A journal over 8 MiB rotates on start only when the stored position is
+//!   in the current file, which then becomes the previous one. When the
+//!   position needs the previous file, the rotation waits until the stream
+//!   has read the current file, so no unread generation is moved out.
 //! - A rotation while it follows, its own at 8 MiB or another device's,
-//!   prints the rest of the old file and then the new file from its header.
-//! - Once it first reaches the end of the current file, it prints
+//!   prints the rest of the old file and then the next generation from its
+//!   header. When two rotations passed, the skipped generation is still the
+//!   previous file and is printed first. When it is gone too, the stream
+//!   prints `{"start":"restart"}` again and both files from their start.
+//! - Once it reaches the end of the current file, it prints
 //!   `{"caught_up":true}`: the lines since the stored position are read.
+//!   It prints it once, and once more after a restart while following.
 //! - Between two files it prints a newline if the first did not end with
 //!   one, so a torn last line never runs into the next header.
 //!
@@ -26,7 +33,7 @@
 //! lengths. It stops when stdin closes or stdout fails.
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -36,7 +43,7 @@ use tauminus_domain::agent_journal::{
     CAUGHT_UP, Position, ROTATE_AT, ReadFrom, START_CONTINUE, START_RESTART,
 };
 
-use crate::journal::{Header, Journal, LOCK_WAIT, Refused, now_ms, read_header};
+use crate::journal::{Journal, LOCK_WAIT, Refused, now_ms, read_header};
 
 /// How often a quiet journal is checked for new lines and rotation.
 pub(crate) const POLL: Duration = Duration::from_millis(100);
@@ -63,6 +70,8 @@ impl From<Refused> for Ended {
 struct Reading {
     file: File,
     inode: u64,
+    /// The generation its header names.
+    generation: u64,
     /// The last byte printed, to end a torn line before the next file.
     last: Option<u8>,
     /// The read buffer, kept across polls.
@@ -70,11 +79,14 @@ struct Reading {
 }
 
 impl Reading {
-    fn new(file: File) -> io::Result<Self> {
-        let inode = file.metadata()?.ino();
+    /// Reads the header of `file`, then places it at `offset`.
+    fn open(mut file: File, offset: u64) -> Result<Self, Refused> {
+        let generation = read_header(&mut file)?.generation;
+        file.seek(SeekFrom::Start(offset))?;
         Ok(Self {
+            inode: file.metadata()?.ino(),
             file,
-            inode,
+            generation,
             last: None,
             buffer: vec![0_u8; CHUNK],
         })
@@ -105,6 +117,12 @@ impl Reading {
         }
         Ok(())
     }
+
+    /// Prints the rest of the file and ends its last line.
+    fn print_rest(&mut self, out: &mut impl Write) -> Result<(), Ended> {
+        self.drain(out)?;
+        self.finish(out)
+    }
 }
 
 /// Streams the journal to `out` from `from` until `stop` is set or `out`
@@ -120,18 +138,15 @@ pub(crate) fn run(
         .lock_exclusive(Instant::now() + LOCK_WAIT)
         .ok_or(Ended::Busy)?;
     journal.repair(now_ms())?;
-    let mut current = open(journal)?;
-    if current.metadata().map_err(Refused::Io)?.len() > ROTATE_AT {
+    let (mut current, mut previous, mut plan) = start_plan(journal, from)?;
+    // Rotating moves the current file over the previous one, so it runs here
+    // only when the position does not need the previous file.
+    if matches!(plan, ReadFrom::Current { .. })
+        && current.metadata().map_err(Refused::Io)?.len() > ROTATE_AT
+    {
         journal.rotate(now_ms())?;
-        current = open(journal)?;
+        (current, previous, plan) = start_plan(journal, from)?;
     }
-    let header = read_header(&mut current)?;
-    let previous = journal.open_read(&journal.previous())?;
-    let plan = checked(
-        ReadFrom::plan(from, header.generation),
-        &mut current,
-        previous.as_ref(),
-    );
     drop(lock);
 
     let start = if plan == ReadFrom::Restart {
@@ -141,33 +156,41 @@ pub(crate) fn run(
     };
     out.write_all(start).map_err(|_| Ended::Closed)?;
     let mut reading = match plan {
-        ReadFrom::Current { offset } => {
-            seek(&mut current, offset)?;
-            Reading::new(current).map_err(Refused::Io)?
-        }
+        ReadFrom::Current { offset } => Reading::open(current, offset)?,
         ReadFrom::Previous { offset } => {
-            let mut old = Reading::new(previous.ok_or(Refused::NoHeader)?).map_err(Refused::Io)?;
-            seek(&mut old.file, offset)?;
-            old.drain(out)?;
-            old.finish(out)?;
-            seek(&mut current, 0)?;
-            Reading::new(current).map_err(Refused::Io)?
+            let previous = previous.ok_or(Refused::NoHeader)?;
+            Reading::open(previous, offset)?.print_rest(out)?;
+            Reading::open(current, 0)?
         }
         ReadFrom::Restart => {
-            if let Some(file) = previous {
-                let mut old = Reading::new(file).map_err(Refused::Io)?;
-                seek(&mut old.file, 0)?;
-                old.drain(out)?;
-                old.finish(out)?;
+            if let Some(Ok(mut old)) = previous.map(|file| Reading::open(file, 0)) {
+                old.print_rest(out)?;
             }
-            seek(&mut current, 0)?;
-            Reading::new(current).map_err(Refused::Io)?
+            Reading::open(current, 0)?
         }
     };
     follow(journal, &mut reading, out, stop)
 }
 
-/// Prints what hooks append, and moves to the new file after a rotation.
+/// The current and previous files and where `from` reads them, with
+/// `journal.lock` held.
+fn start_plan(
+    journal: &Journal,
+    from: Option<Position>,
+) -> Result<(File, Option<File>, ReadFrom), Refused> {
+    let mut current = open(journal)?;
+    let generation = read_header(&mut current)?.generation;
+    let previous = journal.open_read(&journal.previous())?;
+    let plan = checked(
+        ReadFrom::plan(from, generation),
+        &mut current,
+        previous.as_ref(),
+    );
+    Ok((current, previous, plan))
+}
+
+/// Prints what hooks append, and moves to the next generation after a
+/// rotation.
 fn follow(
     journal: &Journal,
     reading: &mut Reading,
@@ -183,8 +206,8 @@ fn follow(
             out.flush().map_err(|_| Ended::Closed)?;
             continue;
         }
-        // Once, at the first end of the file, and never after a torn line:
-        // the marker must start a line of its own.
+        // At the end of the file, and never after a torn line: the marker
+        // must start a line of its own.
         if !caught_up && reading.last.is_none_or(|b| b == b'\n') {
             out.write_all(CAUGHT_UP).map_err(|_| Ended::Closed)?;
             out.flush().map_err(|_| Ended::Closed)?;
@@ -194,23 +217,19 @@ fn follow(
             .ok()
             .map(|meta| meta.ino());
         if path_inode != Some(reading.inode) {
-            // Rotated, or cut between the two renames of a rotation. Print
-            // the rest of the old file, then the current one from its start.
-            reading.drain(out)?;
-            reading.finish(out)?;
-            let mut file = if let Some(file) = journal.open_read(&journal.current())? {
-                file
-            } else {
-                let Some(lock) = journal.lock_exclusive(Instant::now() + LOCK_WAIT) else {
-                    pause();
-                    continue;
-                };
-                journal.repair(now_ms())?;
-                drop(lock);
-                open(journal)?
+            // Rotated, or cut between the two renames of a rotation.
+            reading.print_rest(out)?;
+            let Some(lock) = journal.lock_exclusive(Instant::now() + LOCK_WAIT) else {
+                pause();
+                continue;
             };
-            seek(&mut file, 0)?;
-            *reading = Reading::new(file).map_err(Refused::Io)?;
+            journal.repair(now_ms())?;
+            let current = open(journal)?;
+            let previous = journal.open_read(&journal.previous())?;
+            drop(lock);
+            if next_generation(reading.generation, current, previous, reading, out)? {
+                caught_up = false;
+            }
             continue;
         }
         let size = reading.file.metadata().map_err(Refused::Io)?.len();
@@ -229,6 +248,38 @@ fn follow(
         out.flush().map_err(|_| Ended::Closed)?;
         pause();
     }
+}
+
+/// After the file of generation `done` was printed to its end: prints the
+/// generation after it if a second rotation left it in the previous file,
+/// and makes `reading` the current file from its header. When the next
+/// generation is gone, prints a restart line and both files from their
+/// start instead. Returns whether it restarted.
+fn next_generation(
+    done: u64,
+    current: File,
+    previous: Option<File>,
+    reading: &mut Reading,
+    out: &mut impl Write,
+) -> Result<bool, Ended> {
+    let next = Reading::open(current, 0)?;
+    let wanted = done.saturating_add(1);
+    let mut restarted = false;
+    if next.generation != wanted {
+        let previous = previous.and_then(|file| Reading::open(file, 0).ok());
+        match previous {
+            Some(mut skipped) if skipped.generation == wanted => skipped.print_rest(out)?,
+            previous => {
+                out.write_all(START_RESTART).map_err(|_| Ended::Closed)?;
+                if let Some(mut old) = previous {
+                    old.print_rest(out)?;
+                }
+                restarted = true;
+            }
+        }
+    }
+    *reading = next;
+    Ok(restarted)
 }
 
 /// The plan, or a restart when the stored offset does not fit the file it
@@ -264,20 +315,13 @@ fn checked(plan: ReadFrom, current: &mut File, previous: Option<&File>) -> ReadF
 
 fn header_generation(file: &File) -> Option<u64> {
     let mut file = file.try_clone().ok()?;
-    read_header(&mut file)
-        .ok()
-        .map(|Header { generation, .. }| generation)
+    read_header(&mut file).ok().map(|header| header.generation)
 }
 
 fn open(journal: &Journal) -> Result<File, Refused> {
     journal
         .open_read(&journal.current())?
         .ok_or(Refused::NoHeader)
-}
-
-fn seek(file: &mut File, offset: u64) -> Result<(), Refused> {
-    file.seek(SeekFrom::Start(offset))?;
-    Ok(())
 }
 
 fn pause() {

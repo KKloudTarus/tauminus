@@ -121,6 +121,34 @@ impl Journal {
         self.folder.join(layout::SEQ).join(format!("{agent}.lost"))
     }
 
+    /// The agent's sequence lock: a stable file, never replaced while the
+    /// session runs, so every hook of the agent locks the same one.
+    pub(crate) fn seq_lock(&self, agent: &str) -> PathBuf {
+        self.folder.join(layout::SEQ).join(format!("{agent}.lock"))
+    }
+
+    /// Where the agent's next number is written before it replaces the
+    /// sequence file.
+    pub(crate) fn seq_next(&self, agent: &str) -> PathBuf {
+        self.folder.join(layout::SEQ).join(format!("{agent}.new"))
+    }
+
+    /// Opens a staging file to write it whole: created with mode 0600 when
+    /// missing, checked on the opened file, and only then emptied. A file
+    /// that fails the check keeps its content.
+    pub(crate) fn open_staging(&self, path: &Path) -> Result<File, Refused> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(OFlag::O_NOFOLLOW.bits() | OFlag::O_CLOEXEC.bits())
+            .open(path)?;
+        self.check(&file)?;
+        file.set_len(0)?;
+        Ok(file)
+    }
+
     /// Creates the folder and its `seq` folder with mode 0700 when missing,
     /// then checks the folder: this user's, not a link, closed to others.
     pub(crate) fn prepare(&self) -> Result<(), Refused> {
@@ -233,14 +261,7 @@ impl Journal {
     /// Writes the next file with its header, `fsync`s it, moves the current
     /// file (if any) to the previous one and the next file into its place.
     fn start_generation(&self, generation: u64, now_ms: u64) -> Result<(), Refused> {
-        let mut next = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(OFlag::O_NOFOLLOW.bits() | OFlag::O_CLOEXEC.bits())
-            .open(self.next())?;
-        self.check(&next)?;
+        let mut next = self.open_staging(&self.next())?;
         next.write_all(
             &Header {
                 generation,

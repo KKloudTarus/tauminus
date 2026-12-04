@@ -452,6 +452,15 @@ has no `flock(2)`, and Python or Perl are not on every host.
   opens it, without following a link.
 - A tool name with a control character, or over 128 bytes, is left out of
   the line.
+- The sequence lock is `agents/seq/<agent>.lock`, a file that stays in place
+  for the session, and the number is in `agents/seq/<agent>`. The hook writes
+  the next number to `agents/seq/<agent>.new`, `fsync`s it and renames it
+  over the number, so a hook stopped mid-update leaves the old number or the
+  new one, never an empty file that would restart the count. A number file
+  that is not a number refuses the write. `SessionEnd` removes all three.
+- A staging file (`events.jsonl.new`, `<agent>.new`) is checked after it is
+  opened and only then emptied, so a file that fails the check keeps its
+  content.
 
 ### The reader's stream
 
@@ -460,19 +469,25 @@ one exec channel per host. The helper, not a `tail` on the host, does the
 read, so the repair, the rotation and the choice of files happen under
 `journal.lock` with the files held open:
 
-1. Under `journal.lock` exclusive: repair a missing journal, rotate one over
-   8 MiB, open the current and previous files, and pick where to start by the
-   rules of "Reading after a rotation". An offset past a file's end or inside
-   its header restarts.
+1. Under `journal.lock` exclusive: repair a missing journal, open the current
+   and previous files, and pick where to start by the rules of "Reading after
+   a rotation". An offset past a file's end or inside its header restarts. A
+   journal over 8 MiB rotates here only when the stored position is in the
+   current file. When the position needs the previous file, rotating would
+   move the current file over it, so the rotation waits until the stream has
+   read the current file (step 4).
 2. Print `{"start":"continue"}` or `{"start":"restart"}`, then the bytes.
 3. Print `{"caught_up":true}` once, the first time it reaches the end of the
    current file and its last byte ends a line. The reader passes it on: the
    lines since the stored position are read, and with them each session's
    last state (spec 4.6-R11).
 4. Follow the file every 100 ms. At 8 MiB it rotates, and after a rotation by
-   any device it prints the rest of the old file and the new file from its
-   header. Between two files it prints a newline if the first did not end
-   with one.
+   any device it prints the rest of the old file and then the next
+   generation from its header. If two rotations passed while it was held
+   back, the generation between is still the previous file and is printed
+   first. If that one is gone too, it prints `{"start":"restart"}` again,
+   both files from their start, and the caught-up marker once more. Between
+   two files it prints a newline if the first did not end with one.
 5. It stops when stdin reaches its end, which is the channel closing, or when
    stdout fails.
 

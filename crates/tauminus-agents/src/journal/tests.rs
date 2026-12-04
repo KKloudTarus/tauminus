@@ -247,6 +247,38 @@ fn a_rotation_resets_the_offset_and_a_restart_forgets_the_numbers() {
     assert_eq!(decoder.dropped().repeated.load(Ordering::Relaxed), 0);
 }
 
+#[test]
+fn a_restart_while_following_forgets_the_position_and_the_numbers() {
+    let mut decoder = Decoder::new(watched(&[AGENT]), None);
+    let text = format!(
+        "{{\"start\":\"restart\"}}\n{}{}{{\"caught_up\":true}}\n",
+        header(1),
+        event(AGENT, 1, "SessionStart"),
+    );
+    feed(&mut decoder, &text);
+    // Generation 2 was rotated away before the stream reached it.
+    let text = format!(
+        "{{\"start\":\"restart\"}}\n{}{}{}{}{{\"caught_up\":true}}\n",
+        header(3),
+        event(AGENT, 7, "UserPromptSubmit"),
+        header(4),
+        event(AGENT, 8, "Stop"),
+    );
+    let items = feed(&mut decoder, &text);
+    let position = at(4, header(4).len() + event(AGENT, 8, "Stop").len());
+    assert_eq!(items[0], JournalItem::Restarted);
+    // No gap from 1 to 7: the numbers before the restart are forgotten.
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, JournalItem::Gap { .. })),
+        "{items:?}"
+    );
+    assert_eq!(items.last(), Some(&JournalItem::CaughtUp { position }));
+    assert_eq!(decoder.position(), Some(position));
+    assert_eq!(decoder.dropped().malformed.load(Ordering::Relaxed), 0);
+}
+
 /// A host's journal files, streamed the way `tauminus-guard journal` does,
 /// in small pieces. Each stream ends after the backlog: the link drops.
 #[derive(Default)]

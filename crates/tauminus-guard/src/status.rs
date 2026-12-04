@@ -11,15 +11,16 @@
 //! prompt, tool input, message or file content, since those can hold secrets
 //! and have no bound.
 //!
-//! Order of a write: the agent's sequence file exclusive, the number up by
-//! one, `journal.lock` shared, the journal opened with `O_APPEND` and no
-//! `O_CREAT`, the line written once, both locks released. A lost write is
-//! always a skipped number, so the reader sees the gap.
+//! Order of a write: the agent's sequence lock exclusive, the number up by
+//! one and its file replaced whole, `journal.lock` shared, the journal
+//! opened with `O_APPEND` and no `O_CREAT`, the line written once, both
+//! locks released. A lost write is always a skipped number, so the reader
+//! sees the gap.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use nix::fcntl::OFlag;
@@ -137,8 +138,9 @@ fn write(env: &Env, stdin: impl Read, uid: u32, now_ms: &impl Fn() -> u64) -> Re
     journal.prepare().map_err(|_| Skip::Refused)?;
     let seq_path = journal.seq(agent.as_str());
     let lost_path = journal.lost(agent.as_str());
-    let seq_file = sys::open_private(&seq_path, false).map_err(|_| Skip::Refused)?;
-    let Ok(mut seq_lock) = sys::lock_until(seq_file, Instant::now() + LOCK_WAIT) else {
+    let lock_path = journal.seq_lock(agent.as_str());
+    let lock_file = sys::open_private(&lock_path, false).map_err(|_| Skip::Refused)?;
+    let Ok(seq_lock) = sys::lock_until(lock_file, Instant::now() + LOCK_WAIT) else {
         // No number yet: the marker makes the next event skip one. It needs
         // no lock.
         let _ = OpenOptions::new()
@@ -150,10 +152,10 @@ fn write(env: &Env, stdin: impl Read, uid: u32, now_ms: &impl Fn() -> u64) -> Re
             .open(&lost_path);
         return Err(Skip::SeqBusy);
     };
-    let before = read_seq(&mut seq_lock)?;
+    let before = read_seq(&journal, &seq_path)?;
     let marked = fs::symlink_metadata(&lost_path).is_ok();
     let seq = before.saturating_add(if marked { 2 } else { 1 });
-    store_seq(&mut seq_lock, seq)?;
+    store_seq(&journal, agent.as_str(), seq)?;
     if marked {
         let _ = fs::remove_file(&lost_path);
     }
@@ -175,8 +177,12 @@ fn write(env: &Env, stdin: impl Read, uid: u32, now_ms: &impl Fn() -> u64) -> Re
 
     if event == "SessionEnd" {
         // A key is never reused, so its number is not needed after the end.
+        // A hook already waiting on the removed lock gets a number from 1,
+        // which the reader drops as a repeat: nothing follows a session's
+        // end.
         let _ = fs::remove_file(&seq_path);
         let _ = fs::remove_file(&lost_path);
+        let _ = fs::remove_file(&lock_path);
     }
     drop(seq_lock);
     Ok(seq)
@@ -201,27 +207,32 @@ fn needs_input_kind(event: &str, notification: Option<&str>) -> Option<&'static 
     }
 }
 
-/// The last number in the agent's sequence file: 0 when empty. Anything
-/// else is refused, so a number never restarts.
-fn read_seq(file: &mut File) -> Result<u64, Skip> {
+/// The last number in the agent's sequence file: 0 when the file is
+/// missing, before the agent's first event. Anything else that is not a
+/// number is refused, so a number never restarts. The file is only ever
+/// replaced whole, so it is never empty.
+fn read_seq(journal: &Journal, path: &Path) -> Result<u64, Skip> {
+    let Some(file) = journal.open_read(path).map_err(|_| Skip::Refused)? else {
+        return Ok(0);
+    };
     let mut text = String::new();
-    file.seek(SeekFrom::Start(0)).map_err(|_| Skip::Refused)?;
-    (&mut *file)
-        .take(MAX_SEQ)
+    file.take(MAX_SEQ)
         .read_to_string(&mut text)
         .map_err(|_| Skip::Refused)?;
-    let text = text.trim_end();
-    if text.is_empty() {
-        return Ok(0);
-    }
-    text.parse().map_err(|_| Skip::Refused)
+    text.trim_end().parse().map_err(|_| Skip::Refused)
 }
 
-fn store_seq(file: &mut File, seq: u64) -> Result<(), Skip> {
-    file.seek(SeekFrom::Start(0)).map_err(|_| Skip::Refused)?;
-    file.set_len(0).map_err(|_| Skip::Refused)?;
+/// Writes `seq` to the staging file, `fsync`s it and renames it over the
+/// sequence file, so an interrupted hook leaves the old number or the new
+/// one, never an empty file. The caller holds the agent's sequence lock.
+fn store_seq(journal: &Journal, agent: &str, seq: u64) -> Result<(), Skip> {
+    let next = journal.seq_next(agent);
+    let mut file = journal.open_staging(&next).map_err(|_| Skip::Refused)?;
     file.write_all(seq.to_string().as_bytes())
-        .map_err(|_| Skip::Refused)
+        .and_then(|()| file.sync_data())
+        .map_err(|_| Skip::Refused)?;
+    drop(file);
+    fs::rename(&next, journal.seq(agent)).map_err(|_| Skip::Refused)
 }
 
 /// Appends `line` under `journal.lock` shared, repairing a missing journal

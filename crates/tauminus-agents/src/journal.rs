@@ -243,14 +243,17 @@ impl Decoder {
 
     /// One complete line, its newline included.
     fn line(&mut self, line: &[u8], out: &mut Vec<JournalItem>) {
+        // A restart can also come while following, when the generation
+        // after the one being read was rotated away.
+        if line == START_RESTART {
+            self.at_start = false;
+            self.position = None;
+            self.last.clear();
+            out.push(JournalItem::Restarted);
+            return;
+        }
         if self.at_start {
             self.at_start = false;
-            if line == START_RESTART {
-                self.position = None;
-                self.last.clear();
-                out.push(JournalItem::Restarted);
-                return;
-            }
             if line == START_CONTINUE {
                 return;
             }
