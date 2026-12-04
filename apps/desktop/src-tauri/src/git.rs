@@ -292,6 +292,8 @@ impl From<FileDiff> for GitDiffView {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GitCommitView {
     summary: String,
+    branch: Option<String>,
+    file_count: Option<u32>,
 }
 
 #[tauri::command]
@@ -373,6 +375,8 @@ pub(crate) async fn git_commit(
         .map_err(CommandError::from)?;
     Ok(GitCommitView {
         summary: result.summary,
+        branch: result.branch,
+        file_count: result.file_count,
     })
 }
 

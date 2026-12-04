@@ -2135,10 +2135,10 @@ async fn disconnected_commit_survives_status_refresh_and_confirms_once_by_oid() 
             .entries,
         [],
     );
-    assert_eq!(
-        git.commit(&id, &scope, "change").await.unwrap().summary,
-        "change"
-    );
+    let receipt = git.commit(&id, &scope, "change").await.unwrap();
+    assert_eq!(receipt.summary, "change");
+    assert_eq!(receipt.branch.as_deref(), Some("main"));
+    assert_eq!(receipt.file_count, None);
     assert_eq!(
         git.commit(&id, &scope, "change").await,
         Err(GitError::NothingStaged)

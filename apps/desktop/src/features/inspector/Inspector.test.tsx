@@ -12,6 +12,7 @@ import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeForwards } from "@/ipc/fake-forwards.ts";
+import { FakeGitClient } from "@/ipc/fake-git.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import type { InspectorClient, BranchSnapshot } from "@/ipc/inspector.ts";
@@ -80,8 +81,26 @@ async function fixture() {
     clipboard: undefined,
   });
   shells.push(shell);
-  const store = new InspectorStore(client);
-  return { files, client, shell, store };
+  const git = new FakeGitClient();
+  const rawStatus = vi.mocked(client.status).getMockImplementation()!;
+  const gitStatus = vi.spyOn(git, "status").mockImplementation(async () => {
+    const raw = await rawStatus("p");
+    return {
+      repoRoot: "/work",
+      branch: { name: raw.branch, oid: null, upstream: null, ahead: 0, behind: 0, detached: false },
+      stale: false,
+      truncated: false,
+      entries: raw.changes.map((c) => ({
+        path: c.path,
+        origPath: null,
+        staged: false,
+        exactPath: true,
+        state: c.status === "??" ? "untracked" : "modified",
+      })),
+    };
+  });
+  const store = new InspectorStore(client, git);
+  return { files, client, git, gitStatus, shell, store };
 }
 const listed = (rawName: string, kind: "dir" | "file") => ({
   rawName,
@@ -425,8 +444,8 @@ it("keeps explicit Git refresh and Reveal in tree working from the Changes tab",
   await view.getByRole("button", { name: "Refresh", exact: true }).click();
   await vi.waitFor(() => expect(f.client.status).toHaveBeenCalledOnce());
   await view.getByRole("tab", { name: "Changes" }).click();
-  await view.getByRole("button", { name: "Refresh Git status" }).click();
-  await vi.waitFor(() => expect(f.client.status).toHaveBeenCalledTimes(2));
+  await view.getByRole("button", { name: "Refresh" }).click();
+  await vi.waitFor(() => expect(f.gitStatus).toHaveBeenCalledTimes(3));
   await view.getByRole("button", { name: "Reveal in tree" }).first().click();
   await vi.waitFor(() => expect(f.client.list).toHaveBeenCalledWith("p", "src"));
   await expect
@@ -439,6 +458,7 @@ it("keeps Files selected and Changes disabled with its reason for a plain folder
   const f = await fixture();
   const reason = "No Git repository could be verified for this folder. Files are still available.";
   vi.mocked(f.client.status).mockRejectedValue(new Error(reason));
+  f.gitStatus.mockRejectedValue(new Error(reason));
   const view = await render(
     <div style={{ height: 600, width: 340 }}>
       <Inspector {...f} project={project} visible />
@@ -552,6 +572,17 @@ it("scrolls Changes and Ports to their last rows in a short Inspector sheet", as
     skipped: 0,
     changes: Array.from({ length: 40 }, (_, i) => ({ path: `change-${i}.txt`, status: " M" })),
   });
+  const raw = await f.git.status("p", "manual");
+  f.gitStatus.mockResolvedValue({
+    ...raw,
+    entries: Array.from({ length: 40 }, (_, i) => ({
+      path: "change-" + i + ".txt",
+      origPath: null,
+      exactPath: true,
+      staged: false,
+      state: "modified",
+    })),
+  });
   const forwards = f.shell.forwards!;
   const snapshot = forwards.getSnapshot();
   vi.spyOn(forwards, "getSnapshot").mockReturnValue({
@@ -586,10 +617,10 @@ it("scrolls Changes and Ports to their last rows in a short Inspector sheet", as
   await view.getByRole("button", { name: "Refresh", exact: true }).click();
   await view.getByRole("tab", { name: "Changes", exact: true }).click();
 
-  expect(scrollToLast().querySelector("li:last-child")?.textContent).toContain("change-39.txt");
-  await view.getByRole("button", { name: "M change-39.txt", exact: true }).click();
-  await expect.element(view.getByRole("button", { name: "Close preview" })).toBeVisible();
-  await view.getByRole("button", { name: "Close preview" }).click();
+  const change = view.getByTitle("change-39.txt", { exact: true });
+  await expect.element(change).toBeInTheDocument();
+  await change.click();
+  expect(f.shell.workspace.getSnapshot().tabs.at(-1)?.diff?.path).toBe("change-39.txt");
   await view.getByRole("tab", { name: "Ports", exact: true }).click();
   expect(scrollToLast().querySelector("li:last-child")?.textContent).toContain("41039");
   await view.unmount();
@@ -617,8 +648,8 @@ it("keeps an enabled tab reachable by keyboard after Changes refresh fails offli
   await vi.waitFor(() => expect(row("src")).not.toBeNull());
   await view.getByRole("button", { name: "Refresh", exact: true }).click();
   await view.getByRole("tab", { name: "Changes", exact: true }).click();
-  vi.mocked(f.client.status).mockRejectedValueOnce(new Error("Git needs an available connection."));
-  await view.getByRole("button", { name: "Refresh Git status", exact: true }).click();
+  f.gitStatus.mockRejectedValueOnce(new Error("Git needs an available connection."));
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect.element(view.getByRole("tab", { name: "Changes", exact: true })).toBeDisabled();
   await expect
     .element(view.getByRole("tab", { name: "Files", exact: true }))
