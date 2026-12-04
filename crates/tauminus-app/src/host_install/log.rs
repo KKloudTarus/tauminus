@@ -132,6 +132,9 @@ pub struct LogFlusher {
     batch: std::sync::Mutex<LogBatcher>,
     send: Box<dyn Fn(String) + Send + Sync>,
     start: tokio::time::Instant,
+    /// Test only: runs between taking a batch and sending it.
+    #[cfg(test)]
+    between: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl LogFlusher {
@@ -140,21 +143,40 @@ impl LogFlusher {
             batch: std::sync::Mutex::default(),
             send: Box::new(send),
             start: tokio::time::Instant::now(),
+            #[cfg(test)]
+            between: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Hands a batch to the channel. The caller holds the batch lock, so a batch taken first is
+    /// sent first: nothing newer can be taken, or sent, while this one is on its way.
+    fn deliver(&self, text: String) {
+        #[cfg(test)]
+        {
+            let hook = locked(&self.between).clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        (self.send)(text);
     }
 
     /// Adds a line. A batch that fills or ages out goes at once, and the first line of a new
     /// batch arms a timer for the deadline. Call it inside a runtime.
     pub fn line(self: &Arc<Self>, line: &str) {
         let now_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (due, armed) = {
+        let armed = {
             let mut batch = locked(&self.batch);
             let was_empty = batch.is_empty();
-            (batch.push(line, now_ms), was_empty)
+            match batch.push(line, now_ms) {
+                Some(text) => {
+                    self.deliver(text);
+                    false
+                }
+                None => was_empty,
+            }
         };
-        if let Some(text) = due {
-            (self.send)(text);
-        } else if armed {
+        if armed {
             let me = Arc::clone(self);
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(BATCH_EVERY_MS)).await;
@@ -165,9 +187,9 @@ impl LogFlusher {
 
     /// Sends whatever is held: at the end of a step, of a run, and when the timer runs out.
     pub fn flush(&self) {
-        let rest = locked(&self.batch).take();
-        if let Some(text) = rest {
-            (self.send)(text);
+        let mut batch = locked(&self.batch);
+        if let Some(text) = batch.take() {
+            self.deliver(text);
         }
     }
 }
@@ -510,5 +532,46 @@ mod tests {
         let big: Vec<_> = (0..500).filter_map(|_| batcher.push(&long, 0)).collect();
         assert!(big.iter().all(|m| m.len() < BATCH_CAP + 1100));
         assert_eq!(big.len(), 7);
+    }
+
+    /// A timer flush and a step flush overlap: the batch taken first is delivered first. The hook
+    /// runs between the take and the send of the first, and starts the second on another thread.
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the hook runs on a plain thread and must give the other one real time to race"
+    )]
+    async fn a_batch_taken_first_is_delivered_first_when_two_flushes_overlap() {
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let into = Arc::clone(&delivered);
+        let flusher = LogFlusher::new(move |text| locked(&into).push(text));
+        flusher.line("older");
+        let handle = tokio::runtime::Handle::current();
+        let second = Arc::clone(&flusher);
+        let racing = Arc::new(std::sync::Mutex::new(None));
+        let started = Arc::clone(&racing);
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *locked(&flusher.between) = Some(Arc::new(move || {
+            // Only the first batch is held up; the thread's own flushes pass straight through.
+            if fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let second = Arc::clone(&second);
+            let handle = handle.clone();
+            *locked(&started) = Some(std::thread::spawn(move || {
+                let _entered = handle.enter();
+                second.line("newer");
+                second.flush();
+            }));
+            // Give the other thread every chance to deliver first.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }));
+        flusher.flush();
+        let thread = locked(&racing).take();
+        thread.expect("the second flush ran").join().unwrap();
+        assert_eq!(
+            locked(&delivered).clone(),
+            vec!["older".to_owned(), "newer".to_owned()]
+        );
     }
 }
