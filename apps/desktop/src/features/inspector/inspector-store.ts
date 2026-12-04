@@ -99,7 +99,7 @@ export class ProjectTree {
     this.#active = true;
     this.#activation++;
   }
-  async load(): Promise<void> {
+  async load(visibleExpanded: readonly string[] = []): Promise<void> {
     this.#active = true;
     const activation = ++this.#activation;
     const current = () => !this.#disposed && this.#active && activation === this.#activation;
@@ -158,7 +158,12 @@ export class ProjectTree {
     if (snapshot) this.#unreadClosed.clear();
     if (!current()) return;
     const intent = this.#intent;
-    await this.list("", this.project.host !== null, activation);
+    await this.list(
+      "",
+      this.project.host !== null,
+      activation,
+      this.#offlinePaths(visibleExpanded),
+    );
     await this.#restore(activation, intent);
   }
   /** Lists saved open folders whose parents are listed; stops on any cancellation. */
@@ -184,10 +189,10 @@ export class ProjectTree {
     }
   }
   /** Force-lists a folder; on success resumes restoring saved open folders beneath it. */
-  async relist(path: string): Promise<boolean> {
+  async relist(path: string, visibleExpanded: readonly string[] = []): Promise<boolean> {
     const activation = this.#activation;
     const intent = this.#intent;
-    const ok = await this.list(path, true);
+    const ok = await this.list(path, true, undefined, this.#offlinePaths(visibleExpanded));
     if (ok) await this.#restore(activation, intent, path);
     return ok;
   }

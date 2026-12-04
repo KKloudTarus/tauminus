@@ -3,6 +3,7 @@
 
 import {
   useEffect,
+  useEffectEvent,
   useMemo,
   useId,
   useRef,
@@ -178,8 +179,12 @@ function TreePane({
     ? (shell.hosts.getSnapshot().view.hosts.find((h) => h.id === tree.project.host)?.label ??
       "Saved host")
     : "This computer";
+  const visibleExpanded = () => rows.filter((row) => row.open).map((row) => row.path);
+  const loadTree = useEffectEvent(() => {
+    void tree.load(visibleExpanded());
+  });
   useEffect(() => {
-    if (visible && tab === "files") void tree.load();
+    if (visible && tab === "files") loadTree();
     else if (visible) tree.suspend();
     else tree.deactivate();
   }, [tree, visible, tab]);
@@ -273,6 +278,8 @@ function TreePane({
     shell.toast(error instanceof Error ? error.message : "The action could not finish.");
   const reconnect = async (failedPath: string) => {
     if (!tree.project.host) return;
+    const current = tree.captureIntent();
+    const projected = visibleExpanded();
     setConnecting(true);
     try {
       await shell.projects.connect(
@@ -288,8 +295,13 @@ function TreePane({
             }),
           ),
       );
-      if ((await tree.client.context(tree.project.id)) !== tree.context) refreshContext();
-      else await tree.relist(failedPath);
+      if (!current(failedPath)) return;
+      const context = await tree.client.context(tree.project.id);
+      if (!current(failedPath)) return;
+      if (context !== tree.context) refreshContext();
+      else if (await tree.relist(failedPath, projected)) {
+        if (failedPath && current(failedPath)) await tree.openDirectory(failedPath, current);
+      }
     } catch (error) {
       notify(error);
     } finally {
@@ -475,12 +487,7 @@ function TreePane({
         ) : (
           <>
             <div className="inspector-tools">
-              <Button
-                size="sm"
-                onClick={() =>
-                  void tree.refresh(rows.filter((row) => row.open).map((row) => row.path))
-                }
-              >
+              <Button size="sm" onClick={() => void tree.refresh(visibleExpanded())}>
                 Refresh
               </Button>
               <Button size="sm" onClick={() => tree.collapse()}>
@@ -527,24 +534,36 @@ function TreePane({
                 Open
               </Button>
             </form>
-            {errors.map(([failedPath, folder]) => (
-              <div key={failedPath} className="inspector-error">
-                <strong>{failedPath ? display(failedPath) : host}</strong>
-                <p>{folder.error}</p>
-                {folder.offline && tree.project.host ? (
-                  <Button size="sm" busy={connecting} onClick={() => void reconnect(failedPath)}>
-                    Reconnect
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    onClick={() => void (failedPath ? tree.toggle(failedPath) : tree.relist(""))}
-                  >
-                    Retry
-                  </Button>
-                )}
-              </div>
-            ))}
+            {errors.length > 0 && (
+              <section className="inspector-errors" aria-label="Folder errors">
+                {errors.map(([failedPath, folder]) => (
+                  <div key={failedPath} className="inspector-error">
+                    <strong>{failedPath ? display(failedPath) : host}</strong>
+                    <p>{folder.error}</p>
+                    {folder.offline && tree.project.host ? (
+                      <Button
+                        size="sm"
+                        busy={connecting}
+                        onClick={() => void reconnect(failedPath)}
+                      >
+                        Reconnect
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        onClick={() =>
+                          void (failedPath
+                            ? tree.toggle(failedPath)
+                            : tree.relist("", visibleExpanded()))
+                        }
+                      >
+                        Retry
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </section>
+            )}
             <div
               ref={list}
               className="inspector-tree"

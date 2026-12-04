@@ -194,3 +194,14 @@ output.inspector-note {
   overflow: auto;
   overscroll-behavior: contain;
 }
+
+.inspector-errors {
+  flex: 0 1 auto;
+  max-height: 30%;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.inspector-errors + .inspector-tree {
+  min-height: 56px;
+}

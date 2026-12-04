@@ -768,3 +768,94 @@ it("keeps visible filter results and cached markers after an offline Refresh", a
   expect(row("src/inner").getAttribute("aria-expanded")).toBe("true");
   await view.unmount();
 });
+
+it("preserves a cached filter projection across Ports, offline Files activation, and failed root Reconnect", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/inner", "dir");
+  await f.files.create("p", "src/inner/needle.txt", "file");
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={{ ...project, host: "saved" }} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await userEvent.click(row("src"));
+  await vi.waitFor(() => expect(row("src/inner")).not.toBeNull());
+  await userEvent.click(row("src/inner"));
+  await vi.waitFor(() => expect(row("src/inner/needle.txt")).not.toBeNull());
+  await userEvent.click(row("src"));
+  const filter = view.getByRole("textbox", { name: "Filter listed files" });
+  await filter.fill("needle");
+  await vi.waitFor(() => expect(row("src/inner/needle.txt")).not.toBeNull());
+  await view.getByRole("tab", { name: "Ports", exact: true }).click();
+  const disconnected = new SessionCommandError({ code: "connect_failed", message: "Disconnected" });
+  vi.mocked(f.client.list).mockRejectedValueOnce(disconnected);
+  await view.getByRole("tab", { name: "Files", exact: true }).click();
+  await expect.element(view.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
+  await expect.element(filter).toHaveValue("needle");
+  for (const path of ["src", "src/inner", "src/inner/needle.txt"])
+    expect(row(path)?.querySelector('[aria-label="Cached offline listing"]')).not.toBeNull();
+  vi.spyOn(f.shell.projects, "connect").mockResolvedValue(undefined);
+  vi.mocked(f.client.list).mockRejectedValueOnce(disconnected);
+  await view.getByRole("button", { name: "Reconnect", exact: true }).click();
+  await expect.element(filter).toHaveValue("needle");
+  await vi.waitFor(() => expect(row("src/inner/needle.txt")).not.toBeNull());
+  expect(vi.mocked(f.client.saveBranches).mock.lastCall?.[1]).toEqual([]);
+  await view.unmount();
+});
+
+it("keeps a short Inspector sheet tree usable and the last overlapping disconnect Reconnect reachable", async () => {
+  const f = await fixture();
+  const names = Array.from({ length: 8 }, (_, i) => `err${i}`);
+  await Promise.all(
+    names.map(async (name) => {
+      await f.files.create("p", name, "dir");
+      await f.files.create("p", `${name}/leaf.txt`, "file");
+    }),
+  );
+  const original = vi.mocked(f.client.list).getMockImplementation()!;
+  let connected = false;
+  const releases = new Map<string, () => void>();
+  vi.mocked(f.client.list).mockImplementation(async (id, path) => {
+    if (path && !connected)
+      return new Promise((_resolve, reject) => {
+        releases.set(path, () =>
+          reject(new SessionCommandError({ code: "connect_failed", message: "Disconnected" })),
+        );
+      });
+    return original(id, path);
+  });
+  const connect = vi.spyOn(f.shell.projects, "connect").mockImplementation(async () => {
+    connected = true;
+  });
+  const view = await render(
+    <Framed f={f} height={360} selectedProject={{ ...project, host: "saved" }} />,
+  );
+  await view.getByRole("button", { name: "Show Inspector" }).click();
+  await vi.waitFor(() => expect(row(names[0]!)).not.toBeNull());
+  // oxlint-disable-next-line no-await-in-loop -- Pointer gestures are sequential while their listing requests overlap.
+  for (const name of names) await userEvent.click(row(name));
+  expect(releases.size).toBe(names.length);
+  for (const release of releases.values()) release();
+  await vi.waitFor(() =>
+    expect(view.getByRole("button", { name: "Reconnect", exact: true }).elements()).toHaveLength(
+      names.length,
+    ),
+  );
+  const errors = document.querySelector<HTMLElement>(".inspector-errors")!;
+  const tree = document.querySelector<HTMLElement>(".inspector-tree")!;
+  expect(errors.scrollHeight).toBeGreaterThan(errors.clientHeight);
+  expect(errors.clientHeight).toBeGreaterThan(0);
+  expect(tree.clientHeight).toBeGreaterThanOrEqual(56);
+  errors.scrollTop = errors.scrollHeight;
+  const last = [...errors.querySelectorAll<HTMLButtonElement>("button")].at(-1)!;
+  const bounds = errors.getBoundingClientRect();
+  expect(last.getBoundingClientRect().top).toBeGreaterThanOrEqual(bounds.top);
+  expect(last.getBoundingClientRect().bottom).toBeLessThanOrEqual(bounds.bottom + 1);
+  await userEvent.click(last);
+  await vi.waitFor(() => expect(row("err7").getAttribute("aria-expanded")).toBe("true"));
+  expect(row("err7/leaf.txt")).not.toBeNull();
+  expect(connect).toHaveBeenCalledOnce();
+  expect(document.querySelectorAll(".inspector-row").length).toBeGreaterThan(names.length);
+  await view.unmount();
+});
