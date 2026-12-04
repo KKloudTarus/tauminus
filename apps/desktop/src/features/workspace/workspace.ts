@@ -13,6 +13,7 @@ import {
   balanced,
   closePane,
   countPanes,
+  dropPane,
   fromTemplate,
   neighbor,
   pane,
@@ -466,12 +467,16 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     return fresh;
   }
 
-  /** Closes a pane, the focused one by default. Closing the last pane closes its tab. */
-  closePane(paneId?: PaneId): void {
+  /**
+   * Closes a pane, the focused one by default. Closing the last pane closes
+   * its tab. With `keepShares` the other panes keep their shares in proportion
+   * to each other, as for a pane that never showed anything.
+   */
+  closePane(paneId?: PaneId, keepShares = false): void {
     const tab = paneId ? this.#tabOf(paneId) : this.#byId.get(this.#snapshot.activeTabId ?? "");
     const target = paneId ?? tab?.focused;
     if (!tab || !target) return;
-    const root = closePane(tab.root, target);
+    const root = keepShares ? dropPane(tab.root, target) : closePane(tab.root, target);
     if (!root) {
       this.closeTab(tab.id);
       return;

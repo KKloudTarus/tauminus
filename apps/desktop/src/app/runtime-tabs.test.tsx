@@ -145,6 +145,120 @@ describe("attaching a session by its key", () => {
     expect(app.runtimeTabs.openTab(host.id, key)?.id).toBe(owner.id);
   });
 
+  it("drops only the refused pane of a restored split, and the saved workspace keeps its siblings", async () => {
+    const { app, host } = await setup();
+    const store = fakeWorkspace();
+    await app.restoreWorkspace(store);
+    const key = keyOf(host.id, "$1");
+    app.attachRuntimeSession(host.id, key, witness("$1"));
+    await waitFor(() => expect(attaches()).toHaveLength(1));
+    const owner = app.runtimeTabs.openTab(host.id, key)!;
+    const dup = {
+      kind: "runtime" as const,
+      hostId: host.id,
+      label: host.label,
+      key,
+      witness: witness("$1"),
+    };
+    const local = { kind: "local" as const, project: "home" };
+    const pane = (spec: typeof dup | typeof local) => ({ kind: "pane" as const, spec });
+    // A tab of This computer, as a restored workspace mixes a local pane with
+    // sessions in one split.
+    const placement = { host: null, project: "home", kind: owner.kind };
+    // Each template: a saved split holding a duplicate of the key open in the
+    // owner's tab, and what must be left of it.
+    const cases: {
+      name: string;
+      template: Parameters<typeof app.workspace.openTemplate>[0];
+      left: number;
+      sizes: number[] | undefined;
+    }[] = [
+      {
+        name: "runtime duplicate and a local pane",
+        template: {
+          kind: "split",
+          direction: "row",
+          sizes: [1, 3],
+          children: [pane(dup), pane(local)],
+        },
+        left: 1,
+        sizes: undefined,
+      },
+      {
+        name: "duplicate, another session and a local pane",
+        template: {
+          kind: "split",
+          direction: "row",
+          sizes: [1, 2, 3],
+          children: [
+            pane(dup),
+            pane({ ...dup, key: keyOf(host.id, "$2"), witness: witness("$2") }),
+            pane(local),
+          ],
+        },
+        left: 2,
+        sizes: [2, 3],
+      },
+      {
+        name: "a nested split",
+        template: {
+          kind: "split",
+          direction: "row",
+          sizes: [2, 2],
+          children: [
+            pane(local),
+            {
+              kind: "split",
+              direction: "column",
+              sizes: [1, 1],
+              children: [pane(dup), pane(local)],
+            },
+          ],
+        },
+        left: 2,
+        sizes: undefined,
+      },
+    ];
+    for (const { template, left, sizes } of cases) {
+      const tabs = app.workspace.getSnapshot().tabs.length;
+      const opened = app.workspace.openTemplate(template, placement, {});
+      expect(opened.ok).toBe(true);
+      // The backend refuses the duplicate: the owner is selected.
+      // oxlint-disable-next-line no-await-in-loop -- one case at a time
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(owner.id), { timeout: 4000 });
+      // The tab with the siblings stays, without the refused pane.
+      // oxlint-disable-next-line no-await-in-loop -- one case at a time
+      await waitFor(() => expect(app.workspace.getSnapshot().tabs).toHaveLength(tabs + 1), {
+        timeout: 4000,
+      });
+      const kept = app.workspace.getSnapshot().tabs.at(-1)!;
+      // oxlint-disable-next-line no-await-in-loop -- one case at a time
+      await waitFor(() => expect(paneIds(kept.root).length).toBe(left), { timeout: 4000 });
+      const saved = store.saved!.tabs.at(-1)!;
+      const launches: string[] = [];
+      const walk = (tree: (typeof saved)["tree"]) => {
+        if (tree.kind === "pane") launches.push(tree.launch.kind);
+        else tree.children.forEach(walk);
+      };
+      // oxlint-disable-next-line no-await-in-loop -- one case at a time
+      await waitFor(() => {
+        launches.length = 0;
+        walk(store.saved!.tabs.at(-1)!.tree);
+        expect(launches.filter((k) => k === "local").length).toBeGreaterThan(0);
+        expect(launches.length).toBe(left);
+      });
+      const tree = store.saved!.tabs.at(-1)!.tree;
+      const shares = tree.kind === "split" ? tree.sizes.map((n) => n ?? 0) : [];
+      // Where the case names the shares that were there, the ones left keep
+      // their proportion.
+      const want = sizes ?? shares;
+      expect(shares).toHaveLength(want.length);
+      expect((shares[0] ?? 0) / (shares[1] ?? 1)).toBeCloseTo((want[0] ?? 0) / (want[1] ?? 1), 5);
+      app.workspace.closeTab(app.workspace.getSnapshot().tabs.at(-1)!.id);
+    }
+    expect(app.runtimeTabs.openTab(host.id, key)?.id).toBe(owner.id);
+  });
+
   it("keeps at most one live tab per key over any sequence of attaches and closes", async () => {
     const { app, host } = await setup();
     const ids = ["$0", "$1", "$2"];

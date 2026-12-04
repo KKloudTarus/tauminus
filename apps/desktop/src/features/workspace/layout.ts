@@ -114,6 +114,28 @@ export function closePane(root: LayoutNode, target: PaneId): LayoutNode | null {
   return replaced ?? root;
 }
 
+/**
+ * Removes pane `target` and keeps the others' shares in proportion to each
+ * other: the space it held is shared out by them, not handed to one
+ * neighbour. A split left with one child is that child. Returns `null` when
+ * the last pane is removed. For a pane that never showed anything, as one a
+ * restore refused, where an ordinary close would move the layout. O(n).
+ */
+export function dropPane(root: LayoutNode, target: PaneId): LayoutNode | null {
+  if (root.kind === "pane") return root.id === target ? null : root;
+  const kept = root.children.flatMap((child, index) => {
+    const node = dropPane(child, target);
+    return node ? [{ node, size: root.sizes[index] ?? 0 }] : [];
+  });
+  const [only] = kept;
+  if (!only) return null;
+  if (kept.length === 1) return only.node;
+  if (kept.length === root.children.length && kept.every((k, i) => k.node === root.children[i])) {
+    return root;
+  }
+  return { ...root, children: kept.map((k) => k.node), sizes: normalize(kept.map((k) => k.size)) };
+}
+
 /** Every split's children the same size, as a grid opened at once wants. O(n). */
 export function balanced(root: LayoutNode): LayoutNode {
   if (root.kind === "pane") return root;

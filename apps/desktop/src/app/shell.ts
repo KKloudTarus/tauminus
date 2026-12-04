@@ -905,15 +905,12 @@ export class AppShell {
     void this.forwards.toggle(hostId, ruleId);
   }
 
-  /** Closes the tab holding `paneId`, if it is open. */
-  #closeTabOf(paneId: PaneId): void {
-    const tab = this.workspace.getSnapshot().tabs.find((t) => paneIds(t.root).includes(paneId));
-    if (tab) this.workspace.closeTab(tab.id);
-  }
-
   /**
    * A pane the backend refused because its key is open already: the tab that
-   * holds the key is selected, and this one, which opened nothing, closes.
+   * holds the key is selected, and this pane, which opened nothing, closes.
+   * Only the pane goes: its siblings in a restored split stay, with the
+   * space the pane held given to its neighbour, and the tab stays while any
+   * pane is left. The last pane closes the tab.
    */
   #alreadyOpen(paneId: PaneId, spec: SessionSpec, controller: TerminalController): void {
     const status = controller.getStatus();
@@ -927,7 +924,7 @@ export class AppShell {
       return;
     }
     queueMicrotask(() => {
-      this.#closeTabOf(paneId);
+      this.workspace.closePane(paneId, true);
       this.workspace.activateTab(tab.id);
       this.focusActivePane();
     });
