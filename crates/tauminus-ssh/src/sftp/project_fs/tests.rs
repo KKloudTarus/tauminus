@@ -647,6 +647,43 @@ async fn cleanup_preserves_a_replacement_after_permission_rollback() {
 }
 
 #[tokio::test]
+async fn failed_publication_cleans_up_read_only_write_only_and_inaccessible_stages() {
+    for (mode, copy) in [(0o444, false), (0o444, true), (0o200, false), (0, false)] {
+        let mut peer = Peer::new(true, false);
+        peer.failure = Some(PeerFailure::DestinationAppears);
+        let mode_changes = Arc::clone(&peer.mode_changes);
+        let source = "/project/source";
+        let mut node = Node::new(0o100_444);
+        node.data = b"source bytes".to_vec();
+        peer.files.insert(source.into(), node);
+        let fs = connect(peer).await;
+        let staged = "/project/staged";
+        let destination = "/project/new";
+        let stage = if copy {
+            fs.copy_to_staged(source, staged, Some(mode)).await.unwrap()
+        } else {
+            fs.write_staged(staged, b"replacement", Some(mode))
+                .await
+                .unwrap()
+        };
+
+        let result = stage.publish_no_replace(destination).await;
+        assert!(
+            matches!(result, Err(FsError::AlreadyExists(_))),
+            "{result:?}"
+        );
+        assert_eq!(read_file(&fs, destination).await, b"existing destination");
+        assert_eq!(fs.lstat(destination).await.unwrap().entry.mode, Some(0o640));
+        assert!(
+            matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))),
+            "stage survived for mode {mode:o}, copy={copy}: {result:?}"
+        );
+        let expected_modes = if mode == 0 { &[0][..] } else { &[mode, 0o600] };
+        assert_eq!(mode_changes.lock().unwrap().as_slice(), expected_modes);
+    }
+}
+
+#[tokio::test]
 async fn post_close_rollback_refuses_a_stage_swapped_before_open() {
     let mut peer = Peer::new(true, false);
     peer.failure = Some(PeerFailure::RenameRollbackBeforeOpen);
@@ -1444,6 +1481,7 @@ enum PeerFailure {
     Write,
     Rename,
     RenameWithReplacement,
+    DestinationAppears,
     StageClose,
     StageModeWithReplacement,
     StageFstatWithReplacement,
@@ -1679,11 +1717,11 @@ impl Handler for Peer {
         } else {
             "open"
         });
-        if flags.contains(OpenFlags::WRITE)
-            && !flags.contains(OpenFlags::CREATE)
+        if !flags.contains(OpenFlags::CREATE)
             && path == "/project/staged"
             && self.failure == Some(PeerFailure::RenameRollbackBeforeOpen)
         {
+            self.failure = None;
             self.swap_stage(&path)?;
         }
         if flags.contains(OpenFlags::READ) {
@@ -1707,7 +1745,15 @@ impl Handler for Peer {
             }
             self.files.insert(path.clone(), node);
         }
-        self.existing(Self::referent(&path))?;
+        let node = self.existing(Self::referent(&path))?;
+        if !self.windows
+            && !flags.contains(OpenFlags::CREATE)
+            && let Some(mode) = node.attrs.permissions
+            && ((flags.contains(OpenFlags::READ) && mode & 0o400 == 0)
+                || (flags.contains(OpenFlags::WRITE) && mode & 0o200 == 0))
+        {
+            return Err(StatusCode::PermissionDenied.into());
+        }
         assert!(!flags.contains(OpenFlags::TRUNCATE));
         let handle = id.to_string();
         self.handles
@@ -1938,7 +1984,7 @@ impl Handler for Peer {
         self.record("fsetstat");
         let mode = attrs.permissions.unwrap();
         if self.failure == Some(PeerFailure::StageModeWithReplacement) {
-            let path = self.file_handle(&handle, OpenFlags::WRITE)?.to_owned();
+            let path = self.file_handle(&handle, OpenFlags::empty())?.to_owned();
             self.failure = None;
             self.swap_stage(&path)?;
         }
@@ -1951,7 +1997,7 @@ impl Handler for Peer {
                 _ => {}
             }
         }
-        let path = self.file_handle(&handle, OpenFlags::WRITE)?.to_owned();
+        let path = self.file_handle(&handle, OpenFlags::empty())?.to_owned();
         self.mode_changes.lock().unwrap().push(mode);
         assert_eq!(mode & !0o777, 0);
         self.files.get_mut(&path).unwrap().attrs.permissions = Some(0o100_000 | mode);
@@ -2055,6 +2101,11 @@ impl Handler for Peer {
     async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, Self::Error> {
         self.record("rename");
         self.check_rename(&from)?;
+        if self.failure == Some(PeerFailure::DestinationAppears) {
+            let mut destination = Node::new(0o100_640);
+            destination.data = b"existing destination".to_vec();
+            self.files.insert(to.clone(), destination);
+        }
         if self.files.contains_key(&to) {
             return Err(StatusCode::Failure.into());
         }

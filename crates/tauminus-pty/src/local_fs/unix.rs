@@ -64,7 +64,10 @@ pub(super) fn strip_posix_acl(file: &File) -> io::Result<()> {
     match file.remove_xattr(POSIX_ACL_ACCESS) {
         Err(error) if acl_unavailable(&error) => Ok(()),
         result => result,
-    }
+    }?;
+    #[cfg(test)]
+    super::acl_test_hooks::record(file);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -85,14 +88,34 @@ pub(super) struct PublishAcl {
 
 #[cfg(target_os = "linux")]
 impl PublishAcl {
-    pub(super) fn apply_to(&self, stage: &File, target: &Located) -> Result<(), FsError> {
+    pub(super) fn apply_to(
+        &self,
+        stage: &File,
+        stage_path: &Path,
+        target: &Located,
+    ) -> Result<(), FsError> {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let cannot_preserve = || target.acl_error("cannot preserve target access control list");
         if let Some(bytes) = &self.bytes {
+            // Linux updates the ACL and derived mode in the same operation.
             stage
                 .set_xattr(POSIX_ACL_ACCESS, bytes)
                 .map_err(|_| cannot_preserve())?;
+            #[cfg(test)]
+            super::acl_test_hooks::record(stage);
+        } else {
+            super::apply_mode(stage, self.stat.entry.mode, stage_path)?;
         }
-        if read_posix_acl(stage).map_err(|_| cannot_preserve())? != self.bytes {
+        let mode = stage
+            .metadata()
+            .map_err(|_| cannot_preserve())?
+            .permissions()
+            .mode()
+            & 0o777;
+        if Some(mode) != self.stat.entry.mode.map(|mode| mode & 0o777)
+            || read_posix_acl(stage).map_err(|_| cannot_preserve())? != self.bytes
+        {
             return Err(cannot_preserve());
         }
         Ok(())

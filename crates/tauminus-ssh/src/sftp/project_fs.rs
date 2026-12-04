@@ -487,13 +487,21 @@ impl SftpProjectFs {
     async fn rollback_closed_stage(
         &self,
         path: &str,
-        current: &FsStat,
+        expected: &mut FsStat,
     ) -> Result<Option<FsError>, FsError> {
-        let handle = match self
-            .open_file(path, OpenFlags::WRITE, FileAttributes::default())
-            .await
-        {
+        let mut opened = self
+            .open_file(path, OpenFlags::READ, FileAttributes::default())
+            .await;
+        if matches!(opened, Err(FsError::PermissionDenied(_))) {
+            opened = self
+                .open_file(path, OpenFlags::WRITE, FileAttributes::default())
+                .await;
+        }
+        let handle = match opened {
             Ok(handle) => handle,
+            // Unlinking depends on directory access. The caller will verify
+            // the unchanged stage again before unlinking it.
+            Err(FsError::PermissionDenied(_)) => return Ok(None),
             Err(error @ FsError::NotFound(_)) => return Err(error),
             Err(error) => {
                 return Err(cannot_replace(
@@ -503,7 +511,7 @@ impl SftpProjectFs {
             }
         };
         let verification = match self.file_stat(path, &handle).await {
-            Ok(stat) if stat == *current => None,
+            Ok(stat) if stat == *expected => None,
             Ok(_) => Some(cannot_replace(
                 path,
                 "staged file changed before permission rollback",
@@ -517,6 +525,7 @@ impl SftpProjectFs {
             let _ = self.close(path, handle).await;
             return Err(error);
         }
+        expected.entry.mode = Some(PRIVATE_STAGE_MODE);
         let rollback = self
             .set_handle_mode(path, &handle, PRIVATE_STAGE_MODE)
             .await
@@ -682,13 +691,12 @@ impl SftpProjectFs {
             .await
             .map_err(|error| with_rollback_failure(error, rollback.as_ref()))?;
         if needs_path_rollback {
-            rollback = match self.rollback_closed_stage(&checked, &current).await {
+            let mut expected = current;
+            rollback = match self.rollback_closed_stage(&checked, &mut expected).await {
                 Ok(rollback) => rollback,
                 Err(FsError::NotFound(_)) => return Ok(None),
                 Err(error) => return Err(error),
             };
-            let mut expected = current;
-            expected.entry.mode = Some(PRIVATE_STAGE_MODE);
             match self.lstat_wire(&checked).await {
                 Ok(attrs) if same_stage_identity(&expected, &Self::fs_stat(&checked, &attrs)) => {}
                 Ok(_) => {

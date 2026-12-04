@@ -382,28 +382,65 @@ fn relative_path<'a>(
     Ok(relative)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod acl_test_hooks {
+    use std::cell::RefCell;
+    use std::fs::File;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use xattr::FileExt as _;
+
+    pub(super) type State = (u32, Option<Vec<u8>>);
+
+    #[derive(Default)]
+    pub(super) struct Hooks {
+        pub(super) states: Vec<State>,
+        pub(super) before_rename: Option<Box<dyn FnOnce()>>,
+    }
+
+    thread_local! {
+        pub(super) static HOOKS: RefCell<Option<Hooks>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record(file: &File) {
+        HOOKS.with_borrow_mut(|hooks| {
+            if let Some(hooks) = hooks {
+                let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+                let acl = file.get_xattr("system.posix_acl_access").unwrap();
+                hooks.states.push((mode, acl));
+            }
+        });
+    }
+
+    pub(super) fn before_rename() {
+        let action = HOOKS.with_borrow_mut(|hooks| hooks.as_mut()?.before_rename.take());
+        if let Some(action) = action {
+            action();
+        }
+    }
+}
+
 #[cfg(unix)]
 fn apply_mode(file: &File, mode: Option<u32>, path: &Path) -> Result<(), FsError> {
     use std::os::unix::fs::PermissionsExt as _;
     let bits = mode.unwrap_or_else(|| platform::local_umask().map_or(0o600, |mask| 0o644 & !mask));
     file.set_permissions(std::fs::Permissions::from_mode(bits & 0o777))
-        .map_err(|error| map_io(error, path))
+        .map_err(|error| map_io(error, path))?;
+    #[cfg(all(test, target_os = "linux"))]
+    acl_test_hooks::record(file);
+    Ok(())
 }
 
 #[cfg(unix)]
 fn make_stage_private(file: &File, path: &Path) -> Result<(), FsError> {
+    // Set the ACL mask to zero before removing the ACL so the owning group
+    // never inherits the named users' access via the mode bits.
+    apply_mode(file, Some(0o600), path)?;
     #[cfg(target_os = "linux")]
-    let stripped = platform::strip_posix_acl(file).map_err(|error| map_io(error, path));
-    // Apply the private mode even if ACL removal failed.
-    let mode = apply_mode(file, Some(0o600), path);
-    #[cfg(target_os = "linux")]
-    {
-        stripped?;
-        mode?;
-        platform::verify_no_posix_acl(file).map_err(|error| map_io(error, path))
-    }
-    #[cfg(not(target_os = "linux"))]
-    mode
+    platform::strip_posix_acl(file)
+        .and_then(|()| platform::verify_no_posix_acl(file))
+        .map_err(|error| map_io(error, path))?;
+    Ok(())
 }
 
 fn write_staged_file(
@@ -549,16 +586,19 @@ impl LocalStage {
             let result = (|| {
                 #[cfg(target_os = "linux")]
                 {
-                    platform::strip_posix_acl(&self.file)
-                        .and_then(|()| platform::verify_no_posix_acl(&self.file))
+                    platform::verify_no_posix_acl(&self.file)
                         .map_err(|error| map_io(error, staged.path()))?;
+                    if let Some(access) = &access {
+                        access.apply_to(&self.file, staged.path(), &target)?;
+                        access.verify(&target)?;
+                    } else {
+                        apply_mode(&self.file, self.desired_mode, staged.path())?;
+                    }
                 }
+                #[cfg(not(target_os = "linux"))]
                 apply_mode(&self.file, self.desired_mode, staged.path())?;
-                #[cfg(target_os = "linux")]
-                if let Some(access) = &access {
-                    access.apply_to(&self.file, &target)?;
-                    access.verify(&target)?;
-                }
+                #[cfg(all(test, target_os = "linux"))]
+                acl_test_hooks::before_rename();
                 staged.rename(&target, mode)
             })();
             if let Err(error) = result {
@@ -1086,13 +1126,13 @@ mod tests {
             }
         }
 
-        fn named_read_acl(uid: u32) -> Vec<u8> {
+        fn named_read_acl(uid: u32, group_permissions: u16) -> Vec<u8> {
             let entries = [
-                (0x01_u16, 6_u16, u32::MAX), // ACL_USER_OBJ
-                (0x02, 4, uid),              // ACL_USER
-                (0x04, 4, u32::MAX),         // ACL_GROUP_OBJ
-                (0x10, 4, u32::MAX),         // ACL_MASK
-                (0x20, 0, u32::MAX),         // ACL_OTHER
+                (0x01_u16, 6_u16, u32::MAX),         // ACL_USER_OBJ
+                (0x02, 4, uid),                      // ACL_USER
+                (0x04, group_permissions, u32::MAX), // ACL_GROUP_OBJ
+                (0x10, 4, u32::MAX),                 // ACL_MASK
+                (0x20, 0, u32::MAX),                 // ACL_OTHER
             ];
             let mut bytes = 2_u32.to_le_bytes().to_vec();
             for (tag, perm, id) in entries {
@@ -1113,7 +1153,7 @@ mod tests {
             fn new() -> Option<Self> {
                 let dir = Self(temp_dir("linux-posix-acl"));
                 let file = File::open(&dir.0).unwrap();
-                match file.set_xattr(DEFAULT, &named_read_acl(65_534)) {
+                match file.set_xattr(DEFAULT, &named_read_acl(65_534, 4)) {
                     Ok(()) => Some(dir),
                     Err(error)
                         if matches!(
@@ -1202,6 +1242,118 @@ mod tests {
             );
         }
 
+        fn assert_no_group_access_window(
+            states: &[crate::local_fs::acl_test_hooks::State],
+            acl: &[u8],
+        ) {
+            assert_ne!(states, []);
+            for (mode, current_acl) in states {
+                if mode & 0o070 != 0 {
+                    assert_eq!(
+                        current_acl.as_deref(),
+                        Some(acl),
+                        "unsafe stage state at mode {mode:o}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn stage_acl_transitions_keep_the_owning_group_excluded_during_publish() {
+            exercise_acl_transition(false);
+        }
+
+        #[test]
+        fn stage_acl_transitions_keep_the_owning_group_excluded_during_rollback() {
+            exercise_acl_transition(true);
+        }
+
+        fn exercise_acl_transition(fail_rename: bool) {
+            use std::io::Write as _;
+
+            use crate::local_fs::acl_test_hooks::{HOOKS, Hooks};
+            use crate::local_fs::{
+                LocalStage, RenameMode, Root, make_stage_private, meta_to_stat, platform,
+            };
+            use tauminus_app::ports::{EntryKind, PublishTarget};
+
+            let Some(dir) = AclDirectory::new() else {
+                return;
+            };
+            let target = dir.0.join("target.txt");
+            let staged = dir.0.join("staged.txt");
+            fs::write(&target, b"original").unwrap();
+            // GROUP_OBJ is zero; the group mode bits are the named-user mask.
+            let acl = named_read_acl(65_533, 0);
+            File::open(&target)
+                .unwrap()
+                .set_xattr(ACCESS, &acl)
+                .unwrap();
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+
+            let root = Arc::new(Root::open(dir.0.clone()).unwrap());
+            let mut file = root.locate(&staged).unwrap().create(true).unwrap();
+            let identity = platform::stage_identity(&file, &staged).unwrap();
+            make_stage_private(&file, &staged).unwrap();
+            file.write_all(b"replacement").unwrap();
+            let stat = meta_to_stat(&staged, &file.metadata().unwrap()).unwrap();
+            let stage = LocalStage {
+                root,
+                path: staged.clone(),
+                file,
+                identity,
+                desired_mode: Some(0o640),
+                stat,
+                finished: false,
+            };
+            let target_at_rename = target.clone();
+            HOOKS.replace(Some(Hooks {
+                before_rename: fail_rename.then(|| {
+                    Box::new(move || {
+                        fs::rename(
+                            &target_at_rename,
+                            target_at_rename.with_file_name("original.txt"),
+                        )
+                        .unwrap();
+                        fs::create_dir(target_at_rename).unwrap();
+                    }) as Box<dyn FnOnce()>
+                }),
+                ..Hooks::default()
+            }));
+            let outcome = stage.publish_to(
+                &target,
+                RenameMode::PublishReplace(PublishTarget {
+                    kind: EntryKind::File,
+                    mode: Some(0o640),
+                }),
+            );
+            let states = HOOKS.take().unwrap().states;
+            if fail_rename {
+                assert!(outcome.is_err());
+                let rollback_start = states
+                    .iter()
+                    .rposition(|(mode, current)| *mode == 0o640 && current.as_ref() == Some(&acl))
+                    .expect("stage should have the destination ACL before rollback");
+                assert_no_group_access_window(&states[rollback_start..], &acl);
+                assert_eq!(states.last(), Some(&(0o600, None)));
+                assert_eq!(fs::read(dir.0.join("original.txt")).unwrap(), b"original");
+                stage.cleanup().unwrap();
+                assert!(!staged.exists());
+            } else {
+                outcome.unwrap();
+                assert_no_group_access_window(&states, &acl);
+                assert_eq!(states.last(), Some(&(0o640, Some(acl.clone()))));
+                assert_eq!(
+                    File::open(&target).unwrap().get_xattr(ACCESS).unwrap(),
+                    Some(acl)
+                );
+                assert_eq!(fs::read(&target).unwrap(), b"replacement");
+            }
+        }
+
         #[tokio::test]
         async fn save_preserves_the_destinations_distinct_named_user_acl() {
             let Some(dir) = AclDirectory::new() else {
@@ -1209,7 +1361,7 @@ mod tests {
             };
             let target = dir.0.join("target.txt");
             fs::write(&target, b"original").unwrap();
-            let acl = named_read_acl(65_533);
+            let acl = named_read_acl(65_533, 4);
             File::open(&target)
                 .unwrap()
                 .set_xattr(ACCESS, &acl)
