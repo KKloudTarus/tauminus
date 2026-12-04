@@ -12,8 +12,15 @@ import { type Folder, type TreeIndex, createTreeIndex, sorted, traversable } fro
 const UNSAVED_NOTICE =
   "Open folders are kept for this session only. Saved preferences could not be read; changes will not be saved until they can be read.";
 
-type VerifiedListing = Pick<Folder, "entries" | "more"> & { readonly dirs: ReadonlySet<string> };
+type VerifiedListing = Pick<Folder, "entries"> & {
+  readonly more: number;
+  readonly dirs: ReadonlySet<string>;
+};
 type OfflineFallback = ReadonlyMap<string, VerifiedListing>;
+interface ListingPass {
+  readonly current: () => boolean;
+  readonly proofs?: OfflineFallback;
+}
 
 export interface TreeSnapshot {
   readonly index: TreeIndex;
@@ -166,17 +173,49 @@ export class ProjectTree {
     }
     if (snapshot) this.#unreadClosed.clear();
     if (!current()) return;
+    const pass = this.#pass([...this.#state.folders.values()].some((folder) => folder.offline));
+    if (!(await this.list("", this.project.host !== null, activation)) || !pass.current()) return;
+    if (await this.#restore(pass)) this.#finish(pass);
+  }
+  #pass(retire = false, scope = ""): ListingPass {
+    const revision = this.#revision;
+    const activation = this.#activation;
     const intent = this.#intent;
-    await this.list("", this.project.host !== null, activation);
-    await this.#restore(activation, intent);
+    return {
+      current: () =>
+        !this.#disposed &&
+        this.#active &&
+        revision === this.#revision &&
+        activation === this.#activation &&
+        intent === this.#intent,
+      ...(retire
+        ? {
+            proofs: new Map(
+              [...this.#verified].filter(
+                ([path]) => !scope || path === scope || path.startsWith(`${scope}/`),
+              ),
+            ),
+          }
+        : {}),
+    };
+  }
+  #finish(pass: ListingPass): void {
+    if (!pass.current()) return;
+    for (const [path, proof] of pass.proofs ?? [])
+      if (
+        this.#verified.get(path) === proof &&
+        this.#state.folders.get(path)?.state !== "ready" &&
+        this.#state.folders.get(path)?.state !== "loading"
+      )
+        this.#verified.delete(path);
   }
   /** Lists saved open folders whose parents are listed; stops on any cancellation. */
-  async #restore(activation: number, intent: number, parentPath = ""): Promise<void> {
-    const current = () => !this.#disposed && this.#active && activation === this.#activation;
+  async #restore(pass: ListingPass, parentPath = ""): Promise<boolean> {
+    let complete = true;
     for (const path of [...this.#state.open]
       .filter((candidate) => !parentPath || candidate.startsWith(`${parentPath}/`))
       .toSorted((a, b) => a.split("/").length - b.split("/").length)) {
-      if (!current() || intent !== this.#intent) return;
+      if (!pass.current()) return false;
       const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
       if (
         path &&
@@ -188,17 +227,51 @@ export class ProjectTree {
           ?.entries.some(
             (e) => e.kind === "dir" && e.rawName === path.slice(path.lastIndexOf("/") + 1),
           )
-      )
-        await this.list(path, false, activation);
+      ) {
+        const listed = await this.list(path);
+        if (!pass.current()) return false;
+        if (!listed) complete = false;
+      }
     }
+    return complete && pass.current();
   }
   /** Force-lists a folder; on success resumes restoring saved open folders beneath it. */
   async relist(path: string): Promise<boolean> {
-    const activation = this.#activation;
-    const intent = this.#intent;
-    const ok = await this.list(path, true);
-    if (ok) await this.#restore(activation, intent, path);
-    return ok;
+    const targetCurrent = this.captureIntent();
+    const recovery = [...this.#state.folders.values()].some((folder) => folder.offline);
+    const pass = this.#pass(recovery);
+    // A child Reconnect cannot certify the child through disconnected ancestors.
+    const paths = recovery
+      ? [
+          "",
+          ...path
+            .split("/")
+            .filter(Boolean)
+            .map((_, i, parts) => parts.slice(0, i + 1).join("/")),
+        ]
+      : [path];
+    for (const target of paths) {
+      if (!pass.current() || !targetCurrent(path)) return false;
+      if (target) {
+        const parent = target.slice(0, Math.max(0, target.lastIndexOf("/")));
+        const folder = this.#state.folders.get(parent);
+        if (
+          folder?.state !== "ready" ||
+          !folder.entries.some(
+            (entry) =>
+              entry.kind === "dir" &&
+              entry.rawName === target.slice(parent ? parent.length + 1 : 0),
+          )
+        )
+          return false;
+      }
+      const ok = await this.list(target, true);
+      if (!ok || !pass.current() || !targetCurrent(path)) return false;
+    }
+    const restored = await this.#restore(pass, recovery ? "" : path);
+    if (!targetCurrent(path)) return false;
+    if (restored) this.#finish(pass);
+    return pass.current();
   }
   list(path: string, force = false, activation?: number): Promise<boolean> {
     if (
@@ -209,9 +282,14 @@ export class ProjectTree {
       return Promise.resolve(false);
     const pending = this.#pending.get(path);
     if (pending) {
+      const pass = this.#pass();
       if (pending.revision !== this.#revision)
-        return pending.task.then(() => this.list(path, force, activation));
-      return force ? pending.task.then(() => this.list(path, true, activation)) : pending.task;
+        return pending.task.then(() =>
+          pass.current() ? this.list(path, force, activation) : false,
+        );
+      return force
+        ? pending.task.then(() => (pass.current() ? this.list(path, true, activation) : false))
+        : pending.task;
     }
     if (
       !force &&
@@ -239,11 +317,7 @@ export class ProjectTree {
           if (child === path || (path && !child.startsWith(`${path}/`))) continue;
           const relative = child.slice(path ? path.length + 1 : 0);
           const name = relative.split("/")[0];
-          if (
-            !dirs.has(name!) ||
-            folders.get(child)?.offline ||
-            folders.get(child)?.state === "stale"
-          ) {
+          if (!dirs.has(name!)) {
             this.#verified.delete(child);
             this.#pending.delete(child);
             const folder = folders.get(child);
@@ -253,7 +327,11 @@ export class ProjectTree {
         // Online revalidation cannot certify cached descendants from the disconnected session.
         for (const [child, folder] of folders)
           if (child !== path && (!path || child.startsWith(`${path}/`)) && folder.offline)
-            folders.set(child, { ...folder, state: "stale", offline: false });
+            folders.set(child, {
+              ...folder,
+              state: folder.state === "failed" ? "failed" : "stale",
+              offline: false,
+            });
         folders.set(path, {
           entries,
           state: "ready",
@@ -310,15 +388,15 @@ export class ProjectTree {
               error: error instanceof Error ? error.message : "The connection was lost.",
             });
           }
-          for (const [child, folder] of folders) {
+          for (const [child, proof] of connectionCache) {
             if (invalidated.has(child)) continue;
-            const proof = connectionCache.get(child);
-            if (proof)
-              folders.set(child, {
-                ...folder,
-                state: "stale",
-                offline: true,
-              });
+            folders.set(child, {
+              ...folders.get(child),
+              entries: proof.entries,
+              more: proof.more,
+              state: "stale",
+              offline: true,
+            });
           }
           for (const parent of invalidated) {
             this.#cancelBelow(parent);
@@ -344,8 +422,7 @@ export class ProjectTree {
   }
   async toggle(path: string): Promise<void> {
     const current = this.captureIntent();
-    const activation = this.#activation;
-    const intent = this.#intent;
+    const pass = this.#pass();
     const expanded = this.#state.open.has(path) && traversable(this.#state.folders.get(path));
     const want = !(this.#desired.get(path) ?? expanded);
     this.#desired.set(path, want);
@@ -369,8 +446,7 @@ export class ProjectTree {
       }
       this.#set({ open });
       this.#save();
-      if ([...open].some((child) => child.startsWith(`${path}/`)))
-        await this.#restore(activation, intent, path);
+      if ([...open].some((child) => child.startsWith(`${path}/`))) await this.#restore(pass, path);
     }
   }
   #canOpen(paths: ReadonlySet<string>): boolean {
@@ -476,7 +552,6 @@ export class ProjectTree {
     return new Map([...fallback].filter(([path]) => this.#cached(fallback, path, eligible)));
   }
   async #doRefresh(): Promise<void> {
-    const activation = this.#activation;
     this.#intent++;
     this.#desired.clear();
     // Old replies cannot mark a listing current after Refresh invalidates its generation.
@@ -489,16 +564,18 @@ export class ProjectTree {
         ]),
       ),
     });
+    const pass = this.#pass(true);
     const open = [...this.#state.open].toSorted(
       (a, b) => a.split("/").length - b.split("/").length,
     );
     const current = this.captureIntent();
     const ok = await this.list("", true);
-    if (!ok) return;
+    if (!ok || !pass.current()) return;
+    let complete = true;
     const reachable = new Set([""]);
     const unavailable = new Set<string>();
     for (const path of open) {
-      if (!this.#active || activation !== this.#activation) return;
+      if (!pass.current()) return;
       if (!current(path) || !this.#state.open.has(path)) continue;
       const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
       // A failed ancestor proves nothing about its descendants; retain their saved intent.
@@ -514,8 +591,13 @@ export class ProjectTree {
             (e) => e.kind === "dir" && e.rawName === path.slice(path.lastIndexOf("/") + 1),
           )
       ) {
-        if (await this.list(path, true)) reachable.add(path);
-        else unavailable.add(path);
+        const listed = await this.list(path, true);
+        if (!pass.current()) return;
+        if (listed) reachable.add(path);
+        else {
+          unavailable.add(path);
+          complete = false;
+        }
       } else {
         const folders = new Map(this.#state.folders);
         folders.delete(path);
@@ -524,7 +606,9 @@ export class ProjectTree {
         this.#set({ folders, open: next });
       }
     }
-    if (this.#active && activation === this.#activation) await this.git();
+    if (!pass.current()) return;
+    if (complete) this.#finish(pass);
+    await this.git();
   }
   async git(): Promise<void> {
     if (this.#state.git === "loading" || this.#disposed || !this.#active) return;

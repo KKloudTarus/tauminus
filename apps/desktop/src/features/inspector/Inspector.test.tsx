@@ -738,6 +738,59 @@ it("a directory link exposes its denied nested target closed with an actionable 
   await view.unmount();
 });
 
+it("keeps partial Refresh proofs through a child disconnect and fully revalidates Reconnect", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/inner", "dir");
+  await f.files.create("p", "src/inner/old-nested.txt", "file");
+  const remote = { ...project, host: "saved" };
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={remote} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await userEvent.click(row("src"));
+  await vi.waitFor(() => expect(row("src/inner")).not.toBeNull());
+  await userEvent.click(row("src/inner"));
+  await vi.waitFor(() => expect(row("src/inner/old-nested.txt")).not.toBeNull());
+  await vi.waitFor(() =>
+    expect(vi.mocked(f.client.saveBranches).mock.lastCall?.[1]).toEqual(["src", "src/inner"]),
+  );
+  const saves = vi.mocked(f.client.saveBranches).mock.calls.length;
+  await f.files.create("p", "new-root.txt", "file");
+  const original = vi.mocked(f.client.list).getMockImplementation()!;
+  vi.mocked(f.client.list)
+    .mockImplementationOnce(original)
+    .mockRejectedValueOnce(
+      new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+    );
+  vi.mocked(f.client.list).mockClear();
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect.element(view.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
+  for (const path of ["new-root.txt", "src", "src/inner", "src/inner/old-nested.txt"])
+    expect(
+      row(path)?.querySelector('[aria-label="Cached offline listing"]') ?? null,
+    ).not.toBeNull();
+  expect(vi.mocked(f.client.list).mock.calls.map(([, path]) => path)).toEqual(["", "src"]);
+  expect(f.client.status).not.toHaveBeenCalled();
+  expect(f.client.saveBranches).toHaveBeenCalledTimes(saves);
+  expect([...f.store.tree(remote, "test").getSnapshot().open]).toEqual(["src", "src/inner"]);
+  await f.files.rename("p", "src/inner/old-nested.txt", "src/inner/renamed-nested.txt", false);
+  vi.spyOn(f.shell.projects, "connect").mockResolvedValue(undefined);
+  vi.mocked(f.client.list).mockClear();
+  await view.getByRole("button", { name: "Reconnect", exact: true }).click();
+  await vi.waitFor(() => expect(row("src/inner/renamed-nested.txt")).not.toBeNull());
+  expect(row("src/inner/old-nested.txt")).toBeNull();
+  expect(document.querySelector('[aria-label="Cached offline listing"]')).toBeNull();
+  expect(vi.mocked(f.client.list).mock.calls.map(([, path]) => path)).toEqual([
+    "",
+    "src",
+    "src/inner",
+  ]);
+  expect(f.client.saveBranches).toHaveBeenCalledTimes(saves);
+  await view.unmount();
+});
+
 it("preserves verified filtered descendants across hiding a pending root revalidation", async () => {
   const f = await fixture();
   await f.files.create("p", "src/inner", "dir");

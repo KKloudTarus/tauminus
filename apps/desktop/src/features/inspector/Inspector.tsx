@@ -294,7 +294,8 @@ function TreePane({
       if (!current(failedPath)) return;
       if (context !== tree.context) refreshContext();
       else if (await tree.relist(failedPath)) {
-        if (failedPath && current(failedPath)) await tree.openDirectory(failedPath, current);
+        if (failedPath && current(failedPath) && !tree.getSnapshot().open.has(failedPath))
+          await tree.openDirectory(failedPath, current);
       }
     } catch (error) {
       notify(error);

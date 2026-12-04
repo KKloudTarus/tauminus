@@ -1405,6 +1405,202 @@ it.each(["failed", "obsolete success"])(
   },
 );
 
+it.each(["", "a", "a/inner"])(
+  "partial Refresh caches the latest proofs and stops exactly at offline %s",
+  async (failed) => {
+    const { client, rows, saved } = fixture();
+    rows.set(
+      "",
+      ["a", "z", "cold", "removed", "retyped", "denied"].map((name) => entry(name, "dir")),
+    );
+    rows.set("a", [entry("inner", "dir"), entry("old-parent")]);
+    rows.set("a/inner", [entry("old-leaf")]);
+    for (const name of ["z", "cold", "removed", "retyped", "denied"])
+      rows.set(name, [entry(`old-${name}`)]);
+    const tree = new ProjectTree({ ...project, host: "saved" }, client);
+    await tree.load();
+    await tree.openDirectory("a/inner");
+    await tree.toggle("z");
+    await Promise.all(["cold", "removed", "retyped", "denied"].map((path) => tree.list(path)));
+    vi.mocked(client.list).mockRejectedValueOnce(new Error("Permission denied"));
+    await tree.list("denied", true);
+    await vi.waitFor(() => expect(saved.get("p")).toEqual(["a", "a/inner", "z"]));
+    const obsolete = deferred<FsListingView>();
+    vi.mocked(client.list).mockReturnValueOnce(obsolete.promise);
+    const oldRequest = tree.list("removed", true);
+    const original = vi.mocked(client.list).getMockImplementation()!;
+    rows.set("", [
+      entry("a", "dir"),
+      entry("z", "dir"),
+      entry("cold", "dir"),
+      entry("retyped"),
+      entry("denied", "dir"),
+      entry("new-root"),
+    ]);
+    rows.set("a", [entry("inner", "dir"), entry("new-parent")]);
+    rows.set("z", [entry("new-z")]);
+    rows.set("a/inner", [entry("new-leaf")]);
+    vi.mocked(client.list)
+      .mockImplementation(async (id, path) => {
+        if (path === failed)
+          throw new SessionCommandError({ code: "connect_failed", message: "Disconnected" });
+        return original(id, path);
+      })
+      .mockClear();
+    const saves = vi.mocked(client.saveBranches).mock.calls.length;
+    await tree.refresh();
+    obsolete.resolve({ path: "removed", entries: [entry("obsolete-secret")] });
+    await oldRequest;
+    const state = tree.getSnapshot();
+    const expectedCalls =
+      failed === "" ? [""] : failed === "a" ? ["", "a"] : ["", "a", "z", "a/inner"];
+    expect(vi.mocked(client.list).mock.calls.map(([, path]) => path)).toEqual(expectedCalls);
+    expect(client.status).not.toHaveBeenCalled();
+    expect(state.folders.get(failed)?.state).toBe("failed");
+    expect(state.folders.get("")?.entries.some((e) => e.rawName === "new-root")).toBe(
+      failed !== "",
+    );
+    expect(state.folders.get("a")?.entries.some((e) => e.rawName === "new-parent")).toBe(
+      failed === "a/inner",
+    );
+    expect(state.folders.get("z")?.entries.map((e) => e.rawName)).toEqual([
+      failed === "a/inner" ? "new-z" : "old-z",
+    ]);
+    expect(state.folders.get("a/inner")?.entries.map((e) => e.rawName)).toEqual(["old-leaf"]);
+    for (const path of ["", "a", "a/inner", "z", "cold"])
+      expect(state.folders.get(path)?.offline).toBe(true);
+    expect(
+      flatten(state.folders, state.open, false, "old-cold", state.index).map((r) => r.path),
+    ).toEqual(["cold", "cold/old-cold"]);
+    expect(state.folders.get("denied")?.offline).not.toBe(true);
+    expect(state.folders.get("removed")?.offline ?? false).toBe(failed === "");
+    expect(state.folders.get("retyped")?.offline ?? false).toBe(failed === "");
+    expect(
+      flatten(state.folders, state.open, false, "old-removed", state.index).map((r) => r.path),
+    ).toEqual(failed === "" ? ["removed", "removed/old-removed"] : []);
+    expect(
+      flatten(state.folders, state.open, false, "old-retyped", state.index).map((r) => r.path),
+    ).toEqual(failed === "" ? ["retyped", "retyped/old-retyped"] : []);
+    expect(flatten(state.folders, state.open, false, "obsolete-secret", state.index)).toEqual([]);
+    expect([...state.open]).toEqual(["a", "a/inner", "z"]);
+    expect(saved.get("p")).toEqual(["a", "a/inner", "z"]);
+    expect(client.saveBranches).toHaveBeenCalledTimes(saves);
+  },
+);
+
+it.each(["root missing", "root retyped", "inner missing", "collapse"])(
+  "child Reconnect stops without reopening after %s",
+  async (kind) => {
+    const { client, rows, saved } = fixture();
+    rows.set("src", [entry("inner", "dir")]);
+    rows.set("src/inner", [entry("leaf")]);
+    const tree = new ProjectTree({ ...project, host: "saved" }, client);
+    await tree.load();
+    await tree.openDirectory("src/inner");
+    vi.mocked(client.list).mockRejectedValueOnce(
+      new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+    );
+    await tree.refresh();
+    if (kind === "root missing") rows.set("", []);
+    if (kind === "root retyped") rows.set("", [entry("src")]);
+    if (kind === "inner missing") rows.set("src", []);
+    const gate = deferred<FsListingView>();
+    if (kind === "collapse") vi.mocked(client.list).mockReturnValueOnce(gate.promise);
+    vi.mocked(client.list).mockClear();
+    const recovery = tree.relist("src/inner");
+    if (kind === "collapse") {
+      await vi.waitUntil(() => tree.getSnapshot().folders.get("")?.state === "loading");
+      await tree.toggle("src");
+      await vi.waitUntil(() => saved.get("p")?.length === 0);
+    }
+    const saves = vi.mocked(client.saveBranches).mock.calls.length;
+    if (kind === "collapse") gate.resolve({ path: "", entries: rows.get("")! });
+    expect(await recovery).toBe(false);
+    expect(vi.mocked(client.list).mock.calls.map(([, path]) => path)).toEqual(
+      kind === "inner missing" ? ["", "src"] : [""],
+    );
+    expect(client.saveBranches).toHaveBeenCalledTimes(saves);
+    expect([...tree.getSnapshot().open]).toEqual(kind === "collapse" ? [] : ["src", "src/inner"]);
+    expect(
+      [...tree.getSnapshot().folders.values()].some((folder) => folder.state === "failed"),
+    ).toBe(false);
+    expect(client.status).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["refresh", "reconnect", "activation"])(
+  "successful %s retires unvisited proof but preserves concurrent newer proof",
+  async (kind) => {
+    const { client, rows } = fixture();
+    rows.set("", [entry("a", "dir"), entry("cold", "dir"), entry("newer", "dir")]);
+    rows.set("a", [entry("open-leaf")]);
+    rows.set("cold", [entry("retire-me")]);
+    rows.set("newer", [entry("old-newer")]);
+    const tree = new ProjectTree({ ...project, host: "saved" }, client);
+    await tree.load();
+    await tree.toggle("a");
+    await tree.list("cold");
+    await tree.list("newer");
+    if (kind !== "refresh") {
+      vi.mocked(client.list).mockRejectedValueOnce(
+        new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+      );
+      await tree.refresh();
+    }
+    const gate = deferred<FsListingView>();
+    const original = vi.mocked(client.list).getMockImplementation()!;
+    vi.mocked(client.list).mockImplementation((id, path) =>
+      path === "a" ? gate.promise : original(id, path),
+    );
+    const pass =
+      kind === "refresh" ? tree.refresh() : kind === "reconnect" ? tree.relist("") : tree.load();
+    await vi.waitFor(() => expect(tree.getSnapshot().folders.get("a")?.state).toBe("loading"));
+    rows.set("newer", [entry("latest-concurrent")]);
+    await tree.list("newer", true);
+    gate.resolve({ path: "a", entries: [entry("open-leaf")] });
+    await pass;
+    expect(
+      flatten(
+        tree.getSnapshot().folders,
+        tree.getSnapshot().open,
+        false,
+        "retire-me",
+        tree.getSnapshot().index,
+      ),
+    ).toEqual([]);
+    vi.mocked(client.list).mockRejectedValueOnce(
+      new SessionCommandError({ code: "connect_failed", message: "Disconnected again" }),
+    );
+    await tree.refresh();
+    const state = tree.getSnapshot();
+    expect(state.folders.get("cold")?.offline).not.toBe(true);
+    expect(flatten(state.folders, state.open, false, "retire-me", state.index)).toEqual([]);
+    expect(state.folders.get("newer")?.offline).toBe(true);
+    expect(state.folders.get("newer")?.entries.map((e) => e.rawName)).toEqual([
+      "latest-concurrent",
+    ]);
+  },
+);
+
+it("ordinary online activation retains warm collapsed filter proof", async () => {
+  const { client } = nested();
+  const tree = new ProjectTree({ ...project, host: "saved" }, client);
+  await tree.load();
+  await tree.openDirectory("deep/inner");
+  await tree.toggle("deep");
+  tree.deactivate();
+  await tree.load();
+  const online = tree.getSnapshot();
+  expect(
+    flatten(online.folders, online.open, false, "file", online.index).map((r) => r.path),
+  ).toEqual(["deep", "deep/inner", "deep/inner/file"]);
+  vi.mocked(client.list).mockRejectedValueOnce(
+    new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+  );
+  await tree.refresh();
+  expect(tree.getSnapshot().folders.get("deep/inner")?.offline).toBe(true);
+});
+
 it("marks the latest successfully relisted sibling offline when an older sibling request fails", async () => {
   const { client, rows } = fixture();
   rows.set("", [entry("a", "dir"), entry("b", "dir"), entry("denied", "dir")]);
