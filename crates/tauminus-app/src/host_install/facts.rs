@@ -744,17 +744,21 @@ names=$(printf '%s
 ' "$list" | awk '{{ $1 = ""; $2 = ""; sub(/^ +/, ""); n = split($0, a, "/"); print a[n] }}') || {{ say unknown; }}
 # The program's own file, named by its canonical path, is evidence beside its name: a process that
 # runs that very file (the same inode, as the kernel says for /proc/<pid>/exe where it can be read),
-# or whose command line starts with that path, holds the slot, whatever it is called.
+# or has that path as a word of its command line (a script run by an interpreter), holds the slot,
+# whatever it is called.
 args=$(ps -A -o args= 2>/dev/null) || args=''
 for p in $paths; do
   for e in /proc/[0-9]*/exe; do
     if [ -e "$e" ] && [ "$e" -ef "$p" ]; then say busy; fi
   done
   if printf '%s
-' "$args" | awk -v p="$p" '$1 == p {{ found = 1 }} END {{ exit !found }}'; then say busy; fi
+' "$args" | awk -v p="$p" '{{ for (i = 1; i <= NF; i++) if ($i == p) found = 1 }} END {{ exit !found }}'; then say busy; fi
 done
+# The names are compared as strings, whole, never as a pattern: a recorded name with a `+` or a `.`
+# in it is that name and nothing else, and matches no other process.
+known='{names}'"$extra"
 printf '%s
-' "$names" | grep -q -x -E '{names}'"$extra"
+' "$names" | awk -v list="$known" 'BEGIN {{ n = split(list, a, "|"); for (i = 1; i <= n; i++) if (a[i] != "") known[a[i]] = 1 }} ($0 in known) {{ found = 1 }} END {{ exit !found }}'
 case $? in 0) say busy;; 1) if [ -n "$only_holds" ]; then say unknown; else say idle; fi;; *) say unknown;; esac
 "#,
         proof = proof,
@@ -2019,11 +2023,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_matcher_that_fails_reads_unknown_never_idle() {
-        // `grep` that errors (exit 2) must not read as "no manager found".
-        let b = Sandbox::new("grep-fails");
+        // A matcher that errors (exit 2) must not read as "no manager found".
+        let b = Sandbox::new("matcher-fails");
         ps_stub(&b, "procps", "root 1 init\nroot 20 sh");
-        std::fs::remove_file(b.dir.join("path").join("grep")).unwrap();
-        b.stub("grep", "exit 2");
+        std::fs::remove_file(b.dir.join("path").join("awk")).unwrap();
+        b.stub("awk", "exit 2");
         assert_eq!(b.idle(&idle_script(true)).trim(), "unknown");
     }
 
@@ -2835,5 +2839,102 @@ mod tests {
         let out = box_.run(&sandboxed(&script()));
         assert_eq!(out.matches("manager\tbrew\t").count(), 1, "{out:?}");
         assert!(read_of(&box_).homebrew);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_name_is_matched_as_a_string_never_as_a_pattern() {
+        let me = |b: &Sandbox| account(b);
+        for odd in ["a+b", "a.b", "dnf-real+1"] {
+            let programs = derived_programs(PackageManager::Dnf, &format!("/usr/libexec/{odd}"));
+            // The manager runs under its own name: held.
+            let b = Sandbox::new("literal-held");
+            ps_stub(
+                &b,
+                "procps",
+                &format!("root 1 init\nroot 100 {odd}\n{} 500 sh\n", me(&b)),
+            );
+            assert_eq!(idle_with_programs(&b, &programs), "busy", "{odd}");
+            // A script run by an interpreter shows the interpreter as its name: the path is a word
+            // of its command line, and that holds the slot.
+            let b = Sandbox::new("literal-script");
+            ps_names_and_args(
+                &b,
+                &format!("root 1 init\nroot 100 python3\n{} 500 sh\n", me(&b)),
+                &format!("/sbin/init\n/usr/bin/python3 /usr/libexec/{odd} install -y tmux\n"),
+            );
+            assert_eq!(idle_with_programs(&b, &programs), "busy", "{odd}");
+        }
+        // A name that reads as a pattern matches no other process: `a+b` is not `aab`, `a.b` is not
+        // `axb`, and nothing else is in the listing.
+        for (odd, other) in [("a+b", "aab"), ("a.b", "axb"), ("a+b", "ab")] {
+            let programs = derived_programs(PackageManager::Dnf, &format!("/usr/libexec/{odd}"));
+            let b = Sandbox::new("literal-unrelated");
+            ps_names_and_args(
+                &b,
+                &format!("root 1 init\nroot 100 {other}\n{} 500 sh\n", me(&b)),
+                &format!("/sbin/init\n/usr/bin/{other} -x\n"),
+            );
+            assert_eq!(
+                idle_with_programs(&b, &programs),
+                "idle",
+                "{odd} vs {other}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manager_path_with_a_pattern_character_that_the_read_cannot_show_plainly_is_refused() {
+        // `[`, `(`, `*`, `?`, a backslash, `^` and `$` are not in the plain words of a program path:
+        // the read is refused, so such a name never reaches a recorded list.
+        for odd in ["a[b", "a(b", "a*b", "a?b", "a\\b", "a^b", "a$b", "a|b"] {
+            let text = format!(
+                "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tdnf\t/usr/libexec/{odd}\nsudo\tno\t\n"
+            );
+            assert!(parse(text.as_bytes()).is_none(), "{odd}");
+        }
+    }
+
+    /// No value that was recorded or came from the host is used as a pattern: no `grep` with a
+    /// pattern from a variable, no `=~`, no `sed` over a variable, and no awk `~` against anything
+    /// but a literal pattern.
+    #[test]
+    fn no_script_uses_a_variable_as_a_pattern() {
+        let scripts = [
+            script(),
+            guarded_step_script(),
+            idle_script(true),
+            idle_script(false),
+            super::super::commands::STEP_SCRIPT.to_owned(),
+        ];
+        for text in scripts {
+            for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+                assert!(!line.contains("=~"), "a regular expression match: {line}");
+                if let Some(at) = line.find("grep ") {
+                    let rest = &line[at..];
+                    let fixed =
+                        rest.contains(" -F") || rest.contains("-x -F") || rest.contains("-qF");
+                    let from_variable = rest.contains('$');
+                    assert!(
+                        !from_variable || fixed,
+                        "a grep over a variable that is not fixed: {line}"
+                    );
+                }
+                assert!(
+                    !line.split_whitespace().any(|w| w == "sed") || !line.contains('$'),
+                    "sed over a variable: {line}"
+                );
+                // awk `~` or `!~` must be followed by a literal /pattern/.
+                let mut rest = line;
+                while let Some(at) = rest.find('~') {
+                    let after = rest[at + 1..].trim_start();
+                    assert!(
+                        after.starts_with('/'),
+                        "awk matches against a variable: {line}"
+                    );
+                    rest = &rest[at + 1..];
+                }
+            }
+        }
     }
 }
