@@ -391,6 +391,44 @@ async fn a_key_saved_outside_tauminus_is_never_replaced() {
 }
 
 #[tokio::test]
+async fn a_shared_line_after_the_host_s_own_still_counts_as_shared() {
+    // The first line that disagrees is the host's own; the next one pins
+    // web too, and `ssh-keygen -R db` would drop both.
+    let fixture = Fixture::new("own-then-shared", &format!("db {ED1}\ndb,web {ED1}\n"));
+    let result = replacing(
+        &fixture.store,
+        "db",
+        22,
+        &key(ED2),
+        ("db", 22, &fingerprint(ED2)),
+    )
+    .await;
+    match &result {
+        Err(ConnectError::HostKeyChanged {
+            recorded, detail, ..
+        }) => {
+            assert!(recorded.ends_with("system_known_hosts:1"), "{recorded}");
+            assert!(detail.shared && !detail.replaceable, "{detail:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // The host's own line alone is not shared.
+    let fixture = Fixture::new("own-alone", &format!("db {ED1}\nweb {ED1}\n"));
+    let result = replacing(
+        &fixture.store,
+        "db",
+        22,
+        &key(ED2),
+        ("db", 22, &fingerprint(ED2)),
+    )
+    .await;
+    assert!(
+        matches!(&result, Err(ConnectError::HostKeyChanged { detail, .. }) if !detail.shared),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_line_shared_with_other_hosts_is_never_replaced() {
     let fixture = Fixture::new("shared", "");
     std::fs::create_dir_all(fixture.own().parent().unwrap()).unwrap();
