@@ -502,6 +502,73 @@ describe("Add host, Connection", () => {
     expect(savedHosts(made)[0]?.settings).toEqual(host.settings);
   });
 
+  it("checks a saved host that chooses no identity as it inherits, not as the first vault key", async () => {
+    // The first vault key names alice; the host, as bob, chooses none.
+    const alice = { ...WORK, user: "alice" };
+    const made = await setup({
+      saved: { label: "edge", address: "edge.test", tags: [], settings: { user: "bob" } },
+      wrap: (client) => ({
+        ...client,
+        login: async () => ({ user: "bob", port: 22, identity: null }),
+        test: async (host, limits, replace, ask) => {
+          await client.test(host, limits, replace, ask).catch(() => undefined);
+          return { kind: "connected" };
+        },
+      }),
+    });
+    const [host] = savedHosts(made);
+    if (!host) throw new Error("no host");
+    await open(made, { host, identities: [alice] });
+    await expect
+      .element(page.getByRole("button", { name: "Identity" }))
+      .toHaveTextContent("As its group or Connections set it");
+    await expect.element(page.getByText(/signs in as alice/)).not.toBeInTheDocument();
+    await connectButton().click();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    expect(made.tried.map((h) => h.settings)).toEqual([host.settings]);
+    expect(savedHosts(made)[0]?.settings).toEqual(host.settings);
+  });
+
+  it("refuses an Agent retry while an inherited vault key would sign in first", async () => {
+    const deploy: IdentityView = { ...WORK, id: "deploy", name: "Deploy" };
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        // Deploy comes from the Connections settings, unless the host sets one.
+        login: async (host) => ({
+          user: host.settings?.user ?? "me",
+          port: 22,
+          identity: {
+            id: host.settings?.identity ?? "deploy",
+            inherited: !host.settings?.identity,
+            name: null,
+            user: null,
+            locked: false,
+          },
+        }),
+      }),
+    });
+    await open(made, { identities: [WORK, deploy] });
+    await quick("vinh@auth.test");
+    // A password, which an inherited key does not go before, and which
+    // auth.test refuses.
+    await page.getByRole("button", { name: "Method" }).click();
+    await page.getByRole("option", { name: "Password" }).click();
+    await connectButton().click();
+    await button("Trust and continue").click();
+    await expect.element(page.getByText("Authentication failed")).toBeVisible();
+    expect(made.tried).toHaveLength(1);
+    await button("SSH agent").click();
+    const refused =
+      "Deploy, which this host inherits, signs in with its vault key before the SSH agent: choose Deploy as the identity, or remove it from the group or Connections settings";
+    await expect.element(page.getByText(refused, { exact: true })).toBeVisible();
+    await connectButton().click();
+    await expect.element(page.getByText(refused, { exact: true })).toBeVisible();
+    // Nothing tried with the agent, as the vault key would have gone first.
+    expect(made.tried).toHaveLength(1);
+    expect(savedHosts(made)).toEqual([]);
+  });
+
   it("sends the connect timeout Advanced sets with the try", async () => {
     const made = await setup();
     await open(made);
@@ -779,6 +846,100 @@ describe("Add host, Verify identity", () => {
     await expect.element(page.getByText("Password for vinh@slow.test")).toBeVisible();
     await screen.unmount();
     await expect.poll(() => answers).toEqual([{ kind: "cancel" }]);
+    expect(savedHosts(made)).toEqual([]);
+  });
+});
+
+/**
+ * A login read that, once held, waits until released: the check on submit
+ * still reading who signs in.
+ */
+function heldLogin() {
+  let holding = false;
+  const waiting: (() => void)[] = [];
+  let done = 0;
+  return {
+    hold: () => {
+      holding = true;
+    },
+    release: () => {
+      holding = false;
+      for (const go of waiting.splice(0)) go();
+    },
+    done: () => done,
+    wrap: (client: HostsClient): HostsClient => ({
+      ...client,
+      login: async (host) => {
+        if (holding) await new Promise<void>((resolve) => waiting.push(resolve));
+        try {
+          return await client.login(host);
+        } finally {
+          done += 1;
+        }
+      },
+    }),
+  };
+}
+
+/** Lets what follows a released read run: a try it starts is recorded at once. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
+
+describe("Add host, closed while it reads who signs in", () => {
+  it("starts no try once the dialog is discarded", async () => {
+    const held = heldLogin();
+    const made = await setup({ wrap: held.wrap });
+    await open(made);
+    await quick("vinh@prompt.test");
+    held.hold();
+    await connectButton().click();
+    await expect.element(page.getByText("Checking who signs in…")).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await button("Discard").click();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    const before = held.done();
+    held.release();
+    await expect.poll(() => held.done()).toBeGreaterThan(before);
+    await settle();
+    expect(made.tried).toEqual([]);
+    expect(savedHosts(made)).toEqual([]);
+  });
+
+  it("saves nothing once the dialog is discarded during Save host", async () => {
+    const held = heldLogin();
+    const made = await setup({ wrap: held.wrap });
+    await open(made);
+    await quick("vinh@prompt.test");
+    held.hold();
+    await button("Save host").click();
+    await expect.element(page.getByText("Checking who signs in…")).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await button("Discard").click();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    const before = held.done();
+    held.release();
+    await expect.poll(() => held.done()).toBeGreaterThan(before);
+    await settle();
+    expect(savedHosts(made)).toEqual([]);
+    expect(made.toasts).toEqual([]);
+  });
+
+  it("tries no replacement key once Cancel is pressed on a changed key", async () => {
+    const held = heldLogin();
+    const made = await setup({ wrap: held.wrap });
+    await open(made);
+    await quick("vinh@changed.test");
+    await connectButton().click();
+    await expect.element(button("Replace saved key and continue")).toBeVisible();
+    held.hold();
+    await button("Replace saved key and continue").click();
+    await button("Cancel").click();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    const before = held.done();
+    held.release();
+    await expect.poll(() => held.done()).toBeGreaterThan(before);
+    await settle();
+    // Only the first try, which found the changed key.
+    expect(made.tried).toHaveLength(1);
     expect(savedHosts(made)).toEqual([]);
   });
 });

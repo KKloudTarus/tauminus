@@ -74,6 +74,7 @@ export type FormField =
   | "host"
   | "port"
   | "user"
+  | "auth"
   | "identity"
   | "keyFile"
   | "jump"
@@ -184,42 +185,75 @@ export interface SignsAs {
   inherited: boolean;
   /** The vault is locked, so the identity's user is not known yet. */
   locked: boolean;
+  /** Whether it holds a key; absent while that is not known. */
+  key: boolean | undefined;
 }
 
 /**
- * The vault identity the form signs in with: the one chosen in
- * Authentication, else one the host inherits, as `login` resolved it. Its
- * user replaces the host's (ADR 0007). A `login` read for an earlier form,
- * which disagrees with the method chosen now, is not used. O(n).
+ * The vault identity `draft` signs in with: the one it sets, else one the
+ * host inherits from a group or the Connections settings, as `login` read
+ * it for that draft. Its user replaces the host's (ADR 0007). A `login`
+ * read for an earlier draft that set an identity says nothing of one that
+ * inherits. O(n).
  */
 export function signsAs(
-  form: HostForm,
+  draft: HostInput,
   identities: readonly IdentityView[],
   login?: HostLoginView,
 ): SignsAs | undefined {
   const seen = login?.identity ?? undefined;
-  const chosen = (form.auth === "key" || form.auth === "fido2") && form.identity !== KEY_FILE;
-  if (chosen && form.identity !== "") {
-    const known = identities.find((i) => i.id === form.identity);
-    if (known)
-      return { name: known.name, user: known.user ?? undefined, inherited: false, locked: false };
+  const own = draft.settings?.identity;
+  if (own) {
+    const known = identities.find((i) => i.id === own);
+    if (known) {
+      const { name, user, hasKey } = known;
+      return { name, user: user ?? undefined, inherited: false, locked: false, key: hasKey };
+    }
     // Not listed: the vault is locked, which lists nothing, or the id is gone.
-    const read = seen && !seen.inherited && seen.id === form.identity ? seen : undefined;
+    const read = seen && !seen.inherited && seen.id === own ? seen : undefined;
     return {
-      name: read?.name ?? form.identity,
+      name: read?.name ?? own,
       user: read?.user ?? undefined,
       inherited: false,
       locked: read ? read.locked : identities.length === 0,
+      key: undefined,
     };
   }
-  if (chosen || !seen?.inherited) return undefined;
+  if (!seen?.inherited) return undefined;
   const known = identities.find((i) => i.id === seen.id);
   return {
     name: known?.name ?? seen.name ?? seen.id,
     user: (known ? known.user : seen.user) ?? undefined,
     inherited: true,
     locked: !known && seen.locked,
+    key: known?.hasKey,
   };
+}
+
+/**
+ * The identity the host inherits whose vault key signs in before the
+ * agent or key file the form chooses, or may, while the vault is locked.
+ * Its key is tried first (ADR 0007), and under IdentitiesOnly a key file
+ * is not offered beside it: the form cannot sign in as it says.
+ */
+export function keyFirst(
+  form: HostForm,
+  draft: HostInput,
+  identities: readonly IdentityView[],
+  login?: HostLoginView,
+): SignsAs | undefined {
+  const agentOrFile =
+    form.auth === "agent" ||
+    ((form.auth === "key" || form.auth === "fido2") && form.identity === KEY_FILE);
+  if (!agentOrFile) return undefined;
+  const signs = signsAs(draft, identities, login);
+  return signs?.inherited && signs.key !== false ? signs : undefined;
+}
+
+/** Why the form may not choose the agent or a key file while `first` signs in first. */
+export function keyFirstError(form: HostForm, first: SignsAs): string {
+  const what = form.auth === "agent" ? "before the SSH agent" : "and the key file is not offered";
+  return `${first.name}, which this host inherits, signs in with its vault key ${what}: choose ${first.name} as the identity, or remove it from the group or Connections settings`;
 }
 
 /** Fills an empty User name with the user of the chosen identity. */
@@ -354,6 +388,7 @@ export function validate(
   } = {},
 ): FieldErrors {
   const errors: FieldErrors = {};
+  const draft = toInput(form, context.saved, identities);
   if (form.name.trim() === "") errors.name = "Enter a name for this host";
   const host = hostProblem(form.host);
   if (host) errors.host = host;
@@ -370,18 +405,25 @@ export function validate(
   } else if (!USER.test(user) || user.startsWith("-")) {
     errors.user = "Use letters, digits, dot, dash, underscore or @, not starting with a dash";
   } else {
-    const signs = signsAs(form, identities, context.login);
+    const signs = signsAs(draft, identities, context.login);
     if (signs?.user !== undefined && signs.user !== user) {
       errors.user = signs.inherited
         ? `${signs.name}, which this host inherits, signs in as ${signs.user}: enter ${signs.user}`
         : `${signs.name} signs in as ${signs.user}: enter ${signs.user}, or choose another identity`;
     }
   }
-  if (form.auth === "key" || form.auth === "fido2") {
-    if (form.identity === "") errors.identity = "Choose an identity";
-    else if (form.identity === KEY_FILE && form.keyFile.trim() === "") {
-      errors.keyFile = "Enter the path of a key file";
+  // A saved host's authentication left as it showed is not written, so it
+  // needs no choice: it signs in as before.
+  if (authWritten(form, context.saved, identities)) {
+    if (form.auth === "key" || form.auth === "fido2") {
+      if (form.identity === "") errors.identity = "Choose an identity";
+      else if (form.identity === KEY_FILE && form.keyFile.trim() === "") {
+        errors.keyFile = "Enter the path of a key file";
+      }
     }
+    const first = keyFirst(form, draft, identities, context.login);
+    if (first?.key)
+      errors[form.auth === "agent" ? "auth" : "identity"] = keyFirstError(form, first);
   }
   const jump = form.jump.trim();
   if (jump !== "") {
@@ -430,6 +472,12 @@ const MAX_ENV = 32;
 const MAX_ENV_VALUE = 1024;
 // oxlint-disable-next-line no-control-regex -- the control characters ssh refuses
 const CONTROL = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/;
+/**
+ * Every control character, tab included, as Rust's `char::is_control`
+ * reads them: what `IdentityAgent::parse` refuses. Only SetEnv takes a tab.
+ */
+// oxlint-disable-next-line no-control-regex -- the control characters the backend refuses
+const ANY_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 /**
  * `SetEnv`'s words, as ssh splits them: on spaces, but not inside double
@@ -462,7 +510,7 @@ function words(text: string): string[] | undefined {
 
 /** An agent `IdentityAgent` names, or why the backend would refuse it. */
 function agentProblem(value: string): string | undefined {
-  if (value === "" || new TextEncoder().encode(value).length > 4096 || CONTROL.test(value)) {
+  if (value === "" || new TextEncoder().encode(value).length > 4096 || ANY_CONTROL.test(value)) {
     return "IdentityAgent takes none, SSH_AUTH_SOCK, $NAME or an absolute path";
   }
   if (value.startsWith("$")) {
@@ -548,6 +596,10 @@ export function formFrom(host: HostView, identities: readonly IdentityView[]): H
   const s = host.settings;
   const base: HostForm = {
     ...emptyForm(identities),
+    // None chosen, as saved: the host signs in as its groups or the
+    // Connections settings say, not with the first vault key.
+    identity: "",
+    keyFile: "",
     name: host.label,
     host: host.address,
     // Empty when inherited, so a check that changes nothing keeps it so.
@@ -595,6 +647,20 @@ export function importedCommand(host: HostView | undefined): string | undefined 
 }
 
 /**
+ * Whether a save or a try writes the form's authentication: always for a
+ * new host; for a saved one, once Method, Identity or Key file changed.
+ */
+export function authWritten(
+  form: HostForm,
+  saved: HostView | undefined,
+  identities: readonly IdentityView[],
+): boolean {
+  if (!saved) return true;
+  const was = formFrom(saved, identities);
+  return form.auth !== was.auth || form.identity !== was.identity || form.keyFile !== was.keyFile;
+}
+
+/**
  * What a save or a try sends. Settings Add host does not show keep the
  * saved host's values; a `ProxyCommand` stays as imported (ADR 0005).
  */
@@ -611,7 +677,7 @@ export function toInput(
   const changed = (...fields: (keyof HostForm)[]) => !was || fields.some((f) => form[f] !== was[f]);
   if (changed("user")) settings.user = form.user.trim() || null;
   if (changed("port")) settings.port = form.port.trim() === "" ? null : Number(form.port.trim());
-  if (changed("auth", "identity", "keyFile")) Object.assign(settings, authSettings(form));
+  if (authWritten(form, saved, identities)) Object.assign(settings, authSettings(form));
   if (importedCommand(saved) === undefined && changed("jump")) {
     Object.assign(settings, routeSettings(form, saved));
   }
