@@ -233,8 +233,8 @@ export function signsAs(
 /**
  * The identity the host inherits whose vault key signs in before the
  * agent or key file the form chooses, or may, while the vault is locked.
- * Its key is tried first (ADR 0007), and under IdentitiesOnly a key file
- * is not offered beside it: the form cannot sign in as it says.
+ * Its key is tried first (ADR 0007), before the agent or the key file,
+ * and its user replaces the host's: the form cannot sign in as it says.
  */
 export function keyFirst(
   form: HostForm,
@@ -252,7 +252,7 @@ export function keyFirst(
 
 /** Why the form may not choose the agent or a key file while `first` signs in first. */
 export function keyFirstError(form: HostForm, first: SignsAs): string {
-  const what = form.auth === "agent" ? "before the SSH agent" : "and the key file is not offered";
+  const what = form.auth === "agent" ? "before the SSH agent" : "before the key file";
   return `${first.name}, which this host inherits, signs in with its vault key ${what}: choose ${first.name} as the identity, or remove it from the group or Connections settings`;
 }
 

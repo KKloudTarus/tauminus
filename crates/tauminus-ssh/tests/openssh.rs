@@ -394,6 +394,7 @@ async fn unauthorized_key_reports_what_was_tried() {
         methods: vec![AuthMethod::PublicKey, AuthMethod::Password],
         identity_files: vec![key],
         identities_only: true,
+        vault_key_only: false,
         identity_agent: None,
     };
     let target = target(sshd.endpoint(), vec![], Route::Direct, options);
@@ -493,6 +494,7 @@ async fn agent_key_logs_in(kind: &[&str], public_only: bool) {
             methods: vec![AuthMethod::Agent, AuthMethod::PublicKey],
             identity_files: vec![public],
             identities_only: true,
+            vault_key_only: false,
             identity_agent: Some(IdentityAgent::Path(socket)),
         };
         (client, options)
@@ -501,6 +503,7 @@ async fn agent_key_logs_in(kind: &[&str], public_only: bool) {
             methods: vec![AuthMethod::Agent],
             identity_files: vec![],
             identities_only: false,
+            vault_key_only: false,
             identity_agent: None,
         };
         (client.with_agent(socket), options)
@@ -960,6 +963,7 @@ async fn identity_agent_none_turns_the_agent_off() {
             methods: vec![AuthMethod::Agent],
             identity_files: vec![],
             identities_only: false,
+            vault_key_only: false,
             identity_agent: named.clone(),
         };
         let target = target(sshd.endpoint(), vec![], Route::Direct, options);
@@ -998,6 +1002,7 @@ async fn identity_agent_none_forwards_nothing() {
         methods: vec![AuthMethod::Agent, AuthMethod::PublicKey],
         identity_files: vec![login],
         identities_only: true,
+        vault_key_only: false,
         identity_agent: Some(IdentityAgent::None),
     };
     let mut target = target(sshd.endpoint(), vec![], Route::Direct, options);
@@ -1031,6 +1036,7 @@ async fn a_jump_host_signs_with_the_host_s_agent() {
         methods: vec![AuthMethod::Agent],
         identity_files: vec![],
         identities_only: false,
+        vault_key_only: false,
         identity_agent: Some(IdentityAgent::Path(socket)),
     };
     let target = target(
@@ -1077,6 +1083,7 @@ async fn a_forwarded_agent_lists_and_signs_but_takes_no_keys() {
         methods: vec![AuthMethod::Agent],
         identity_files: vec![],
         identities_only: false,
+        vault_key_only: false,
         identity_agent: None,
     };
     let mut target = target(sshd.endpoint(), vec![], Route::Direct, options);
@@ -1120,6 +1127,7 @@ async fn a_public_key_identity_file_with_no_agent_is_passed_over() {
         methods: vec![AuthMethod::PublicKey],
         identity_files: vec![client.scratch.path("id.pub")],
         identities_only: true,
+        vault_key_only: false,
         identity_agent: None,
     };
     let target = target(sshd.endpoint(), vec![], Route::Direct, options);
@@ -1168,6 +1176,7 @@ async fn identities_only_with_no_files_uses_the_default_key_names() {
         methods: vec![AuthMethod::PublicKey],
         identity_files: vec![],
         identities_only: true,
+        vault_key_only: false,
         identity_agent: None,
     };
     let target = target(sshd.endpoint(), vec![], Route::Direct, options);
@@ -1187,6 +1196,7 @@ fn vault_key_only() -> AuthOptions {
         methods: vec![AuthMethod::PublicKey, AuthMethod::KeyboardInteractive],
         identity_files: vec![],
         identities_only: true,
+        vault_key_only: true,
         identity_agent: None,
     }
 }
@@ -1258,6 +1268,47 @@ async fn a_vault_key_under_identities_only_never_falls_back_to_a_default_key() {
     );
 }
 
+#[tokio::test]
+async fn an_inherited_vault_key_under_identities_only_still_leaves_the_default_key() {
+    let Some(sshd_bin) = sshd_binary() else {
+        return;
+    };
+    let client = Client::new("");
+    // A host imported with IdentitiesOnly and the default IdentityFile, which
+    // import drops, inheriting a vault key the server refuses: the default
+    // key in ~/.ssh, which the server takes, still signs in after it.
+    let dot_ssh = client.scratch.path(".ssh");
+    std::fs::create_dir_all(&dot_ssh).unwrap();
+    keygen(
+        &dot_ssh,
+        &["-q", "-t", "ed25519", "-N", "", "-f", "id_ed25519"],
+    );
+    let pem = std::fs::read_to_string(client.user_key("vault", "")).unwrap();
+    let sshd = Sshd::start(
+        &sshd_bin,
+        &[&dot_ssh.join("id_ed25519.pub")],
+        None,
+        SshdOptions::default(),
+    );
+    let imported = AuthOptions {
+        vault_key_only: false,
+        ..vault_key_only()
+    };
+    let target = target(sshd.endpoint(), vec![], Route::Direct, imported);
+    let mut stream = client
+        .connector
+        .connect_with(
+            &target,
+            SIZE(),
+            prompter(&ScriptedPrompter::trust()),
+            identity_credentials(pem),
+        )
+        .await
+        .unwrap();
+    let (_, code) = run_shell(&mut stream, "exit 0\n").await;
+    assert_eq!(code, Some(0));
+}
+
 /// Starts ssh-agent on a socket in `dir`, holding the key at `key`, which is
 /// then removed so only the agent has it.
 async fn start_agent(
@@ -1307,6 +1358,7 @@ async fn the_agent_reaches_the_server_only_when_forwarding_is_on() {
         methods: vec![AuthMethod::Agent],
         identity_files: vec![],
         identities_only: false,
+        vault_key_only: false,
         identity_agent: None,
     };
     for forward in [true, false] {
@@ -1502,6 +1554,7 @@ async fn an_identity_key_logs_in_from_memory_without_prompts() {
             methods: vec![AuthMethod::PublicKey],
             identity_files: vec![client.scratch.path("absent")],
             identities_only: true,
+            vault_key_only: false,
             identity_agent: None,
         };
         let target = target(sshd.endpoint(), vec![], Route::Direct, options);
@@ -1558,6 +1611,7 @@ async fn the_identity_key_goes_before_an_agent_full_of_other_keys() {
         methods: vec![AuthMethod::Agent, AuthMethod::PublicKey],
         identity_files: vec![],
         identities_only: false,
+        vault_key_only: false,
         identity_agent: None,
     };
     let target = target(sshd.endpoint(), vec![], Route::Direct, options);
@@ -1595,6 +1649,7 @@ async fn a_jump_host_never_gets_the_identity() {
         methods: vec![AuthMethod::PublicKey],
         identity_files: vec![client.scratch.path("absent")],
         identities_only: true,
+        vault_key_only: false,
         identity_agent: None,
     };
     let target = target(
@@ -1675,6 +1730,7 @@ async fn a_generated_key_installed_by_script_then_logs_in() {
             methods: vec![AuthMethod::PublicKey],
             identity_files: vec![client.scratch.path("absent")],
             identities_only: true,
+            vault_key_only: false,
             identity_agent: None,
         };
         let only_new = target(sshd.endpoint(), vec![], Route::Direct, options);

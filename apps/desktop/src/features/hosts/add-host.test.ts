@@ -304,7 +304,7 @@ describe("Add host validation", () => {
     });
     expect(validate(keyFile, vault, { login: inherits("deploy") })).toEqual({
       identity:
-        "Deploy, which this host inherits, signs in with its vault key and the key file is not offered: choose Deploy as the identity, or remove it from the group or Connections settings",
+        "Deploy, which this host inherits, signs in with its vault key before the key file: choose Deploy as the identity, or remove it from the group or Connections settings",
     });
     // A password, the identity itself, or one that holds no key, is as it says.
     const password = { ...filled(vault), auth: "password" as const };
