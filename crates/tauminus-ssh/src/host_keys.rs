@@ -12,8 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use russh::keys::ssh_key::certificate::CertType;
 use russh::keys::ssh_key::{Certificate, HashAlg, PublicKey};
-use tauminus_app::ports::{Answer, ConnectError, Prompt, Prompter};
+use tauminus_app::ports::{Answer, ChangedKey, ConnectError, KeyReplacement, Prompt, Prompter};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use crate::known_hosts::{self, KnownHosts, Verdict};
@@ -23,6 +24,9 @@ use crate::known_hosts::{self, KnownHosts, Verdict};
 pub struct HostKeyStore {
     read_from: Vec<PathBuf>,
     remember_in: PathBuf,
+    /// Held for each write to `remember_in`, so a key appended while
+    /// another is being replaced is not lost.
+    writing: Arc<Mutex<()>>,
 }
 
 impl HostKeyStore {
@@ -32,6 +36,7 @@ impl HostKeyStore {
         Self {
             read_from,
             remember_in,
+            writing: Arc::default(),
         }
     }
 
@@ -92,6 +97,7 @@ impl HostKeyStore {
     /// Appends a hashed line for `key`. The file is created private to the
     /// user (0600 on Unix).
     async fn remember(&self, host: &str, port: u16, key: &PublicKey) -> std::io::Result<()> {
+        let _writing = self.writing.lock().await;
         if let Some(parent) = self.remember_in.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -105,9 +111,39 @@ impl HostKeyStore {
         file.flush().await
     }
 
+    /// Rewrites Tauminus's own file without the lines that record a key
+    /// for `host` alone, and with a hashed line for `key`. The new file
+    /// replaces the old in one rename, private to the user (0600 on Unix).
+    /// O(file size).
+    async fn replace(&self, host: &str, port: u16, key: &PublicKey) -> std::io::Result<()> {
+        let _writing = self.writing.lock().await;
+        let contents = match tokio::fs::read(&self.remember_in).await {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        let mut kept = known_hosts::without_host(&contents, host, port);
+        if !kept.is_empty() && !kept.ends_with('\n') {
+            kept.push('\n');
+        }
+        kept.push_str(&known_hosts::hashed_line(host, port, key)?);
+        kept.push('\n');
+        let fresh = self.remember_in.with_extension("new");
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&fresh).await?;
+        file.write_all(kept.as_bytes()).await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&fresh, &self.remember_in).await
+    }
+
     /// Decides whether to continue with `presented`, given `known` from
     /// [`Self::load`], asking the user only when nothing about the key is on
-    /// record.
+    /// record. A changed key goes on only when `replace` approves this very
+    /// key for this host and every saved line for it is Tauminus's own.
     pub(crate) async fn check(
         &self,
         known: &KnownHosts,
@@ -115,6 +151,7 @@ impl HostKeyStore {
         port: u16,
         presented: &Presented<'_>,
         prompter: &Arc<dyn Prompter>,
+        replace: Option<&KeyReplacement>,
     ) -> Result<(), ConnectError> {
         let revoked = |recorded: &known_hosts::Location| ConnectError::HostKeyRevoked {
             host: host.to_owned(),
@@ -143,11 +180,41 @@ impl HostKeyStore {
         match known.verify(host, port, &key) {
             Verdict::Known(_) => return Ok(()),
             Verdict::Changed { recorded } => {
+                let saved = known.saved_keys(host, port);
+                // Every line Tauminus may rewrite: its own, naming this host
+                // alone. One in `~/.ssh`, or shared, is the user's to remove.
+                let replaceable = !saved.is_empty()
+                    && saved
+                        .iter()
+                        .all(|s| s.only_this_host && s.location.file == self.remember_in);
+                let approved = replace.is_some_and(|r| {
+                    r.host == host && r.port == port && r.fingerprint == fingerprint
+                });
+                if approved && replaceable {
+                    return self
+                        .replace(host, port, &key)
+                        .await
+                        .map_err(ConnectError::Io);
+                }
+                let shown = saved
+                    .iter()
+                    .find(|s| *s.location == recorded)
+                    .map(|s| s.key);
                 return Err(ConnectError::HostKeyChanged {
                     host: host.to_owned(),
                     port,
                     fingerprint,
                     recorded: recorded.to_string(),
+                    detail: Box::new(ChangedKey {
+                        algorithm: key.algorithm().to_string(),
+                        saved_algorithm: shown
+                            .map(|k| k.algorithm().to_string())
+                            .unwrap_or_default(),
+                        saved_fingerprint: shown
+                            .map(|k| k.fingerprint(HashAlg::Sha256).to_string())
+                            .unwrap_or_default(),
+                        replaceable,
+                    }),
                 });
             }
             Verdict::Revoked(recorded) => return Err(revoked(&recorded)),
