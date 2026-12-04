@@ -1591,6 +1591,8 @@ async fn a_close_of_the_first_interruption_never_ends_the_one_a_dispatching_retr
             .fail_closes
             .store(usize::from(refused), Ordering::SeqCst);
         r.host.on_step(|_| Reply::Hang);
+        // No marker: the only row the retry writes after its first is the one that records its step.
+        r.host.marker.store(false, Ordering::SeqCst);
         let installs = Arc::clone(&r.installs);
         let events = Arc::clone(&r.events);
         let web = r.web.clone();
@@ -1627,6 +1629,19 @@ async fn a_close_of_the_first_interruption_never_ends_the_one_a_dispatching_retr
             r.host.steps_run().len(),
             2,
             "{refused}: the command was sent"
+        );
+        // The row of the step, decided while the close was in flight, says what the close came to:
+        // it carries the interruption when the close was refused and not when it landed.
+        let retry_row = r
+            .runs
+            .rows()
+            .into_iter()
+            .find(|row| row.record.id == plan.id)
+            .unwrap();
+        assert_eq!(
+            retry_row.record.inherits_since_ms.is_some(),
+            refused,
+            "{refused}: {retry_row:?}"
         );
         // It is cancelled, and its installer is gone.
         r.host.answer_idle(&["idle"; 1000]);
