@@ -45,6 +45,12 @@ export interface RuntimeBar {
   readonly active: number;
   /** Windows the session has that the bar does not list: reached through the overflow list. */
   readonly more: number;
+  /**
+   * The control client this bar drives: the session and its client id. What
+   * the overflow list offers belongs to this client, and an action carries
+   * the key it was offered under.
+   */
+  readonly client: string;
 }
 
 export type RuntimeBars = ReadonlyMap<string, RuntimeBar>;
@@ -105,6 +111,13 @@ function hostText(text: string): string {
 /** A window as the tab keeps it: its name cleaned. */
 function cleaned(window: TabWindowView): TabWindowView {
   return { window: window.window, pane: window.pane, name: hostText(window.name) };
+}
+
+/** The session and the control client a record drives now: empty with none. */
+function clientKey(record: Record): string {
+  return record.control === undefined
+    ? ""
+    : `${keyText(record.hostId, record.key)}\u0000${record.control}`;
 }
 
 /** `host`, instance and id: the identity of a session. */
@@ -682,12 +695,20 @@ export class RuntimeTabs {
     query: string,
     offset: number,
     limit: number,
+    offered?: string,
   ): Promise<{ total: number; matched: number; windows: TabWindowView[] } | undefined> {
     const record = this.#recordOfTab(tabId);
     const client = this.#host.client;
     if (!record || record.control === undefined || !client) return undefined;
-    const page = await client.windowsPage(record.control, query, offset, limit);
-    if (record.control !== undefined) record.total = Math.max(page.total, record.windows.length);
+    // A list asks for the client it was opened under, and gets nothing from
+    // another one.
+    if (offered !== undefined && offered !== clientKey(record)) return undefined;
+    const control = record.control;
+    const page = await client.windowsPage(control, query, offset, limit);
+    // The client may have been replaced while the host answered: its page is
+    // not this one's.
+    if (record.control !== control) return undefined;
+    record.total = Math.max(page.total, record.windows.length);
     this.#publish();
     return {
       total: page.total,
@@ -707,10 +728,14 @@ export class RuntimeTabs {
   async showWindow(
     tabId: string,
     offered: TabWindowView,
+    from?: string,
   ): Promise<"shown" | "gone" | "unavailable"> {
     const record = this.#recordOfTab(tabId);
     const client = this.#host.client;
     if (!record || record.control === undefined || !client) return "unavailable";
+    // The window was offered under a client. Under any other it is refused
+    // before anything is asked or replaced: its pane id means nothing here.
+    if (from !== undefined && from !== clientKey(record)) return "unavailable";
     const control = record.control;
     let view: TabWindowView;
     try {
@@ -846,6 +871,7 @@ export class RuntimeTabs {
         windows: record.windows.map((w) => ({ window: w.window, name: w.name })),
         active: record.active,
         more: Math.max(0, record.total - record.windows.length),
+        client: clientKey(record),
       });
     }
     const before = this.#bars;
@@ -857,6 +883,7 @@ export class RuntimeTabs {
           old !== undefined &&
           old.active === bar.active &&
           old.more === bar.more &&
+          old.client === bar.client &&
           old.label === bar.label &&
           old.windows.length === bar.windows.length &&
           old.windows.every(

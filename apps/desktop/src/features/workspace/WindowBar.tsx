@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
+import type { RuntimeBar } from "@/app/runtime-tabs.ts";
 import type { AppShell } from "@/app/shell.ts";
 import { cx } from "@/design/cx.ts";
 
@@ -14,8 +15,15 @@ import { cx } from "@/design/cx.ts";
 export function WindowBar({ shell, tabId }: { shell: AppShell; tabId: string }) {
   const bars = useSyncExternalStore(shell.runtimeTabs.subscribe, shell.runtimeTabs.getBars);
   const bar = bars.get(tabId);
-  const [listing, setListing] = useState(false);
   if (!bar) return null;
+  // Keyed by the tab and the control client it drives: another tab, or a new
+  // client for the same one, starts the switcher afresh, with its list closed,
+  // its search empty and no page of the old one.
+  return <Switcher key={`${tabId}\u0000${bar.client}`} shell={shell} tabId={tabId} bar={bar} />;
+}
+
+function Switcher({ shell, tabId, bar }: { shell: AppShell; tabId: string; bar: RuntimeBar }) {
+  const [listing, setListing] = useState(false);
   return (
     <>
       <div
@@ -59,7 +67,12 @@ export function WindowBar({ shell, tabId }: { shell: AppShell; tabId: string }) 
         )}
       </div>
       {listing && bar.more > 0 && (
-        <WindowList shell={shell} tabId={tabId} onClose={() => setListing(false)} />
+        <WindowList
+          shell={shell}
+          tabId={tabId}
+          client={bar.client}
+          onClose={() => setListing(false)}
+        />
       )}
     </>
   );
@@ -76,10 +89,13 @@ const PAGE = 50;
 function WindowList({
   shell,
   tabId,
+  client,
   onClose,
 }: {
   shell: AppShell;
   tabId: string;
+  /** The control client the list was opened under: every ask and action carries it. */
+  client: string;
   onClose: () => void;
 }) {
   const [query, setQuery] = useState("");
@@ -91,11 +107,25 @@ function WindowList({
   const [problem, setProblem] = useState<string | undefined>();
   const [loading, setLoading] = useState(false);
 
+  // A page that comes back after the list closed, or after a newer search
+  // began, is dropped: it belongs to a client or a query that is gone.
+  const alive = useRef(true);
+  const latest = useRef(0);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
   const ask = (text: string, offset: number, replace: boolean) => {
     setLoading(true);
+    latest.current += 1;
+    const mine = latest.current;
     shell.runtimeTabs
-      .windowsPage(tabId, text, offset, PAGE)
+      .windowsPage(tabId, text, offset, PAGE, client)
       .then((page) => {
+        if (!alive.current || mine !== latest.current) return;
         if (!page) {
           setProblem("This session is not attached.");
           return;
@@ -107,8 +137,14 @@ function WindowList({
           asked: offset + PAGE,
         }));
       })
-      .catch((error: unknown) => setProblem(error instanceof Error ? error.message : String(error)))
-      .finally(() => setLoading(false));
+      .catch((error: unknown) => {
+        if (alive.current && mine === latest.current) {
+          setProblem(error instanceof Error ? error.message : String(error));
+        }
+      })
+      .finally(() => {
+        if (alive.current && mine === latest.current) setLoading(false);
+      });
   };
 
   // Shows a window of the list. The host finds it again first, so what the
@@ -116,8 +152,9 @@ function WindowList({
   // meanwhile leaves the list, and the page is read again.
   const choose = (w: { window: number; pane: number; name: string }) => {
     shell.runtimeTabs
-      .showWindow(tabId, w)
+      .showWindow(tabId, w, client)
       .then((result) => {
+        if (!alive.current) return;
         if (result === "shown") {
           onClose();
           shell.focusActivePane();

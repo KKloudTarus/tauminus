@@ -93,6 +93,9 @@ let nextControl = 1;
 /** One entry per command the app sent, in order: `attach $0`, `create work`, and so on. */
 const log: string[] = [];
 let checkFailure: string | null = null;
+/** Page requests wait for `releasePages`. */
+let holdingPages = false;
+const pageWaiters: (() => void)[] = [];
 /** The next create makes its session, and its reply is lost. */
 let loseCreateReply = false;
 /** The next detach request is sent, and its end never arrives. */
@@ -178,6 +181,8 @@ export const fakeRuntimeControls = {
     loseCreateReply = false;
     loseDetach = false;
     failFirstPaneAttach = false;
+    holdingPages = false;
+    pageWaiters.length = 0;
     nextControl = 1;
   },
   /** The server restarts: another instance, no sessions, ids from `$0` again. */
@@ -246,13 +251,22 @@ export const fakeRuntimeControls = {
    * Gives a session of the host `count` windows in all, named `w<index>`:
    * before it is attached, to test a session past the bar's limit.
    */
-  growSession(hostId: string, sessionId: string, count: number) {
+  growSession(hostId: string, sessionId: string, count: number, prefix = "w") {
     const session = host(hostId).sessions.find((s) => s.id === sessionId);
     if (!session) return;
     const first = Math.max(-1, ...session.windows.map((w) => w.index)) + 1;
     for (let index = first; session.windows.length < count; index += 1) {
-      session.windows.push({ index, name: `w${index}`, panes: 1 });
+      session.windows.push({ index, name: `${prefix}${index}`, panes: 1 });
     }
+  },
+  /** Page requests wait, as a slow host answers, until `releasePages`. */
+  holdPages(hold: boolean) {
+    holdingPages = hold;
+    if (!hold) fakeRuntimeControls.releasePages();
+  },
+  /** Answers every page request that waited. */
+  releasePages() {
+    for (const answer of pageWaiters.splice(0)) answer();
   },
   /** The next create makes its session on the host, and its reply never arrives. */
   loseNextCreateReply() {
@@ -592,6 +606,7 @@ export const fakeRuntimeClient: RuntimeClient = {
     const page = matching
       .slice(offset, offset + Math.min(limit, MAX_PAGE))
       .filter((w) => w.panes === 1);
+    if (holdingPages) await new Promise<void>((resolve) => pageWaiters.push(resolve));
     for (const w of page) trackExtra(client, w.index);
     return {
       total: all.length,

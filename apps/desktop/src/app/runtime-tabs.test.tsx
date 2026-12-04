@@ -657,6 +657,104 @@ describe("a session with more windows than the bar lists", () => {
   });
 });
 
+/** Two attached tabs of big sessions: `$2` of 300 windows, and `$0` of 260. */
+async function twoTabs() {
+  const { app, host } = await setup();
+  fakeRuntimeControls.growSession(host.id, "$2", 300);
+  fakeRuntimeControls.growSession(host.id, "$0", 260, "z");
+  app.attachRuntimeSession(host.id, keyOf(host.id, "$2"), witness("$2"));
+  await waitFor(() => expect(app.runtimeTabs.getBars().size).toBe(1));
+  const first = app.workspace.activeTab!.id;
+  app.attachRuntimeSession(host.id, keyOf(host.id, "$0"), witness("$0"));
+  await waitFor(() => expect(app.runtimeTabs.getBars().size).toBe(2));
+  const second = app.workspace.activeTab!.id;
+  return { app, first, second, bars: () => app.runtimeTabs.getBars() };
+}
+
+const listOpen = () => document.querySelector("[data-testid=window-list]") !== null;
+const openList = async () => {
+  document.querySelector<HTMLButtonElement>("[data-testid=window-overflow]")!.click();
+  await waitFor(() => expect(row(10)).not.toBeNull());
+};
+
+describe("the window list of one tab never acts on another", () => {
+  it.each([
+    ["the first tab, then the second", 0],
+    ["the second tab, then the first", 1],
+  ])("starts the list afresh when the tab changes: %s", async (_name, from) => {
+    const { app, first, second } = await twoTabs();
+    const tabs = [first, second];
+    app.workspace.activateTab(tabs[from]!);
+    await waitFor(() =>
+      expect(document.querySelector("[data-testid=window-overflow]")).not.toBeNull(),
+    );
+    await openList();
+    // A window only the first session has, while the first tab's list is open.
+    const input = document.querySelector<HTMLInputElement>("[aria-label='Search windows']")!;
+    const own = from === 0 ? 290 : 200;
+    await userEvent.fill(input, from === 0 ? "w290" : "z200");
+    await waitFor(() => expect(row(own)).not.toBeNull());
+    app.workspace.activateTab(tabs[1 - from]!);
+    // The other tab shows its own bar: list closed, search empty, no page of the old one.
+    await waitFor(() => expect(listOpen()).toBe(false));
+    await waitFor(() =>
+      expect(document.querySelector("[data-testid=window-overflow]")).not.toBeNull(),
+    );
+    await openList();
+    expect(document.querySelector<HTMLInputElement>("[aria-label='Search windows']")!.value).toBe(
+      "",
+    );
+    expect(row(own)).toBeNull();
+    // Back to the first tab: also afresh.
+    app.workspace.activateTab(tabs[from]!);
+    await waitFor(() => expect(listOpen()).toBe(false));
+  });
+
+  it("drops a page that arrives after the tab changed", async () => {
+    const { app, first, second } = await twoTabs();
+    app.workspace.activateTab(first);
+    await waitFor(() =>
+      expect(document.querySelector("[data-testid=window-overflow]")).not.toBeNull(),
+    );
+    fakeRuntimeControls.holdPages(true);
+    document.querySelector<HTMLButtonElement>("[data-testid=window-overflow]")!.click();
+    // The first page is on its way when the tab changes.
+    await waitFor(() => expect(listOpen()).toBe(true));
+    app.workspace.activateTab(second);
+    await waitFor(() => expect(listOpen()).toBe(false));
+    fakeRuntimeControls.holdPages(false);
+    await settle();
+    // Nothing of the first tab's page reaches the second tab's switcher.
+    expect(listOpen()).toBe(false);
+    await openList();
+    expect(document.querySelectorAll("[data-testid=window-list] li").length).toBeLessThanOrEqual(
+      50,
+    );
+    expect(row(290)).toBeNull();
+  });
+
+  it("refuses a window offered under another tab's client, and replaces nothing", async () => {
+    const { app, first, second, bars } = await twoTabs();
+    const offeredUnder = bars().get(first)!.client;
+    const view = { window: 290, pane: 291, name: "w290" };
+    app.workspace.activateTab(second);
+    const before = app.workspace.getSnapshot();
+    const active = bars().get(second)!.active;
+    const commands = fakeRuntimeControls.commands().length;
+    // The second tab was asked to show a window of the first's list.
+    expect(await app.runtimeTabs.showWindow(second, view, offeredUnder)).toBe("unavailable");
+    expect(await app.runtimeTabs.windowsPage(second, "", 0, 10, offeredUnder)).toBeUndefined();
+    await settle();
+    // Nothing was asked of the host, no pane was replaced, the bar is as it was.
+    expect(fakeRuntimeControls.commands()).toHaveLength(commands);
+    expect(app.workspace.getSnapshot().tabs).toEqual(before.tabs);
+    expect(bars().get(second)!.active).toBe(active);
+    expect(app.workspace.terminal(app.workspace.activeTab!.focused)!.getStatus().kind).not.toBe(
+      "failed",
+    );
+  });
+});
+
 describe("a session whose SSH link was lost", () => {
   const down: LinkView = { kind: "reconnecting", attempt: 1, retryAtMs: Date.now() + 1000 };
   const up: LinkView = { kind: "connected" };
