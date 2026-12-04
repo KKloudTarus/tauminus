@@ -1053,6 +1053,480 @@ async fn patiently(what: &str, mut done: impl FnMut() -> bool) {
     panic!("never: {what}");
 }
 
+fn life_of(control: &Control, pane: u32) -> Option<Life> {
+    lock(&control.panes)
+        .get(&PaneId(pane))
+        .map(|p| lock(&p.state).life.life)
+}
+
+fn window_info(window: u32, pane: u32) -> WindowInfo {
+    WindowInfo {
+        window: WindowId(window),
+        pane: PaneId(pane),
+        panes: 1,
+        name: format!("w{window}"),
+    }
+}
+
+/// What the reader writes of the commands on panes, in order, dropping those
+/// whose generation is no longer the pane's, and whether each pane is paused.
+fn replay(
+    control: &Control,
+    requests: &mut mpsc::Receiver<Outgoing>,
+    paused: &mut HashMap<PaneId, bool>,
+) {
+    while let Ok(request) = requests.try_recv() {
+        if let Outgoing::Pane {
+            pane,
+            generation,
+            what,
+        } = request
+        {
+            let current = lock(&control.panes)
+                .get(&pane)
+                .map(|p| lock(&p.state).life.generation);
+            if current != Some(generation) {
+                continue;
+            }
+            match what {
+                PaneCommand::Pause => {
+                    paused.insert(pane, true);
+                }
+                PaneCommand::Continue => {
+                    paused.insert(pane, false);
+                }
+                PaneCommand::Capture(_) => {}
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    AttachClaim,
+    AttachContinueCapture,
+    ReaderAdd,
+    ReaderPause,
+    TopologySame,
+    TopologyReplaced,
+    Evict,
+}
+
+const OPS: [Op; 7] = [
+    Op::AttachClaim,
+    Op::AttachContinueCapture,
+    Op::ReaderAdd,
+    Op::ReaderPause,
+    Op::TopologySame,
+    Op::TopologyReplaced,
+    Op::Evict,
+];
+
+/// One window whose pane an attach, the reader and tmux act on in `ops` order,
+/// checked after every step against the rule of `pane_life`. `eager` writes
+/// the queued commands after each step, else all at the end.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of operations and the rule after each"
+)]
+fn run_ops(ops: &[Op], eager: bool) {
+    let (control, mut requests) = Control::for_test();
+    let mut paused: HashMap<PaneId, bool> = HashMap::new();
+    let (window, mut current, mut next) = (1_u32, 1_u32, 2_u32);
+    control.add(
+        &TabWindow {
+            window: WindowId(window),
+            pane: PaneId(current),
+            name: "w1".into(),
+        },
+        false,
+    );
+    let mut held: Option<PanePin> = None;
+    let mut replaced_events = 0;
+    let label = format!("{ops:?} eager={eager}");
+    for op in ops {
+        let before = life_of(&control, current);
+        let in_use = matches!(before, Some(Life::Pinned | Life::Attaching | Life::Live));
+        match op {
+            Op::AttachClaim => {
+                if held.is_none() && matches!(before, None | Some(Life::Hidden)) {
+                    held = control
+                        .track(
+                            &TabWindow {
+                                window: WindowId(window),
+                                pane: PaneId(current),
+                                name: "w1".into(),
+                            },
+                            true,
+                        )
+                        .ok()
+                        .flatten();
+                }
+            }
+            Op::AttachContinueCapture => {
+                if let Some(pin) = held.take() {
+                    // A pane replaced since the claim cannot begin: the attach
+                    // fails and releases its pin, queuing nothing.
+                    if let Ok((_, generation)) = TmuxSessions::begin(&pin.0) {
+                        transition(&mut lock(&pin.0.state), Event::Installed);
+                        control.queue(PaneId(current), generation, PaneCommand::Continue);
+                        control.queue(PaneId(current), generation, PaneCommand::Capture(0));
+                    }
+                }
+            }
+            Op::ReaderAdd => {
+                let shown = control.follow_window(&window_info(window, current), None);
+                // A window already tracked is not announced again.
+                assert!(shown.is_none() || before.is_none(), "{label}: {op:?}");
+            }
+            Op::ReaderPause => {
+                control.add(
+                    &TabWindow {
+                        window: WindowId(window),
+                        pane: PaneId(current),
+                        name: "w1".into(),
+                    },
+                    false,
+                );
+            }
+            Op::TopologySame => {
+                let shown =
+                    control.follow_window(&window_info(window, current), Some(WindowId(window)));
+                // The pane an attach holds or a session shows is never attached again.
+                assert!(
+                    !(in_use && shown.is_some()),
+                    "{label}: {op:?} reattached a pane in use"
+                );
+            }
+            Op::TopologyReplaced => {
+                let shown =
+                    control.follow_window(&window_info(window, next), Some(WindowId(window)));
+                // One tell for the new pane, none for a window that was not tracked.
+                if let Some(shown) = &shown {
+                    assert_eq!(shown.pane, PaneId(next), "{label}");
+                    replaced_events += 1;
+                }
+                current = next;
+                next += 1;
+            }
+            Op::Evict => {
+                let gone = control.try_evict(WindowId(window));
+                // A pane that is claimed, attaching or shown stays.
+                assert!(
+                    !(in_use && gone),
+                    "{label}: {op:?} dropped a pane in use ({before:?})"
+                );
+            }
+        }
+        let attaching = lock(&control.panes)
+            .values()
+            .filter(|p| matches!(lock(&p.state).life.life, Life::Pinned | Life::Attaching))
+            .count();
+        assert!(
+            attaching <= 1,
+            "{label}: {attaching} attaches in flight after {op:?}"
+        );
+        if eager {
+            replay(&control, &mut requests, &mut paused);
+            let life = life_of(&control, current);
+            if matches!(life, Some(Life::Attaching | Life::Live)) {
+                assert_ne!(
+                    paused.get(&PaneId(current)),
+                    Some(&true),
+                    "{label}: paused after {op:?}"
+                );
+            }
+        }
+    }
+    replay(&control, &mut requests, &mut paused);
+    // A window that ends shown keeps its output flowing, whatever the order.
+    if matches!(
+        life_of(&control, current),
+        Some(Life::Attaching | Life::Live)
+    ) {
+        assert_ne!(
+            paused.get(&PaneId(current)),
+            Some(&true),
+            "{label}: ends paused"
+        );
+    }
+    let _ = replaced_events;
+}
+
+#[test]
+fn every_ordering_of_the_attach_the_reader_and_topology_keeps_a_shown_pane_flowing() {
+    let mut frontier: Vec<Vec<Op>> = vec![vec![]];
+    let mut checked = 0_usize;
+    for _length in 1..=6 {
+        let mut next = Vec::new();
+        for prefix in &frontier {
+            for op in OPS {
+                let mut sequence = prefix.clone();
+                sequence.push(op);
+                run_ops(&sequence, true);
+                run_ops(&sequence, false);
+                checked += 1;
+                next.push(sequence);
+            }
+        }
+        frontier = next;
+    }
+    assert_eq!(checked, (1..=6).map(|n| 7_usize.pow(n)).sum::<usize>());
+}
+
+/// The queue of redraw and output a pane holds for its session, as text.
+fn queued_text(control: &Control, pane: u32) -> String {
+    let shared = lock(&control.panes).get(&PaneId(pane)).cloned().unwrap();
+    let state = lock(&shared.state);
+    state
+        .queue
+        .iter()
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect()
+}
+
+/// tmux gives window `window` another pane: its list changes, and it says its
+/// layout holds a pane the view does not show.
+async fn another_pane(world: &World, window: u32, pane: u32) {
+    {
+        let mut state = world.tmux.state();
+        let line = state
+            .windows
+            .iter_mut()
+            .find(|w| w.starts_with(&format!("@{window} ")))
+            .unwrap();
+        *line = format!("@{window} %{pane} 1 w{window}");
+    }
+    world
+        .tmux
+        .emit(
+            format!("%layout-change @{window} b25f,100x30,0,0,{pane} b25f,100x30,0,0,{pane} *\n")
+                .as_bytes(),
+        )
+        .await;
+}
+
+fn pane_commands(world: &World, pane: u32) -> Vec<String> {
+    world
+        .tmux
+        .commands()
+        .into_iter()
+        .filter(|c| c.contains(&format!("%{pane}:")))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attach_that_queued_continue_before_the_reader_added_the_pane_is_never_paused_after() {
+    let lines = many_windows(400);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    world
+        .tmux
+        .state()
+        .screens
+        .insert(910, vec!["screen of 910".to_owned()]);
+    let opened = world.open().await.unwrap();
+    let control = Arc::clone(&lock(&world.tmuxes.controls)[&opened.control]);
+    // The reader has read the pane window 10 had, and tmux has given it %910.
+    // At that point the attach for %910 claims it and queues Continue and
+    // Capture, on another thread.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let done_rx = StdMutex::new(done_rx);
+    let attach_ran_inside = Arc::new(AtomicBool::new(false));
+    // The attach keeps its pin until the test has looked.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(StdMutex::new(Some(release_rx)));
+    {
+        let (inner, flag) = (Arc::clone(&control), Arc::clone(&attach_ran_inside));
+        *lock(&control.follow_hook) = Some(Arc::new(move |_: &Control, at: WindowId| {
+            if at != WindowId(10) {
+                return;
+            }
+            let (control, done_tx) = (Arc::clone(&inner), done_tx.clone());
+            let release = lock(&release_rx).take();
+            std::thread::spawn(move || {
+                let window = TabWindow {
+                    window: WindowId(10),
+                    pane: PaneId(910),
+                    name: "w10".into(),
+                };
+                let pin = control.track(&window, true).ok().flatten().unwrap();
+                let (_, generation) = TmuxSessions::begin(&pin.0).unwrap();
+                transition(&mut lock(&pin.0.state), Event::Installed);
+                control.queue(PaneId(910), generation, PaneCommand::Continue);
+                control.queue(PaneId(910), generation, PaneCommand::Capture(HISTORY));
+                let _ = done_tx.send(());
+                // Held until the test has looked: the attach is registered.
+                if let Some(release) = release {
+                    let _ = release.recv_timeout(Duration::from_secs(10));
+                }
+                drop(pin);
+            });
+            // The attach is whole inside the reader's step only when nothing
+            // holds it back.
+            if lock(&done_rx)
+                .recv_timeout(Duration::from_millis(300))
+                .is_ok()
+            {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }));
+    }
+    another_pane(&world, 10, 910).await;
+    until("the new pane is shown by the attach", || {
+        life_of(&control, 910).is_some_and(|l| matches!(l, Life::Attaching | Life::Live))
+    })
+    .await;
+    *lock(&control.follow_hook) = None;
+    // Its screen was read and its output flows: the reader never paused it
+    // after the Continue.
+    until("the screen of the new pane", || {
+        queued_text(&control, 910).contains("screen of 910")
+    })
+    .await;
+    world.tmux.emit(b"%output %910 later\n").await;
+    until("later output", || {
+        queued_text(&control, 910).contains("later")
+    })
+    .await;
+    let log = pane_commands(&world, 910);
+    let last_continue = log.iter().rposition(|c| c.ends_with("continue'"));
+    let last_pause = log.iter().rposition(|c| c.ends_with("pause'"));
+    assert!(last_continue.is_some(), "{log:?}");
+    assert!(
+        last_pause.is_none() || last_pause < last_continue,
+        "paused after continue: {log:?}"
+    );
+    assert!(
+        !attach_ran_inside.load(Ordering::SeqCst),
+        "the reader's step was whole"
+    );
+    let _ = release_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_topology_refresh_while_a_pane_is_shown_does_not_attach_it_again() {
+    let lines = many_windows(20);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    let opened = world.open().await.unwrap();
+    let sink = Sink::default();
+    let session = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(10),
+            TerminalSize::default(),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    let windows_before = world
+        .topology
+        .events()
+        .iter()
+        .filter(|e| matches!(e, TopologyEvent::Window(_)))
+        .count();
+    // tmux announces windows again and again while the pane is shown.
+    for _ in 0..5 {
+        world.tmux.emit(b"%window-add @10\n").await;
+    }
+    until("the listings", || {
+        world
+            .tmux
+            .commands()
+            .iter()
+            .filter(|c| c.starts_with("list-windows"))
+            .count()
+            >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let windows_after = world
+        .topology
+        .events()
+        .iter()
+        .filter(|e| matches!(e, TopologyEvent::Window(_)))
+        .count();
+    assert_eq!(windows_after, windows_before, "no window announced again");
+    // The pane is as it was: shown, not paused again, and its output flows.
+    let log = pane_commands(&world, 10);
+    let last_continue = log.iter().rposition(|c| c.ends_with("continue'")).unwrap();
+    assert!(
+        log.iter().rposition(|c| c.ends_with("pause'")) < Some(last_continue),
+        "{log:?}"
+    );
+    world.tmux.emit(b"%output %10 still-flowing\n").await;
+    until("output", || sink.text().contains("still-flowing")).await;
+    world.sessions.close(session).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pane_another_client_replaced_is_attached_once_for_its_new_id_without_timeout() {
+    let lines = many_windows(20);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    world
+        .tmux
+        .state()
+        .screens
+        .insert(910, vec!["screen of 910".to_owned()]);
+    let opened = world.open().await.unwrap();
+    let old = Sink::default();
+    world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(10),
+            TerminalSize::default(),
+            old.clone(),
+        )
+        .await
+        .unwrap();
+    another_pane(&world, 10, 910).await;
+    // One announcement of window 10 with its new pane, and no more.
+    until("the new pane announced", || {
+        world.topology.events().iter().any(
+            |e| matches!(e, TopologyEvent::Window(w) if w.window == WindowId(10) && w.pane == PaneId(910)),
+        )
+    })
+    .await;
+    // The refresh that follows the change changes nothing more.
+    world.tmux.emit(b"%window-add @10\n").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let announced = world
+        .topology
+        .events()
+        .iter()
+        .filter(|e| matches!(e, TopologyEvent::Window(w) if w.window == WindowId(10) && w.pane == PaneId(910)))
+        .count();
+    assert_eq!(announced, 1);
+    // The view shows the new pane id: it opens at once, with its screen.
+    let started = std::time::Instant::now();
+    let sink = Sink::default();
+    let session = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(910),
+            TerminalSize::default(),
+            sink.clone(),
+        )
+        .await;
+    assert!(session.is_ok(), "{session:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    until("the new pane's screen", || {
+        sink.text().contains("screen of 910")
+    })
+    .await;
+    world.tmux.emit(b"%output %910 on-the-new-pane\n").await;
+    until("its output", || sink.text().contains("on-the-new-pane")).await;
+}
+
 fn target_window() -> TabWindow {
     TabWindow {
         window: WindowId(300),

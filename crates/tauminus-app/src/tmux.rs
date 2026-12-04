@@ -54,6 +54,7 @@ use crate::ports::{
     Terminator,
 };
 use crate::session::{SessionError, SessionManager};
+use pane_life::{Effect, Event, Life, Pane as LifeState, step};
 
 /// A pane's queue stops taking output past this, and its screen is read
 /// again below [`LOW`].
@@ -294,6 +295,23 @@ enum Outgoing {
     /// Read a pane's cursor and screen, with this much history, then go on
     /// with its output.
     Capture(PaneId, u32),
+    /// A command on a pane, carrying the generation of the pane it was decided
+    /// for. The reader writes it only while that is still the pane's: one
+    /// that is stale (the pane was claimed, detached or replaced since) is
+    /// dropped, so it can neither pause a pane an attach has asked for output
+    /// from nor continue one that was paused after.
+    Pane {
+        pane: PaneId,
+        generation: u64,
+        what: PaneCommand,
+    },
+}
+
+/// What a command on a pane asks.
+enum PaneCommand {
+    Pause,
+    Continue,
+    Capture(u32),
 }
 
 /// Every access to the tracking maps (`windows`, `panes`, `extras`) and what it
@@ -344,6 +362,38 @@ struct Control {
     /// A test acts between the check and the pin of [`Control::track`].
     #[cfg(test)]
     track_hook: StdMutex<Option<TrackHook>>,
+    /// A test acts in [`Control::follow_window`], after it read the pane the
+    /// window had and before it acts on it.
+    #[cfg(test)]
+    follow_hook: StdMutex<Option<FollowHook>>,
+}
+
+#[cfg(test)]
+impl Control {
+    /// A client with no reader: its commands queue in the returned receiver.
+    fn for_test() -> (Arc<Self>, mpsc::Receiver<Outgoing>) {
+        struct Nothing;
+        impl Terminator for Nothing {
+            fn terminate(&self) {}
+        }
+        let (outgoing, requests) = mpsc::channel(4096);
+        let control = Arc::new(Self {
+            outgoing,
+            panes: StdMutex::default(),
+            windows: StdMutex::default(),
+            host: None,
+            terminator: Box::new(Nothing),
+            shown: AtomicBool::new(false),
+            started: AtomicBool::new(true),
+            grace: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            total: AtomicUsize::new(0),
+            extras: StdMutex::default(),
+            track_hook: StdMutex::default(),
+            follow_hook: StdMutex::default(),
+        });
+        (control, requests)
+    }
 }
 
 struct StartingControl<'a>(Option<&'a dyn Terminator>);
@@ -364,6 +414,10 @@ struct Pane {
     released: Notify,
 }
 
+/// What a test runs when the reader follows a window, after it read its pane.
+#[cfg(test)]
+type FollowHook = Arc<dyn Fn(&Control, WindowId) + Send + Sync>;
+
 /// What a test runs between the check and the pin of a tracked window.
 #[cfg(test)]
 type TrackHook = Arc<dyn Fn(&Control) + Send + Sync>;
@@ -380,7 +434,22 @@ impl Drop for PanePin {
     fn drop(&mut self) {
         let mut state = lock(&self.0.state);
         state.pins = state.pins.saturating_sub(1);
+        // Released with the attach never started: the pane is hidden again.
+        if state.pins == 0 && state.life.life == Life::Pinned {
+            transition(&mut state, Event::AttachFailed);
+        }
     }
+}
+
+/// Moves a pane's life by `event`, with the pane's state locked. A pane an
+/// attach holds is `Pinned` rather than `Hidden`, whatever moved it back.
+fn transition(state: &mut PaneState, event: Event) -> Vec<Effect> {
+    let (mut next, effects) = step(state.life, event);
+    if next.life == Life::Hidden && state.pins > 0 {
+        next.life = Life::Pinned;
+    }
+    state.life = next;
+    effects
 }
 
 #[derive(Default)]
@@ -398,6 +467,9 @@ struct PaneState {
     /// Attaches that hold this pane: eviction never drops a pane with any, so
     /// the pane an attach looked up is the one its reader finds.
     pins: usize,
+    /// Where the pane is in being shown, and the generation the commands that
+    /// act on it carry: see `pane_life`.
+    life: LifeState,
     /// Which showing this is: it changes each time a session starts or stops
     /// showing the pane, and a task that forwards for one showing ends when
     /// it no longer holds.
@@ -461,6 +533,8 @@ impl TmuxSessions {
             extras: StdMutex::default(),
             #[cfg(test)]
             track_hook: StdMutex::default(),
+            #[cfg(test)]
+            follow_hook: StdMutex::default(),
         });
         let mut cancellation = StartingControl(Some(control.terminator.as_ref()));
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -574,10 +648,11 @@ impl TmuxSessions {
             lock(&control.panes).entry(window.pane).or_default();
             control
                 .outgoing
-                .send(Outgoing::Command(
-                    TmuxCommand::Pause { pane: window.pane },
-                    None,
-                ))
+                .send(Outgoing::Pane {
+                    pane: window.pane,
+                    generation: 0,
+                    what: PaneCommand::Pause,
+                })
                 .await
                 .map_err(|_| TmuxError::Ended)?;
         }
@@ -638,16 +713,7 @@ impl TmuxSessions {
         }
         // A slot first: a full table leaves the pane as it was.
         let slot = self.sessions.reserve()?;
-        let epoch = {
-            let mut state = lock(&shared.state);
-            if state.phase != Phase::Hidden || state.ended.is_some() {
-                return Err(TmuxError::NoSuchPane);
-            }
-            state.phase = Phase::Capturing;
-            state.behind = false;
-            state.epoch += 1;
-            state.epoch
-        };
+        let (epoch, generation) = Self::begin(&shared)?;
         control.shown.store(true, Ordering::Relaxed);
         self.handoff(HandoffStep::Capturing).await;
         let (events_tx, events) = mpsc::channel(64);
@@ -680,23 +746,48 @@ impl TmuxSessions {
         );
         // The sink is installed: the reader finds the pane through the map, and
         // the pane stays in it while a session shows it.
+        transition(&mut lock(&shared.state), Event::Installed);
         self.handoff(HandoffStep::Attached).await;
         control.send(TmuxCommand::Size {
             cols: size.cols(),
             rows: size.rows(),
         });
-        // Its output again, then its screen as it is from there.
-        let _ = control
-            .outgoing
-            .send(Outgoing::Command(TmuxCommand::Continue { pane }, None))
-            .await;
-        let _ = control
-            .outgoing
-            .send(Outgoing::Capture(pane, HISTORY))
-            .await;
+        // Its output again, then its screen as it is from there, for the
+        // generation this attach claimed: an attach that was superseded
+        // meanwhile queues nothing that acts.
+        for what in [PaneCommand::Continue, PaneCommand::Capture(HISTORY)] {
+            let _ = control
+                .outgoing
+                .send(Outgoing::Pane {
+                    pane,
+                    generation,
+                    what,
+                })
+                .await;
+        }
         // The pin goes only now: the attach is registered and asked for.
         drop(pinned);
         Ok(session)
+    }
+
+    /// The attach takes the pane: it must be hidden, held by this attach and
+    /// not ended. Returns the showing's epoch and the generation its commands
+    /// carry.
+    fn begin(shared: &Pane) -> Result<(u64, u64), TmuxError> {
+        let mut state = lock(&shared.state);
+        if state.phase != Phase::Hidden || state.ended.is_some() {
+            return Err(TmuxError::NoSuchPane);
+        }
+        // Only a pane this attach holds can begin: a pane whose window got
+        // another pane in the meantime is replaced.
+        if state.life.life != Life::Pinned {
+            return Err(TmuxError::NoSuchPane);
+        }
+        transition(&mut state, Event::Begin);
+        state.phase = Phase::Capturing;
+        state.behind = false;
+        state.epoch += 1;
+        Ok((state.epoch, state.life.generation))
     }
 
     /// A point of the attach where a test lets another task act.
@@ -966,27 +1057,14 @@ impl Control {
         while extras.len() >= EXTRA_TRACKED && tries > 0 {
             tries -= 1;
             let Some(old) = extras.pop_front() else { break };
-            let Some(pane) = lock(&self.windows).get(&old).copied() else {
-                continue;
-            };
-            let mut panes = lock(&self.panes);
-            let evictable = panes.get(&pane).is_none_or(|shared| {
-                let state = lock(&shared.state);
-                state.phase == Phase::Hidden && state.pins == 0
-            });
-            if evictable {
-                panes.remove(&pane);
-                drop(panes);
-                lock(&self.windows).remove(&old);
-            } else {
-                drop(panes);
+            if !self.try_evict(old) {
                 extras.push_back(old);
             }
         }
         if extras.len() >= EXTRA_TRACKED {
             return Err(NoRoom);
         }
-        let held = self.add(window, pin);
+        let (held, _) = self.add(window, pin);
         if !extras.contains(&window.window) {
             extras.push_back(window.window);
         }
@@ -998,26 +1076,121 @@ impl Control {
     fn pin(&self, pane: PaneId) -> Option<PanePin> {
         let panes = lock(&self.panes);
         let shared = panes.get(&pane)?;
-        lock(&shared.state).pins += 1;
+        {
+            let mut state = lock(&shared.state);
+            state.pins += 1;
+            transition(&mut state, Event::Claim);
+        }
         Some(PanePin(Arc::clone(shared)))
     }
 
     /// Starts tracking `window`'s pane, not shown yet: paused, so its
     /// output does not cross the link until a tab shows it.
-    fn add(&self, window: &TabWindow, pin: bool) -> Option<PanePin> {
+    ///
+    /// The pause is decided under the pane's lock, from its life: only a
+    /// hidden pane is paused, and the command carries the generation the
+    /// decision was made for. A pane an attach holds or shows is left as it
+    /// is. The answer says whether the pane was in use already.
+    fn add(&self, window: &TabWindow, pin: bool) -> (Option<PanePin>, bool) {
         // The pane first, so a window that can be seen in the map has its
         // pane there too.
-        let held = {
+        let (held, pause, in_use) = {
             let mut panes = lock(&self.panes);
             let shared = panes.entry(window.pane).or_default();
-            if pin {
-                lock(&shared.state).pins += 1;
-            }
-            pin.then(|| PanePin(Arc::clone(shared)))
+            let mut state = lock(&shared.state);
+            let before = state.life.life;
+            let in_use = matches!(before, Life::Pinned | Life::Attaching | Life::Live);
+            let effects = if pin {
+                state.pins += 1;
+                transition(&mut state, Event::Claim)
+            } else {
+                transition(&mut state, Event::ReaderAdd)
+            };
+            let generation = state.life.generation;
+            drop(state);
+            let held = pin.then(|| PanePin(Arc::clone(shared)));
+            (
+                held,
+                effects.contains(&Effect::Pause).then_some(generation),
+                in_use,
+            )
         };
         lock(&self.windows).insert(window.window, window.pane);
-        self.send(TmuxCommand::Pause { pane: window.pane });
-        held
+        if let Some(generation) = pause {
+            self.queue(window.pane, generation, PaneCommand::Pause);
+        }
+        (held, in_use)
+    }
+
+    /// Queues a command on a pane for the generation it was decided for.
+    fn queue(&self, pane: PaneId, generation: u64, what: PaneCommand) {
+        let _ = self.outgoing.try_send(Outgoing::Pane {
+            pane,
+            generation,
+            what,
+        });
+    }
+
+    /// Drops the tracked window `old` and its pane, if its pane may go: only
+    /// a hidden pane no attach holds. The check and the drop are one step on
+    /// the pane's map. `true` when it went or was gone already.
+    fn try_evict(&self, old: WindowId) -> bool {
+        let Some(pane) = lock(&self.windows).get(&old).copied() else {
+            return true;
+        };
+        let mut panes = lock(&self.panes);
+        let evict = panes.get(&pane).is_none_or(|shared| {
+            let state = lock(&shared.state);
+            state.pins == 0 && step(state.life, Event::Evict).1.contains(&Effect::Remove)
+        });
+        if evict {
+            panes.remove(&pane);
+            drop(panes);
+            lock(&self.windows).remove(&old);
+        }
+        evict
+    }
+
+    /// Follows one window of tmux's list, under the tracking lock every
+    /// attach's pin and every eviction takes, so the reader never acts on a
+    /// pane an attach moved a moment before. A window with the pane it had is
+    /// left alone. A window with another pane ends the old pane's session and
+    /// tracks the new one; the answer is the window to tell the view, once,
+    /// and nothing when the new pane is already held by an attach.
+    fn follow_window(&self, info: &WindowInfo, replace: Option<WindowId>) -> Option<TabWindow> {
+        let _tracking = lock(&self.extras);
+        let known = lock(&self.windows).get(&info.window).copied();
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.follow_hook).clone() {
+            hook(self, info.window);
+        }
+        match known {
+            None => {}
+            Some(pane) if replace == Some(info.window) && pane != info.pane => {
+                let old = lock(&self.panes).remove(&pane);
+                if let Some(old) = old {
+                    let effects = transition(&mut lock(&old.state), Event::TopologyReplaced);
+                    if effects.contains(&Effect::EndSession) {
+                        old.end(TerminalEvent::Exited { code: None });
+                    }
+                }
+            }
+            // The pane it had: nothing to do, and nothing to tell the view.
+            Some(_) => return None,
+        }
+        // Past the limit the window is counted and not tracked: the bar
+        // reaches it through a page.
+        if known.is_none() && lock(&self.windows).len() >= MAX_WINDOWS {
+            return None;
+        }
+        let window = TabWindow {
+            window: info.window,
+            pane: info.pane,
+            name: info.name.clone(),
+        };
+        let (_, in_use) = self.add(&window, false);
+        // The pane is one an attach holds or a session shows: the view has it.
+        (!in_use).then_some(window)
     }
 
     /// What to do once no pane is shown. With no window left in tmux there
@@ -1150,6 +1323,29 @@ impl Reader {
                         }
                     };
                     self.line(line, pending);
+                }
+            }
+            Outgoing::Pane {
+                pane,
+                generation,
+                what,
+            } => {
+                let current = self
+                    .control
+                    .upgrade()
+                    .and_then(|control| lock(&control.panes).get(&pane).cloned())
+                    .map(|shared| lock(&shared.state).life.generation);
+                if current != Some(generation) {
+                    return;
+                }
+                match what {
+                    PaneCommand::Pause => {
+                        self.write(Outgoing::Command(TmuxCommand::Pause { pane }, None));
+                    }
+                    PaneCommand::Continue => {
+                        self.write(Outgoing::Command(TmuxCommand::Continue { pane }, None));
+                    }
+                    PaneCommand::Capture(history) => self.write(Outgoing::Capture(pane, history)),
                 }
             }
             // One line, two replies: the cursor's, then the screen's.
@@ -1306,28 +1502,9 @@ impl Reader {
             let _ = self.topology.send(TopologyEvent::Total { total });
         }
         for info in lines.iter().filter_map(|l| WindowInfo::parse(l)) {
-            let known = lock(&control.windows).get(&info.window).copied();
-            match known {
-                None => {}
-                Some(pane) if replace == Some(info.window) && pane != info.pane => {
-                    if let Some(old) = lock(&control.panes).remove(&pane) {
-                        old.end(TerminalEvent::Exited { code: None });
-                    }
-                }
-                Some(_) => continue,
+            if let Some(window) = control.follow_window(&info, replace) {
+                let _ = self.topology.send(TopologyEvent::Window(window));
             }
-            // Past the limit the window is counted and not tracked: the bar
-            // reaches it through a page.
-            if known.is_none() && lock(&control.windows).len() >= MAX_WINDOWS {
-                continue;
-            }
-            let window = TabWindow {
-                window: info.window,
-                pane: info.pane,
-                name: info.name,
-            };
-            control.add(&window, false);
-            let _ = self.topology.send(TopologyEvent::Window(window));
         }
     }
 
@@ -1426,14 +1603,21 @@ async fn forward(
             } else {
                 None
             };
-            (chunk, resume, ended)
+            (chunk, resume.then_some(state.life.generation), ended)
         };
-        if resume && let Some(control) = control.upgrade() {
-            let _ = control
-                .outgoing
-                .send(Outgoing::Command(TmuxCommand::Continue { pane: id }, None))
-                .await;
-            let _ = control.outgoing.send(Outgoing::Capture(id, 0)).await;
+        if let Some(generation) = resume
+            && let Some(control) = control.upgrade()
+        {
+            for what in [PaneCommand::Continue, PaneCommand::Capture(0)] {
+                let _ = control
+                    .outgoing
+                    .send(Outgoing::Pane {
+                        pane: id,
+                        generation,
+                        what,
+                    })
+                    .await;
+            }
         }
         if let Some(chunk) = chunk {
             if events.send(TerminalEvent::Output(chunk)).await.is_err() {
@@ -1489,21 +1673,25 @@ struct PaneTerminator {
 
 impl Terminator for PaneTerminator {
     fn terminate(&self) {
-        {
+        let (effects, generation) = {
             let mut state = lock(&self.pane.state);
             state.phase = Phase::Hidden;
             state.queue.clear();
             state.bytes = 0;
             state.behind = false;
             state.epoch += 1;
-        }
+            let effects = transition(&mut state, Event::Detach);
+            (effects, state.life.generation)
+        };
         self.pane.ready.notify_one();
         self.pane.released.notify_waiters();
         if let Some(control) = self.control.upgrade() {
-            if control.shows_any() {
-                control.send(TmuxCommand::Pause { pane: self.id });
-            } else {
-                control.send(TmuxCommand::Pause { pane: self.id });
+            // Paused for the generation the detach made: a claim since makes
+            // it stale, and it is dropped.
+            if effects.contains(&Effect::Pause) {
+                control.queue(self.id, generation, PaneCommand::Pause);
+            }
+            if !control.shows_any() {
                 control.nothing_shown();
             }
         }
@@ -1511,6 +1699,7 @@ impl Terminator for PaneTerminator {
 }
 
 mod attach;
+mod pane_life;
 
 pub use attach::{AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome};
 
