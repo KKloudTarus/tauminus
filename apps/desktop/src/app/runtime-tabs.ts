@@ -243,17 +243,36 @@ export class RuntimeTabs {
     // attached. Switching the window bar replaces the pane that opened it, so
     // later changes are found through the record and never through the pane.
     let owned: Record | undefined;
+    // The control client this channel belongs to, known once it attached. A
+    // detached client releases its key before its last event arrives, and a
+    // replacement may attach in between: what an old client says is applied
+    // only while it is still the record's own, never to the replacement.
+    let control: number | undefined;
     return {
       attached: (info) => {
+        control = info.path === "control" ? info.control : undefined;
         owned = this.#attached(paneId, spec, info);
       },
       // The opening pane keeps the identity itself, for its retry.
       created: () => undefined,
       topology: (event) => {
         const record = owned ?? this.#recordOf(paneId);
-        if (record && this.#owns(record)) this.#topology(record, spec.hostId, event);
+        if (!record || !this.#owns(record)) return;
+        if (control !== undefined && record.control !== control) {
+          this.#ignored(`${event.kind} of control ${control}, the record's is ${record.control}`);
+          return;
+        }
+        this.#topology(record, spec.hostId, event);
       },
     };
+  }
+
+  /** The newest events of an old control client that were ignored, for tests. */
+  readonly staleEvents: string[] = [];
+
+  #ignored(what: string): void {
+    if (this.staleEvents.length >= 100) this.staleEvents.shift();
+    this.staleEvents.push(what);
   }
 
   /** Whether `record` is still one of the open sessions. O(K). */
