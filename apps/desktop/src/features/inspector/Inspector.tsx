@@ -447,6 +447,7 @@ function TreePane({
               : state.gitReason}
           </p>
         </header>
+        {state.notice && <output className="inspector-note">{state.notice}</output>}
         {tab === "ports" ? (
           <Ports shell={shell} host={tree.project.host} />
         ) : tab === "changes" ? (
@@ -521,7 +522,6 @@ function TreePane({
                 Open
               </Button>
             </form>
-            {state.notice && <output className="inspector-note">{state.notice}</output>}
             {errors.map(([failedPath, folder]) => (
               <div key={failedPath} className="inspector-error">
                 <strong>{failedPath ? display(failedPath) : host}</strong>

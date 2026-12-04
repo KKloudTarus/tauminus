@@ -573,7 +573,12 @@ export async function inspectorClient(): Promise<InspectorClient> {
     diff: async () => {
       throw new Error("No tracked diff is available.");
     },
-    branches: async (project) => branches.get(project) ?? [],
+    branches: async (project) => ({
+      paths: [...(branches.get(project) ?? [])],
+      maxCount: 512,
+      maxPathBytes: 4096,
+      maxPathsBytes: 16000,
+    }),
     saveBranches: async (project, paths) => {
       branches.set(project, [...paths]);
     },

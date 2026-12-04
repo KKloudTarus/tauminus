@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { describe, expect, it, vi } from "vitest";
-import type { InspectorClient } from "@/ipc/inspector.ts";
+import type { InspectorClient, BranchSnapshot } from "@/ipc/inspector.ts";
 import type { FsEntryView, FsListingView } from "@/ipc/project-files.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
@@ -16,6 +16,13 @@ import {
   createTreeIndex,
   type TreeIndex,
 } from "./tree.ts";
+
+const branches = (paths: readonly string[] = []): BranchSnapshot => ({
+  paths: [...paths],
+  maxCount: 512,
+  maxPathBytes: 4096,
+  maxPathsBytes: 16000,
+});
 
 export const project: ProjectView = {
   id: "p",
@@ -74,7 +81,7 @@ export function fixture() {
       changes: ["a", "b", "c"].map((name) => ({ path: `src/${name}`, status: " M" })),
     })),
     diff: vi.fn<InspectorClient["diff"]>(async () => new Uint8Array()),
-    branches: vi.fn<InspectorClient["branches"]>(async (id) => saved.get(id) ?? []),
+    branches: vi.fn<InspectorClient["branches"]>(async (id) => branches(saved.get(id) ?? [])),
     saveBranches: vi.fn<InspectorClient["saveBranches"]>(async (id, paths) => {
       saved.set(id, [...paths]);
     }),
@@ -299,12 +306,12 @@ describe("Inspector tree", () => {
   });
   it("does not restore late branches after Collapse all", async () => {
     const { client } = fixture();
-    const reply = deferred<readonly string[]>();
+    const reply = deferred<BranchSnapshot>();
     vi.mocked(client.branches).mockReturnValue(reply.promise);
     const tree = new ProjectTree(project, client);
     const loading = tree.load();
     tree.collapse();
-    reply.resolve(["src"]);
+    reply.resolve(branches(["src"]));
     await loading;
     expect([...tree.getSnapshot().open]).toEqual([]);
     expect(vi.mocked(client.list).mock.calls.map(([, p]) => p)).not.toContain("src");
@@ -951,4 +958,186 @@ it("Files refresh preserves descendants behind an unavailable ancestor through l
   await restarted.load();
   expect(restarted.getSnapshot().open.has("deep/inner/more")).toBe(true);
   expect(restarted.getSnapshot().folders.get("deep/inner/more")?.state).toBe("ready");
+});
+
+it.each(["", "deep"])(
+  "Refresh invalidates warm descendants when %s cannot be reverified",
+  async (failedPath) => {
+    const { client, rows, saved } = nested();
+    saved.set("p", ["deep", "deep/inner"]);
+    rows.set("deep/inner", [entry("before.txt")]);
+    const tree = new ProjectTree(project, client);
+    await tree.load();
+    const original = vi.mocked(client.list).getMockImplementation()!;
+    const oldReply = deferred<FsListingView>();
+    vi.mocked(client.list).mockReturnValueOnce(oldReply.promise);
+    const old = tree.list("deep/inner", true);
+    rows.set("deep/inner", [entry("after.txt")]);
+    vi.mocked(client.list).mockImplementation(async (id, path) => {
+      if (path === failedPath) throw new Error("Temporarily denied");
+      return original(id, path);
+    });
+    await tree.refresh();
+    expect(tree.getSnapshot().folders.get("deep/inner")?.state).toBe("stale");
+    oldReply.resolve({ path: "deep/inner", entries: [entry("obsolete.txt")] });
+    expect(await old).toBe(false);
+    expect(tree.getSnapshot().folders.get("deep/inner")?.state).toBe("stale");
+    vi.mocked(client.list).mockImplementation(original);
+    if (failedPath) await tree.toggle(failedPath);
+    else await tree.relist("");
+    expect(
+      tree
+        .getSnapshot()
+        .folders.get("deep/inner")
+        ?.entries.map((e) => e.rawName),
+    ).toEqual(["after.txt"]);
+    expect([...tree.getSnapshot().open]).toEqual(["deep", "deep/inner"]);
+  },
+);
+
+it("enforces authoritative count limits and saves the complete boundary set across restart", async () => {
+  const { client, rows, saved } = fixture();
+  const paths = Array.from({ length: 513 }, (_, i) => `d${i}`);
+  rows.set(
+    "",
+    paths.map((path) => entry(path, "dir")),
+  );
+  saved.set("p", paths.slice(0, 511));
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.toggle(paths[511]!);
+  await tree.toggle(paths[512]!);
+  expect(tree.getSnapshot().open.size).toBe(512);
+  expect(tree.getSnapshot().notice).toContain("at most 512 folders");
+  await vi.waitFor(() => expect(saved.get("p")?.length).toBe(512));
+  const restarted = new ProjectTree(project, client);
+  await restarted.load();
+  expect([...restarted.getSnapshot().open]).toEqual(paths.slice(0, 512));
+  await restarted.toggle(paths[0]!);
+  await restarted.toggle(paths[512]!);
+  expect(restarted.getSnapshot().open.has(paths[512]!)).toBe(true);
+});
+
+it("enforces the exact UTF-8 JSON path-array budget without dropping existing branches", async () => {
+  const { client, rows, saved } = fixture();
+  const names = ['é"folder', "next", "x"];
+  const limit = new TextEncoder().encode(JSON.stringify(names.slice(0, 2))).length;
+  vi.mocked(client.branches).mockImplementation(async (id) => ({
+    ...branches(saved.get(id) ?? []),
+    maxPathsBytes: limit,
+  }));
+  rows.set(
+    "",
+    names.map((path) => entry(path, "dir")),
+  );
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.toggle(names[0]!);
+  await tree.toggle(names[1]!);
+  await tree.toggle(names[2]!);
+  expect([...tree.getSnapshot().open]).toEqual(names.slice(0, 2));
+  expect(tree.getSnapshot().notice).toContain(`${limit} bytes for the saved path list`);
+  await vi.waitFor(() => expect(saved.get("p")).toEqual(names.slice(0, 2)));
+  const restarted = new ProjectTree(project, client);
+  await restarted.load();
+  expect([...restarted.getSnapshot().open]).toEqual(names.slice(0, 2));
+  expect(await restarted.openDirectory(names[2]!)).toBe(false);
+  expect(await restarted.reveal(`${names[2]!}/file`)).toBe(false);
+  expect([...restarted.getSnapshot().open]).toEqual(names.slice(0, 2));
+});
+
+it("rejects an over-budget multi-parent reveal atomically when another expansion fills the remaining slots", async () => {
+  const { client, rows, saved } = nested();
+  rows.get("")!.push(entry("sibling", "dir"));
+  vi.mocked(client.branches).mockResolvedValue({ ...branches(), maxCount: 2 });
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  const original = vi.mocked(client.list).getMockImplementation()!;
+  const pending = deferred<FsListingView>();
+  vi.mocked(client.list).mockImplementation(async (id, path) =>
+    path === "deep/inner" ? pending.promise : original(id, path),
+  );
+  const opening = tree.openDirectory("deep/inner");
+  await vi.waitFor(() => expect(client.list).toHaveBeenCalledWith("p", "deep/inner"));
+  await tree.toggle("sibling");
+  pending.resolve({ path: "deep/inner", entries: [entry("leaf")] });
+  expect(await opening).toBe(false);
+  expect([...tree.getSnapshot().open]).toEqual(["sibling"]);
+  await vi.waitFor(() => expect(saved.get("p")).toEqual(["sibling"]));
+});
+
+it("enforces the per-path UTF-8 boundary alongside the aggregate budget", async () => {
+  const { client, rows, saved } = fixture();
+  const boundary = "a".repeat(4096);
+  rows.set("", [entry(boundary, "dir"), entry(`${boundary}x`, "dir")]);
+  vi.mocked(client.branches).mockResolvedValue({ ...branches(), maxPathsBytes: 20000 });
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.toggle(boundary);
+  await tree.toggle(`${boundary}x`);
+  expect([...tree.getSnapshot().open]).toEqual([boundary]);
+  expect(tree.getSnapshot().notice).toContain("4096 UTF-8 bytes per path");
+  await vi.waitFor(() => expect(saved.get("p")).toEqual([boundary]));
+});
+
+it("retries reading authoritative limits on a later activation after the initial snapshot request failed", async () => {
+  const { client } = fixture();
+  vi.mocked(client.branches).mockRejectedValueOnce(new Error("Unavailable"));
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.toggle("src");
+  expect(tree.getSnapshot().open.size).toBe(0);
+  await tree.load();
+  await tree.toggle("src");
+  expect(tree.getSnapshot().open.has("src")).toBe(true);
+  expect(client.branches).toHaveBeenCalledTimes(2);
+});
+
+it("a transient snapshot failure does not consume saved restoration before hide and reopen", async () => {
+  const { client, saved, rows } = nested();
+  rows.get("")!.push(entry("sibling", "dir"));
+  saved.set("p", ["deep", "deep/inner"]);
+  vi.mocked(client.branches).mockRejectedValueOnce(new Error("Unavailable"));
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  expect(tree.getSnapshot().open.size).toBe(0);
+  tree.deactivate();
+  await tree.load();
+  expect(tree.getSnapshot().folders.get("deep/inner")?.state).toBe("ready");
+  await tree.toggle("sibling");
+  await vi.waitFor(() => expect(saved.get("p")).toEqual(["deep", "deep/inner", "sibling"]));
+});
+
+it("opening a cached filtered descendant persists its ancestor chain for restart", async () => {
+  const { client, saved } = nested();
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.openDirectory("deep/inner");
+  await tree.toggle("deep");
+  const state = tree.getSnapshot();
+  expect(
+    flatten(state.folders, state.open, false, "inner", state.index).map((r) => r.path),
+  ).toEqual(["deep", "deep/inner"]);
+  await tree.toggle("deep/inner");
+  await vi.waitFor(() => expect(saved.get("p")).toEqual(["deep", "deep/inner"]));
+  const restarted = new ProjectTree(project, client);
+  await restarted.load();
+  expect([...restarted.getSnapshot().open]).toEqual(["deep", "deep/inner"]);
+});
+
+it("Refresh before the initial snapshot resolves does not consume saved restoration", async () => {
+  const { client, rows, saved } = nested();
+  rows.get("")!.push(entry("sibling", "dir"));
+  saved.set("p", ["deep", "deep/inner"]);
+  const snapshot = deferred<BranchSnapshot>();
+  vi.mocked(client.branches).mockReturnValueOnce(snapshot.promise);
+  const tree = new ProjectTree(project, client);
+  const loading = tree.load();
+  await tree.refresh();
+  snapshot.resolve(branches(saved.get("p")));
+  await loading;
+  expect([...tree.getSnapshot().open]).toEqual(["deep", "deep/inner"]);
+  expect(tree.getSnapshot().folders.get("deep/inner")?.state).toBe("ready");
+  await tree.toggle("sibling");
+  await vi.waitFor(() => expect(saved.get("p")).toEqual(["deep", "deep/inner", "sibling"]));
 });

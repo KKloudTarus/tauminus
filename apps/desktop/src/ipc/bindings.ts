@@ -657,7 +657,7 @@ export const commands = {
 	inspectorContext: (projectId: string) => typedError<string, CommandError>(__TAURI_INVOKE("inspector_context", { projectId })),
 	inspectorGitStatus: (projectId: string) => typedError<InspectorGitView, CommandError>(__TAURI_INVOKE("inspector_git_status", { projectId })),
 	inspectorGitDiff: (projectId: string, path: string, staged: boolean, onData: Channel<ArrayBuffer>) => typedError<number, CommandError>(__TAURI_INVOKE("inspector_git_diff", { projectId, path, staged, onData })),
-	inspectorBranchesGet: (projectId: string, scopePath: string, scopeContext: string) => typedError<string[], CommandError>(__TAURI_INVOKE("inspector_branches_get", { projectId, scopePath, scopeContext })),
+	inspectorBranchesGet: (projectId: string, scopePath: string, scopeContext: string) => typedError<BranchSnapshot, CommandError>(__TAURI_INVOKE("inspector_branches_get", { projectId, scopePath, scopeContext })),
 	inspectorBranchesSet: (projectId: string, paths: string[], scopePath: string, scopeContext: string) => typedError<null, CommandError>(__TAURI_INVOKE("inspector_branches_set", { projectId, paths, scopePath, scopeContext })),
 	inspectorReveal: (projectId: string, path: string) => typedError<null, CommandError>(__TAURI_INVOKE("inspector_reveal", { projectId, path })),
 	inspectorLinkTarget: (projectId: string, path: string) => typedError<LinkTargetView, CommandError>(__TAURI_INVOKE("inspector_link_target", { projectId, path })),
@@ -755,6 +755,13 @@ export type BookmarkSpec = {
 	atMs: number | null,
 	label: string,
 	comment: string,
+};
+
+export type BranchSnapshot = {
+	paths: string[],
+	maxCount: number,
+	maxPathBytes: number,
+	maxPathsBytes: number,
 };
 
 /**  One opened folder of the folder browser. */

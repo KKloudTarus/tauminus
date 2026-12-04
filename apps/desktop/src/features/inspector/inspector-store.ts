@@ -4,7 +4,7 @@
 // Folder traversal is deliberately sequential: verify each parent before its child.
 /* oxlint-disable no-await-in-loop */
 
-import type { InspectorClient, Change } from "@/ipc/inspector.ts";
+import type { InspectorClient, Change, BranchSnapshot } from "@/ipc/inspector.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 import { type Folder, type TreeIndex, createTreeIndex, sorted } from "./tree.ts";
@@ -28,7 +28,8 @@ export class ProjectTree {
   readonly client: InspectorClient;
   readonly #listeners = new Set<() => void>();
   readonly #pending = new Map<string, { revision: number; task: Promise<boolean> }>();
-  #branches: Promise<readonly string[]> | undefined;
+  #branches: Promise<BranchSnapshot | undefined> | undefined;
+  #limits: Omit<BranchSnapshot, "paths"> | undefined;
   #branchesApplied = false;
   #active = true;
   #activation = 0;
@@ -92,36 +93,37 @@ export class ProjectTree {
   async load(): Promise<void> {
     this.#active = true;
     const activation = ++this.#activation;
-    const intent = this.#intent;
     const current = () => !this.#disposed && this.#active && activation === this.#activation;
     this.#branches ??= this.client
       .branches(this.project.id, this.project.path, this.context)
       .catch(() => {
         if (current()) this.#set({ notice: "The saved open folders could not be read." });
-        return [];
+        this.#branches = undefined;
+        return undefined;
       });
-    const paths = await this.#branches;
+    const snapshot = await this.#branches;
+    this.#limits = snapshot;
+    const paths = snapshot?.paths ?? [];
     if (!current()) return;
-    if (!this.#branchesApplied) {
+    if (!this.#branchesApplied && snapshot) {
       this.#branchesApplied = true;
-      if (intent === this.#intent) {
-        // Old saves may contain children of closed parents. Discard those orphaned bits.
-        const saved = new Set(paths);
-        const open = new Set(
-          paths.filter((path) => {
-            let parent = path;
-            while (parent.includes("/")) {
-              parent = parent.slice(0, parent.lastIndexOf("/"));
-              if (!saved.has(parent)) return false;
-            }
-            return !!path;
-          }),
-        );
-        this.#set({ open });
-        if (open.size !== saved.size) this.#save();
-      }
+      // Old saves may contain children of closed parents. Discard those orphaned bits.
+      const saved = new Set(paths);
+      const open = new Set(
+        paths.filter((path) => {
+          let parent = path;
+          while (parent.includes("/")) {
+            parent = parent.slice(0, parent.lastIndexOf("/"));
+            if (!saved.has(parent)) return false;
+          }
+          return !!path;
+        }),
+      );
+      this.#set({ open });
+      if (open.size !== saved.size) this.#save();
     }
     if (!current()) return;
+    const intent = this.#intent;
     await this.list("", this.project.host !== null, activation);
     await this.#restore(activation, intent);
   }
@@ -228,16 +230,51 @@ export class ProjectTree {
       this.#save();
       return;
     }
+    if (!this.#canOpen(this.#opening(path, true))) {
+      this.#desired.delete(path);
+      return;
+    }
     const listed = await this.list(path);
     if (!listed && current(path)) this.#desired.delete(path);
     if (listed && current(path) && this.#desired.get(path)) {
-      const open = new Set(this.#state.open);
-      open.add(path);
+      const open = this.#opening(path, true);
+      if (!this.#canOpen(open)) {
+        this.#desired.delete(path);
+        return;
+      }
       this.#set({ open });
       this.#save();
       if ([...open].some((child) => child.startsWith(`${path}/`)))
         await this.#restore(activation, intent, path);
     }
+  }
+  #canOpen(paths: ReadonlySet<string>): boolean {
+    const limits = this.#limits;
+    if (!limits) {
+      this.#set({
+        notice: "Open-folder limits could not be read. Reopen the Inspector to try again.",
+      });
+      return false;
+    }
+    const encoder = new TextEncoder();
+    if (
+      paths.size > limits.maxCount ||
+      [...paths].some((path) => encoder.encode(path).length > limits.maxPathBytes) ||
+      encoder.encode(JSON.stringify([...paths])).length > limits.maxPathsBytes
+    ) {
+      this.#set({
+        notice: `Open-folder limit reached: at most ${limits.maxCount} folders, ${limits.maxPathBytes} UTF-8 bytes per path, and ${limits.maxPathsBytes} bytes for the saved path list. Collapse folders before opening more.`,
+      });
+      return false;
+    }
+    return true;
+  }
+  #opening(path: string, includeTarget: boolean): Set<string> {
+    const open = new Set(this.#state.open);
+    const parts = path.split("/");
+    for (let i = 1; i <= parts.length - (includeTarget ? 0 : 1); i++)
+      open.add(parts.slice(0, i).join("/"));
+    return open;
   }
   #cancelBelow(path: string): void {
     this.#closed.set(path, ++this.#collapseSequence);
@@ -279,6 +316,16 @@ export class ProjectTree {
     const activation = this.#activation;
     this.#intent++;
     this.#desired.clear();
+    // Old replies cannot mark a listing current after Refresh invalidates its generation.
+    this.#revision++;
+    this.#set({
+      folders: new Map(
+        [...this.#state.folders].map(([path, folder]) => [
+          path,
+          { ...folder, state: "stale" as const },
+        ]),
+      ),
+    });
     const open = [...this.#state.open].toSorted(
       (a, b) => a.split("/").length - b.split("/").length,
     );
@@ -346,16 +393,24 @@ export class ProjectTree {
       throw new Error("Enter a project-relative path.");
   }
   /** Opens every ancestor of `path`; false if cancelled by a newer intent or a listing failed. */
-  async #openParents(path: string, current: (path: string) => boolean): Promise<boolean> {
+  async #openParents(
+    path: string,
+    current: (path: string) => boolean,
+    includeTarget = false,
+  ): Promise<boolean> {
+    if (!this.#canOpen(this.#opening(path, includeTarget))) return false;
     let parent = "";
-    for (const part of path.split("/").slice(0, -1)) {
+    const parts = path.split("/").slice(0, includeTarget ? undefined : -1);
+    for (const part of parts) {
       if (!(await this.list(parent)) || !current(path)) return false;
       parent = parent ? `${parent}/${part}` : part;
       if (!(await this.list(parent)) || !current(path)) return false;
-      const open = new Set(this.#state.open);
-      open.add(parent);
-      this.#set({ open });
     }
+    // Another expansion may have consumed the remaining budget while listings were pending.
+    // Commit the whole branch only after its final intent and budget checks.
+    const open = this.#opening(path, includeTarget);
+    if (!current(path) || !this.#canOpen(open)) return false;
+    this.#set({ open });
     this.#save();
     return true;
   }
@@ -382,16 +437,7 @@ export class ProjectTree {
   async openDirectory(path: string, current = this.captureIntent()): Promise<boolean> {
     this.#checkRelative(path);
     if (!current(path)) return false;
-    if (!(await this.#openParents(path, current))) return false;
-    const listed = await this.list(path);
-    if (!listed || !current(path)) return false;
-    if (!this.#state.open.has(path)) {
-      const open = new Set(this.#state.open);
-      open.add(path);
-      this.#set({ open });
-      this.#save();
-    }
-    return true;
+    return this.#openParents(path, current, true);
   }
 }
 export class InspectorStore {

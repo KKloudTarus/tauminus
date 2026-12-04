@@ -6,7 +6,7 @@ import type { Change } from "@/ipc/inspector.ts";
 
 export interface Folder {
   readonly entries: readonly FsEntryView[];
-  readonly state: "loading" | "ready" | "failed";
+  readonly state: "loading" | "ready" | "failed" | "stale";
   readonly error?: string;
   readonly offline?: boolean;
   readonly more?: number;

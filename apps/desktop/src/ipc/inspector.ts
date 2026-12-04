@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { commands } from "./bindings.ts";
+import { commands, type BranchSnapshot } from "./bindings.ts";
+export type { BranchSnapshot } from "./bindings.ts";
 import {
   createByteCollector,
   type FsReadResult,
@@ -34,7 +35,7 @@ export interface InspectorClient {
     readonly skipped: number;
   }>;
   diff(this: void, project: string, path: string, staged: boolean): Promise<Uint8Array>;
-  branches(this: void, project: string, root: string, context: string): Promise<readonly string[]>;
+  branches(this: void, project: string, root: string, context: string): Promise<BranchSnapshot>;
   saveBranches(
     this: void,
     project: string,

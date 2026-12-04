@@ -153,8 +153,20 @@ struct Branches {
     paths: Vec<String>,
 }
 
-fn scope_key(scope: &tauminus_app::ProjectScope) -> String {
-    format!("{:?}:{}", scope.host, scope.root.as_str())
+const MAX_BRANCH_COUNT: u32 = 512;
+const MAX_BRANCH_PATH_BYTES: u32 = 4096;
+
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BranchSnapshot {
+    paths: Vec<String>,
+    max_count: u32,
+    max_path_bytes: u32,
+    max_paths_bytes: u32,
+}
+
+fn branch_scope(scope: &tauminus_app::ProjectScope, context: &str) -> String {
+    format!("{:?}:{}:{context}", scope.host, scope.root.as_str())
 }
 
 #[tauri::command]
@@ -165,7 +177,7 @@ pub(crate) async fn inspector_branches_get(
     scope_context: String,
     projects: State<'_, ProjectsState>,
     db: State<'_, StateDb>,
-) -> Result<Vec<String>, CommandError> {
+) -> Result<BranchSnapshot, CommandError> {
     let scope = fs::resolve_scope(&projects, &project_id)?;
     branches_get(&project_id, &scope_path, &scope_context, &scope, &db).await
 }
@@ -176,7 +188,7 @@ async fn branches_get(
     scope_context: &str,
     scope: &tauminus_app::ProjectScope,
     db: &StateDb,
-) -> Result<Vec<String>, CommandError> {
+) -> Result<BranchSnapshot, CommandError> {
     if scope_context.len() > 64 * 1024 {
         return Err(unavailable("Host context exceeded its limit."));
     }
@@ -192,20 +204,28 @@ async fn branches_get(
         ))
         .await
         .map_err(|_| unavailable("The saved tree could not be read."))?;
-    match saved {
-        None => Ok(Vec::new()),
-        Some(text) => {
-            let saved: Branches = serde_json::from_str(&text)
-                .map_err(|_| unavailable("The saved tree is invalid."))?;
-            Ok(
-                if saved.scope == format!("{}:{scope_context}", scope_key(scope)) {
-                    saved.paths
-                } else {
-                    Vec::new()
-                },
-            )
+    let mut record = Branches {
+        scope: branch_scope(scope, scope_context),
+        paths: Vec::new(),
+    };
+    // The empty array contributes two bytes. Everything else is fixed for this scope.
+    let envelope = serde_json::to_vec(&record).map_err(unavailable)?.len() - 2;
+    let max_paths_bytes =
+        u32::try_from(tauminus_app::state::MAX_SETTING_BYTES.saturating_sub(envelope))
+            .map_err(unavailable)?;
+    if let Some(text) = saved {
+        let saved: Branches =
+            serde_json::from_str(&text).map_err(|_| unavailable("The saved tree is invalid."))?;
+        if saved.scope == record.scope {
+            record.paths = saved.paths;
         }
     }
+    Ok(BranchSnapshot {
+        paths: record.paths,
+        max_count: MAX_BRANCH_COUNT,
+        max_path_bytes: MAX_BRANCH_PATH_BYTES,
+        max_paths_bytes,
+    })
 }
 
 #[tauri::command]
@@ -236,10 +256,12 @@ async fn branches_set(
     if scope.root.as_str() != scope_path {
         return Err(unavailable("The project folder changed. Reopen its tree."));
     }
-    if paths.len() > 512
-        || paths
-            .iter()
-            .any(|p| p.len() > 4096 || p.starts_with('/') || p.split('/').any(|s| s == ".."))
+    if paths.len() > MAX_BRANCH_COUNT as usize
+        || paths.iter().any(|p| {
+            p.len() > MAX_BRANCH_PATH_BYTES as usize
+                || p.starts_with('/')
+                || p.split('/').any(|s| s == "..")
+        })
     {
         return Err(CommandError::new(
             ErrorCode::InvalidArgument,
@@ -247,7 +269,7 @@ async fn branches_set(
         ));
     }
     let text = serde_json::to_string(&Branches {
-        scope: format!("{}:{scope_context}", scope_key(scope)),
+        scope: branch_scope(scope, scope_context),
         paths,
     })
     .map_err(unavailable)?;
@@ -866,14 +888,92 @@ mod tests {
         assert_eq!(
             branches_get("p", scope.root.as_str(), "B", &scope, &db)
                 .await
-                .unwrap(),
+                .unwrap()
+                .paths,
             vec!["other"]
         );
         assert_eq!(
             branches_get("other-project", scope.root.as_str(), "B", &scope, &db)
                 .await
-                .unwrap(),
+                .unwrap()
+                .paths,
             Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_snapshot_limits_match_storage_at_the_count_and_byte_boundaries() {
+        let repo = Repo::new().await;
+        let config = repo.0.join("device");
+        let scope = repo.scope("");
+        let root = scope.root.as_str();
+        let context = "quoted \"context\"";
+        let opened = tauminus_store::state::SqliteStateStore::open(&config).unwrap();
+        let db = StateDb {
+            store: Ok(Arc::new(opened.store)),
+            notice: None,
+        };
+        let snapshot = branches_get("count", root, context, &scope, &db)
+            .await
+            .unwrap();
+        let count: Vec<_> = (0..snapshot.max_count)
+            .map(|i| format!("dir-{i}"))
+            .collect();
+        branches_set("count", count.clone(), root, context, &scope, &db)
+            .await
+            .unwrap();
+        let mut too_many = count.clone();
+        too_many.push("overflow".into());
+        assert!(
+            branches_set("count", too_many, root, context, &scope, &db)
+                .await
+                .is_err()
+        );
+
+        let mut bytes = vec![
+            "é\"quoted\"".into(),
+            "a".repeat(4096),
+            "b".repeat(4096),
+            "c".repeat(4096),
+        ];
+        let remaining =
+            snapshot.max_paths_bytes as usize - serde_json::to_vec(&bytes).unwrap().len();
+        bytes.push("d".repeat(remaining - 3)); // Comma and two quotes.
+        assert_eq!(
+            serde_json::to_vec(&bytes).unwrap().len(),
+            snapshot.max_paths_bytes as usize
+        );
+        branches_set("bytes", bytes.clone(), root, context, &scope, &db)
+            .await
+            .unwrap();
+        let mut too_large = bytes.clone();
+        too_large.last_mut().unwrap().push('d');
+        assert!(
+            branches_set("bytes", too_large, root, context, &scope, &db)
+                .await
+                .is_err()
+        );
+        db.store.as_ref().unwrap().make_durable().await.unwrap();
+        drop(db);
+
+        let reopened = tauminus_store::state::SqliteStateStore::open(&config).unwrap();
+        let db = StateDb {
+            store: Ok(Arc::new(reopened.store)),
+            notice: None,
+        };
+        assert_eq!(
+            branches_get("count", root, context, &scope, &db)
+                .await
+                .unwrap()
+                .paths,
+            count
+        );
+        assert_eq!(
+            branches_get("bytes", root, context, &scope, &db)
+                .await
+                .unwrap()
+                .paths,
+            bytes
         );
     }
 

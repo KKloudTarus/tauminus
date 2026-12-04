@@ -14,9 +14,16 @@ import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeForwards } from "@/ipc/fake-forwards.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
-import type { InspectorClient } from "@/ipc/inspector.ts";
+import type { InspectorClient, BranchSnapshot } from "@/ipc/inspector.ts";
 import { InspectorStore } from "./inspector-store.ts";
 import { Inspector } from "./Inspector.tsx";
+
+const branches = (paths: readonly string[] = []): BranchSnapshot => ({
+  paths: [...paths],
+  maxCount: 512,
+  maxPathBytes: 4096,
+  maxPathsBytes: 16000,
+});
 
 const project: ProjectView = {
   id: "p",
@@ -54,7 +61,7 @@ async function fixture() {
       ],
     })),
     diff: vi.fn<InspectorClient["diff"]>(async () => new TextEncoder().encode("-before\n+after\n")),
-    branches: vi.fn<InspectorClient["branches"]>(async () => []),
+    branches: vi.fn<InspectorClient["branches"]>(async () => branches()),
     saveBranches: vi.fn<InspectorClient["saveBranches"]>(async () => {}),
     linkTarget: async (_project, path) => ({ path, directory: false }),
     reveal: vi.fn<InspectorClient["reveal"]>(async () => {}),
@@ -91,7 +98,7 @@ const row = (path: string) =>
 
 it("does not list after a delayed branch response arrives while hidden", async () => {
   const f = await fixture();
-  let resolve!: (paths: readonly string[]) => void;
+  let resolve!: (snapshot: BranchSnapshot) => void;
   vi.mocked(f.client.branches).mockReturnValue(
     new Promise((r) => {
       resolve = r;
@@ -99,7 +106,7 @@ it("does not list after a delayed branch response arrives while hidden", async (
   );
   const view = await render(<Inspector {...f} project={project} visible />);
   await view.rerender(<Inspector {...f} project={project} visible={false} />);
-  resolve(["src"]);
+  resolve(branches(["src"]));
   await new Promise((r) => setTimeout(r, 20));
   expect(f.client.list).not.toHaveBeenCalled();
 });
@@ -445,7 +452,7 @@ it("keeps Files selected and Changes disabled with its reason for a plain folder
 it("tells the user when a filter only checked the first listed names", async () => {
   const f = await fixture();
   const dirs = [0, 1, 2, 3, 4].map((d) => `big${d}`);
-  vi.mocked(f.client.branches).mockResolvedValue(dirs);
+  vi.mocked(f.client.branches).mockResolvedValue(branches(dirs));
   vi.mocked(f.client.list).mockImplementation(async (_p, path) => ({
     path,
     entries:
@@ -624,7 +631,7 @@ it("Retry restores saved nested descendants after a denied startup listing while
   const f = await fixture();
   await f.files.create("p", "src/inner", "dir");
   await f.files.create("p", "src/inner/leaf.txt", "file");
-  vi.mocked(f.client.branches).mockResolvedValue(["src", "src/inner"]);
+  vi.mocked(f.client.branches).mockResolvedValue(branches(["src", "src/inner"]));
   const original = vi.mocked(f.client.list).getMockImplementation()!;
   let denied = true;
   vi.mocked(f.client.list).mockImplementation(async (id, path) => {
@@ -652,3 +659,46 @@ it("Retry restores saved nested descendants after a denied startup listing while
   expect(row("src").getAttribute("aria-expanded")).toBe("false");
   await view.unmount();
 });
+
+it.each(["count", "bytes"])(
+  "shows the authoritative %s expansion limit and restores the complete saved boundary",
+  async (kind) => {
+    const f = await fixture();
+    await f.files.create("p", "lib", "dir");
+    let saved: readonly string[] = [];
+    vi.mocked(f.client.branches).mockImplementation(async () => ({
+      ...branches(saved),
+      maxCount: kind === "count" ? 1 : 512,
+      maxPathsBytes:
+        kind === "bytes" ? new TextEncoder().encode(JSON.stringify(["src"])).length : 16000,
+    }));
+    vi.mocked(f.client.saveBranches).mockImplementation(async (_id, paths) => {
+      saved = [...paths];
+    });
+    const view = await render(
+      <div style={{ height: 500, width: 340 }}>
+        <Inspector {...f} project={project} visible />
+      </div>,
+    );
+    await vi.waitFor(() => expect(row("src")).not.toBeNull());
+    await userEvent.click(row("src"));
+    await vi.waitFor(() => expect(saved).toEqual(["src"]));
+    await userEvent.click(row("lib"));
+    await expect.element(view.getByText(/Open-folder limit reached/)).toBeVisible();
+    expect(row("src").getAttribute("aria-expanded")).toBe("true");
+    expect(row("lib").getAttribute("aria-expanded")).toBe("false");
+    expect(saved).toEqual(["src"]);
+    await view.unmount();
+    const restarted = await render(
+      <div style={{ height: 500, width: 340 }}>
+        <Inspector {...f} store={new InspectorStore(f.client)} project={project} visible />
+      </div>,
+    );
+    await vi.waitFor(() => expect(row("src")?.getAttribute("aria-expanded")).toBe("true"));
+    expect(row("lib").getAttribute("aria-expanded")).toBe("false");
+    await userEvent.click(row("src"));
+    await userEvent.click(row("lib"));
+    await vi.waitFor(() => expect(saved).toEqual(["lib"]));
+    await restarted.unmount();
+  },
+);
