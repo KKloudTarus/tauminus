@@ -35,7 +35,7 @@ mod tests;
 
 use crate::ports::{BoxFuture, Clock, ExecError, ExecOutput, HostExec};
 use crate::preflight::Preflight;
-use commands::{Step, StepRole, digest, display, request, tmux_steps};
+use commands::{Step, StepRole, Tools, digest, display, request, tmux_steps_with};
 use facts::{HostFacts, Privilege, decide};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -533,7 +533,15 @@ impl HostInstalls {
         if has_tmux(&inventory) {
             return Err(Refusal::NeedsCheck.into());
         }
-        let steps = tmux_steps(manager, &program, privilege == Privilege::Sudo);
+        // The programs that run as root are named by the canonical paths the read checked, and
+        // those are the words the dialog shows and the plan runs.
+        let tools = Tools {
+            env: facts.env_path.clone().unwrap_or_default(),
+            sudo: (privilege == Privilege::Sudo)
+                .then(|| facts.sudo_path.clone())
+                .flatten(),
+        };
+        let steps = tmux_steps_with(manager, &program, &tools);
         // The guard is read last, after every await of this read, so the plan and the claim
         // hold the policy of the latest moment this function knows. It is read again just
         // before each command is sent (`run::gate`).
@@ -844,7 +852,7 @@ pub(crate) fn sample_requests(
     program: &str,
     sudo: bool,
 ) -> Vec<(String, crate::ports::ExecRequest)> {
-    tmux_steps(manager, program, sudo)
+    commands::tmux_steps(manager, program, sudo)
         .iter()
         .map(|step| (display(step), request(step, RUN_DEADLINE)))
         .collect()

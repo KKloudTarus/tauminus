@@ -185,14 +185,14 @@ rec() {{ printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }}
 T=''
 U=0
 # `trusted` succeeds when `$1` and the file it resolves to are closed to everyone but `$U`.
-# A name and every directory above it must be root's and closed to a group and to anyone: `$1`
-# is the name as it is run and the plan runs that name, so both the name and the file it resolves
-# to are checked, each with every ancestor up to the root. A link counts only when root owns the
-# link itself, and its target when root owns that. A name in a directory someone else can write
-# could be swapped for another file after the check.
+# What runs as root is named by its canonical path: the path with no link left in it, from
+# `readlink -f` (or `realpath`). The plan shows and runs that path, so the file that was checked is
+# the file that runs, and no link on the way can be swapped for another after the check. The
+# file must be root's and closed to a group and to anyone, and so must every directory above it up
+# to the root (a sticky directory counts only when root owns it, which `closed` requires of all).
+# A host that cannot say what a path resolves to is a host whose path cannot be checked.
 closed() {{
-  [ -n "$(find "$1" -maxdepth 0 -user "$U" 2>/dev/null)" ] &&
-    [ -n "$(find -L "$1" -maxdepth 0 -user "$U" ! -perm -020 ! -perm -002 2>/dev/null)" ]
+  [ -n "$(find "$1" -maxdepth 0 -user "$U" ! -perm -020 ! -perm -002 2>/dev/null)" ]
 }}
 chain() {{
   closed "$1" || return 1
@@ -203,36 +203,39 @@ chain() {{
     d=${{d%/*}}
   done
 }}
-trusted() {{
-  t=$(readlink -f "$1" 2>/dev/null) || t=$1
-  [ -n "$t" ] || t=$1
-  chain "$1" && chain "$t"
+# `canon NAME` sets `c` to the canonical path of NAME (under the root prefix `T`, which is empty
+# but for a test) and succeeds when that is a regular file with a checked chain.
+canon() {{
+  r=$(readlink -f "$T$1" 2>/dev/null) || r=$(realpath "$T$1" 2>/dev/null) || return 1
+  case "$r" in "$T"/*) c=${{r#"$T"}};; *) return 1;; esac
+  [ -f "$T$c" ] && [ ! -L "$T$c" ] && chain "$T$c"
 }}
 {classify}
 rec uid "$(id -u)" ''
 rec user "$(id -un)" ''
 rec os "$(uname -s)" ''
-# The package manager and sudo come from fixed locations only, never from PATH: a directory the
-# account can write, early in PATH, must not supply a program that runs as root. A file there
-# counts only when root owns it and neither it nor its directory is writable by a group or by
-# anyone; else it is reported as untrusted and refused.
-#
-# A merged-/usr host (Alpine with merge-usr, Debian after usrmerge) names one executable by two of
-# these locations, /sbin/apk and /usr/sbin/apk for one. Spellings of the same file (`-ef`) are one
-# manager, named by the first found; only two different files are two candidates, which the plan
-# refuses as ambiguous.
+# The package manager, sudo and env come from fixed locations only, never from PATH: a directory
+# the account can write, early in PATH, must not supply a program that runs as root. Each is
+# named by its canonical path (see `canon`); one that fails the check is reported as untrusted
+# and refused. A merged-/usr host names one executable by two of these locations, /sbin/apk and
+# /usr/sbin/apk for one: both have the same canonical path and are one manager. Two different
+# files are two candidates, which the plan refuses as ambiguous.
 for spec in apt-get:/usr/bin/apt-get apt-get:/bin/apt-get dnf:/usr/bin/dnf dnf:/bin/dnf \
   yum:/usr/bin/yum yum:/bin/yum zypper:/usr/bin/zypper zypper:/bin/zypper \
   apk:/sbin/apk apk:/usr/sbin/apk pacman:/usr/bin/pacman pacman:/bin/pacman \
   pkg:/usr/sbin/pkg pkg:/sbin/pkg port:/opt/local/bin/port; do
   m=${{spec%%:*}}
   p=${{spec#*:}}
-  [ -f "$T$p" ] || continue
-  key=${{m%-get}}
-  eval "first=\${{first_$key:-}}"
-  if [ -n "$first" ] && [ "$T$p" -ef "$T$first" ]; then continue; fi
-  [ -n "$first" ] || eval "first_$key=\$p"
-  if trusted "$T$p"; then rec manager "$m" "$p"; else rec untrusted "$m" "$p"; fi
+  [ -e "$T$p" ] || continue
+  if canon "$p"; then
+    key=${{m%-get}}
+    eval "first=\${{first_$key:-}}"
+    [ "$first" = "$c" ] && continue
+    eval "first_$key=\$c"
+    rec manager "$m" "$c"
+  else
+    rec untrusted "$m" "$p"
+  fi
 done
 for p in /opt/homebrew/bin/brew /usr/local/bin/brew /home/linuxbrew/.linuxbrew/bin/brew; do
   [ -f "$T$p" ] && rec manager brew "$p"
@@ -240,9 +243,11 @@ done
 S=/usr/bin/sudo
 [ "$(uname -s)" = FreeBSD ] && S=/usr/local/bin/sudo
 if [ "$(id -u)" = 0 ]; then rec sudo none ''
-elif [ -f "$T$S" ] && trusted "$T$S"; then
-  if "$T$S" -n true >/dev/null 2>&1; then rec sudo yes ''; else rec sudo no ''; fi
+elif [ -e "$T$S" ] && canon "$S"; then
+  rec tool sudo "$c"
+  if "$T$c" -n true >/dev/null 2>&1; then rec sudo yes ''; else rec sudo no ''; fi
 else rec sudo none ''; fi
+if [ -e "$T/usr/bin/env" ] && canon /usr/bin/env; then rec tool env "$c"; fi
 {tmux_loop}printf 'tauminus-end %s\n' "${{1:-}}"
 "#,
         classify = CLASSIFY_SH,
@@ -291,6 +296,10 @@ pub(super) struct HostFacts {
     /// A candidate tmux path held a control character or a space and was skipped, so a copy may
     /// be hidden: the install is refused as for a copy no manager owns.
     pub(super) bad_path: bool,
+    /// The canonical path of `sudo`, checked, when it was found.
+    pub(super) sudo_path: Option<String>,
+    /// The canonical path of `env`, checked, when it was found.
+    pub(super) env_path: Option<String>,
     pub(super) sudo: Sudo,
     pub(super) tmux: Vec<TmuxCopy>,
 }
@@ -355,6 +364,8 @@ struct Draft {
     untrusted: Vec<PackageManager>,
     ambiguous: Vec<PackageManager>,
     bad_path: bool,
+    sudo_path: Option<String>,
+    env_path: Option<String>,
     sudo: Option<Sudo>,
     tmux: Vec<TmuxCopy>,
 }
@@ -381,6 +392,18 @@ impl Draft {
                 fixed_location(manager, b)?;
                 self.untrusted.push(manager);
             }
+            "tool" if a == "sudo" || a == "env" => {
+                let path = program_path(b)?;
+                let slot = if a == "sudo" {
+                    &mut self.sudo_path
+                } else {
+                    &mut self.env_path
+                };
+                if slot.as_ref().is_some_and(|known| *known != path) {
+                    return None;
+                }
+                *slot = Some(path);
+            }
             "manager" => {
                 let path = program_path(b)?;
                 if a == "brew" {
@@ -390,7 +413,6 @@ impl Draft {
                     self.homebrew = true;
                 } else {
                     let manager = PackageManager::from_program(a)?;
-                    fixed_location(manager, &path)?;
                     match self.managers.iter().find(|(m, _)| *m == manager) {
                         // The same record twice says nothing new.
                         Some((_, known)) if *known == path => {}
@@ -481,6 +503,8 @@ pub(super) fn parse(bytes: &[u8], token: &str) -> Option<HostFacts> {
         untrusted: draft.untrusted,
         ambiguous: draft.ambiguous,
         bad_path: draft.bad_path,
+        sudo_path: draft.sudo_path,
+        env_path: draft.env_path,
         sudo: draft.sudo?,
         tmux: draft.tmux,
     })
@@ -527,10 +551,17 @@ pub(super) fn decide(
         Privilege::Root
     } else {
         match facts.sudo {
-            Sudo::Passwordless => Privilege::Sudo,
-            Sudo::NeedsPassword | Sudo::None => return Err(Refusal::NeedsRoot),
+            // A sudo that answers but whose path could not be checked is not run as root.
+            Sudo::Passwordless if facts.sudo_path.is_some() => Privilege::Sudo,
+            Sudo::Passwordless | Sudo::NeedsPassword | Sudo::None => {
+                return Err(Refusal::NeedsRoot);
+            }
         }
     };
+    // `env` carries the front-end variables of apt, and runs as root with it.
+    if manager == PackageManager::Apt && facts.env_path.is_none() {
+        return Err(Refusal::UntrustedProgram);
+    }
     Ok((manager, path, privilege))
 }
 
@@ -728,6 +759,8 @@ mod tests {
             untrusted: Vec::new(),
             ambiguous: Vec::new(),
             bad_path: false,
+            sudo_path: Some("/usr/bin/sudo".into()),
+            env_path: Some("/usr/bin/env".into()),
             sudo,
             tmux: Vec::new(),
         }
@@ -755,7 +788,7 @@ mod tests {
         }
         // The one command that asks the host to act is `sudo -n true`, which runs nothing.
         assert_eq!(text.matches("-n true").count(), 1);
-        assert!(text.contains("\"$T$S\" -n true"));
+        assert!(text.contains("\"$T$c\" -n true"));
     }
 
     #[test]
@@ -1290,6 +1323,8 @@ mod tests {
                         .push((PackageManager::Apt, "/usr/bin/apt-get".into()));
                 }
                 facts.sudo = Sudo::Passwordless;
+                facts.sudo_path = Some("/usr/bin/sudo".into());
+                facts.env_path = Some("/usr/bin/env".into());
                 // The sandbox reports this machine's OS; `pkg` is the method of FreeBSD only.
                 if manager == "pkg" {
                     facts.os = Os::FreeBsd;
@@ -2226,7 +2261,7 @@ mod tests {
                 "/usr/sbin/apk",
                 "sbin",
                 "usr/sbin",
-                "/sbin/apk",
+                "/usr/sbin/apk",
             ),
             (
                 PackageManager::Pacman,
@@ -2257,6 +2292,8 @@ mod tests {
             // And it plans: the method is the manager at the path the read named.
             let mut facts = facts;
             facts.sudo = Sudo::Passwordless;
+            facts.sudo_path = Some("/usr/bin/sudo".into());
+            facts.env_path = Some("/usr/bin/env".into());
             facts.os = if manager == PackageManager::Pkg {
                 Os::FreeBsd
             } else {
@@ -2319,9 +2356,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_protected_target_behind_a_writable_directory_is_refused() {
-        // /sbin is writable by a group: a link in it to a root-owned executable in a closed
-        // directory passes a check of the target alone, and could be swapped after the check.
+    fn a_name_behind_a_writable_directory_runs_its_canonical_path_only() {
+        // /sbin is writable by a group and holds a link to a root-owned executable in a closed
+        // directory. The plan does not run the name in /sbin: it runs the canonical path of the
+        // file that was checked, which no link can redirect.
         use std::os::unix::fs::PermissionsExt;
         let box_ = Sandbox::new("writable-sbin");
         place(&box_, "/opt/tools/apk", 0o755, 0o755);
@@ -2333,12 +2371,119 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(box_.dir.join("opt/tools/apk"), box_.dir.join("sbin/apk"))
             .unwrap();
+        let mut facts = read_of(&box_);
+        assert_eq!(
+            facts.managers,
+            vec![(PackageManager::Apk, "/opt/tools/apk".to_owned())]
+        );
+        // The swap: after the check the link is pointed at another executable. The words the
+        // plan holds name the checked file, so the swap changes nothing it runs.
+        std::fs::remove_file(box_.dir.join("sbin/apk")).unwrap();
+        place(&box_, "/opt/other/apk", 0o755, 0o755);
+        std::os::unix::fs::symlink(box_.dir.join("opt/other/apk"), box_.dir.join("sbin/apk"))
+            .unwrap();
+        facts.sudo = Sudo::Passwordless;
+        facts.sudo_path = Some("/usr/bin/sudo".into());
+        let (manager, program, privilege) = decide(&facts, InstallRuntime::Tmux, false).unwrap();
+        assert_eq!(program, "/opt/tools/apk");
+        let steps = super::super::commands::tmux_steps_with(
+            manager,
+            &program,
+            &super::super::commands::Tools {
+                env: "/usr/bin/env".into(),
+                sudo: (privilege == Privilege::Sudo).then(|| "/usr/bin/sudo".to_owned()),
+            },
+        );
+        assert!(
+            steps
+                .iter()
+                .all(|s| !s.words.iter().any(|w| w == "/sbin/apk")),
+            "{steps:?}"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.words.iter().any(|w| w == "/opt/tools/apk"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_intermediate_link_in_a_writable_directory_resolves_to_the_canonical_path() {
+        // /sbin -> /w/s (a link in a writable directory) -> /usr/sbin: the name resolves through
+        // a directory anyone could change. The canonical path /usr/sbin/apk has no link left.
+        use std::os::unix::fs::PermissionsExt;
+        let box_ = Sandbox::new("intermediate-link");
+        place(&box_, "/usr/sbin/apk", 0o755, 0o755);
+        std::fs::create_dir_all(box_.dir.join("w")).unwrap();
+        std::fs::set_permissions(box_.dir.join("w"), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        std::os::unix::fs::symlink(box_.dir.join("usr/sbin"), box_.dir.join("w/s")).unwrap();
+        std::os::unix::fs::symlink(box_.dir.join("w/s"), box_.dir.join("sbin")).unwrap();
+        let facts = read_of(&box_);
+        assert_eq!(
+            facts.managers,
+            vec![(PackageManager::Apk, "/usr/sbin/apk".to_owned())]
+        );
+        assert_eq!(facts.untrusted, Vec::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sudo_and_env_are_read_and_shown_by_their_canonical_paths() {
+        // /usr/bin/env is a link to a file in a closed directory: the read names the file.
+        let box_ = Sandbox::new("canonical-tools");
+        place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+        place(&box_, "/usr/libexec/coreutils/env", 0o755, 0o755);
+        std::os::unix::fs::symlink(
+            box_.dir.join("usr/libexec/coreutils/env"),
+            box_.dir.join("usr/bin/env"),
+        )
+        .unwrap();
+        place(&box_, "/usr/libexec/sudo/sudo", 0o755, 0o755);
+        std::os::unix::fs::symlink(
+            box_.dir.join("usr/libexec/sudo/sudo"),
+            box_.dir.join("usr/bin/sudo"),
+        )
+        .unwrap();
+        let facts = read_of(&box_);
+        assert_eq!(facts.sudo_path.as_deref(), Some("/usr/libexec/sudo/sudo"));
+        assert_eq!(
+            facts.env_path.as_deref(),
+            Some("/usr/libexec/coreutils/env")
+        );
+        let steps = super::super::commands::tmux_steps_with(
+            PackageManager::Apt,
+            "/usr/bin/apt-get",
+            &super::super::commands::Tools {
+                env: facts.env_path.clone().unwrap(),
+                sudo: None,
+            },
+        );
+        assert!(
+            steps[0].words[0] == "/usr/libexec/coreutils/env",
+            "{steps:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_that_cannot_resolve_a_path_refuses_it() {
+        // No readlink and no realpath: nothing can be checked, so nothing runs as root.
+        let box_ = Sandbox::new("no-readlink");
+        place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+        std::fs::remove_file(box_.dir.join("path/readlink")).unwrap();
         let facts = read_of(&box_);
         assert_eq!(facts.managers, Vec::new());
-        assert_eq!(facts.untrusted, vec![PackageManager::Apk]);
+        assert_eq!(facts.untrusted, vec![PackageManager::Apt]);
+        // A BusyBox-style host has readlink -f, a BSD one has only realpath: either is enough.
+        let box_ = Sandbox::new("realpath-only");
+        place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+        std::fs::remove_file(box_.dir.join("path/readlink")).unwrap();
+        box_.stub("realpath", "exec /bin/readlink -f \"$@\"");
         assert_eq!(
-            decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
-            Refusal::UntrustedProgram
+            read_of(&box_).managers,
+            vec![(PackageManager::Apt, "/usr/bin/apt-get".to_owned())]
         );
     }
 
@@ -2382,7 +2527,7 @@ mod tests {
         let facts = read_of(&box_);
         assert_eq!(
             facts.managers,
-            vec![(PackageManager::Apk, "/sbin/apk".to_owned())]
+            vec![(PackageManager::Apk, "/usr/sbin/apk".to_owned())]
         );
         assert_eq!(facts.untrusted, Vec::new());
     }

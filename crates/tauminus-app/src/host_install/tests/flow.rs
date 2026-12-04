@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
+use crate::host_install::commands::tmux_steps;
 
 fn words(text: &[&str]) -> Vec<String> {
     text.iter().map(|w| (*w).to_owned()).collect()

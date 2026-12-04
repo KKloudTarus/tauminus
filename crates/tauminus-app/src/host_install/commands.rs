@@ -39,8 +39,10 @@ pub(super) fn step_script(role: StepRole) -> String {
     }
 }
 
-/// `env` and `sudo` are named by absolute path: a bare word would be looked up through PATH, which
+/// The usual places of `env` and `sudo`; the plan uses the canonical paths the read checked, and
+/// these only stand in where nothing was read. `env` and `sudo` are named by absolute path: a bare word would be looked up through PATH, which
 /// a user who can write an early directory controls.
+#[cfg(test)]
 const ENV: &str = "/usr/bin/env";
 /// `needrestart` on Debian and Ubuntu restarts services after an install; these two make it list
 /// what it would restart and take no action, so the run changes tmux and its dependencies only.
@@ -48,6 +50,7 @@ const NEEDRESTART_LIST: &str = "NEEDRESTART_MODE=l";
 const NEEDRESTART_SUSPEND: &str = "NEEDRESTART_SUSPEND=1";
 
 /// Where sudo is, which is the same place the facts read checked.
+#[cfg(test)]
 fn sudo_program(manager: PackageManager) -> &'static str {
     if manager == PackageManager::Pkg {
         "/usr/local/bin/sudo"
@@ -60,14 +63,34 @@ fn words(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|p| (*p).to_owned()).collect()
 }
 
-/// The steps for installing tmux with `manager` found at `program`. With `sudo`, a visible
-/// `sudo -n true` comes first and every command is prefixed `sudo -n`, so the missing
-/// permission is its own step and never a guess from the manager's text.
-pub(super) fn tmux_steps(manager: PackageManager, program: &str, sudo: bool) -> Vec<Step> {
+/// The programs that run as root around the manager, by the canonical path the read checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Tools {
+    /// `env`, which sets the front-end variables of apt.
+    pub(super) env: String,
+    /// `sudo`, when the commands run through it.
+    pub(super) sudo: Option<String>,
+}
+
+impl Tools {
+    #[cfg(test)]
+    /// The usual places, for the layers above this one that only check the shape of the words.
+    pub(super) fn usual(manager: PackageManager, sudo: bool) -> Self {
+        Self {
+            env: ENV.to_owned(),
+            sudo: sudo.then(|| sudo_program(manager).to_owned()),
+        }
+    }
+}
+
+/// The steps for installing tmux with `manager` found at `program`, run through the given tools.
+/// With a `sudo`, a visible `sudo -n true` comes first and every command is prefixed `sudo -n`,
+/// so the missing permission is its own step and never a guess from the manager's text.
+pub(super) fn tmux_steps_with(manager: PackageManager, program: &str, tools: &Tools) -> Vec<Step> {
     let commands: Vec<Vec<String>> = match manager {
         PackageManager::Apt => vec![
             words(&[
-                ENV,
+                &tools.env,
                 "DEBIAN_FRONTEND=noninteractive",
                 NEEDRESTART_LIST,
                 NEEDRESTART_SUSPEND,
@@ -75,7 +98,7 @@ pub(super) fn tmux_steps(manager: PackageManager, program: &str, sudo: bool) -> 
                 "update",
             ]),
             words(&[
-                ENV,
+                &tools.env,
                 "DEBIAN_FRONTEND=noninteractive",
                 NEEDRESTART_LIST,
                 NEEDRESTART_SUSPEND,
@@ -99,15 +122,15 @@ pub(super) fn tmux_steps(manager: PackageManager, program: &str, sudo: bool) -> 
         PackageManager::Port => vec![words(&[program, "install", "tmux"])],
     };
     let mut steps = Vec::new();
-    if sudo {
+    if let Some(sudo) = &tools.sudo {
         steps.push(Step {
-            words: words(&[sudo_program(manager), "-n", "true"]),
+            words: words(&[sudo, "-n", "true"]),
             role: StepRole::SudoCheck,
         });
     }
     for mut command in commands {
-        if sudo {
-            let mut prefixed = words(&[sudo_program(manager), "-n"]);
+        if let Some(sudo) = &tools.sudo {
+            let mut prefixed = words(&[sudo, "-n"]);
             prefixed.append(&mut command);
             command = prefixed;
         }
@@ -117,6 +140,12 @@ pub(super) fn tmux_steps(manager: PackageManager, program: &str, sudo: bool) -> 
         });
     }
     steps
+}
+
+/// The same steps through the usual places of the tools, for tests of the words.
+#[cfg(test)]
+pub(super) fn tmux_steps(manager: PackageManager, program: &str, sudo: bool) -> Vec<Step> {
+    tmux_steps_with(manager, program, &Tools::usual(manager, sudo))
 }
 
 /// The command as the dialog shows it: the same quoting the SSH channel applies to the same

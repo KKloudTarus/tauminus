@@ -358,13 +358,17 @@ a manager (with Homebrew beside it, the two are still ambiguous), and Herdr Core
 2026-12-04, from the security review of PR 316.
 
 - The package manager is found only at its fixed location (`/usr/bin/apt-get`, `dnf`, `yum`,
-  `zypper` and `pacman` in `/usr/bin`, `apk` in `/sbin` and `/usr/sbin`, `pkg` in `/usr/sbin`,
-  `port` in `/opt/local/bin`), never through `PATH`, and `sudo` and `env` are named by absolute
-  path (`/usr/bin/sudo`, `/usr/local/bin/sudo` on FreeBSD, `/usr/bin/env`). A file there counts
-  only when root owns it and neither it nor any directory above it is writable by a group or
-  by anyone, for the name that is run and for the file it resolves to (a link counts when root
-  owns the link itself); otherwise the plan is refused with the manual way. A manager found only through `PATH` is
-  not seen.
+  `zypper` and `pacman` in `/usr/bin` or `/bin`, `apk` in `/sbin` and `/usr/sbin`, `pkg` in
+  `/usr/sbin` or `/sbin`, `port` in `/opt/local/bin`), never through `PATH`. What runs as root
+  (the manager, `sudo` and `env`) is named by its canonical path, the one `readlink -f` (or
+  `realpath`) gives, with no link left in it. That file must be root's and closed to a group and
+  to anyone, and so must every directory above it up to `/` (a sticky directory counts only when
+  root owns it). The plan shows and runs that canonical path, in the dialog and in the digest, so
+  the words shown are the words executed and no link on the way can be swapped after the check.
+  A host that cannot say what a path resolves to, or a path that fails the check, is refused with
+  the manual way; a manager found only through `PATH` is not seen. Two spellings of one
+  executable (a merged `/usr`) have one canonical path and are one manager; two different files
+  are an ambiguity.
 - The guard of a writing step gathers its checksum evidence with the account's own rights. A
   copy only root can read gives none and reads as manual, so it is refused.
 - The steps set `NEEDRESTART_MODE=l` and `NEEDRESTART_SUSPEND=1` beside

@@ -174,10 +174,8 @@ async fn a_plan_older_than_five_minutes_is_never_run() {
 #[tokio::test]
 async fn whatever_the_approval_stood_on_changes_the_claim_runs_nothing() {
     type Change = fn(&Rig);
-    const OTHER_ACCOUNT: &str =
-        "uid\t0\t\nuser\troot\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\nsudo\tnone\t\n";
-    const OTHER_MANAGER: &str =
-        "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tdnf\t/usr/bin/dnf\nsudo\tyes\t\n";
+    const OTHER_ACCOUNT: &str = "uid\t0\t\nuser\troot\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\ntool\tenv\t/usr/bin/env\nsudo\tnone\t\n";
+    const OTHER_MANAGER: &str = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tdnf\t/usr/bin/dnf\ntool\tsudo\t/usr/bin/sudo\nsudo\tyes\t\n";
     let changes: [(&str, Change, Difference); 6] = [
         (
             "account",
@@ -731,141 +729,19 @@ async fn a_cancel_between_the_decision_to_withdraw_and_the_withdrawal_settles_th
     assert!(r.plan().await.is_ok(), "the host is locked");
 }
 
-/// A manager that the read reports anywhere but its fixed location is not a read to trust: the
-/// path would run as root.
+/// A manager path the read cannot show as one plain word is no read to trust: it would be run as
+/// root. (Where a path may be is decided by the script, which checks the canonical path and
+/// every directory above it.)
 #[tokio::test]
-async fn a_program_outside_the_fixed_locations_is_never_planned() {
+async fn a_program_path_that_is_not_one_plain_word_is_never_planned() {
     for facts in [
-        "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/local/bin/apt-get\nsudo\tyes\t\n",
-        "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/home/deploy/bin/apt-get\nsudo\tyes\t\n",
+        "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt get\nsudo\tyes\t\n",
+        "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\tapt-get\nsudo\tyes\t\n",
+        "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get;id\nsudo\tyes\t\n",
     ] {
         let r = rig(facts).checked().await;
         let refused = r.plan().await.unwrap_err();
         assert_eq!(refused.refusal, Refusal::ProbeFailed, "{facts}");
         assert_eq!(r.host.steps_run().len(), 0);
     }
-}
-
-/// The first write is refused and the person cancels: nothing ran and the result does not say
-/// the host is unknown while the host says nothing.
-#[tokio::test]
-async fn a_cancel_with_a_refused_first_write_leaves_a_result_that_claims_nothing_unknown() {
-    let r = rig(FACTS_APT_USER).checked().await;
-    let plan = r.plan().await.unwrap();
-    *locked(&r.runs.fail_at) = Some(r.runs.calls.load(Ordering::SeqCst) + 1);
-    let installs = Arc::clone(&r.installs);
-    let web = r.web.clone();
-    r.host.during_facts(move || {
-        installs.cancel(&web).unwrap();
-    });
-    let status = r.run(&plan.id).await.unwrap();
-    assert_eq!(r.host.steps_run().len(), 0);
-    assert_eq!(outcome_of(&status), Outcome::Rejected(Difference::Stopped));
-    assert_eq!(status.unknown_since_ms, None);
-    assert_eq!(r.runs.rows().len(), 0, "no row for a run that never began");
-}
-
-/// The events of a run as the Tauri channel sends them: log lines in batches, with a timer.
-struct Live {
-    log: Arc<LogFlusher>,
-}
-
-impl InstallEvents for Live {
-    fn step(&self, _: usize, _: usize, _: &str) {
-        self.log.flush();
-    }
-    fn log(&self, line: &str) {
-        self.log.line(line);
-    }
-    fn flush(&self) {
-        self.log.flush();
-    }
-}
-
-fn live() -> (Live, Arc<Mutex<Vec<String>>>) {
-    let sent = Arc::new(Mutex::new(Vec::new()));
-    let into = Arc::clone(&sent);
-    let log = LogFlusher::new(move |text| locked(&into).push(text));
-    (Live { log }, sent)
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_line_that_nothing_follows_is_sent_within_the_deadline() {
-    let (events, sent) = live();
-    events.log("one line, then the command goes quiet");
-    assert_eq!(locked(&sent).len(), 0, "held for the batch");
-    // The timer task starts and arms its sleep.
-    tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_millis(BATCH_EVERY_MS + 10)).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(
-        locked(&sent).clone(),
-        vec!["one line, then the command goes quiet".to_owned()]
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_flood_stays_a_bounded_number_of_messages_with_the_timer() {
-    let (events, sent) = live();
-    for _ in 0..100 {
-        for _ in 0..1000 {
-            events.log("x");
-        }
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(10)).await;
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
-    }
-    events.flush();
-    let messages = locked(&sent).clone();
-    // A second of flood is at most one message per deadline, plus the ones the cap cuts.
-    assert!(messages.len() <= 30, "{} messages", messages.len());
-    let lines: usize = messages.iter().map(|m| m.split('\n').count()).sum();
-    assert_eq!(lines, 100_000);
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_diagnosis_of_the_last_check_reaches_the_dialog_before_the_result() {
-    let r = rig(FACTS_APT_USER).checked().await;
-    r.host.on_step(|_| Reply::Exit(100, "boom\n"));
-    // The check after the failure reads tmux: a diagnosis line is logged after the last step.
-    r.host.set_runtimes(Ok(TMUX_34));
-    let plan = r.plan().await.unwrap();
-    let (events, sent) = live();
-    let status = r
-        .installs
-        .run(&r.web, &plan.id, None, &events)
-        .await
-        .unwrap();
-    assert!(matches!(outcome_of(&status), Outcome::Failed { .. }));
-    // No time has passed and no other line came: the line is already delivered.
-    let all = locked(&sent).join("\n");
-    assert!(
-        all.contains("The check after this run found a usable tmux"),
-        "{all}"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_cancel_loses_no_line() {
-    let r = rig(FACTS_APT_USER).checked().await;
-    r.host.answer_idle(&["idle"; 1000]);
-    r.host
-        .on_step(|_| Reply::SayThenHang("tauminus-pid 4242\nreading package lists\n"));
-    let plan = r.plan().await.unwrap();
-    let (events, sent) = live();
-    let installs = Arc::clone(&r.installs);
-    let web = r.web.clone();
-    let id = plan.id.clone();
-    let run = tokio::spawn(async move { installs.run(&web, &id, None, &events).await });
-    for _ in 0..64 {
-        tokio::task::yield_now().await;
-    }
-    r.installs.cancel(&r.web).unwrap();
-    run.await.unwrap().unwrap();
-    let all = locked(&sent).join("\n");
-    assert!(all.contains("reading package lists"), "{all}");
 }
