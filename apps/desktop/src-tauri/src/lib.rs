@@ -523,6 +523,7 @@ fn manage_projects<R: tauri::Runtime>(
         Arc::clone(&logins) as Arc<dyn tauminus_app::LoginSource>,
         Arc::clone(&connections),
     ));
+    app.manage(Arc::clone(&host_fs));
     app.manage(Arc::new(tauminus_app::ProjectFiles::new(
         host_fs,
         Arc::new(fs::CharsetFileCodec),
@@ -652,6 +653,10 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     #[cfg(not(windows))]
     let connector = connector.with_security_key(Arc::new(tauminus_fido::HidSecurityKey::default()));
     let connector: Arc<dyn tauminus_app::ports::SshConnector> = Arc::new(connector);
+    #[cfg(test)]
+    let connector = app
+        .try_state::<Arc<dyn tauminus_app::ports::SshConnector>>()
+        .map_or(connector, |injected| Arc::clone(&injected));
     let connections = Arc::new(tauminus_app::Connections::new(Arc::clone(&connector)));
     app.manage(Arc::new(tauminus_app::Files::new(Arc::clone(&connections))));
     app.manage(files::UploadState(config_dir.join("transfers")));

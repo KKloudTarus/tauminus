@@ -8,7 +8,7 @@ use std::time::Duration;
 use tauminus_app::ports::{
     Answer, BoxFuture, ConnectError, FsError, HostFs, ProjectFs, Prompt, Prompter, SshConnection,
 };
-use tauminus_app::{Connections, LoginSource};
+use tauminus_app::{Connections, LiveKey, LoginSource};
 use tauminus_domain::{HostId, HostRef};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep_until};
@@ -67,6 +67,21 @@ impl SshHostFs {
         }
     }
 
+    /// Routes a preview exclusively to the captured, authorized connection.
+    pub fn captured(
+        self: &Arc<Self>,
+        key: LiveKey,
+        epoch: u64,
+        connection: Arc<dyn SshConnection>,
+    ) -> Arc<dyn HostFs> {
+        Arc::new(CapturedFs {
+            shared: Arc::clone(self),
+            key,
+            epoch,
+            connection,
+        })
+    }
+
     async fn open_saved(
         &self,
         id: &HostId,
@@ -103,6 +118,29 @@ impl SshHostFs {
                     error => FsError::Disconnected(error.to_string()),
                 })?
         };
+        self.open_authorized(&key, admitted, &connection).await
+    }
+
+    async fn open_authorized(
+        &self,
+        key: &LiveKey,
+        admitted: u64,
+        connection: &Arc<dyn SshConnection>,
+    ) -> Result<Arc<dyn ProjectFs>, FsError> {
+        let id = &key.host;
+        let validate = || {
+            let live = self
+                .connections
+                .authorized_live_by(key, admitted)
+                .map_err(|error| FsError::Disconnected(error.to_string()))?;
+            if live.is_some_and(|live| Arc::ptr_eq(&live, connection)) {
+                Ok(())
+            } else {
+                Err(FsError::Disconnected(
+                    "The saved host connection changed.".into(),
+                ))
+            }
+        };
         let slot = Arc::clone(
             self.hosts
                 .lock()
@@ -111,14 +149,9 @@ impl SshHostFs {
                 .or_default(),
         );
         let mut cached = slot.lock().await;
-        self.connections
-            .check_authorized(&key, admitted)
-            .map_err(|error| FsError::Disconnected(error.to_string()))?;
-        if !connection.is_open() {
-            return Err(FsError::Disconnected(id.to_string()));
-        }
+        validate()?;
         if let Some(session) = cached.as_mut()
-            && Arc::ptr_eq(&session.connection, &connection)
+            && Arc::ptr_eq(&session.connection, connection)
             && session.fs.is_open()
             && session.last_used.elapsed() < IDLE_TIMEOUT
         {
@@ -130,27 +163,45 @@ impl SshHostFs {
             .open_project_fs()
             .await
             .map_err(|error| FsError::Disconnected(error.to_string()))?;
-        self.connections
-            .check_authorized(&key, admitted)
-            .map_err(|error| FsError::Disconnected(error.to_string()))?;
+        validate()?;
         if !connection.is_open() || !fs.is_open() {
             return Err(FsError::Disconnected(id.to_string()));
         }
         let last_used = Instant::now();
         let eviction = tokio::spawn(evict(
             Arc::downgrade(&slot),
-            Arc::clone(&connection),
+            Arc::clone(connection),
             fs.closed(),
             last_used + IDLE_TIMEOUT,
         ))
         .abort_handle();
         *cached = Some(Session {
             fs: Arc::clone(&fs),
-            connection,
+            connection: Arc::clone(connection),
             last_used,
             eviction,
         });
         Ok(fs)
+    }
+}
+
+struct CapturedFs {
+    shared: Arc<SshHostFs>,
+    key: LiveKey,
+    epoch: u64,
+    connection: Arc<dyn SshConnection>,
+}
+
+impl HostFs for CapturedFs {
+    fn open<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<Arc<dyn ProjectFs>, FsError>> {
+        Box::pin(async move {
+            if !matches!(host, HostRef::Saved(id) if *id == self.key.host) {
+                return Err(FsError::PermissionDenied("Preview host changed".into()));
+            }
+            self.shared
+                .open_authorized(&self.key, self.epoch, &self.connection)
+                .await
+        })
     }
 }
 

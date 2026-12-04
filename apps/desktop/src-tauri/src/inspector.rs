@@ -158,57 +158,10 @@ impl InspectorReadScope {
     }
 }
 
-struct PreviewFs {
-    host: tauminus_domain::HostRef,
-    lease: Option<PreviewLease>,
-    connections: Arc<tauminus_app::Connections>,
-}
-
-impl tauminus_app::ports::HostFs for PreviewFs {
-    fn open<'a>(
-        &'a self,
-        host: &'a tauminus_domain::HostRef,
-    ) -> tauminus_app::ports::BoxFuture<
-        'a,
-        Result<Arc<dyn tauminus_app::ports::ProjectFs>, tauminus_app::ports::FsError>,
-    > {
-        use tauminus_app::ports::{FsError, ProjectFs};
-        Box::pin(async move {
-            if *host != self.host {
-                return Err(FsError::PermissionDenied("Preview host changed".into()));
-            }
-            if matches!(host, tauminus_domain::HostRef::Local) {
-                return Ok(Arc::new(tauminus_pty::LocalProjectFs::new()) as Arc<dyn ProjectFs>);
-            }
-            let lease = self.lease.as_ref().ok_or_else(|| {
-                FsError::Disconnected("Reconnect before opening the preview.".into())
-            })?;
-            let authorized = || {
-                self.connections
-                    .check_authorized(&lease.key, lease.epoch)
-                    .map_err(|error| FsError::Disconnected(error.to_string()))
-            };
-            authorized()?;
-            let adapter = lease
-                .connection
-                .open_project_fs()
-                .await
-                .map_err(|error| FsError::Disconnected(error.to_string()))?;
-            authorized()?;
-            if !lease.connection.is_open() || !adapter.is_open() {
-                return Err(FsError::Disconnected(
-                    "The preview connection closed.".into(),
-                ));
-            }
-            Ok(adapter)
-        })
-    }
-}
-
 struct ResolvedPreview {
     scope: tauminus_app::ProjectScope,
     context: String,
-    files: ProjectFiles,
+    files: Arc<ProjectFiles>,
 }
 
 async fn resolve_preview<R: tauri::Runtime>(
@@ -232,14 +185,22 @@ async fn resolve_preview<R: tauri::Runtime>(
     if scope.root != current.root || scope.host != current.host {
         return Err(unavailable("The preview scope changed. Reopen the file."));
     }
-    let files = ProjectFiles::new(
-        Arc::new(PreviewFs {
-            host: scope.host.clone(),
-            lease: snapshot.lease,
-            connections: Arc::clone(&connections),
-        }),
-        Arc::new(fs::CharsetFileCodec),
-    );
+    let files = match &scope.host {
+        tauminus_domain::HostRef::Local => Arc::clone(&app.state::<Arc<ProjectFiles>>()),
+        tauminus_domain::HostRef::Saved(_) => {
+            let lease = snapshot.lease.ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::ConnectFailed,
+                    "Reconnect before opening the preview.",
+                )
+            })?;
+            let shared = app.state::<Arc<tauminus_ssh::SshHostFs>>();
+            Arc::new(ProjectFiles::new(
+                shared.captured(lease.key, lease.epoch, lease.connection),
+                Arc::new(fs::CharsetFileCodec),
+            ))
+        }
+    };
     Ok(ResolvedPreview {
         scope,
         files,
@@ -663,6 +624,8 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+
+    mod saved_preview;
 
     struct CountingPreviewFiles(Arc<std::sync::atomic::AtomicUsize>);
     impl tauminus_app::ports::HostFs for CountingPreviewFiles {
