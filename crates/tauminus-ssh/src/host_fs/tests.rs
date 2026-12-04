@@ -21,6 +21,31 @@ use tokio::time::advance;
 
 use super::*;
 
+#[tokio::test]
+async fn passive_inspector_never_dials_and_reuses_only_an_authorized_live_connection() {
+    let (hosts, connector, _, host) = setup();
+    assert!(matches!(
+        hosts.open_live(&host).await,
+        Err(FsError::Disconnected(_))
+    ));
+    assert_eq!(connector.logins.load(Ordering::SeqCst), 0);
+    assert_eq!(connector.opens.load(Ordering::SeqCst), 0);
+    let HostRef::Saved(id) = &host else {
+        panic!("saved host")
+    };
+    let lease = hosts
+        .connections
+        .acquire(&Logins::configured_login(id), Arc::new(NoPrompts))
+        .await
+        .unwrap();
+    let first = hosts.open_live(&host).await.unwrap();
+    let second = hosts.open_live(&host).await.unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(lease.is_open());
+    assert_eq!(connector.logins.load(Ordering::SeqCst), 1);
+    assert_eq!(connector.opens.load(Ordering::SeqCst), 1);
+}
+
 #[derive(Default)]
 struct Logins {
     locked: AtomicBool,

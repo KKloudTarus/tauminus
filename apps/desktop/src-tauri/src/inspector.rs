@@ -1,0 +1,601 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Read-only project Inspector and device-local tree state.
+
+use crate::{
+    fs,
+    ipc::{CommandError, ErrorCode, OutputChunk},
+    projects::ProjectsState,
+    settings::StateDb,
+};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use std::sync::Arc;
+use tauminus_app::{ProjectFiles, project_git::ProjectGit};
+use tauri::{State, ipc::Channel};
+
+pub(crate) struct GitState(pub Option<Arc<ProjectGit>>);
+
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChangeView {
+    path: String,
+    status: String,
+}
+
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InspectorGitView {
+    changes: Vec<ChangeView>,
+    branch: Option<String>,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inspector_git_status(
+    project_id: String,
+    projects: State<'_, ProjectsState>,
+    git: State<'_, GitState>,
+) -> Result<InspectorGitView, CommandError> {
+    let scope = fs::resolve_scope(&projects, &project_id)?;
+    let git = git
+        .0
+        .as_ref()
+        .ok_or_else(|| unavailable("Git is unavailable."))?;
+    git.status(&scope)
+        .await
+        .map(|rows| InspectorGitView {
+            changes: rows
+                .changes
+                .into_iter()
+                .map(|r| ChangeView {
+                    path: r.path,
+                    status: r.status,
+                })
+                .collect(),
+            branch: rows.branch,
+        })
+        .map_err(unavailable)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inspector_git_diff(
+    project_id: String,
+    path: String,
+    staged: bool,
+    on_data: Channel<OutputChunk>,
+    projects: State<'_, ProjectsState>,
+    git: State<'_, GitState>,
+) -> Result<u32, CommandError> {
+    let scope = fs::resolve_scope(&projects, &project_id)?;
+    let bytes = git
+        .0
+        .as_ref()
+        .ok_or_else(|| unavailable("Git is unavailable."))?
+        .diff(&scope, &path, staged)
+        .await
+        .map_err(unavailable)?;
+    fs::stream_bytes(&on_data, &bytes)?;
+    u32::try_from(bytes.len()).map_err(|_| unavailable("Diff exceeded its limit."))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Branches {
+    scope: String,
+    paths: Vec<String>,
+}
+
+fn scope_key(scope: &tauminus_app::ProjectScope) -> String {
+    format!("{:?}:{}", scope.host, scope.root.as_str())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inspector_branches_get(
+    project_id: String,
+    scope_path: String,
+    scope_context: String,
+    projects: State<'_, ProjectsState>,
+    db: State<'_, StateDb>,
+) -> Result<Vec<String>, CommandError> {
+    let scope = fs::resolve_scope(&projects, &project_id)?;
+    branches_get(&project_id, &scope_path, &scope_context, &scope, &db).await
+}
+
+async fn branches_get(
+    project_id: &str,
+    scope_path: &str,
+    scope_context: &str,
+    scope: &tauminus_app::ProjectScope,
+    db: &StateDb,
+) -> Result<Vec<String>, CommandError> {
+    if scope_context.len() > 64 * 1024 {
+        return Err(unavailable("Host context exceeded its limit."));
+    }
+    if scope.root.as_str() != scope_path {
+        return Err(unavailable("The project folder changed. Reopen its tree."));
+    }
+    let store = db.store.as_ref().map_err(unavailable)?;
+    let saved = store
+        .setting(tauminus_app::project_git::tree_state_key(
+            project_id,
+            scope,
+            scope_context,
+        ))
+        .await
+        .map_err(|_| unavailable("The saved tree could not be read."))?;
+    match saved {
+        None => Ok(Vec::new()),
+        Some(text) => {
+            let saved: Branches = serde_json::from_str(&text)
+                .map_err(|_| unavailable("The saved tree is invalid."))?;
+            Ok(
+                if saved.scope == format!("{}:{scope_context}", scope_key(scope)) {
+                    saved.paths
+                } else {
+                    Vec::new()
+                },
+            )
+        }
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inspector_branches_set(
+    project_id: String,
+    paths: Vec<String>,
+    scope_path: String,
+    scope_context: String,
+    projects: State<'_, ProjectsState>,
+    db: State<'_, StateDb>,
+) -> Result<(), CommandError> {
+    let scope = fs::resolve_scope(&projects, &project_id)?;
+    branches_set(&project_id, paths, &scope_path, &scope_context, &scope, &db).await
+}
+
+async fn branches_set(
+    project_id: &str,
+    paths: Vec<String>,
+    scope_path: &str,
+    scope_context: &str,
+    scope: &tauminus_app::ProjectScope,
+    db: &StateDb,
+) -> Result<(), CommandError> {
+    if scope_context.len() > 64 * 1024 {
+        return Err(unavailable("Host context exceeded its limit."));
+    }
+    if scope.root.as_str() != scope_path {
+        return Err(unavailable("The project folder changed. Reopen its tree."));
+    }
+    if paths.len() > 512
+        || paths
+            .iter()
+            .any(|p| p.len() > 4096 || p.starts_with('/') || p.split('/').any(|s| s == ".."))
+    {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "Too many or invalid open folders.",
+        ));
+    }
+    let text = serde_json::to_string(&Branches {
+        scope: format!("{}:{scope_context}", scope_key(scope)),
+        paths,
+    })
+    .map_err(unavailable)?;
+    if text.len() > tauminus_app::state::MAX_SETTING_BYTES {
+        return Err(unavailable("The saved tree exceeded its limit."));
+    }
+    db.store
+        .as_ref()
+        .map_err(unavailable)?
+        .put_setting(
+            tauminus_app::project_git::tree_state_key(project_id, scope, scope_context),
+            text,
+        )
+        .await
+        .map_err(|_| unavailable("The tree could not be saved."))
+}
+
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LinkTargetView {
+    path: String,
+    directory: bool,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inspector_link_target(
+    project_id: String,
+    path: String,
+    projects: State<'_, ProjectsState>,
+    files: State<'_, Arc<ProjectFiles>>,
+) -> Result<LinkTargetView, CommandError> {
+    let scope = fs::resolve_scope(&projects, &project_id)?;
+    let (path, directory) = files
+        .live_only()
+        .link_target(&scope, &path)
+        .await
+        .map_err(|e| unavailable(e.to_string()))?;
+    Ok(LinkTargetView { path, directory })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inspector_reveal(
+    project_id: String,
+    path: String,
+    projects: State<'_, ProjectsState>,
+    files: State<'_, Arc<ProjectFiles>>,
+) -> Result<(), CommandError> {
+    let scope = fs::resolve_scope(&projects, &project_id)?;
+    let path = files
+        .live_only()
+        .reveal_path(&scope, &path)
+        .await
+        .map_err(|e| unavailable(e.to_string()))?;
+    let result = reveal_command(&path)?.spawn();
+    let mut child = result.map_err(|_| unavailable("The file manager could not be opened."))?;
+    tauri::async_runtime::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(())
+}
+
+fn reveal_command(
+    path: &tauminus_domain::HostPath,
+) -> Result<tokio::process::Command, CommandError> {
+    // Fixed executable + arguments: frontend text is never an OS command or shell program.
+    #[cfg(windows)]
+    let mut command = tokio::process::Command::new(
+        std::path::PathBuf::from(
+            std::env::var_os("SystemRoot")
+                .ok_or_else(|| unavailable("The Windows system folder is unavailable."))?,
+        )
+        .join("explorer.exe"),
+    );
+    #[cfg(windows)]
+    command.arg(format!("/select,{}", path.as_str().replace('/', "\\")));
+    #[cfg(target_os = "macos")]
+    let mut command = tokio::process::Command::new("/usr/bin/open");
+    #[cfg(target_os = "macos")]
+    command.arg("-R").arg(path.as_str());
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = tokio::process::Command::new("xdg-open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    command.arg(
+        std::path::Path::new(path.as_str())
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(path.as_str())),
+    );
+    Ok(command)
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "conversion callback accepts owned errors and borrowed diagnostics"
+)]
+fn unavailable(reason: impl ToString) -> CommandError {
+    CommandError::new(ErrorCode::Unavailable, reason.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    use tauminus_domain::{HostPath, HostRef, OsFamily};
+    use tauminus_pty::{LocalHost, LocalProjectFs};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Repo(PathBuf);
+    impl Repo {
+        async fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tauminus-inspector-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let repo = Self(dir);
+            repo.git(&["init", "--quiet"]).await;
+            repo.git(&["config", "user.email", "test@example.invalid"])
+                .await;
+            repo.git(&["config", "user.name", "Inspector test"]).await;
+            repo
+        }
+        async fn git(&self, args: &[&str]) {
+            let output = tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.0)
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "git fixture failed");
+        }
+        fn scope(&self, sub: &str) -> tauminus_app::ProjectScope {
+            tauminus_app::ProjectScope {
+                host: HostRef::Local,
+                root: HostPath::parse(
+                    if cfg!(windows) {
+                        OsFamily::Windows
+                    } else {
+                        OsFamily::Posix
+                    },
+                    self.0.join(sub).to_str().unwrap(),
+                )
+                .unwrap(),
+            }
+        }
+        fn files() -> Arc<ProjectFiles> {
+            Arc::new(ProjectFiles::new(
+                Arc::new(crate::LocalOnlyHostFs(Arc::new(LocalProjectFs::new()))),
+                Arc::new(fs::CharsetFileCodec),
+            ))
+        }
+        fn reader() -> ProjectGit {
+            ProjectGit::new(Arc::new(LocalHost::new()), Self::files())
+        }
+    }
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn file_manager_argv_preserves_spaces_and_commas_without_shell_interpolation() {
+        let family = if cfg!(windows) {
+            OsFamily::Windows
+        } else {
+            OsFamily::Posix
+        };
+        let path = HostPath::parse(
+            family,
+            if cfg!(windows) {
+                "C:/work/a comma, name.txt"
+            } else {
+                "/work/a comma, name.txt"
+            },
+        )
+        .unwrap();
+        let command = reveal_command(&path).unwrap();
+        let command = command.as_std();
+        let args = command.get_args().collect::<Vec<_>>();
+        #[cfg(windows)]
+        {
+            assert!(
+                command
+                    .get_program()
+                    .to_string_lossy()
+                    .ends_with("explorer.exe")
+            );
+            assert_eq!(
+                args,
+                vec![std::ffi::OsStr::new(r"/select,C:\work\a comma, name.txt")]
+            );
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("-R"),
+                std::ffi::OsStr::new(path.as_str())
+            ]
+        );
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(args, vec![std::ffi::OsStr::new("/work")]);
+    }
+
+    #[tokio::test]
+    async fn plain_folder_is_unverified_git_but_files_still_list() {
+        let repo = Repo::new().await;
+        std::fs::remove_dir_all(repo.0.join(".git")).unwrap();
+        std::fs::write(repo.0.join("visible.txt"), "hello").unwrap();
+        let scope = repo.scope("");
+        assert!(Repo::reader().status(&scope).await.is_err());
+        assert!(
+            Repo::files()
+                .live_only()
+                .list(&scope, "")
+                .await
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| e.raw_name == "visible.txt")
+        );
+    }
+
+    #[tokio::test]
+    async fn expansion_survives_real_state_db_restart_and_late_old_scope_cannot_overwrite_new() {
+        let repo = Repo::new().await;
+        let config = repo.0.join("device");
+        let scope = repo.scope("");
+        {
+            let opened = tauminus_store::state::SqliteStateStore::open(&config).unwrap();
+            let db = StateDb {
+                store: Ok(Arc::new(opened.store)),
+                notice: None,
+            };
+            branches_set(
+                "p",
+                vec!["src".into(), "src/deep".into()],
+                scope.root.as_str(),
+                "A",
+                &scope,
+                &db,
+            )
+            .await
+            .unwrap();
+            branches_set(
+                "p",
+                vec!["other".into()],
+                scope.root.as_str(),
+                "B",
+                &scope,
+                &db,
+            )
+            .await
+            .unwrap();
+            branches_set(
+                "p",
+                vec!["late-old".into()],
+                scope.root.as_str(),
+                "A",
+                &scope,
+                &db,
+            )
+            .await
+            .unwrap();
+            assert!(
+                branches_set("p", vec!["bad".into()], "/old-root", "B", &scope, &db)
+                    .await
+                    .is_err()
+            );
+            db.store.as_ref().unwrap().make_durable().await.unwrap();
+        }
+        assert!(config.join("state.db").is_file());
+        let opened = tauminus_store::state::SqliteStateStore::open(&config).unwrap();
+        let db = StateDb {
+            store: Ok(Arc::new(opened.store)),
+            notice: None,
+        };
+        assert_eq!(
+            branches_get("p", scope.root.as_str(), "B", &scope, &db)
+                .await
+                .unwrap(),
+            vec!["other"]
+        );
+        assert_eq!(
+            branches_get("other-project", scope.root.as_str(), "B", &scope, &db)
+                .await
+                .unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn real_git_status_is_project_scoped_counts_untracked_files_and_never_runs_filters() {
+        let repo = Repo::new().await;
+        std::fs::create_dir_all(repo.0.join("sub/src")).unwrap();
+        std::fs::write(repo.0.join("sub/.gitattributes"), "*.txt filter=marker\n").unwrap();
+        std::fs::write(repo.0.join("sub/src/a.txt"), "before\n").unwrap();
+        repo.git(&["add", "."]).await;
+        repo.git(&["commit", "--quiet", "-m", "fixture"]).await;
+        repo.git(&[
+            "config",
+            "filter.marker.clean",
+            "echo side-effect > marker-ran; cat",
+        ])
+        .await;
+        std::fs::write(repo.0.join("sub/src/a.txt"), "after!\n").unwrap();
+        std::fs::write(repo.0.join("sub/src/b"), "new\n").unwrap();
+        std::fs::write(repo.0.join("sub/src/c"), "new\n").unwrap();
+        std::fs::write(repo.0.join("outside"), "outside\n").unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(repo.0.join("sub/src/a.txt"))
+            .unwrap();
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2)),
+        )
+        .unwrap();
+        let control = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo.0)
+            .args(["--no-optional-locks", "status", "--porcelain=v1"])
+            .output()
+            .await
+            .unwrap();
+        assert!(control.status.success());
+        assert!(repo.0.join("marker-ran").exists());
+        std::fs::remove_file(repo.0.join("marker-ran")).unwrap();
+        repo.git(&[
+            "config",
+            "filter.marker.process",
+            "echo side-effect > marker-ran",
+        ])
+        .await;
+        let index = std::fs::read(repo.0.join(".git/index")).unwrap();
+        let status = Repo::reader().status(&repo.scope("sub")).await.unwrap();
+        assert!(status.branch.is_some());
+        assert_eq!(status.changes.len(), 3);
+        assert!(status.changes.iter().all(|r| r.path.starts_with("src/")));
+        assert!(!repo.0.join("marker-ran").exists());
+        assert!(!repo.0.join("sub/marker-ran").exists());
+        assert_eq!(std::fs::read(repo.0.join(".git/index")).unwrap(), index);
+    }
+
+    #[tokio::test]
+    async fn real_git_diff_classifies_complete_snapshots_and_rejects_hostile_or_sibling_paths() {
+        let repo = Repo::new().await;
+        std::fs::create_dir(repo.0.join("sub")).unwrap();
+        std::fs::write(repo.0.join("sub/a.txt"), "same\nbefore\nend\n").unwrap();
+        std::fs::write(repo.0.join("outside"), "outside secret\n").unwrap();
+        std::fs::write(
+            repo.0.join("sub/renamed.txt"),
+            "-----BEGIN PRIVATE KEY-----\nsecret middle\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        repo.git(&["add", "."]).await;
+        repo.git(&["commit", "--quiet", "-m", "fixture"]).await;
+        std::fs::write(repo.0.join("sub/a.txt"), "same\nafter\nend\n").unwrap();
+        std::fs::write(
+            repo.0.join("sub/renamed.txt"),
+            "-----BEGIN PRIVATE KEY-----\nchanged middle\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let reader = Repo::reader();
+        let scope = repo.scope("sub");
+        let diff = String::from_utf8(reader.diff(&scope, "a.txt", false).await.unwrap()).unwrap();
+        assert!(diff.contains("-before\n+after\n"));
+        assert!(!diff.contains("-same"));
+        assert!(reader.diff(&scope, "renamed.txt", false).await.is_err());
+        assert!(reader.diff(&scope, "nested/id_rsa", false).await.is_err());
+        for path in [
+            "../outside",
+            "/outside",
+            "C:/outside",
+            "a.txt:secret",
+            ":(top)outside",
+        ] {
+            assert!(reader.diff(&scope, path, false).await.is_err());
+        }
+        let a = tauminus_app::project_git::tree_state_key("p", &scope, "endpoint A");
+        let b = tauminus_app::project_git::tree_state_key("p", &scope, "endpoint B");
+        assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn local_reveal_is_anchored_and_remote_reveal_is_rejected_before_access() {
+        let repo = Repo::new().await;
+        std::fs::write(repo.0.join("a comma, name.txt"), "text").unwrap();
+        let files = Repo::files();
+        let scope = repo.scope("");
+        let selected = files
+            .reveal_path(&scope, "a comma, name.txt")
+            .await
+            .unwrap();
+        assert!(selected.as_str().ends_with("a comma, name.txt"));
+        assert!(files.reveal_path(&scope, "../outside").await.is_err());
+        let remote = tauminus_app::ProjectScope {
+            host: HostRef::Saved(tauminus_domain::HostId::parse("remote").unwrap()),
+            root: scope.root,
+        };
+        assert!(
+            files
+                .reveal_path(&remote, "a comma, name.txt")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("This computer only")
+        );
+    }
+}

@@ -1,0 +1,270 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Folder traversal is deliberately sequential: verify each parent before its child.
+/* oxlint-disable no-await-in-loop */
+
+import type { InspectorClient, Change } from "@/ipc/inspector.ts";
+import type { ProjectView } from "@/ipc/projects.ts";
+import { SessionCommandError } from "@/ipc/sessions.ts";
+import { type Folder, sorted } from "./tree.ts";
+
+export interface TreeSnapshot {
+  readonly folders: ReadonlyMap<string, Folder>;
+  readonly open: ReadonlySet<string>;
+  readonly changes: readonly Change[];
+  readonly git: "unknown" | "loading" | "ready" | "unavailable";
+  readonly gitReason: string;
+  readonly notice: string;
+  readonly branch: string | null;
+}
+
+/** One project/root generation. No I/O in the constructor; the visible pane calls load. */
+export class ProjectTree {
+  readonly project: ProjectView;
+  readonly client: InspectorClient;
+  readonly #listeners = new Set<() => void>();
+  readonly #pending = new Map<string, Promise<boolean>>();
+  #branches: Promise<void> | undefined;
+  #writes: Promise<void> = Promise.resolve();
+  #revision = 0;
+  #intent = 0;
+  readonly #desired = new Map<string, boolean>();
+  #refresh: Promise<void> | undefined;
+  #disposed = false;
+  #state: TreeSnapshot = {
+    folders: new Map(),
+    open: new Set(),
+    changes: [],
+    git: "unknown",
+    gitReason: "Refresh to check Git for this folder.",
+    notice: "",
+    branch: null,
+  };
+  readonly context: string;
+  constructor(project: ProjectView, client: InspectorClient, context = "") {
+    this.project = project;
+    this.client = client;
+    this.context = context;
+  }
+  subscribe = (fn: () => void) => {
+    this.#listeners.add(fn);
+    return () => this.#listeners.delete(fn);
+  };
+  getSnapshot = (): TreeSnapshot => this.#state;
+  #set(next: Partial<TreeSnapshot>) {
+    this.#state = { ...this.#state, ...next };
+    for (const fn of this.#listeners) fn();
+  }
+  dispose(): void {
+    this.#disposed = true;
+    this.#revision++;
+    this.#intent++;
+  }
+  async load(): Promise<void> {
+    this.#branches ??= this.client
+      .branches(this.project.id, this.project.path, this.context)
+      .then((paths) => {
+        if (!this.#disposed) this.#set({ open: new Set(paths) });
+      })
+      .catch(() => this.#set({ notice: "The saved open folders could not be read." }));
+    await this.#branches;
+    await this.list("");
+    // Restore only explicitly persisted branches, one level at a time.
+    for (const path of [...this.#state.open].toSorted(
+      (a, b) => a.split("/").length - b.split("/").length,
+    )) {
+      const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+      if (
+        path &&
+        (!parent || this.#state.open.has(parent)) &&
+        this.#state.folders
+          .get(parent)
+          ?.entries.some(
+            (e) => e.kind === "dir" && e.rawName === path.slice(path.lastIndexOf("/") + 1),
+          )
+      )
+        await this.list(path);
+    }
+  }
+  list(path: string, force = false): Promise<boolean> {
+    if (this.#disposed) return Promise.resolve(false);
+    const pending = this.#pending.get(path);
+    if (pending) return force ? pending.then(() => this.list(path, true)) : pending;
+    if (!force && this.#state.folders.get(path)?.state === "ready") return Promise.resolve(true);
+    const prior = this.#state.folders.get(path);
+    const loadingFolders = new Map(this.#state.folders);
+    loadingFolders.set(path, { entries: prior?.entries ?? [], state: "loading" });
+    this.#set({ folders: loadingFolders });
+    const revision = this.#revision;
+    const task = this.client
+      .list(this.project.id, path)
+      .then((listing) => {
+        if (revision !== this.#revision) return false;
+        const folders = new Map(this.#state.folders);
+        folders.set(path, {
+          entries: sorted(listing.entries).slice(0, 5000),
+          state: "ready",
+          more: Math.max(0, listing.entries.length - 5000),
+        });
+        this.#set({ folders });
+        return true;
+      })
+      .catch((error: unknown) => {
+        if (revision !== this.#revision) return false;
+        const folders = new Map(this.#state.folders);
+        const offline = error instanceof SessionCommandError && error.code === "connect_failed";
+        folders.set(path, {
+          entries: offline ? (prior?.entries ?? []) : [],
+          state: "failed",
+          error: error instanceof Error ? error.message : "The folder could not be listed.",
+          offline,
+        });
+        const open = new Set(this.#state.open);
+        if (!offline) open.delete(path);
+        this.#set({
+          folders,
+          open,
+          git: "unavailable",
+          gitReason: offline
+            ? "Offline. Git badges show the last known status."
+            : "The folder cannot be read. Git badges show the last known status.",
+        });
+        return false;
+      })
+      .finally(() => this.#pending.delete(path));
+    this.#pending.set(path, task);
+    return task;
+  }
+  async toggle(path: string): Promise<void> {
+    const intent = this.#intent;
+    const want = !(this.#desired.get(path) ?? this.#state.open.has(path));
+    this.#desired.set(path, want);
+    if (!want && !this.#state.open.has(path)) return;
+    if (this.#state.open.has(path)) {
+      const open = new Set(this.#state.open);
+      open.delete(path);
+      this.#set({ open });
+      this.#save();
+      return;
+    }
+    const listed = await this.list(path);
+    if (!listed) this.#desired.delete(path);
+    if (listed && intent === this.#intent && this.#desired.get(path) && !this.#disposed) {
+      const open = new Set(this.#state.open);
+      open.add(path);
+      this.#set({ open });
+      this.#save();
+    }
+  }
+  collapse(): void {
+    this.#intent++;
+    this.#desired.clear();
+    this.#set({ open: new Set() });
+    this.#save();
+  }
+  #save(): void {
+    const paths = [...this.#state.open];
+    this.#writes = this.#writes
+      .catch(() => {})
+      .then(() =>
+        this.#disposed
+          ? undefined
+          : this.client.saveBranches(this.project.id, paths, this.project.path, this.context),
+      )
+      .catch(() => this.#set({ notice: "The open folders could not be saved." }));
+  }
+  refresh(): Promise<void> {
+    this.#refresh ??= this.#doRefresh().finally(() => {
+      this.#refresh = undefined;
+    });
+    return this.#refresh;
+  }
+  async #doRefresh(): Promise<void> {
+    this.#intent++;
+    this.#desired.clear();
+    const open = [...this.#state.open].toSorted(
+      (a, b) => a.split("/").length - b.split("/").length,
+    );
+    const ok = await this.list("", true);
+    if (!ok) return;
+    const reachable = new Set([""]);
+    for (const path of open) {
+      const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+      if (
+        reachable.has(parent) &&
+        this.#state.folders
+          .get(parent)
+          ?.entries.some(
+            (e) => e.kind === "dir" && e.rawName === path.slice(path.lastIndexOf("/") + 1),
+          )
+      ) {
+        if (await this.list(path, true)) reachable.add(path);
+      } else {
+        const folders = new Map(this.#state.folders);
+        folders.delete(path);
+        const next = new Set(this.#state.open);
+        next.delete(path);
+        this.#set({ folders, open: next });
+      }
+    }
+    await this.git();
+  }
+  async git(): Promise<void> {
+    if (this.#state.git === "loading" || this.#disposed) return;
+    this.#set({ git: "loading" });
+    try {
+      const result = await this.client.status(this.project.id);
+      if (!this.#disposed)
+        this.#set({ changes: result.changes, branch: result.branch, git: "ready", gitReason: "" });
+    } catch (error) {
+      if (!this.#disposed)
+        this.#set({
+          git: "unavailable",
+          gitReason: error instanceof Error ? error.message : "Git is unavailable for this folder.",
+        });
+    }
+  }
+  async reveal(path: string): Promise<boolean> {
+    if (
+      !path ||
+      path.startsWith("/") ||
+      path.includes("\\") ||
+      path.split("/").some((p) => !p || p === ".." || p === ".")
+    )
+      throw new Error("Enter a project-relative path.");
+    let parent = "";
+    for (const part of path.split("/").slice(0, -1)) {
+      await this.list(parent);
+      parent = parent ? `${parent}/${part}` : part;
+      if (!(await this.list(parent))) return false;
+      const open = new Set(this.#state.open);
+      open.add(parent);
+      this.#set({ open });
+    }
+    this.#save();
+    return true;
+  }
+}
+
+export class InspectorStore {
+  readonly #trees = new Map<string, ProjectTree>();
+  readonly client: InspectorClient;
+  constructor(client: InspectorClient) {
+    this.client = client;
+  }
+  tree(project: ProjectView, context = ""): ProjectTree {
+    const key = JSON.stringify([project.id, project.host, project.path, context]);
+    for (const [prior, tree] of this.#trees)
+      if (tree.project.id === project.id && prior !== key) {
+        tree.dispose();
+        this.#trees.delete(prior);
+      }
+    let tree = this.#trees.get(key);
+    if (!tree) {
+      tree = new ProjectTree(project, this.client, context);
+      this.#trees.set(key, tree);
+    }
+    return tree;
+  }
+}

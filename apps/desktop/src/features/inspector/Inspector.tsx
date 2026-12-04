@@ -1,0 +1,742 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import {
+  useEffect,
+  useMemo,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type KeyboardEvent,
+} from "react";
+import { useFrame } from "@/app/Frame.tsx";
+import { Button } from "@/design/Button.tsx";
+import { Menu, type MenuEntry } from "@/design/Menu.tsx";
+import { ChevronRight, File, Folder, FolderOpen, Locked } from "@/design/icons.tsx";
+import { ProjectDialog } from "@/features/hosts/ProjectDialog.tsx";
+import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
+import type { PromptKind, AnswerSpec } from "@/ipc/index.ts";
+import type { AppShell } from "@/app/shell.ts";
+import type { ProjectView } from "@/ipc/projects.ts";
+import type { InspectorStore, ProjectTree } from "./inspector-store.ts";
+import { flatten, parentOf, type Row } from "./tree.ts";
+import "./inspector.css";
+
+export function Inspector({
+  store,
+  project,
+  shell,
+  visible,
+}: {
+  store: InspectorStore;
+  project: ProjectView | undefined;
+  shell: AppShell;
+  visible: boolean;
+}) {
+  const frame = useFrame();
+  const active = visible && (frame.inspectorVisible ?? true);
+  const [adding, setAdding] = useState(false);
+  const hostSnapshot = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
+  const vaultSnapshot = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
+  const host = project?.host
+    ? hostSnapshot.view.hosts.find((h) => h.id === project.host)
+    : undefined;
+  const context = JSON.stringify(
+    host
+      ? {
+          target: host.target,
+          identity: host.settings.identity,
+          groups: hostSnapshot.view.groups.map((g) => ({
+            id: g.id,
+            parent: g.parent,
+            user: g.settings.user,
+            identity: g.settings.identity,
+          })),
+          identities: vaultSnapshot.identities.map((i) => ({ id: i.id, user: i.user })),
+        }
+      : null,
+  );
+  const tree = project ? store.tree(project, context) : undefined;
+  return (
+    <section className="inspector" aria-label="Project Inspector">
+      {!project?.path || !tree ? (
+        <div className="inspector-note">
+          <p>Select a project folder to inspect its files.</p>
+          <Button size="sm" onClick={() => setAdding(true)}>
+            Open folder
+          </Button>
+        </div>
+      ) : (
+        <TreePane
+          key={JSON.stringify([project.id, project.host, project.path, context])}
+          tree={tree}
+          shell={shell}
+          visible={active}
+        />
+      )}
+      {adding && (
+        <ProjectDialog
+          shell={shell}
+          mode={{ kind: "add", host: null }}
+          onClose={() => setAdding(false)}
+        />
+      )}
+    </section>
+  );
+}
+
+function TreePane({
+  tree,
+  shell,
+  visible,
+}: {
+  tree: ProjectTree;
+  shell: AppShell;
+  visible: boolean;
+}) {
+  const [tab, setTab] = useState<"files" | "changes" | "ports">("files");
+  const state = useSyncExternalStore(tree.subscribe, tree.getSnapshot);
+  const panelId = useId();
+  const [query, setQuery] = useState("");
+  const [hidden, setHidden] = useState(false);
+  const [selected, setSelected] = useState("");
+  const [scroll, setScroll] = useState(0);
+  const [menu, setMenu] = useState<
+    { row: Row; x: number; y: number; opener: HTMLElement } | undefined
+  >();
+  const [preview, setPreview] = useState<{ path: string; diff: boolean } | undefined>();
+  const [path, setPath] = useState("");
+  const [prompt, setPrompt] = useState<
+    { prompt: PromptKind; answer: (a: AnswerSpec) => void } | undefined
+  >();
+  const [connecting, setConnecting] = useState(false);
+  const promptRef = useRef<typeof prompt>(undefined);
+  useEffect(() => {
+    promptRef.current = prompt;
+  }, [prompt]);
+  useEffect(
+    () => () => {
+      promptRef.current?.answer({ kind: "cancel" });
+    },
+    [],
+  );
+  const list = useRef<HTMLDivElement>(null);
+  const [height, setHeight] = useState(600);
+  useEffect(() => {
+    if (tab !== "files") return undefined;
+    const element = list.current;
+    if (!element) return undefined;
+    const observer = new ResizeObserver(() => setHeight(element.clientHeight));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [tab]);
+  const rows = useMemo(
+    () => flatten(state.folders, state.open, hidden, query, state.changes),
+    [state.folders, state.open, hidden, query, state.changes],
+  );
+  const root = state.folders.get("");
+  const host = tree.project.host
+    ? (shell.hosts.getSnapshot().view.hosts.find((h) => h.id === tree.project.host)?.label ??
+      "Saved host")
+    : "This computer";
+  useEffect(() => {
+    if (visible && tab === "files") void tree.load();
+  }, [tree, visible, tab]);
+  useEffect(() => {
+    if (visible && tab === "ports") void shell.forwards?.refresh();
+  }, [visible, tab, shell]);
+  // Filtering/collapse may remove the focused row. Keep roving focus on a visible ancestor.
+  const focusPath = rows.some((r) => r.path === selected)
+    ? selected
+    : (rows.find((r) => selected.startsWith(`${r.path}/`))?.path ?? rows[0]?.path);
+  const focus = (index: number) => {
+    const row = rows[Math.max(0, Math.min(rows.length - 1, index))];
+    if (!row) return;
+    setSelected(row.path);
+    if (list.current) {
+      const top = index * 28;
+      if (top < list.current.scrollTop) list.current.scrollTop = top;
+      else if (top + 28 > list.current.scrollTop + list.current.clientHeight)
+        list.current.scrollTop = top + 28 - list.current.clientHeight;
+      setScroll(list.current.scrollTop);
+    }
+    const existing = list.current?.querySelector<HTMLElement>(
+      `[data-file-path="${CSS.escape(row.path)}"]`,
+    );
+    if (existing) existing.focus();
+    else
+      requestAnimationFrame(() =>
+        list.current
+          ?.querySelector<HTMLElement>(`[data-file-path="${CSS.escape(row.path)}"]`)
+          ?.focus(),
+      );
+  };
+  const open = (row: Row) => {
+    setSelected(row.path);
+    if (row.entry.kind === "noAccess") {
+      shell.toast("Permission denied. Refresh or Retry the containing folder.");
+      return;
+    }
+    if (row.entry.kind === "link") {
+      void tree.client
+        .linkTarget(tree.project.id, row.path)
+        .then(async (target) => {
+          if (target.directory) {
+            if (!target.path) {
+              setQuery("");
+              tree.collapse();
+              shell.toast("Link opens the project root.");
+              return;
+            }
+            await revealTree(target.path);
+            if (!tree.getSnapshot().open.has(target.path)) await tree.toggle(target.path);
+          } else setPreview({ path: row.path, diff: false });
+        })
+        .catch((error: unknown) =>
+          shell.toast(
+            error instanceof Error ? error.message : "The link target could not be opened.",
+          ),
+        );
+    } else if (row.entry.kind === "dir") void tree.toggle(row.path);
+    else setPreview({ path: row.path, diff: false });
+  };
+  const key = (event: KeyboardEvent<HTMLElement>, index: number) => {
+    const row = rows[index];
+    if (!row) return;
+    const keys = ["ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft", "Home", "End", "Enter"];
+    if (keys.includes(event.key)) event.preventDefault();
+    if (event.key === "ArrowDown") focus(index + 1);
+    else if (event.key === "ArrowUp") focus(index - 1);
+    else if (event.key === "Home") focus(0);
+    else if (event.key === "End") focus(rows.length - 1);
+    else if (event.key === "ArrowRight" && row.entry.kind === "dir") {
+      if (row.open) {
+        if ((rows[index + 1]?.depth ?? 0) > row.depth) focus(index + 1);
+      } else void tree.toggle(row.path);
+    } else if (event.key === "ArrowLeft") {
+      if (row.open) void tree.toggle(row.path);
+      else {
+        const parent = rows.findIndex((r) => r.path === parentOf(row.path));
+        if (parent >= 0) focus(parent);
+      }
+    } else if (event.key === "Enter") open(row);
+    else if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) {
+      event.preventDefault();
+      const rect = event.currentTarget.getBoundingClientRect();
+      setMenu({ row, x: rect.left, y: rect.bottom, opener: event.currentTarget });
+    }
+  };
+  const notify = (error: unknown) =>
+    shell.toast(error instanceof Error ? error.message : "The action could not finish.");
+  const reconnect = async (failedPath: string) => {
+    if (!tree.project.host) return;
+    setConnecting(true);
+    try {
+      await shell.projects.connect(
+        tree.project.host,
+        (question) =>
+          new Promise<AnswerSpec>((answer) =>
+            setPrompt({
+              prompt: question,
+              answer: (a) => {
+                setPrompt(undefined);
+                answer(a);
+              },
+            }),
+          ),
+      );
+      await tree.list(failedPath, true);
+    } catch (error) {
+      notify(error);
+    } finally {
+      setConnecting(false);
+    }
+  };
+  const revealTree = async (value: string) => {
+    try {
+      if (await tree.reveal(value)) {
+        setTab("files");
+        setQuery("");
+        setHidden(true);
+        setSelected(value);
+        requestAnimationFrame(() => {
+          const revealedRows = flatten(
+            tree.getSnapshot().folders,
+            tree.getSnapshot().open,
+            true,
+            "",
+            tree.getSnapshot().changes,
+          );
+          const i = revealedRows.findIndex((r) => r.path === value);
+          if (list.current && i >= 0) {
+            list.current.scrollTop = i * 28;
+            setScroll(i * 28);
+            requestAnimationFrame(() =>
+              list.current
+                ?.querySelector<HTMLElement>(`[data-file-path="${CSS.escape(value)}"]`)
+                ?.focus(),
+            );
+          }
+        });
+      }
+    } catch (error) {
+      notify(error);
+    }
+  };
+  const actions = (row: Row): MenuEntry[] => [
+    // oxlint-disable-next-line react-hooks-js/refs -- Menu invokes this event callback only after a user action; refs are never read while building entries.
+    { label: "Open", run: () => open(row) },
+    {
+      label: "Open diff",
+      ...(state.git === "ready" &&
+      state.changes.some((c) => c.path === row.path && c.status !== "??") &&
+      row.entry.kind !== "dir"
+        ? { run: () => setPreview({ path: row.path, diff: true }) }
+        : { reason: state.git === "ready" ? "No tracked change for this file." : state.gitReason }),
+    },
+    "sep",
+    { label: "Copy relative path", run: () => shell.copyText(row.path) },
+    {
+      label: "Copy absolute path",
+      run: () =>
+        shell.copyText(
+          tree.project.path.includes("\\")
+            ? `${tree.project.path.replace(/[\\/]$/u, "")}\\${row.path.replaceAll("/", "\\")}`
+            : `${tree.project.path.replace(/[\\/]$/u, "")}/${row.path}`,
+        ),
+    },
+    {
+      label: "Reveal in file manager",
+      ...(tree.project.host
+        ? { reason: "Reveal works on This computer only" }
+        : {
+            run: () => {
+              void tree.client.reveal(tree.project.id, row.path).catch(notify);
+            },
+          }),
+    },
+  ];
+  const virtual = rows.length > 500;
+  const start = virtual ? Math.max(0, Math.floor(scroll / 28) - 10) : 0;
+  const end = virtual ? Math.min(rows.length, start + Math.ceil(height / 28) + 20) : rows.length;
+  const errors = [...state.folders].filter(
+    ([p, f]) => f.state === "failed" && (p === "" || rows.some((r) => r.path === p)),
+  );
+  return (
+    <>
+      <div
+        className="inspector-tabs"
+        role="tablist"
+        tabIndex={-1}
+        aria-label="Inspector"
+        onKeyDown={(e) => {
+          if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+            e.preventDefault();
+            const buttons = Array.from(
+              e.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"),
+            );
+            const i = e.target instanceof HTMLButtonElement ? buttons.indexOf(e.target) : -1;
+            buttons[
+              (i + (e.key === "ArrowRight" ? 1 : buttons.length - 1)) % buttons.length
+            ]?.click();
+            buttons[
+              (i + (e.key === "ArrowRight" ? 1 : buttons.length - 1)) % buttons.length
+            ]?.focus();
+          }
+        }}
+      >
+        {(["files", "changes", "ports"] as const).map((t) => (
+          <button
+            key={t}
+            role="tab"
+            tabIndex={tab === t ? 0 : -1}
+            aria-selected={tab === t}
+            aria-controls={panelId}
+            aria-describedby={
+              t === "changes" && state.git !== "ready" ? `${panelId}-git-reason` : undefined
+            }
+            disabled={t === "changes" && state.git !== "ready"}
+            title={t === "changes" && state.git !== "ready" ? state.gitReason : undefined}
+            onClick={() => setTab(t)}
+          >
+            {t.charAt(0).toUpperCase() + t.slice(1)}
+          </button>
+        ))}
+      </div>
+      <div
+        role="tabpanel"
+        id={panelId}
+        aria-label={tab.charAt(0).toUpperCase() + tab.slice(1)}
+        className="inspector-panel"
+      >
+        <header className="inspector-head">
+          <nav aria-label="Current folder" title={`${host}: ${tree.project.path}`}>
+            {host}
+            <span>{tree.project.path}</span>
+          </nav>
+          <output>
+            {root?.state === "loading"
+              ? "Listing…"
+              : root?.offline
+                ? "Offline; showing the last listing."
+                : root?.state === "ready"
+                  ? `Listed ${rows.length} visible files`
+                  : "Not listed"}
+          </output>
+          <p id={`${panelId}-git-reason`}>
+            {state.git === "ready"
+              ? `${state.branch ?? "Detached HEAD"}, ${state.changes.length} changes`
+              : state.gitReason}
+          </p>
+        </header>
+        {tab === "ports" ? (
+          <Ports shell={shell} host={tree.project.host} />
+        ) : tab === "changes" ? (
+          <div className="inspector-note">
+            <Button size="sm" busy={state.git === "loading"} onClick={() => void tree.git()}>
+              Refresh Git status
+            </Button>
+            {state.git !== "ready" ? (
+              <p>{state.gitReason}</p>
+            ) : state.changes.length === 0 ? (
+              <p>No changes.</p>
+            ) : (
+              <ul>
+                {state.changes.map((c) => (
+                  <li key={c.path}>
+                    <button onClick={() => setPreview({ path: c.path, diff: c.status !== "??" })}>
+                      {c.status} {display(c.path)}
+                    </button>
+                    <button onClick={() => void revealTree(c.path)}>Reveal in tree</button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="inspector-tools">
+              <Button size="sm" onClick={() => void tree.refresh()}>
+                Refresh
+              </Button>
+              <Button size="sm" onClick={() => tree.collapse()}>
+                Collapse all
+              </Button>
+              <Button size="sm" aria-pressed={hidden} onClick={() => setHidden(!hidden)}>
+                {hidden ? "Hide hidden" : "Show hidden"}
+              </Button>
+            </div>
+            <input
+              className="inspector-filter"
+              aria-label="Filter listed files"
+              placeholder="Filter listed files"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && query) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setQuery("");
+                }
+              }}
+            />
+            <form
+              className="inspector-path"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setPreview({ path, diff: false });
+              }}
+            >
+              <input
+                aria-label="Open relative path"
+                placeholder="Open relative path"
+                value={path}
+                onChange={(e) => setPath(e.target.value)}
+              />
+              <Button size="sm" type="submit" disabled={!path}>
+                Open
+              </Button>
+            </form>
+            {state.notice && <output className="inspector-note">{state.notice}</output>}
+            {errors.map(([failedPath, folder]) => (
+              <div key={failedPath} className="inspector-error">
+                <strong>{failedPath ? display(failedPath) : host}</strong>
+                <p>{folder.error}</p>
+                {folder.offline && tree.project.host ? (
+                  <Button size="sm" busy={connecting} onClick={() => void reconnect(failedPath)}>
+                    Reconnect
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    onClick={() =>
+                      void (failedPath ? tree.toggle(failedPath) : tree.list("", true))
+                    }
+                  >
+                    Retry
+                  </Button>
+                )}
+              </div>
+            ))}
+            <div
+              ref={list}
+              className="inspector-tree"
+              role="tree"
+              aria-label={`Files in ${tree.project.name}`}
+              onScroll={(e) => setScroll(e.currentTarget.scrollTop)}
+            >
+              {!rows.length && root?.state === "ready" && (
+                <p className="inspector-note">
+                  {query ? "No listed file matches." : "Empty folder."}
+                </p>
+              )}
+              <div style={{ height: virtual ? rows.length * 28 : undefined, position: "relative" }}>
+                {rows.slice(start, end).map((row, offset) => (
+                  <div
+                    key={row.path}
+                    role="treeitem"
+                    aria-level={row.depth + 1}
+                    aria-expanded={row.entry.kind === "dir" ? row.open : undefined}
+                    aria-selected={focusPath === row.path}
+                    tabIndex={focusPath === row.path ? 0 : -1}
+                    data-file-path={row.path}
+                    className="inspector-row"
+                    style={{
+                      paddingLeft: 8 + row.depth * 14,
+                      ...(virtual
+                        ? { position: "absolute", top: (start + offset) * 28, width: "100%" }
+                        : {}),
+                    }}
+                    onClick={() => open(row)}
+                    onFocus={() => setSelected(row.path)}
+                    onKeyDown={(e) => key(e, start + offset)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setSelected(row.path);
+                      setMenu({ row, x: e.clientX, y: e.clientY, opener: e.currentTarget });
+                    }}
+                  >
+                    {Array.from({ length: row.depth }, (_, i) => (
+                      <span key={i} className="inspector-guide" style={{ left: 14 + i * 14 }} />
+                    ))}
+                    <span className="inspector-chevron">
+                      {row.entry.kind === "dir" && (
+                        <ChevronRight
+                          style={{ transform: row.open ? "rotate(90deg)" : undefined }}
+                        />
+                      )}
+                    </span>
+                    {row.entry.kind === "noAccess" ||
+                    (state.folders.get(row.path)?.state === "failed" &&
+                      !state.folders.get(row.path)?.offline) ? (
+                      <Locked aria-label="Permission denied" />
+                    ) : row.entry.kind === "dir" ? (
+                      row.open ? (
+                        <FolderOpen />
+                      ) : (
+                        <Folder />
+                      )
+                    ) : (
+                      <File />
+                    )}
+                    <span className="inspector-name" title={row.entry.name}>
+                      {row.entry.name}
+                      {row.entry.kind === "link" ? " ↗" : ""}
+                    </span>
+                    {row.mark ? (
+                      <span
+                        aria-label={`${state.git === "ready" ? "Git" : "Last known Git"} ${row.mark}`}
+                      >
+                        {row.mark}
+                      </span>
+                    ) : row.entry.kind === "dir" && !row.open && row.count > 0 ? (
+                      <span aria-label={`${row.count} changed files inside`}>{row.count}</span>
+                    ) : null}
+                    {state.folders.get(row.path)?.state === "loading" && <span>Loading…</span>}
+                    <button
+                      tabIndex={-1}
+                      aria-label={`Actions for ${row.entry.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const r = e.currentTarget.getBoundingClientRect();
+                        setMenu({ row, x: r.left, y: r.bottom, opener: e.currentTarget });
+                      }}
+                    >
+                      …
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+            {[...state.open]
+              .filter(
+                (p) =>
+                  state.folders.get(p)?.state === "ready" &&
+                  state.folders.get(p)?.entries.length === 0,
+              )
+              .map((p) => (
+                <p className="inspector-note" key={p}>
+                  {display(p)}: Empty folder.
+                </p>
+              ))}
+            {[...state.folders].some(([, f]) => (f.more ?? 0) > 0) && (
+              <p className="inspector-note">
+                Only the first 5,000 entries per folder are listed. Filter searches listed files.
+              </p>
+            )}
+          </>
+        )}
+      </div>
+      {menu && (
+        <Menu
+          label={`Actions for ${menu.row.entry.name}`}
+          x={menu.x}
+          y={menu.y}
+          items={actions(menu.row)}
+          opener={menu.opener}
+          onClose={(refocus) => {
+            if (refocus) menu.opener.focus();
+            setMenu(undefined);
+          }}
+        />
+      )}
+      {preview && (
+        <Preview
+          tree={tree}
+          path={preview.path}
+          diff={preview.diff}
+          onClose={() => setPreview(undefined)}
+          onReveal={() => {
+            setPreview(undefined);
+            void revealTree(preview.path);
+          }}
+        />
+      )}
+      {prompt && <PromptDialog prompt={prompt.prompt} onAnswer={prompt.answer} />}
+    </>
+  );
+}
+
+/** Bytes are written to a read-only DOM document; React holds only path and metadata. */
+function Preview({
+  tree,
+  path,
+  diff,
+  onClose,
+  onReveal,
+}: {
+  tree: ProjectTree;
+  path: string;
+  diff: boolean;
+  onClose: () => void;
+  onReveal: () => void;
+}) {
+  const doc = useRef<HTMLTextAreaElement>(null);
+  const [status, setStatus] = useState("Loading…");
+  useEffect(() => {
+    let active = true;
+    const document = doc.current;
+    const load = async () => {
+      try {
+        let bytes: Uint8Array;
+        if (diff) {
+          const change = tree.getSnapshot().changes.find((c) => c.path === path);
+          bytes = await tree.client.diff(tree.project.id, path, change?.status[1] === " ");
+        } else {
+          const file = await tree.client.read(tree.project.id, path);
+          if (file.kind === "metadataOnly") {
+            if (active) setStatus(`Metadata only: ${file.reason}.`);
+            return;
+          }
+          if (file.kind === "readOnlyRange") {
+            const range = await tree.client.readRange(tree.project.id, path, 0, 1024 * 1024);
+            if (active && document) {
+              document.value = new TextDecoder().decode(range.bytes);
+              setStatus(`Read-only first ${range.length ?? 0} bytes of ${file.entry.size ?? 0}.`);
+            }
+            return;
+          }
+          bytes = file.bytes;
+        }
+        if (active && document) {
+          document.value = new TextDecoder().decode(bytes);
+          setStatus(diff ? "Read-only snapshot comparison (changed span)" : "Read-only preview");
+        }
+      } catch (error) {
+        if (active)
+          setStatus(error instanceof Error ? error.message : "The file could not be read.");
+      }
+    };
+    void load();
+    return () => {
+      active = false;
+      if (document) document.value = "";
+    };
+  }, [tree, path, diff]);
+  return (
+    <section
+      className="inspector-preview"
+      aria-label={`${diff ? "Diff" : "Preview"} ${display(path)}`}
+    >
+      <header>
+        <strong>{display(path)}</strong>
+        <Button size="sm" onClick={onReveal}>
+          Reveal in tree
+        </Button>
+        <Button size="sm" onClick={onClose}>
+          Close preview
+        </Button>
+      </header>
+      <output>{status}</output>
+      <textarea ref={doc} readOnly spellCheck={false} aria-label="Read-only file contents" />
+    </section>
+  );
+}
+
+function Ports({ shell, host }: { shell: AppShell; host: string | null }) {
+  const store = shell.forwards;
+  if (!store) return <p className="inspector-note">Port forwarding is unavailable.</p>;
+  return <PortRows shell={shell} host={host} store={store} />;
+}
+function PortRows({
+  shell,
+  host,
+  store,
+}: {
+  shell: AppShell;
+  host: string | null;
+  store: NonNullable<AppShell["forwards"]>;
+}) {
+  const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const rows = [...state.running.values()].filter((r) => r.host === host);
+  return (
+    <div className="inspector-note">
+      <p>Managed port forwards for this host. No port scan runs here.</p>
+      {host === null ? (
+        <p>Port forwarding needs a saved SSH host.</p>
+      ) : (
+        <>
+          <Button size="sm" onClick={() => shell.legacy.open("forwards")}>
+            Manage forwards
+          </Button>
+          {rows.length ? (
+            <ul>
+              {rows.map((r) => (
+                <li key={r.rule}>
+                  {r.port ?? "No listener"} {r.starting ? "Starting" : (r.ended ?? "Listening")}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>No active forwards.</p>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function display(text: string): string {
+  return text.replace(/[\p{Cc}\p{Cf}]/gu, "");
+}

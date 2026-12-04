@@ -67,7 +67,11 @@ impl SshHostFs {
         }
     }
 
-    async fn open_saved(&self, id: &HostId) -> Result<Arc<dyn ProjectFs>, FsError> {
+    async fn open_saved(
+        &self,
+        id: &HostId,
+        live_only: bool,
+    ) -> Result<Arc<dyn ProjectFs>, FsError> {
         let admitted = self.connections.host_epoch(id);
         let key = self
             .logins
@@ -81,6 +85,9 @@ impl SshHostFs {
         {
             live
         } else {
+            if live_only {
+                return Err(connect_first());
+            }
             let login = self.logins.login(id).await.map_err(|error| {
                 if error.contains(&tauminus_app::vault::VaultError::Locked.to_string()) {
                     connect_first()
@@ -152,11 +159,22 @@ fn connect_first() -> FsError {
 }
 
 impl HostFs for SshHostFs {
+    fn open_live<'a>(
+        &'a self,
+        host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Arc<dyn ProjectFs>, FsError>> {
+        Box::pin(async move {
+            match host {
+                HostRef::Local => Ok(Arc::clone(&self.local)),
+                HostRef::Saved(id) => self.open_saved(id, true).await,
+            }
+        })
+    }
     fn open<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<Arc<dyn ProjectFs>, FsError>> {
         Box::pin(async move {
             match host {
                 HostRef::Local => Ok(Arc::clone(&self.local)),
-                HostRef::Saved(id) => self.open_saved(id).await,
+                HostRef::Saved(id) => self.open_saved(id, false).await,
             }
         })
     }

@@ -567,6 +567,53 @@ fn scope() -> ProjectScope {
 }
 
 #[tokio::test]
+async fn explicit_directory_links_reveal_canonical_targets_and_reject_escapes() {
+    let (fs, state) = FakeFs::new();
+    {
+        let mut s = state.lock().unwrap();
+        for path in ["/srv/project", "/srv/project/real", "/outside"] {
+            s.entries
+                .insert(path.into(), (EntryKind::Dir, Vec::new(), None));
+        }
+        s.symlinks
+            .insert("/srv/project/alias".into(), "/srv/project/real".into());
+        s.symlinks
+            .insert("/srv/project/real/back".into(), "/srv/project".into());
+        s.symlinks
+            .insert("/srv/project/escape".into(), "/outside".into());
+    }
+    let files = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+    assert_eq!(
+        files
+            .live_only()
+            .link_target(&scope(), "alias")
+            .await
+            .unwrap(),
+        ("real".into(), true)
+    );
+    assert_eq!(
+        files
+            .live_only()
+            .link_target(&scope(), "real/back")
+            .await
+            .unwrap(),
+        (String::new(), true)
+    );
+    assert!(matches!(
+        files.live_only().link_target(&scope(), "escape").await,
+        Err(ProjectFilesError::EscapesRoot)
+    ));
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .ops
+            .iter()
+            .any(|op| op.starts_with("write") || op.starts_with("mkdir"))
+    );
+}
+
+#[tokio::test]
 async fn age_identity_with_windows_1252_comment_header_is_blocked_by_both_reads() {
     let (fs, state) = FakeFs::new();
     {

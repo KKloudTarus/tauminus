@@ -216,6 +216,17 @@ impl std::fmt::Debug for ProjectFiles {
     }
 }
 
+/// A separate capability for passive readers; writes are not exposed by its IPC consumer.
+struct LiveFiles(Arc<dyn HostFs>);
+impl HostFs for LiveFiles {
+    fn open<'a>(
+        &'a self,
+        host: &'a HostRef,
+    ) -> crate::ports::BoxFuture<'a, Result<Arc<dyn ProjectFs>, FsError>> {
+        self.0.open_live(host)
+    }
+}
+
 impl ProjectFiles {
     #[must_use]
     pub fn new(hosts: Arc<dyn HostFs>, codec: Arc<dyn FileCodec>) -> Self {
@@ -224,6 +235,66 @@ impl ProjectFiles {
             codec,
             nonce: AtomicU64::new(0),
         }
+    }
+
+    /// Passive Inspector reads cannot authenticate or create a saved-host connection.
+    #[must_use]
+    pub fn live_only(&self) -> Self {
+        Self::new(
+            Arc::new(LiveFiles(Arc::clone(&self.hosts))),
+            Arc::clone(&self.codec),
+        )
+    }
+
+    /// A local Reveal selects the entry itself (including a symlink), after
+    /// verifying its parent through the anchored project capability. Never follows
+    /// the final component and never returns a remote path for the OS opener.
+    pub async fn reveal_path(
+        &self,
+        scope: &ProjectScope,
+        path: &str,
+    ) -> Result<HostPath, ProjectFilesError> {
+        if scope.host != HostRef::Local {
+            return Err(FsError::Unsupported("Reveal works on This computer only".into()).into());
+        }
+        let fs = self.open_root(scope).await?;
+        let (root, lexical) = prepare_root_and_lexical(fs.as_ref(), &scope.root, path).await?;
+        if lexical == root {
+            fs.lstat(root.as_str()).await?;
+            return Ok(root);
+        }
+        let (parent, name) = split_parent_and_name(&lexical)?;
+        let parent = parse_host_path(fs.family(), &fs.canonicalize(&parent).await?)?;
+        if !parent.within(&root) {
+            return Err(ProjectFilesError::EscapesRoot);
+        }
+        let path = parse_host_path(fs.family(), &join_child(&parent, name))?;
+        fs.lstat(path.as_str()).await?;
+        Ok(path)
+    }
+
+    /// Explicit link activation resolves only a target inside the anchored project.
+    /// Returning its canonical relative path lets the tree reveal the real directory
+    /// rather than recursively expanding aliases (and therefore symlink loops).
+    pub async fn link_target(
+        &self,
+        scope: &ProjectScope,
+        path: &str,
+    ) -> Result<(String, bool), ProjectFilesError> {
+        let fs = self.open_root(scope).await?;
+        let (root, lexical) = prepare_root_and_lexical(fs.as_ref(), &scope.root, path).await?;
+        let resolved = parse_host_path(fs.family(), &fs.canonicalize(lexical.as_str()).await?)?;
+        if !resolved.within(&root) {
+            return Err(ProjectFilesError::EscapesRoot);
+        }
+        let entry = fs.stat(resolved.as_str()).await?;
+        let relative = resolved
+            .as_str()
+            .get(root.as_str().trim_end_matches('/').len()..)
+            .ok_or(ProjectFilesError::EscapesRoot)?
+            .trim_start_matches('/')
+            .to_owned();
+        Ok((relative, entry.entry.kind == EntryKind::Dir))
     }
 
     fn next_nonce(&self) -> u64 {

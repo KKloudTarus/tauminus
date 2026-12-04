@@ -31,6 +31,7 @@ pub mod ports;
 pub mod preflight;
 mod preview;
 pub mod project_files;
+pub mod project_git;
 mod projects;
 pub mod recents;
 pub mod recording;

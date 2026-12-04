@@ -1,0 +1,303 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import "@/app/styles.css";
+import { Frame } from "@/app/Frame.tsx";
+import { SessionCommandError } from "@/ipc/sessions.ts";
+import { afterEach, expect, it, vi } from "vitest";
+import { render } from "vitest-browser-react";
+import { userEvent } from "vitest/browser";
+import { AppShell } from "@/app/shell.ts";
+import { fakeSessions } from "@/ipc/fake.ts";
+import { fakeHosts } from "@/ipc/fake-hosts.ts";
+import { fakeVault } from "@/ipc/fake-vault.ts";
+import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
+import type { ProjectView } from "@/ipc/projects.ts";
+import type { InspectorClient } from "@/ipc/inspector.ts";
+import { InspectorStore } from "./inspector-store.ts";
+import { Inspector } from "./Inspector.tsx";
+
+const project: ProjectView = {
+  id: "p",
+  host: null,
+  hostKnown: true,
+  path: "/work",
+  name: "Work",
+  origin: { kind: "manual" },
+  order: 0,
+  home: false,
+};
+const shells: AppShell[] = [];
+afterEach(() => {
+  for (const shell of shells.splice(0)) shell.dispose();
+});
+async function fixture() {
+  const files = new FakeProjectFilesClient();
+  await files.create("p", "src", "dir");
+  await files.create("p", "src/a.txt", "file");
+  await files.write("p", "src/a.txt", "hello read-only preview\n");
+  await files.create("p", ".hidden", "file");
+  await files.create("p", "README", "file");
+  const client: InspectorClient = {
+    list: vi.fn<InspectorClient["list"]>((p, path) => files.list(p, path)),
+    read: vi.fn<InspectorClient["read"]>((p, path) => files.read(p, path)),
+    readRange: (p, path, offset, length) => files.readRange(p, path, offset, length),
+    status: vi.fn<InspectorClient["status"]>(async () => ({
+      branch: "main",
+      changes: [
+        { path: "src/a.txt", status: " M" },
+        { path: "src/b", status: "??" },
+        { path: "src/c", status: "??" },
+      ],
+    })),
+    diff: vi.fn<InspectorClient["diff"]>(async () => new TextEncoder().encode("-before\n+after\n")),
+    branches: vi.fn<InspectorClient["branches"]>(async () => []),
+    saveBranches: vi.fn<InspectorClient["saveBranches"]>(async () => {}),
+    linkTarget: async (_project, path) => ({ path, directory: false }),
+    reveal: vi.fn<InspectorClient["reveal"]>(async () => {}),
+  };
+  const shell = new AppShell({
+    sessions: fakeSessions,
+    hosts: fakeHosts(),
+    vault: fakeVault(),
+    userAgent: "test",
+    storage: localStorage,
+    root: document.documentElement,
+    clipboard: undefined,
+  });
+  shells.push(shell);
+  const store = new InspectorStore(client);
+  return { files, client, shell, store };
+}
+const row = (path: string) =>
+  document.querySelector<HTMLElement>(`[data-file-path="${CSS.escape(path)}"]`)!;
+
+it("does no hidden Inspector I/O and uses keyboard, filter Escape, menus and real read-only preview", async () => {
+  const f = await fixture();
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={project} visible={false} />
+    </div>,
+  );
+  expect(f.client.list).not.toHaveBeenCalled();
+  expect(f.client.status).not.toHaveBeenCalled();
+  await view.rerender(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  expect(row(".hidden")).toBeNull();
+  expect(document.querySelector('[role="tab"][disabled]')?.textContent).toBe("Changes");
+  row("src").focus();
+  await userEvent.keyboard("{ArrowRight}");
+  await vi.waitFor(() => expect(row("src").getAttribute("aria-expanded")).toBe("true"));
+  await userEvent.keyboard("{ArrowRight}");
+  expect(document.activeElement).toBe(row("src/a.txt"));
+  await userEvent.keyboard("{ArrowUp}{ArrowDown}");
+  expect(document.activeElement).toBe(row("src/a.txt"));
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Read-only file contents"]')
+        ?.value,
+    ).toContain("hello read-only preview"),
+  );
+  await view.getByRole("button", { name: "Close preview" }).click();
+  row("src/a.txt").focus();
+  await userEvent.keyboard("{ArrowLeft}");
+  expect(document.activeElement).toBe(row("src"));
+  await userEvent.keyboard("{ArrowLeft}");
+  expect(row("src").getAttribute("aria-expanded")).toBe("false");
+  const filter = view.getByRole("textbox", { name: "Filter listed files" });
+  await filter.fill("a.txt");
+  await expect.element(view.getByRole("treeitem", { name: /a.txt/ })).toBeVisible();
+  expect(f.client.list).toHaveBeenCalledTimes(2);
+  await userEvent.keyboard("{Escape}");
+  await expect.element(filter).toHaveValue("");
+  row("src").focus();
+  await userEvent.keyboard("{ArrowRight}");
+  await vi.waitFor(() => expect(row("src/a.txt")).not.toBeNull());
+  row("src/a.txt").focus();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  await expect.element(view.getByRole("menu", { name: "Actions for a.txt" })).toBeVisible();
+  expect(document.querySelector('[role="menu"]')?.textContent).not.toContain("Delete");
+  await view.getByRole("menuitem", { name: "Open", exact: true }).click();
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Read-only file contents"]')
+        ?.value,
+    ).toContain("hello read-only preview"),
+  );
+  expect(f.client.read).toHaveBeenCalledWith("p", "src/a.txt");
+  expect(f.client.status).not.toHaveBeenCalled();
+  await view.getByRole("button", { name: "Close preview" }).click();
+  row("README").focus();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  await view.getByRole("menuitem", { name: "Reveal in file manager", exact: true }).click();
+  await vi.waitFor(() => expect(f.client.reveal).toHaveBeenCalledWith("p", "README"));
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await vi.waitFor(() => expect(row("src").textContent).toContain("src"));
+  await view.getByRole("button", { name: "Collapse all" }).click();
+  await expect.element(view.getByLabelText("3 changed files inside")).toBeVisible();
+});
+
+it("virtualizes more than 500 rows and End mounts and focuses the true last entry", async () => {
+  const f = await fixture();
+  await Promise.all(
+    Array.from({ length: 620 }, (_, i) =>
+      f.files.create("p", `f${String(i).padStart(4, "0")}`, "file"),
+    ),
+  );
+  const view = await render(
+    <div style={{ height: 400, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  expect(document.querySelectorAll('[role="treeitem"]').length).toBeLessThan(100);
+  row("src").focus();
+  await userEvent.keyboard("{End}");
+  await vi.waitFor(() => expect(document.activeElement).toBe(row("README")));
+  expect(document.querySelectorAll('[role="treeitem"]').length).toBeLessThan(100);
+  await userEvent.keyboard("{Home}");
+  await vi.waitFor(() => expect(document.activeElement).toBe(row("src")));
+  await view.unmount();
+});
+
+it("disables remote OS Reveal and starts a new project with Files, not previous Changes", async () => {
+  const f = await fixture();
+  const remote = { ...project, host: "saved" };
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={remote} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("README")).not.toBeNull());
+  row("README").focus();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  await expect
+    .element(view.getByRole("menuitem", { name: /Reveal in file manager/ }))
+    .toHaveAttribute("aria-disabled", "true");
+  expect(document.querySelector('[role="menu"]')?.textContent).toContain(
+    "Reveal works on This computer only",
+  );
+  await userEvent.keyboard("{Escape}");
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await vi.waitFor(() => expect(f.client.status).toHaveBeenCalledOnce());
+  await view.getByRole("tab", { name: "Changes" }).click();
+  await view.rerender(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={{ ...project, id: "other" }} visible />
+    </div>,
+  );
+  await expect
+    .element(view.getByRole("tab", { name: "Files", exact: true }))
+    .toHaveAttribute("aria-selected", "true");
+});
+
+it("shows denied Retry closed and reconnects an offline listing only on explicit action", async () => {
+  const f = await fixture();
+  const remote = { ...project, host: "saved" };
+  vi.mocked(f.client.list).mockRejectedValueOnce(
+    new SessionCommandError({
+      code: "connect_failed",
+      message: "File listing needs a connection.",
+    }),
+  );
+  const connect = vi.spyOn(f.shell.projects, "connect").mockResolvedValue(undefined);
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={remote} visible />
+    </div>,
+  );
+  await expect.element(view.getByRole("button", { name: "Reconnect" })).toBeVisible();
+  expect(connect).not.toHaveBeenCalled();
+  await view.getByRole("button", { name: "Reconnect" }).click();
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  expect(connect).toHaveBeenCalledWith("saved", expect.any(Function));
+  vi.mocked(f.client.list).mockRejectedValueOnce(
+    new SessionCommandError({ code: "not_allowed", message: "saved: permission denied" }),
+  );
+  await userEvent.click(row("src"));
+  await expect.element(view.getByRole("button", { name: "Retry" })).toBeVisible();
+  expect(row("src").getAttribute("aria-expanded")).toBe("false");
+  await view.getByRole("button", { name: "Retry" }).click();
+  await vi.waitFor(() => expect(row("src").getAttribute("aria-expanded")).toBe("true"));
+  expect(f.client.status).not.toHaveBeenCalled();
+});
+
+function Framed({ f }: { f: Awaited<ReturnType<typeof fixture>> }) {
+  return (
+    <div style={{ width: 800, height: 600 }}>
+      <Frame
+        sidebar={<div>Hosts</div>}
+        rail={<div>Hosts</div>}
+        inspector={<Inspector {...f} project={project} visible />}
+        status={{ kind: "local" }}
+        sidebarLayout={{ form: "tree", width: 256 }}
+        onSidebarLayoutChange={() => {}}
+        menu={[]}
+        onSearch={() => {}}
+        navSheet={false}
+        onNavSheetChange={() => {}}
+      >
+        Terminal remains mounted
+      </Frame>
+    </div>
+  );
+}
+
+it("keeps medium Inspector sheet open for filter Escape and closes it only once filter is empty", async () => {
+  const f = await fixture();
+  const view = await render(<Framed f={f} />);
+  await vi.waitFor(() =>
+    expect(document.querySelector("[data-frame-mode]")?.getAttribute("data-frame-mode")).toBe(
+      "medium",
+    ),
+  );
+  expect(f.client.list).not.toHaveBeenCalled();
+  await view.getByRole("button", { name: "Show Inspector" }).click();
+  const filter = view.getByRole("textbox", { name: "Filter listed files" });
+  await filter.fill("README");
+  await userEvent.keyboard("{Escape}");
+  await expect.element(filter).toHaveValue("");
+  await expect.element(view.getByRole("dialog", { name: "Inspector", exact: true })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect
+    .element(view.getByRole("dialog", { name: "Inspector", exact: true }))
+    .not.toBeInTheDocument();
+});
+
+it("opens verified directory-link targets without alias recursion and shows inaccessible entries", async () => {
+  const f = await fixture();
+  const original = vi.mocked(f.client.list).getMockImplementation();
+  if (!original) throw new Error("missing fixture listing");
+  vi.mocked(f.client.list).mockImplementation(async (p, path) => {
+    const listing = await original(p, path);
+    return path
+      ? listing
+      : {
+          ...listing,
+          entries: [
+            ...listing.entries,
+            { ...listing.entries[0]!, rawName: "alias", name: "alias", kind: "link" },
+            { ...listing.entries[0]!, rawName: "denied", name: "denied", kind: "noAccess" },
+          ],
+        };
+  });
+  f.client.linkTarget = async () => ({ path: "src", directory: true });
+  const view = await render(
+    <div style={{ width: 340, height: 600 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("alias")).not.toBeNull());
+  expect(row("alias").hasAttribute("aria-expanded")).toBe(false);
+  await userEvent.click(row("alias"));
+  await vi.waitFor(() => expect(row("src").getAttribute("aria-expanded")).toBe("true"));
+  expect(row("src/a.txt")).not.toBeNull();
+  expect(row("denied").querySelector('[aria-label="Permission denied"]')).not.toBeNull();
+  expect(vi.mocked(f.client.list).mock.calls.filter(([, p]) => p === "alias")).toHaveLength(0);
+  await view.unmount();
+});

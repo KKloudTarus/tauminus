@@ -3,6 +3,7 @@
 
 // The only entry point to the backend. Lint forbids importing @tauri-apps/*
 // anywhere else, so every IPC call goes through a typed port here.
+import type { InspectorClient } from "./inspector.ts";
 import type { HostLinkClient } from "./host-links.ts";
 import type { ClipboardGateClient, TextClipboard } from "./clipboard.ts";
 import type { FilesClient } from "./files.ts";
@@ -553,4 +554,31 @@ export async function sessionInventoryClient(): Promise<SessionInventoryClient> 
     return fake;
   }
   return (await import("./inventory.ts")).tauriSessionInventory();
+}
+
+/** Passive project Inspector. The fake never calls host processes. */
+export async function inspectorClient(): Promise<InspectorClient> {
+  if (import.meta.env.MODE !== "e2e") return (await import("./inspector.ts")).tauriInspector;
+  const { FakeProjectFilesClient } = await import("./fake-project-files.ts");
+  const files = new FakeProjectFilesClient();
+  const branches = new Map<string, readonly string[]>();
+  return {
+    list: (project, path) => files.list(project, path),
+    read: (project, path) => files.read(project, path),
+    readRange: (project, path, offset, length) => files.readRange(project, path, offset, length),
+    status: async () => {
+      throw new Error("This folder has no verified Git repository.");
+    },
+    diff: async () => {
+      throw new Error("No tracked diff is available.");
+    },
+    branches: async (project) => branches.get(project) ?? [],
+    saveBranches: async (project, paths) => {
+      branches.set(project, [...paths]);
+    },
+    linkTarget: async (_project, path) => ({ path, directory: false }),
+    reveal: async () => {
+      throw new Error("Reveal needs the desktop app.");
+    },
+  };
 }
