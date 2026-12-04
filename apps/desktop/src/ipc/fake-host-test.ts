@@ -18,7 +18,8 @@ function fail(code: CommandError["code"], message: string): SessionCommandError 
  * `prompt.test` asks to trust its key, then a password; `kbd.test` a
  * keyboard-interactive code; `auth.test` refuses keys but lets the agent or
  * a vault identity in; `changed.test` presents a changed key Tauminus saved
- * and may replace, `changed-ssh.test` one saved in `~/.ssh`; `offline.test`
+ * and may replace, `changed-ssh.test` one saved in `~/.ssh`, and
+ * `changed-shared.test` one on a `~/.ssh` line other hosts share; `offline.test`
  * times out; `vault.test` needs the vault unlocked; anything else cannot be
  * resolved.
  */
@@ -46,7 +47,7 @@ export async function fakeHostTest(
     if (!sharedFakeVault().unlocked()) throw fail("vault_locked", "the vault is locked");
     return { kind: "connected" };
   }
-  if (host === "changed.test" || host === "changed-ssh.test") {
+  if (host === "changed.test" || host === "changed-ssh.test" || host === "changed-shared.test") {
     const replaceable = host === "changed.test";
     if (
       replaceable &&
@@ -66,6 +67,7 @@ export async function fakeHostTest(
       savedFingerprint: FAKE_FINGERPRINT,
       recorded: replaceable ? "~/.config/tauminus/known_hosts:1" : "~/.ssh/known_hosts:3",
       replaceable,
+      shared: host === "changed-shared.test",
     };
   }
   if (host !== "prompt.test" && host !== "kbd.test" && host !== "auth.test") {

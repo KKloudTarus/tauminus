@@ -113,6 +113,34 @@ async function quick(text: string) {
   await field("Quick connect").fill(text);
 }
 
+/** A value for every field of Connection, Authentication and Advanced, none a default. */
+const EVERY = {
+  Port: "2200",
+  "User name": "vinh",
+  Name: "lab",
+  "Key file": "~/.ssh/lab_key",
+  "Jump host / proxy": "bastion",
+  "Keepalive (s)": "30",
+  "Connect timeout (s)": "20",
+  "Other options": "ForwardAgent yes",
+} as const;
+
+async function fillEvery(host: string) {
+  await field("Host name or IP").fill(host);
+  await button("Advanced").click();
+  for (const [name, value] of Object.entries(EVERY)) await field(name).fill(value);
+}
+
+async function expectEvery(host: string) {
+  await expect.element(field("Host name or IP")).toHaveValue(host);
+  for (const [name, value] of Object.entries(EVERY)) {
+    await expect.element(field(name)).toHaveValue(value);
+  }
+  await expect
+    .element(page.getByRole("button", { name: "Identity" }))
+    .toHaveTextContent("Key file on this computer");
+}
+
 describe("Add host, Connection", () => {
   it("fills host, port, user and name from Quick connect, each still editable", async () => {
     const made = await setup();
@@ -160,6 +188,150 @@ describe("Add host, Connection", () => {
       .toHaveAttribute("aria-current", "step");
     await expect.element(button("Connect again")).toBeVisible();
     expect(savedHosts(made)).toEqual([]);
+  });
+
+  it.each([
+    {
+      when: "the host does not answer",
+      host: "offline.test",
+      after: async () => {
+        await expect.element(page.getByText(/did not answer within 20 s/)).toBeVisible();
+      },
+    },
+    {
+      when: "the host refuses the key",
+      host: "auth.test",
+      after: async () => {
+        await button("Trust and continue").click();
+        await expect.element(page.getByText("Authentication failed")).toBeVisible();
+      },
+    },
+    {
+      when: "the user goes Back from Verify identity",
+      host: "prompt.test",
+      after: async () => {
+        await button("Back").click();
+      },
+    },
+  ])("keeps every entry, Advanced included, when $when", async ({ host, after }) => {
+    const made = await setup();
+    await open(made);
+    await fillEvery(host);
+    await connectButton().click();
+    await after();
+    await expectEvery(host);
+    expect(savedHosts(made)).toEqual([]);
+  });
+
+  it("checks the host alone, on leaving it and on sending the form", async () => {
+    const made = await setup();
+    await open(made);
+    await field("Host name or IP").fill("ops@db");
+    await field("Port").click();
+    await expect
+      .element(page.getByText("Enter the user in User name, and only the host here"))
+      .toBeVisible();
+    await field("Host name or IP").fill("db:2222");
+    await button("Save host").click();
+    await expect
+      .element(page.getByText("Enter the port in Port, and only the host here"))
+      .toBeVisible();
+    // An IPv6 address typed in brackets is saved without them.
+    await field("Host name or IP").fill("[::1]");
+    await field("User name").fill("vinh");
+    await field("Name").fill("loop");
+    await button("Save host").click();
+    await expect.poll(() => savedHosts(made).map((h) => h.address)).toEqual(["::1"]);
+  });
+
+  it("opens Advanced when a field inside it is wrong, so the error shows", async () => {
+    const made = await setup();
+    await open(made);
+    await quick("vinh@build.internal");
+    await button("Advanced").click();
+    await field("Connect timeout (s)").fill("500");
+    await button("Advanced").click();
+    await expect.element(field("Connect timeout (s)")).not.toBeInTheDocument();
+    await connectButton().click();
+    await expect.element(button("Advanced")).toHaveAttribute("aria-expanded", "true");
+    await expect.element(page.getByText("Timeout must be 5 to 120 seconds")).toBeVisible();
+    await expect.element(field("Connect timeout (s)")).toHaveAttribute("aria-invalid", "true");
+    expect(made.tried).toEqual([]);
+  });
+
+  it("signs in as the vault identity's user, and refuses another in User name", async () => {
+    const alice = { ...WORK, user: "alice" };
+    const made = await setup();
+    await open(made, { identities: [alice] });
+    // The first vault key is chosen, and fills the empty User name.
+    await expect.element(field("User name")).toHaveValue("alice");
+    await expect.element(page.getByText("Work key signs in as alice")).toBeVisible();
+    await quick("bob@prompt.test");
+    await connectButton().click();
+    await expect
+      .element(
+        page.getByText("Work key signs in as alice: enter alice, or choose another identity"),
+      )
+      .toBeVisible();
+    expect(made.tried).toEqual([]);
+    await field("User name").fill("alice");
+    await connectButton().click();
+    await expect.poll(() => made.tried.map((h) => h.settings?.user)).toEqual(["alice"]);
+  });
+
+  it("saves the Other options ssh honours, and refuses a command at its line", async () => {
+    const made = await setup();
+    await open(made);
+    await quick("vinh@build.internal");
+    await button("Advanced").click();
+    await field("Other options").fill("ForwardAgent yes\nProxyCommand nc %h %p");
+    await button("Save host").click();
+    await expect
+      .element(page.getByText("Line 2: Tauminus never runs a command from a host's options"))
+      .toBeVisible();
+    expect(savedHosts(made)).toEqual([]);
+    await field("Other options").fill("ForwardAgent yes\nSetEnv LANG=C.UTF-8");
+    await button("Save host").click();
+    await expect.poll(() => savedHosts(made).length).toBe(1);
+    expect(savedHosts(made)[0]?.settings).toMatchObject({
+      forwardAgent: true,
+      env: [{ name: "LANG", value: "C.UTF-8" }],
+    });
+  });
+
+  it("saves nothing when the form changes while a try runs, then saves what it tried", async () => {
+    const resolvers: (() => void)[] = [];
+    const gate = new Promise<void>((resolve) => resolvers.push(resolve));
+    const release = () => {
+      for (const resolve of resolvers) resolve();
+    };
+    const sent: HostInput[] = [];
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        test: async (host) => {
+          sent.push(host);
+          await gate;
+          return { kind: "connected" };
+        },
+      }),
+    });
+    await open(made);
+    await quick("vinh@slow.test");
+    await connectButton().click();
+    await expect.poll(() => sent.length).toBe(1);
+    await field("Name").fill("renamed");
+    release();
+    await expect.element(page.getByText("The form changed while connecting")).toBeVisible();
+    expect(savedHosts(made)).toEqual([]);
+    expect(made.closed).toEqual([]);
+    await expect.element(field("Name")).toHaveValue("renamed");
+    await button("Connect again").click();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    const [host] = savedHosts(made);
+    expect(sent[1]).toMatchObject({ label: "renamed", address: "slow.test" });
+    expect(host).toMatchObject({ label: sent[1]?.label, address: sent[1]?.address });
+    expect(host?.settings).toMatchObject(sent[1]?.settings ?? {});
   });
 
   it("sends the connect timeout Advanced sets with the try", async () => {
@@ -315,11 +487,29 @@ describe("Add host, Verify identity", () => {
     const replace = button("Replace saved key and continue");
     await expect.element(replace).toHaveAttribute("aria-disabled", "true");
     await expect.element(replace).toHaveAccessibleDescription(/never edits/);
-    await expect.element(page.getByText(/ssh-keygen -R/)).toBeVisible();
+    // The file and line that hold the key, and a command for that file alone.
+    await expect.element(page.getByText(/remove line 3 there/)).toBeVisible();
+    await expect
+      .element(page.getByTestId("remove-key-command"))
+      .toHaveTextContent("ssh-keygen -R changed-ssh.test -f ~/.ssh/known_hosts");
     await replace.click({ force: true });
     expect(made.tried).toHaveLength(1);
     await button("Back").click();
     await expect.element(field("Host name or IP")).toHaveValue("changed-ssh.test");
+  });
+
+  it("leaves a key line other hosts share to the user, with no command that would drop them", async () => {
+    const made = await setup();
+    await open(made);
+    await quick("vinh@changed-shared.test");
+    await connectButton().click();
+    const replace = button("Replace saved key and continue");
+    await expect.element(replace).toHaveAttribute("aria-disabled", "true");
+    await expect.element(replace).toHaveAccessibleDescription(/pins other hosts too/);
+    await expect
+      .element(page.getByText(/Line 3 of ~\/.ssh\/known_hosts pins other hosts too/))
+      .toBeVisible();
+    await expect.element(page.getByTestId("remove-key-command")).not.toBeInTheDocument();
   });
 
   const SECRET: AnswerSpec = { kind: "secret", value: "typed" };

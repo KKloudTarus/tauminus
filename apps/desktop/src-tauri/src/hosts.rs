@@ -877,6 +877,8 @@ pub(crate) enum HostTestView {
         /// The saved line, as `file:line`.
         recorded: String,
         replaceable: bool,
+        /// That line also names other hosts, or a pattern.
+        shared: bool,
     },
 }
 
@@ -982,6 +984,7 @@ pub(crate) async fn host_test(
             saved_fingerprint: detail.saved_fingerprint,
             recorded,
             replaceable: detail.replaceable,
+            shared: detail.shared,
         }),
         Err(error) => Err(crate::ssh::connect_failed(&error)),
     }

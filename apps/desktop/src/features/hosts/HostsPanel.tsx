@@ -222,6 +222,8 @@ export function HostsPanel({
   const aside = useRef<HTMLElement>(null);
   const addFromRail = useRef(false);
   const [adding, setAdding] = useState(false);
+  // A saved host Add host checks: its fields filled, its ProxyCommand read-only.
+  const [checking, setChecking] = useState<HostView>();
   useEffect(() => {
     if (!addingHost || addFromRail.current || !aside.current?.isConnected) return;
     addFromRail.current = true;
@@ -448,6 +450,14 @@ export function HostsPanel({
     );
     if (onFiles && view.protocol !== "telnet") {
       entries.push({ label: "Files", run: () => onFiles(view) });
+    }
+    if (view.protocol !== "telnet") {
+      entries.push({
+        label: "Check environment…",
+        ...(link?.kind === "disabled"
+          ? { reason: "This host is disabled" }
+          : { run: () => setChecking(view) }),
+      });
     }
     entries.push({
       label: "Edit host",
@@ -773,6 +783,14 @@ export function HostsPanel({
         />
       )}
       {adding && <AddHostDialog shell={shell} identities={identities} onClose={closeAdd} />}
+      {checking && (
+        <AddHostDialog
+          shell={shell}
+          identities={identities}
+          host={checking}
+          onClose={() => setChecking(undefined)}
+        />
+      )}
     </aside>
   );
 }

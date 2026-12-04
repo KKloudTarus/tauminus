@@ -130,7 +130,7 @@ export class FramePage {
     await expect(menu).toBeVisible();
     return menu;
   }
-  /** Runs an entry of a host's menu: Connect, Files, Edit host, Edit group. */
+  /** Runs an entry of a host's menu: Connect, Files, Check environment…, Edit host, Edit group. */
   async hostAction(name: string, action: string): Promise<void> {
     const menu = await this.openHostMenu(name);
     await menu.getByRole("menuitem", { name: action, exact: true }).click();

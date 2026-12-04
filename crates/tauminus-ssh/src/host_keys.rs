@@ -188,10 +188,9 @@ impl HostKeyStore {
                         .await
                         .map_err(ConnectError::Io);
                 }
-                let shown = saved
-                    .iter()
-                    .find(|s| *s.location == recorded)
-                    .map(|s| s.key);
+                let at = saved.iter().find(|s| *s.location == recorded);
+                let shown = at.map(|s| s.key);
+                let shared = at.is_some_and(|s| !s.only_this_host);
                 return Err(ConnectError::HostKeyChanged {
                     host: host.to_owned(),
                     port,
@@ -206,6 +205,7 @@ impl HostKeyStore {
                             .map(|k| k.fingerprint(HashAlg::Sha256).to_string())
                             .unwrap_or_default(),
                         replaceable,
+                        shared,
                     }),
                 });
             }
