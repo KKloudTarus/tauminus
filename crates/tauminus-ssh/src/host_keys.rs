@@ -188,9 +188,15 @@ impl HostKeyStore {
                         .await
                         .map_err(ConnectError::Io);
                 }
-                let at = saved.iter().find(|s| *s.location == recorded);
-                let shown = at.map(|s| s.key);
-                let shared = at.is_some_and(|s| !s.only_this_host);
+                let shown = saved
+                    .iter()
+                    .find(|s| *s.location == recorded)
+                    .map(|s| s.key);
+                // Any line for the host in that file, not only the first:
+                // `ssh-keygen -R` drops every one, and with it other pins.
+                let shared = saved
+                    .iter()
+                    .any(|s| s.location.file == recorded.file && !s.only_this_host);
                 return Err(ConnectError::HostKeyChanged {
                     host: host.to_owned(),
                     port,
