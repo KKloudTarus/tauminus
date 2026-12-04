@@ -679,6 +679,11 @@ export const commands = {
 	fsRename: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_rename", { projectId, from, to, replace })),
 	/**  Copies a regular file inside a project root via staged atomic rename. */
 	fsCopy: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_copy", { projectId, from, to, replace })),
+	gitStatus: (projectId: string, trigger: GitRefreshTriggerSpec) => typedError<GitStatusView, CommandError>(__TAURI_INVOKE("git_status", { projectId, trigger })),
+	gitDiff: (projectId: string, path: string, scope: "head" | "staged" | "unstaged" | null) => typedError<GitDiffView, CommandError>(__TAURI_INVOKE("git_diff", { projectId, path, scope })),
+	gitStage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { projectId, paths })),
+	gitUnstage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths })),
+	gitCommit: (projectId: string, message: string) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message })),
 };
 
 /* Types */
@@ -1019,7 +1024,7 @@ export type ErrorCode = "invalid_argument" | "not_found" | "limit_reached" | "la
  */
 "cannot_replace" | 
 /**  The host took longer than the limit to answer. Trying again may work. */
-"timed_out" | "internal";
+"timed_out" | "internal" | "not_a_repository";
 
 export type ExitFilterSpec = "any" | "success" | "failure";
 
@@ -1227,6 +1232,74 @@ export type FsWriteView = {
 	entry: FsEntryView,
 	sha256: string,
 	bytesWritten: number | null,
+};
+
+export type GitBranchView = {
+	name: string | null,
+	oid: string | null,
+	detached: boolean,
+	upstream: string | null,
+	ahead: number,
+	behind: number,
+};
+
+export type GitCommitView = {
+	summary: string,
+};
+
+export type GitDiffContentView = { kind: "empty" } | { kind: "conflicted" } | { kind: "patch"; hunks: GitDiffHunkView[]; stats: GitDiffStatsView } | { kind: "binary"; stats: GitDiffStatsView } | { kind: "tooLarge"; limitBytes: number; stats: GitDiffStatsView | null };
+
+export type GitDiffHunkView = {
+	header: string,
+	oldStart: number,
+	oldCount: number,
+	newStart: number,
+	newCount: number,
+	lines: GitDiffLineView[],
+};
+
+export type GitDiffLineKindSpec = "context" | "addition" | "deletion";
+
+export type GitDiffLineView = {
+	kind: GitDiffLineKindSpec,
+	oldLine: number | null,
+	newLine: number | null,
+	text: string,
+	noNewline: boolean,
+};
+
+export type GitDiffScopeSpec = "head" | "staged" | "unstaged";
+
+export type GitDiffStatsView = {
+	additions: number,
+	deletions: number,
+	binary: boolean,
+};
+
+export type GitDiffView = {
+	path: string,
+	origPath: string | null,
+	content: GitDiffContentView,
+};
+
+export type GitFileStateSpec = "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflicted";
+
+export type GitRefreshTriggerSpec = "openChanges" | "editorSaved" | "commandEnded" | "agentTurnEnded" | "manual";
+
+export type GitStatusEntryView = {
+	path: string,
+	origPath: string | null,
+	state: GitFileStateSpec,
+	staged: boolean,
+	exactPath: boolean,
+};
+
+export type GitStatusView = {
+	repoRoot: string,
+	branch: GitBranchView,
+	entries: GitStatusEntryView[],
+	truncated: boolean,
+	stale: boolean,
 };
 
 export type GitView = {

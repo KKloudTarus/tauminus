@@ -185,12 +185,7 @@ impl Prompter for TrustTestHost {
     }
 }
 
-#[tokio::test]
-async fn permanently_stalled_opens_are_bounded_and_release_connection_leases() {
-    let fixture = Arc::new(Fixture {
-        never_reply: true,
-        ..Fixture::default()
-    });
+async fn connected_fixture(fixture: Arc<Fixture>) -> Arc<Connection> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let config = server_config();
@@ -221,10 +216,19 @@ async fn permanently_stalled_opens_are_bounded_and_release_connection_leases() {
         )),
     );
     let connector = RusshConnector::new(keys, None, AgentSource::None);
-    let connection = connector
+    connector
         .connect(&target, Arc::new(TrustTestHost), Arc::default(), false)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test]
+async fn permanently_stalled_opens_are_bounded_and_release_connection_leases() {
+    let fixture = Arc::new(Fixture {
+        never_reply: true,
+        ..Fixture::default()
+    });
+    let connection = connected_fixture(fixture).await;
 
     tokio::time::pause();
     let limit = Duration::from_secs(1);
@@ -256,6 +260,45 @@ async fn permanently_stalled_opens_are_bounded_and_release_connection_leases() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn unused_late_session_recovers_its_permit_on_the_live_connection() {
+    let fixture = Arc::new(Fixture {
+        hold_open: true,
+        ..Fixture::default()
+    });
+    let connection = connected_fixture(Arc::clone(&fixture)).await;
+    let slots = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&slots).acquire_owned().await.unwrap();
+    let owner = Arc::clone(&connection);
+    let (answer, reply) = oneshot::channel();
+    tokio::spawn(async move {
+        let channel = owner.open_session().await.unwrap();
+        if let Err(unused) = answer.send(channel) {
+            unused.close().await;
+        }
+        drop(permit);
+    });
+    fixture.opening.notified().await;
+    assert!(timeout(Duration::from_millis(20), reply).await.is_err());
+    assert_eq!(slots.available_permits(), 0);
+    fixture.allow_open.notify_one();
+    timeout(Duration::from_secs(1), fixture.closed.notified())
+        .await
+        .unwrap();
+    let permit = timeout(Duration::from_secs(1), slots.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(connection.is_open());
+    fixture.allow_open.notify_one();
+    let output = connection
+        .exec_capture("ok", Duration::from_secs(2), 32)
+        .await
+        .unwrap();
+    assert_eq!(output.stdout, b"abc");
+    drop(permit);
 }
 
 #[tokio::test(start_paused = true)]

@@ -36,8 +36,8 @@ impl SshHosts {
         host: &HostId,
         connection: &Arc<dyn SshConnection>,
     ) -> Result<TmuxSessionScan, ExecError> {
-        let slots = self.slots(host, connection);
-        let sftp = open_sftp(&slots, OpenClass::Regular, connection)
+        let channels = self.exec_channels(host, connection);
+        let sftp = open_sftp(&channels.opens, OpenClass::Regular, connection)
             .await
             .map_err(ExecError::Unreachable)?;
         let home = sftp
@@ -51,7 +51,7 @@ impl SshHosts {
         }
         let command = default_tmux_command(["list-sessions", "-F", IDENTITY_FORMAT])?;
         let output = run_command(
-            &slots,
+            &channels,
             OpenClass::Regular,
             connection,
             &command,
@@ -70,7 +70,7 @@ impl SshHosts {
         connection: &Arc<dyn SshConnection>,
         name: &TmuxSession,
     ) -> Result<TmuxSessionIdentity, ExecError> {
-        let slots = self.slots(host, connection);
+        let channels = self.exec_channels(host, connection);
         let name = name.as_str().replace('.', "_");
         let filter = format!("#{{==:#{{session_name}},{name}}}");
         let command =
@@ -78,7 +78,7 @@ impl SshHosts {
         let output = tokio::time::timeout(
             SCAN_TIMEOUT,
             run_command(
-                &slots,
+                &channels,
                 OpenClass::Regular,
                 connection,
                 &command,
@@ -253,8 +253,11 @@ mod tests {
 
     fn reply(text: &str, code: Option<i32>) -> ExecOutput {
         ExecOutput {
+            post_pin_error: None,
             code,
             stdout: text.as_bytes().to_vec(),
+            stderr: Vec::new(),
+            stopped_at_cap: false,
             truncated: false,
         }
     }

@@ -141,6 +141,7 @@ pub(crate) enum ErrorCode {
     /// The host took longer than the limit to answer. Trying again may work.
     TimedOut,
     Internal,
+    NotARepository,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]

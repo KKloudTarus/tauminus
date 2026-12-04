@@ -56,12 +56,14 @@ use crate::connections::{Connections, LiveKey, Login};
 use crate::host_links::{HerdrScan, JournalCursor};
 use crate::hosts::HostBook;
 use crate::ports::{
-    BoxFuture, ConnectError, ControlChannel, EntryKind, ExecError, ExecOutput, ExecRequest,
-    FolderProblem, FolderScan, HostExec, HostFolders, Prompter, RemoteEntry, SftpError, SftpPort,
-    SshConnection, SubFolder, TerminalEvent, TerminalStream,
+    BoundHostExec, BoxFuture, ConnectError, ControlChannel, DirIdentity, EntryKind,
+    ExecChannelStream, ExecCloseState, ExecError, ExecEvent, ExecOutput, ExecRequest,
+    FolderProblem, FolderScan, HostExec, HostFolders, MAX_PINNED_FILE_BYTES, OutputLimit, PathPin,
+    PinnedFile, Prompter, RemoteEntry, SftpError, SftpPort, SshConnection, SubFolder,
+    TerminalStream, exec_cancelled,
 };
 use crate::vault::Vault;
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 /// Channel opens that may be outstanding on one host at once. An open that
 /// the caller gave up on keeps its slot until the server answers and the
@@ -70,7 +72,48 @@ const OPENS_PER_HOST: usize = 4;
 /// The open slots of one connection, with the connection they belong to.
 struct Opens {
     connection: Weak<dyn SshConnection>,
-    slots: Arc<Semaphore>,
+    channels: ExecChannels,
+}
+
+#[derive(Clone)]
+struct ExecChannels {
+    opens: Arc<Semaphore>,
+    active: Arc<Semaphore>,
+    passive: Arc<Semaphore>,
+}
+
+impl ExecChannels {
+    fn new() -> Self {
+        Self {
+            opens: Arc::new(Semaphore::new(OPENS_PER_HOST)),
+            active: Arc::new(Semaphore::new(3)),
+            passive: Arc::new(Semaphore::new(2)),
+        }
+    }
+
+    fn admit(&self, class: OpenClass) -> Result<Arc<ExecPermits>, ExecError> {
+        let busy =
+            |_| ExecError::Unreachable("too many active exec channels on this connection".into());
+        let passive = if matches!(class, OpenClass::Passive) {
+            Some(
+                Arc::clone(&self.passive)
+                    .try_acquire_owned()
+                    .map_err(busy)?,
+            )
+        } else {
+            None
+        };
+        let active = Arc::clone(&self.active).try_acquire_owned().map_err(busy)?;
+        Ok(Arc::new(ExecPermits {
+            passive,
+            _active: active,
+        }))
+    }
+}
+
+struct ExecPermits {
+    passive: Option<OwnedSemaphorePermit>,
+    _active: OwnedSemaphorePermit,
 }
 
 /// Whether two handles are the same connection (data address, not vtable).
@@ -182,7 +225,7 @@ pub struct LeaseFailure {
 pub struct PreflightLease {
     host: HostRef,
     connection: Arc<dyn SshConnection>,
-    slots: Arc<Semaphore>,
+    channels: ExecChannels,
     pub family: OsFamily,
     pub binding: String,
 }
@@ -213,21 +256,43 @@ impl HostExec for PreflightLease {
             // The fixed scripts hold newlines; the channel carries them as one plain word.
             let mut request = request;
             request.argv = crate::preflight::wire_argv(&request.argv);
-            let command = remote_command(&request)?;
-            tokio::time::timeout(
-                request.timeout,
-                run_command(
-                    &self.slots,
-                    OpenClass::Regular,
-                    &self.connection,
-                    &command,
-                    request.max_output,
-                    request.timeout,
-                ),
-            )
-            .await
-            .unwrap_or(Err(ExecError::TimedOut))
+            self.bound().run(request).await
         })
+    }
+
+    fn bind<'a>(
+        &'a self,
+        host: &'a HostRef,
+        _live_only: bool,
+    ) -> BoxFuture<'a, Result<Arc<dyn BoundHostExec>, ExecError>> {
+        Box::pin(async move {
+            if host != &self.host || !self.connection.is_open() {
+                return Err(ExecError::Unreachable(
+                    "preflight lease is unavailable".into(),
+                ));
+            }
+            if self.family == OsFamily::Windows {
+                return Err(ExecError::Spawn(
+                    "Windows SSH login shell is unsupported".into(),
+                ));
+            }
+            let bound: Arc<dyn BoundHostExec> = Arc::new(self.bound());
+            Ok(bound)
+        })
+    }
+
+    fn is_live<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async move { Ok(host == &self.host && self.connection.is_open()) })
+    }
+}
+
+impl PreflightLease {
+    fn bound(&self) -> SshBoundExec {
+        SshBoundExec {
+            pending: Mutex::default(),
+            connection: Arc::clone(&self.connection),
+            channels: self.channels.clone(),
+        }
     }
 }
 
@@ -405,8 +470,8 @@ impl SshHosts {
         connection: &Arc<dyn SshConnection>,
     ) -> Result<(HerdrScan, Option<JournalCursor>), ExecError> {
         let read = async {
-            let slots = self.slots(host, connection);
-            let sftp = open_sftp(&slots, OpenClass::Regular, connection)
+            let channels = self.exec_channels(host, connection);
+            let sftp = open_sftp(&channels.opens, OpenClass::Regular, connection)
                 .await
                 .map_err(ExecError::Unreachable)?;
             let home = sftp
@@ -422,14 +487,15 @@ impl SshHosts {
                 "sh".into(),
                 "-c".into(),
                 r#"printf '%s\000' "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"; id -ru"#.into(),
-            ]);
-            let output = run_command(
-                &slots,
+            ]).limited(16_400, PROBE_TIMEOUT);
+            let output = run_exec_command(
+                &channels,
                 OpenClass::Regular,
                 connection,
                 &remote_command(&request)?,
-                16_400,
-                PROBE_TIMEOUT,
+                &request,
+                None,
+                None,
             )
             .await?;
             if output.code != Some(0) || output.truncated {
@@ -438,11 +504,12 @@ impl SshHosts {
                 ));
             }
             let env = SnapshotEnv::parse(&output.stdout)?;
-            let herdr = herdr_scan::scan_herdr(host, connection, &slots, sftp.as_ref(), &env)
-                .await
-                .map_err(|e| {
-                    ExecError::Spawn(format!("Could not read Herdr session state: {e}"))
-                })?;
+            let herdr =
+                herdr_scan::scan_herdr(host, connection, &channels.opens, sftp.as_ref(), &env)
+                    .await
+                    .map_err(|e| {
+                        ExecError::Spawn(format!("Could not read Herdr session state: {e}"))
+                    })?;
             let journal = journal_scan::scan_journal(sftp.as_ref(), &env)
                 .await
                 .map_err(|e| {
@@ -502,11 +569,11 @@ impl SshHosts {
             .family_of(id, &connection, OpenClass::Regular)
             .await
             .map_err(|_| crate::preflight::Reason::ConnectFailed)?;
-        let slots = self.slots(id, &connection);
+        let channels = self.exec_channels(id, &connection);
         Ok(PreflightLease {
             host: host.clone(),
             connection,
-            slots,
+            channels,
             family,
             binding,
         })
@@ -582,17 +649,12 @@ impl SshHosts {
 
     /// The account the connection logs in as, asked once per connection.
     /// `None` when the host runs no commands.
-    async fn account(
-        &self,
-        id: &HostId,
-        slots: &Arc<Semaphore>,
-        connection: &Arc<dyn SshConnection>,
-    ) -> Option<Account> {
+    async fn account(&self, id: &HostId, connection: &Arc<dyn SshConnection>) -> Option<Account> {
         if let Some(known) = learnt(&self.accounts, id, connection) {
             return known;
         }
         let account = run_command(
-            slots,
+            &self.exec_channels(id, connection),
             OpenClass::Regular,
             connection,
             "sh -c 'id -u && id -G'",
@@ -615,6 +677,10 @@ impl SshHosts {
     /// own until it is gone. The list per host is bounded by the connections
     /// alive at once; dead entries are dropped on each lookup.
     fn slots(&self, id: &HostId, connection: &Arc<dyn SshConnection>) -> Arc<Semaphore> {
+        self.exec_channels(id, connection).opens
+    }
+
+    fn exec_channels(&self, id: &HostId, connection: &Arc<dyn SshConnection>) -> ExecChannels {
         let mut opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
         let sets = opens.entry(id.clone()).or_default();
         // A set lives as long as its connection: dead ones go, live ones stay
@@ -627,14 +693,14 @@ impl SshHosts {
                 .upgrade()
                 .is_some_and(|c| same_connection(&c, connection))
         }) {
-            return Arc::clone(&known.slots);
+            return known.channels.clone();
         }
-        let slots = Arc::new(Semaphore::new(OPENS_PER_HOST));
+        let channels = ExecChannels::new();
         sets.push(Opens {
             connection: Arc::downgrade(connection),
-            slots: Arc::clone(&slots),
+            channels: channels.clone(),
         });
-        slots
+        channels
     }
 
     /// Windows when the login directory has a drive (OpenSSH for Windows
@@ -658,8 +724,8 @@ impl SshHosts {
     async fn check(&self, host: &HostRef, path: &HostPath) -> Result<(), FolderProblem> {
         let unreachable = FolderProblem::Unreachable;
         let (id, connection) = self.open_connection(host).await.map_err(unreachable)?;
-        let slots = self.slots(&id, &connection);
-        let sftp = open_sftp(&slots, OpenClass::Regular, &connection)
+        let channels = self.exec_channels(&id, &connection);
+        let sftp = open_sftp(&channels.opens, OpenClass::Regular, &connection)
             .await
             .map_err(unreachable)?;
         let remote = to_sftp_path(path);
@@ -687,15 +753,19 @@ impl SshHosts {
                  else echo {CHECK_NO_READ}; fi; else echo {CHECK_NO_SEARCH}; fi' sh {}",
                 sh_quote(path.as_str())
             );
-            if let Ok(out) = run_command(
-                &slots,
+            let result = run_command(
+                &channels,
                 OpenClass::Regular,
                 &connection,
                 &command,
                 4096,
                 Duration::from_secs(10),
             )
-            .await
+            .await;
+            if result == Err(ExecError::TimedOut) {
+                return Err(FolderProblem::TimedOut);
+            }
+            if let Ok(out) = result
                 && out.code == Some(0)
             {
                 match check_marker(&String::from_utf8_lossy(&out.stdout)) {
@@ -757,7 +827,7 @@ impl SshHosts {
             .await
             .map_err(|e| sftp_problem(&e))?;
         let account = if path.family() == OsFamily::Posix {
-            self.account(&id, &slots, &connection).await
+            self.account(&id, &connection).await
         } else {
             None
         };
@@ -957,35 +1027,22 @@ impl OpenFailure {
     }
 }
 
-/// Resolves when the caller has stopped waiting for the open.
-type Cancelled = BoxFuture<'static, ()>;
-
-/// Tells the task, by being dropped, that the caller is gone.
-struct Gone(watch::Sender<bool>);
-
-impl Drop for Gone {
-    fn drop(&mut self) {
-        let _ = self.0.send(true);
-    }
-}
-
 /// Runs `open` in a task of its own, which owns the result. The caller may
-/// stop waiting, but the open is never dropped, so nothing is lost inside
-/// the SSH library. `deliver` runs in the task once the open has answered and
-/// gets a [`Cancelled`] future: a step that waits (queueing a command) must
-/// race it, so a caller that left during the wait ends it. The slot is an
-/// owned permit, held until `deliver` returns.
-async fn open_owned<A, T, Fut>(
+/// stop waiting, but the open is never dropped while the connection lives.
+/// The slot stays held through cleanup when the channel arrives late.
+async fn open_owned<A, T, Fut, Discard>(
     slots: &Arc<Semaphore>,
     class: OpenClass,
+    connection: Arc<dyn SshConnection>,
     open: Fut,
-    deliver: impl FnOnce(A, Cancelled) -> BoxFuture<'static, Result<T, ConnectError>> + Send + 'static,
-    discard: fn(T),
+    deliver: impl FnOnce(A) -> T + Send + 'static,
+    discard: impl FnOnce(T) -> Discard + Send + 'static,
 ) -> Result<T, OpenFailure>
 where
     A: Send + 'static,
     T: Send + 'static,
     Fut: Future<Output = Result<A, ConnectError>> + Send + 'static,
+    Discard: Future<Output = ()> + Send + 'static,
 {
     let opens = match class {
         OpenClass::Regular => 1,
@@ -999,21 +1056,18 @@ where
         drop(permit.split(1));
     }
     let (tx, rx) = oneshot::channel::<Result<T, String>>();
-    let (gone_tx, mut gone_rx) = watch::channel(false);
-    // Dropped with this future: on completion, or when a deadline drops it.
-    let _gone = Gone(gone_tx);
-    let cancelled: Cancelled = Box::pin(async move {
-        let _ = gone_rx.wait_for(|gone| *gone).await;
-    });
     tokio::spawn(async move {
-        let result = match open.await {
-            Ok(opened) => deliver(opened, cancelled).await.map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
+        let lifecycle = async {
+            let result = open.await.map(deliver).map_err(|e| e.to_string());
+            if let Err(Ok(late)) = tx.send(result) {
+                discard(late).await;
+            }
         };
-        drop(permit);
-        if let Err(Ok(late)) = tx.send(result) {
-            discard(late);
+        tokio::select! {
+            () = connection.closed() => (),
+            () = lifecycle => (),
         }
+        drop(permit);
     });
     rx.await
         .map_err(|_| OpenFailure::Failed("the open ended without an answer".to_owned()))?
@@ -1029,12 +1083,33 @@ async fn open_sftp(
     open_owned(
         slots,
         class,
+        Arc::clone(connection),
         async move { conn.open_sftp().await },
-        |sftp, _cancelled| Box::pin(async move { Ok(sftp) }),
-        drop,
+        std::convert::identity,
+        |late| async move { drop(late) },
     )
     .await
     .map_err(OpenFailure::text)
+}
+
+async fn run_command(
+    channels: &ExecChannels,
+    class: OpenClass,
+    connection: &Arc<dyn SshConnection>,
+    command: &str,
+    cap: usize,
+    timeout: Duration,
+) -> Result<ExecOutput, ExecError> {
+    run_exec_command(
+        channels,
+        class,
+        connection,
+        command,
+        &ExecRequest::new(Vec::new()).limited(cap, timeout),
+        None,
+        None,
+    )
+    .await
 }
 
 struct ExecStream {
@@ -1050,150 +1125,558 @@ impl Drop for ExecStream {
     }
 }
 
-/// Runs `command` on a channel with no PTY and collects its output to the
-/// cap, ending at exit, the deadline, or the connection's loss.
-async fn run_command(
-    slots: &Arc<Semaphore>,
+const EXEC_CLOSE_TIMEOUT: Duration = Duration::from_millis(2200);
+
+struct ExecRun {
+    stream: ExecChannelStream,
+    permits: Option<Arc<ExecPermits>>,
+    connection: Arc<dyn SshConnection>,
+}
+
+impl ExecRun {
+    async fn close(&mut self, interrupt: bool) -> ExecCloseState {
+        if interrupt {
+            self.stream.terminator.kill();
+            self.stream.events.close();
+        }
+        let mut closed = self.stream.closed.clone();
+        tokio::select! {
+            () = self.connection.closed() => ExecCloseState::PeerClosed,
+            state = tokio::time::timeout(EXEC_CLOSE_TIMEOUT, closed.wait_for(|state| {
+                matches!(state, ExecCloseState::PeerClosed | ExecCloseState::Unresolved)
+            })) => match state {
+                Ok(Ok(state)) => *state,
+                _ => ExecCloseState::Unresolved,
+            },
+        }
+    }
+
+    fn defer_release(&mut self) -> watch::Receiver<bool> {
+        let mut closed = self.stream.closed.clone();
+        let permits = self.permits.take();
+        let connection = Arc::clone(&self.connection);
+        let (resolved, receiver) = watch::channel(false);
+        tokio::spawn(async move {
+            let peer = async {
+                if closed
+                    .wait_for(|state| *state == ExecCloseState::PeerClosed)
+                    .await
+                    .is_err()
+                {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                () = peer => (),
+                () = connection.closed() => (),
+            }
+            drop(permits);
+            resolved.send_replace(true);
+        });
+        receiver
+    }
+}
+
+impl Drop for ExecRun {
+    fn drop(&mut self) {
+        if self.permits.is_some()
+            && self.connection.is_open()
+            && *self.stream.closed.borrow() != ExecCloseState::PeerClosed
+        {
+            self.stream.terminator.kill();
+            self.stream.events.close();
+            self.defer_release();
+        }
+    }
+}
+
+struct UnsentExec {
+    channel: Option<Box<dyn ControlChannel>>,
+    permits: Option<Arc<ExecPermits>>,
+    connection: Arc<dyn SshConnection>,
+}
+
+impl UnsentExec {
+    fn start(mut self, stdin: Option<Vec<u8>>, atomic_stdin: bool) -> ExecRun {
+        ExecRun {
+            stream: self
+                .channel
+                .take()
+                .expect("confirmed SSH channel")
+                .exec_stream(stdin, atomic_stdin),
+            permits: self.permits.take(),
+            connection: Arc::clone(&self.connection),
+        }
+    }
+
+    fn defer_close(&mut self) -> watch::Receiver<bool> {
+        let channel = self.channel.take();
+        let permits = self.permits.take();
+        let connection = Arc::clone(&self.connection);
+        let (resolved, receiver) = watch::channel(false);
+        tokio::spawn(async move {
+            if let Some(channel) = channel {
+                tokio::select! {
+                    () = channel.close() => (),
+                    () = connection.closed() => (),
+                }
+            }
+            connection.closed().await;
+            drop(permits);
+            resolved.send_replace(true);
+        });
+        receiver
+    }
+
+    fn close(&mut self) -> impl Future<Output = ()> + use<> {
+        let channel = self.channel.take();
+        let permits = self.permits.take();
+        let connection = Arc::clone(&self.connection);
+        async move {
+            if let Some(channel) = channel {
+                tokio::select! {
+                    () = channel.close() => (),
+                    () = connection.closed() => (),
+                }
+            }
+            drop(permits);
+        }
+    }
+}
+
+impl Drop for UnsentExec {
+    fn drop(&mut self) {
+        if self.channel.is_some() {
+            tokio::spawn(self.close());
+        }
+    }
+}
+
+/// Holds active permits through late opens, execution, and channel cleanup.
+async fn run_exec_command(
+    channels: &ExecChannels,
     class: OpenClass,
     connection: &Arc<dyn SshConnection>,
     command: &str,
-    cap: usize,
-    timeout: Duration,
+    request: &ExecRequest,
+    cancel: Option<watch::Receiver<bool>>,
+    pending: Option<&Mutex<Option<watch::Receiver<bool>>>>,
 ) -> Result<ExecOutput, ExecError> {
-    let conn = Arc::clone(connection);
-    let command = command.to_owned();
-    // Open the channel, then run the command only if the caller still
-    // waits; a channel that arrives late is closed with nothing sent.
-    let stream = open_owned(
-        slots,
-        class,
-        async move { conn.open_session().await },
-        move |channel: Box<dyn ControlChannel>, cancelled| {
-            Box::pin(async move {
-                // Queueing the command can wait (a full send queue); the
-                // caller leaving during that wait stops it, and the channel
-                // is closed with the command not sent.
-                let sent = tokio::select! {
-                    biased;
-                    () = cancelled => None,
-                    sent = channel.exec(command) => Some(sent),
-                };
-                match sent {
-                    Some(Ok(())) => Ok(channel.stream()),
-                    Some(Err(e)) => {
-                        channel.close().await;
-                        Err(e)
-                    }
-                    None => {
-                        channel.close().await;
-                        Err(ConnectError::Cancelled)
-                    }
-                }
-            })
-        },
-        |late: TerminalStream| late.terminator.kill(),
+    let permits = channels.admit(class)?;
+    run_admitted_exec(
+        &channels.opens,
+        permits,
+        connection,
+        command,
+        request,
+        cancel,
+        pending,
     )
     .await
-    .map_err(|e| match e {
-        OpenFailure::Busy => ExecError::Unreachable(e.text()),
-        OpenFailure::Failed(why) => ExecError::Spawn(why),
-    })?;
-    let mut stream = ExecStream {
-        stream,
-        complete: false,
+}
+
+async fn run_admitted_exec(
+    opens: &Arc<Semaphore>,
+    permits: Arc<ExecPermits>,
+    connection: &Arc<dyn SshConnection>,
+    command: &str,
+    request: &ExecRequest,
+    cancel: Option<watch::Receiver<bool>>,
+    pending: Option<&Mutex<Option<watch::Receiver<bool>>>>,
+) -> Result<ExecOutput, ExecError> {
+    if !connection.is_open() {
+        return Err(ExecError::Unreachable("the connection was lost".into()));
+    }
+    let class = if permits.passive.is_some() {
+        OpenClass::Passive
+    } else {
+        OpenClass::Regular
     };
-    let mut bytes = Vec::new();
-    let read = async {
-        while let Some(event) = stream.stream.events.recv().await {
-            match event {
-                TerminalEvent::Output(chunk) => {
-                    let room = cap.saturating_sub(bytes.len());
-                    if chunk.len() > room {
-                        bytes.extend_from_slice(&chunk[..room]);
-                        return Ok((None, true));
+    let conn = Arc::clone(connection);
+    let stream_connection = Arc::clone(connection);
+    let deadline = Instant::now() + request.timeout;
+    let open = open_owned(
+        opens,
+        class,
+        Arc::clone(connection),
+        async move { conn.open_session().await },
+        move |channel| UnsentExec {
+            channel: Some(channel),
+            permits: Some(permits),
+            connection: stream_connection,
+        },
+        |mut late| async move { late.close().await },
+    );
+    let mut cancelled = Box::pin(exec_cancelled(cancel));
+    let mut unsent = tokio::select! {
+        biased;
+        () = &mut cancelled => return Err(ExecError::Cancelled),
+        channel = tokio::time::timeout_at(deadline, open) =>
+            channel.map_err(|_| ExecError::TimedOut)?.map_err(|e| {
+                if !connection.is_open() {
+                    return ExecError::Unreachable("the connection was lost".into());
+                }
+                match e {
+                    OpenFailure::Busy => ExecError::Unreachable(e.text()),
+                    OpenFailure::Failed(why) => ExecError::Spawn(why),
+                }
+            })?,
+    };
+    // The caller owns the opened channel before queueing exec. A timed-out
+    // open can therefore never start a command in its detached cleanup task.
+    let dispatched = {
+        let channel = unsent.channel.as_ref().expect("confirmed SSH channel");
+        tokio::select! {
+            biased;
+            () = &mut cancelled => Err(ExecError::Cancelled),
+            sent = tokio::time::timeout_at(deadline, channel.exec(command.to_owned())) =>
+                match sent {
+                    Ok(Ok(())) => Ok(()),
+                    Err(_) => Err(ExecError::TimedOut),
+                    Ok(Err(error)) if connection.is_open() => Err(ExecError::Spawn(error.to_string())),
+                    Ok(Err(_)) => Err(ExecError::Unreachable("the connection was lost".into())),
+                },
+        }
+    };
+    if let Err(error) = dispatched {
+        if request.stdout_limit == OutputLimit::Drain
+            && matches!(error, ExecError::Cancelled | ExecError::TimedOut)
+        {
+            let resolution = unsent.defer_close();
+            if let Some(pending) = pending {
+                *pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(resolution);
+            }
+            return Err(ExecError::Unresolved(
+                "remote command dispatch was not confirmed by peer".into(),
+            ));
+        }
+        return Err(error);
+    }
+    let mut stream = unsent.start(request.stdin.clone(), request.atomic_stdin);
+    let read = read_exec(&mut stream.stream.events, &stream.stream.closed, request);
+    let result = tokio::select! {
+        biased;
+        () = &mut cancelled => Err(ExecError::Cancelled),
+        result = tokio::time::timeout_at(deadline, read) => result.unwrap_or(Err(ExecError::TimedOut)),
+    };
+    let interrupt = match &result {
+        Ok(output) => output.stopped_at_cap,
+        Err(error) => matches!(error, ExecError::Cancelled | ExecError::TimedOut),
+    };
+    let state = stream.close(interrupt).await;
+    if state == ExecCloseState::PeerClosed {
+        drop(stream.permits.take());
+    }
+    if state == ExecCloseState::Unresolved
+        && (request.stdout_limit == OutputLimit::Drain
+            || matches!(result, Err(ExecError::Cancelled | ExecError::TimedOut)))
+    {
+        if !interrupt {
+            stream.stream.terminator.kill();
+            stream.stream.events.close();
+        }
+        let resolution = stream.defer_release();
+        if let Some(pending) = pending {
+            *pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(resolution);
+        }
+        return Err(ExecError::Unresolved(
+            "remote command close was not confirmed by peer".into(),
+        ));
+    }
+    result
+}
+
+async fn read_exec(
+    events: &mut tokio::sync::mpsc::Receiver<ExecEvent>,
+    closed: &watch::Receiver<ExecCloseState>,
+    request: &ExecRequest,
+) -> Result<ExecOutput, ExecError> {
+    let mut output = ExecOutput {
+        post_pin_error: None,
+        code: None,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        truncated: false,
+        stopped_at_cap: false,
+    };
+    while let Some(event) = events.recv().await {
+        match event {
+            ExecEvent::Stdout(chunk) => {
+                let room = request.max_output.saturating_sub(output.stdout.len());
+                output
+                    .stdout
+                    .extend_from_slice(&chunk[..chunk.len().min(room)]);
+                if chunk.len() > room {
+                    output.truncated = true;
+                    if request.stdout_limit == OutputLimit::Stop
+                        && *closed.borrow() == ExecCloseState::Open
+                    {
+                        output.stopped_at_cap = true;
+                        return Ok(output);
                     }
-                    bytes.extend_from_slice(&chunk);
-                }
-                TerminalEvent::Exited { code } => {
-                    return Ok((code.and_then(|c| i32::try_from(c).ok()), false));
-                }
-                TerminalEvent::Lost => {
-                    return Err(ExecError::Unreachable("the connection was lost".to_owned()));
                 }
             }
+            ExecEvent::Stderr(chunk) => {
+                let room = request.max_stderr.saturating_sub(output.stderr.len());
+                output
+                    .stderr
+                    .extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            ExecEvent::Exited { code } => {
+                output.code = code.and_then(|c| i32::try_from(c).ok());
+                return Ok(output);
+            }
+            ExecEvent::Rejected => {
+                return Err(ExecError::Spawn("remote host refused exec request".into()));
+            }
+            ExecEvent::Lost => {
+                return Err(ExecError::Unreachable("the connection was lost".into()));
+            }
         }
-        Err(ExecError::Unreachable("the channel closed".to_owned()))
-    };
-    let outcome = tokio::time::timeout(timeout, read).await;
-    match outcome {
-        Ok(Ok((code, truncated))) => {
-            stream.complete = !truncated;
-            Ok(ExecOutput {
-                code,
-                stdout: bytes,
-                truncated,
-            })
-        }
-        Ok(Err(e)) => {
-            stream.complete = true;
-            Err(e)
-        }
-        Err(_) => Err(ExecError::TimedOut),
     }
+    Err(ExecError::Unreachable("the channel closed".into()))
+}
+
+struct SshBoundExec {
+    connection: Arc<dyn SshConnection>,
+    channels: ExecChannels,
+    pending: Mutex<Option<watch::Receiver<bool>>>,
+}
+
+impl BoundHostExec for SshBoundExec {
+    fn pending_resolution(&self) -> Option<watch::Receiver<bool>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn dir_identity<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DirIdentity>, ExecError>> {
+        Box::pin(async move {
+            let script = format!("p=$1; {REMOTE_DIRECTORY_ID}");
+            let output = self.run(path_probe(script, path)).await?;
+            let id = (output.code == Some(0) && !output.truncated)
+                .then(|| {
+                    std::str::from_utf8(&output.stdout)
+                        .ok()?
+                        .trim_end()
+                        .split_once(':')
+                })
+                .flatten()
+                .and_then(|(device, inode)| {
+                    Some(DirIdentity {
+                        device: device.parse().ok()?,
+                        inode: inode.parse().ok()?,
+                    })
+                });
+            id.map(Some).ok_or_else(|| {
+                ExecError::ScopeChanged("repository directory is inaccessible".into())
+            })
+        })
+    }
+
+    fn inspect_file<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<PinnedFile>, ExecError>> {
+        Box::pin(async move {
+            let script = format!(
+                r#"p=$1; if {REMOTE_PATH_ABSENT}; then exit 1; fi; id=$({REMOTE_FILE_ID}) || exit 124; printf "%s\n" "$id"; head -c 65537 < "$p" || exit 124; test "$({REMOTE_FILE_ID})" = "$id" || exit 124"#
+            );
+            let mut request = path_probe(script, path);
+            request.max_output = MAX_PINNED_FILE_BYTES + 128;
+            let output = self.run(request).await?;
+            if output.code == Some(1) && output.stdout.is_empty() {
+                return Ok(None);
+            }
+            parse_pinned_file(&output).map(Some)
+        })
+    }
+
+    fn path_absent<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async move {
+            let script = format!(
+                "p=$1; if {REMOTE_PATH_ABSENT}; then printf absent; else printf present; fi"
+            );
+            let output = self.run(path_probe(script, path)).await?;
+            Ok(output.code == Some(0) && output.stdout == b"absent")
+        })
+    }
+
+    fn run_cancellable(
+        &self,
+        request: ExecRequest,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
+            if !self.connection.is_open() {
+                return Err(ExecError::Unreachable("the connection was lost".into()));
+            }
+            let class = if request.live_only {
+                OpenClass::Passive
+            } else {
+                OpenClass::Regular
+            };
+            // Keep admission through the post-exit check, including the gap
+            // between closing the command's channel and opening the probe.
+            let permits = self.channels.admit(class)?;
+            let mut output = run_admitted_exec(
+                &self.channels.opens,
+                Arc::clone(&permits),
+                &self.connection,
+                &remote_command(&request)?,
+                &request,
+                cancel,
+                Some(&self.pending),
+            )
+            .await?;
+            if (!request.pins.is_empty() || !request.dispatch_pins.is_empty())
+                && output.code == Some(124)
+                && output.stdout == PIN_FAILURE.as_bytes()
+            {
+                return Err(pin_changed());
+            }
+            if !request.pins.is_empty() {
+                let mut verify =
+                    ExecRequest::new(vec!["true".into()]).limited(128, request.timeout);
+                verify.live_only = request.live_only;
+                verify.dispatch_pins = request.pins;
+                let rechecked = async {
+                    let checked = run_admitted_exec(
+                        &self.channels.opens,
+                        permits,
+                        &self.connection,
+                        &remote_command(&verify)?,
+                        &verify,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    if checked.code == Some(0) {
+                        Ok(())
+                    } else {
+                        Err(pin_changed())
+                    }
+                };
+                output.post_pin_error = rechecked.await.err();
+            }
+            Ok(output)
+        })
+    }
+}
+
+const REMOTE_DIRECTORY_ID: &str = r#"test -d "$p" && { stat -L -c "%d:%i" -- "$p" 2>/dev/null || stat -L -f "%d:%i" -- "$p" 2>/dev/null; }"#;
+const REMOTE_PATH_ABSENT: &str = r#"! test -e "$p" && ! test -L "$p""#;
+const REMOTE_FILE_ID: &str = r#"test -f "$p" && ! test -L "$p" && { stat -c "%d:%i" -- "$p" 2>/dev/null || stat -f "%d:%i" -- "$p" 2>/dev/null; }"#;
+
+fn pin_changed() -> ExecError {
+    ExecError::ScopeChanged(
+        "remote repository directory or attribute policy changed during operation".into(),
+    )
+}
+
+fn parse_pinned_file(output: &ExecOutput) -> Result<PinnedFile, ExecError> {
+    if output.code != Some(0) || output.truncated {
+        return Err(pin_changed());
+    }
+    let mut parts = output.stdout.splitn(2, |byte| *byte == b'\n');
+    let identity = parts.next().ok_or_else(pin_changed)?;
+    let bytes = parts.next().ok_or_else(pin_changed)?;
+    let (device, inode) = std::str::from_utf8(identity)
+        .ok()
+        .and_then(|text| text.split_once(':'))
+        .ok_or_else(pin_changed)?;
+    if bytes.len() > MAX_PINNED_FILE_BYTES {
+        return Err(pin_changed());
+    }
+    Ok(PinnedFile {
+        id: DirIdentity {
+            device: device.parse().map_err(|_| pin_changed())?,
+            inode: inode.parse().map_err(|_| pin_changed())?,
+        },
+        bytes: bytes.to_vec(),
+    })
+}
+
+const PIN_FAILURE: &str = "tauminus: path pin failed";
+
+fn path_probe(script: String, path: &str) -> ExecRequest {
+    ExecRequest::new(vec![
+        "sh".into(),
+        "-c".into(),
+        script,
+        "sh".into(),
+        path.to_owned(),
+    ])
+    .limited(
+        128,
+        Duration::from_millis(tauminus_domain::git_status::GIT_TIMEOUT_MS),
+    )
+    .with_stderr(128)
 }
 
 impl HostExec for SshHosts {
     fn run<'a>(
         &'a self,
         host: &'a HostRef,
-        request: ExecRequest,
+        mut request: ExecRequest,
     ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
         Box::pin(async move {
-            // One deadline for the whole request: login, OS discovery, the
-            // channel open and the command.
-            tokio::time::timeout(request.timeout, self.run_remote(host, &request))
+            let started = Instant::now();
+            let bound = tokio::time::timeout(request.timeout, self.bind(host, request.live_only))
                 .await
-                .unwrap_or(Err(ExecError::TimedOut))
+                .map_err(|_| ExecError::TimedOut)??;
+            request.timeout = request.timeout.saturating_sub(started.elapsed());
+            bound.run(request).await
         })
     }
-}
 
-impl SshHosts {
-    async fn run_remote(
-        &self,
-        host: &HostRef,
-        request: &ExecRequest,
-    ) -> Result<ExecOutput, ExecError> {
-        let (id, connection) = self
-            .connection_with(host, request.live_only)
-            .await
-            .map_err(ExecError::Unreachable)?;
-        let class = if request.live_only {
-            OpenClass::Passive
-        } else {
-            OpenClass::Regular
-        };
-        // The quoting is POSIX. A Windows host's shell is unknown (cmd,
-        // PowerShell, or a Unix one), so nothing is run there.
-        if self
-            .family_of(&id, &connection, class)
-            .await
-            .map_err(ExecError::Unreachable)?
-            == OsFamily::Windows
-        {
-            return Err(ExecError::Spawn(
-                "commands on a Windows host are not supported yet".to_owned(),
-            ));
-        }
-        run_command(
-            &self.slots(&id, &connection),
-            class,
-            &connection,
-            &remote_command(request)?,
-            request.max_output,
-            request.timeout,
-        )
-        .await
+    fn bind<'a>(
+        &'a self,
+        host: &'a HostRef,
+        live_only: bool,
+    ) -> BoxFuture<'a, Result<Arc<dyn BoundHostExec>, ExecError>> {
+        Box::pin(async move {
+            let (id, connection) = self
+                .connection_with(host, live_only)
+                .await
+                .map_err(ExecError::Unreachable)?;
+            let class = if live_only {
+                OpenClass::Passive
+            } else {
+                OpenClass::Regular
+            };
+            // The quoting is POSIX. Windows SSH accounts can use any shell.
+            if self
+                .family_of(&id, &connection, class)
+                .await
+                .map_err(ExecError::Unreachable)?
+                == OsFamily::Windows
+            {
+                return Err(ExecError::Spawn(
+                    "commands on a Windows host are not supported yet".into(),
+                ));
+            }
+            let channels = self.exec_channels(&id, &connection);
+            let bound: Arc<dyn BoundHostExec> = Arc::new(SshBoundExec {
+                connection,
+                channels,
+                pending: Mutex::default(),
+            });
+            Ok(bound)
+        })
+    }
+
+    fn is_live<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async move {
+            Ok(self
+                .connection_with(host, true)
+                .await
+                .is_ok_and(|(_, connection)| connection.is_open()))
+        })
     }
 }
 
@@ -1218,7 +1701,16 @@ fn check_marker(stdout: &str) -> Option<&'static str> {
 /// A word with a control character is refused: csh cannot quote a newline.
 fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
     let mut words: Vec<String> = vec!["env".to_owned()];
+    let extended = request.max_stderr > 0
+        || request.stdin.is_some()
+        || request.git_snapshot.is_some()
+        || !request.pins.is_empty()
+        || !request.dispatch_pins.is_empty();
+    let scrub_git_config = extended && request.env_remove.iter().any(|name| name == "GIT_CONFIG*");
     for name in &request.env_remove {
+        if scrub_git_config && name == "GIT_CONFIG*" {
+            continue;
+        }
         words.push("-u".to_owned());
         words.push(name.trim_end_matches('*').to_owned());
     }
@@ -1226,6 +1718,9 @@ fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
         words.push(format!("{name}={value}"));
     }
     words.extend(request.argv.iter().cloned());
+    if extended {
+        return extended_remote_command(words, scrub_git_config, request);
+    }
     if !words.iter().all(|w| shell_safe(w)) {
         return Err(ExecError::Spawn(
             "an argument holds a control character, which a login shell may misread".to_owned(),
@@ -1236,6 +1731,193 @@ fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
         "sh -c 'exec \"$@\" 2>/dev/null' sh {}",
         quoted.join(" ")
     ))
+}
+
+/// Use control-free argv words for the login shell. The inner POSIX shell
+/// decodes each word in place, retaining trailing newlines before exec.
+fn extended_remote_command(
+    mut words: Vec<String>,
+    scrub_git_config: bool,
+    request: &ExecRequest,
+) -> Result<String, ExecError> {
+    use std::fmt::Write as _;
+    let mut script = String::new();
+    if request.max_stderr == 0 {
+        script.push_str("exec 2>/dev/null; ");
+    }
+    if scrub_git_config {
+        // Only shell identifiers can be unset. Git's configuration override
+        // variables use this alphabet, including numbered key/value pairs.
+        script.push_str(r#"names=$(awk "BEGIN { for (name in ENVIRON) if (name ~ /^GIT_CONFIG[A-Za-z0-9_]*$/) print name }") || exit 125; for name in $names; do unset "$name" || exit 125; done; "#);
+    }
+    script.push_str(r#"for word do decoded=$(printf "%b_" "$word") || exit 125; shift; set -- "$@" "${decoded%_}"; done; "#);
+    let stdin_len = request.stdin.as_ref().map_or(0, Vec::len);
+    let buffered = request.atomic_stdin && stdin_len != 0;
+    let snapshot = request.git_snapshot.as_ref();
+    if buffered || snapshot.is_some() {
+        script.push_str(r#"tmpsrc=; sn=; cleanup() { if test -n "$tmpsrc"; then rm -f -- "$tmpsrc"; fi; if test -n "$sn"; then rm -rf -- "$sn"; fi; }; trap cleanup EXIT; trap 'exit 125' HUP INT TERM; "#);
+    }
+    if buffered {
+        let _ = write!(
+            script,
+            r#"tmpsrc=$(mktemp "${{TMPDIR:-/tmp}}/tm-in.XXXXXX") || exit 125; cat >"$tmpsrc" || exit 125; bytes=$(wc -c <"$tmpsrc") || exit 125; test "$((bytes))" = "{stdin_len}" || exit 125; "#
+        );
+    }
+    let pins = request.pins.iter().chain(&request.dispatch_pins);
+    if !request.pins.is_empty() || !request.dispatch_pins.is_empty() || snapshot.is_some() {
+        let _ = write!(
+            script,
+            "scope_changed() {{ printf '%s' '{PIN_FAILURE}'; exit 124; }}; "
+        );
+    }
+    let replacement_index = snapshot
+        .map(|policy| policy.git_dir_argument(&words).ok_or_else(pin_changed))
+        .transpose()?;
+    append_remote_pins(&mut script, &mut words, pins)?;
+    if let Some(policy) = snapshot {
+        let offset = request.pins.len() + request.dispatch_pins.len();
+        let replacement = replacement_index.expect("Git directory argument");
+        append_remote_snapshot(&mut script, &mut words, policy, offset, replacement)?;
+    }
+    if words.iter().any(|word| word.contains('\0')) {
+        return Err(ExecError::Spawn("an argument contains NUL".to_owned()));
+    }
+    if buffered {
+        script
+            .push_str(r#"exec 3<"$tmpsrc" || exit 125; rm -f -- "$tmpsrc" || exit 125; tmpsrc=; "#);
+    }
+    match (snapshot.is_some(), buffered) {
+        (true, true) => script.push_str(r#""$@" <&3 3<&-; exit $?"#),
+        (true, false) => script.push_str(r#""$@"; exit $?"#),
+        (false, true) => script.push_str(r#"exec "$@" <&3 3<&-"#),
+        (false, false) => script.push_str(r#"exec "$@""#),
+    }
+    let mut command = format!("sh -c {} sh", sh_quote(&script));
+    for word in words {
+        command.push_str(" '");
+        for byte in word.bytes() {
+            let _ = write!(command, "\\0{byte:03o}");
+        }
+        command.push('\'');
+    }
+    Ok(command)
+}
+
+fn append_remote_pins<'a>(
+    script: &mut String,
+    words: &mut Vec<String>,
+    pins: impl Iterator<Item = &'a PathPin>,
+) -> Result<(), ExecError> {
+    use std::fmt::Write as _;
+    for (index, pin) in pins.enumerate() {
+        let (path, check) = match pin {
+            PathPin::Dir { path, id } => (
+                path,
+                format!(
+                    r#"test "$({REMOTE_DIRECTORY_ID})" = "{}:{}""#,
+                    id.device, id.inode
+                ),
+            ),
+            PathPin::Absent { path } => (path, REMOTE_PATH_ABSENT.to_owned()),
+            PathPin::FileSnapshot { path, id, sha256 } => {
+                if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(pin_changed());
+                }
+                (
+                    path,
+                    format!(
+                        r#"test "$({REMOTE_FILE_ID})" = "{device}:{inode}" && head -c 0 </dev/null 2>/dev/null && (exec 3<"$p" && test "$({REMOTE_FILE_ID})" = "{device}:{inode}" && digest=$(head -c {read_limit} <&3 | {{ if command -v sha256sum >/dev/null; then sha256sum; elif command -v shasum >/dev/null; then shasum -a 256; else sha256 -q; fi; }} 2>/dev/null) && test "${{digest%% *}}" = "{sha256}") && test "$({REMOTE_FILE_ID})" = "{device}:{inode}""#,
+                        device = id.device,
+                        inode = id.inode,
+                        read_limit = MAX_PINNED_FILE_BYTES + 1,
+                    ),
+                )
+            }
+        };
+        words.insert(index, path.clone());
+        let _ = write!(script, "p=$1; shift; {{ {check}; }} || scope_changed; ");
+    }
+    Ok(())
+}
+
+fn append_remote_snapshot(
+    script: &mut String,
+    words: &mut Vec<String>,
+    policy: &crate::ports::GitReadSnapshot,
+    offset: usize,
+    replacement_index: usize,
+) -> Result<(), ExecError> {
+    use std::fmt::Write as _;
+    words.splice(
+        offset..offset,
+        [policy.git_dir.clone(), policy.common_dir.clone()],
+    );
+    script.push_str(concat!(
+        r#"gd=$1; cdpath=$2; shift 2; sn=$(mktemp -d "${TMPDIR:-/tmp}/tm-git.XXXXXX") && chmod 700 "$sn" || exit 125; "#,
+        r#"sc=$sn/common; sg=$sc; mkdir -p "$sc/info" || exit 125; "#,
+        r#"if test "$gd" != "$cdpath"; then sg=$sn/git; mkdir "$sg" && printf '../common\n' >"$sg/commondir" || exit 125; fi; "#,
+    ));
+    for (index, (pin, dest, fallback)) in [
+        (&policy.config, "$sc/config", Some("")),
+        (&policy.worktree_config, "$sg/config.worktree", None),
+        (&policy.info_attributes, "$sc/info/attributes", Some("#")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = remote_snapshot_policy(script, pin, dest, fallback)?;
+        words.insert(offset + 2 + index, path.to_owned());
+    }
+    let _ = write!(
+        script,
+        r#"p=$gd/HEAD; head_id=$({REMOTE_FILE_ID}) || scope_changed; (exec 3<"$p" && test "$({REMOTE_FILE_ID})" = "$head_id" && head -c 4097 <&3 >"$sg/HEAD") && test "$({REMOTE_FILE_ID})" = "$head_id" || scope_changed; "#
+    );
+    script.push_str(concat!(
+        r#"bytes=$(wc -c <"$sg/HEAD") && test "$((bytes))" -le 4096 && chmod 444 "$sg/HEAD" || scope_changed; "#,
+        r#"link_entry() { if test -e "$1" || test -L "$1"; then ln -s -- "$1" "$2" || exit 125; fi; }; "#,
+        r#"for name in objects refs packed-refs shallow modules info/exclude; do link_entry "$cdpath/$name" "$sc/$name"; done; "#,
+        r#"for name in index gitdir MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD REBASE_HEAD BISECT_LOG rebase-merge rebase-apply; do link_entry "$gd/$name" "$sg/$name"; done; "#,
+        r#"for entry in "$gd"/sharedindex.*; do link_entry "$entry" "$sg/${entry##*/}"; done; "#,
+    ));
+    let _ = write!(
+        script,
+        r#"index=0; for word do if test "$index" = "{replacement_index}"; then word=$sg; fi; shift; set -- "$@" "$word"; index=$((index + 1)); done; "#
+    );
+    Ok(())
+}
+
+fn remote_snapshot_policy<'a>(
+    script: &mut String,
+    pin: &'a PathPin,
+    dest: &str,
+    fallback: Option<&str>,
+) -> Result<&'a str, ExecError> {
+    use std::fmt::Write as _;
+    script.push_str("p=$1; shift; ");
+    match pin {
+        PathPin::FileSnapshot { path, id, sha256 }
+            if sha256.len() == 64 && sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            let (device, inode) = (id.device, id.inode);
+            let cap = MAX_PINNED_FILE_BYTES + 1;
+            let _ = write!(
+                script,
+                r#"test "$({REMOTE_FILE_ID})" = "{device}:{inode}" && (exec 3<"$p" && test "$({REMOTE_FILE_ID})" = "{device}:{inode}" && head -c {cap} <&3 >"{dest}") && test "$({REMOTE_FILE_ID})" = "{device}:{inode}" || scope_changed; bytes=$(wc -c <"{dest}") && test "$((bytes))" -lt {cap} || scope_changed; digest=$({{ if command -v sha256sum >/dev/null; then sha256sum; elif command -v shasum >/dev/null; then shasum -a 256; else sha256 -q; fi; }} <"{dest}" 2>/dev/null) && test "${{digest%% *}}" = "{sha256}" && chmod 444 "{dest}" || scope_changed; "#
+            );
+            Ok(path)
+        }
+        PathPin::Absent { path } => {
+            let _ = write!(script, "{{ {REMOTE_PATH_ABSENT}; }} || scope_changed; ");
+            if let Some(fallback) = fallback {
+                let _ = write!(
+                    script,
+                    r#"printf '%s\n' '{fallback}' >"{dest}" && chmod 444 "{dest}" || exit 125; "#
+                );
+            }
+            Ok(path)
+        }
+        _ => Err(pin_changed()),
+    }
 }
 
 impl HostFolders for SshHosts {
@@ -1330,6 +2012,24 @@ impl<L: HostExec, S: HostExec> HostExec for Routed<L, S> {
         match host {
             HostRef::Local => self.local.run(host, request),
             HostRef::Saved(_) => self.saved.run(host, request),
+        }
+    }
+
+    fn bind<'a>(
+        &'a self,
+        host: &'a HostRef,
+        live_only: bool,
+    ) -> BoxFuture<'a, Result<Arc<dyn BoundHostExec>, ExecError>> {
+        match host {
+            HostRef::Local => self.local.bind(host, live_only),
+            HostRef::Saved(_) => self.saved.bind(host, live_only),
+        }
+    }
+
+    fn is_live<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<bool, ExecError>> {
+        match host {
+            HostRef::Local => self.local.is_live(host),
+            HostRef::Saved(_) => self.saved.is_live(host),
         }
     }
 }

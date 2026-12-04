@@ -10,14 +10,18 @@
 //! larger than the window into a program that echoes it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use russh::client::Msg;
-use russh::{Channel, ChannelMsg, ChannelWriteHalf};
-use tauminus_app::ports::{TerminalEvent, TerminalInput, TerminalStream, Terminator};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
+use tauminus_app::ports::{
+    ExecChannelStream, ExecCloseState, ExecEvent, TerminalEvent, TerminalInput, TerminalStream,
+    Terminator,
+};
 use tauminus_charset::Transcoder;
 use tauminus_domain::Encoding;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::debug;
 
 use crate::connection::Connection;
@@ -51,6 +55,166 @@ pub(crate) fn spawn(
         input: input_tx,
         events: events_rx,
         terminator: Box::new(SshTerminator(close)),
+    }
+}
+
+/// An exec channel carries raw bytes, with stderr arriving as extended data.
+pub(crate) fn spawn_exec(
+    channel: Channel<Msg>,
+    connection: Arc<Connection>,
+    stdin: Option<Vec<u8>>,
+    atomic_stdin: bool,
+) -> ExecChannelStream {
+    let (tx, events) = mpsc::channel(EVENT_QUEUE);
+    let (closed_tx, closed) = watch::channel(ExecCloseState::Open);
+    let close = Arc::new(Notify::new());
+    let closing = Arc::clone(&close);
+    tokio::spawn(async move {
+        let _connection = connection;
+        run_exec(channel, stdin, atomic_stdin, tx, closing, closed_tx).await;
+    });
+    ExecChannelStream {
+        events,
+        closed,
+        terminator: Box::new(SshTerminator(close)),
+    }
+}
+
+async fn run_exec(
+    channel: Channel<Msg>,
+    stdin: Option<Vec<u8>>,
+    atomic_stdin: bool,
+    events: mpsc::Sender<ExecEvent>,
+    close: Arc<Notify>,
+    closed: watch::Sender<ExecCloseState>,
+) {
+    // Framed commands reject incomplete input before exec, so EOF lets
+    // their wrapper clean up even when the server ignores TERM.
+    let may_end_incomplete_input = atomic_stdin || stdin.as_ref().is_none_or(Vec::is_empty);
+    let (mut reader, writer) = channel.split();
+    let writer = Arc::new(writer);
+    let input = Arc::clone(&writer);
+    let eof_sent = Arc::new(AtomicBool::new(false));
+    let writing_eof = Arc::clone(&eof_sent);
+    let writing = tokio::spawn(async move {
+        if let Some(bytes) = stdin
+            && input.data_bytes(bytes).await.is_err()
+        {
+            return;
+        }
+        if input.eof().await.is_ok() {
+            writing_eof.store(true, Ordering::Release);
+        }
+    });
+    let mut peer_closed = false;
+    let last = tokio::select! {
+        biased;
+        () = close.notified() => None,
+        last = read_exec_events(&mut reader, &events, &mut peer_closed) => last,
+    };
+    let interrupted = last.is_none();
+    writing.abort();
+    let _ = writing.await;
+    closed.send_replace(ExecCloseState::CloseRequested);
+    if let Some(last) = last {
+        tokio::select! {
+            () = close.notified() => (),
+            _ = events.send(last) => (),
+        }
+    }
+    drop(events);
+    // russh 0.65 removes a locally closed channel from its protocol table
+    // immediately, so its reader cannot observe the reply to that CLOSE.
+    // Request termination without removing the channel, then wait for the
+    // peer to close it. russh acknowledges a peer-initiated CLOSE itself.
+    if peer_closed {
+        closed.send_replace(ExecCloseState::PeerClosed);
+        return;
+    }
+    let drain = drain_to_peer_close(&mut reader);
+    tokio::pin!(drain);
+    if interrupted {
+        let send_eof = may_end_incomplete_input && !eof_sent.load(Ordering::Acquire);
+        let terminate = tokio::time::timeout(CLOSE_DEADLINE, async {
+            writer.signal(Sig::TERM).await?;
+            if send_eof {
+                writer.eof().await?;
+            }
+            Ok::<_, russh::Error>(())
+        });
+        let sent = tokio::select! {
+            () = &mut drain => {
+                closed.send_replace(ExecCloseState::PeerClosed);
+                return;
+            }
+            sent = terminate => matches!(sent, Ok(Ok(()))),
+        };
+        if !sent {
+            closed.send_replace(ExecCloseState::Unresolved);
+        }
+    }
+    if tokio::time::timeout(CLOSE_DEADLINE, &mut drain)
+        .await
+        .is_err()
+    {
+        closed.send_replace(ExecCloseState::Unresolved);
+        drain.await;
+    }
+    closed.send_replace(ExecCloseState::PeerClosed);
+}
+
+async fn read_exec_events(
+    reader: &mut ChannelReadHalf,
+    events: &mpsc::Sender<ExecEvent>,
+    peer_closed: &mut bool,
+) -> Option<ExecEvent> {
+    let mut exit = None;
+    let mut eof = false;
+    while let Some(message) = reader.wait().await {
+        let event = match message {
+            ChannelMsg::Data { data } => ExecEvent::Stdout(data.to_vec()),
+            ChannelMsg::ExtendedData { data, ext: 1 } => ExecEvent::Stderr(data.to_vec()),
+            ChannelMsg::ExitStatus { exit_status } => {
+                exit = Some(ExecEvent::Exited {
+                    code: Some(exit_status),
+                });
+                if eof {
+                    return exit;
+                }
+                continue;
+            }
+            ChannelMsg::ExitSignal { .. } => {
+                exit = Some(ExecEvent::Exited { code: None });
+                if eof {
+                    return exit;
+                }
+                continue;
+            }
+            ChannelMsg::Eof => {
+                eof = true;
+                if exit.is_some() {
+                    return exit;
+                }
+                continue;
+            }
+            ChannelMsg::Failure => return Some(ExecEvent::Rejected),
+            ChannelMsg::Close => {
+                *peer_closed = true;
+                return exit.or(Some(ExecEvent::Lost));
+            }
+            _ => continue,
+        };
+        events.send(event).await.ok()?;
+    }
+    *peer_closed = true;
+    exit.or(Some(ExecEvent::Lost))
+}
+
+async fn drain_to_peer_close(reader: &mut ChannelReadHalf) {
+    while let Some(message) = reader.wait().await {
+        if matches!(message, ChannelMsg::Close) {
+            break;
+        }
     }
 }
 
@@ -174,5 +338,253 @@ async fn forward_input(
         if sent.is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::keys::{Algorithm, PrivateKey, PublicKeyOrCertificate};
+    use russh::{ChannelId, client, server};
+    use std::future::{Future, ready};
+
+    struct Client;
+
+    impl client::Handler for Client {
+        type Error = russh::Error;
+
+        fn check_server_key(
+            &mut self,
+            _: &PublicKeyOrCertificate,
+        ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+            ready(Ok(true))
+        }
+    }
+
+    #[derive(Default)]
+    struct Server(Vec<u8>);
+
+    impl server::Handler for Server {
+        type Error = russh::Error;
+
+        fn auth_none(
+            &mut self,
+            _: &str,
+        ) -> impl Future<Output = Result<server::Auth, Self::Error>> + Send {
+            ready(Ok(server::Auth::Accept))
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
+            _: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            command: &[u8],
+            session: &mut server::Session,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            let result = match command {
+                b"rejected" => session
+                    .channel_failure(channel)
+                    .and_then(|()| session.close(channel)),
+                b"stall peer" => session
+                    .channel_success(channel)
+                    .and_then(|()| session.data(channel, b"waiting".as_slice())),
+                b"close without status" => session.close(channel),
+                b"backpressure" => session.channel_success(channel).and_then(|()| {
+                    for _ in 0..EVENT_QUEUE * 4 {
+                        session.data(channel, vec![b'x'; 8192])?;
+                    }
+                    Ok(())
+                }),
+                _ => session.channel_success(channel),
+            };
+            if command == b"stall peer" {
+                self.0 = b"stalled".to_vec();
+            }
+            ready(result)
+        }
+
+        fn data(
+            &mut self,
+            _: ChannelId,
+            bytes: &[u8],
+            _: &mut server::Session,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            self.0.extend_from_slice(bytes);
+            ready(Ok(()))
+        }
+
+        async fn channel_eof(
+            &mut self,
+            channel: ChannelId,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            if self.0 == b"stalled" {
+                tokio::time::sleep(CLOSE_DEADLINE + Duration::from_millis(400)).await;
+            }
+            session
+                .exit_status_request(channel, 7)
+                .and_then(|()| session.data(channel, std::mem::take(&mut self.0)))
+                .and_then(|()| session.extended_data(channel, 1, b"separate stderr\0".as_slice()))
+                .and_then(|()| session.eof(channel))
+                .and_then(|()| session.close(channel))
+        }
+    }
+
+    async fn exec_test_channel() -> (client::Handle<Client>, Channel<Msg>) {
+        let (left, right) = tokio::io::duplex(64 * 1024);
+        let config = Arc::new(server::Config {
+            keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+            ..server::Config::default()
+        });
+        tokio::spawn(async move {
+            let server = server::run_stream(config, right, Server::default())
+                .await
+                .unwrap();
+            let _ = server.await;
+        });
+        let mut client = client::connect_stream(Arc::new(client::Config::default()), left, Client)
+            .await
+            .unwrap();
+        assert!(client.authenticate_none("test").await.unwrap().success());
+        let channel = client.channel_open_session().await.unwrap();
+        (client, channel)
+    }
+
+    #[tokio::test]
+    async fn exec_stream_sends_raw_stdin_before_eof_and_separates_extended_data() {
+        let (_client, channel) = exec_test_channel().await;
+        channel.exec(true, "echo input after eof").await.unwrap();
+
+        let input = b"message\n\xff\0";
+        let (tx, mut rx) = mpsc::channel(4);
+        let (closed_tx, mut closed) = watch::channel(ExecCloseState::Open);
+        tokio::spawn(run_exec(
+            channel,
+            Some(input.to_vec()),
+            false,
+            tx,
+            Arc::new(Notify::new()),
+            closed_tx,
+        ));
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut output = Vec::new();
+            while let Some(event) = rx.recv().await {
+                output.push(event);
+            }
+            output
+        })
+        .await
+        .unwrap();
+        closed
+            .wait_for(|state| *state == ExecCloseState::PeerClosed)
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            [
+                ExecEvent::Stdout(input.to_vec()),
+                ExecEvent::Stderr(b"separate stderr\0".to_vec()),
+                ExecEvent::Exited { code: Some(7) },
+            ]
+        );
+    }
+    #[tokio::test]
+    async fn exec_rejection_and_close_without_exit_status_are_distinct() {
+        for (command, expected) in [
+            ("rejected", ExecEvent::Rejected),
+            ("close without status", ExecEvent::Lost),
+        ] {
+            let (_client, channel) = exec_test_channel().await;
+            channel.exec(true, command).await.unwrap();
+            let (tx, mut rx) = mpsc::channel(1);
+            let (closed_tx, mut closed) = watch::channel(ExecCloseState::Open);
+            tokio::spawn(run_exec(
+                channel,
+                None,
+                false,
+                tx,
+                Arc::new(Notify::new()),
+                closed_tx,
+            ));
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(event, Some(expected));
+            closed
+                .wait_for(|state| *state == ExecCloseState::PeerClosed)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_close_remains_unresolved_until_a_stalled_peer_can_reply() {
+        let (client, channel) = exec_test_channel().await;
+        channel.exec(true, "stall peer").await.unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (closed_tx, mut closed) = watch::channel(ExecCloseState::Open);
+        let cancel = Arc::new(Notify::new());
+        tokio::spawn(run_exec(
+            channel,
+            None,
+            false,
+            tx,
+            Arc::clone(&cancel),
+            closed_tx,
+        ));
+        assert!(matches!(rx.recv().await, Some(ExecEvent::Stdout(_))));
+        cancel.notify_one();
+        let _client = client;
+        for expected in [
+            ExecCloseState::CloseRequested,
+            ExecCloseState::Unresolved,
+            ExecCloseState::PeerClosed,
+        ] {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                closed.wait_for(|state| *state == expected),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_bridge_signals_close_when_cancelled_with_a_full_output_queue() {
+        let (_client, channel) = exec_test_channel().await;
+        channel.exec(true, "backpressure").await.unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        let (closed_tx, mut closed) = watch::channel(ExecCloseState::Open);
+        let cancel = Arc::new(Notify::new());
+        tokio::spawn(run_exec(
+            channel,
+            None,
+            false,
+            tx,
+            Arc::clone(&cancel),
+            closed_tx,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            cancel.notify_one();
+            closed
+                .wait_for(|state| *state == ExecCloseState::PeerClosed)
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

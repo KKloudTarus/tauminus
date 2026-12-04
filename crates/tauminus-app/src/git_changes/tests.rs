@@ -1,0 +1,1239 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use super::*;
+use crate::ports::{BoxFuture, OutputLimit};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Notify;
+
+const OLD_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NEW_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+struct Script {
+    resolved: watch::Sender<bool>,
+    calls: Mutex<Vec<ExecRequest>>,
+    replies: Mutex<VecDeque<(&'static str, Result<ExecOutput, ExecError>)>>,
+    heads: Mutex<HashMap<String, Vec<u8>>>,
+    present_paths: Mutex<HashSet<String>>,
+    online: AtomicBool,
+    hold_status: AtomicBool,
+    status_started: Notify,
+    release_status: Notify,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Self {
+            resolved: watch::channel(false).0,
+            calls: Mutex::default(),
+            replies: Mutex::default(),
+            heads: Mutex::default(),
+            present_paths: Mutex::default(),
+            online: AtomicBool::new(true),
+            hold_status: AtomicBool::default(),
+            status_started: Notify::new(),
+            release_status: Notify::new(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ScriptedGit(Arc<Script>);
+
+impl HostExec for ScriptedGit {
+    fn run<'a>(
+        &'a self,
+        _host: &'a HostRef,
+        request: ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        BoundHostExec::run(self, request)
+    }
+
+    fn bind<'a>(
+        &'a self,
+        _host: &'a HostRef,
+        _live_only: bool,
+    ) -> BoxFuture<'a, Result<Arc<dyn BoundHostExec>, ExecError>> {
+        Box::pin(async move {
+            if !self.0.online.load(Ordering::SeqCst) {
+                return Err(ExecError::Unreachable("offline".into()));
+            }
+            let bound: Arc<dyn BoundHostExec> = Arc::new(self.clone());
+            Ok(bound)
+        })
+    }
+
+    fn is_live<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async move { Ok(self.0.online.load(Ordering::SeqCst)) })
+    }
+}
+
+impl BoundHostExec for ScriptedGit {
+    fn inspect_file<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<PinnedFile>, ExecError>> {
+        Box::pin(async move {
+            let bytes = if path.ends_with("/.git/HEAD") {
+                Some(b"ref: refs/heads/main\n".to_vec())
+            } else if let Some(root) = path.strip_suffix("/.git/refs/heads/main") {
+                self.0.heads.lock().unwrap().get(root).cloned()
+            } else {
+                None
+            };
+            Ok(bytes.map(|bytes| PinnedFile {
+                id: crate::ports::DirIdentity {
+                    device: 1,
+                    inode: 1,
+                },
+                bytes,
+            }))
+        })
+    }
+
+    fn pending_resolution(&self) -> Option<watch::Receiver<bool>> {
+        Some(self.0.resolved.subscribe())
+    }
+
+    fn path_absent<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        let present = self.0.present_paths.lock().unwrap().contains(path);
+        Box::pin(async move { Ok(!present) })
+    }
+    fn run_cancellable(
+        &self,
+        request: ExecRequest,
+        _cancel: Option<watch::Receiver<bool>>,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
+            let (cwd, command) = command(&request);
+            let command = match (command, request.argv.last().map(String::as_str)) {
+                ("rev-parse", Some("config.worktree")) => "discover",
+                ("rev-parse", Some("--is-inside-work-tree")) => "probe",
+                ("rev-parse", Some("HEAD^{commit}")) => "attr-head",
+                ("rev-parse", Some("BISECT_LOG")) => "publication-paths",
+                ("rev-parse", Some("packed-refs")) => "head-paths",
+                ("config", Some("--list")) => "config-origins",
+                ("status", Some(".gitattributes")) => "attr-status",
+                _ => command,
+            };
+            let output = {
+                let mut replies = self.0.replies.lock().unwrap();
+                if replies
+                    .front()
+                    .is_some_and(|(expected, _)| expected == &command)
+                {
+                    replies.pop_front().unwrap().1
+                } else {
+                    let output = match command {
+                        "discover" => ok(format!(
+                            "{cwd}\n{cwd}/.git\nsha1\ntrue\n{cwd}/.git/info/attributes\n{cwd}/.git/config\n{cwd}/.git/config.worktree\n"
+                        )
+                        .as_bytes()),
+                        "probe" => ok(b"true\n"),
+                        "symbolic-ref" => ok(b"refs/heads/main\n"),
+                        "publication-paths" => ok([
+                            "MERGE_HEAD",
+                            "CHERRY_PICK_HEAD",
+                            "REVERT_HEAD",
+                            "REBASE_HEAD",
+                            "rebase-merge",
+                            "rebase-apply",
+                            "BISECT_LOG",
+                        ]
+                        .map(|path| format!("{cwd}/.git/{path}\n"))
+                        .concat()
+                        .as_bytes()),
+                        "head-paths" => ok(format!(
+                            "{cwd}/.git/HEAD\n{cwd}/.git/refs/heads/main\n{cwd}/.git/packed-refs\n"
+                        ).as_bytes()),
+                        "rev-parse" if request.argv.last().is_some_and(|word| word == "HEAD") => {
+                            output(1, b"", b"")
+                        }
+                        "config" | "attr-head" => output(1, b"", b""),
+                        "hook" if request.argv.iter().any(|word| word == "list") => {
+                            output(1, b"", b"")
+                        }
+                        "hook" | "ls-tree" | "diff-tree" | "attr-status" | "config-origins" => ok(b""),
+                        "ls-files" => {
+                            let paths = request.argv.split(|word| word == "--").nth(1).unwrap();
+                            ok(format!("{}\0", paths.join("\0")).as_bytes())
+                        }
+                        _ => panic!(
+                            "unexpected Git invocation: {:?}, pending: {:?}",
+                            request.argv,
+                            replies.front()
+                        ),
+                    };
+                    Ok(output)
+                }
+            };
+            if command == "rev-parse"
+                && request.argv.last().is_some_and(|word| word == "HEAD")
+                && let Ok(out) = &output
+            {
+                let mut heads = self.0.heads.lock().unwrap();
+                if out.code == Some(0) {
+                    heads.insert(cwd.to_owned(), out.stdout.clone());
+                } else {
+                    heads.remove(cwd);
+                }
+            }
+            let hold = command == "status" && self.0.hold_status.swap(false, Ordering::SeqCst);
+            self.0.calls.lock().unwrap().push(request);
+            if hold {
+                self.0.status_started.notify_one();
+                self.0.release_status.notified().await;
+            }
+            output
+        })
+    }
+}
+
+fn output(code: i32, stdout: &[u8], stderr: &[u8]) -> ExecOutput {
+    ExecOutput {
+        post_pin_error: None,
+        code: Some(code),
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+        truncated: false,
+        stopped_at_cap: false,
+    }
+}
+
+fn ok(bytes: &[u8]) -> ExecOutput {
+    output(0, bytes, b"")
+}
+
+fn scope(path: &str) -> ProjectScope {
+    ProjectScope {
+        host: HostRef::Local,
+        root: HostPath::parse(OsFamily::Posix, path).unwrap(),
+    }
+}
+
+fn setup(
+    replies: impl IntoIterator<Item = (&'static str, ExecOutput)>,
+) -> (Arc<Script>, GitChanges, ProjectId, ProjectScope) {
+    let exec = ScriptedGit::default();
+    exec.0.replies.lock().unwrap().extend(
+        replies
+            .into_iter()
+            .map(|(command, reply)| (command, Ok(reply))),
+    );
+    let git = GitChanges::new(Arc::new(exec.clone()));
+    (exec.0, git, ProjectId::home(), scope("/repo"))
+}
+
+fn command(request: &ExecRequest) -> (&str, &str) {
+    let index = request.argv.iter().position(|word| word == "-C").unwrap();
+    (&request.argv[index + 1], &request.argv[index + 2])
+}
+
+#[tokio::test]
+async fn every_read_after_discovery_is_pinned_and_disables_configured_filters() {
+    let (exec, git, id, scope) = setup([
+        (
+            "config",
+            ok(b"filter.probe.clean\0filter.My.Filter.process\0filter.probe.required\0"),
+        ),
+        ("status", ok(b"? literal\0")),
+    ]);
+    let status = git
+        .status(&id, &scope, RefreshTrigger::Manual)
+        .await
+        .unwrap();
+    assert_eq!(status.status.entries[0].path, "literal");
+    let calls = exec.calls.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|r| command(r).1).collect::<Vec<_>>(),
+        [
+            "rev-parse",
+            "rev-parse",
+            "config",
+            "config",
+            "rev-parse",
+            "status"
+        ]
+    );
+    for request in calls.iter() {
+        for pair in [
+            ("GIT_OPTIONAL_LOCKS", "0"),
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_ALLOW_PROTOCOL", ""),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+            ("LC_MESSAGES", "C"),
+        ] {
+            assert!(request.env.contains(&(pair.0.into(), pair.1.into())));
+        }
+        for arg in [
+            "credential.helper=",
+            "diff.external=",
+            "core.fsmonitor=false",
+            "core.hooksPath=/dev/null",
+            "--no-optional-locks",
+            "--no-pager",
+        ] {
+            assert!(request.argv.iter().any(|word| word == arg));
+        }
+        assert!(request.env_remove.iter().any(|name| name == "LC_ALL"));
+        for name in ["GIT_ATTR_GLOBAL", "GIT_ATTR_SYSTEM"] {
+            assert!(request.env_remove.iter().any(|removed| removed == name));
+        }
+    }
+    for request in &calls[5..] {
+        assert!(request.git_snapshot.is_some());
+        assert!(
+            request
+                .argv
+                .contains(&format!("--attr-source={EMPTY_TREE_SHA1}"))
+        );
+        assert!(
+            request
+                .argv
+                .contains(&"core.attributesFile=/dev/null".to_owned())
+        );
+        assert!(
+            request
+                .env
+                .contains(&("GIT_ATTR_NOSYSTEM".into(), "1".into()))
+        );
+        assert!(
+            request
+                .argv
+                .windows(2)
+                .any(|pair| pair == ["--git-dir", "/repo/.git"])
+        );
+        assert!(
+            request
+                .argv
+                .windows(2)
+                .any(|pair| pair == ["--work-tree", "/repo"])
+        );
+    }
+    for filter in ["probe", "My.Filter"] {
+        for suffix in ["clean=", "smudge=", "process=", "required=false"] {
+            assert!(calls[5].argv.contains(&format!("filter.{filter}.{suffix}")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejects_unconditional_worktree_override_and_ambiguous_filter_subsections() {
+    for keys in [
+        b"core.worktree\0".as_slice(),
+        b"filter.My=Filter.process\0",
+        b"filter.My\nFilter.clean\0",
+    ] {
+        let (exec, git, id, scope) = setup([("config", ok(keys))]);
+        assert!(matches!(
+            git.status(&id, &scope, RefreshTrigger::Manual).await,
+            Err(GitError::Unavailable(_))
+        ));
+        assert_eq!(exec.calls.lock().unwrap().len(), 4);
+    }
+}
+
+#[test]
+fn clean_filter_configuration_uses_effective_values_independently_of_other_properties() {
+    let (all, active) = configured_filters(&ok(
+        b"filter.disabled.clean\nconvert\0filter.disabled.clean\n\0filter.disabled.smudge\nkeep\0filter.process.process\nconvert\0filter.process.clean\0filter.clean.clean\nconvert\nwith arguments\0filter.clean.required\nfalse\0",
+    ))
+    .unwrap();
+    assert_eq!(
+        all,
+        BTreeSet::from(["clean".into(), "disabled".into(), "process".into()])
+    );
+    assert_eq!(active, BTreeSet::from(["clean".into(), "process".into()]));
+}
+
+#[tokio::test]
+async fn output_cap_with_exit_one_is_only_accepted_after_intentional_stop() {
+    for stopped_at_cap in [true, false] {
+        let capped = ExecOutput {
+            truncated: true,
+            stopped_at_cap,
+            ..output(1, b"? file\0", b"")
+        };
+        let (_, git, id, scope) = setup([("status", capped)]);
+        let status = git.status(&id, &scope, RefreshTrigger::Manual).await;
+        if stopped_at_cap {
+            assert!(status.unwrap().status.truncated);
+        } else {
+            assert!(matches!(
+                status,
+                Err(GitError::CommandFailed { code: Some(1), .. })
+            ));
+        }
+    }
+    for stopped_at_cap in [true, false] {
+        let capped = ExecOutput {
+            truncated: true,
+            stopped_at_cap,
+            ..output(1, b"500\t40\tfile\n\ndiff --git a/file b/file\n", b"")
+        };
+        let (_, git, id, scope) = setup([
+            ("status", ok(b"")),
+            (
+                "status",
+                ok(format!("# branch.oid {OLD_HEAD}\0").as_bytes()),
+            ),
+            ("diff", capped),
+        ]);
+        let diff = git.diff(&id, &scope, "file", DiffScope::Head).await;
+        if stopped_at_cap {
+            assert!(matches!(
+                diff.unwrap().content,
+                DiffContent::TooLarge {
+                    stats: Some(DiffStats {
+                        additions: 500,
+                        deletions: 40,
+                        ..
+                    }),
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(
+                diff,
+                Err(GitError::CommandFailed { code: Some(1), .. })
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn diff_propagates_connection_loss_and_timeout() {
+    for error in [ExecError::TimedOut, ExecError::Unreachable("lost".into())] {
+        let (exec, git, id, scope) = setup([
+            ("status", ok(b"")),
+            (
+                "status",
+                ok(format!("# branch.oid {OLD_HEAD}\0").as_bytes()),
+            ),
+        ]);
+        exec.replies
+            .lock()
+            .unwrap()
+            .push_back(("diff", Err(error.clone())));
+        assert_eq!(
+            git.diff(&id, &scope, "file", DiffScope::Head).await,
+            Err(error.into())
+        );
+    }
+}
+
+#[tokio::test]
+async fn index_commands_send_one_literal_nul_selection_and_never_enable_hooks() {
+    let path = "- literal\n'; other";
+    let branch = ok(format!("# branch.oid {OLD_HEAD}\0").as_bytes());
+    let (exec, git, id, scope) = setup([
+        ("status", branch.clone()),
+        ("status", ok(b"")),
+        ("update-index", ok(b"")),
+        ("status", branch),
+        ("status", ok(b"")),
+        ("rev-parse", oid(OLD_HEAD)),
+        ("update-index", ok(b"")),
+    ]);
+    let paths = [path.to_owned(), path.to_owned()];
+    git.stage(&id, &scope, &paths).await.unwrap();
+    git.unstage(&id, &scope, &paths).await.unwrap();
+    let calls = exec.calls.lock().unwrap();
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|request| command(request).1 == "update-index")
+        .collect();
+    let [stage, unstage] = writes.as_slice() else {
+        panic!("expected exactly two index writes");
+    };
+    assert!(
+        stage
+            .argv
+            .ends_with(&["--add".into(), "-z".into(), "--stdin".into()])
+    );
+    assert_eq!(stage.stdin.as_deref(), Some(format!("{path}\0").as_bytes()));
+    assert!(
+        unstage
+            .argv
+            .ends_with(&["-z".into(), "--index-info".into()])
+    );
+    assert_eq!(
+        unstage.stdin.as_deref(),
+        Some(format!("0 {}\t{path}\0", "0".repeat(40)).as_bytes())
+    );
+    for request in writes {
+        assert!(request.atomic_stdin);
+        assert_eq!(request.stdout_limit, OutputLimit::Drain);
+        assert!(request.argv.contains(&"core.hooksPath=/dev/null".into()));
+        assert!(
+            request
+                .env
+                .contains(&("GIT_LITERAL_PATHSPECS".into(), "1".into()))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn offline_refresh_is_dropped_before_reconnect_inside_debounce() {
+    let (exec, git, id, mut scope) =
+        setup([("status", ok(b"? before\0")), ("status", ok(b"? after\0"))]);
+    scope.host = HostRef::Saved(tauminus_domain::HostId::parse("saved").unwrap());
+    git.status(&id, &scope, RefreshTrigger::Manual)
+        .await
+        .unwrap();
+    exec.online.store(false, Ordering::SeqCst);
+    let stale = git
+        .status(&id, &scope, RefreshTrigger::EditorSaved)
+        .await
+        .unwrap();
+    assert!(stale.stale);
+    assert_eq!(stale.status.entries[0].path, "before");
+    tokio::time::advance(Duration::from_millis(100)).await;
+    exec.online.store(true, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_millis(1_000)).await;
+    assert_eq!(exec.calls.lock().unwrap().len(), 6);
+    let fresh = git
+        .status(&id, &scope, RefreshTrigger::AgentTurnEnded)
+        .await
+        .unwrap();
+    assert!(!fresh.stale);
+    assert_eq!(fresh.status.entries[0].path, "after");
+    assert_eq!(exec.calls.lock().unwrap().len(), 12);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unresolved_write_fences_stage_and_commit_until_the_peer_closes() {
+    let (exec, git, id, mut scope) = setup([]);
+    scope.host = HostRef::Saved(tauminus_domain::HostId::parse("saved").unwrap());
+    exec.replies.lock().unwrap().extend([
+        ("status", Ok(ok(b"? file\0"))),
+        ("status", Ok(ok(b"? file\0"))),
+        (
+            "update-index",
+            Err(ExecError::Unresolved("peer did not close".into())),
+        ),
+        ("status", Ok(ok(b"? file\0"))),
+        ("status", Ok(ok(b"? file\0"))),
+        ("update-index", Ok(ok(b""))),
+    ]);
+    let files = ["file".into()];
+    assert!(matches!(
+        git.stage(&id, &scope, &files).await,
+        Err(GitError::Unavailable(_))
+    ));
+    git.forget(&id);
+    let alias = ProjectId::parse("alias").unwrap();
+    assert!(matches!(
+        git.stage(&alias, &scope, &files).await,
+        Err(GitError::Unavailable(_))
+    ));
+    assert!(matches!(
+        git.commit(&id, &scope, "message").await,
+        Err(GitError::Unavailable(_))
+    ));
+    exec.resolved.send_replace(true);
+    git.stage(&id, &scope, &files).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retired_project_cannot_dispatch_after_preflight() {
+    let (exec, git, id, scope) = setup([
+        ("status", ok(b"? file\0")),
+        ("status", ok(b"? file\0")),
+        ("update-index", ok(b"")),
+    ]);
+    exec.hold_status.store(true, Ordering::SeqCst);
+    let git = Arc::new(git);
+    let write = {
+        let (git, id, scope) = (git.clone(), id.clone(), scope.clone());
+        tokio::spawn(async move { git.stage(&id, &scope, &["file".into()]).await })
+    };
+    exec.status_started.notified().await;
+    git.forget(&id);
+    exec.release_status.notify_one();
+    assert!(matches!(
+        write.await.unwrap(),
+        Err(GitError::Unavailable(_))
+    ));
+    assert!(
+        !exec
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| command(r).1 == "update-index")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn scope_persistence_waits_for_retired_preflight_and_blocks_new_dispatch() {
+    let (exec, git, id, scope) = setup([("status", ok(b"? file\0"))]);
+    let state = git.project(&id, &scope).unwrap();
+    let mut retired = state.retired.subscribe();
+    exec.hold_status.store(true, Ordering::SeqCst);
+    let git = Arc::new(git);
+    let write = {
+        let (git, id, scope) = (git.clone(), id.clone(), scope.clone());
+        tokio::spawn(async move { git.stage(&id, &scope, &["file".into()]).await })
+    };
+    exec.status_started.notified().await;
+    let persistence = {
+        let (git, id) = (git.clone(), id.clone());
+        tokio::spawn(async move {
+            {
+                let _fence = git.fence(&[id]).await;
+                true
+            }
+        })
+    };
+    retired.wait_for(|value| *value).await.unwrap();
+    assert!(!persistence.is_finished());
+    assert!(matches!(
+        git.stage(&id, &scope, &["file".into()]).await,
+        Err(GitError::Unavailable(_))
+    ));
+    exec.release_status.notify_one();
+    assert!(matches!(
+        write.await.unwrap(),
+        Err(GitError::Unavailable(_))
+    ));
+    assert!(persistence.await.unwrap());
+    assert_eq!(exec.calls.lock().unwrap().len(), 6);
+}
+
+#[tokio::test(start_paused = true)]
+async fn newer_offline_observation_fences_refresh_publication() {
+    let (exec, git, id, mut scope) = setup([
+        ("status", ok(b"? v1\0")),
+        ("status", ok(b"? v2\0")),
+        ("status", ok(b"? v3\0")),
+    ]);
+    scope.host = HostRef::Saved(tauminus_domain::HostId::parse("saved").unwrap());
+    git.status(&id, &scope, RefreshTrigger::Manual)
+        .await
+        .unwrap();
+    exec.hold_status.store(true, Ordering::SeqCst);
+    let git = Arc::new(git);
+    let in_flight = {
+        let (git, id, scope) = (git.clone(), id.clone(), scope.clone());
+        tokio::spawn(async move {
+            git.status(&id, &scope, RefreshTrigger::Manual)
+                .await
+                .unwrap()
+        })
+    };
+    exec.status_started.notified().await;
+    exec.online.store(false, Ordering::SeqCst);
+    let offline = git
+        .status(&id, &scope, RefreshTrigger::EditorSaved)
+        .await
+        .unwrap();
+    exec.release_status.notify_one();
+    for result in [
+        offline,
+        in_flight.await.unwrap(),
+        git.status(&id, &scope, RefreshTrigger::EditorSaved)
+            .await
+            .unwrap(),
+    ] {
+        assert!(result.stale);
+        assert_eq!(result.status.entries[0].path, "v1");
+    }
+    exec.online.store(true, Ordering::SeqCst);
+    let fresh = git
+        .status(&id, &scope, RefreshTrigger::Manual)
+        .await
+        .unwrap();
+    assert!(!fresh.stale);
+    assert_eq!(fresh.status.entries[0].path, "v3");
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_refresh_waits_for_in_flight_status_and_merges_pending_events() {
+    let (exec, git, id, scope) =
+        setup([("status", ok(b"? before\0")), ("status", ok(b"? after\0"))]);
+    exec.hold_status.store(true, Ordering::SeqCst);
+    let git = Arc::new(git);
+    let request = |trigger| {
+        let (git, id, scope) = (git.clone(), id.clone(), scope.clone());
+        tokio::spawn(async move { git.status(&id, &scope, trigger).await.unwrap() })
+    };
+    let before = request(RefreshTrigger::Manual);
+    exec.status_started.notified().await;
+    let command = request(RefreshTrigger::CommandEnded);
+    let manual = request(RefreshTrigger::Manual);
+    let agent = request(RefreshTrigger::AgentTurnEnded);
+    tokio::task::yield_now().await;
+    assert_eq!(exec.calls.lock().unwrap().len(), 6);
+    let now = Instant::now();
+    exec.release_status.notify_one();
+    assert_eq!(before.await.unwrap().status.entries[0].path, "before");
+    for result in [command, manual, agent] {
+        assert_eq!(result.await.unwrap().status.entries[0].path, "after");
+    }
+    assert_eq!(Instant::now(), now);
+    assert_eq!(exec.calls.lock().unwrap().len(), 12);
+}
+
+#[test]
+fn cache_evicts_lru_snapshots_by_entry_byte_and_project_budgets_and_forgets_state() {
+    let (_, git, _, scope) = setup([]);
+    for (items, path_bytes, projects) in [(20_000, 3, 4), (8_000, 2_000, 4), (1, 3, 70)] {
+        for n in 0..projects {
+            let id = ProjectId::parse(&format!("repo-{n}")).unwrap();
+            let state = git.project(&id, &scope).unwrap();
+            let status = GitStatus {
+                entries: vec![
+                    GitStatusEntry {
+                        path: "x".repeat(path_bytes),
+                        orig_path: None,
+                        state: GitFileState::Modified,
+                        staged: false,
+                        exact_path: true,
+                    };
+                    items
+                ],
+                ..GitStatus::default()
+            };
+            git.projects.lock().unwrap().store(
+                &state,
+                CachedGitStatus {
+                    status: Arc::new(status),
+                    stale: false,
+                },
+            );
+        }
+        let r = git.projects.lock().unwrap();
+        let gauges: Vec<_> =
+            r.states
+                .values()
+                .filter_map(|state| {
+                    let guard = state.cache();
+                    guard.last_status.as_ref().map(|snapshot| {
+                        (snapshot.value.status.entries.len(), snapshot.approx_bytes)
+                    })
+                })
+                .collect();
+        assert!(gauges.len() <= MAX_CACHED_PROJECTS);
+        assert!(gauges.iter().map(|g| g.0).sum::<usize>() <= MAX_CACHED_STATUS_ENTRIES);
+        assert!(gauges.iter().map(|g| g.1).sum::<usize>() <= MAX_CACHED_STATUS_BYTES);
+        assert!(!r.states.contains_key(&ProjectId::parse("repo-0").unwrap()));
+        drop(r);
+        for n in 0..projects {
+            git.forget(&ProjectId::parse(&format!("repo-{n}")).unwrap());
+        }
+        assert!(git.projects.lock().unwrap().states.is_empty());
+    }
+}
+
+const OLD_TREE: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const NEW_TREE: &str = "dddddddddddddddddddddddddddddddddddddddd";
+const ADVANCED_HEAD: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const MISSING_OPS: &[u8] =
+    b"MERGE_HEAD missing\nCHERRY_PICK_HEAD missing\nREVERT_HEAD missing\nREBASE_HEAD missing\n";
+
+fn oid(value: &str) -> ExecOutput {
+    ok(format!("{value}\n").as_bytes())
+}
+
+fn commit_preflight(cleaned: &[u8]) -> [(&'static str, ExecOutput); 14] {
+    [
+        ("rev-parse", oid(OLD_HEAD)),
+        ("status", ok(b"1 M. N... 100644 100644 100644 a b file\0")),
+        ("cat-file", ok(MISSING_OPS)),
+        ("status", ok(b"On branch main\n")),
+        ("stripspace", ok(cleaned)),
+        ("cat-file", ok(MISSING_OPS)),
+        ("status", ok(b"On branch main\n")),
+        ("rev-parse", oid(OLD_HEAD)),
+        ("write-tree", oid(NEW_TREE)),
+        ("rev-parse", oid(OLD_TREE)),
+        ("commit-tree", oid(NEW_HEAD)),
+        ("cat-file", ok(MISSING_OPS)),
+        ("status", ok(b"On branch main\n")),
+        ("rev-parse", oid(OLD_HEAD)),
+    ]
+}
+
+#[tokio::test]
+async fn successful_ref_update_with_failed_post_pin_is_reconciled_on_retry() {
+    for error in [
+        ExecError::ScopeChanged("directory changed".into()),
+        ExecError::Unreachable("link lost".into()),
+    ] {
+        let (exec, git, id, scope) = setup(commit_preflight(b"change\n"));
+        let mut published = ok(b"");
+        published.post_pin_error = Some(error.clone());
+        exec.replies.lock().unwrap().extend([
+            ("update-ref", Ok(published)),
+            ("rev-parse", Err(error)),
+            ("status", Ok(ok(b""))),
+            ("rev-parse", Ok(oid(NEW_HEAD))),
+            ("merge-base", Ok(ok(b""))),
+        ]);
+        let result = git.commit(&id, &scope, "change").await;
+        assert!(
+            matches!(result, Err(GitError::Unavailable(message)) if message.contains("retry will reconcile"))
+        );
+        let state = git.project(&id, &scope).unwrap();
+        assert!(state.cache().pending_commit.is_some());
+        git.status(&id, &scope, RefreshTrigger::Manual)
+            .await
+            .unwrap();
+        assert!(state.cache().pending_commit.is_some());
+        assert_eq!(
+            git.commit(&id, &scope, "change").await.unwrap().summary,
+            "change"
+        );
+        assert!(state.cache().pending_commit.is_none());
+        for word in ["commit-tree", "update-ref"] {
+            assert_eq!(
+                exec.calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|request| command(request).1 == word)
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn index_writes_mark_cached_status_unverified_after_a_successful_exit() {
+    for (unstage, error) in [
+        (false, ExecError::ScopeChanged("directory changed".into())),
+        (true, ExecError::ScopeChanged("directory changed".into())),
+        (false, ExecError::Unreachable("link lost".into())),
+        (true, ExecError::Unreachable("link lost".into())),
+    ] {
+        let scope_changed = matches!(error, ExecError::ScopeChanged(_));
+        let mut written = ok(b"");
+        written.post_pin_error = Some(error);
+        let (_, git, id, scope) = setup([
+            ("status", ok(b"? file\0")),
+            ("status", ok(b"? file\0")),
+            ("status", ok(b"? file\0")),
+            ("update-index", written),
+        ]);
+        git.status(&id, &scope, RefreshTrigger::Manual)
+            .await
+            .unwrap();
+        let paths = ["file".into()];
+        let result = if unstage {
+            git.unstage(&id, &scope, &paths).await
+        } else {
+            git.stage(&id, &scope, &paths).await
+        };
+        assert!(
+            matches!(result, Err(GitError::Unavailable(message)) if message.contains("index update exited cleanly"))
+        );
+        let state = git.project(&id, &scope).unwrap();
+        let cache = state.cache();
+        if scope_changed {
+            assert!(cache.repo.is_none());
+            assert!(cache.last_status.is_none());
+        } else {
+            assert!(cache.last_status.as_ref().unwrap().value.stale);
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_discards_successful_output_when_its_post_pin_fails() {
+    let mut tainted = ok(b"? file\0");
+    tainted.post_pin_error = Some(ExecError::ScopeChanged("attributes changed".into()));
+    let (_, git, id, scope) = setup([("status", tainted)]);
+    let result = git.status(&id, &scope, RefreshTrigger::Manual).await;
+    assert!(
+        matches!(result, Err(GitError::Unavailable(message)) if message == "attributes changed")
+    );
+    assert!(
+        git.project(&id, &scope)
+            .unwrap()
+            .cache()
+            .last_status
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn disconnected_commit_survives_status_refresh_and_confirms_once_by_oid() {
+    let (exec, git, id, scope) = setup(commit_preflight(b"change\n"));
+    exec.replies.lock().unwrap().extend([
+        ("update-ref", Err(ExecError::Unreachable("lost".into()))),
+        (
+            "status",
+            Ok(ok(format!("# branch.oid {NEW_HEAD}\0").as_bytes())),
+        ),
+        ("rev-parse", Ok(oid(NEW_HEAD))),
+        ("merge-base", Ok(ok(b""))),
+        ("rev-parse", Ok(oid(NEW_HEAD))),
+        ("status", Ok(ok(b""))),
+        ("cat-file", Ok(ok(MISSING_OPS))),
+        ("status", Ok(ok(b"On branch main\n"))),
+    ]);
+    assert!(matches!(
+        git.commit(&id, &scope, "change").await,
+        Err(GitError::Unreachable(_))
+    ));
+    assert_eq!(
+        git.status(&id, &scope, RefreshTrigger::Manual)
+            .await
+            .unwrap()
+            .status
+            .entries,
+        [],
+    );
+    assert_eq!(
+        git.commit(&id, &scope, "change").await.unwrap().summary,
+        "change"
+    );
+    assert_eq!(
+        git.commit(&id, &scope, "change").await,
+        Err(GitError::NothingStaged)
+    );
+    let calls = exec.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|r| command(r).1 == "update-ref")
+            .count(),
+        1
+    );
+    assert!(calls.iter().any(|r| {
+        r.argv
+            .windows(4)
+            .any(|words| words == ["merge-base", "--is-ancestor", NEW_HEAD, NEW_HEAD])
+    }));
+    assert!(
+        git.project(&id, &scope)
+            .unwrap()
+            .cache()
+            .pending_commit
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn timed_out_ref_update_clears_pending_after_confirming_it_was_not_published() {
+    let (exec, git, id, scope) = setup(commit_preflight(b"change\n"));
+    exec.replies.lock().unwrap().extend([
+        ("update-ref", Err(ExecError::TimedOut)),
+        ("rev-parse", Ok(oid(OLD_HEAD))),
+        ("merge-base", Ok(output(1, b"", b""))),
+    ]);
+    assert_eq!(
+        git.commit(&id, &scope, "change").await,
+        Err(GitError::TimedOut)
+    );
+    assert!(
+        git.project(&id, &scope)
+            .unwrap()
+            .cache()
+            .pending_commit
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn commit_reconciliation_does_not_misattribute_other_commit_with_same_message() {
+    let (exec, git, id, scope) = setup(commit_preflight(b"same message\n"));
+    exec.replies.lock().unwrap().extend([
+        ("update-ref", Err(ExecError::Unreachable("lost".into()))),
+        ("rev-parse", Ok(oid(ADVANCED_HEAD))),
+        ("merge-base", Ok(output(1, b"", b""))),
+        ("rev-parse", Ok(oid(ADVANCED_HEAD))),
+        ("status", Ok(ok(b""))),
+        ("cat-file", Ok(ok(MISSING_OPS))),
+        ("status", Ok(ok(b"On branch main\n"))),
+    ]);
+    assert!(matches!(
+        git.commit(&id, &scope, "same message").await,
+        Err(GitError::Unreachable(_))
+    ));
+    assert_eq!(
+        git.commit(&id, &scope, "same message").await,
+        Err(GitError::NothingStaged)
+    );
+    assert!(
+        git.project(&id, &scope)
+            .unwrap()
+            .cache()
+            .pending_commit
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn diff_and_stage_still_work_when_untracked_files_truncate_full_status() {
+    let untracked = ok(b"? fresh.txt\0");
+    let full_truncated = ExecOutput {
+        truncated: true,
+        stopped_at_cap: true,
+        ..ok(b"? other.txt\0")
+    };
+    let tracked_ok = ok(format!("# branch.oid {OLD_HEAD}\0").as_bytes());
+    let head = ok(format!("{OLD_HEAD}\n").as_bytes());
+    let no_index = output(
+        1,
+        b"1\t0\t/dev/null => fresh.txt\n\ndiff --git a/fresh.txt b/fresh.txt\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/fresh.txt\n@@ -0,0 +1 @@\n+hello\n",
+        b"",
+    );
+    let (exec, git, id, scope) = setup([
+        // diff()
+        ("status", untracked.clone()),
+        ("status", full_truncated.clone()),
+        ("rev-parse", head),
+        ("diff", ok(b"")),
+        ("diff", no_index),
+        // stage()
+        ("status", full_truncated),
+        ("status", tracked_ok),
+        ("status", untracked),
+        ("update-index", ok(b"")),
+    ]);
+    let diff = git
+        .diff(&id, &scope, "fresh.txt", DiffScope::Head)
+        .await
+        .unwrap();
+    assert!(matches!(diff.content, DiffContent::Patch { .. }));
+    git.stage(&id, &scope, &["fresh.txt".into()]).await.unwrap();
+    let calls = exec.calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .filter(|r| command(r).1 == "status")
+            .any(|r| r.argv.iter().any(|arg| arg == "--untracked-files=no"))
+    );
+}
+
+#[tokio::test]
+async fn commit_reconciliation_confirms_when_head_advances_after_publication() {
+    let message = "subject  \r\n\r\nbody \r\n";
+    let (exec, git, id, scope) = setup(commit_preflight(b"subject\n\nbody\n"));
+    exec.replies.lock().unwrap().extend([
+        ("update-ref", Err(ExecError::Unreachable("lost".into()))),
+        ("rev-parse", Ok(oid(ADVANCED_HEAD))),
+        ("merge-base", Ok(ok(b""))),
+    ]);
+    assert!(matches!(
+        git.commit(&id, &scope, message).await,
+        Err(GitError::Unreachable(_))
+    ));
+    assert_eq!(
+        git.commit(&id, &scope, message).await.unwrap().summary,
+        "subject"
+    );
+    assert!(exec.calls.lock().unwrap().iter().any(|r| {
+        r.argv
+            .windows(4)
+            .any(|words| words == ["merge-base", "--is-ancestor", NEW_HEAD, ADVANCED_HEAD])
+    }));
+    assert!(
+        git.project(&id, &scope)
+            .unwrap()
+            .cache()
+            .pending_commit
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn commit_reconciliation_clears_pending_when_unreferenced_oid_was_pruned() {
+    let (exec, git, id, scope) = setup(commit_preflight(b"change\n"));
+    exec.replies.lock().unwrap().extend([
+        ("update-ref", Err(ExecError::Unreachable("lost".into()))),
+        ("rev-parse", Ok(oid(OLD_HEAD))),
+        (
+            "merge-base",
+            Ok(output(
+                128,
+                b"",
+                b"fatal: Not a valid commit name bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+            )),
+        ),
+        ("rev-parse", Ok(output(1, b"", b""))),
+        ("rev-parse", Ok(oid(OLD_HEAD))),
+        ("status", Ok(ok(b""))),
+        ("cat-file", Ok(ok(MISSING_OPS))),
+        ("status", Ok(ok(b"On branch main\n"))),
+    ]);
+    assert!(matches!(
+        git.commit(&id, &scope, "change").await,
+        Err(GitError::Unreachable(_))
+    ));
+    assert_eq!(
+        git.commit(&id, &scope, "change").await,
+        Err(GitError::NothingStaged)
+    );
+    assert!(
+        git.project(&id, &scope)
+            .unwrap()
+            .cache()
+            .pending_commit
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn commit_falls_back_to_hook_paths_when_git_hook_list_is_unsupported() {
+    let preflight = [
+        ("rev-parse", ok(format!("{OLD_HEAD}\n").as_bytes())),
+        ("status", ok(b"1 A. N... 000000 100644 100644 0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 a\0")),
+        ("cat-file", ok(MISSING_OPS)),
+        ("status", ok(b"On branch main\n")),
+        ("config", output(1, b"", b"")),
+        ("stripspace", ok(b"change\n")),
+        ("config", output(1, b"", b"")),
+    ];
+    let (exec, git, id, scope) = setup(preflight.clone());
+    exec.replies.lock().unwrap().extend([
+        (
+            "hook",
+            Ok(output(129, b"", b"error: unknown subcommand: `list'\n")),
+        ),
+        (
+            "rev-parse",
+            Ok(ok(
+                b"/repo/.git/hooks/prepare-commit-msg\n/repo/.git/hooks/commit-msg\n",
+            )),
+        ),
+        ("hook", Ok(ok(b""))),
+        ("cat-file", Ok(ok(MISSING_OPS))),
+        ("status", Ok(ok(b"On branch main\n"))),
+        ("rev-parse", Ok(oid(OLD_HEAD))),
+        ("write-tree", Ok(oid(NEW_TREE))),
+        ("rev-parse", Ok(oid(OLD_TREE))),
+        ("commit-tree", Ok(oid(NEW_HEAD))),
+        ("cat-file", Ok(ok(MISSING_OPS))),
+        ("status", Ok(ok(b"On branch main\n"))),
+        ("rev-parse", Ok(oid(OLD_HEAD))),
+        ("update-ref", Ok(ok(b""))),
+        ("hook", Ok(ok(b""))),
+    ]);
+    assert_eq!(
+        git.commit(&id, &scope, "change").await.unwrap().summary,
+        "change"
+    );
+
+    let (exec, git, id, scope) = setup(preflight);
+    exec.present_paths
+        .lock()
+        .unwrap()
+        .insert("/repo/.git/hooks/commit-msg".into());
+    exec.replies.lock().unwrap().extend([
+        (
+            "hook",
+            Ok(output(129, b"", b"error: unknown subcommand: `list'\n")),
+        ),
+        (
+            "rev-parse",
+            Ok(ok(
+                b"/repo/.git/hooks/prepare-commit-msg\n/repo/.git/hooks/commit-msg\n",
+            )),
+        ),
+    ]);
+    assert_eq!(
+        git.commit(&id, &scope, "change").await,
+        Err(GitError::Unavailable(
+            "Git commit-msg hooks require a terminal commit".into(),
+        ))
+    );
+}
+
+#[tokio::test]
+async fn old_git_on_a_saved_host_reports_the_missing_safe_attribute_capability() {
+    let (_, git, id, mut scope) = setup([
+        ("probe", output(129, b"", b"unknown option")),
+        ("--version", ok(b"git version 2.39.5\n")),
+    ]);
+    scope.host = HostRef::Saved(tauminus_domain::HostId::parse("saved").unwrap());
+    let error = git
+        .status(&id, &scope, RefreshTrigger::Manual)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, GitError::Unavailable(ref message)
+        if message.contains("Git 2.41") && message.contains("2.39.5")));
+}
+
+#[tokio::test]
+async fn synced_scope_changes_retire_paused_writes_and_reject_delayed_requests() {
+    for remove in [false, true] {
+        let (projects, project) = crate::projects::tests::saved_project_fixture().await;
+        let projects = Arc::new(projects);
+        let exec = ScriptedGit::default();
+        exec.0
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(("status", Ok(ok(b"? file\0"))));
+        exec.0.hold_status.store(true, Ordering::SeqCst);
+        let git = Arc::new(GitChanges::new(Arc::new(exec.clone())));
+        projects.attach_scope_fence(Arc::clone(&git) as Arc<dyn ProjectScopeFence>);
+        let current = Arc::downgrade(&projects);
+        git.attach_scope_lookup(Arc::new(move |id| {
+            let project = current.upgrade()?.find(id).ok()?;
+            Some(ProjectScope {
+                host: project.host,
+                root: project.path,
+            })
+        }));
+        let id = project.id.clone();
+        let scope = ProjectScope {
+            host: project.host.clone(),
+            root: project.path.clone(),
+        };
+        let state = git.project(&id, &scope).unwrap();
+        let writer = {
+            let (git, id, scope) = (Arc::clone(&git), id.clone(), scope.clone());
+            tokio::spawn(async move { git.stage(&id, &scope, &["file".into()]).await })
+        };
+        exec.0.status_started.notified().await;
+        let sync = {
+            let projects = Arc::clone(&projects);
+            let mut updated = project.clone();
+            updated.path = HostPath::parse(OsFamily::Posix, "/srv/web").unwrap();
+            let merged = if remove { vec![] } else { vec![updated] };
+            tokio::spawn(async move { projects.replace_synced_if(&[project], merged).await })
+        };
+        state
+            .retired
+            .subscribe()
+            .wait_for(|retired| *retired)
+            .await
+            .unwrap();
+        assert_eq!(projects.find(&id).unwrap().path, scope.root);
+        exec.0.release_status.notify_one();
+        assert!(matches!(
+            writer.await.unwrap(),
+            Err(GitError::Unavailable(_))
+        ));
+        assert!(sync.await.unwrap().unwrap());
+        assert_eq!(
+            projects
+                .find(&id)
+                .ok()
+                .map(|project| project.path.as_str().to_owned()),
+            (!remove).then(|| "/srv/web".to_owned())
+        );
+        let calls = exec.0.calls.lock().unwrap().len();
+        assert!(matches!(
+            git.diff(&id, &scope, "file", DiffScope::Head).await,
+            Err(GitError::Unavailable(_))
+        ));
+        assert!(matches!(
+            git.stage(&id, &scope, &["file".into()]).await,
+            Err(GitError::Unavailable(_))
+        ));
+        assert!(matches!(
+            git.commit(&id, &scope, "message").await,
+            Err(GitError::Unavailable(_))
+        ));
+        assert_eq!(exec.0.calls.lock().unwrap().len(), calls);
+    }
+}

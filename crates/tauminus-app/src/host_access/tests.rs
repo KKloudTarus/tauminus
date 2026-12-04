@@ -17,6 +17,7 @@ use crate::ports::{
 use crate::projects::Projects;
 
 use super::*;
+use crate::ports::TerminalEvent;
 
 /// What the fake server answers when asked for a path's raw attributes.
 #[derive(Clone, Copy)]
@@ -192,6 +193,7 @@ enum Reply {
     Out(&'static str, u32),
     Lost,
     Hang,
+    WithholdClose(Duration),
 }
 
 /// How a channel open goes.
@@ -212,8 +214,18 @@ impl Terminator for Killer {
     }
 }
 
+struct ExecKiller(Killer, Arc<tokio::sync::Notify>);
+
+impl Terminator for ExecKiller {
+    fn terminate(&self) {
+        self.0.terminate();
+        self.1.notify_one();
+    }
+}
+
 #[derive(Default)]
 struct FakeConn {
+    transport_closed: tokio::sync::Notify,
     sftp: Arc<FakeSftp>,
     /// Commands sent on a channel (not merely opened).
     commands: Arc<StdMutex<Vec<String>>>,
@@ -281,6 +293,7 @@ impl ControlChannel for FakeChannel {
             .map(|(_, r)| r.clone());
         let (events_tx, events) = mpsc::channel(8);
         let (input, _unused) = mpsc::channel::<TerminalInput>(1);
+        let close = Arc::new(tokio::sync::Notify::new());
         match reply {
             None | Some(Reply::Lost) => {
                 events_tx.try_send(TerminalEvent::Lost).unwrap();
@@ -293,15 +306,21 @@ impl ControlChannel for FakeChannel {
                     .try_send(TerminalEvent::Exited { code: Some(code) })
                     .unwrap();
             }
-            Some(Reply::Hang) => {
-                // Keep the sender alive so the stream never ends.
-                std::mem::forget(events_tx);
+            Some(reply @ (Reply::Hang | Reply::WithholdClose(_))) => {
+                let close = Arc::clone(&close);
+                tokio::spawn(async move {
+                    close.notified().await;
+                    if let Reply::WithholdClose(delay) = reply {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let _ = events_tx.send(TerminalEvent::Lost).await;
+                });
             }
         }
         TerminalStream {
             input,
             events,
-            terminator: Box::new(Killer(Arc::clone(&self.kills))),
+            terminator: Box::new(ExecKiller(Killer(Arc::clone(&self.kills)), close)),
         }
     }
 
@@ -398,7 +417,14 @@ impl SshConnection for FakeConn {
         !self.ended.load(Ordering::SeqCst)
     }
     fn closed(&self) -> BoxFuture<'_, ()> {
-        Box::pin(std::future::pending())
+        Box::pin(async move {
+            let closed = self.transport_closed.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if self.is_open() {
+                closed.await;
+            }
+        })
     }
 }
 
@@ -971,6 +997,55 @@ async fn a_command_runs_as_one_quoted_line_without_stderr() {
 }
 
 #[tokio::test]
+async fn pinned_ssh_exec_preserves_exit_and_rechecks_with_other_exec_slots_occupied() {
+    for (reply, expected) in [
+        (Reply::Out("", 0), None),
+        (Reply::Out(PIN_FAILURE, 124), Some(pin_changed())),
+        (
+            Reply::Lost,
+            Some(ExecError::Unreachable("the connection was lost".into())),
+        ),
+    ] {
+        let conn = Arc::new(FakeConn::default());
+        conn.reply_with(r"\0163\0164\0141\0147\0145", Reply::Out("written", 0));
+        conn.reply_with(r"\0164\0162\0165\0145", reply);
+        let channels = ExecChannels::new();
+        let _other_first = channels.admit(OpenClass::Regular).unwrap();
+        let _other_second = channels.admit(OpenClass::Regular).unwrap();
+        let remote = SshBoundExec {
+            connection: Arc::clone(&conn) as Arc<dyn SshConnection>,
+            channels: channels.clone(),
+            pending: Mutex::default(),
+        };
+        let mut request = ExecRequest::new(vec!["stage".into()]);
+        request.pins.push(PathPin::Absent {
+            path: "/attributes".into(),
+        });
+        let mut exec = remote.run(request);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(exec.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        // A queued caller receives the slot as soon as the command releases
+        // it. This catches releasing and re-acquiring instead of reusing it.
+        let waiting = channels.active.acquire();
+        tokio::pin!(waiting);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        let output = exec.await.unwrap();
+        assert_eq!(output.code, Some(0));
+        assert_eq!(output.stdout, b"written");
+        assert_eq!(output.post_pin_error, expected);
+        assert_eq!(conn.sessions.load(Ordering::SeqCst), 2);
+        assert!(waiting.await.is_ok());
+    }
+}
+
+#[tokio::test]
 async fn tmux_state_uses_the_exact_lease_and_its_existing_open_slots() {
     use crate::host_links::TmuxSessionScan;
 
@@ -1223,7 +1298,9 @@ async fn output_is_capped_a_lost_link_reported_and_a_hang_times_out() {
     let out = r.hosts.run(&r.web, request).await.unwrap();
     assert!(out.truncated);
     assert_eq!(out.stdout, b"0123");
-    assert_eq!(r.conn.kills.load(Ordering::SeqCst), 1);
+    assert_eq!(out.code, Some(0));
+    assert!(!out.stopped_at_cap);
+    assert_eq!(r.conn.kills.load(Ordering::SeqCst), 0);
     r.reply("lost", Reply::Lost);
     let lost = r
         .hosts
@@ -1235,7 +1312,7 @@ async fn output_is_capped_a_lost_link_reported_and_a_hang_times_out() {
     assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
     assert_eq!(
         r.conn.kills.load(Ordering::SeqCst),
-        2,
+        1,
         "the channel is ended"
     );
 }
@@ -1263,8 +1340,11 @@ impl HostExec for Tag {
         let tag = self.0;
         Box::pin(async move {
             Ok(ExecOutput {
+                post_pin_error: None,
                 code: Some(0),
                 stdout: tag.as_bytes().to_vec(),
+                stderr: Vec::new(),
+                stopped_at_cap: false,
                 truncated: false,
             })
         })
@@ -1699,12 +1779,17 @@ async fn a_channel_confirmed_after_the_ceiling_is_closed_without_a_command() {
     r.conn.set_mode(OpenMode::Late(Duration::from_secs(90)));
     let request = ExecRequest::new(vec!["late".into()]).limited(10, Duration::from_secs(3));
     assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
-    let slots = r.slots();
+    let channels = r
+        .hosts
+        .exec_channels(&HostId::parse("web").unwrap(), &r.dyn_conn());
+    let slots = &channels.opens;
     // The caller is gone and the open is outstanding, holding its slot.
     assert_eq!(slots.available_permits(), OPENS_PER_HOST - 1);
+    assert_eq!(channels.active.available_permits(), 2);
     // Well past a minute: the open is not dropped and the slot not recycled.
     tokio::time::sleep(Duration::from_secs(70)).await;
     assert_eq!(slots.available_permits(), OPENS_PER_HOST - 1);
+    assert_eq!(channels.active.available_permits(), 2);
     assert_eq!(r.conn.closed_channels.load(Ordering::SeqCst), 0);
     tokio::time::sleep(Duration::from_secs(25)).await;
     // The channel arrived at 90 s: closed, no command ever sent, slot freed.
@@ -1715,6 +1800,7 @@ async fn a_channel_confirmed_after_the_ceiling_is_closed_without_a_command() {
     );
     assert_eq!(r.conn.kills.load(Ordering::SeqCst), 0);
     assert_eq!(slots.available_permits(), OPENS_PER_HOST);
+    assert_eq!(channels.active.available_permits(), 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1734,23 +1820,23 @@ async fn a_dead_peer_cannot_grow_the_open_tasks_past_the_cap() {
     let r = connected().await;
     r.conn.set_mode(OpenMode::Stall);
     let slots = r.slots();
-    for _ in 0..OPENS_PER_HOST {
+    for _ in 0..3 {
         let request = ExecRequest::new(vec!["dead".into()]).limited(10, Duration::from_secs(1));
         assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
     }
-    assert_eq!(slots.available_permits(), 0);
-    assert_eq!(r.conn.sessions.load(Ordering::SeqCst), OPENS_PER_HOST);
-    // A fifth fails at once: no waiting, no new open.
+    assert_eq!(slots.available_permits(), OPENS_PER_HOST - 3);
+    assert_eq!(r.conn.sessions.load(Ordering::SeqCst), 3);
+    // A fourth fails at once: no waiting, no new open.
     let started = Instant::now();
     let request = ExecRequest::new(vec!["dead".into()]).limited(10, Duration::from_secs(1));
     let out = r.hosts.run(&r.web, request).await;
     assert!(matches!(out, Err(ExecError::Unreachable(m)) if m.contains("too many")));
     assert_eq!(started.elapsed(), Duration::ZERO);
-    assert_eq!(r.conn.sessions.load(Ordering::SeqCst), OPENS_PER_HOST);
-    // Minutes later the tasks are still the same four: nothing recycles them.
+    assert_eq!(r.conn.sessions.load(Ordering::SeqCst), 3);
+    // Minutes later the tasks are still the same three: nothing recycles them.
     tokio::time::sleep(Duration::from_secs(600)).await;
-    assert_eq!(slots.available_permits(), 0);
-    assert_eq!(r.conn.sessions.load(Ordering::SeqCst), OPENS_PER_HOST);
+    assert_eq!(slots.available_permits(), OPENS_PER_HOST - 3);
+    assert_eq!(r.conn.sessions.load(Ordering::SeqCst), 3);
     // Another host has slots of its own.
     assert_eq!(
         r.hosts
@@ -1766,14 +1852,14 @@ async fn passive_forge_opens_leave_room_for_the_supervisor_scan() {
     let id = HostId::parse("web").unwrap();
     let (_, lease) = r.hosts.connection_with(&r.web, false).await.unwrap();
     r.conn.set_mode(OpenMode::Stall);
-    for _ in 1..OPENS_PER_HOST {
+    for _ in 0..2 {
         let request = live_only("remote").limited(10, Duration::from_secs(1));
         assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
     }
 
     let out = r.hosts.run(&r.web, live_only("remote")).await;
     assert!(matches!(out, Err(ExecError::Unreachable(message)) if message.contains("too many")));
-    assert_eq!(r.conn.sessions.load(Ordering::SeqCst), OPENS_PER_HOST - 1);
+    assert_eq!(r.conn.sessions.load(Ordering::SeqCst), 2);
 
     r.conn.normal_opens.store(1, Ordering::SeqCst);
     r.reply("list-sessions", Reply::Out("7 100 $2 101\n", 0));
@@ -1811,11 +1897,11 @@ async fn a_new_connection_for_the_host_gets_fresh_open_slots() {
     let r = connected().await;
     r.conn.set_mode(OpenMode::Stall);
     let old = r.slots();
-    for _ in 0..OPENS_PER_HOST {
+    for _ in 0..3 {
         let request = ExecRequest::new(vec!["dead".into()]).limited(10, Duration::from_secs(1));
         assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
     }
-    assert_eq!(old.available_permits(), 0);
+    assert_eq!(old.available_permits(), OPENS_PER_HOST - 3);
     // The host is repointed: the old connection ends, the pool logs in again
     // and hands out a different one.
     let fresh = Arc::new(FakeConn::default());
@@ -1827,8 +1913,8 @@ async fn a_new_connection_for_the_host_gets_fresh_open_slots() {
     let out = r.hosts.run(&r.web, request).await.unwrap();
     assert_eq!(out.stdout, b"hi\n");
     assert_eq!(r.connector.logins.load(Ordering::SeqCst), 2);
-    // The old set stays exhausted by its own pending opens; the new one is whole.
-    assert_eq!(old.available_permits(), 0);
+    // The old set retains its three permits in use by its own pending opens; the new one is whole.
+    assert_eq!(old.available_permits(), OPENS_PER_HOST - 3);
     let new = r.hosts.slots(
         &HostId::parse("web").unwrap(),
         &(Arc::clone(&fresh) as Arc<dyn SshConnection>),
@@ -1842,11 +1928,11 @@ async fn the_old_connection_keeps_its_exhausted_set_after_a_new_one_appears() {
     let r = connected().await;
     r.conn.set_mode(OpenMode::Stall);
     let a = r.slots();
-    for _ in 0..OPENS_PER_HOST {
+    for _ in 0..3 {
         let request = ExecRequest::new(vec!["dead".into()]).limited(10, Duration::from_secs(1));
         assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
     }
-    assert_eq!(a.available_permits(), 0);
+    assert_eq!(a.available_permits(), OPENS_PER_HOST - 3);
     // A second connection for the same host id appears and is used.
     let fresh = Arc::new(FakeConn::default());
     let id = HostId::parse("web").unwrap();
@@ -1855,10 +1941,10 @@ async fn the_old_connection_keeps_its_exhausted_set_after_a_new_one_appears() {
         .slots(&id, &(Arc::clone(&fresh) as Arc<dyn SshConnection>));
     assert_eq!(b.available_permits(), OPENS_PER_HOST);
     // A request still on the first one looks its set up again: the same
-    // semaphore, still exhausted, not four fresh permits.
+    // semaphore, with three permits still in use.
     let again = r.slots();
     assert!(Arc::ptr_eq(&a, &again));
-    assert_eq!(again.available_permits(), 0);
+    assert_eq!(again.available_permits(), OPENS_PER_HOST - 3);
     assert!(!Arc::ptr_eq(&a, &b));
     // And B's set is still B's.
     let b_again = r
@@ -2711,12 +2797,11 @@ async fn explicit_preflight_pins_all_commands_to_one_lease_and_does_not_re_resol
     r.conn.reply_with("probe", Reply::Out("old host", 0));
     let replacement = Arc::new(FakeConn::default());
     let replacement_dyn = replacement.clone() as Arc<dyn SshConnection>;
-    r.conn.ended.store(true, Ordering::SeqCst);
     *r.connector.conn.lock().unwrap() = Arc::clone(&replacement);
     let _new_lease = r
         .hosts
         .connections
-        .acquire_background(&login("web", "web.internal"))
+        .acquire_background(&login("web", "new.internal"))
         .await
         .unwrap();
     drop(replacement_dyn);
@@ -3028,4 +3113,552 @@ async fn the_tmux_scan_script_passes_every_layer_to_the_wire() {
     let windows = w.hosts.preflight_lease(&w.web).await.unwrap();
     assert!(windows.run(&w.web, ExecRequest::new(argv)).await.is_err());
     assert!(w.conn.commands.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_pins_are_checked_before_exec_even_with_shell_special_paths() {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = std::env::temp_dir().join(format!("tauminus-pin-{}", std::process::id()));
+    let first = root.join("first");
+    let second = root.join("second");
+    let link = root.join("repo ! \" ' \n");
+    let attributes = root.join("attributes");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let mut request = ExecRequest::new(vec!["printf".into(), "%s".into(), "started".into()]);
+    let meta = std::fs::metadata(&first).unwrap();
+    request.pins.extend([
+        PathPin::Dir {
+            path: link.to_string_lossy().into_owned(),
+            id: DirIdentity {
+                device: meta.dev(),
+                inode: meta.ino(),
+            },
+        },
+        PathPin::Absent {
+            path: attributes.to_string_lossy().into_owned(),
+        },
+    ]);
+    let command = remote_command(&request).unwrap();
+    assert!(!command.contains(['\n', '\r']));
+    let run = || async {
+        tokio::process::Command::new("sh")
+            .args(["-c", &command])
+            .output()
+            .await
+            .unwrap()
+    };
+    assert_eq!(run().await.stdout, b"started");
+    std::fs::write(&attributes, "# even inert data appeared").unwrap();
+    let out = run().await;
+    assert_eq!(out.status.code(), Some(124));
+    assert_eq!(out.stdout, PIN_FAILURE.as_bytes());
+    let inert_bytes = b"# comment only\n   \n";
+    std::fs::write(&attributes, inert_bytes).unwrap();
+    let mut inert_request = ExecRequest::new(vec!["printf".into(), "%s".into(), "started".into()]);
+    let meta = std::fs::metadata(&attributes).unwrap();
+    inert_request.pins.push(PathPin::FileSnapshot {
+        path: attributes.to_string_lossy().into_owned(),
+        id: DirIdentity {
+            device: meta.dev(),
+            inode: meta.ino(),
+        },
+        sha256: crate::ports::sha256_hex(&std::fs::read(&attributes).unwrap()),
+    });
+    let inert_command = remote_command(&inert_request).unwrap();
+    assert!(!inert_command.contains(['\n', '\r']));
+    let run_inert = || async {
+        tokio::process::Command::new("sh")
+            .args(["-c", &inert_command])
+            .output()
+            .await
+            .unwrap()
+    };
+    assert_eq!(run_inert().await.stdout, b"started");
+    for shell in ["sh", "bash", "fish", "zsh", "tcsh"] {
+        if shell_output(shell, "printf ok").await != b"ok" {
+            continue;
+        }
+        assert_eq!(
+            shell_output(shell, &inert_command).await,
+            b"started",
+            "under {shell}: file snapshot pin command failed"
+        );
+    }
+    let inert_target = root.join("attributes-target");
+    std::fs::write(&inert_target, inert_bytes).unwrap();
+    std::fs::remove_file(&attributes).unwrap();
+    std::os::unix::fs::symlink(&inert_target, &attributes).unwrap();
+    let out = run_inert().await;
+    assert_eq!(out.status.code(), Some(124));
+    assert_eq!(out.stdout, PIN_FAILURE.as_bytes());
+    std::fs::remove_file(&attributes).unwrap();
+    std::fs::write(&attributes, b"\0*.txt filter=evil\n").unwrap();
+    let out = run_inert().await;
+    assert_eq!(out.status.code(), Some(124));
+    assert_eq!(out.stdout, PIN_FAILURE.as_bytes());
+    std::fs::remove_file(attributes).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&second, link).unwrap();
+    let out = run().await;
+    assert_eq!(out.status.code(), Some(124));
+    assert_eq!(out.stdout, PIN_FAILURE.as_bytes());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_file_pin_hashes_at_most_one_byte_over_the_limit() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let root = std::env::temp_dir().join(format!("tauminus-pin-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let attributes = root.join("attributes");
+    let tools = root.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let hash = tools.join("sha256sum");
+    std::fs::write(
+        &hash,
+        "#!/bin/sh\nwc -c > \"$HASH_COUNT\"; printf incorrect\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hash, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let hash_count = root.join("hash-count");
+    std::fs::write(&attributes, vec![b'x'; 200 * 1024]).unwrap();
+    let meta = std::fs::metadata(&attributes).unwrap();
+    let mut request = ExecRequest::new(vec!["true".into()]);
+    request.pins.push(PathPin::FileSnapshot {
+        path: attributes.to_string_lossy().into_owned(),
+        id: DirIdentity {
+            device: meta.dev(),
+            inode: meta.ino(),
+        },
+        sha256: crate::ports::sha256_hex(b"# originally small\n"),
+    });
+    let command = remote_command(&request).unwrap();
+    assert!(!command.contains(['\n', '\r']));
+    let out = tokio::process::Command::new("sh")
+        .args(["-c", &command])
+        .env(
+            "PATH",
+            std::env::join_paths([tools, "/usr/bin".into(), "/bin".into()]).unwrap(),
+        )
+        .env("HASH_COUNT", &hash_count)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(124));
+    assert_eq!(out.stdout, PIN_FAILURE.as_bytes());
+    assert_eq!(std::fs::read_to_string(hash_count).unwrap().trim(), "65537");
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+async fn test_git(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
+    let out = tokio::process::Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    out.stdout
+}
+
+#[cfg(unix)]
+fn frozen_git_snapshot_request(
+    root: &std::path::Path,
+    git_dir: &std::path::Path,
+    config: &std::path::Path,
+    baseline: &[u8],
+    subcommand: &[&str],
+) -> ExecRequest {
+    use std::os::unix::fs::MetadataExt as _;
+    let attrs = git_dir.join("info/attributes");
+    let mut argv = vec![
+        "sh",
+        "-c",
+        r#"p=$1; shift; printf '\n[core]\n abbrev = 8\n[filter "late"]\n process = touch helper-started; exit 1\n required = true\n' >> "$p/config" && printf '*.dat filter=late -diff\n' > "$p/info/attributes" && exec "$@""#,
+        "sh",
+        git_dir.to_str().unwrap(),
+        "git",
+        "--no-optional-locks",
+        "--git-dir",
+        git_dir.to_str().unwrap(),
+        "--work-tree",
+        root.to_str().unwrap(),
+    ];
+    argv.extend(subcommand);
+    let mut request =
+        ExecRequest::new(argv.into_iter().map(str::to_owned).collect()).with_stderr(2048);
+    let metadata = std::fs::metadata(config).unwrap();
+    request.git_snapshot = Some(crate::ports::GitReadSnapshot {
+        git_dir: git_dir.to_str().unwrap().into(),
+        common_dir: git_dir.to_str().unwrap().into(),
+        config: PathPin::FileSnapshot {
+            path: config.to_str().unwrap().into(),
+            id: DirIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            sha256: crate::ports::sha256_hex(baseline),
+        },
+        worktree_config: PathPin::Absent {
+            path: git_dir.join("config.worktree").to_str().unwrap().into(),
+        },
+        info_attributes: PathPin::Absent {
+            path: attrs.to_str().unwrap().into(),
+        },
+    });
+    request
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_git_reads_use_frozen_policy_across_login_shells() {
+    let root = std::env::temp_dir().join(format!("tauminus-git-policy-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    test_git(&root, &["init", "-q"]).await;
+    test_git(&root, &["config", "core.abbrev", "12"]).await;
+    std::fs::write(root.join("tracked.dat"), "before\n").unwrap();
+    test_git(&root, &["add", "tracked.dat"]).await;
+    test_git(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    )
+    .await;
+    std::fs::write(root.join("tracked.dat"), "after\n").unwrap();
+    let git_dir = root.join(".git");
+    let config = git_dir.join("config");
+    let attrs = git_dir.join("info/attributes");
+    let baseline = std::fs::read(&config).unwrap();
+    for shell in ["sh", "bash", "fish", "zsh", "tcsh"] {
+        if shell_output(shell, "printf ok").await != b"ok" {
+            continue;
+        }
+        for (args, expected) in [
+            (&["config", "--local", "--get", "core.abbrev"][..], "12\n"),
+            (
+                &["status", "--porcelain=v2", "--branch"][..],
+                "# branch.oid ",
+            ),
+            (
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "HEAD",
+                    "--",
+                    "tracked.dat",
+                ][..],
+                "+after\n",
+            ),
+        ] {
+            std::fs::write(&config, &baseline).unwrap();
+            if attrs.exists() {
+                std::fs::remove_file(&attrs).unwrap();
+            }
+            let request = frozen_git_snapshot_request(&root, &git_dir, &config, &baseline, args);
+            let command = remote_command(&request).unwrap();
+            assert!(!command.contains(['\n', '\r']));
+            let out = tokio::process::Command::new(shell)
+                .current_dir(&root)
+                .env("TMPDIR", &root)
+                .args(["-c", &command])
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{shell} {args:?}: {:?}", out.stderr);
+            assert!(
+                String::from_utf8(out.stdout).unwrap().contains(expected),
+                "{shell} {args:?}"
+            );
+            assert!(!root.join("helper-started").exists());
+            assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("tm-git.")
+            }));
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_index_batches_reject_a_truncated_complete_first_record() {
+    use tokio::io::AsyncWriteExt as _;
+    let root = std::env::temp_dir().join(format!("tauminus-atomic-input-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    test_git(&root, &["init", "-q"]).await;
+    std::fs::write(root.join("old"), "base\n").unwrap();
+    test_git(&root, &["add", "old"]).await;
+    test_git(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    )
+    .await;
+    std::fs::rename(root.join("old"), root.join("new")).unwrap();
+    for unstage in [false, true] {
+        let (args, first, rest) = if unstage {
+            test_git(&root, &["add", "-A"]).await;
+            let oid = test_git(&root, &["rev-parse", "HEAD:old"]).await;
+            let oid = std::str::from_utf8(&oid).unwrap().trim();
+            (
+                vec!["update-index", "-z", "--index-info"],
+                format!("0 {}\tnew\0", "0".repeat(oid.len())),
+                format!("100644 {oid}\told\0"),
+            )
+        } else {
+            (
+                vec!["update-index", "--add", "--remove", "-z", "--stdin"],
+                "old\0".into(),
+                "new\0".into(),
+            )
+        };
+        let cached = test_git(&root, &["diff", "--cached"]).await;
+        let index = test_git(&root, &["ls-files", "--stage", "-z"]).await;
+        let mut request = ExecRequest::new(
+            std::iter::once("git")
+                .chain(args)
+                .map(str::to_owned)
+                .collect(),
+        )
+        .with_stdin(format!("{first}{rest}").into_bytes());
+        request.atomic_stdin = true;
+        let command = remote_command(&request).unwrap();
+        assert!(!command.contains(['\n', '\r']));
+        let mut child = tokio::process::Command::new("sh")
+            .current_dir(&root)
+            .env("TMPDIR", &root)
+            .args(["-c", &command])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(first.as_bytes()).await.unwrap();
+        drop(pipe);
+        let status = child.wait().await.unwrap();
+        assert_eq!(test_git(&root, &["ls-files", "--stage", "-z"]).await, index);
+        assert_eq!(test_git(&root, &["diff", "--cached"]).await, cached);
+        assert!(!status.success());
+        assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("tm-in.")
+        }));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_extended_exec_preserves_newlines_and_keeps_stderr_separate() {
+    let argument = "literal '\" $(printf changed)\n\n";
+    let request = ExecRequest::new(vec![
+        "sh".into(),
+        "-c".into(),
+        "printf %s \"$1\"; printf 'error' >&2".into(),
+        "sh".into(),
+        argument.into(),
+    ])
+    .with_stderr(4096);
+    let output = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(remote_command(&request).unwrap())
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, argument.as_bytes());
+    assert_eq!(output.stderr, b"error");
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_exec_keeps_permits_until_a_delayed_peer_close() {
+    let r = connected().await;
+    r.reply("hold-write", Reply::WithholdClose(Duration::from_secs(5)));
+    let connection: Arc<dyn SshConnection> = r.conn.clone();
+    let channels = ExecChannels::new();
+    let pending = Mutex::default();
+    let request = ExecRequest::new(vec!["hold-write".into()])
+        .with_stderr(128)
+        .drain_stdout()
+        .limited(128, Duration::from_millis(50));
+    let result = run_exec_command(
+        &channels,
+        OpenClass::Regular,
+        &connection,
+        "hold-write",
+        &request,
+        None,
+        Some(&pending),
+    )
+    .await;
+    assert!(matches!(result, Err(ExecError::Unresolved(_))));
+    let mut resolution = pending.into_inner().unwrap().unwrap();
+    assert!(!*resolution.borrow());
+    assert_eq!(channels.active.available_permits(), 2);
+    resolution.wait_for(|resolved| *resolved).await.unwrap();
+    assert_eq!(channels.active.available_permits(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_open_releases_permits_only_when_the_connection_ends() {
+    let r = connected().await;
+    r.conn.set_mode(OpenMode::Stall);
+    let connection: Arc<dyn SshConnection> = r.conn.clone();
+    let channels = ExecChannels::new();
+    let request =
+        ExecRequest::new(vec!["hold-open".into()]).limited(128, Duration::from_millis(50));
+    assert_eq!(
+        run_exec_command(
+            &channels,
+            OpenClass::Regular,
+            &connection,
+            "hold-open",
+            &request,
+            None,
+            None
+        )
+        .await,
+        Err(ExecError::TimedOut)
+    );
+    assert_eq!(channels.opens.available_permits(), OPENS_PER_HOST - 1);
+    assert_eq!(channels.active.available_permits(), 2);
+    r.conn.ended.store(true, Ordering::SeqCst);
+    r.conn.transport_closed.notify_waiters();
+    tokio::task::yield_now().await;
+    assert_eq!(channels.opens.available_permits(), OPENS_PER_HOST);
+    assert_eq!(channels.active.available_permits(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bound_passive_execs_reserve_one_regular_channel_and_close_before_releasing_slots() {
+    let r = connected().await;
+    r.reply("hold", Reply::Hang);
+    r.reply("regular", Reply::Out("ok", 0));
+    let lease = r.hosts.bind(&r.web, true).await.unwrap();
+    let (cancel, receiver) = watch::channel(false);
+    let start = |receiver| {
+        let lease = Arc::clone(&lease);
+        tokio::spawn(async move {
+            lease
+                .run_cancellable(live_only("hold"), Some(receiver))
+                .await
+        })
+    };
+    let first = start(receiver.clone());
+    let second = start(receiver);
+    while r.conn.commands.lock().unwrap().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..4 {
+        assert!(matches!(
+            lease.run(live_only("hold")).await,
+            Err(ExecError::Unreachable(_))
+        ));
+    }
+    assert_eq!(
+        lease
+            .run(ExecRequest::new(vec!["regular".into()]))
+            .await
+            .unwrap()
+            .stdout,
+        b"ok"
+    );
+    cancel.send_replace(true);
+    assert_eq!(first.await.unwrap(), Err(ExecError::Cancelled));
+    assert_eq!(second.await.unwrap(), Err(ExecError::Cancelled));
+    assert_eq!(r.conn.kills.load(Ordering::SeqCst), 2);
+    r.reply("next", Reply::Out("free", 0));
+    assert_eq!(lease.run(live_only("next")).await.unwrap().stdout, b"free");
+}
+
+#[tokio::test]
+async fn bound_saved_host_keeps_its_connection_after_the_route_changes() {
+    let r = book_rig().await;
+    let id = HostId::parse("web").unwrap();
+    let user = UserName::parse("me").unwrap();
+    let login = Login::resolve_transport(&r.book, &r.vault, &id, &user)
+        .await
+        .unwrap();
+    let _connection = r
+        .hosts
+        .connections
+        .acquire_background(&login)
+        .await
+        .unwrap();
+    let bound = r.hosts.bind(&r.web, true).await.unwrap();
+    r.conn.reply_with("probe", Reply::Out("original", 0));
+    r.book
+        .edit(|inventory| {
+            let mut host = inventory.host(&id).unwrap().clone();
+            host.address = HostName::parse("new.internal").unwrap();
+            inventory.put_host(host)
+        })
+        .await
+        .unwrap();
+    assert!(!r.hosts.is_live(&r.web).await.unwrap());
+    assert_eq!(
+        bound.run(live_only("probe")).await.unwrap().stdout,
+        b"original"
+    );
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_write_dispatch_timeout_retains_its_slot_until_transport_ends() {
+    let r = connected().await;
+    r.conn.dispatch_pending.store(true, Ordering::SeqCst);
+    let connection: Arc<dyn SshConnection> = r.conn.clone();
+    let channels = ExecChannels::new();
+    let pending = Mutex::default();
+    let request = ExecRequest::new(vec!["write".into()])
+        .drain_stdout()
+        .limited(128, Duration::from_millis(50));
+    let result = run_exec_command(
+        &channels,
+        OpenClass::Regular,
+        &connection,
+        "write",
+        &request,
+        None,
+        Some(&pending),
+    )
+    .await;
+    assert!(matches!(result, Err(ExecError::Unresolved(_))));
+    let mut resolution = pending.into_inner().unwrap().unwrap();
+    assert!(!*resolution.borrow());
+    assert_eq!(channels.active.available_permits(), 2);
+    r.conn.ended.store(true, Ordering::SeqCst);
+    r.conn.transport_closed.notify_waiters();
+    resolution.wait_for(|resolved| *resolved).await.unwrap();
+    assert_eq!(channels.active.available_permits(), 3);
 }

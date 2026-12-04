@@ -497,6 +497,110 @@ impl Clock for SystemClock {
     }
 }
 
+/// The raw output and exit of a non-interactive command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecEvent {
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+    Exited { code: Option<u32> },
+    Lost,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecCloseState {
+    Open,
+    CloseRequested,
+    PeerClosed,
+    Unresolved,
+}
+
+pub struct ExecChannelStream {
+    pub events: mpsc::Receiver<ExecEvent>,
+    pub closed: watch::Receiver<ExecCloseState>,
+    pub terminator: Box<dyn Terminator>,
+}
+
+impl fmt::Debug for ExecChannelStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecChannelStream")
+            .field("events", &self.events)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExecChannelStream {
+    #[must_use]
+    pub fn from_terminal(stream: TerminalStream, stdin: Option<Vec<u8>>) -> Self {
+        struct Closing {
+            inner: Box<dyn Terminator>,
+            state: watch::Sender<ExecCloseState>,
+        }
+        impl Terminator for Closing {
+            fn terminate(&self) {
+                self.request_close();
+                self.inner.terminate();
+            }
+
+            fn kill(&self) {
+                self.request_close();
+                self.inner.kill();
+            }
+        }
+        impl Closing {
+            fn request_close(&self) {
+                self.state.send_if_modified(|state| {
+                    if *state != ExecCloseState::Open {
+                        return false;
+                    }
+                    *state = ExecCloseState::CloseRequested;
+                    true
+                });
+            }
+        }
+        let TerminalStream {
+            input,
+            mut events,
+            terminator,
+        } = stream;
+        let (tx, rx) = mpsc::channel(4);
+        let (closed_tx, closed) = watch::channel(ExecCloseState::Open);
+        let terminator = Box::new(Closing {
+            inner: terminator,
+            state: closed_tx.clone(),
+        });
+        tokio::spawn(async move {
+            if let Some(bytes) = stdin
+                && input.send(TerminalInput::Data(bytes)).await.is_err()
+            {
+                closed_tx.send_replace(ExecCloseState::Unresolved);
+                let _ = tx.send(ExecEvent::Lost).await;
+            }
+            drop(input);
+            let mut ended = false;
+            while let Some(event) = events.recv().await {
+                let event = match event {
+                    TerminalEvent::Output(bytes) => ExecEvent::Stdout(bytes),
+                    TerminalEvent::Exited { code } => ExecEvent::Exited { code },
+                    TerminalEvent::Lost => ExecEvent::Lost,
+                };
+                ended |= matches!(event, ExecEvent::Exited { .. } | ExecEvent::Lost);
+                let _ = tx.send(event).await;
+            }
+            closed_tx.send_replace(if ended {
+                ExecCloseState::PeerClosed
+            } else {
+                ExecCloseState::Unresolved
+            });
+        });
+        Self {
+            events: rx,
+            terminator,
+            closed,
+        }
+    }
+}
+
 /// A session channel the server confirmed, with no command sent yet.
 pub trait ControlChannel: Send + 'static {
     /// Queues `command` on the channel. This can wait (the connection's send
@@ -506,6 +610,16 @@ pub trait ControlChannel: Send + 'static {
 
     /// After `exec` succeeded: the stream of the command's output.
     fn stream(self: Box<Self>) -> TerminalStream;
+
+    /// Adapters with native exec channels override this to preserve raw
+    /// bytes, separate stderr, and send an explicit EOF after stdin.
+    fn exec_stream(
+        self: Box<Self>,
+        stdin: Option<Vec<u8>>,
+        _atomic_stdin: bool,
+    ) -> ExecChannelStream {
+        ExecChannelStream::from_terminal(self.stream(), stdin)
+    }
 
     /// Ends the channel.
     fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
@@ -1475,13 +1589,95 @@ pub const EXEC_OUTPUT: usize = 1024 * 1024;
 /// Deadline of a [`HostExec`] call unless the caller sets one.
 pub const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputLimit {
+    #[default]
+    Stop,
+    Drain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathPin {
+    Dir {
+        path: String,
+        id: DirIdentity,
+    },
+    Absent {
+        path: String,
+    },
+    FileSnapshot {
+        path: String,
+        id: DirIdentity,
+        sha256: String,
+    },
+}
+
+/// Identity and contents obtained from a bounded regular-file read.
+#[derive(Debug)]
+pub struct PinnedFile {
+    pub id: DirIdentity,
+    pub bytes: Vec<u8>,
+}
+
+pub const MAX_PINNED_FILE_BYTES: usize = 64 * 1024;
+
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in sha2::Sha256::digest(bytes) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Git policy files to copy into a private directory before a POSIX read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitReadSnapshot {
+    pub git_dir: String,
+    pub common_dir: String,
+    pub config: PathPin,
+    pub worktree_config: PathPin,
+    pub info_attributes: PathPin,
+}
+
+impl GitReadSnapshot {
+    /// The argument to replace when the private Git directory is ready.
+    #[must_use]
+    pub fn git_dir_argument(&self, argv: &[String]) -> Option<usize> {
+        argv.windows(2)
+            .position(|pair| pair[0] == "--git-dir" && pair[1] == self.git_dir)
+            .map(|option| option + 1)
+    }
+}
+
 /// A command to run on a host: an argv, never a shell line, so nothing in an
 /// argument is interpreted. The adapter quotes per the host's OS family.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecRequest {
     pub argv: Vec<String>,
+    /// Filesystem conditions that must hold immediately before dispatch.
+    pub pins: Vec<PathPin>,
+    /// Dispatch conditions that the command itself may change.
+    pub dispatch_pins: Vec<PathPin>,
     /// Bytes of output kept; more is dropped and reported as truncated.
     pub max_output: usize,
+    pub stdout_limit: OutputLimit,
+    /// Bytes of stderr kept. Excess is drained without stopping the command.
+    pub max_stderr: usize,
+    /// Optional raw bytes to write before sending EOF.
+    pub stdin: Option<Vec<u8>>,
+    /// A cancelled or truncated transfer must not deliver a shorter stdin.
+    pub atomic_stdin: bool,
+    /// Verified Git policy for a read-only command.
+    pub git_snapshot: Option<GitReadSnapshot>,
     /// The call is stopped and reported [`ExecError::TimedOut`] after this.
     pub timeout: std::time::Duration,
     /// Variables set for the command.
@@ -1503,7 +1699,14 @@ impl ExecRequest {
     pub fn new(argv: Vec<String>) -> Self {
         Self {
             argv,
+            pins: Vec::new(),
+            dispatch_pins: Vec::new(),
             max_output: EXEC_OUTPUT,
+            stdout_limit: OutputLimit::Stop,
+            max_stderr: 0,
+            stdin: None,
+            atomic_stdin: false,
+            git_snapshot: None,
             timeout: EXEC_TIMEOUT,
             env: Vec::new(),
             env_remove: Vec::new(),
@@ -1517,19 +1720,45 @@ impl ExecRequest {
         self.timeout = timeout;
         self
     }
+    #[must_use]
+    pub fn drain_stdout(mut self) -> Self {
+        self.stdout_limit = OutputLimit::Drain;
+        self
+    }
+
+    #[must_use]
+    pub fn with_stderr(mut self, max_stderr: usize) -> Self {
+        self.max_stderr = max_stderr;
+        self
+    }
+
+    #[must_use]
+    pub fn with_stdin(mut self, stdin: Vec<u8>) -> Self {
+        self.stdin = Some(stdin);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecOutput {
     /// `None` when the command ended without a status, such as by a signal.
     pub code: Option<i32>,
+    /// Repository pin verification after the command finished.
+    pub post_pin_error: Option<ExecError>,
     pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
     /// Output past the cap was dropped.
     pub truncated: bool,
+    /// The adapter interrupted the running command to enforce the cap.
+    pub stopped_at_cap: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ExecError {
+    #[error("{0}")]
+    ScopeChanged(String),
+    #[error("{0}")]
+    Unresolved(String),
     #[error("the host could not be reached: {0}")]
     Unreachable(String),
     /// The program is not installed, or could not start.
@@ -1537,6 +1766,54 @@ pub enum ExecError {
     Spawn(String),
     #[error("the command did not finish in time")]
     TimedOut,
+    #[error("the command was cancelled")]
+    Cancelled,
+}
+
+/// An execution lease pinned to the same machine or SSH connection.
+pub trait BoundHostExec: Send + Sync + 'static {
+    /// A receiver that becomes true after the peer closes an unresolved exec
+    /// channel or its connection ends.
+    fn pending_resolution(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
+
+    fn dir_identity<'a>(
+        &'a self,
+        _path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DirIdentity>, ExecError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn inspect_file<'a>(
+        &'a self,
+        _path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<PinnedFile>, ExecError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn path_absent<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn run_cancellable(
+        &self,
+        request: ExecRequest,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>>;
+
+    fn run(&self, request: ExecRequest) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        self.run_cancellable(request, None)
+    }
+}
+
+/// Resolves on a cancellation signal or when its owner disappears.
+pub async fn exec_cancelled(cancel: Option<watch::Receiver<bool>>) {
+    if let Some(mut cancel) = cancel {
+        let _ = cancel.wait_for(|value| *value).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Runs an argv on a host with bounded output: a local process for This
@@ -1548,6 +1825,18 @@ pub trait HostExec: Send + Sync + 'static {
         host: &'a HostRef,
         request: ExecRequest,
     ) -> BoxFuture<'a, Result<ExecOutput, ExecError>>;
+
+    fn bind<'a>(
+        &'a self,
+        _host: &'a HostRef,
+        _live_only: bool,
+    ) -> BoxFuture<'a, Result<Arc<dyn BoundHostExec>, ExecError>> {
+        Box::pin(async { Err(ExecError::Spawn("host execution cannot be pinned".into())) })
+    }
+
+    fn is_live<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async { Ok(true) })
+    }
 }
 
 /// Why a folder cannot be used as a project, with the cause the view shows.
