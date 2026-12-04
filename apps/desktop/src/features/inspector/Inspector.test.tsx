@@ -458,3 +458,22 @@ it("tells the user when a filter only checked the first listed names", async () 
   await filter.fill("needle-big0-12");
   expect(document.body.textContent).not.toContain("Filter checked the first");
 });
+
+it("Reveal in tree keeps dotfiles hidden unless the target is hidden", async () => {
+  const f = await fixture();
+  const view = await render(
+    <div style={{ height: 600, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  expect(row(".hidden")).toBeNull();
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await vi.waitFor(() => expect(f.client.status).toHaveBeenCalledOnce());
+  await view.getByRole("tab", { name: "Changes" }).click();
+  await view.getByRole("button", { name: "Reveal in tree" }).first().click();
+  await vi.waitFor(() => expect(row("src/a.txt")).not.toBeNull());
+  expect(row(".hidden")).toBeNull();
+  await vi.waitFor(() => expect(document.activeElement).toBe(row("src/a.txt")));
+  await view.unmount();
+});

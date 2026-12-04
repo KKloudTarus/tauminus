@@ -9,6 +9,7 @@ import { SessionCommandError } from "@/ipc/sessions.ts";
 import { InspectorStore, ProjectTree } from "./inspector-store.ts";
 import {
   CANDIDATE_LIMIT,
+  queryWork,
   flatten,
   filterLimited,
   sorted,
@@ -245,7 +246,8 @@ describe("Inspector tree", () => {
     const counter = countingNames(index);
     const counted = counter.index;
     const rows = flatten(folders, new Set(), false, "abcd", counted);
-    expect(rows.length).toBeGreaterThanOrEqual(CANDIDATE_LIMIT);
+    // Each visited folder spends one unit of the same budget as a candidate name.
+    expect(rows.length).toBeGreaterThanOrEqual(CANDIDATE_LIMIT - 10);
     expect(rows.length).toBeLessThanOrEqual(CANDIDATE_LIMIT + 4);
     // Ancestor directory lookups for the (at most 4) matched folders add a few extra reads.
     expect(counter.gets()).toBeLessThanOrEqual(CANDIDATE_LIMIT + 4);
@@ -494,5 +496,194 @@ describe("Inspector tree", () => {
     expect(tree.getSnapshot().folders.get("")?.more).toBe(100);
     expect(flatten(tree.getSnapshot().folders, new Set(), true, "05099", [])).toEqual([]);
     expect(client.list).toHaveBeenCalledTimes(1);
+  });
+});
+
+const nested = () => {
+  const f = fixture();
+  f.rows.set("", [entry("deep", "dir")]);
+  f.rows.set("deep", [entry("inner", "dir")]);
+  f.rows.set("deep/inner", [entry("file")]);
+  return f;
+};
+const manyFolders = (count: number) => {
+  const folders = new Map<string, { entries: FsEntryView[]; state: "ready" }>([
+    [
+      "",
+      {
+        state: "ready",
+        entries: Array.from({ length: count }, (_, i) => entry(`d${i}`, "dir")),
+      },
+    ],
+  ]);
+  for (let i = 0; i < count; i++)
+    folders.set(`d${i}`, {
+      state: "ready",
+      entries: [entry(`alpha-${i}.txt`), entry(`beta-${i}.txt`), entry(`gamma-${i}.txt`)],
+    });
+  return folders;
+};
+
+describe("Inspector tree round 3", () => {
+  it("Collapse all while a link target's parent listing is pending leaves the target closed and unsaved", async () => {
+    const { client, rows, saved } = nested();
+    const tree = new ProjectTree(project, client);
+    await tree.load();
+    const pending = deferred<FsListingView>();
+    vi.mocked(client.list).mockImplementation(async (_p, path) =>
+      path === "deep" ? pending.promise : { path, entries: rows.get(path) ?? [] },
+    );
+    const opening = tree.openDirectory("deep/inner");
+    await vi.waitFor(() =>
+      expect(vi.mocked(client.list).mock.calls.map(([, p]) => p)).toContain("deep"),
+    );
+    tree.collapse();
+    pending.resolve({ path: "deep", entries: rows.get("deep") ?? [] });
+    expect(await opening).toBe(false);
+    await vi.waitFor(() => expect(saved.get("p")).toEqual([]));
+    expect([...tree.getSnapshot().open]).toEqual([]);
+    expect(vi.mocked(client.saveBranches).mock.calls.every(([, paths]) => paths.length === 0)).toBe(
+      true,
+    );
+    await tree.toggle("deep");
+    const state = tree.getSnapshot();
+    expect([...state.open]).toEqual(["deep"]);
+    expect(
+      flatten(state.folders, state.open, false, "", state.index).find(
+        (r) => r.path === "deep/inner",
+      )?.open,
+    ).toBe(false);
+  });
+  it("Collapse all while a link target's own listing is pending leaves the target closed and unsaved", async () => {
+    const { client, rows, saved } = nested();
+    const tree = new ProjectTree(project, client);
+    await tree.load();
+    const pending = deferred<FsListingView>();
+    vi.mocked(client.list).mockImplementation(async (_p, path) =>
+      path === "deep/inner" ? pending.promise : { path, entries: rows.get(path) ?? [] },
+    );
+    const opening = tree.openDirectory("deep/inner");
+    await vi.waitFor(() =>
+      expect(vi.mocked(client.list).mock.calls.map(([, p]) => p)).toContain("deep/inner"),
+    );
+    tree.collapse();
+    pending.resolve({ path: "deep/inner", entries: rows.get("deep/inner") ?? [] });
+    expect(await opening).toBe(false);
+    await vi.waitFor(() => expect(saved.get("p")).toEqual([]));
+    expect([...tree.getSnapshot().open]).toEqual([]);
+    expect(
+      vi.mocked(client.saveBranches).mock.calls.some(([, paths]) => paths.includes("deep/inner")),
+    ).toBe(false);
+  });
+  it("openDirectory opens the parent chain and target, and never closes an already open folder", async () => {
+    const { client, saved } = nested();
+    const tree = new ProjectTree(project, client);
+    await tree.load();
+    expect(await tree.openDirectory("deep/inner")).toBe(true);
+    expect(await tree.openDirectory("deep/inner")).toBe(true);
+    expect([...tree.getSnapshot().open].toSorted()).toEqual(["deep", "deep/inner"]);
+    await vi.waitFor(() => expect(saved.get("p")?.toSorted()).toEqual(["deep", "deep/inner"]));
+  });
+  it("relist resumes saved branch restoration after an offline restart", async () => {
+    const { client, rows, saved } = fixture();
+    rows.set("", [entry("src", "dir")]);
+    rows.set("src", [entry("inner", "dir")]);
+    rows.set("src/inner", [entry("leaf")]);
+    saved.set("p", ["src", "src/inner"]);
+    vi.mocked(client.list).mockRejectedValueOnce(
+      new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+    );
+    const tree = new ProjectTree(project, client);
+    await tree.load();
+    expect(tree.getSnapshot().folders.get("")?.offline).toBe(true);
+    expect(tree.getSnapshot().folders.has("src")).toBe(false);
+    expect(await tree.relist("")).toBe(true);
+    const state = tree.getSnapshot();
+    expect(state.folders.get("src")?.state).toBe("ready");
+    expect(state.folders.get("src/inner")?.state).toBe("ready");
+    expect([...state.open].toSorted()).toEqual(["src", "src/inner"]);
+    expect(
+      flatten(state.folders, state.open, false, "", state.index).map((r) => [r.path, r.open]),
+    ).toEqual([
+      ["src", true],
+      ["src/inner", true],
+      ["src/inner/leaf", false],
+    ]);
+    await tree.toggle("src");
+    const closed = tree.getSnapshot();
+    expect(closed.open.has("src")).toBe(false);
+    expect(
+      flatten(closed.folders, closed.open, false, "", closed.index).map((r) => r.path),
+    ).toEqual(["src"]);
+  });
+});
+
+const visits = (folders: ReturnType<typeof manyFolders>, query: string) => {
+  const index = createTreeIndex(folders, []);
+  queryWork.folders = 0;
+  const rows = flatten(folders, new Set(), false, query, index);
+  return { folders: queryWork.folders, rows };
+};
+
+describe("Inspector filter index scale", () => {
+  it("an absent query visits no folders however many are cached", () => {
+    const small = visits(manyFolders(64), "zzzz");
+    const large = visits(manyFolders(512), "zzzz");
+    expect(small).toEqual({ folders: 0, rows: [] });
+    expect(large).toEqual({ folders: 0, rows: [] });
+  });
+  it("a name present in one folder visits only that folder and shows its ancestors", () => {
+    const folders = manyFolders(512);
+    const { folders: visited, rows } = visits(folders, "gamma-300.txt");
+    expect(visited).toBeLessThanOrEqual(2);
+    expect(rows.map((r) => r.path)).toEqual(["d300", "d300/gamma-300.txt"]);
+  });
+  it("keeps the incremental gram index equal to a fresh one as listings change", () => {
+    const first = manyFolders(8);
+    const before = createTreeIndex(first, []);
+    const next = new Map(first);
+    next.set("d3", { state: "ready", entries: [entry("renamed-3.txt")] });
+    next.delete("d5");
+    next.set("d9", { state: "ready", entries: [entry("gamma-9.txt")] });
+    const incremental = createTreeIndex(next, [], before);
+    const fresh = createTreeIndex(new Map(next), []);
+    for (const query of ["gamma", "renamed", "beta-3", "beta-5", "gamma-9", "alpha-3"])
+      expect(flatten(next, new Set(), false, query, incremental).map((r) => r.path)).toEqual(
+        flatten(next, new Set(), false, query, fresh).map((r) => r.path),
+      );
+  });
+  it("hidden folders and entries do not spend the budget while hidden files are off", () => {
+    const names = (n: number) =>
+      Array.from({ length: 5000 }, (_, i) => entry(`needle.txt-${n}-${i}`));
+    const folders = new Map<string, { entries: FsEntryView[]; state: "ready" }>([
+      [
+        "",
+        {
+          state: "ready",
+          entries: [".a", ".b", ".c", ".d", "src"].map((name) => entry(name, "dir")),
+        },
+      ],
+      ...[".a", ".b", ".c", ".d"].map(
+        (name, n) => [name, { state: "ready" as const, entries: names(n) }] as const,
+      ),
+      ["src", { state: "ready" as const, entries: [entry("needle.txt")] }] as const,
+    ]);
+    const index = createTreeIndex(folders, []);
+    expect(flatten(folders, new Set(), false, "needle.txt", index).map((r) => r.path)).toEqual([
+      "src",
+      "src/needle.txt",
+    ]);
+    expect(filterLimited(index, "needle.txt", false)).toBe(false);
+    expect(filterLimited(index, "needle.txt", true)).toBe(true);
+    const mixed = new Map(folders);
+    mixed.set("src", {
+      state: "ready",
+      entries: [
+        entry("needle.txt"),
+        ...Array.from({ length: 4000 }, (_, i) => entry(`.needle.txt-${i}`)),
+      ],
+    });
+    const mixedIndex = createTreeIndex(mixed, []);
+    expect(filterLimited(mixedIndex, "needle.txt", false)).toBe(false);
   });
 });

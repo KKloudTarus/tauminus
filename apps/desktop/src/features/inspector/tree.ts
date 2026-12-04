@@ -41,55 +41,107 @@ interface Candidate {
 /** Index of one listing; immutable because it is keyed by that listing's `entries` array. */
 interface FolderIndex {
   readonly names: readonly Candidate[];
+  /** Postings of entries whose raw name does not start with a dot. */
   readonly grams: ReadonlyMap<string, readonly number[]>;
+  /** Postings of dot-prefixed entries; only consulted when hidden files are shown. */
+  readonly hiddenGrams: ReadonlyMap<string, readonly number[]>;
   readonly dirs: ReadonlyMap<string, number>;
 }
 interface IndexedFolder {
   readonly hidden: boolean;
   readonly index: FolderIndex;
 }
+type FolderSets = Map<string, Set<string>>;
 export interface TreeIndex {
   readonly marks: ReadonlyMap<string, string>;
   readonly counts: ReadonlyMap<string, number>;
   readonly folders: ReadonlyMap<string, IndexedFolder>;
+  /** gram -> folders with a visible entry containing it (folder itself not hidden). Owned by the tree. */
+  readonly visible: FolderSets;
+  /** gram -> folders with a hidden entry, or hidden folders with any entry, containing it. */
+  readonly rest: FolderSets;
+}
+interface Composed {
+  readonly folders: Map<string, IndexedFolder>;
+  readonly visible: FolderSets;
+  readonly rest: FolderSets;
 }
 const GRAM_MAX = 4;
+/** Work done by the most recent queries; tests reset and read it. */
+export const queryWork = { folders: 0 };
 const gitIndices = new WeakMap<readonly Change[], Pick<TreeIndex, "marks" | "counts">>();
-const composedFolders = new WeakMap<ReadonlyMap<string, Folder>, TreeIndex["folders"]>();
+const composedFolders = new WeakMap<ReadonlyMap<string, Folder>, Composed>();
 const folderIndices = new WeakMap<readonly FsEntryView[], FolderIndex>();
 const queryIndices = new WeakMap<TreeIndex["folders"], Map<string, Matched>>();
+
+function addGrams(grams: Map<string, number[]>, name: string, ordinal: number): void {
+  for (let length = 1; length <= GRAM_MAX; length++)
+    for (let start = 0; start + length <= name.length; start++) {
+      const gram = name.slice(start, start + length);
+      let postings = grams.get(gram);
+      if (!postings) {
+        postings = [];
+        grams.set(gram, postings);
+      }
+      if (postings.at(-1) !== ordinal) postings.push(ordinal);
+    }
+}
 
 function indexFolder(entries: readonly FsEntryView[]): FolderIndex {
   let index = folderIndices.get(entries);
   if (index) return index;
   const names: Candidate[] = [];
   const grams = new Map<string, number[]>();
+  const hiddenGrams = new Map<string, number[]>();
   const dirs = new Map<string, number>();
   for (const [ordinal, entry] of entries.entries()) {
     const raw = entry.rawName;
     const name = entry.name.toLowerCase();
-    names.push({ name, entry, ordinal, hidden: raw.startsWith(".") });
+    const hidden = raw.startsWith(".");
+    names.push({ name, entry, ordinal, hidden });
     if (entry.kind === "dir") dirs.set(raw, ordinal);
-    for (let length = 1; length <= GRAM_MAX; length++)
-      for (let start = 0; start + length <= name.length; start++) {
-        const gram = name.slice(start, start + length);
-        let postings = grams.get(gram);
-        if (!postings) {
-          postings = [];
-          grams.set(gram, postings);
-        }
-        if (postings.at(-1) !== ordinal) postings.push(ordinal);
-      }
+    addGrams(hidden ? hiddenGrams : grams, name, ordinal);
   }
-  index = { names, grams, dirs };
+  index = { names, grams, hiddenGrams, dirs };
   folderIndices.set(entries, index);
   return index;
 }
 
-/** Built only when listings or Git metadata change; a new listing indexes only its own folder. */
+/** Adds (or removes) one folder's grams in the tree-owned inverted maps. */
+function updateSets(
+  composed: Pick<Composed, "visible" | "rest">,
+  path: string,
+  folder: IndexedFolder,
+  add: boolean,
+): void {
+  const place = (sets: FolderSets, grams: ReadonlyMap<string, unknown>) => {
+    for (const gram of grams.keys()) {
+      let set = sets.get(gram);
+      if (add) {
+        if (!set) {
+          set = new Set();
+          sets.set(gram, set);
+        }
+        set.add(path);
+      } else if (set) {
+        set.delete(path);
+        if (set.size === 0) sets.delete(gram);
+      }
+    }
+  };
+  place(folder.hidden ? composed.rest : composed.visible, folder.index.grams);
+  place(composed.rest, folder.index.hiddenGrams);
+}
+
+/**
+ * Built only when listings or Git metadata change; a new listing indexes only its own folder.
+ * When `previous` is given, its gram->folder maps are updated in place for the folders whose
+ * listing changed (O(#folders) per listing, never per query); the tree discards old snapshots.
+ */
 export function createTreeIndex(
   folders: ReadonlyMap<string, Folder>,
   changes: readonly Change[],
+  previous?: TreeIndex,
 ): TreeIndex {
   let git = gitIndices.get(changes);
   if (!git) {
@@ -108,16 +160,34 @@ export function createTreeIndex(
   }
   let composed = composedFolders.get(folders);
   if (!composed) {
-    const map = new Map<string, IndexedFolder>();
-    for (const [path, folder] of folders)
-      map.set(path, {
+    const reuse = previous
+      ? {
+          folders: new Map(previous.folders),
+          visible: previous.visible,
+          rest: previous.rest,
+        }
+      : { folders: new Map<string, IndexedFolder>(), visible: new Map(), rest: new Map() };
+    for (const [path, old] of reuse.folders)
+      if (!folders.has(path)) {
+        updateSets(reuse, path, old, false);
+        reuse.folders.delete(path);
+      }
+    for (const [path, folder] of folders) {
+      const index = indexFolder(folder.entries);
+      const old = reuse.folders.get(path);
+      if (old?.index === index) continue;
+      if (old) updateSets(reuse, path, old, false);
+      const next = {
         hidden: path.split("/").some((part) => part.startsWith(".")),
-        index: indexFolder(folder.entries),
-      });
-    composed = map;
+        index,
+      };
+      reuse.folders.set(path, next);
+      updateSets(reuse, path, next, true);
+    }
+    composed = reuse;
     composedFolders.set(folders, composed);
   }
-  return { ...git, folders: composed };
+  return { ...git, ...composed };
 }
 
 /** Most names one query may examine across all folders; beyond it the filter is "limited". */
@@ -126,6 +196,8 @@ interface Matched {
   readonly children: ReadonlyMap<string, readonly Candidate[]>;
   readonly limited: boolean;
 }
+const size = (pair: readonly (ReadonlySet<string> | undefined)[]) =>
+  (pair[0]?.size ?? 0) + (pair[1]?.size ?? 0);
 function match(index: TreeIndex, q: string, hidden: boolean): Matched {
   let queries = queryIndices.get(index.folders);
   if (!queries) {
@@ -151,29 +223,61 @@ function match(index: TreeIndex, q: string, hidden: boolean): Matched {
       ancestor = up;
     }
   };
-  scan: for (const [parent, folder] of index.folders) {
-    let candidates: readonly number[] | undefined;
-    for (let start = 0; start + length <= q.length; start++) {
-      const postings = folder.index.grams.get(q.slice(start, start + length));
-      if (!postings) {
-        candidates = undefined;
-        break;
-      }
-      if (!candidates || postings.length < candidates.length) candidates = postings;
-    }
-    for (const ordinal of candidates ?? []) {
+  const grams = new Set<string>();
+  for (let start = 0; start + length <= q.length; start++)
+    grams.add(q.slice(start, start + length));
+  // Folder candidates come from the inverted maps; hidden folders/entries are only consulted
+  // when hidden files are shown, so they never spend the budget otherwise.
+  const lookups = [...grams].map((gram) => [
+    index.visible.get(gram),
+    hidden ? index.rest.get(gram) : undefined,
+  ]);
+  let smallest = lookups[0] ?? [];
+  let absent = lookups.length === 0;
+  for (const pair of lookups) {
+    if (size(pair) === 0) absent = true;
+    if (size(pair) < size(smallest)) smallest = pair;
+  }
+  const seen = new Set<string>();
+  const sources = (folder: IndexedFolder) =>
+    hidden ? [folder.index.grams, folder.index.hiddenGrams] : [folder.index.grams];
+  scan: for (const set of absent ? [] : smallest) {
+    for (const parent of set ?? []) {
+      if (seen.has(parent)) continue;
+      seen.add(parent);
       if (examined >= CANDIDATE_LIMIT) {
         limited = true;
         break scan;
       }
       examined++;
-      const candidate = folder.index.names[ordinal];
-      if (
-        candidate &&
-        (hidden || !(folder.hidden || candidate.hidden)) &&
-        candidate.name.includes(q)
-      )
-        add(parent, candidate);
+      queryWork.folders++;
+      const folder = index.folders.get(parent);
+      if (!folder) continue;
+      for (const source of sources(folder)) {
+        let candidates: readonly number[] | undefined;
+        for (const gram of grams) {
+          const postings = source.get(gram);
+          if (!postings) {
+            candidates = undefined;
+            break;
+          }
+          if (!candidates || postings.length < candidates.length) candidates = postings;
+        }
+        for (const ordinal of candidates ?? []) {
+          if (examined >= CANDIDATE_LIMIT) {
+            limited = true;
+            break scan;
+          }
+          examined++;
+          const candidate = folder.index.names[ordinal];
+          if (
+            candidate &&
+            (hidden || !(folder.hidden || candidate.hidden)) &&
+            candidate.name.includes(q)
+          )
+            add(parent, candidate);
+        }
+      }
     }
   }
   const grouped = new Map<string, Candidate[]>();

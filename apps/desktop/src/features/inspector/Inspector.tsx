@@ -227,8 +227,7 @@ function TreePane({
               shell.toast("Link opens the project root.");
               return;
             }
-            await revealTree(target.path);
-            if (!tree.getSnapshot().open.has(target.path)) await tree.toggle(target.path);
+            if (await tree.openDirectory(target.path)) showRevealed(target.path);
           } else setPreview({ path: row.path, diff: false });
         })
         .catch((error: unknown) =>
@@ -285,40 +284,44 @@ function TreePane({
           ),
       );
       if ((await tree.client.context(tree.project.id)) !== tree.context) refreshContext();
-      else await tree.list(failedPath, true);
+      else await tree.relist(failedPath);
     } catch (error) {
       notify(error);
     } finally {
       setConnecting(false);
     }
   };
+  const showRevealed = (value: string) => {
+    // Dotfiles are only switched on when the target itself lives under a dot-prefixed segment.
+    const needsHidden = value.split("/").some((part) => part.startsWith("."));
+    const showHidden = hidden || needsHidden;
+    setTab("files");
+    setQuery("");
+    if (needsHidden) setHidden(true);
+    setSelected(value);
+    requestAnimationFrame(() => {
+      const revealedRows = flatten(
+        tree.getSnapshot().folders,
+        tree.getSnapshot().open,
+        showHidden,
+        "",
+        tree.getSnapshot().changes,
+      );
+      const i = revealedRows.findIndex((r) => r.path === value);
+      if (list.current && i >= 0) {
+        list.current.scrollTop = i * 28;
+        setScroll(i * 28);
+        requestAnimationFrame(() =>
+          list.current
+            ?.querySelector<HTMLElement>(`[data-file-path="${CSS.escape(value)}"]`)
+            ?.focus(),
+        );
+      }
+    });
+  };
   const revealTree = async (value: string) => {
     try {
-      if (await tree.reveal(value)) {
-        setTab("files");
-        setQuery("");
-        setHidden(true);
-        setSelected(value);
-        requestAnimationFrame(() => {
-          const revealedRows = flatten(
-            tree.getSnapshot().folders,
-            tree.getSnapshot().open,
-            true,
-            "",
-            tree.getSnapshot().changes,
-          );
-          const i = revealedRows.findIndex((r) => r.path === value);
-          if (list.current && i >= 0) {
-            list.current.scrollTop = i * 28;
-            setScroll(i * 28);
-            requestAnimationFrame(() =>
-              list.current
-                ?.querySelector<HTMLElement>(`[data-file-path="${CSS.escape(value)}"]`)
-                ?.focus(),
-            );
-          }
-        });
-      }
+      if (await tree.reveal(value)) showRevealed(value);
     } catch (error) {
       notify(error);
     }
@@ -525,9 +528,7 @@ function TreePane({
                 ) : (
                   <Button
                     size="sm"
-                    onClick={() =>
-                      void (failedPath ? tree.toggle(failedPath) : tree.list("", true))
-                    }
+                    onClick={() => void (failedPath ? tree.toggle(failedPath) : tree.relist(""))}
                   >
                     Retry
                   </Button>

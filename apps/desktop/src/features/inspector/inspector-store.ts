@@ -65,7 +65,7 @@ export class ProjectTree {
     if (next.folders || next.changes)
       this.#state = {
         ...this.#state,
-        index: createTreeIndex(this.#state.folders, this.#state.changes),
+        index: createTreeIndex(this.#state.folders, this.#state.changes, this.#state.index),
       };
     for (const fn of this.#listeners) fn();
   }
@@ -103,6 +103,11 @@ export class ProjectTree {
     }
     if (!current()) return;
     await this.list("", this.project.host !== null, activation);
+    await this.#restore(activation, intent);
+  }
+  /** Lists saved open folders whose parents are listed; stops on any cancellation. */
+  async #restore(activation: number, intent: number): Promise<void> {
+    const current = () => !this.#disposed && this.#active && activation === this.#activation;
     for (const path of [...this.#state.open].toSorted(
       (a, b) => a.split("/").length - b.split("/").length,
     )) {
@@ -121,7 +126,14 @@ export class ProjectTree {
         await this.list(path, false, activation);
     }
   }
-
+  /** Force-lists a folder; on success resumes restoring saved open folders beneath it. */
+  async relist(path: string): Promise<boolean> {
+    const activation = this.#activation;
+    const intent = this.#intent;
+    const ok = await this.list(path, true);
+    if (ok) await this.#restore(activation, intent);
+    return ok;
+  }
   list(path: string, force = false, activation?: number): Promise<boolean> {
     if (
       this.#disposed ||
@@ -282,7 +294,7 @@ export class ProjectTree {
         });
     }
   }
-  async reveal(path: string): Promise<boolean> {
+  #checkRelative(path: string): void {
     if (
       !path ||
       path.startsWith("/") ||
@@ -290,12 +302,14 @@ export class ProjectTree {
       path.split("/").some((p) => !p || p === ".." || p === ".")
     )
       throw new Error("Enter a project-relative path.");
-    const intent = this.#intent;
+  }
+  /** Opens every ancestor of `path`; false if cancelled by a newer intent or a listing failed. */
+  async #openParents(path: string, intent: number): Promise<boolean> {
     let parent = "";
     for (const part of path.split("/").slice(0, -1)) {
       await this.list(parent);
       parent = parent ? `${parent}/${part}` : part;
-      if (!(await this.list(parent)) || intent !== this.#intent) return false;
+      if (!(await this.list(parent)) || intent !== this.#intent || this.#disposed) return false;
       const open = new Set(this.#state.open);
       open.add(parent);
       this.#set({ open });
@@ -303,8 +317,26 @@ export class ProjectTree {
     this.#save();
     return true;
   }
+  async reveal(path: string): Promise<boolean> {
+    this.#checkRelative(path);
+    return this.#openParents(path, this.#intent);
+  }
+  /** Opens a directory and its ancestors; never closes one, and yields to Collapse all/refresh. */
+  async openDirectory(path: string): Promise<boolean> {
+    this.#checkRelative(path);
+    const intent = this.#intent;
+    if (!(await this.#openParents(path, intent))) return false;
+    const listed = await this.list(path);
+    if (!listed || intent !== this.#intent || this.#disposed) return false;
+    if (!this.#state.open.has(path)) {
+      const open = new Set(this.#state.open);
+      open.add(path);
+      this.#set({ open });
+      this.#save();
+    }
+    return true;
+  }
 }
-
 export class InspectorStore {
   readonly #trees = new Map<string, ProjectTree>();
   readonly client: InspectorClient;
