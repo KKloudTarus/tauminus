@@ -12,6 +12,7 @@ import {
   emptyForm,
   failureOf,
   formFrom,
+  keyFirst,
   hostOf,
   identityUser,
   importedCommand,
@@ -78,6 +79,13 @@ const error = (code: SessionCommandError["code"], message = "said the host") =>
 /** What Host name or IP says of each host, by host. */
 const hostErrors = (hosts: readonly string[]) =>
   Object.fromEntries(hosts.map((host) => [host, validate({ ...filled(), host }).host]));
+
+/** A login read for a host that inherits identity `id`, as the backend reads it. */
+const inherits = (id: string) => ({
+  user: "vinh",
+  port: 22,
+  identity: { id, inherited: true, name: null, user: null, locked: false },
+});
 
 describe("Quick connect", () => {
   it("fills user, host, port and name from user@host:port", () => {
@@ -238,20 +246,84 @@ describe("Add host validation", () => {
     const locked = { id: "work", inherited: true, name: null, user: null, locked: true };
     const agent = { ...filled(), auth: "agent" as const, user: "bob" };
     const login = { user: "bob", port: 22, identity: locked };
-    expect(signsAs(agent, [], login)).toEqual({
+    expect(signsAs(toInput(agent), [], login)).toEqual({
       name: "work",
       user: undefined,
       inherited: true,
       locked: true,
+      key: undefined,
     });
+    // Whether it holds a key is not known either: the agent is not refused.
     expect(validate(agent, [], { login })).toEqual({});
+    expect(keyFirst(agent, toInput(agent), [], login)?.name).toBe("work");
     // Chosen in the form, and not listed: the locked vault lists nothing.
-    expect(signsAs({ ...filled(), auth: "key", identity: "work" }, [])).toEqual({
+    expect(signsAs(toInput({ ...filled(), auth: "key", identity: "work" }), [])).toEqual({
       name: "work",
       user: undefined,
       inherited: false,
       locked: true,
+      key: undefined,
     });
+  });
+
+  it("names the identity a saved host signs in with as it is, not the first vault key", () => {
+    // The first vault key names alice; the host sets no identity, as bob.
+    const alice = { ...WORK, user: "alice" };
+    const host = saved({ user: "bob" });
+    const form = formFrom(host, [alice]);
+    expect(form).toMatchObject({ auth: "key", identity: "", keyFile: "" });
+    expect(signsAs(toInput(form, host, [alice]), [alice])).toBeUndefined();
+    expect(validate(form, [alice], { saved: host })).toEqual({});
+    // The identity it does inherit, read for this draft, is the one checked.
+    const inherited = {
+      id: "deploy",
+      inherited: true,
+      name: "Deploy",
+      user: "carol",
+      locked: false,
+    };
+    const login = { user: "bob", port: 22, identity: inherited };
+    expect(validate(form, [alice], { saved: host, login })).toEqual({
+      user: "Deploy, which this host inherits, signs in as carol: enter carol",
+    });
+    // Choosing a key, once changed, is asked for again.
+    expect(validate({ ...form, auth: "fido2" }, [alice], { saved: host })).toEqual({
+      identity: "Choose an identity",
+    });
+  });
+
+  it("refuses the agent or a key file when an inherited vault key signs in before it", () => {
+    const deploy = { ...identity("deploy"), name: "Deploy" };
+    const vault = [WORK, deploy, PASSWORD_ONLY];
+    const agent = { ...filled(vault), auth: "agent" as const };
+    const keyFile = { ...filled(vault), identity: KEY_FILE, keyFile: "~/.ssh/id_ed25519" };
+    expect(validate(agent, vault, { login: inherits("deploy") })).toEqual({
+      auth: "Deploy, which this host inherits, signs in with its vault key before the SSH agent: choose Deploy as the identity, or remove it from the group or Connections settings",
+    });
+    expect(validate(keyFile, vault, { login: inherits("deploy") })).toEqual({
+      identity:
+        "Deploy, which this host inherits, signs in with its vault key and the key file is not offered: choose Deploy as the identity, or remove it from the group or Connections settings",
+    });
+    // A password, the identity itself, or one that holds no key, is as it says.
+    const password = { ...filled(vault), auth: "password" as const };
+    expect(validate(password, vault, { login: inherits("deploy") })).toEqual({});
+    expect(
+      validate({ ...filled(vault), identity: "deploy" }, vault, { login: inherits("deploy") }),
+    ).toEqual({});
+    expect(validate(agent, vault, { login: inherits("pw") })).toEqual({});
+    // A saved host left as it showed changes nothing, so nothing is refused.
+    const host = saved({ methods: ["agent"] });
+    expect(
+      validate(formFrom(host, vault), vault, { saved: host, login: inherits("deploy") }),
+    ).toEqual({});
+    expect(
+      keyFirst(
+        formFrom(host, vault),
+        toInput(formFrom(host, vault), host, vault),
+        vault,
+        inherits("deploy"),
+      )?.name,
+    ).toBe("Deploy");
   });
 
   it("asks for an identity, or a key file's path, only when a key signs in", () => {
@@ -601,6 +673,17 @@ describe("Other options", () => {
     expect(errorOf("IdentityAgent agent.sock")).toBe("Line 1: agent.sock is not an absolute path");
     expect(errorOf("IdentityAgent C:agent")).toBe("Line 1: C:agent is not an absolute path");
     expect(errorOf("IdentityAgent $1x")).toBe("Line 1: $1x is not a variable name");
+    // A tab is a control character to IdentityAgent, as the backend reads it,
+    // though SetEnv takes one in a value.
+    expect(errorOf('IdentityAgent "/tmp/agent\tone.sock"')).toBe(
+      "Line 1: IdentityAgent takes none, SSH_AUTH_SOCK, $NAME or an absolute path",
+    );
+    expect(errorOf('IdentityAgent "/tmp/agent\u0085.sock"')).toBe(
+      "Line 1: IdentityAgent takes none, SSH_AUTH_SOCK, $NAME or an absolute path",
+    );
+    expect(settingsOf('SetEnv COLUMNS="a\tb"')).toEqual({
+      env: [{ name: "COLUMNS", value: "a\tb" }],
+    });
     expect(validate({ ...filled(), options: "Compression yes" }).options).toBe(
       "Line 1: Tauminus does not use Compression",
     );

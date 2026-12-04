@@ -52,6 +52,7 @@ import {
   otherIdentities,
   savedMessage,
   type SignsAs,
+  keyFirst,
   signsAs,
   toInput,
   validate,
@@ -142,9 +143,10 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     main?.querySelector<HTMLElement>("[data-autofocus]")?.focus();
   }, [showing]);
 
-  // Each try has a number; a try that is not the latest, or ends after the
-  // dialog closed, changes nothing. The open question is answered `cancel`
-  // when the dialog goes, so the backend stops signing in.
+  // Each try or save has a number, taken before the login is read: one that
+  // is not the latest, or goes on after the dialog closed, starts nothing and
+  // changes nothing. The open question is answered `cancel` when the dialog
+  // goes, so the backend stops signing in.
   const attempt = useRef(0);
   const open = useRef<(answer: AnswerSpec) => void>(undefined);
   useEffect(
@@ -154,6 +156,12 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     },
     [],
   );
+  /** Closes the dialog, and with it any try or save not under way yet. */
+  const close = () => {
+    attempt.current += 1;
+    open.current?.(CANCEL);
+    onClose();
+  };
 
   const errors = validate(form, identities, { saved: host, login });
   const shown = (field: FormField) => (submitted || touched.has(field) ? errors[field] : undefined);
@@ -162,7 +170,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
   const set = (patch: Partial<HostForm>) => setForm((f) => ({ ...f, ...patch }));
   /** `user@host:port` as the host signs in: the identity's user first (ADR 0007). */
   const targetOf = (read: HostLoginView | undefined) => {
-    const user = signsAs(form, identities, read)?.user ?? (form.user.trim() || read?.user || "");
+    const user = signsAs(draft, identities, read)?.user ?? (form.user.trim() || read?.user || "");
     return `${user}@${form.host.trim()}:${form.port.trim() || String(read?.port ?? "")}`;
   };
   const target = targetOf(login);
@@ -214,8 +222,11 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
         }
       });
 
-  /** Saves `input`, then the limits Advanced set for it, and closes. */
-  const save = async (input: HostInput): Promise<void> => {
+  /**
+   * Saves `input`, then the limits Advanced set for it, and closes. A save
+   * under way when the dialog closed still finishes, and says so.
+   */
+  const save = async (input: HostInput, mine: number): Promise<void> => {
     const id = await shell.hosts.saveHost(input);
     const name = input.label;
     const limits = limitsOf(form);
@@ -235,15 +246,16 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
         `Saved ${name}, but its keepalive and timeout could not be set: ${messageOf(error)}`,
       );
     }
-    onClose();
+    if (mine === attempt.current) onClose();
   };
 
   /** {@link save}, or back on Connection saying why the save failed. */
-  const persist = async (input: HostInput): Promise<void> => {
+  const persist = async (input: HostInput, mine: number): Promise<void> => {
     setBusy(`Saving ${input.label}…`);
     try {
-      await save(input);
+      await save(input, mine);
     } catch (error) {
+      if (mine !== attempt.current) return;
       setBusy(undefined);
       setVerify(undefined);
       setStep("connection");
@@ -253,9 +265,9 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
 
   const connect = async (replace: KeyReplacementSpec | null = null): Promise<void> => {
     if (busy !== undefined) return;
-    const checked = await ready();
-    if (!checked) return;
     const mine = ++attempt.current;
+    const checked = await ready();
+    if (!checked || mine !== attempt.current) return;
     setBusy(`Connecting to ${targetOf(checked.login)}…`);
     try {
       const result = await shell.hosts.test(draft, limitsOf(form), replace, ask(mine));
@@ -266,7 +278,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
         return;
       }
       // The form was read-only throughout, so what was tried is what it shows.
-      await persist(draft);
+      await persist(draft, mine);
     } catch (error) {
       if (mine !== attempt.current) return;
       // Offline, a refused credential or a cancel: back on Connection with
@@ -283,8 +295,10 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
   };
 
   const saveOnly = async (): Promise<void> => {
-    if (busy !== undefined || !(await ready())) return;
-    await persist(draft);
+    if (busy !== undefined) return;
+    const mine = ++attempt.current;
+    if (!(await ready()) || mine !== attempt.current) return;
+    await persist(draft, mine);
   };
 
   const back = () => {
@@ -333,7 +347,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     footer = (
       <>
         <Button onClick={back}>Back</Button>
-        <Button variant="primary" data-autofocus onClick={onClose}>
+        <Button variant="primary" data-autofocus onClick={close}>
           Cancel
         </Button>
         <Button
@@ -363,6 +377,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     body = (
       <ConnectionStep
         form={form}
+        draft={draft}
         set={set}
         setForm={setForm}
         touch={touch}
@@ -385,7 +400,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     );
     footer = (
       <>
-        <Button disabled={busy !== undefined} onClick={onClose}>
+        <Button disabled={busy !== undefined} onClick={close}>
           Cancel
         </Button>
         <Button disabled={busy !== undefined} onClick={() => void saveOnly()}>
@@ -410,7 +425,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
           : "Connect over SSH, check the environment, then open it as a host."
       }
       dirty={dirty}
-      onClose={onClose}
+      onClose={close}
       footer={footer}
     >
       <div ref={content} className="relative">
@@ -599,6 +614,8 @@ function KeyAdvice({ view, name }: { view: Changed; name: string }) {
 
 interface ConnectionStepProps {
   form: HostForm;
+  /** What a try or a save sends now. */
+  draft: HostInput;
   set: (patch: Partial<HostForm>) => void;
   setForm: (update: (form: HostForm) => HostForm) => void;
   touch: (field: FormField) => () => void;
@@ -620,6 +637,7 @@ interface ConnectionStepProps {
 
 function ConnectionStep({
   form,
+  draft,
   set,
   setForm,
   touch,
@@ -651,7 +669,8 @@ function ConnectionStep({
     { value: KEY_FILE, label: "Key file on this computer" },
   ];
   const others = failure?.kind === "auth" ? otherIdentities(form, identities) : [];
-  const signs = signsAs(form, identities, login);
+  const signs = signsAs(draft, identities, login);
+  const first = keyFirst(form, draft, identities, login);
   // Read-only while a try or a save runs: what it sends is what shows.
   const locked = busy !== undefined;
   const lock = locked
@@ -802,6 +821,11 @@ function ConnectionStep({
                   setForm((f) => withIdentityUser(withAuth(f, method, identities), identities));
               }}
             />
+            {shown("auth") && (
+              <p className="tm-field-error" role="alert">
+                {shown("auth")}
+              </p>
+            )}
           </div>
           {(form.auth === "key" || form.auth === "fido2") && (
             <div className="tm-field min-w-0 flex-1">
@@ -813,7 +837,8 @@ function ConnectionStep({
                 {...lock}
                 value={form.identity}
                 options={identityOptions}
-                placeholder="Choose an identity"
+                // A saved host that chooses none signs in as it inherits.
+                placeholder={saved ? "As its group or Connections set it" : "Choose an identity"}
                 onChange={(value) =>
                   setForm((f) => withIdentityUser(withChoice(f, value), identities))
                 }
@@ -827,7 +852,12 @@ function ConnectionStep({
           )}
         </div>
         {(form.auth === "key" || form.auth === "fido2") && form.identity === KEY_FILE && (
-          <Field className="mt-3" label="Key file" error={shown("keyFile")}>
+          <Field
+            className="mt-3"
+            label="Key file"
+            error={shown("keyFile")}
+            {...(first && !shown("identity") && { hint: keyFirstHint(first) })}
+          >
             {(control) => (
               <TextInput
                 {...control}
@@ -847,9 +877,9 @@ function ConnectionStep({
             Asked when you connect. Tauminus keeps no password in the host.
           </p>
         )}
-        {form.auth === "agent" && (
+        {form.auth === "agent" && !shown("auth") && (
           <p className="mt-2 mb-0 text-xs text-muted">
-            Uses keys loaded in the SSH agent on This computer.
+            {first ? keyFirstHint(first) : "Uses keys loaded in the SSH agent on This computer."}
           </p>
         )}
       </Fieldset>
@@ -962,6 +992,13 @@ function ConnectionStep({
 }
 
 /** What the User name field says of the identity that signs in, if any. */
+/** Says the identity the host inherits signs in before the agent or key file chosen. */
+function keyFirstHint(first: SignsAs): string {
+  return first.key === undefined
+    ? `${first.name}, which this host inherits, is in the locked vault: a key it holds signs in first`
+    : `${first.name}, which this host inherits, signs in with its vault key first`;
+}
+
 function signsHint(signs: SignsAs | undefined): string | undefined {
   if (!signs) return undefined;
   const who = signs.inherited ? `${signs.name}, which this host inherits,` : signs.name;
