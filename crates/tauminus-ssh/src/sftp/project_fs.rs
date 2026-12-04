@@ -15,13 +15,14 @@ use super::{
     FileAttributes, InFlight, LIST_AHEAD, ListError, MAX_CHUNK, RawError, Sftp, StatusCode,
     base_name, entry, is_eof, server_error,
 };
+mod stage_privacy;
+use stage_privacy::{StageExec, StagePrivacy};
 
 #[cfg(test)]
 mod tests;
 
 const PRIVATE_STAGE_MODE: u32 = 0o600;
 const CLEANUP_TOKEN_LEN: usize = 32;
-
 /// The filesystem operations used by the project tree and editor over SFTP.
 ///
 /// ADR 0041 section 3 accepts same-user symlink swaps on POSIX SFTP v3.
@@ -32,6 +33,7 @@ pub struct SftpProjectFs {
     sftp: Arc<Sftp>,
     root: Option<Arc<RemoteRoot>>,
     detected_family: Option<OsFamily>,
+    stage_privacy: Arc<StagePrivacy>,
 }
 
 #[derive(Debug)]
@@ -46,11 +48,17 @@ impl SftpProjectFs {
             sftp: Arc::new(sftp),
             root: None,
             detected_family: None,
+            stage_privacy: Arc::default(),
         }
     }
 
-    pub(crate) async fn open(sftp: Sftp, is_windows_server: bool) -> Self {
+    pub(crate) async fn open(
+        sftp: Sftp,
+        is_windows_server: bool,
+        exec: Option<Arc<dyn StageExec>>,
+    ) -> Self {
         let mut fs = Self::new(sftp);
+        fs.stage_privacy = Arc::new(StagePrivacy::new(exec));
         if is_windows_server {
             fs.detected_family = Some(OsFamily::Windows);
         } else if let Ok(dir) = fs.realpath(".").await {
@@ -399,18 +407,35 @@ impl SftpProjectFs {
         desired_mode: Option<u32>,
     ) -> Result<Box<SftpStage>, FsError> {
         let path = self.checked_entry(path).await?;
+        let remote_os = self.stage_privacy.check_parent(&path, desired_mode).await?;
         let handle = self.open_staged(&path).await?;
-        Ok(Box::new(SftpStage {
+        let mut stage = Box::new(SftpStage {
             fs: self.clone(),
             path,
             desired_mode: desired_mode.map(|mode| mode & 0o777),
             pending: StageCleanup {
                 handle: Some(handle),
                 stat: None,
-                written_range: Some((0, 0)),
+                // Cleanup must not write a verification token before privacy is known.
+                written_range: None,
+                verify_nonce: None,
                 alternate_mode: None,
             },
-        }))
+        });
+        let verified = async {
+            stage.verify_private_handle(0).await?;
+            if remote_os.checks_acl(desired_mode) {
+                stage.probe_acl(remote_os).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(primary) = verified {
+            return Err(stage.cleanup_after_error(primary).await);
+        }
+        stage.pending.stat = None;
+        stage.pending.written_range = Some((0, 0));
+        Ok(stage)
     }
 
     async fn lstat_wire(&self, path: &str) -> Result<FileAttributes, FsError> {
@@ -501,13 +526,15 @@ impl SftpProjectFs {
             Ok(handle) => handle,
             // Unlinking depends on directory access. The caller will verify
             // the unchanged stage again before unlinking it.
-            Err(FsError::PermissionDenied(_)) => return Ok(None),
-            Err(error @ FsError::NotFound(_)) => return Err(error),
+            Err(error @ FsError::PermissionDenied(_)) => return Ok(Some(error)),
+            Err(error @ (FsError::NotFound(_) | FsError::Disconnected(_))) => return Err(error),
             Err(error) => {
-                return Err(cannot_replace(
+                return Ok(Some(cannot_replace(
                     path,
-                    &format!("could not open stage for permission rollback: {error}"),
-                ));
+                    &format!(
+                        "could not open stage for permission rollback: {error} (permissions may remain widened)"
+                    ),
+                )));
             }
         };
         let verification = match self.file_stat(path, &handle).await {
@@ -525,11 +552,23 @@ impl SftpProjectFs {
             let _ = self.close(path, handle).await;
             return Err(error);
         }
-        expected.entry.mode = Some(PRIVATE_STAGE_MODE);
-        let rollback = self
+        let mut rollback = self
             .set_handle_mode(path, &handle, PRIVATE_STAGE_MODE)
             .await
             .err();
+        match self.file_stat(path, &handle).await {
+            Ok(stat) if stat.entry.mode == Some(PRIVATE_STAGE_MODE) => {
+                expected.entry.mode = Some(PRIVATE_STAGE_MODE);
+            }
+            Ok(_) => {
+                rollback.get_or_insert_with(|| cannot_replace(path,
+                    "the server did not restore private stage permissions; permissions may remain widened"));
+            }
+            Err(error) => {
+                rollback.get_or_insert(error);
+                expected.entry.mode = Some(PRIVATE_STAGE_MODE);
+            }
+        }
         self.close(path, handle).await.map_err(|error| {
             with_rollback_failure(
                 cannot_replace(
@@ -557,10 +596,10 @@ impl SftpProjectFs {
         })
     }
 
-    async fn matches_cleanup_token(
+    async fn matches_stage_nonce(
         &self,
         path: &str,
-        token: &CleanupToken,
+        nonce: &[u8; CLEANUP_TOKEN_LEN],
     ) -> Result<bool, FsError> {
         // The caller verified the pathname with LSTAT. This check also works
         // when the server refuses FSTAT on read handles.
@@ -576,7 +615,7 @@ impl SftpProjectFs {
             .read_chunks(path, opened.handle()?, 0, CLEANUP_TOKEN_LEN as u64)
             .await;
         let closed = opened.close().await;
-        result.and_then(|bytes| closed.map(|()| bytes == token.bytes))
+        result.and_then(|bytes| closed.map(|()| bytes == *nonce))
     }
 
     async fn verify_stage_for_cleanup(
@@ -590,25 +629,35 @@ impl SftpProjectFs {
         if current.entry.kind != EntryKind::File {
             return Err(unverified());
         }
-        if let Some(mut stat) = pending.stat {
+        let nonce = if let Some(mut stat) = pending.stat {
             if pending.alternate_mode.is_some() && current.entry.mode == pending.alternate_mode {
                 stat.entry.mode = pending.alternate_mode;
             }
-            return if same_stage_identity(&stat, current) {
-                Ok(())
+            if !same_stage_identity(&stat, current) {
+                return Err(unverified());
+            }
+            if let Some(ref nonce) = pending.verify_nonce
+                && stat.known_size == Some(CLEANUP_TOKEN_LEN as u64)
+            {
+                nonce
             } else {
-                Err(unverified())
-            };
-        }
-        let token = cleanup_token.ok_or_else(unverified)?;
-        if !current
-            .known_size
-            .is_some_and(|size| (token.min_size..=token.max_size).contains(&size))
-            || current.entry.mode.map(|mode| mode & 0o777) != Some(PRIVATE_STAGE_MODE)
-            || !self
-                .matches_cleanup_token(path, token)
-                .await
-                .map_err(|_| unverified())?
+                return Ok(());
+            }
+        } else {
+            let token = cleanup_token.ok_or_else(unverified)?;
+            if !current
+                .known_size
+                .is_some_and(|size| (token.min_size..=token.max_size).contains(&size))
+                || current.entry.mode.map(|mode| mode & 0o777) != Some(PRIVATE_STAGE_MODE)
+            {
+                return Err(unverified());
+            }
+            &token.bytes
+        };
+        if !self
+            .matches_stage_nonce(path, nonce)
+            .await
+            .map_err(|_| unverified())?
             || Self::fs_stat(
                 path,
                 &self.lstat_wire(path).await.map_err(|_| unverified())?,
@@ -617,6 +666,46 @@ impl SftpProjectFs {
             return Err(unverified());
         }
         Ok(())
+    }
+
+    async fn rollback_open_stage(
+        &self,
+        path: &str,
+        handle: &str,
+        pending: &mut StageCleanup,
+    ) -> Option<FsError> {
+        // The pathname may now belong to a different file.
+        let mut rollback = self
+            .set_handle_mode(path, handle, PRIVATE_STAGE_MODE)
+            .await
+            .err();
+        match self.file_stat(path, handle).await {
+            Ok(stat) if rollback.is_none() && stat.entry.mode != Some(PRIVATE_STAGE_MODE) => {
+                rollback = Some(cannot_replace(
+                    path,
+                    "the server did not restore private stage permissions; permissions may remain widened",
+                ));
+                pending.stat = Some(stat);
+                pending.alternate_mode = None;
+            }
+            Ok(stat) => {
+                if stat.entry.mode == Some(PRIVATE_STAGE_MODE) {
+                    rollback = None;
+                }
+                pending.stat = Some(stat);
+                pending.alternate_mode = None;
+            }
+            Err(_) if rollback.is_none() => {
+                // LSTAT below still verifies this expected mode and the
+                // staged file's other metadata before removing it.
+                if let Some(stat) = &mut pending.stat {
+                    stat.entry.mode = Some(PRIVATE_STAGE_MODE);
+                }
+                pending.alternate_mode = None;
+            }
+            Err(_) => {}
+        }
+        rollback
     }
 
     // A successful removal can still carry a failed permission rollback.
@@ -628,51 +717,32 @@ impl SftpProjectFs {
         let mut cleanup_token = None;
         let mut rollback = None;
         let closed_before_cleanup = pending.handle.is_none();
+        let unverified_create = pending.handle.is_some() && pending.written_range.is_none();
         if let Some(handle) = pending.handle.take() {
             if pending.alternate_mode.is_some() {
-                // The pathname may now belong to a different file.
-                rollback = self
-                    .set_handle_mode(path, &handle, PRIVATE_STAGE_MODE)
-                    .await
-                    .err();
-                match self.file_stat(path, &handle).await {
-                    Ok(stat)
-                        if rollback.is_none() && stat.entry.mode != Some(PRIVATE_STAGE_MODE) =>
-                    {
-                        let _ = self.close(path, handle).await;
-                        return Err(cannot_replace(
-                            path,
-                            "the server did not restore private stage permissions; permissions may remain widened",
-                        ));
-                    }
-                    Ok(stat) => {
-                        if stat.entry.mode == Some(PRIVATE_STAGE_MODE) {
-                            rollback = None;
-                        }
-                        pending.stat = Some(stat);
-                        pending.alternate_mode = None;
-                    }
-                    Err(_) if rollback.is_none() => {
-                        // LSTAT below still verifies this expected mode and the
-                        // staged file's other metadata before removing it.
-                        if let Some(stat) = &mut pending.stat {
-                            stat.entry.mode = Some(PRIVATE_STAGE_MODE);
-                        }
-                        pending.alternate_mode = None;
-                    }
-                    Err(_) => {}
-                }
+                rollback = self.rollback_open_stage(path, &handle, &mut pending).await;
             }
             if pending.stat.is_none() {
                 pending.stat = self.file_stat(path, &handle).await.ok();
             }
             if pending.stat.is_none()
+                && !unverified_create
                 && let Some(written_range) = pending.written_range
             {
                 // Mark the open file regardless of what now occupies its pathname.
                 cleanup_token = self.write_cleanup_token(&handle, written_range).await;
             }
             let _ = self.close(path, handle).await;
+        }
+        if unverified_create
+            && !pending.stat.as_ref().is_some_and(|stat| {
+                stat.entry.kind == EntryKind::File && stat.known_size == Some(0)
+            })
+        {
+            return Err(cannot_replace(
+                path,
+                "could not verify an empty staged file for cleanup",
+            ));
         }
         let checked = self
             .checked_entry(path)
@@ -691,22 +761,26 @@ impl SftpProjectFs {
             .await
             .map_err(|error| with_rollback_failure(error, rollback.as_ref()))?;
         if needs_path_rollback {
-            let mut expected = current;
+            let mut expected = current.clone();
             rollback = match self.rollback_closed_stage(&checked, &mut expected).await {
                 Ok(rollback) => rollback,
                 Err(FsError::NotFound(_)) => return Ok(None),
                 Err(error) => return Err(error),
             };
             match self.lstat_wire(&checked).await {
-                Ok(attrs) if same_stage_identity(&expected, &Self::fs_stat(&checked, &attrs)) => {}
-                Ok(_) => {
-                    return Err(with_rollback_failure(
-                        cannot_replace(
-                            &checked,
-                            "staged file metadata changed after permission rollback; permissions may remain widened",
-                        ),
-                        rollback.as_ref(),
-                    ));
+                Ok(attrs) => {
+                    let actual = Self::fs_stat(&checked, &attrs);
+                    if !(same_stage_identity(&expected, &actual)
+                        || rollback.is_some() && same_stage_identity(&current, &actual))
+                    {
+                        return Err(with_rollback_failure(
+                            cannot_replace(
+                                &checked,
+                                "staged file metadata changed after permission rollback; permissions may remain widened",
+                            ),
+                            rollback.as_ref(),
+                        ));
+                    }
                 }
                 Err(FsError::NotFound(_)) => return Ok(rollback),
                 Err(error) => return Err(with_rollback_failure(error, rollback.as_ref())),
@@ -785,6 +859,7 @@ struct StageCleanup {
     handle: Option<String>,
     stat: Option<FsStat>,
     written_range: Option<(u64, u64)>,
+    verify_nonce: Option<[u8; CLEANUP_TOKEN_LEN]>,
     alternate_mode: Option<u32>,
 }
 
@@ -801,6 +876,89 @@ impl SftpStage {
             .handle
             .as_deref()
             .expect("unpublished stage owns the open handle")
+    }
+
+    async fn verify_private_handle(&mut self, size: u64) -> Result<(), FsError> {
+        let stat = self
+            .fs
+            .file_stat(&self.path, self.handle())
+            .await
+            .map_err(|error| {
+                cannot_replace(
+                    &self.path,
+                    &format!("cannot verify the open staged file: {error}"),
+                )
+            })?;
+        let valid = stat.entry.kind == EntryKind::File
+            && stat.entry.mode.map(|mode| mode & 0o777) == Some(PRIVATE_STAGE_MODE)
+            && stat.known_size == Some(size);
+        self.pending.stat = Some(stat);
+        if valid {
+            Ok(())
+        } else {
+            Err(cannot_replace(
+                &self.path,
+                "the open staged file has an unexpected type, size, or mode",
+            ))
+        }
+    }
+
+    async fn probe_acl(&mut self, os: stage_privacy::RemoteOs) -> Result<(), FsError> {
+        let mut nonce = [0; CLEANUP_TOKEN_LEN];
+        SysRng.try_fill_bytes(&mut nonce).map_err(|_| {
+            cannot_replace(
+                &self.path,
+                "cannot generate a staged file verification nonce",
+            )
+        })?;
+        let size = CLEANUP_TOKEN_LEN as u64;
+        // The server can write some of the nonce before reporting an error.
+        // Cleanup must ask the handle for fresh metadata in that case.
+        self.pending.stat = None;
+        self.pending.verify_nonce = None;
+        self.pending.written_range = Some((0, size));
+        self.fs
+            .sftp
+            .raw
+            .write(self.handle(), 0, nonce.to_vec())
+            .await
+            .map_err(|error| {
+                cannot_replace(
+                    &self.path,
+                    &format!("cannot write the stage verification nonce: {error}"),
+                )
+            })?;
+        self.pending.written_range = Some((size, size));
+        self.verify_private_handle(size).await?;
+        self.pending.verify_nonce = Some(nonce);
+        self.fs
+            .stage_privacy
+            .check_stage_nonce_acl(&self.path, os, &nonce)
+            .await?;
+        // The truncate can take effect even if its reply is lost.
+        self.pending.stat = None;
+        self.pending.verify_nonce = None;
+        self.pending.written_range = Some((0, size));
+        self.fs
+            .sftp
+            .raw
+            .fsetstat(
+                self.handle(),
+                FileAttributes {
+                    size: Some(0),
+                    ..FileAttributes::default()
+                },
+            )
+            .await
+            .map_err(|error| {
+                cannot_replace(
+                    &self.path,
+                    &format!("cannot reset the staged file after verification: {error}"),
+                )
+            })?;
+        self.verify_private_handle(0).await?;
+        self.pending.written_range = Some((0, 0));
+        Ok(())
     }
 
     async fn write_chunk(&mut self, offset: u64, chunk: Vec<u8>) -> Result<u64, FsError> {
@@ -839,11 +997,15 @@ impl SftpStage {
         self.pending.handle.take();
         self.pending.stat.take();
         self.pending.written_range.take();
+        self.pending.verify_nonce.take();
         self.pending.alternate_mode = None;
         result
     }
 
     async fn cleanup_after_error(&mut self, mut primary: FsError) -> FsError {
+        if self.pending.handle.is_none() && self.pending.stat.is_none() {
+            return primary;
+        }
         let details = match self.cleanup().await {
             Ok(None) => return primary,
             Ok(Some(rollback)) => format!(
@@ -1126,6 +1288,7 @@ impl ProjectFs for SftpProjectFs {
                     canonical,
                 })),
                 detected_family: self.detected_family,
+                stage_privacy: Arc::clone(&self.stage_privacy),
             }) as Arc<dyn ProjectFs>)
         })
     }

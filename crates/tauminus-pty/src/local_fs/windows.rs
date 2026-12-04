@@ -516,28 +516,40 @@ impl Located<'_> {
         #[cfg(test)]
         before_commit();
         self.verify_publish_target(&target, info.identity(), kind, dacl.as_ref(), &owner_group)?;
-        let private_dacl = if let Some(dacl) = &dacl {
+        let private_dacl = if dacl.is_some() {
             let private = Dacl::read(source).map_err(|error| {
                 cannot_replace(
                     &self.path,
                     format!("cannot capture stage access restrictions: {error}"),
                 )
             })?;
-            dacl.apply(source).map_err(|error| {
-                cannot_replace(
-                    &self.path,
-                    format!("cannot preserve target access restrictions: {error}"),
-                )
-            })?;
             Some(private)
         } else {
             None
         };
-        let result = self.rename_handle(
-            source,
-            FILE_RENAME_INFORMATION_EX,
-            FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
-        );
+        let result = (|| {
+            if let Some(dacl) = &dacl {
+                self.apply_stage_dacl(source, dacl)?;
+                #[cfg(test)]
+                BEFORE_POST_APPLY_VERIFY.with(|hook| {
+                    if let Some(hook) = hook.take() {
+                        hook();
+                    }
+                });
+                self.verify_publish_target(
+                    &target,
+                    info.identity(),
+                    kind,
+                    Some(dacl),
+                    &owner_group,
+                )?;
+            }
+            self.rename_handle(
+                source,
+                FILE_RENAME_INFORMATION_EX,
+                FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+            )
+        })();
         // Keep the original destination handle alive through the rename.
         drop(target);
         result.map_err(|primary| {
@@ -551,6 +563,28 @@ impl Located<'_> {
             }
             primary
         })
+    }
+
+    fn apply_stage_dacl(&self, source: &File, dacl: &Dacl) -> Result<(), FsError> {
+        dacl.apply(source).map_err(|error| {
+            cannot_replace(
+                &self.path,
+                format!("cannot preserve target access restrictions: {error}"),
+            )
+        })?;
+        let applied = Dacl::read(source).map_err(|error| {
+            cannot_replace(
+                &self.path,
+                format!("cannot verify stage access restrictions: {error}"),
+            )
+        })?;
+        if applied.protected != dacl.protected || applied.bytes() != dacl.bytes() {
+            return Err(cannot_replace(
+                &self.path,
+                "staged file access restrictions did not match the target",
+            ));
+        }
+        Ok(())
     }
 
     fn open_publish_target(&self) -> Result<File, FsError> {
@@ -1317,6 +1351,12 @@ fn normal_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
+thread_local! {
+    static BEFORE_POST_APPLY_VERIFY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use std::io::Write as _;
 
@@ -1481,12 +1521,18 @@ mod tests {
                 set_test_dacl(target, protected);
             },
             b"new destination",
+            false,
         );
     }
 
     #[test]
     fn publish_refuses_a_dacl_tightened_before_commit() {
-        assert_publish_refuses_target_change("tightened", set_test_dacl, b"original");
+        assert_publish_refuses_target_change("tightened", set_test_dacl, b"original", false);
+    }
+
+    #[test]
+    fn late_target_dacl_change_after_stage_apply_is_rejected_and_rolled_back() {
+        assert_publish_refuses_target_change("post-apply", set_test_dacl, b"original", true);
     }
 
     #[test]
@@ -1525,8 +1571,9 @@ mod tests {
 
     fn assert_publish_refuses_target_change(
         label: &str,
-        change: impl FnOnce(&Path, &str),
+        change: impl FnOnce(&Path, &str) + 'static,
         expected: &[u8],
+        after_apply: bool,
     ) {
         let base = std::env::temp_dir().join(format!(
             "tauminus-win-publish-{label}-{}",
@@ -1559,12 +1606,31 @@ mod tests {
         let RenameMode::PublishReplace(expected_target) = PUBLISH_FILE else {
             unreachable!()
         };
+        let before = if after_apply {
+            let target_path = target.path().to_owned();
+            let stage_for_hook = stage_file.try_clone().unwrap();
+            BEFORE_POST_APPLY_VERIFY.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    assert!(!Dacl::read(&stage_for_hook).unwrap().protected);
+                    change(&target_path, &protected);
+                })));
+            });
+            None
+        } else {
+            Some((change, protected))
+        };
         let result = target.publish(&stage_file, expected_target, || {
-            change(target.path(), &protected);
-            let current = Dacl::read(&stage_file).unwrap();
-            assert_eq!(private.protected, current.protected);
-            assert_eq!(private.bytes(), current.bytes());
+            if let Some((change, protected)) = before {
+                change(target.path(), &protected);
+            }
         });
+        assert!(
+            BEFORE_POST_APPLY_VERIFY.with(|hook| hook.take().is_none()),
+            "{result:?}"
+        );
+        let current = Dacl::read(&stage_file).unwrap();
+        assert_eq!(private.protected, current.protected);
+        assert_eq!(private.bytes(), current.bytes());
         discard_stage(&stage_file, staged.path()).unwrap();
         drop(stage_file);
         assert!(

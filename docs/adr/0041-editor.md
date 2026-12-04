@@ -308,8 +308,16 @@ refuses server names ending in `.tauminus-part`. A name with
   section);
 - on This computer, the target has more than one hard link, since a rename
   would detach the others;
-- on macOS, a parent ACL can be inherited by the stage, the empty stage has
-  an extended ACL, or the target's ACL cannot be preserved;
+- on macOS (local or SFTP), a parent ACL can be inherited by the stage or the
+  stage has an extended ACL. Local replacement also requires preserving the target's ACL;
+- on Linux SFTP, publication adds group or other permissions in a directory
+  with a default ACL, or the stage already inherited an ACL;
+- on SFTP, the host or the open stage's privacy cannot be verified before
+  sending file contents. All stages require an empty regular file with mode
+  0600 on the open handle. macOS stages and Linux stages with group or other
+  permissions at publication also require a remote Python 3 ACL probe, using a random nonce on the open
+  stage to match the file inspected by the probe. The nonce is removed before
+  sending file contents. SFTP reads require neither Python nor SSH exec;
 - the pre-commit check detects a change in the destination's kind or access
   restrictions, or Windows cannot perform the extended rename with the
   verified destination handle open.
@@ -329,8 +337,15 @@ stage permissions. The staged file inherits its parent folder's Windows DACL,
 and SFTP v3 cannot read or set that DACL to keep the stage private or preserve
 the destination's access restrictions on replacement.
 
-Save as writes a staged file and then renames without replacing. SFTP rename
-refuses an existing name. Locally the rename is a hard link followed by removal
+Save as writes a staged file and then renames it without replacing. Save as,
+Recreate, and Move without replacing use a single `SSH_FXP_RENAME` on SFTP 3,
+which defines no `RENAME_NOREPLACE` extension. OpenSSH uses link and unlink
+for regular files on file systems that support hard links, so creating the
+destination is atomic there. For other entries or file systems without hard
+links, OpenSSH checks for the destination and then renames. Another writer can
+create a destination between those server-side steps. [SFTP 3 specification](https://www.ietf.org/archive/id/draft-ietf-secsh-filexfer-02.txt), [OpenSSH rename implementation](https://github.com/openssh/openssh-portable/blob/master/sftp-server.c)
+
+Locally the rename is a hard link followed by removal
 of the staged name, with the fallback downloads use on file systems without
 hard links. An existing name fails with a message and the dialog stays open. A
 read-only target can only be saved this way (11-R13).
@@ -362,12 +377,11 @@ separate action that runs the table again with these differences:
   set on the handle. A baseline with no mode gets 0644 minus the local umask on This computer, and 0600 on a
   host, which is the narrowest. The owner is the login user. The old owner,
   group, ACLs and attributes are not restored.
-- Publish: a rename that refuses an existing name, the one Save as uses (SFTP
-  rename on a host, hard link then removal of the staged name locally). The
-  server applies it atomically, so if another writer recreated the path after
-  step 5 the rename fails with `Exists`. Nothing is replaced. The staged file
-  is removed, and the save goes back to step 3, which now finds a target and
-  shows the normal conflict dialog with Reload, Compare and Overwrite.
+- Publish: the same non-replacing rename Save as uses. If publication reports
+  `Exists`, the staged file is removed and the save goes back to step 3, which
+  finds the recreated target and shows the conflict dialog with Reload,
+  Compare and Overwrite. SFTP publication has the server-side race described
+  under Save as.
 - The parent folder is missing: the save fails at step 4 with the host's
   message. The state is Not saved, the banner offers **Save as**, and no
   folder is created. The editor never creates folders.

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Packet, Status, Version};
 use russh_sftp::server::{self, Handler, StatusReply};
@@ -16,8 +16,688 @@ use tauminus_domain::project_files::FileEncoding;
 use tauminus_domain::{HostPath, HostRef};
 use tokio::sync::Notify;
 
+use super::stage_privacy::{REMOTE_OS_COMMAND, RemoteOs, framed_token, hex, parse_remote_os};
 use super::*;
+use crate::connection::ExecCapture;
 use crate::sftp::POSIX_RENAME;
+
+fn capture(stdout: &str) -> ExecCapture {
+    ExecCapture {
+        stdout: stdout.as_bytes().to_vec(),
+        exit_status: Some(0),
+        signaled: false,
+    }
+}
+
+fn os_capture(os: &str) -> ExecCapture {
+    capture(&format!(
+        "__TAUMINUS_OS_BEGIN__\n{os}\n__TAUMINUS_OS_END__\n"
+    ))
+}
+
+fn acl_capture(output: &str) -> ExecCapture {
+    capture(&format!(
+        "__TAUMINUS_PROBE_BEGIN__\n{output}\n__TAUMINUS_PROBE_END__\n"
+    ))
+}
+
+#[test]
+fn remote_os_requires_a_successful_unique_framed_result() {
+    assert_eq!(parse_remote_os(&os_capture("Linux")), Ok(RemoteOs::Linux));
+    assert_eq!(
+        parse_remote_os(&capture(
+            "profile output\n__TAUMINUS_OS_BEGIN__\r\nDarwin\r\n__TAUMINUS_OS_END__\r\nmore output\n"
+        )),
+        Ok(RemoteOs::Darwin)
+    );
+    for unexpected in ["FreeBSD", "", "Linux\nDarwin"] {
+        assert!(parse_remote_os(&os_capture(unexpected)).is_err());
+    }
+    for unframed in [
+        "Darwin",
+        "__TAUMINUS_OS_BEGIN__\nLinux",
+        "__TAUMINUS_OS_END__\n__TAUMINUS_OS_BEGIN__\nLinux",
+        "__TAUMINUS_OS_BEGIN__\n__TAUMINUS_OS_BEGIN__\nLinux\n__TAUMINUS_OS_END__",
+        "__TAUMINUS_OS_BEGIN__\nLinux\n__TAUMINUS_OS_END__\n__TAUMINUS_OS_END__",
+    ] {
+        assert!(parse_remote_os(&capture(unframed)).is_err());
+    }
+    let linux = os_capture("Linux");
+    for invalid in [
+        ExecCapture {
+            exit_status: Some(1),
+            ..linux.clone()
+        },
+        ExecCapture {
+            exit_status: None,
+            ..linux.clone()
+        },
+        ExecCapture {
+            signaled: true,
+            ..linux.clone()
+        },
+        ExecCapture {
+            stdout: [linux.stdout.as_slice(), &[0xff]].concat(),
+            ..linux
+        },
+    ] {
+        assert!(parse_remote_os(&invalid).is_err());
+    }
+}
+
+enum Probe {
+    Os,
+    Parent,
+    Stage,
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_python_probes_read_actual_acls_and_the_stage_nonce() {
+    use super::stage_privacy::acl_command;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use tokio::process::Command;
+
+    async fn verdict(command: &str) -> String {
+        let output = Command::new("/bin/sh")
+            .args(["-c", command])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        framed_token(
+            &ExecCapture {
+                stdout: output.stdout,
+                exit_status: output.status.code().and_then(|code| code.try_into().ok()),
+                signaled: false,
+            },
+            "__TAUMINUS_PROBE_BEGIN__",
+            "__TAUMINUS_PROBE_END__",
+        )
+        .unwrap()
+        .into()
+    }
+
+    let mut random = [0_u8; 8];
+    SysRng.try_fill_bytes(&mut random).unwrap();
+    let parent = std::env::temp_dir().join(format!("tauminus-acl-{}", hex(&random)));
+    std::fs::create_dir(&parent).unwrap();
+    let path = parent.join("space ' \" $HOME \\ café !\n\n");
+    let nonce = [0x87; 32];
+    std::fs::write(&path, nonce).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = parent.join("link");
+    symlink(&path, &link).unwrap();
+    let missing = parent.join("missing");
+    let parent_command = acl_command(RemoteOs::Linux, parent.to_str().unwrap(), None);
+    let stage = |path: &std::path::Path, nonce: &[u8]| {
+        acl_command(RemoteOs::Linux, path.to_str().unwrap(), Some(nonce))
+    };
+
+    assert_eq!(verdict(&parent_command).await, "OK_ABSENT");
+    assert_eq!(verdict(&stage(&path, &nonce)).await, "OK_ABSENT");
+    assert_probe_shell_quoting(&stage(&path, &nonce)).await;
+    assert_eq!(verdict(&stage(&path, &[0; 32])).await, "ERR_MISMATCH");
+    for path in [&link, &missing] {
+        assert_eq!(verdict(&stage(path, &nonce)).await, "ERR_LOOKUP");
+    }
+    let fixture = Command::new("python3")
+        .args([
+            "-c",
+            r#"
+import errno, os, struct, sys
+def acl(mask):
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in
+        [(1, 6, 0xffffffff), (2, 4, 65534), (4, 0, 0xffffffff),
+         (16, mask, 0xffffffff), (32, 0, 0xffffffff)])
+try:
+    os.setxattr(sys.argv[1], "system.posix_acl_default", acl(4))
+    os.setxattr(sys.argv[2], "system.posix_acl_access", acl(0))
+except OSError as e:
+    if e.errno in (errno.EOPNOTSUPP, errno.ENOSYS):
+        sys.exit(77)
+    raise
+"#,
+        ])
+        .arg(&parent)
+        .arg(&path)
+        .output()
+        .await
+        .unwrap();
+    if fixture.status.code() != Some(77) {
+        assert!(
+            fixture.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fixture.stderr)
+        );
+        assert_eq!(verdict(&parent_command).await, "ERR_HAS_ACL");
+        assert_eq!(verdict(&stage(&path, &nonce)).await, "ERR_HAS_ACL");
+    }
+    std::fs::remove_dir_all(parent).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_probe_shell_quoting(command: &str) {
+    use tokio::process::Command;
+    for (shell, flags) in [
+        ("bash", &[][..]),
+        ("fish", &["--no-config"][..]),
+        ("tcsh", &["-f"][..]),
+        ("zsh", &["-f"][..]),
+    ] {
+        match Command::new(shell)
+            .args(flags)
+            .args(["-c", command])
+            .output()
+            .await
+        {
+            Ok(output) => {
+                assert!(
+                    output.status.success(),
+                    "{shell}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(output.stdout, acl_capture("OK_ABSENT").stdout);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("could not run {shell}: {error}"),
+        }
+    }
+}
+
+struct ScriptedExec {
+    replies: std::sync::Mutex<VecDeque<(Probe, Result<ExecCapture, String>)>>,
+}
+
+impl ScriptedExec {
+    fn new(replies: impl IntoIterator<Item = (Probe, Result<ExecCapture, String>)>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: std::sync::Mutex::new(replies.into_iter().collect()),
+        })
+    }
+
+    fn remaining(&self) -> usize {
+        self.replies.lock().unwrap().len()
+    }
+}
+
+impl StageExec for ScriptedExec {
+    fn exec<'a>(&'a self, command: &'a str) -> BoxFuture<'a, Result<ExecCapture, String>> {
+        Box::pin(async move {
+            let (probe, reply) = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected exec probe");
+            match probe {
+                Probe::Os => assert_eq!(command, REMOTE_OS_COMMAND),
+                Probe::Parent => assert_eq!(
+                    command.split_whitespace().rev().take(2).collect::<Vec<_>>(),
+                    [hex(b"/project").as_str(), "parent"]
+                ),
+                Probe::Stage => {
+                    let mut args = command.split_whitespace().rev();
+                    let nonce = args.next().unwrap();
+                    assert_eq!(nonce.len(), 64);
+                    assert!(
+                        nonce
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    );
+                    assert!(
+                        args.next()
+                            .unwrap()
+                            .starts_with(&hex(b"/project/.original.tauminus-save-"))
+                    );
+                    assert_eq!(args.next(), Some("stage"));
+                }
+            }
+            reply
+        })
+    }
+}
+
+struct LinuxExec;
+
+impl StageExec for LinuxExec {
+    fn exec<'a>(&'a self, command: &'a str) -> BoxFuture<'a, Result<ExecCapture, String>> {
+        Box::pin(async move {
+            Ok(if command == REMOTE_OS_COMMAND {
+                os_capture("Linux")
+            } else {
+                acl_capture("OK_ABSENT")
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn macos_inheritable_acl_blocks_both_stages_before_create() {
+    let exec = ScriptedExec::new([
+        (Probe::Os, Ok(os_capture("Darwin"))),
+        (Probe::Parent, Ok(acl_capture("ERR_HAS_ACL"))),
+        (Probe::Parent, Ok(acl_capture("ERR_HAS_ACL"))),
+    ]);
+    refused_project_stages(Some(&exec), 0, 3).await;
+}
+
+#[tokio::test]
+async fn macos_non_inheritable_acl_allows_save_and_copy() {
+    let exec = ScriptedExec::new([
+        (Probe::Os, Ok(os_capture("Darwin"))),
+        (Probe::Parent, Ok(acl_capture("OK_ABSENT"))),
+        (Probe::Stage, Ok(acl_capture("OK_ABSENT"))),
+        (Probe::Parent, Ok(acl_capture("OK_ABSENT"))),
+        (Probe::Stage, Ok(acl_capture("OK_ABSENT"))),
+    ]);
+    let (fs, files) = acl_project(acl_peer(), Some(&exec)).await;
+    files
+        .write(&scope(), "original", "saved", replace_options())
+        .await
+        .unwrap();
+    assert_eq!(read_file(&fs, "/project/original").await, b"saved");
+    files
+        .copy(&scope(), "source", "original", true)
+        .await
+        .unwrap();
+    assert_eq!(read_file(&fs, "/project/original").await, b"source bytes");
+    assert_eq!(exec.remaining(), 0);
+}
+
+#[tokio::test]
+async fn macos_acl_inherited_at_create_removes_the_stage_before_user_write() {
+    let exec = ScriptedExec::new([
+        (Probe::Os, Ok(os_capture("Darwin"))),
+        (Probe::Parent, Ok(acl_capture("OK_ABSENT"))),
+        (Probe::Stage, Ok(acl_capture("ERR_HAS_ACL"))),
+        (Probe::Parent, Ok(acl_capture("OK_ABSENT"))),
+        (Probe::Stage, Ok(acl_capture("ERR_HAS_ACL"))),
+    ]);
+    refused_project_stages(Some(&exec), 2, 5).await;
+}
+
+#[tokio::test]
+async fn macos_unverified_stage_cleanup_never_writes_a_token() {
+    let exec = ScriptedExec::new([
+        (Probe::Os, Ok(os_capture("Darwin"))),
+        (Probe::Parent, Ok(acl_capture("OK_ABSENT"))),
+    ]);
+    let mut peer = acl_peer();
+    peer.failure = Some(PeerFailure::StagePreWriteFstat);
+    let writes = Arc::clone(&peer.writes);
+    let (fs, files) = acl_project(peer, Some(&exec)).await;
+
+    let write = files
+        .write(&scope(), "original", "saved", replace_options())
+        .await;
+    assert!(
+        matches!(&write, Err(ProjectFilesError::Fs(FsError::CannotReplace { reason, .. }))
+        if reason.contains("staged file may remain")),
+        "{write:?}"
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    let entries = fs.list("/project").await.unwrap();
+    let stage = entries
+        .iter()
+        .find(|entry| entry.name.contains(".tauminus-save-"))
+        .unwrap();
+    assert_eq!(
+        fs.lstat(&format!("/project/{}", stage.name))
+            .await
+            .unwrap()
+            .known_size,
+        Some(0)
+    );
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+}
+
+#[tokio::test]
+async fn unavailable_or_unknown_remote_os_blocks_staging_but_keeps_reads() {
+    refused_project_stages(None, 0, 0).await;
+    for reply in [Err("exec refused".into()), Ok(os_capture("FreeBSD"))] {
+        let exec = ScriptedExec::new([(Probe::Os, reply.clone()), (Probe::Os, reply)]);
+        refused_project_stages(Some(&exec), 0, 2).await;
+    }
+}
+
+fn acl_peer() -> Peer {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    let mut source = Node::new(0o100_600);
+    source.data = b"source bytes".to_vec();
+    peer.files.insert("/project/source".into(), source);
+    peer
+}
+
+async fn acl_project(
+    peer: Peer,
+    exec: Option<&Arc<ScriptedExec>>,
+) -> (Arc<SftpProjectFs>, ProjectFiles) {
+    let nonce_expected = Arc::clone(&peer.nonce_expected);
+    let sftp = connect_sftp(peer).await;
+    let fs = Arc::new(match exec {
+        Some(exec) => {
+            SftpProjectFs::open(
+                sftp,
+                false,
+                Some(Arc::new(PeerExec {
+                    exec: exec.clone(),
+                    nonce_expected,
+                })),
+            )
+            .await
+        }
+        None => SftpProjectFs::new(sftp),
+    });
+    let project = ProjectFiles::new(Arc::new(Files(Arc::clone(&fs))), Arc::new(Utf8));
+    (fs, project)
+}
+
+async fn refused_project_stages(
+    exec: Option<&Arc<ScriptedExec>>,
+    expected_creates: usize,
+    initial_probes: usize,
+) {
+    let peer = acl_peer();
+    let creates = Arc::clone(&peer.creates);
+    let writes = Arc::clone(&peer.writes);
+    let removes = Arc::clone(&peer.remove_calls);
+    let (fs, files) = acl_project(peer, exec).await;
+    let bound = fs.clone().bind_root("/project").await.unwrap();
+    assert_eq!(
+        bound.canonicalize("/project/original").await.unwrap(),
+        "/project/original"
+    );
+    assert_eq!(
+        bound.stat("/project/original").await.unwrap().known_size,
+        Some(14)
+    );
+    assert_eq!(
+        bound.lstat("/project/original").await.unwrap().known_size,
+        Some(14)
+    );
+    bound.probe_writable("/project/original").await.unwrap();
+    assert!(
+        bound
+            .list("/project")
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == "original")
+    );
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+    assert_eq!(exec.map_or(0, |exec| exec.remaining()), initial_probes);
+
+    let write = files
+        .write(&scope(), "original", "saved", replace_options())
+        .await;
+    assert!(
+        matches!(
+            write,
+            Err(ProjectFilesError::Fs(FsError::CannotReplace { .. }))
+        ),
+        "{write:?}"
+    );
+    let copy = files.copy(&scope(), "source", "original", true).await;
+    assert!(
+        matches!(
+            copy,
+            Err(ProjectFilesError::Fs(FsError::CannotReplace { .. }))
+        ),
+        "{copy:?}"
+    );
+    assert_eq!(exec.map_or(0, |exec| exec.remaining()), 0);
+    assert_eq!(creates.load(Ordering::SeqCst), expected_creates);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert_eq!(removes.load(Ordering::SeqCst), expected_creates);
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+    assert!(
+        bound
+            .list("/project")
+            .await
+            .unwrap()
+            .iter()
+            .all(|entry| !entry.name.contains(".tauminus-save-"))
+    );
+}
+
+#[tokio::test]
+async fn linux_stage_refuses_to_send_data_if_handle_fstat_fails() {
+    let mut peer = Peer::new(true, false);
+    peer.failure = Some(PeerFailure::StagePreWriteFstat);
+    let writes = Arc::clone(&peer.writes);
+    let fs = connect(peer).await;
+    assert!(matches!(
+        fs.write_staged("/project/staged", b"private contents", Some(0o600))
+            .await,
+        Err(FsError::CannotReplace { .. })
+    ));
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn linux_stage_with_bad_initial_mode_refuses_every_write() {
+    let mut peer = Peer::new(true, false);
+    peer.failure = Some(PeerFailure::StageBadInitialMode);
+    let writes = Arc::clone(&peer.writes);
+    let nonces = Arc::clone(&peer.nonce_writes);
+    let fs = connect(peer).await;
+    assert!(matches!(
+        fs.write_staged("/project/staged", b"private", Some(0o644))
+            .await,
+        Err(FsError::CannotReplace { .. })
+    ));
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert_eq!(nonces.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        fs.lstat("/project/staged").await,
+        Err(FsError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn linux_default_acl_blocks_group_modes_and_allows_private_modes() {
+    let exec = ScriptedExec::new([
+        (Probe::Os, Ok(os_capture("Linux"))),
+        (Probe::Parent, Ok(acl_capture("ERR_HAS_ACL"))),
+        (Probe::Parent, Ok(acl_capture("ERR_HAS_ACL"))),
+    ]);
+    refused_project_stages(Some(&exec), 0, 3).await;
+
+    let exec = ScriptedExec::new([(Probe::Os, Ok(os_capture("Linux")))]);
+    let mut peer = acl_peer();
+    peer.original().attrs.permissions = Some(0o100_600);
+    let nonce_writes = Arc::clone(&peer.nonce_writes);
+    let (fs, files) = acl_project(peer, Some(&exec)).await;
+    files
+        .write(&scope(), "original", "private", replace_options())
+        .await
+        .unwrap();
+    assert_eq!(read_file(&fs, "/project/original").await, b"private");
+    assert_eq!(nonce_writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn linux_other_mode_bits_trigger_the_parent_acl_check_for_save_and_copy() {
+    let exec = ScriptedExec::new([
+        (Probe::Os, Ok(os_capture("Linux"))),
+        (Probe::Parent, Ok(acl_capture("ERR_HAS_ACL"))),
+        (Probe::Parent, Ok(acl_capture("ERR_HAS_ACL"))),
+    ]);
+    let mut peer = acl_peer();
+    peer.original().attrs.permissions = Some(0o100_604);
+    let creates = Arc::clone(&peer.creates);
+    let writes = Arc::clone(&peer.writes);
+    let (fs, files) = acl_project(peer, Some(&exec)).await;
+    assert!(matches!(
+        files
+            .write(&scope(), "original", "new", replace_options())
+            .await,
+        Err(ProjectFilesError::Fs(FsError::CannotReplace { .. }))
+    ));
+    assert!(matches!(
+        files.copy(&scope(), "source", "original", true).await,
+        Err(ProjectFilesError::Fs(FsError::CannotReplace { .. }))
+    ));
+    assert_eq!(exec.remaining(), 0);
+    assert_eq!(creates.load(Ordering::SeqCst), 0);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+}
+
+#[tokio::test]
+async fn failed_nonce_write_removes_the_verified_empty_or_partial_stage() {
+    for accepted in [0, 16] {
+        let exec = ScriptedExec::new([
+            (Probe::Os, Ok(os_capture("Darwin"))),
+            (Probe::Parent, Ok(acl_capture("OK_ABSENT"))),
+        ]);
+        assert_failed_nonce_setup(&exec, PeerFailure::NonceWrite(accepted)).await;
+    }
+}
+
+#[tokio::test]
+async fn lost_truncate_reply_removes_the_verified_empty_stage() {
+    let exec = ScriptedExec::new([
+        (Probe::Os, Ok(os_capture("Darwin"))),
+        (Probe::Parent, Ok(acl_capture("OK_ABSENT"))),
+        (Probe::Stage, Ok(acl_capture("OK_ABSENT"))),
+    ]);
+    assert_failed_nonce_setup(&exec, PeerFailure::NonceTruncate).await;
+}
+
+async fn assert_failed_nonce_setup(exec: &Arc<ScriptedExec>, failure: PeerFailure) {
+    let mut peer = acl_peer();
+    peer.failure = Some(failure);
+    let writes = Arc::clone(&peer.writes);
+    let nonces = Arc::clone(&peer.nonce_writes);
+    let removes = Arc::clone(&peer.remove_calls);
+    let (fs, files) = acl_project(peer, Some(exec)).await;
+    let result = files
+        .write(&scope(), "original", "private", replace_options())
+        .await;
+    assert!(
+        matches!(&result, Err(ProjectFilesError::Fs(FsError::CannotReplace { reason, .. }))
+        if !reason.contains("staged file may remain")),
+        "{result:?}"
+    );
+    assert_eq!(exec.remaining(), 0);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert_eq!(nonces.load(Ordering::SeqCst), 1);
+    assert_eq!(removes.load(Ordering::SeqCst), 1);
+    assert!(
+        fs.list("/project")
+            .await
+            .unwrap()
+            .iter()
+            .all(|entry| !entry.name.contains(".tauminus-save-"))
+    );
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+}
+
+#[tokio::test]
+async fn generic_rollback_reopen_failure_still_removes_the_verified_stage() {
+    let mut peer = Peer::new(true, false);
+    peer.failure = Some(PeerFailure::RenameRollbackReopenFailure);
+    let removes = Arc::clone(&peer.remove_calls);
+    let fs = connect(peer).await;
+    let stage = fs
+        .write_staged("/project/staged", b"saved", Some(0o644))
+        .await
+        .unwrap();
+    let error = stage
+        .publish_no_replace("/project/new")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("could not open stage for permission rollback")
+            && error.contains("permissions may remain widened"),
+        "{error}"
+    );
+    assert_eq!(removes.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        fs.lstat("/project/staged").await,
+        Err(FsError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn linux_inheritance_race_and_darwin_lookup_errors_block_user_writes() {
+    for (os, verdict) in [("Linux", "ERR_HAS_ACL"), ("Darwin", "ERR_LOOKUP")] {
+        let exec = ScriptedExec::new([
+            (Probe::Os, Ok(os_capture(os))),
+            (Probe::Parent, Ok(acl_capture("OK_ABSENT"))),
+            (Probe::Stage, Ok(acl_capture(verdict))),
+            (Probe::Parent, Ok(acl_capture("OK_ABSENT"))),
+            (Probe::Stage, Ok(acl_capture(verdict))),
+        ]);
+        refused_project_stages(Some(&exec), 2, 5).await;
+    }
+}
+
+#[tokio::test]
+async fn darwin_stage_nonce_mismatch_preserves_a_foreign_file_with_matching_metadata() {
+    let exec = ScriptedExec::new([
+        (Probe::Os, Ok(os_capture("Darwin"))),
+        (Probe::Parent, Ok(acl_capture("OK_ABSENT"))),
+        (Probe::Stage, Ok(acl_capture("ERR_MISMATCH"))),
+    ]);
+    let mut peer = acl_peer();
+    peer.failure = Some(PeerFailure::StageProbeSwap);
+    let writes = Arc::clone(&peer.writes);
+    let nonce_writes = Arc::clone(&peer.nonce_writes);
+    let (fs, files) = acl_project(peer, Some(&exec)).await;
+    let result = files
+        .write(&scope(), "original", "sensitive", replace_options())
+        .await;
+    assert!(matches!(
+        result,
+        Err(ProjectFilesError::Fs(FsError::CannotReplace { .. }))
+    ));
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert_eq!(nonce_writes.load(Ordering::SeqCst), 1);
+    let stage = fs
+        .list("/project")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name.contains(".tauminus-save-"))
+        .unwrap();
+    assert_eq!(
+        read_file(&fs, &format!("/project/{}", stage.name)).await,
+        [b'x'; 32]
+    );
+    assert_eq!(read_file(&fs, "/project/original").await, b"original bytes");
+}
+
+#[tokio::test]
+async fn no_replace_rename_keeps_a_destination_that_appears_during_publication() {
+    let mut peer = acl_peer();
+    peer.failure = Some(PeerFailure::DestinationAppears);
+    let fs = connect(peer).await;
+    let stage = fs
+        .write_staged("/project/staged", b"private", None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stage.publish_no_replace("/project/new").await,
+        Err(FsError::AlreadyExists(_))
+    ));
+    assert_eq!(
+        read_file(&fs, "/project/new").await,
+        b"existing destination"
+    );
+    assert!(matches!(
+        fs.lstat("/project/staged").await,
+        Err(FsError::NotFound(_))
+    ));
+}
 
 #[tokio::test]
 async fn publish_refuses_permissions_tightened_after_staging() {
@@ -138,7 +818,7 @@ async fn confirmed_posix_family_keeps_a_drive_like_project_path() {
     peer.files.insert("/C:/work".into(), Node::new(0o040_755));
     peer.files
         .insert("/C:/work/notes.txt".into(), Node::new(0o100_644));
-    let fs = SftpProjectFs::open(connect_sftp(peer).await, false).await;
+    let fs = SftpProjectFs::open(connect_sftp(peer).await, false, None).await;
     assert_eq!(fs.family(), OsFamily::Posix);
     let fs = Arc::new(fs).bind_root("/C:/work").await.unwrap();
     assert_eq!(fs.family(), OsFamily::Posix);
@@ -151,7 +831,7 @@ async fn confirmed_posix_family_keeps_a_drive_like_project_path() {
 async fn windows_project_operations_refuse_directory_junctions_before_any_request() {
     let peer = Peer::windows();
     let requests = Arc::clone(&peer.requests);
-    let fs = Arc::new(SftpProjectFs::open(connect_sftp(peer).await, false).await);
+    let fs = Arc::new(SftpProjectFs::open(connect_sftp(peer).await, false, None).await);
     assert_eq!(fs.family(), OsFamily::Windows);
     assert_eq!(requests.lock().unwrap().as_slice(), &["realpath"]);
     requests.lock().unwrap().clear();
@@ -192,7 +872,7 @@ async fn windows_writes_and_copies_refuse_to_stage_in_a_shared_folder() {
         .insert("/C:/work/reports/source.txt".into(), source);
 
     let requests = Arc::clone(&peer.requests);
-    let fs = Arc::new(SftpProjectFs::open(connect_sftp(peer).await, false).await);
+    let fs = Arc::new(SftpProjectFs::open(connect_sftp(peer).await, false, None).await);
     let project = ProjectFiles::new(Arc::new(Files(Arc::clone(&fs))), Arc::new(Utf8));
     let scope = windows_scope(r"C:\work\reports");
     let private = r"C:\work\reports\private.txt";
@@ -240,7 +920,7 @@ async fn windows_writes_and_copies_refuse_to_stage_in_a_shared_folder() {
 async fn detected_windows_refuses_unbound_project_filesystem_calls() {
     let peer = Peer::windows();
     let requests = Arc::clone(&peer.requests);
-    let fs = SftpProjectFs::open(connect_sftp(peer).await, false).await;
+    let fs = SftpProjectFs::open(connect_sftp(peer).await, false, None).await;
     let dir = r"C:\work\reports";
     let file = r"C:\work\reports\outward-junction\secret.txt";
     let new = r"C:\work\reports\new.txt";
@@ -390,7 +1070,9 @@ async fn staged_identity_change_refuses_publication_of_write_or_copy() {
                 .unwrap()
         };
         assert_eq!(read_file(&fs, target).await, b"original bytes");
-        fs.rename_no_replace(staged, "/project/retired")
+        fs.sftp
+            .raw
+            .rename(staged, "/project/retired")
             .await
             .unwrap();
         let foreign = fs
@@ -784,7 +1466,34 @@ async fn failed_rename_reports_failed_rollback_and_remove() {
 }
 
 #[tokio::test]
-async fn failed_rename_does_not_remove_a_stage_when_rollback_leaves_its_mode_widened() {
+async fn failed_rollback_and_unlink_report_both_errors_when_the_stage_stays_widened() {
+    let mut peer = Peer::new(true, false);
+    peer.failure = Some(PeerFailure::RenameRollback);
+    peer.deny_remove = true;
+    let removes = Arc::clone(&peer.remove_calls);
+    let fs = connect(peer).await;
+    let staged = "/project/staged";
+    let stage = fs
+        .write_staged(staged, b"saved", Some(0o644))
+        .await
+        .unwrap();
+    let error = stage
+        .publish_no_replace("/project/new")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(staged)
+            && error.contains("remove failed")
+            && error.contains("rollback failed"),
+        "{error}"
+    );
+    assert_eq!(fs.lstat(staged).await.unwrap().entry.mode, Some(0o644));
+    assert_eq!(removes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn failed_rename_removes_verified_stage_when_rollback_fails() {
     let mut peer = Peer::new(true, false);
     peer.failure = Some(PeerFailure::RenameRollback);
     let remove_calls = Arc::clone(&peer.remove_calls);
@@ -803,8 +1512,8 @@ async fn failed_rename_does_not_remove_a_stage_when_rollback_leaves_its_mode_wid
         error.contains("rollback") && error.contains(staged),
         "{error}"
     );
-    assert_eq!(fs.lstat(staged).await.unwrap().entry.mode, Some(0o644));
-    assert_eq!(remove_calls.load(Ordering::Relaxed), 0);
+    assert!(matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))));
+    assert_eq!(remove_calls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -882,7 +1591,7 @@ async fn failed_rename_leaves_a_replacement_at_the_staged_path_untouched() {
 }
 
 #[tokio::test]
-async fn cleanup_does_not_remove_when_the_server_ignores_rollback() {
+async fn cleanup_removes_verified_stage_when_server_ignores_rollback() {
     let mut peer = Peer::new(true, false);
     peer.original();
     peer.failure = Some(PeerFailure::RenameIgnoredRollback);
@@ -908,8 +1617,8 @@ async fn cleanup_does_not_remove_when_the_server_ignores_rollback() {
         error.contains(staged) && error.contains("permissions may remain widened"),
         "{error}"
     );
-    assert_eq!(fs.lstat(staged).await.unwrap().entry.mode, Some(0o644));
-    assert_eq!(remove_calls.load(Ordering::Relaxed), 0);
+    assert!(matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))));
+    assert_eq!(remove_calls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1433,8 +2142,37 @@ async fn read_file(fs: &SftpProjectFs, path: &str) -> Vec<u8> {
     bytes
 }
 
+struct PeerExec {
+    exec: Arc<dyn StageExec>,
+    nonce_expected: Arc<AtomicBool>,
+}
+
+impl StageExec for PeerExec {
+    fn exec<'a>(&'a self, command: &'a str) -> BoxFuture<'a, Result<ExecCapture, String>> {
+        Box::pin(async move {
+            let capture = self.exec.exec(command).await?;
+            if command.split_whitespace().rev().nth(1) == Some("parent")
+                && framed_token(
+                    &capture,
+                    "__TAUMINUS_PROBE_BEGIN__",
+                    "__TAUMINUS_PROBE_END__",
+                ) == Ok("OK_ABSENT")
+            {
+                self.nonce_expected.store(true, Ordering::SeqCst);
+            }
+            Ok(capture)
+        })
+    }
+}
+
 async fn connect(peer: Peer) -> SftpProjectFs {
-    SftpProjectFs::new(connect_sftp(peer).await)
+    let nonce_expected = Arc::clone(&peer.nonce_expected);
+    let mut fs = SftpProjectFs::new(connect_sftp(peer).await);
+    fs.stage_privacy = Arc::new(StagePrivacy::new(Some(Arc::new(PeerExec {
+        exec: Arc::new(LinuxExec),
+        nonce_expected,
+    }))));
+    fs
 }
 
 async fn connect_sftp(peer: Peer) -> Sftp {
@@ -1443,10 +2181,12 @@ async fn connect_sftp(peer: Peer) -> Sftp {
     Sftp::from_stream(client, None).await.unwrap()
 }
 
+#[derive(Clone)]
 struct Node {
     attrs: FileAttributes,
     data: Vec<u8>,
     report_size: bool,
+    payload_started: bool,
 }
 
 impl Node {
@@ -1461,6 +2201,7 @@ impl Node {
             },
             data: Vec::new(),
             report_size: true,
+            payload_started: false,
         }
     }
 
@@ -1487,6 +2228,11 @@ enum PeerFailure {
     StageFstatWithReplacement,
     StageFstatWithMatchingReplacement,
     StageFstatPermanent,
+    StagePreWriteFstat,
+    StageBadInitialMode,
+    StageProbeSwap,
+    NonceWrite(usize),
+    NonceTruncate,
     StageLstat,
     StageRemove,
     StageTokenWrite,
@@ -1498,7 +2244,13 @@ enum PeerFailure {
     RenameRollbackRemove,
     RenameRollbackWithReplacement,
     RenameRollbackBeforeOpen,
+    RenameRollbackReopenFailure,
     RenameIgnoredRollback,
+}
+
+struct PeerExtensions {
+    posix_rename: bool,
+    fsync: bool,
 }
 
 struct Peer {
@@ -1507,8 +2259,7 @@ struct Peer {
     requests: Arc<std::sync::Mutex<Vec<&'static str>>>,
     realpath_override: Option<(&'static str, &'static str)>,
     handles: HashMap<String, OpenHandle>,
-    posix_rename: bool,
-    fsync: bool,
+    extensions: PeerExtensions,
     syncs: Arc<AtomicUsize>,
     failure: Option<PeerFailure>,
     mode_changes: Arc<std::sync::Mutex<Vec<u32>>>,
@@ -1518,6 +2269,7 @@ struct Peer {
     rename_calls: Arc<AtomicUsize>,
     removed: Arc<Notify>,
     remove_calls: Arc<AtomicUsize>,
+    deny_remove: bool,
     extended_size: Arc<AtomicUsize>,
     tighten_on_write: Option<&'static str>,
     tighten_during_close: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -1526,6 +2278,10 @@ struct Peer {
     failed_closes: Option<Arc<AtomicUsize>>,
     reads: Arc<AtomicUsize>,
     read_opens: Arc<AtomicUsize>,
+    creates: Arc<AtomicUsize>,
+    writes: Arc<AtomicUsize>,
+    nonce_expected: Arc<AtomicBool>,
+    nonce_writes: Arc<AtomicUsize>,
 }
 
 impl Peer {
@@ -1540,8 +2296,10 @@ impl Peer {
             requests: Arc::default(),
             realpath_override: None,
             handles: HashMap::new(),
-            posix_rename,
-            fsync,
+            extensions: PeerExtensions {
+                posix_rename,
+                fsync,
+            },
             syncs: Arc::default(),
             failure: None,
             mode_changes: Arc::default(),
@@ -1551,6 +2309,7 @@ impl Peer {
             rename_calls: Arc::default(),
             removed: Arc::default(),
             remove_calls: Arc::default(),
+            deny_remove: false,
             extended_size: Arc::default(),
             tighten_on_write: None,
             tighten_during_close: None,
@@ -1559,6 +2318,10 @@ impl Peer {
             failed_closes: None,
             reads: Arc::default(),
             read_opens: Arc::default(),
+            creates: Arc::default(),
+            writes: Arc::default(),
+            nonce_expected: Arc::default(),
+            nonce_writes: Arc::default(),
         }
     }
 
@@ -1658,6 +2421,7 @@ impl Peer {
                 | PeerFailure::RenameRollbackRemove
                 | PeerFailure::RenameRollbackWithReplacement
                 | PeerFailure::RenameRollbackBeforeOpen
+                | PeerFailure::RenameRollbackReopenFailure
                 | PeerFailure::RenameIgnoredRollback,
             ) => Err(StatusCode::PermissionDenied.into()),
             _ => Ok(()),
@@ -1694,10 +2458,10 @@ impl Handler for Peer {
 
     async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, Self::Error> {
         let mut version = Version::new();
-        if self.posix_rename {
+        if self.extensions.posix_rename {
             version.extensions.insert(POSIX_RENAME.into(), "1".into());
         }
-        if self.fsync {
+        if self.extensions.fsync {
             version
                 .extensions
                 .insert(russh_sftp::extensions::FSYNC.into(), "1".into());
@@ -1719,6 +2483,13 @@ impl Handler for Peer {
         });
         if !flags.contains(OpenFlags::CREATE)
             && path == "/project/staged"
+            && self.failure == Some(PeerFailure::RenameRollbackReopenFailure)
+            && self.rename_calls.load(Ordering::SeqCst) > 0
+        {
+            return Err(StatusCode::Failure.into());
+        }
+        if !flags.contains(OpenFlags::CREATE)
+            && path == "/project/staged"
             && self.failure == Some(PeerFailure::RenameRollbackBeforeOpen)
         {
             self.failure = None;
@@ -1728,10 +2499,16 @@ impl Handler for Peer {
             self.read_opens.fetch_add(1, Ordering::SeqCst);
         }
         if flags.contains(OpenFlags::CREATE) {
+            self.creates.fetch_add(1, Ordering::SeqCst);
             if self.files.contains_key(&path) {
                 return Err(StatusCode::Failure.into());
             }
-            let mut node = Node::new(0o100_000 | attrs.permissions.unwrap_or(0o644));
+            let mode = if self.failure == Some(PeerFailure::StageBadInitialMode) {
+                0o644
+            } else {
+                attrs.permissions.unwrap_or(0o644)
+            };
+            let mut node = Node::new(0o100_000 | mode);
             if self.windows {
                 let stage = path.contains(".tauminus-save-") || path.ends_with("/staged");
                 if stage {
@@ -1827,6 +2604,27 @@ impl Handler for Peer {
         mut data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
         self.record("write");
+        let path = self.file_handle(&handle, OpenFlags::WRITE)?.to_owned();
+        if self.nonce_expected.swap(false, Ordering::SeqCst) {
+            assert_eq!((offset, data.len()), (0, CLEANUP_TOKEN_LEN));
+            self.nonce_writes.fetch_add(1, Ordering::SeqCst);
+            let node = self.files.get_mut(&path).unwrap();
+            if let Some(PeerFailure::NonceWrite(accepted)) = self.failure {
+                data.truncate(accepted);
+                node.data = data;
+                return Err(StatusCode::PermissionDenied.into());
+            }
+            node.data = data;
+            if self.failure == Some(PeerFailure::StageProbeSwap) {
+                let mut foreign = node.clone();
+                foreign.data.fill(0x78);
+                self.move_node(&path, "/project/retired-stage".into())?;
+                self.files.insert(path, foreign);
+            }
+            return Ok(ok(id));
+        }
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.files.get_mut(&path).unwrap().payload_started = true;
         if matches!(
             self.failure,
             Some(PeerFailure::Write | PeerFailure::WriteWithoutFstat)
@@ -1841,7 +2639,6 @@ impl Handler for Peer {
         if partial_extension {
             data.truncate(data.len() / 2);
         }
-        let path = self.file_handle(&handle, OpenFlags::WRITE)?.to_owned();
         let node = self.files.get_mut(&path).unwrap();
         let start = usize::try_from(offset).unwrap();
         let end = start + data.len();
@@ -1912,6 +2709,12 @@ impl Handler for Peer {
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
         self.record("fstat");
         let path = self.file_handle(&handle, OpenFlags::empty())?.to_owned();
+        let payload_started = self.existing(Self::referent(&path))?.payload_started;
+        if self.failure == Some(PeerFailure::StagePreWriteFstat)
+            && (path == "/project/staged" || path.contains(".tauminus-save-"))
+        {
+            return Err(StatusCode::PermissionDenied.into());
+        }
         if matches!(
             self.failure,
             Some(
@@ -1920,6 +2723,7 @@ impl Handler for Peer {
                     | PeerFailure::FirstWriteWithoutFstat
             )
         ) && path == "/project/staged"
+            && payload_started
         {
             return Err(StatusCode::PermissionDenied.into());
         }
@@ -1939,7 +2743,11 @@ impl Handler for Peer {
                 return Err(StatusCode::PermissionDenied.into());
             }
             let reject = match self.failure {
-                Some(PeerFailure::StageFstatPermanent | PeerFailure::WriteWithoutFstat) => true,
+                Some(PeerFailure::StageFstatPermanent) => {
+                    payload_started
+                        && (writable == "/project/staged" || writable.contains(".tauminus-save-"))
+                }
+                Some(PeerFailure::WriteWithoutFstat) => payload_started,
                 Some(
                     PeerFailure::StageFstatWithReplacement
                     | PeerFailure::StageFstatWithMatchingReplacement
@@ -1982,7 +2790,20 @@ impl Handler for Peer {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         self.record("fsetstat");
-        let mode = attrs.permissions.unwrap();
+        if let Some(size) = attrs.size {
+            let path = self.file_handle(&handle, OpenFlags::WRITE)?.to_owned();
+            self.files
+                .get_mut(&path)
+                .unwrap()
+                .data
+                .resize(usize::try_from(size).unwrap(), 0);
+            if self.failure == Some(PeerFailure::NonceTruncate) {
+                return Err(StatusCode::Failure.into());
+            }
+        }
+        let Some(mode) = attrs.permissions else {
+            return Ok(ok(id));
+        };
         if self.failure == Some(PeerFailure::StageModeWithReplacement) {
             let path = self.file_handle(&handle, OpenFlags::empty())?.to_owned();
             self.failure = None;
@@ -2080,10 +2901,12 @@ impl Handler for Peer {
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
         self.record("remove");
         self.remove_calls.fetch_add(1, Ordering::Relaxed);
-        if matches!(
-            self.failure,
-            Some(PeerFailure::StageRemove | PeerFailure::RenameRollbackRemove)
-        ) {
+        if self.deny_remove
+            || matches!(
+                self.failure,
+                Some(PeerFailure::StageRemove | PeerFailure::RenameRollbackRemove)
+            )
+        {
             return Err(StatusCode::PermissionDenied.into());
         }
         // A staged file must be closed before it is removed, including on failure.
@@ -2122,7 +2945,7 @@ impl Handler for Peer {
         self.record("extended");
         let mut data = data.as_slice();
         match request.as_str() {
-            POSIX_RENAME if self.posix_rename => {
+            POSIX_RENAME if self.extensions.posix_rename => {
                 let from = take_string(&mut data);
                 let to = take_string(&mut data);
                 self.check_rename(&from)?;
@@ -2132,7 +2955,7 @@ impl Handler for Peer {
                     release.notified().await;
                 }
             }
-            russh_sftp::extensions::FSYNC if self.fsync => {
+            russh_sftp::extensions::FSYNC if self.extensions.fsync => {
                 let handle = take_string(&mut data);
                 self.file_handle(&handle, OpenFlags::WRITE)?;
                 self.syncs.fetch_add(1, Ordering::Relaxed);
