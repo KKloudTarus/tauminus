@@ -30,7 +30,10 @@ export class ProjectTree {
   readonly project: ProjectView;
   readonly client: InspectorClient;
   readonly #listeners = new Set<() => void>();
-  readonly #pending = new Map<string, { revision: number; task: Promise<boolean> }>();
+  readonly #pending = new Map<
+    string,
+    { revision: number; task: Promise<boolean>; fallback: ReadonlySet<string> }
+  >();
   #branches: Promise<BranchSnapshot | undefined> | undefined;
   #limits: Omit<BranchSnapshot, "paths"> | undefined;
   #branchesApplied = false;
@@ -251,9 +254,37 @@ export class ProjectTree {
         // Offline caches remain visible, but never become current or bypass a later relist.
         if (offline) {
           this.#revision++;
-          for (const [child, folder] of folders)
-            if (child !== path && (!path || child.startsWith(`${path}/`)))
-              folders.set(child, { ...folder, state: "stale", offline: fallback.has(child) });
+          const invalidated = new Map<string, ReadonlySet<string>>([[path, fallback]]);
+          // A connection-wide revision invalidates every overlapping request. Settle each
+          // loading row now, so its obsolete response cannot strand it without Reconnect.
+          for (const [pendingPath, request] of this.#pending) {
+            const folder = folders.get(pendingPath);
+            if (request.revision !== revision || folder?.state !== "loading") continue;
+            invalidated.set(pendingPath, request.fallback);
+            folders.set(pendingPath, {
+              ...folder,
+              state: "failed",
+              offline: true,
+              entries: request.fallback.has(pendingPath) ? folder.entries : [],
+              error: error instanceof Error ? error.message : "The connection was lost.",
+            });
+          }
+          for (const [child, folder] of folders) {
+            if (invalidated.has(child)) continue;
+            const affected = [...invalidated].filter(
+              ([parent]) => !parent || child.startsWith(`${parent}/`),
+            );
+            if (affected.length)
+              folders.set(child, {
+                ...folder,
+                state: "stale",
+                offline: affected.some(([, cached]) => cached.has(child)),
+              });
+          }
+          for (const parent of invalidated.keys()) {
+            this.#cancelBelow(parent);
+            this.#pending.delete(parent);
+          }
         }
         // Failed folders render closed, while desired branches survive Retry and later saves.
         if (!offline) this.#cancelBelow(path);
@@ -269,7 +300,7 @@ export class ProjectTree {
       .finally(() => {
         if (this.#pending.get(path)?.task === task) this.#pending.delete(path);
       });
-    this.#pending.set(path, { revision, task });
+    this.#pending.set(path, { revision, task, fallback });
     return task;
   }
   async toggle(path: string): Promise<void> {
@@ -372,19 +403,22 @@ export class ProjectTree {
       )
       .catch(() => this.#set({ notice: "The open folders could not be saved." }));
   }
-  refresh(): Promise<void> {
-    this.#refresh ??= this.#doRefresh().finally(() => {
+  refresh(visibleExpanded: readonly string[] = []): Promise<void> {
+    this.#refresh ??= this.#doRefresh(visibleExpanded).finally(() => {
       this.#refresh = undefined;
     });
     return this.#refresh;
   }
-  #offlinePaths(): ReadonlySet<string> {
+  #offlinePaths(visibleExpanded: readonly string[] = []): ReadonlySet<string> {
+    const visible = new Set(visibleExpanded);
     return new Set(
-      [...this.#state.index.folders.keys()].filter((path) => !path || this.#state.open.has(path)),
+      [...this.#state.index.folders.keys()].filter(
+        (path) => !path || this.#state.open.has(path) || visible.has(path),
+      ),
     );
   }
-  async #doRefresh(): Promise<void> {
-    const offlineFallback = this.#offlinePaths();
+  async #doRefresh(visibleExpanded: readonly string[]): Promise<void> {
+    const offlineFallback = this.#offlinePaths(visibleExpanded);
     const activation = this.#activation;
     this.#intent++;
     this.#desired.clear();

@@ -475,7 +475,12 @@ function TreePane({
         ) : (
           <>
             <div className="inspector-tools">
-              <Button size="sm" onClick={() => void tree.refresh()}>
+              <Button
+                size="sm"
+                onClick={() =>
+                  void tree.refresh(rows.filter((row) => row.open).map((row) => row.path))
+                }
+              >
                 Refresh
               </Button>
               <Button size="sm" onClick={() => tree.collapse()}>
@@ -605,6 +610,9 @@ function TreePane({
                       {row.entry.name}
                       {row.entry.kind === "link" ? " ↗" : ""}
                     </span>
+                    {state.folders.get(parentOf(row.path))?.offline && (
+                      <span aria-label="Cached offline listing">Cached</span>
+                    )}
                     {row.mark ? (
                       <span
                         aria-label={`${state.git === "ready" ? "Git" : "Last known Git"} ${row.mark}`}

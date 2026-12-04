@@ -737,3 +737,34 @@ it("a directory link exposes its denied nested target closed with an actionable 
   expect(row("src/inner").getAttribute("aria-expanded")).toBe("true");
   await view.unmount();
 });
+
+it("keeps visible filter results and cached markers after an offline Refresh", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/inner", "dir");
+  await f.files.create("p", "src/inner/needle.txt", "file");
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={{ ...project, host: "saved" }} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await userEvent.click(row("src"));
+  await vi.waitFor(() => expect(row("src/inner")).not.toBeNull());
+  await userEvent.click(row("src/inner"));
+  await vi.waitFor(() => expect(row("src/inner/needle.txt")).not.toBeNull());
+  await userEvent.click(row("src"));
+  const filter = view.getByRole("textbox", { name: "Filter listed files" });
+  await filter.fill("needle");
+  await vi.waitFor(() => expect(row("src/inner/needle.txt")).not.toBeNull());
+  vi.mocked(f.client.list).mockRejectedValueOnce(
+    new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+  );
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect.element(view.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
+  await expect.element(filter).toHaveValue("needle");
+  for (const path of ["src", "src/inner", "src/inner/needle.txt"])
+    expect(row(path)?.querySelector('[aria-label="Cached offline listing"]')).not.toBeNull();
+  expect(row("src").getAttribute("aria-expanded")).toBe("true");
+  expect(row("src/inner").getAttribute("aria-expanded")).toBe("true");
+  await view.unmount();
+});

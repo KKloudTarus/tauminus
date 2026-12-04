@@ -1308,3 +1308,78 @@ it("remote hide, offline reopen and reconnect cannot reuse a collapsed cached li
       ?.entries.map((e) => e.rawName),
   ).toEqual(["after.txt"]);
 });
+
+it("offline Refresh preserves only eligible visible filter-expanded listings without changing saved open bits", async () => {
+  const { client, rows } = nested();
+  rows.set("deep/inner", [entry("needle.txt")]);
+  const tree = new ProjectTree(project, client);
+  await tree.load();
+  await tree.openDirectory("deep/inner");
+  await tree.toggle("deep");
+  const before = tree.getSnapshot();
+  const filtered = flatten(before.folders, before.open, false, "needle", before.index);
+  expect(filtered.map((r) => r.path)).toEqual(["deep", "deep/inner", "deep/inner/needle.txt"]);
+  vi.mocked(client.list).mockRejectedValueOnce(
+    new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+  );
+  await tree.refresh(filtered.filter((r) => r.open).map((r) => r.path));
+  const offline = tree.getSnapshot();
+  expect(
+    flatten(offline.folders, offline.open, false, "needle", offline.index).map((r) => r.path),
+  ).toEqual(filtered.map((r) => r.path));
+  expect(offline.folders.get("deep/inner")?.offline).toBe(true);
+  expect(offline.open.size).toBe(0);
+});
+
+it("settles overlapping sibling requests on disconnect and permits reconnect before an old sibling reply", async () => {
+  const { client, rows } = fixture();
+  rows.set("", [entry("a", "dir"), entry("b", "dir")]);
+  rows.set("a", [entry("new-a")]);
+  rows.set("b", [entry("new-b")]);
+  const first = deferred<FsListingView>();
+  const second = deferred<FsListingView>();
+  let pendingA = true;
+  let pendingB = true;
+  vi.mocked(client.list).mockImplementation(async (_id, path) => {
+    if (path === "a" && pendingA) {
+      pendingA = false;
+      await first.promise;
+      throw new SessionCommandError({ code: "connect_failed", message: "Disconnected" });
+    }
+    if (path === "b" && pendingB) {
+      pendingB = false;
+      return second.promise;
+    }
+    return { path, entries: rows.get(path) ?? [] };
+  });
+  const tree = new ProjectTree({ ...project, host: "saved" }, client);
+  await tree.load();
+  const openingA = tree.toggle("a");
+  const openingB = tree.toggle("b");
+  expect(tree.getSnapshot().folders.get("b")?.state).toBe("loading");
+  first.resolve({ path: "a", entries: [] });
+  await openingA;
+  expect(tree.getSnapshot().folders.get("b")?.state).toBe("failed");
+  expect(tree.getSnapshot().folders.get("b")?.offline).toBe(true);
+  expect(await tree.relist("a")).toBe(true);
+  expect(tree.getSnapshot().folders.get("b")?.state).toBe("failed");
+  const retryB = tree.toggle("b");
+  await retryB;
+  expect(
+    tree
+      .getSnapshot()
+      .folders.get("b")
+      ?.entries.map((e) => e.rawName),
+  ).toEqual(["new-b"]);
+  second.resolve({ path: "b", entries: [entry("obsolete")] });
+  await openingB;
+  expect(tree.getSnapshot().folders.get("b")?.state).toBe("ready");
+  expect(
+    tree
+      .getSnapshot()
+      .folders.get("b")
+      ?.entries.map((e) => e.rawName),
+  ).toEqual(["new-b"]);
+  expect(tree.getSnapshot().open.has("b")).toBe(true);
+  expect([...tree.getSnapshot().folders.values()].some((f) => f.state === "loading")).toBe(false);
+});
