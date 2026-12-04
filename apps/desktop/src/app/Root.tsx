@@ -269,7 +269,7 @@ export function Root({
               {active?.diff && inspector?.git ? (
               diffProject?.path === active.diff.root && diffProject.host === active.host ? (
                 <GitDiffTab
-                  key={active.id}
+                  key={JSON.stringify([active.id, active.diff.revision])}
                   git={inspector.git}
                   project={active.project}
                   path={active.diff.path}

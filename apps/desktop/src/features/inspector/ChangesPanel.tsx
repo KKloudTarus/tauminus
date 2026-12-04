@@ -150,8 +150,6 @@ export function ChangesPanel({
     };
   }, [git, project, status, statsPage]);
   const rows = status?.entries ?? [];
-  const stagedPaths = new Set(rows.filter((e) => e.staged).map((e) => e.path));
-  const workingPaths = new Set(rows.filter((e) => !e.staged).map((e) => e.path));
   const staged = rows.filter((e) => e.staged && e.state !== "conflicted");
   const unstaged = rows.filter((e) => !e.staged && e.state !== "conflicted");
   const branch =
@@ -260,7 +258,7 @@ export function ChangesPanel({
             const items = rows.filter((e) => groupOf(e) === group);
             if (!items.length) return null;
             const checked = items.every((e) => e.staged);
-            const mixed = items.some((e) => (e.staged ? workingPaths : stagedPaths).has(e.path));
+            const mixed = !checked && items.some((entry) => entry.staged);
             return (
               <section key={group} aria-label={group}>
                 <header>

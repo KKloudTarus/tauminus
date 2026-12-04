@@ -56,7 +56,7 @@ export interface Placement {
 export const HOME_TERMINAL: Placement = { host: null, project: HOME_PROJECT, kind: "terminal" };
 
 export interface Tab extends Placement {
-  readonly diff?: { path: string; scope: GitDiffScopeSpec; root: string };
+  readonly diff?: { revision: number; path: string; scope: GitDiffScopeSpec; root: string };
   readonly id: string;
   readonly root: LayoutNode;
   readonly focused: PaneId;
@@ -282,13 +282,18 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
         tab.diff.scope === scope,
     );
     if (existing) {
+      if (existing.diff)
+        this.#replaceTab({
+          ...existing,
+          diff: { ...existing.diff, revision: existing.diff.revision + 1 },
+        });
       this.activateTab(existing.id);
       return;
     }
     const id = this.#id("diff");
     this.#add({ host: project.host, project: project.id, kind: "diff" }, pane(id), id, {
       name: path.split("/").at(-1) + " - Diff",
-      diff: { path, scope, root: project.path },
+      diff: { path, scope, root: project.path, revision: 0 },
     });
   }
 

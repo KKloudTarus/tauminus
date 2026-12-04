@@ -152,3 +152,36 @@ it("retains commit feedback after closing the panel using the host receipt", asy
     expect(toast).toHaveBeenCalledWith("Committed 9 files to published: receipt"),
   );
 });
+
+it("derives each group checkbox from its rows when a path has both index and working changes", async () => {
+  const git = new FakeGitClient();
+  const status = await git.status("p", "manual");
+  const base = { path: "both.txt", origPath: null, exactPath: true, state: "modified" as const };
+  status.entries = [
+    { ...base, staged: true },
+    { ...base, staged: false },
+    { ...base, path: "other", staged: false },
+  ];
+  vi.spyOn(git, "status").mockResolvedValue(status);
+  const view = await render(
+    <ChangesPanel
+      git={git}
+      project="p"
+      projectRoot="/demo"
+      onUnavailable={stable}
+      toast={stable}
+      open={stable}
+      reveal={stable}
+    />,
+  );
+  const staged = view.getByRole("checkbox", { name: "Unstage Staged", exact: true });
+  const changes = view.getByRole("checkbox", { name: "Stage Changes", exact: true });
+  await expect.element(staged).toBeChecked();
+  await expect.element(changes).not.toBeChecked();
+  expect(staged.element()).toHaveProperty("indeterminate", false);
+  expect(changes.element()).toHaveProperty("indeterminate", false);
+  await expect.element(view.getByRole("checkbox", { name: "Unstage both.txt" })).toBeChecked();
+  await expect
+    .element(view.getByRole("checkbox", { name: "Stage both.txt", exact: true }))
+    .not.toBeChecked();
+});
