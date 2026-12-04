@@ -1203,6 +1203,64 @@ it("preserves all eligible offline cache while filters change during delayed con
   await view.unmount();
 });
 
+it("navigates filter-expanded ancestors without saving or relisting them", async () => {
+  const f = await fixture();
+  await f.files.create("p", "src/inner", "dir");
+  await f.files.create("p", "src/inner/needle", "file");
+  let saved: readonly string[] = ["src", "src/inner"];
+  vi.mocked(f.client.branches).mockImplementation(async () => branches(saved));
+  vi.mocked(f.client.saveBranches).mockImplementation(async (_id, paths) => {
+    saved = [...paths];
+  });
+  const pane = (store: InspectorStore) => (
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} store={store} project={project} visible />
+    </div>
+  );
+  const view = await render(pane(f.store));
+  await vi.waitFor(() => expect(row("src/inner/needle")).not.toBeNull());
+  const filter = view.getByRole("textbox", { name: "Filter listed files" });
+  await filter.fill("needle");
+  row("src/inner").focus();
+  await userEvent.keyboard("{ArrowLeft}");
+  await vi.waitFor(() => expect(saved).toEqual(["src"]));
+  expect(row("src/inner").getAttribute("aria-expanded")).toBe("true");
+  await userEvent.keyboard("{ArrowLeft}");
+  expect(document.activeElement).toBe(row("src"));
+  await filter.fill("");
+  await userEvent.click(row("src"));
+  await vi.waitFor(() => expect(saved).toEqual([]));
+  expect(row("src").getAttribute("aria-expanded")).toBe("false");
+  await filter.fill("needle");
+  await vi.waitFor(() => expect(row("src/inner/needle")).not.toBeNull());
+  vi.mocked(f.client.list).mockClear();
+  vi.mocked(f.client.saveBranches).mockClear();
+  row("src").focus();
+  await userEvent.keyboard("{ArrowLeft}");
+  expect(document.activeElement).toBe(row("src"));
+  await userEvent.keyboard("{ArrowRight}");
+  expect(document.activeElement).toBe(row("src/inner"));
+  await userEvent.click(row("src/inner"));
+  await userEvent.keyboard("{Enter}");
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  await view.getByRole("menuitem", { name: "Open", exact: true }).click();
+  await vi.waitFor(() => expect(document.activeElement).toBe(row("src/inner")));
+  await userEvent.keyboard("{ArrowRight}");
+  expect(document.activeElement).toBe(row("src/inner/needle"));
+  expect(row("src/inner").getAttribute("aria-expanded")).toBe("true");
+  await filter.fill("");
+  expect(row("src").getAttribute("aria-expanded")).toBe("false");
+  expect(row("src/inner")).toBeNull();
+  expect(f.client.list).not.toHaveBeenCalled();
+  expect(f.client.saveBranches).not.toHaveBeenCalled();
+  await view.unmount();
+  const restarted = await render(pane(new InspectorStore(f.client)));
+  await vi.waitFor(() => expect(row("src")?.getAttribute("aria-expanded")).toBe("false"));
+  expect(row("src/inner")).toBeNull();
+  expect(vi.mocked(f.client.list).mock.calls).toEqual([["p", ""]]);
+  await restarted.unmount();
+});
+
 it("expands and collapses a filtered ready empty folder after real row clicks", async () => {
   const f = await fixture();
   await f.files.create("p", "empty", "dir");
@@ -1243,6 +1301,11 @@ it("expands and collapses a filtered ready empty folder after real row clicks", 
   );
   expect(row("src").getAttribute("aria-expanded")).toBe("false");
   expect(row("src").textContent).not.toContain("Empty folder");
+  vi.mocked(f.client.saveBranches).mockClear();
+  row("src").focus();
+  await userEvent.keyboard("{ArrowRight}");
+  expect(document.activeElement).toBe(row("src"));
+  expect(f.client.saveBranches).not.toHaveBeenCalled();
   await filter.fill("a.txt");
   await vi.waitFor(() => expect(row("src/a.txt")).not.toBeNull());
   expect(row("src").getAttribute("aria-expanded")).toBe("true");

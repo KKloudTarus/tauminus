@@ -20,7 +20,14 @@ import type { PromptKind, AnswerSpec } from "@/ipc/index.ts";
 import type { AppShell } from "@/app/shell.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import type { InspectorStore, ProjectTree } from "./inspector-store.ts";
-import { CANDIDATE_LIMIT, filterLimited, flatten, parentOf, type Row } from "./tree.ts";
+import {
+  CANDIDATE_LIMIT,
+  filterLimited,
+  flatten,
+  parentOf,
+  traversable,
+  type Row,
+} from "./tree.ts";
 import "./inspector.css";
 
 export function Inspector({
@@ -213,6 +220,10 @@ function TreePane({
           ?.focus(),
       );
   };
+  // Filtering may expose cached descendants of a collapsed folder or hide all
+  // children of an expanded one. Toggle only when it matches the displayed action.
+  const canToggle = (row: Row) =>
+    !query || row.open === (state.open.has(row.path) && traversable(state.folders.get(row.path)));
   const open = (row: Row) => {
     setSelected(row.path);
     if (row.entry.kind === "noAccess") {
@@ -240,8 +251,9 @@ function TreePane({
             error instanceof Error ? error.message : "The link target could not be opened.",
           ),
         );
-    } else if (row.entry.kind === "dir") void tree.toggle(row.path);
-    else setPreview({ path: row.path, diff: false });
+    } else if (row.entry.kind === "dir") {
+      if (canToggle(row)) void tree.toggle(row.path);
+    } else setPreview({ path: row.path, diff: false });
   };
   const key = (event: KeyboardEvent<HTMLElement>, index: number) => {
     const row = rows[index];
@@ -255,9 +267,9 @@ function TreePane({
     else if (event.key === "ArrowRight" && row.entry.kind === "dir") {
       if (row.open) {
         if ((rows[index + 1]?.depth ?? 0) > row.depth) focus(index + 1);
-      } else void tree.toggle(row.path);
+      } else if (canToggle(row)) void tree.toggle(row.path);
     } else if (event.key === "ArrowLeft") {
-      if (row.open) void tree.toggle(row.path);
+      if (row.open && canToggle(row)) void tree.toggle(row.path);
       else {
         const parent = rows.findIndex((r) => r.path === parentOf(row.path));
         if (parent >= 0) focus(parent);
