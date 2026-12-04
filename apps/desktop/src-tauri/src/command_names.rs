@@ -185,6 +185,7 @@ const COMMANDS: &[&str] = &[
     "settings_reset_group",
     "settings_import_legacy",
     "settings_settled",
+    "inspector_context",
     "inspector_git_status",
     "inspector_git_diff",
     "inspector_branches_get",

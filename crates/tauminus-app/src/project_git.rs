@@ -4,12 +4,13 @@
 //! Explicit, bounded, read-only Inspector Git metadata. Never connects a host.
 
 use crate::{
-    ProjectFiles, ProjectScope, ReadOutcome,
+    ProjectFiles, ProjectScope,
     ports::{ExecRequest, HostExec},
 };
 use std::fmt::Write as _;
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tauminus_domain::{HostPath, OsFamily};
+use zeroize::Zeroize;
 
 /// Device-state key includes the exact project/root/host generation so late writes
 /// from a former target cannot overwrite another target's expansion state.
@@ -100,6 +101,8 @@ pub struct Change {
 /// Verified repository status. Missing branch means detached HEAD.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitStatus {
+    /// Working files not inspected (nonregular, denied, or beyond the raw byte budget).
+    pub skipped: usize,
     pub changes: Vec<Change>,
     pub branch: Option<String>,
 }
@@ -135,6 +138,7 @@ impl ProjectGit {
             1..1,
             [
                 "--no-pager".into(),
+                "--no-replace-objects".into(),
                 "--literal-pathspecs".into(),
                 "--no-lazy-fetch".into(),
             ],
@@ -188,93 +192,68 @@ impl ProjectGit {
         }
     }
 
-    async fn safe_config(&self, scope: &ProjectScope) -> Result<Vec<String>, String> {
-        let names = self
-            .run(
-                scope,
-                &[
-                    "config".into(),
-                    "--null".into(),
-                    "--name-only".into(),
-                    "--get-regexp".into(),
-                    "^filter\\..*\\.(clean|smudge|process|required)$".into(),
-                ],
-                64 * 1024,
-                true,
-            )
-            .await?;
-        let text =
-            std::str::from_utf8(&names).map_err(|_| "Unsupported Git filter configuration.")?;
-        let mut drivers = BTreeSet::new();
-        for key in text.split('\0').filter(|s| !s.is_empty()) {
-            let Some(rest) = key.strip_prefix("filter.") else {
-                return Err("Unsupported Git filter configuration.".into());
-            };
-            let Some((driver, _)) = rest.rsplit_once('.') else {
-                return Err("Unsupported Git filter configuration.".into());
-            };
-            if driver.is_empty()
-                || !driver
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            {
-                return Err("Unsupported Git filter configuration.".into());
-            }
-            drivers.insert(driver);
-        }
-        let mut args = Vec::new();
-        for driver in drivers {
-            for (key, value) in [
-                ("clean", ""),
-                ("smudge", ""),
-                ("process", ""),
-                ("required", "false"),
-            ] {
-                args.extend(["-c".into(), format!("filter.{driver}.{key}={value}")]);
-            }
-        }
-        Ok(args)
-    }
-
     /// Status is requested explicitly, never as a side effect of listing Files.
     pub async fn status(&self, scope: &ProjectScope) -> Result<GitStatus, String> {
         tokio::time::timeout(TIMEOUT, async {
             self.supported(scope).await?;
-            let mut args = self.safe_config(scope).await?;
-            let prefix = self
+            let prefix_owned = self.project_prefix(scope).await?;
+            let prefix = prefix_owned.as_str();
+            let (index, head) = self.index_head(scope, prefix).await?;
+            let format = self
                 .run(
                     scope,
-                    &["rev-parse".into(), "--show-prefix".into()],
-                    4096,
+                    &["rev-parse".into(), "--show-object-format".into()],
+                    32,
                     false,
                 )
                 .await?;
-            let prefix = std::str::from_utf8(&prefix)
-                .map_err(|_| "Unsupported Git path encoding.")?
-                .strip_suffix('\n')
-                .ok_or("Invalid Git project prefix.")?
-                .trim_end_matches('\r');
-            if !prefix.is_empty()
-                && (!prefix.ends_with('/')
-                    || prefix.chars().any(char::is_control)
-                    || prefix.split('/').any(|p| p == ".."))
-            {
-                return Err("Invalid Git project prefix.".into());
+            let format = std::str::from_utf8(&format)
+                .map_err(|_| "Unsupported Git object format.")?
+                .trim();
+            if !matches!(format, "sha1" | "sha256") {
+                return Err("Unsupported Git object format.".into());
             }
-            args.extend(
-                [
-                    "status",
-                    "--porcelain=v1",
-                    "-z",
-                    "--untracked-files=all",
-                    "--ignore-submodules=all",
-                    "--",
-                    ".",
-                ]
-                .map(str::to_owned),
-            );
-            let bytes = self.run(scope, &args, STATUS_LIMIT, false).await?;
-            let changes = parse_status(&bytes, prefix)?;
+            let (mut records, skipped) =
+                self.worktree_changes(scope, &index, &head, format).await?;
+            let untracked = self
+                .run(
+                    scope,
+                    &[
+                        "ls-files".into(),
+                        "--full-name".into(),
+                        "--others".into(),
+                        "--exclude-standard".into(),
+                        "-z".into(),
+                        "--".into(),
+                        ".".into(),
+                    ],
+                    STATUS_LIMIT,
+                    false,
+                )
+                .await?;
+            for raw in untracked.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+                let path =
+                    std::str::from_utf8(raw).map_err(|_| "Unsupported Git path encoding.")?;
+                if let Some(path) = path.strip_prefix(prefix) {
+                    if !safe_status_path(path) {
+                        return Err("Unsupported Git path.".into());
+                    }
+                    records.entry(path.into()).or_insert(('?', '?'));
+                }
+                if records.len() > 20_000 {
+                    return Err("Git has more than 20,000 changes.".into());
+                }
+            }
+            if records.len() > 20_000 {
+                return Err("Git has more than 20,000 changes.".into());
+            }
+            let changes = records
+                .into_iter()
+                .map(|(path, (x, y))| Change {
+                    path,
+                    status: format!("{x}{y}"),
+                })
+                .collect();
             let branch = self
                 .run(
                     scope,
@@ -297,10 +276,150 @@ impl ProjectGit {
             Ok(GitStatus {
                 changes,
                 branch: (!branch.is_empty()).then(|| branch.to_owned()),
+                skipped,
             })
         })
         .await
         .map_err(|_| "Git did not finish in time.".to_owned())?
+    }
+
+    async fn project_prefix(&self, scope: &ProjectScope) -> Result<String, String> {
+        let prefix_bytes = self
+            .run(
+                scope,
+                &["rev-parse".into(), "--show-prefix".into()],
+                4096,
+                false,
+            )
+            .await?;
+        let prefix = std::str::from_utf8(&prefix_bytes)
+            .map_err(|_| "Unsupported Git path encoding.")?
+            .strip_suffix('\n')
+            .ok_or("Invalid Git project prefix.")?
+            .trim_end_matches('\r');
+        if !prefix.is_empty()
+            && (!prefix.ends_with('/')
+                || prefix.chars().any(char::is_control)
+                || prefix.split('/').any(|p| p == ".."))
+        {
+            return Err("Invalid Git project prefix.".into());
+        }
+        Ok(prefix.into())
+    }
+
+    async fn index_head(
+        &self,
+        scope: &ProjectScope,
+        prefix: &str,
+    ) -> Result<(ObjectMap, ObjectMap), String> {
+        let index_bytes = self
+            .run(
+                scope,
+                &[
+                    "ls-files".into(),
+                    "--full-name".into(),
+                    "-v".into(),
+                    "--stage".into(),
+                    "-z".into(),
+                    "--".into(),
+                    ".".into(),
+                ],
+                STATUS_LIMIT,
+                false,
+            )
+            .await?;
+        let index = parse_objects(&index_bytes, prefix, false)?;
+        let head_id = self
+            .run(
+                scope,
+                &[
+                    "rev-parse".into(),
+                    "--verify".into(),
+                    "--quiet".into(),
+                    "HEAD".into(),
+                ],
+                128,
+                true,
+            )
+            .await?;
+        let head = if head_id.is_empty() {
+            BTreeMap::new()
+        } else {
+            let bytes = self
+                .run(
+                    scope,
+                    &[
+                        "ls-tree".into(),
+                        "-r".into(),
+                        "--full-name".into(),
+                        "-z".into(),
+                        "HEAD".into(),
+                        "--".into(),
+                        ".".into(),
+                    ],
+                    STATUS_LIMIT,
+                    false,
+                )
+                .await?;
+            parse_objects(&bytes, prefix, true)?
+        };
+        Ok((index, head))
+    }
+
+    async fn worktree_changes(
+        &self,
+        scope: &ProjectScope,
+        index: &ObjectMap,
+        head: &ObjectMap,
+        format: &str,
+    ) -> Result<(StatusMap, usize), String> {
+        let mut records = BTreeMap::<String, (char, char)>::new();
+        let mut remaining = STATUS_LIMIT;
+        let mut skipped = 0usize;
+        for (path, entry) in index {
+            if entry.mode == "160000" {
+                continue;
+            }
+            let staged = match head.get(path) {
+                None => 'A',
+                Some(old) if old.mode != entry.mode || old.oid != entry.oid => 'M',
+                _ => ' ',
+            };
+            let working = if entry.skip || (entry.mode != "100644" && entry.mode != "100755") {
+                skipped += 1;
+                ' '
+            } else {
+                match self
+                    .files
+                    .live_only()
+                    .comparison_snapshot(scope, path, remaining.min(DIFF_LIMIT), &mut remaining)
+                    .await
+                {
+                    Ok(mut bytes) => {
+                        let oid = blob_hash(&bytes, format);
+                        bytes.zeroize();
+                        if oid == entry.oid { ' ' } else { 'M' }
+                    }
+                    Err(crate::ProjectFilesError::Fs(crate::ports::FsError::NotFound(_))) => 'D',
+                    Err(crate::ProjectFilesError::Fs(crate::ports::FsError::Disconnected(_))) => {
+                        return Err("Git needs an available connection.".into());
+                    }
+                    Err(_) => {
+                        skipped += 1;
+                        ' '
+                    }
+                }
+            };
+            if staged != ' ' || working != ' ' {
+                records.insert(path.clone(), (staged, working));
+            }
+        }
+        for path in head.keys() {
+            if !index.contains_key(path) {
+                records.insert(path.clone(), ('D', ' '));
+            }
+        }
+        Ok((records, skipped))
     }
 
     /// A single file's read-only comparison. Both complete snapshots are classified
@@ -323,7 +442,7 @@ impl ProjectGit {
         tokio::time::timeout(TIMEOUT, async {
             self.supported(scope).await?;
             let pathspec = format!("./{path}");
-            let config = self.safe_config(scope).await?;
+            let config: Vec<String> = Vec::new();
             let mut args = config.clone();
             args.extend([
                 "ls-files".into(),
@@ -365,8 +484,14 @@ impl ProjectGit {
                 (old, self.blob(scope, index_oid).await?)
             } else {
                 let old = self.blob(scope, index_oid).await?;
-                let new = match self.files.live_only().read(scope, path, None).await {
-                    Ok(ReadOutcome::Text { bytes, .. }) => bytes,
+                let mut budget = DIFF_LIMIT;
+                let new = match self
+                    .files
+                    .live_only()
+                    .comparison_snapshot(scope, path, DIFF_LIMIT, &mut budget)
+                    .await
+                {
+                    Ok(bytes) => bytes,
                     Err(crate::ProjectFilesError::Fs(crate::ports::FsError::NotFound(_))) => {
                         Vec::new()
                     }
@@ -394,6 +519,88 @@ impl ProjectGit {
             }
         }
     }
+}
+
+type ObjectMap = BTreeMap<String, ObjectEntry>;
+type StatusMap = BTreeMap<String, (char, char)>;
+#[derive(PartialEq, Eq)]
+struct ObjectEntry {
+    mode: String,
+    oid: String,
+    skip: bool,
+}
+fn safe_status_path(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with('/') && !path.split('/').any(|p| p == "..")
+}
+fn parse_objects(
+    bytes: &[u8],
+    prefix: &str,
+    tree: bool,
+) -> Result<BTreeMap<String, ObjectEntry>, String> {
+    let mut entries = BTreeMap::new();
+    for raw in bytes.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let tab = raw
+            .iter()
+            .position(|b| *b == b'\t')
+            .ok_or("Invalid Git object metadata.")?;
+        let metadata = std::str::from_utf8(&raw[..tab])
+            .map_err(|_| "Invalid Git object metadata.")?
+            .split(' ')
+            .collect::<Vec<_>>();
+        let tagged = !tree && metadata.first().is_some_and(|tag| tag.len() == 1);
+        let shift = usize::from(tagged);
+        let mode = metadata.get(shift).ok_or("Invalid Git object metadata.")?;
+        let oid = metadata
+            .get(if tree { 2 } else { 1 + shift })
+            .ok_or("Invalid Git object metadata.")?;
+        if ![40, 64].contains(&oid.len())
+            || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+            || (!tree && metadata.get(2 + shift) != Some(&"0"))
+        {
+            return Err("Unmerged or invalid Git index metadata.".into());
+        }
+        let raw_path =
+            std::str::from_utf8(&raw[tab + 1..]).map_err(|_| "Unsupported Git path encoding.")?;
+        if let Some(path) = raw_path.strip_prefix(prefix) {
+            if !safe_status_path(path) {
+                return Err("Unsupported Git path.".into());
+            }
+            entries.insert(
+                path.into(),
+                ObjectEntry {
+                    mode: (*mode).into(),
+                    oid: (*oid).into(),
+                    skip: tagged
+                        && metadata[0]
+                            .chars()
+                            .any(|c| c == 'S' || c.is_ascii_lowercase()),
+                },
+            );
+        }
+        if entries.len() > 20_000 {
+            return Err("Git index exceeds 20,000 paths.".into());
+        }
+    }
+    Ok(entries)
+}
+fn blob_hash(bytes: &[u8], format: &str) -> String {
+    use sha2::Digest as _;
+    let header = format!("blob {}\0", bytes.len());
+    let digest = if format == "sha256" {
+        let mut hash = sha2::Sha256::new();
+        hash.update(header.as_bytes());
+        hash.update(bytes);
+        hash.finalize().to_vec()
+    } else {
+        let mut hash = sha1::Sha1::new();
+        hash.update(header.as_bytes());
+        hash.update(bytes);
+        hash.finalize().to_vec()
+    };
+    digest.iter().fold(String::new(), |mut text, byte| {
+        write!(text, "{byte:02x}").expect("formatting String");
+        text
+    })
 }
 
 fn text_diff(name: &str, old: &[u8], new: &[u8]) -> Result<Vec<u8>, String> {
@@ -425,8 +632,24 @@ fn text_diff(name: &str, old: &[u8], new: &[u8]) -> Result<Vec<u8>, String> {
         .count();
     let old_span = &old_lines[prefix..old_lines.len() - suffix];
     let new_span = &new_lines[prefix..new_lines.len() - suffix];
+    let ending = |text: &str| {
+        if text.contains("\r\n") {
+            if text.replace("\r\n", "").contains('\n') {
+                "mixed CRLF/LF"
+            } else {
+                "CRLF"
+            }
+        } else {
+            "LF"
+        }
+    };
+    let endings = if ending(old) == ending(new) {
+        String::new()
+    } else {
+        format!("Line endings changed: {} -> {}\n", ending(old), ending(new))
+    };
     let mut diff = format!(
-        "--- original\n+++ current\n@@ -{},{} +{},{} @@\n",
+        "{endings}--- original\n+++ current\n@@ -{},{} +{},{} @@\n",
         if old_span.is_empty() {
             prefix
         } else {
@@ -506,6 +729,7 @@ fn relative(path: &str) -> bool {
             .all(|p| !p.is_empty() && p != "." && p != "..")
 }
 
+#[cfg(test)]
 fn parse_status(bytes: &[u8], prefix: &str) -> Result<Vec<Change>, String> {
     let mut records = bytes.split(|b| *b == 0).filter(|r| !r.is_empty());
     let mut result = Vec::new();

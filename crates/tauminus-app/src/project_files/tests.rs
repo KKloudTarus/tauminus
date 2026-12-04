@@ -567,6 +567,37 @@ fn scope() -> ProjectScope {
 }
 
 #[tokio::test]
+async fn a_failed_raw_snapshot_still_consumes_its_reserved_read_budget() {
+    let (fs, state) = FakeFs::new();
+    {
+        let mut s = state.lock().unwrap();
+        s.entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        s.entries.insert(
+            "/srv/project/partial".into(),
+            (EntryKind::File, b"x".to_vec(), None),
+        );
+        s.reported_size.insert("/srv/project/partial".into(), 4);
+    }
+    let files = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+    let mut budget = 5;
+    assert!(
+        files
+            .comparison_snapshot(&scope(), "partial", 5, &mut budget)
+            .await
+            .is_err()
+    );
+    assert_eq!(budget, 1);
+    assert!(
+        files
+            .comparison_snapshot(&scope(), "partial", 5, &mut budget)
+            .await
+            .is_err()
+    );
+    assert_eq!(budget, 1);
+}
+
+#[tokio::test]
 async fn explicit_directory_links_reveal_canonical_targets_and_reject_escapes() {
     let (fs, state) = FakeFs::new();
     {

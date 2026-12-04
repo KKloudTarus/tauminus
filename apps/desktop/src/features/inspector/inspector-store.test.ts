@@ -7,7 +7,7 @@ import type { FsEntryView, FsListingView } from "@/ipc/project-files.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 import { InspectorStore, ProjectTree } from "./inspector-store.ts";
-import { flatten, sorted } from "./tree.ts";
+import { flatten, sorted, createTreeIndex } from "./tree.ts";
 
 export const project: ProjectView = {
   id: "p",
@@ -43,6 +43,7 @@ export function fixture() {
   ]);
   const saved = new Map<string, readonly string[]>();
   const client: InspectorClient = {
+    context: async () => "test",
     list: vi.fn<InspectorClient["list"]>(async (_project, path) => ({
       path,
       entries: rows.get(path) ?? [],
@@ -61,6 +62,7 @@ export function fixture() {
     }),
     status: vi.fn<InspectorClient["status"]>(async () => ({
       branch: "main",
+      skipped: 0,
       changes: ["a", "b", "c"].map((name) => ({ path: `src/${name}`, status: " M" })),
     })),
     diff: vi.fn<InspectorClient["diff"]>(async () => new Uint8Array()),
@@ -82,6 +84,123 @@ function deferred<T>() {
 }
 
 describe("Inspector tree", () => {
+  it("settles an explicitly requested Git refresh after hide and allows later refresh", async () => {
+    const { client } = fixture();
+    const pending = deferred<Awaited<ReturnType<InspectorClient["status"]>>>();
+    vi.mocked(client.status).mockReturnValueOnce(pending.promise);
+    const tree = new ProjectTree(project, client);
+    const git = tree.git();
+    tree.deactivate();
+    pending.resolve({ branch: "main", changes: [], skipped: 0 });
+    await git;
+    expect(tree.getSnapshot().git).toBe("ready");
+    await tree.load();
+    await tree.git();
+    expect(client.status).toHaveBeenCalledTimes(2);
+  });
+  it("does not let a late Git refresh overwrite a failed live-only revalidation", async () => {
+    const { client } = fixture();
+    const tree = new ProjectTree(project, client);
+    await tree.load();
+    const pending = deferred<Awaited<ReturnType<InspectorClient["status"]>>>();
+    vi.mocked(client.status).mockReturnValueOnce(pending.promise);
+    const git = tree.git();
+    vi.mocked(client.list).mockRejectedValueOnce(
+      new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+    );
+    await tree.list("", true);
+    pending.resolve({ branch: "main", changes: [], skipped: 0 });
+    await git;
+    expect(tree.getSnapshot().git).toBe("unavailable");
+    expect(tree.getSnapshot().folders.get("")?.offline).toBe(true);
+  });
+  it("retries a root whose previous activation was cancelled while its response was pending", async () => {
+    const { client } = fixture();
+    const pending = deferred<FsListingView>();
+    vi.mocked(client.list).mockReturnValueOnce(pending.promise);
+    const tree = new ProjectTree(project, client);
+    const first = tree.load();
+    await vi.waitFor(() => expect(client.list).toHaveBeenCalledOnce());
+    tree.deactivate();
+    const next = tree.load();
+    pending.resolve({ path: "", entries: [entry("old")] });
+    await Promise.all([first, next]);
+    expect(client.list).toHaveBeenCalledTimes(2);
+    expect(tree.getSnapshot().folders.get("")?.state).toBe("ready");
+    expect(
+      tree
+        .getSnapshot()
+        .folders.get("")
+        ?.entries.map((e) => e.rawName),
+    ).toEqual(["src", "README"]);
+  });
+  it("selective filtering visits matches rather than all cached siblings", () => {
+    let reads = 0;
+    const entries = Array.from({ length: 5000 }, (_, i) => {
+      const value = entry(`f${i}`);
+      Object.defineProperty(value, "rawName", {
+        get() {
+          reads++;
+          return `f${i}`;
+        },
+      });
+      return value;
+    });
+    const folders = new Map([["", { entries, state: "ready" as const }]]);
+    const index = createTreeIndex(folders, []);
+    reads = 0;
+    expect(flatten(folders, new Set(), false, "f4999", index)).toHaveLength(1);
+    expect(reads).toBeLessThan(5);
+  });
+  it("does not restore late branches after Collapse all", async () => {
+    const { client } = fixture();
+    const reply = deferred<readonly string[]>();
+    vi.mocked(client.branches).mockReturnValue(reply.promise);
+    const tree = new ProjectTree(project, client);
+    const loading = tree.load();
+    tree.collapse();
+    reply.resolve(["src"]);
+    await loading;
+    expect([...tree.getSnapshot().open]).toEqual([]);
+    expect(vi.mocked(client.list).mock.calls.map(([, p]) => p)).not.toContain("src");
+  });
+  it("revalidates a cached remote root on the next activation", async () => {
+    const { client } = fixture();
+    const tree = new ProjectTree({ ...project, host: "remote" }, client);
+    await tree.load();
+    vi.mocked(client.list).mockRejectedValueOnce(
+      new SessionCommandError({ code: "connect_failed", message: "Disconnected" }),
+    );
+    await tree.load();
+    expect(tree.getSnapshot().folders.get("")?.offline).toBe(true);
+    expect(client.list).toHaveBeenCalledTimes(2);
+  });
+  it("never expands a denied folder merely because its name matches the filter", async () => {
+    const { client } = fixture();
+    const tree = new ProjectTree(project, client);
+    await tree.load();
+    vi.mocked(client.list).mockRejectedValueOnce(
+      new SessionCommandError({ code: "not_allowed", message: "Denied" }),
+    );
+    await tree.toggle("src");
+    const rows = flatten(tree.getSnapshot().folders, tree.getSnapshot().open, false, "src", []);
+    expect(rows[0]?.open).toBe(false);
+  });
+  it("does not rebuild all Git aggregates when only the visible expansion changes", () => {
+    let reads = 0;
+    const changes = Array.from({ length: 100_000 }, (_, i) => ({
+      get path() {
+        reads++;
+        return `src/f${i}`;
+      },
+      status: " M",
+    }));
+    const folders = new Map([["", { state: "ready" as const, entries: [entry("src", "dir")] }]]);
+    flatten(folders, new Set(), false, "", changes);
+    reads = 0;
+    expect(flatten(folders, new Set(), false, "", changes)).toHaveLength(1);
+    expect(reads).toBe(0);
+  });
   it("sorts folders first case-insensitively and keeps raw names distinct", () => {
     expect(
       sorted([entry("z"), entry("b", "dir"), entry("A"), entry("a", "dir")]).map((e) => e.rawName),

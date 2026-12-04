@@ -17,6 +17,70 @@ use tauri::{State, ipc::Channel};
 
 pub(crate) struct GitState(pub Option<Arc<ProjectGit>>);
 
+/// Resolves only effective connection metadata; never reads credentials or opens a link.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inspector_context(
+    project_id: String,
+    projects: State<'_, ProjectsState>,
+    hosts: State<'_, crate::hosts::Hosts>,
+    vault: State<'_, Arc<tauminus_app::vault::Vault>>,
+    connections: State<'_, Arc<tauminus_app::Connections>>,
+    gate: State<'_, crate::sync::Gate>,
+) -> Result<String, CommandError> {
+    let scope = fs::resolve_scope(&projects, &project_id)?;
+    let context = match &scope.host {
+        tauminus_domain::HostRef::Local => String::new(),
+        tauminus_domain::HostRef::Saved(id) => {
+            let user = tauminus_domain::UserName::parse(&crate::ssh::local_user()?)
+                .map_err(unavailable)?;
+            let mut key = tauminus_app::LiveKey::resolve(hosts.book()?, id, &user)
+                .await
+                .map_err(unavailable)?;
+            let revisions = gate.sign_in_changes(id, key.identity.as_ref());
+            key = key.with_sign_in_sources(revisions);
+            gate.check_with(hosts.book()?, id, key.identity.as_ref())
+                .await
+                .map_err(|error| unavailable(error.message))?;
+            let epoch = connections.host_epoch(id);
+            let live = connections
+                .authorized_target_by(&key, epoch)
+                .map_err(unavailable)?;
+            let mut verified = true;
+            if let Some(target) = live {
+                key.target = target;
+            } else if let Some(identity) = &key.identity {
+                match vault.peek(identity.as_str()).await {
+                    Ok(Some(metadata)) => {
+                        if let Some(user) = metadata.user {
+                            key.target.destination = tauminus_domain::Endpoint::new(
+                                tauminus_domain::UserName::parse(&user).map_err(unavailable)?,
+                                key.target.destination.host.clone(),
+                                key.target.destination.port,
+                            )
+                            .map_err(unavailable)?;
+                        }
+                    }
+                    _ => verified = false,
+                }
+            }
+            format!(
+                "{verified}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                key.target.destination,
+                key.target.jumps,
+                key.target.route,
+                key.target.auth,
+                key.identity
+            )
+        }
+    };
+    Ok(tauminus_app::project_git::tree_state_key(
+        &project_id,
+        &scope,
+        &context,
+    ))
+}
+
 #[derive(Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChangeView {
@@ -27,6 +91,7 @@ pub(crate) struct ChangeView {
 #[derive(Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InspectorGitView {
+    skipped: u32,
     changes: Vec<ChangeView>,
     branch: Option<String>,
 }
@@ -46,6 +111,7 @@ pub(crate) async fn inspector_git_status(
     git.status(&scope)
         .await
         .map(|rows| InspectorGitView {
+            skipped: u32::try_from(rows.skipped).unwrap_or(u32::MAX),
             changes: rows
                 .changes
                 .into_iter()
@@ -347,6 +413,137 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    struct ConfigRace {
+        root: PathBuf,
+        changed: std::sync::atomic::AtomicBool,
+    }
+    impl tauminus_app::ports::HostExec for ConfigRace {
+        fn run<'a>(
+            &'a self,
+            host: &'a HostRef,
+            request: tauminus_app::ports::ExecRequest,
+        ) -> tauminus_app::ports::BoxFuture<
+            'a,
+            Result<tauminus_app::ports::ExecOutput, tauminus_app::ports::ExecError>,
+        > {
+            Box::pin(async move {
+                if request
+                    .argv
+                    .iter()
+                    .any(|arg| arg == "status" || arg == "ls-files")
+                    && !self.changed.swap(true, Ordering::SeqCst)
+                {
+                    let result = tokio::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&self.root)
+                        .args([
+                            "config",
+                            "filter.late.clean",
+                            "echo raced > marker-ran; cat",
+                        ])
+                        .output()
+                        .await
+                        .unwrap();
+                    assert!(result.status.success());
+                    std::fs::write(
+                        self.root.join(".git/info/attributes"),
+                        "*.txt filter=late\n",
+                    )
+                    .unwrap();
+                }
+                tauminus_app::ports::HostExec::run(&LocalHost::new(), host, request).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn adding_a_filter_between_discovery_and_comparison_cannot_execute_it() {
+        let repo = Repo::new().await;
+        std::fs::write(repo.0.join("a.txt"), "before\n").unwrap();
+        repo.git(&["add", "."]).await;
+        repo.git(&["commit", "--quiet", "-m", "fixture"]).await;
+        std::fs::write(repo.0.join("a.txt"), "after!\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(repo.0.join("a.txt"))
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(30),
+                ),
+            )
+            .unwrap();
+        let race = Arc::new(ConfigRace {
+            root: repo.0.clone(),
+            changed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let reader = ProjectGit::new(race.clone(), Repo::files());
+        let status = reader.status(&repo.scope("")).await.unwrap();
+        assert!(race.changed.load(Ordering::SeqCst));
+        assert_eq!(status.changes.len(), 1);
+        assert!(
+            !repo.0.join("marker-ran").exists(),
+            "a concurrent config change executed a helper"
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_snapshot_diff_preserves_crlf_and_reports_line_ending_only_changes() {
+        let repo = Repo::new().await;
+        std::fs::write(repo.0.join(".gitattributes"), "a.txt -text\n").unwrap();
+        std::fs::write(repo.0.join("a.txt"), b"same\r\nbefore\r\nend\r\n").unwrap();
+        repo.git(&["add", "."]).await;
+        repo.git(&["commit", "--quiet", "-m", "fixture"]).await;
+        std::fs::write(repo.0.join("a.txt"), b"same\r\nafter\r\nend\r\n").unwrap();
+        let diff = String::from_utf8(
+            Repo::reader()
+                .diff(&repo.scope(""), "a.txt", false)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(diff.contains("-before\r\n+after\r\n"));
+        assert!(!diff.contains("-same"));
+        std::fs::write(repo.0.join("a.txt"), b"same\nbefore\nend\n").unwrap();
+        let diff = String::from_utf8(
+            Repo::reader()
+                .diff(&repo.scope(""), "a.txt", false)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(diff.contains("Line endings changed: CRLF -> LF"));
+    }
+
+    #[tokio::test]
+    async fn raw_status_enforces_total_byte_budget_and_preserves_staged_deletion() {
+        let repo = Repo::new().await;
+        for i in 0..5 {
+            std::fs::write(repo.0.join(format!("f{i}")), vec![b'x'; 2 * 1024 * 1024]).unwrap();
+        }
+        repo.git(&["add", "."]).await;
+        repo.git(&["commit", "--quiet", "-m", "fixture"]).await;
+        let status = Repo::reader().status(&repo.scope("")).await.unwrap();
+        assert_eq!(status.skipped, 1);
+        assert_eq!(status.changes, Vec::new());
+        repo.git(&["rm", "--cached", "f0"]).await;
+        let status = Repo::reader().status(&repo.scope("")).await.unwrap();
+        assert_eq!(
+            status
+                .changes
+                .iter()
+                .find(|c| c.path == "f0")
+                .unwrap()
+                .status,
+            "D "
+        );
+        repo.git(&["update-index", "--skip-worktree", "f1"]).await;
+        std::fs::remove_file(repo.0.join("f1")).unwrap();
+        let status = Repo::reader().status(&repo.scope("")).await.unwrap();
+        assert!(!status.changes.iter().any(|c| c.path == "f1"));
+        assert!(status.skipped > 0);
     }
 
     #[test]

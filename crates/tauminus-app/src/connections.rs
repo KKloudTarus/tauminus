@@ -667,6 +667,26 @@ impl Connections {
         Ok(())
     }
 
+    /// Effective target metadata of a compatible, currently authorized live lease.
+    /// This neither reads credentials nor keeps the connection alive.
+    pub fn authorized_target_by(
+        &self,
+        key: &LiveKey,
+        admitted: u64,
+    ) -> Result<Option<SshTarget>, ConnectError> {
+        let _authorized = sign_in_guards(&key.sign_in_sources)?;
+        let gate = self.gate(&key.host);
+        let mode = gate.mode.borrow();
+        if *mode != admitted || !admitted.is_multiple_of(2) {
+            return Err(ConnectError::HostDisabled);
+        }
+        let live = self.lock();
+        Ok(live.get(&key.host).and_then(|live| {
+            live.serves(&key.target, key.identity.as_ref(), live.user_from_identity)
+                .map(|_| live.target.clone())
+        }))
+    }
+
     /// Takes a lease only from the current enabled host epoch and review.
     pub fn authorized_live_by(
         &self,

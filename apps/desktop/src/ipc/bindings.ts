@@ -653,6 +653,8 @@ export const commands = {
 	 *  settings now. The view asks again while `pending` is true.
 	 */
 	settingsSettled: () => typedError<SettledView, CommandError>(__TAURI_INVOKE("settings_settled")),
+	/**  Resolves only effective connection metadata; never reads credentials or opens a link. */
+	inspectorContext: (projectId: string) => typedError<string, CommandError>(__TAURI_INVOKE("inspector_context", { projectId })),
 	inspectorGitStatus: (projectId: string) => typedError<InspectorGitView, CommandError>(__TAURI_INVOKE("inspector_git_status", { projectId })),
 	inspectorGitDiff: (projectId: string, path: string, staged: boolean, onData: Channel<ArrayBuffer>) => typedError<number, CommandError>(__TAURI_INVOKE("inspector_git_diff", { projectId, path, staged, onData })),
 	inspectorBranchesGet: (projectId: string, scopePath: string, scopeContext: string) => typedError<string[], CommandError>(__TAURI_INVOKE("inspector_branches_get", { projectId, scopePath, scopeContext })),
@@ -1491,6 +1493,7 @@ export type ImportResult = {
 };
 
 export type InspectorGitView = {
+	skipped: number,
 	changes: ChangeView[],
 	branch: string | null,
 };

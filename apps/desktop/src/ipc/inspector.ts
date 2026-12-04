@@ -15,6 +15,7 @@ export interface Change {
   readonly status: string;
 }
 export interface InspectorClient {
+  context(this: void, project: string): Promise<string>;
   list(this: void, project: string, path: string): Promise<FsListingView>;
   read(this: void, project: string, path: string): Promise<FsReadResult>;
   readRange(
@@ -27,7 +28,11 @@ export interface InspectorClient {
   status(
     this: void,
     project: string,
-  ): Promise<{ readonly changes: readonly Change[]; readonly branch: string | null }>;
+  ): Promise<{
+    readonly changes: readonly Change[];
+    readonly branch: string | null;
+    readonly skipped: number;
+  }>;
   diff(this: void, project: string, path: string, staged: boolean): Promise<Uint8Array>;
   branches(this: void, project: string, root: string, context: string): Promise<readonly string[]>;
   saveBranches(
@@ -57,6 +62,7 @@ async function unwrap<T>(
 }
 
 export const tauriInspector: InspectorClient = {
+  context: (project) => unwrap(commands.inspectorContext(project)),
   list: (project, path) => unwrap(commands.fsList(project, path, true)),
   read: async (project, path) => {
     const collector = createByteCollector();

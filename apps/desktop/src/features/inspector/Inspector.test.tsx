@@ -39,11 +39,13 @@ async function fixture() {
   await files.create("p", ".hidden", "file");
   await files.create("p", "README", "file");
   const client: InspectorClient = {
+    context: async () => "test",
     list: vi.fn<InspectorClient["list"]>((p, path) => files.list(p, path)),
     read: vi.fn<InspectorClient["read"]>((p, path) => files.read(p, path)),
     readRange: (p, path, offset, length) => files.readRange(p, path, offset, length),
     status: vi.fn<InspectorClient["status"]>(async () => ({
       branch: "main",
+      skipped: 0,
       changes: [
         { path: "src/a.txt", status: " M" },
         { path: "src/b", status: "??" },
@@ -71,6 +73,79 @@ async function fixture() {
 }
 const row = (path: string) =>
   document.querySelector<HTMLElement>(`[data-file-path="${CSS.escape(path)}"]`)!;
+
+it("does not list after a delayed branch response arrives while hidden", async () => {
+  const f = await fixture();
+  let resolve!: (paths: readonly string[]) => void;
+  vi.mocked(f.client.branches).mockReturnValue(
+    new Promise((r) => {
+      resolve = r;
+    }),
+  );
+  const view = await render(<Inspector {...f} project={project} visible />);
+  await view.rerender(<Inspector {...f} project={project} visible={false} />);
+  resolve(["src"]);
+  await new Promise((r) => setTimeout(r, 20));
+  expect(f.client.list).not.toHaveBeenCalled();
+});
+
+it("keeps branches for unrelated metadata edits and invalidates a changed inherited account", async () => {
+  const f = await fixture();
+  await f.shell.hosts.load();
+  await f.shell.hosts.saveGroup({ id: "A", name: "A", settings: { identity: "identity-a" } });
+  await f.shell.hosts.saveGroup({ id: "B", name: "B", settings: { identity: "identity-b" } });
+  await f.shell.hosts.saveHost({ id: "saved", label: "saved", address: "same.test", group: "A" });
+  const account = () => f.shell.hosts.getSnapshot().view.hosts.find((h) => h.id === "saved")?.group;
+  Object.assign(f.client, { context: async () => account() });
+  const remote = { ...project, host: "saved" };
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={remote} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  await userEvent.click(row("src"));
+  await vi.waitFor(() => expect(row("src").getAttribute("aria-expanded")).toBe("true"));
+  await f.shell.hosts.saveGroup({
+    id: "unrelated",
+    name: "Unrelated",
+    settings: { identity: "unrelated-id" },
+  });
+  await vi.waitFor(() => expect(row("src").getAttribute("aria-expanded")).toBe("true"));
+  const before = vi.mocked(f.client.list).mock.calls.length;
+  await f.shell.hosts.saveHost({ id: "saved", label: "saved", address: "same.test", group: "B" });
+  await vi.waitFor(() =>
+    expect(vi.mocked(f.client.list).mock.calls.length).toBeGreaterThan(before),
+  );
+  expect(row("src").getAttribute("aria-expanded")).toBe("false");
+  await view.unmount();
+});
+
+it("keeps keyboard re-entry after filtering the last row out of a scrolled virtual tree", async () => {
+  const f = await fixture();
+  await Promise.all(
+    Array.from({ length: 620 }, (_, i) =>
+      f.files.create("p", `f${String(i).padStart(4, "0")}`, "file"),
+    ),
+  );
+  const view = await render(
+    <div style={{ height: 400, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  row("src").focus();
+  await userEvent.keyboard("{End}");
+  await vi.waitFor(() => expect(document.activeElement).toBe(row("README")));
+  await view.getByRole("textbox", { name: "Filter listed files" }).fill("f");
+  expect(document.querySelectorAll('[role="treeitem"][tabindex="0"]').length).toBe(1);
+  await userEvent.keyboard("{Tab}{Tab}{Tab}");
+  expect(document.querySelector('[role="tree"]')?.contains(document.activeElement)).toBe(true);
+  const before = document.activeElement?.getAttribute("data-file-path");
+  await userEvent.keyboard("{ArrowDown}");
+  expect(document.activeElement?.getAttribute("role")).toBe("treeitem");
+  expect(document.activeElement?.getAttribute("data-file-path")).not.toBe(before);
+});
 
 it("does no hidden Inspector I/O and uses keyboard, filter Escape, menus and real read-only preview", async () => {
   const f = await fixture();

@@ -39,40 +39,69 @@ export function Inspector({
   const [adding, setAdding] = useState(false);
   const hostSnapshot = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   const vaultSnapshot = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
-  const host = project?.host
-    ? hostSnapshot.view.hosts.find((h) => h.id === project.host)
-    : undefined;
-  const context = JSON.stringify(
-    host
-      ? {
-          target: host.target,
-          identity: host.settings.identity,
-          groups: hostSnapshot.view.groups.map((g) => ({
-            id: g.id,
-            parent: g.parent,
-            user: g.settings.user,
-            identity: g.settings.identity,
-          })),
-          identities: vaultSnapshot.identities.map((i) => ({ id: i.id, user: i.user })),
-        }
-      : null,
+  const connectionFeed = useMemo(
+    () => shell.settings.connectionScope(project?.host ?? null),
+    [shell, project?.host],
   );
-  const tree = project ? store.tree(project, context) : undefined;
+  const settingsScope = useSyncExternalStore(connectionFeed.subscribe, connectionFeed.current);
+  const [contextTick, setContextTick] = useState(0);
+  const requestKey = JSON.stringify([
+    contextTick,
+    project?.id,
+    project?.host,
+    project?.path,
+    hostSnapshot.view,
+    vaultSnapshot.identities.map((i) => [i.id, i.user]),
+    settingsScope,
+  ]);
+  const [resolved, setResolved] = useState<{ key: string; context: string } | undefined>();
+  const [contextError, setContextError] = useState<{ key: string; reason: string } | undefined>();
+  useEffect(() => {
+    if (!active || !project) return undefined;
+    let current = true;
+    void store.client
+      .context(project.id)
+      .then((context) => {
+        if (current) setResolved({ key: requestKey, context });
+      })
+      .catch((error: unknown) => {
+        if (current)
+          setContextError({
+            key: requestKey,
+            reason:
+              error instanceof Error
+                ? error.message
+                : "The connection context could not be verified.",
+          });
+      });
+    return () => {
+      current = false;
+    };
+  }, [active, project, requestKey, store]);
+  const context = resolved?.key === requestKey ? resolved.context : undefined;
+  const tree = project && context !== undefined ? store.tree(project, context) : undefined;
   return (
     <section className="inspector" aria-label="Project Inspector">
-      {!project?.path || !tree ? (
+      {!project?.path ? (
         <div className="inspector-note">
           <p>Select a project folder to inspect its files.</p>
           <Button size="sm" onClick={() => setAdding(true)}>
             Open folder
           </Button>
         </div>
+      ) : !tree ? (
+        <p className="inspector-note">
+          {contextError?.key === requestKey
+            ? contextError.reason
+            : "Verifying connection context..."}
+        </p>
       ) : (
         <TreePane
           key={JSON.stringify([project.id, project.host, project.path, context])}
           tree={tree}
           shell={shell}
           visible={active}
+          refreshContext={() => setContextTick((t) => t + 1)}
         />
       )}
       {adding && (
@@ -90,7 +119,9 @@ function TreePane({
   tree,
   shell,
   visible,
+  refreshContext,
 }: {
+  refreshContext: () => void;
   tree: ProjectTree;
   shell: AppShell;
   visible: boolean;
@@ -132,8 +163,8 @@ function TreePane({
     return () => observer.disconnect();
   }, [tab]);
   const rows = useMemo(
-    () => flatten(state.folders, state.open, hidden, query, state.changes),
-    [state.folders, state.open, hidden, query, state.changes],
+    () => flatten(state.folders, state.open, hidden, query, state.index),
+    [state.folders, state.open, hidden, query, state.index],
   );
   const root = state.folders.get("");
   const host = tree.project.host
@@ -142,6 +173,8 @@ function TreePane({
     : "This computer";
   useEffect(() => {
     if (visible && tab === "files") void tree.load();
+    else tree.deactivate();
+    return () => tree.deactivate();
   }, [tree, visible, tab]);
   useEffect(() => {
     if (visible && tab === "ports") void shell.forwards?.refresh();
@@ -246,7 +279,8 @@ function TreePane({
             }),
           ),
       );
-      await tree.list(failedPath, true);
+      if ((await tree.client.context(tree.project.id)) !== tree.context) refreshContext();
+      else await tree.list(failedPath, true);
     } catch (error) {
       notify(error);
     } finally {
@@ -318,11 +352,20 @@ function TreePane({
     },
   ];
   const virtual = rows.length > 500;
-  const start = virtual ? Math.max(0, Math.floor(scroll / 28) - 10) : 0;
+  const start = virtual
+    ? Math.min(Math.max(0, rows.length - 1), Math.max(0, Math.floor(scroll / 28) - 10))
+    : 0;
   const end = virtual ? Math.min(rows.length, start + Math.ceil(height / 28) + 20) : rows.length;
-  const errors = [...state.folders].filter(
-    ([p, f]) => f.state === "failed" && (p === "" || rows.some((r) => r.path === p)),
-  );
+  const tabFocusPath = rows.slice(start, end).some((row) => row.path === focusPath)
+    ? focusPath
+    : rows[start]?.path;
+  const errors = useMemo(() => {
+    const paths = ["", ...rows.map((row) => row.path)];
+    return paths.flatMap((failedPath) => {
+      const folder = state.folders.get(failedPath);
+      return folder?.state === "failed" ? [[failedPath, folder] as const] : [];
+    });
+  }, [rows, state.folders]);
   return (
     <>
       <div
@@ -386,7 +429,7 @@ function TreePane({
           </output>
           <p id={`${panelId}-git-reason`}>
             {state.git === "ready"
-              ? `${state.branch ?? "Detached HEAD"}, ${state.changes.length} changes`
+              ? `${state.branch ?? "Detached HEAD"}, ${state.changes.length} raw-byte changes; ${state.skipped} working files not inspected`
               : state.gitReason}
           </p>
         </header>
@@ -400,7 +443,7 @@ function TreePane({
             {state.git !== "ready" ? (
               <p>{state.gitReason}</p>
             ) : state.changes.length === 0 ? (
-              <p>No changes.</p>
+              <p>No proven raw-byte changes. {state.skipped} working files not inspected.</p>
             ) : (
               <ul>
                 {state.changes.map((c) => (
@@ -499,7 +542,7 @@ function TreePane({
                     aria-level={row.depth + 1}
                     aria-expanded={row.entry.kind === "dir" ? row.open : undefined}
                     aria-selected={focusPath === row.path}
-                    tabIndex={focusPath === row.path ? 0 : -1}
+                    tabIndex={tabFocusPath === row.path ? 0 : -1}
                     data-file-path={row.path}
                     className="inspector-row"
                     style={{

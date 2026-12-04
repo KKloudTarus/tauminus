@@ -371,6 +371,57 @@ impl ProjectFiles {
         }
     }
 
+    /// Backend-only exact bytes for a bounded comparison. One anchored handle
+    /// prevents path replacements from redirecting reads; previews must classify
+    /// the returned bytes before crossing IPC.
+    pub(crate) async fn comparison_snapshot(
+        &self,
+        scope: &ProjectScope,
+        path: &str,
+        max: usize,
+        budget: &mut usize,
+    ) -> Result<Vec<u8>, ProjectFilesError> {
+        let fs = self.open_root(scope).await?;
+        let (original, resolved) = confine_existing(fs.as_ref(), &scope.root, path).await?;
+        if fs.lstat(original.as_str()).await?.entry.kind != EntryKind::File {
+            return Err(FsError::NotAFile(path.into()).into());
+        }
+        let handle = fs.open_read(resolved.as_str()).await?;
+        let result = async {
+            let stat = handle.stat().await?;
+            if stat.entry.kind != EntryKind::File {
+                return Err(ProjectFilesError::Fs(FsError::NotAFile(path.into())));
+            }
+            let size = stat
+                .known_size
+                .ok_or_else(|| FsError::Io("Comparison size is unknown".into()))?;
+            if size > u64::try_from(max).unwrap_or(u64::MAX) {
+                return Err(ProjectFilesError::TooLargeToEdit);
+            }
+            let requested = usize::try_from(size).map_err(|_| ProjectFilesError::TooLargeToEdit)?;
+            *budget = budget
+                .checked_sub(requested)
+                .ok_or(ProjectFilesError::TooLargeToEdit)?;
+            let bytes = handle.read_at(0, size).await?;
+            if handle.stat().await?.known_size != Some(size) {
+                return Err(ProjectFilesError::Fs(FsError::Io(
+                    "File changed during comparison".into(),
+                )));
+            }
+            if bytes.len() > max || u64::try_from(bytes.len()).unwrap_or(u64::MAX) != size {
+                return Err(ProjectFilesError::Fs(FsError::Io(
+                    "File changed during comparison".into(),
+                )));
+            }
+            Ok(bytes)
+        }
+        .await;
+        let closed = handle.close().await;
+        let bytes = result?;
+        closed?;
+        Ok(bytes)
+    }
+
     /// Reads a file inside the project root according to ADR 0041's size,
     /// binary, private-key and encoding rules.
     pub async fn read(
