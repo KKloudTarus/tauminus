@@ -398,19 +398,20 @@ impl SftpProjectFs {
                     payload.extend(0_u64.to_be_bytes());
                 }
             }
-            let size = source
-                .stat()
-                .await?
-                .known_size
-                .ok_or_else(|| FsError::Io("unknown source size".into()))?;
-            stage.pending.written_range = Some((0, size));
+            // Copy to EOF has no predeclared bound, even when a previous
+            // FSTAT included a size: the source may grow during the request.
+            // Cleanup still requires the private stage identity or a random
+            // marker written through its handle before removing the pathname.
+            stage.pending.written_range = Some((0, u64::MAX));
             match self.sftp.raw.extended("copy-data", payload).await {
                 Ok(Packet::Status(status)) if status.status_code == StatusCode::Ok => {
-                    stage.pending.written_range = Some((size, size));
                     return Ok(());
                 }
                 Ok(Packet::Status(status)) | Err(RawError::Status(status))
-                    if status.status_code == StatusCode::OpUnsupported => {}
+                    if status.status_code == StatusCode::OpUnsupported =>
+                {
+                    stage.pending.written_range = Some((0, 0));
+                }
                 Ok(Packet::Status(status)) => {
                     return Err(self.raw_error(&source.path, RawError::Status(status)));
                 }

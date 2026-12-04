@@ -2962,7 +2962,9 @@ impl Handler for Peer {
                     .data
                     .clone();
                 let path = self.file_handle(&to, OpenFlags::WRITE)?.to_owned();
-                self.files.get_mut(&path).unwrap().data = bytes;
+                let destination = self.files.get_mut(&path).unwrap();
+                destination.payload_started = true;
+                destination.data = bytes;
             }
             POSIX_RENAME if self.extensions.posix_rename => {
                 let from = take_string(&mut data);
@@ -2988,18 +2990,41 @@ impl Handler for Peer {
 
 #[tokio::test]
 async fn copy_data_prefers_server_and_falls_back_if_rejected_or_missing() {
-    for support in [Some(true), Some(false), None] {
-        let mut peer = Peer::new(true, false);
-        peer.original();
-        peer.extensions.copy_data = support;
-        let reads = Arc::clone(&peer.reads);
-        let fs = connect(peer).await;
-        let stage = fs
-            .copy_to_staged("/project/original", "/project/staged", None)
-            .await
-            .unwrap();
-        assert_eq!(reads.load(Ordering::SeqCst) == 0, support == Some(true));
-        stage.publish_no_replace("/project/copied").await.unwrap();
-        assert_eq!(read_file(&fs, "/project/copied").await, b"original bytes");
+    for report_size in [true, false] {
+        for support in [Some(true), Some(false), None] {
+            let mut peer = Peer::new(true, false);
+            peer.original().report_size = report_size;
+            peer.extensions.copy_data = support;
+            let reads = Arc::clone(&peer.reads);
+            let fs = connect(peer).await;
+            let stage = fs
+                .copy_to_staged("/project/original", "/project/staged", None)
+                .await
+                .unwrap();
+            assert_eq!(reads.load(Ordering::SeqCst) == 0, support == Some(true));
+            stage.publish_no_replace("/project/copied").await.unwrap();
+            assert_eq!(read_file(&fs, "/project/copied").await, b"original bytes");
+        }
     }
+}
+
+#[tokio::test]
+async fn copy_data_without_source_size_cleans_up_after_destination_stat_failure() {
+    let mut peer = Peer::new(true, false);
+    peer.original().report_size = false;
+    peer.extensions.copy_data = Some(true);
+    peer.failure = Some(PeerFailure::StageFstatPermanent);
+    let fs = connect(peer).await;
+    assert!(
+        fs.copy_to_staged("/project/original", "/project/staged", None)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        fs.lstat("/project/staged").await,
+        Err(FsError::NotFound(_))
+    ));
+    let original = fs.open_read("/project/original").await.unwrap();
+    assert_eq!(original.read_at(0, 64).await.unwrap(), b"original bytes");
+    original.close().await.unwrap();
 }

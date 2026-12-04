@@ -1446,6 +1446,10 @@ it("renames with F2 and validates names next to the inline input", async () => {
   const view = await render(<Inspector {...f} project={project} visible />);
   await vi.waitFor(() => expect(row("README")).not.toBeNull());
   row("README").focus();
+  await userEvent.keyboard("{ContextMenu}");
+  await expect.element(view.getByRole("menu", { name: "Actions for README" })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+
   await userEvent.keyboard("{F2}");
   const input = view.getByRole("textbox", { name: "Rename" });
   const invalid = async (value: string, reason: string) => {
@@ -1529,3 +1533,82 @@ it("rejects external or cross-tree drag tokens before opening a confirmation", a
   );
   expect(view.getByRole("region", { name: "Confirm file transfer" }).query()).toBeNull();
 });
+
+const entry = (tree: string, path: string) =>
+  document.querySelector<HTMLElement>(`#${tree}-tree [data-file-path="${path}"]`)!;
+
+it("accepts a real drag in its source tree and refuses it on another host", async () => {
+  const a = await fixture();
+  const b = await fixture();
+  const mutateA = vi.spyOn(a.client, "mutate");
+  const mutateB = vi.spyOn(b.client, "mutate");
+  const view = await render(
+    <>
+      <div id="source-tree">
+        <Inspector {...a} project={project} visible />
+      </div>
+      <div id="other-tree">
+        <Inspector {...b} project={{ ...project, host: "another-host" }} visible />
+      </div>
+    </>,
+  );
+  await vi.waitFor(() => expect(entry("other", "src")).not.toBeNull());
+  const transfer = new DataTransfer();
+  const send = (target: HTMLElement, type: string) =>
+    target.dispatchEvent(
+      new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer }),
+    );
+  send(entry("source", "README"), "dragstart");
+  expect(transfer.types).toContain("application/x-tauminus-inspector");
+  send(entry("other", "src"), "drop");
+  expect(view.getByRole("region", { name: "Confirm file transfer" }).query()).toBeNull();
+  send(entry("source", "src"), "drop");
+  await expect.element(view.getByRole("region", { name: "Confirm file transfer" })).toBeVisible();
+  expect(mutateA).not.toHaveBeenCalled();
+  expect(mutateB).not.toHaveBeenCalled();
+});
+
+it.each(["copy", "rename"] as const)(
+  "keeps delayed %s errors with the operation after filtering",
+  async (kind) => {
+    const f = await fixture();
+    const view = await render(<Inspector {...f} project={project} visible />);
+    await vi.waitFor(() => expect(row("README")).not.toBeNull());
+    let reject!: (error: Error) => void;
+    const mutate = vi.spyOn(f.client, "mutate").mockImplementationOnce(
+      () =>
+        new Promise((_, fail) => {
+          reject = fail;
+        }),
+    );
+    if (kind === "copy") {
+      await view.getByRole("button", { name: "Actions for README" }).click();
+      await view.getByRole("menuitem", { name: "Copy", exact: true }).click();
+      await view.getByRole("button", { name: "Actions for src" }).click();
+      await view.getByRole("menuitem", { name: "Paste", exact: true }).click();
+      await view.getByRole("button", { name: "Confirm", exact: true }).click();
+    } else {
+      row("README").focus();
+      await userEvent.keyboard("{F2}");
+      await view.getByRole("textbox", { name: "Rename" }).fill("target");
+      await userEvent.keyboard("{Enter}");
+    }
+    await vi.waitFor(() => expect(mutate).toHaveBeenCalledTimes(1));
+    await view.getByRole("button", { name: "Project folder actions" }).click();
+    await expect
+      .element(view.getByRole("menuitem", { name: /New folder/ }))
+      .toHaveAttribute("aria-disabled", "true");
+    await userEvent.keyboard("{Escape}");
+    await view.getByRole("textbox", { name: "Filter listed files" }).fill("only-unrelated-paths");
+    reject(new Error("Host refused operation."));
+    await expect.element(view.getByRole("alert")).toHaveTextContent("Host refused operation.");
+    expect(document.querySelector('[aria-label="New folder"]')).toBeNull();
+    const owner = view
+      .getByRole("alert")
+      .element()
+      .closest('form, section[aria-label="Confirm file transfer"]');
+    expect(owner?.textContent).toContain("/work/README");
+    await view.rerender(<Inspector {...f} project={{ ...project, id: "other" }} visible />);
+    await expect.element(view.getByRole("alert")).not.toBeInTheDocument();
+  },
+);

@@ -563,6 +563,9 @@ function TreePane({
                 Open
               </Button>
             </form>
+            {fileActions.editAnchor &&
+              !rows.slice(start, end).some((row) => row.path === fileActions.editAnchor) &&
+              fileActions.editor}
             {fileActions.confirmation}
             {errors.length > 0 && (
               <section className="inspector-errors" aria-label="Folder errors">

@@ -27,7 +27,8 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
     }
   }, [edit]);
   const [value, setValue] = useState("");
-  const [error, setError] = useState("");
+  const [nameError, setNameError] = useState("");
+  const [transferError, setTransferError] = useState("");
   const [clipboard, setClipboard] = useState<Transfer>();
   const [transfer, setTransfer] = useState<{
     source: Transfer;
@@ -46,25 +47,27 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
     );
   };
   const scope = { host: tree.project.host, root: tree.project.path, context: tree.context };
+  const unresolved = Boolean((edit && nameError) || (transfer && transferError));
   const name = (kind: NameKind, folder: string, row?: Row) => {
+    if (busy.current || unresolved) return;
     setTransfer(undefined);
     setEdit({ kind, folder, ...(row ? { row } : {}), current: tree.captureIntent() });
     setValue(row?.entry.rawName ?? "");
-    setError("");
+    setNameError("");
   };
   const entries = (folder: string) => tree.getSnapshot().folders.get(folder)?.entries ?? [];
   const commit = async () => {
     if (!edit?.current() || busy.current) return;
-    if (!value.trim()) return setError("A name is required.");
+    if (!value.trim()) return setNameError("A name is required.");
     if (
       value === "." ||
       value === ".." ||
       /[\\/<>:"|?*\p{Cc}\u2028\u2029\u202a-\u202e\u2066-\u2069]/u.test(value)
     )
-      return setError("The name contains forbidden characters.");
+      return setNameError("The name contains forbidden characters.");
     if (value === edit.row?.entry.rawName) return setEdit(undefined);
     if (entries(edit.folder).some((e) => e.rawName === value))
-      return setError("That name already exists.");
+      return setNameError("That name already exists.");
     const path = join(edit.folder, value);
     busy.current = true;
     setPending(true);
@@ -78,7 +81,7 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
       );
       if (edit.current()) setEdit(undefined);
     } catch (e) {
-      if (edit.current()) setError(collision(e) ? "That name already exists." : message(e));
+      if (edit.current()) setNameError(collision(e) ? "That name already exists." : message(e));
     } finally {
       if (edit.current()) await tree.relist(edit.folder);
       busy.current = false;
@@ -86,14 +89,14 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
     }
   };
   const begin = (source: Transfer, folder: string) => {
-    if (!source.current()) return;
+    if (busy.current || unresolved || !source.current()) return;
     setEdit(undefined);
     setTransfer({
       source,
       folder,
       conflict: entries(folder).some((e) => e.rawName === source.row.entry.rawName),
     });
-    setError("");
+    setTransferError("");
   };
   const apply = async (choice: "default" | "both" | "replace") => {
     if (!transfer || busy.current) return;
@@ -139,7 +142,7 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
         }
       }
     } catch (e) {
-      if (source.current()) setError(message(e));
+      if (source.current()) setTransferError(message(e));
     } finally {
       for (const dir of new Set([folder, parentOf(source.row.path)]))
         if (source.current()) await tree.relist(dir);
@@ -147,29 +150,43 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
       setPending(false);
     }
   };
-  const actions = (folder: string, row?: Row): MenuEntry[] => [
-    { label: "New file", run: () => name("New file", folder) },
-    { label: "New folder", run: () => name("New folder", folder) },
-    ...(row
-      ? [
-          { label: "Rename", run: () => name("Rename", parentOf(row.path), row) },
-          {
-            label: "Copy",
-            run: () => setClipboard({ kind: "copy", row, current: tree.captureIntent() }),
-          },
-          {
-            label: "Move",
-            run: () => setClipboard({ kind: "rename", row, current: tree.captureIntent() }),
-          },
-        ]
-      : []),
-    {
-      label: clipboard?.kind === "rename" ? "Move here" : "Paste",
-      ...(clipboard && (!row || row.entry.kind === "dir")
-        ? { run: () => begin(clipboard, folder) }
-        : { reason: "Choose a source and a destination folder." }),
-    },
-  ];
+  const actions = (folder: string, row?: Row): MenuEntry[] => {
+    const items: MenuEntry[] = [
+      { label: "New file", run: () => name("New file", folder) },
+      { label: "New folder", run: () => name("New folder", folder) },
+      ...(row
+        ? [
+            { label: "Rename", run: () => name("Rename", parentOf(row.path), row) },
+            {
+              label: "Copy",
+              run: () => setClipboard({ kind: "copy", row, current: tree.captureIntent() }),
+            },
+            {
+              label: "Move",
+              run: () => setClipboard({ kind: "rename", row, current: tree.captureIntent() }),
+            },
+          ]
+        : []),
+      {
+        label: clipboard?.kind === "rename" ? "Move here" : "Paste",
+        ...(clipboard && (!row || row.entry.kind === "dir")
+          ? { run: () => begin(clipboard, folder) }
+          : { reason: "Choose a source and a destination folder." }),
+      },
+    ];
+    return pending || unresolved
+      ? items.map((item) =>
+          typeof item === "object" && "label" in item
+            ? {
+                label: item.label,
+                reason: pending
+                  ? "A file action is in progress."
+                  : "Resolve or cancel the current file action.",
+              }
+            : item,
+        )
+      : items;
+  };
   const drop = (event: DragEvent, folder: string) => {
     event.preventDefault();
     event.stopPropagation();
@@ -186,6 +203,10 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
     if (drag.current && event.dataTransfer.types.includes(dragType)) event.preventDefault();
   };
   const dragStart = (event: DragEvent, row: Row) => {
+    if (busy.current || unresolved) {
+      event.preventDefault();
+      return;
+    }
     const token = crypto.randomUUID();
     drag.current = { token, source: { kind: "rename", row, current: tree.captureIntent() } };
     event.dataTransfer.effectAllowed = "move";
@@ -205,17 +226,17 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
       }}
     >
       <label>
-        {edit.kind} {edit.folder && "in " + edit.folder}
+        {edit.kind} {edit.row ? fullPath(edit.row.path) : fullPath(edit.folder)}
         <input
           ref={input}
           onClick={(event) => event.stopPropagation()}
           aria-label={edit.kind}
           value={value}
           disabled={pending}
-          aria-invalid={!!error}
+          aria-invalid={!!nameError}
           onChange={(e) => {
             setValue(e.target.value);
-            setError("");
+            setNameError("");
           }}
           onKeyDown={(e) => {
             e.stopPropagation();
@@ -230,7 +251,7 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
           }}
         />
       </label>
-      {error && <span role="alert">{error}</span>}
+      {nameError && <span role="alert">{nameError}</span>}
     </form>
   );
   const confirmation = transfer && (
@@ -240,7 +261,7 @@ export function useFileActions(tree: ProjectTree, host: string, report: (s: stri
       </strong>
       <p>From {fullPath(transfer.source.row.path)}</p>
       <p>To {fullPath(join(transfer.folder, transfer.source.row.entry.rawName))}</p>
-      {error && <p role="alert">{error}</p>}
+      {transferError && <p role="alert">{transferError}</p>}
       {transfer.conflict ? (
         <>
           <p>The destination already exists.</p>
