@@ -3804,6 +3804,69 @@ async fn round8_saved_git_head_comparison_matches_git_file_mode() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn round9_saved_git_head_comparison_matches_git_file_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope, DiffStats},
+    };
+
+    for changed in [false, true] {
+        let repo = SavedGitFixture::new(&format!("round9-global-filemode-{changed}")).await;
+        let file = repo.root.join("file");
+        std::fs::write(&file, b"same bytes\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        repo.git(&["add", "file"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        let home = &repo.home;
+        std::fs::write(home.join(".gitconfig"), "[core]\n fileMode = false\n").unwrap();
+        repo.git(&["config", "--local", "--unset", "core.fileMode"])
+            .await;
+        if changed {
+            repo.git(&["config", "--local", "core.fileMode", "true"])
+                .await;
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let native = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo.root)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("xdg"))
+            .args(["diff", "--", "file"])
+            .output()
+            .await
+            .unwrap();
+        assert!(native.status.success(), "{native:?}");
+        assert_eq!(!native.stdout.is_empty(), changed);
+        repo.git(&["rm", "--cached", "file"]).await;
+        let diff = repo
+            .git
+            .diff(&ProjectId::home(), &repo.scope, "file", DiffScope::Head)
+            .await
+            .unwrap();
+        if !changed {
+            assert!(matches!(diff.content, DiffContent::Empty), "{diff:?}");
+            continue;
+        }
+        assert!(
+            matches!(
+                diff.content,
+                DiffContent::Patch {
+                    stats: DiffStats {
+                        additions: 0,
+                        deletions: 0,
+                        binary: false
+                    },
+                    ..
+                }
+            ),
+            "{diff:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn round7_saved_git_unstage_holds_ref_locks_after_update_index() {
     use std::os::unix::fs::PermissionsExt as _;
     use tauminus_domain::ProjectId;

@@ -40,7 +40,7 @@ use platform::{Located, Root};
 #[cfg(windows)]
 pub(crate) use platform::create_private_directory;
 #[cfg(all(windows, test))]
-pub(crate) use platform::tests::{git_test_dacl, set_test_dacl};
+pub(crate) use platform::tests::{git_test_dacl, git_test_link_count, set_test_dacl};
 
 /// Own Git lockfiles and newly created ref directories. Locate each entry
 /// relative to the pinned repository directory, without following components.
@@ -77,6 +77,16 @@ impl GitLocks {
         temporary: &Path,
         had_index: bool,
     ) -> Result<(), FsError> {
+        self.publish_git_index_with(temporary, had_index, || Ok(()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn publish_git_index_with(
+        &self,
+        temporary: &Path,
+        had_index: bool,
+        before_publish: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), FsError> {
         let source = self.root.locate(temporary)?;
         let destination = self.root.locate(&self.path.join("index"))?;
         // Our empty index.lock was created normally inside .git, just as
@@ -86,7 +96,7 @@ impl GitLocks {
         } else {
             self.root.locate(&self.path.join("index.lock"))?
         };
-        source.publish_git_index(&destination, &policy, had_index)
+        source.publish_git_index(&destination, &policy, had_index, before_publish)
     }
 
     #[cfg(unix)]

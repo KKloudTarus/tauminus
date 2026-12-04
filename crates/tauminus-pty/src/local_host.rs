@@ -2452,6 +2452,138 @@ mod cancellation_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn round9_commit_auto_comment_excludes_trailing_hash_block() {
+        let config = "[commit]\n cleanup = strip\n[core]\n commentChar = auto\n";
+        for (tag, input, expected) in [
+            ("lf", "subject\n\n# trailing note\n", &b"subject\n\n"[..]),
+            (
+                "crlf",
+                "subject\r\n\r\n# trailing note\r\n",
+                &b"subject\n\n"[..],
+            ),
+            (
+                "middle",
+                "subject\n\n# middle\n\nbody\n\n# trailing\n",
+                &b"subject\n\n# middle\n\nbody\n\n# trailing\n\n"[..],
+            ),
+        ] {
+            assert_noninteractive_commit_matches_git(
+                &format!("round9-auto-{tag}"),
+                config,
+                input,
+                Some(expected),
+            )
+            .await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commit_auto_comment_matches_git_scissors_and_conflict_boundaries() {
+        let config = "[commit]\n cleanup = strip\n[core]\n commentChar = auto\n";
+        for (tag, input, expected) in [
+            (
+                "cut",
+                "subject\n# ------------------------ >8 ------------------------\n; keep\n",
+                "subject\n; keep\n\n",
+            ),
+            (
+                "all-after-cut",
+                "subject\n# ------------------------ >8 ------------------------\n# a\n; b\n@ c\n! d\n$ e\n% f\n^ g\n& h\n| i\n: j\n",
+                "subject\n; b\n@ c\n! d\n$ e\n% f\n^ g\n& h\n| i\n: j\n\n",
+            ),
+            (
+                "cut-first",
+                "# ------------------------ >8 ------------------------\n; discard\n# keep\n",
+                "# ------------------------ >8 ------------------------\n# keep\n\n",
+            ),
+            (
+                "cut-crlf",
+                "subject\r\n# ------------------------ >8 ------------------------ \t\r\n; keep\r\n",
+                "subject\n; keep\n\n",
+            ),
+            (
+                "cut-no-lf",
+                "subject\n# ------------------------ >8 ------------------------",
+                "subject\n\n",
+            ),
+            (
+                "cut-extra-text",
+                "subject\n# ------------------------ >8 ------------------------ extra\n; keep\n",
+                "subject\n# ------------------------ >8 ------------------------ extra\n; keep\n\n",
+            ),
+            (
+                "legacy-tail",
+                "subject\n# note\nConflicts:\n\tname\n# discard\n",
+                "subject\nConflicts:\n\tname\n\n",
+            ),
+            (
+                "legacy-middle",
+                "subject\n# keep\nConflicts:\n\tname\nbody\n# keep too\n",
+                "subject\n# keep\nConflicts:\n\tname\nbody\n# keep too\n\n",
+            ),
+            (
+                "commented-conflicts",
+                "subject\n# Conflicts:\n\tname\n# keep\n",
+                "subject\n# Conflicts:\n\tname\n# keep\n\n",
+            ),
+            (
+                "all-comments",
+                "# first\n# second\n",
+                "# first\n# second\n\n",
+            ),
+            (
+                "line-start-cr",
+                "subject\r# keep\n; keep\n",
+                "subject\r# keep\n; keep\n\n",
+            ),
+        ] {
+            assert_noninteractive_commit_matches_git(tag, config, input, Some(expected.as_bytes()))
+                .await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commit_auto_comment_uses_verbatim_bytes_for_the_scissors_marker() {
+        let config = "[commit]\n cleanup = verbatim\n[core]\n commentChar = auto\n";
+        let candidates = "# a\n; b\n@ c\n! d\n$ e\n% f\n^ g\n& h\n| i\n: j\n";
+        let cut_line = "subject\n# ------------------------ >8 ------------------------";
+        let exact = format!("{cut_line}\n{candidates}");
+        assert_noninteractive_commit_matches_git(
+            "verbatim-exact-cut",
+            config,
+            &exact,
+            Some(format!("{exact}\n").as_bytes()),
+        )
+        .await;
+        for (tag, ending) in [("verbatim-space-cut", " \n"), ("verbatim-crlf-cut", "\r\n")] {
+            assert_noninteractive_commit_matches_git(
+                tag,
+                config,
+                &format!("{cut_line}{ending}{candidates}"),
+                None,
+            )
+            .await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round9_commit_auto_comment_exhaustion_applies_to_all_modes() {
+        for mode in ["scissors", "whitespace", "default", "verbatim"] {
+            assert_noninteractive_commit_matches_git(
+                &format!("round9-auto-exhausted-{mode}"),
+                &format!("[commit]\n cleanup = {mode}\n[core]\n commentChar = auto\n"),
+                "# line\n; line\n@ line\n! line\n$ line\n% line\n^ line\n& line\n| line\n: line\n",
+                None,
+            )
+            .await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn round7_commit_rejects_an_invalid_cleanup_mode() {
         use tauminus_app::{GitChanges, GitError};
         use tauminus_domain::ProjectId;
@@ -2778,12 +2910,77 @@ mod cancellation_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round9_head_comparison_matches_git_file_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tauminus_app::GitChanges;
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffScope, DiffStats},
+        };
+
+        for changed in [false, true] {
+            let repo = GitTestRepo::new(&format!("round9-global-filemode-{changed}")).await;
+            let file = repo.0.join("file");
+            std::fs::write(&file, b"same bytes\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            repo.git(&["add", "file"]).await;
+            repo.git(&["commit", "-qm", "base"]).await;
+            let home = repo.0.join("test-home");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(home.join(".gitconfig"), "[core]\n fileMode = false\n").unwrap();
+            repo.git(&["config", "--local", "--unset", "core.fileMode"])
+                .await;
+            if changed {
+                repo.git(&["config", "--local", "core.fileMode", "true"])
+                    .await;
+            }
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let native = Command::new("git")
+                .arg("-C")
+                .arg(&repo.0)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join("xdg"))
+                .args(["diff", "--", "file"])
+                .output()
+                .await
+                .unwrap();
+            assert!(native.status.success(), "{native:?}");
+            assert_eq!(!native.stdout.is_empty(), changed);
+            repo.git(&["rm", "--cached", "file"]).await;
+            let mut adapter = ObserveGit::new("", || {});
+            adapter.home = Some(home);
+            let git = GitChanges::new(Arc::new(adapter));
+            let diff = git
+                .diff(&ProjectId::home(), &repo.scope(), "file", DiffScope::Head)
+                .await
+                .unwrap();
+            if !changed {
+                assert!(matches!(diff.content, DiffContent::Empty), "{diff:?}");
+                continue;
+            }
+            assert!(
+                matches!(
+                    diff.content,
+                    DiffContent::Patch {
+                        stats: DiffStats {
+                            additions: 0,
+                            deletions: 0,
+                            binary: false
+                        },
+                        ..
+                    }
+                ),
+                "{diff:?}"
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn round7_windows_git_directories_refuse_parent_acl_inheritance() {
         use crate::local_fs::{git_test_dacl, set_test_dacl};
-        use tauminus_app::GitChanges;
-        use tauminus_domain::ProjectId;
 
         let repo = GitTestRepo::new("round7-win-acl").await;
         let git_dir = repo.0.join(".git");
@@ -2846,24 +3043,12 @@ mod cancellation_tests {
         );
         drop(transaction);
         assert!(!temp_index.exists());
+    }
 
-        std::fs::write(repo.0.join("file"), b"staged\n").unwrap();
-        repo.git(&["add", "file"]).await;
-        let index = git_dir.join("index");
-        set_test_dacl(&index, "D:P(A;;GA;;;WD)(A;;GR;;;AU)");
-        let original_acl = git_test_dacl(&index);
-        assert!(original_acl.contains(";;;AU)"), "{original_acl}");
-        GitChanges::new(Arc::new(LocalHost::new()))
-            .unstage(&ProjectId::home(), &repo.scope(), &["file".into()])
-            .await
-            .unwrap();
-        assert_eq!(repo.git(&["diff", "--cached"]).await, b"");
-        assert_ne!(repo.git(&["diff"]).await, b"");
-        assert_eq!(git_test_dacl(&index), original_acl);
-
-        // Simulate publication when Git created its first index inside tm-index.
-        std::fs::remove_file(&index).unwrap();
-        let transaction = IndexTransaction::begin(
+    #[cfg(windows)]
+    fn windows_index_transaction(git_dir: &Path) -> IndexTransaction {
+        let path = git_dir.to_str().unwrap();
+        IndexTransaction::begin(
             &GitIndexTransaction {
                 git_dir: path.into(),
                 common_dir: path.into(),
@@ -2872,14 +3057,195 @@ mod cancellation_tests {
             &[],
             &[],
         )
-        .unwrap();
-        let temp_index = transaction.temporary_index();
-        std::fs::write(&temp_index, b"new index").unwrap();
-        assert_private(temp_index.parent().unwrap());
-        assert!(!git_test_dacl(&temp_index).contains(";;;WD)"));
-        transaction.publish(&[], &[]).unwrap();
-        assert!(git_test_dacl(&index).contains(";;;WD)"));
-        assert_private(temp_index.parent().unwrap());
+        .unwrap()
+    }
+
+    #[cfg(windows)]
+    const CRASH_GIT_DIR: &str = "TAUMINUS_TEST_CRASH_GIT_DIR";
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_index_prepublication_crash_child() {
+        let Some(path) = std::env::var_os(CRASH_GIT_DIR) else {
+            return;
+        };
+        let transaction = windows_index_transaction(Path::new(&path));
+        let temporary = transaction.temporary_index();
+        std::fs::copy(Path::new(&path).join("empty-index-fixture"), &temporary).unwrap();
+        transaction
+            .worktree_locks
+            .protect_git_index(&temporary)
+            .unwrap();
+        transaction
+            .worktree_locks
+            .publish_git_index_with(&temporary, transaction.had_index, || {
+                // Terminate without running Drop for the stage, locks or private directory.
+                std::process::exit(73);
+            })
+            .unwrap();
+        panic!("publication passed the crash point");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_index_failure_and_crash_preserve_the_live_index() {
+        for had_index in [false, true] {
+            assert_windows_index_recovery(had_index).await;
+        }
+    }
+
+    #[cfg(windows)]
+    async fn assert_windows_index_recovery(had_index: bool) {
+        use crate::local_fs::{git_test_dacl, git_test_link_count, set_test_dacl};
+        use tauminus_app::GitChanges;
+        use tauminus_domain::ProjectId;
+
+        let repo = GitTestRepo::new(if had_index {
+            "win-existing-index"
+        } else {
+            "win-first-index"
+        })
+        .await;
+        let git_dir = repo.0.join(".git");
+        let index = git_dir.join("index");
+        set_test_dacl(&git_dir, "D:P(A;OICI;GA;;;WD)");
+        std::fs::write(repo.0.join("file"), b"staged\n").unwrap();
+        repo.git(&["add", "file"]).await;
+        let original = std::fs::read(&index).unwrap();
+        repo.git(&["update-index", "--force-remove", "--", "file"])
+            .await;
+        let empty = std::fs::read(&index).unwrap();
+        std::fs::write(git_dir.join("empty-index-fixture"), &empty).unwrap();
+        let original_acl = if had_index {
+            std::fs::write(&index, &original).unwrap();
+            set_test_dacl(&index, "D:P(A;;GA;;;WD)(A;;GR;;;AU)");
+            let dacl = git_test_dacl(&index);
+            assert!(dacl.contains(";;;AU)"), "{dacl}");
+            Some(dacl)
+        } else {
+            std::fs::remove_file(&index).unwrap();
+            None
+        };
+        let assert_original = || {
+            if let Some(acl) = &original_acl {
+                assert_eq!(std::fs::read(&index).unwrap(), original);
+                assert_eq!(git_test_dacl(&index), *acl);
+                assert_eq!(git_test_link_count(&index), 1);
+            } else {
+                assert_eq!(
+                    std::fs::symlink_metadata(&index).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            }
+        };
+        let expected_acl = {
+            let transaction = windows_index_transaction(&git_dir);
+            let expected_acl = original_acl.clone().unwrap_or_else(|| {
+                let acl = git_test_dacl(&git_dir.join("index.lock"));
+                assert!(acl.contains(";;;WD)"), "{acl}");
+                acl
+            });
+            assert_windows_index_prepublication_failure(
+                &transaction,
+                &git_dir,
+                &empty,
+                &expected_acl,
+                assert_original,
+            );
+            expected_acl
+        };
+
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_host::cancellation_tests::windows_index_prepublication_crash_child",
+            ])
+            .env(CRASH_GIT_DIR, &git_dir)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(child.status.code(), Some(73), "{child:?}");
+        assert_original();
+        let orphan = windows_index_stages(&git_dir).pop().unwrap();
+        assert_eq!(std::fs::read(&orphan).unwrap(), empty);
+        assert_eq!(git_test_link_count(&orphan), 1);
+        assert_eq!(git_test_dacl(&orphan), expected_acl);
+        for lock in ["index.lock", "HEAD.lock"] {
+            std::fs::remove_file(git_dir.join(lock)).unwrap();
+        }
+
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        git.unstage(&ProjectId::home(), &repo.scope(), &["file".into()])
+            .await
+            .unwrap();
+        if !had_index {
+            assert_original();
+            let retry = windows_index_transaction(&git_dir);
+            std::fs::write(retry.temporary_index(), &empty).unwrap();
+            retry.publish(&[], &[]).unwrap();
+        }
+        assert_eq!(repo.git(&["ls-files", "--stage"]).await, b"");
+        assert_eq!(git_test_dacl(&index), expected_acl);
+        assert_eq!(git_test_link_count(&index), 1);
+        assert_eq!(windows_index_stages(&git_dir), [orphan]);
+    }
+
+    #[cfg(windows)]
+    fn assert_windows_index_prepublication_failure(
+        transaction: &IndexTransaction,
+        git_dir: &Path,
+        empty: &[u8],
+        expected_acl: &str,
+        assert_original: impl Fn(),
+    ) {
+        use crate::local_fs::git_test_dacl;
+
+        let temporary = transaction.temporary_index();
+        std::fs::write(&temporary, empty).unwrap();
+        transaction
+            .worktree_locks
+            .protect_git_index(&temporary)
+            .unwrap();
+        let error = transaction
+            .worktree_locks
+            .publish_git_index_with(&temporary, transaction.had_index, || {
+                assert_original();
+                let stages = windows_index_stages(git_dir);
+                assert_eq!(stages.len(), 1);
+                assert_eq!(git_test_dacl(&stages[0]), expected_acl);
+                assert_eq!(
+                    std::fs::File::open(&stages[0]).unwrap_err().raw_os_error(),
+                    Some(32)
+                );
+                let private = git_test_dacl(&temporary);
+                assert!(
+                    private.starts_with("D:P") && !private.contains(";;;WD)"),
+                    "{private}"
+                );
+                Err(std::io::Error::other("injected prepublication failure"))
+            })
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected prepublication failure")
+        );
+        assert_original();
+        assert_eq!(windows_index_stages(git_dir), [] as [PathBuf; 0]);
+    }
+
+    #[cfg(windows)]
+    fn windows_index_stages(git_dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(git_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("tm-stage.")
+            })
+            .collect()
     }
 
     #[cfg(windows)]

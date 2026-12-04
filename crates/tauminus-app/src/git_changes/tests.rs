@@ -260,10 +260,12 @@ async fn every_read_after_discovery_is_pinned_and_disables_configured_filters() 
             .eq(expected.split(' '))
     );
     for request in calls.iter() {
-        let host_policy = request
-            .argv
-            .last()
-            .is_some_and(|word| word == "core.excludesFile" || word == "GIT_CONFIG_GLOBAL");
+        let host_policy = request.argv.last().is_some_and(|word| {
+            matches!(
+                word.as_str(),
+                "core.excludesFile" | "GIT_CONFIG_GLOBAL" | "core.fileMode"
+            )
+        });
         for pair in [
             ("GIT_OPTIONAL_LOCKS", "0"),
             ("GIT_NO_LAZY_FETCH", "1"),
@@ -466,6 +468,7 @@ async fn failed_diff_preserves_passive_command_bounds_and_policy() {
     for arg in [
         "--no-optional-locks",
         "--no-pager",
+        "core.fileMode=true",
         "credential.helper=",
         "diff.external=",
         "core.fsmonitor=false",

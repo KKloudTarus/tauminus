@@ -2073,6 +2073,9 @@ impl<'a> GitHost<'a> {
                 ));
             }
         };
+        let comment_override = self
+            .commit_comment_override(message, !strip.is_empty())
+            .await?;
         let input = message.as_bytes().to_vec();
         let cleaned = if strip.is_empty() {
             input
@@ -2082,7 +2085,7 @@ impl<'a> GitHost<'a> {
                 .request(strip, MAX_COMMIT_MESSAGE_BYTES + 1, true, true)
                 .with_stdin(input);
             if *mode == "strip"
-                && let Some(config) = self.commit_comment_override(message).await?
+                && let Some(config) = comment_override
             {
                 request.argv.splice(1..1, ["-c".into(), config]);
             }
@@ -2100,7 +2103,11 @@ impl<'a> GitHost<'a> {
         Ok((cleaned, result))
     }
 
-    async fn commit_comment_override(&self, message: &str) -> Result<Option<String>, GitError> {
+    async fn commit_comment_override(
+        &self,
+        message: &str,
+        normalize: bool,
+    ) -> Result<Option<String>, GitError> {
         let unavailable =
             || GitError::Unavailable("Git commit comment policy could not be read".into());
         let policy = self
@@ -2143,19 +2150,39 @@ impl<'a> GitHost<'a> {
         if !setting.eq_ignore_ascii_case(b"auto") {
             return Ok(None);
         }
-        let marker = "#;@!$%^&|:"
-            .chars()
+        // Git runs stripspace before selecting a character except in verbatim mode.
+        let normalized;
+        let bytes = if normalize {
+            let request = self
+                .runner
+                .request(&["stripspace"], MAX_COMMIT_MESSAGE_BYTES + 1, true, false)
+                .with_stdin(message.as_bytes().to_vec());
+            let out = self.runner.read_request(request).await?;
+            if out.truncated {
+                return Err(GitError::InvalidCommitMessage);
+            }
+            normalized = check(out, false)?.stdout;
+            normalized.as_slice()
+        } else {
+            message.as_bytes()
+        };
+        // Git always tests the first byte, even when a first-line scissors
+        // marker sets the cutoff to zero.
+        let candidates = &bytes[..commit_comment_cutoff(bytes).max(1).min(bytes.len())];
+        let marker = b"#;@!$%^&|:"
+            .iter()
+            .copied()
             .find(|&candidate| {
-                !message
-                    .split(['\n', '\r'])
-                    .any(|line| line.starts_with(candidate))
+                !candidates
+                    .split(|&byte| matches!(byte, b'\n' | b'\r'))
+                    .any(|line| line.first() == Some(&candidate))
             })
             .ok_or_else(|| {
                 GitError::Unavailable(
                     "Git could not select an unused commit comment character".into(),
                 )
             })?;
-        Ok(Some(format!("core.commentChar={marker}")))
+        Ok(Some(format!("core.commentChar={}", char::from(marker))))
     }
 
     async fn commit_signing(&self) -> Result<bool, GitError> {
@@ -2775,6 +2802,34 @@ fn verify_file(
     }
 }
 
+/// Git 2.56.1's `wt_status_locate_end` and `ignored_log_message_bytes` use
+/// LF-delimited lines and treat a trailing run starting at byte zero as absent.
+fn commit_comment_cutoff(message: &[u8]) -> usize {
+    const SCISSORS: &[u8] = b"# ------------------------ >8 ------------------------\n";
+    let mut trailing = 0;
+    let mut offset = 0;
+    let mut old_conflicts = false;
+    for line in message.split_inclusive(|&byte| byte == b'\n') {
+        if line == SCISSORS {
+            break;
+        }
+        let conflicts_header = line == b"Conflicts:\n";
+        if conflicts_header {
+            old_conflicts = true;
+        }
+        if line == b"\n" || line.starts_with(b"#") || conflicts_header {
+            if trailing == 0 {
+                trailing = offset;
+            }
+        } else if !(old_conflicts && line.starts_with(b"\t")) && trailing != 0 {
+            trailing = 0;
+            old_conflicts = false;
+        }
+        offset += line.len();
+    }
+    if trailing == 0 { offset } else { trailing }
+}
+
 fn commit_result(message: &str) -> CommitResult {
     CommitResult {
         summary: message
@@ -3163,12 +3218,8 @@ impl GitRunner<'_> {
         validate_config_origins(&origins, config, worktree_config)?;
         snapshot.excludes_file = self.excludes_file().await?;
         self.pins.extend(snapshot.excludes_file.iter().cloned());
-        self.repo
-            .as_mut()
-            .expect("repository discovered")
-            .read_snapshot = Some(snapshot);
         let mode = self
-            .read(
+            .read_policy(
                 &["config", "--type=bool", "--get", "core.fileMode"],
                 SMALL_OUTPUT,
             )
@@ -3184,6 +3235,7 @@ impl GitRunner<'_> {
                 ));
             }
         };
+        repo.read_snapshot = Some(snapshot);
         Ok(())
     }
 
@@ -3456,11 +3508,17 @@ impl GitRunner<'_> {
             .limited(max_output, Duration::from_millis(GIT_TIMEOUT_MS))
             .with_stderr(MAX_STDERR_BYTES);
         request.live_only = self.passive;
-        if readonly && !allow_hooks && !subcommand.contains(&"--git-path") {
-            request.git_snapshot = self
-                .repo
-                .as_ref()
-                .and_then(|repo| repo.read_snapshot.clone());
+        if readonly
+            && !allow_hooks
+            && !subcommand.contains(&"--git-path")
+            && let Some(repo) = &self.repo
+            && let Some(snapshot) = &repo.read_snapshot
+        {
+            request.git_snapshot = Some(snapshot.clone());
+            request.argv.splice(
+                1..1,
+                ["-c".into(), format!("core.fileMode={}", repo.file_mode)],
+            );
         }
         request.pins = self
             .pins

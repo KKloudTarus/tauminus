@@ -9,16 +9,19 @@ use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, RawHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tauminus_app::ports::{EntryKind, FsError, FsStat, PublishTarget, RemoteEntry};
 
 use super::{RenameMode, map_io, meta_to_stat, read_listing, relative_path};
 
+const FILE_ATTRIBUTE_READONLY: u32 = 1;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const FILE_TRAVERSE: u32 = 0x20;
+const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_READ_WRITE: u32 = 3;
 const FILE_SHARE_ALL: u32 = 7;
 const FILE_LIST_DIRECTORY: u32 = 1;
@@ -59,6 +62,7 @@ const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
 const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 const SE_DACL_PROTECTED: u16 = 0x1000;
 const SDDL_REVISION_1: u32 = 1;
+static GIT_INDEX_STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C)]
 struct UnicodeString {
@@ -246,6 +250,20 @@ pub(super) struct Located<'a> {
     _parents: Vec<File>,
 }
 
+struct GitIndexStage {
+    path: PathBuf,
+    file: File,
+    published: bool,
+}
+
+impl Drop for GitIndexStage {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = discard_stage(&self.file, &self.path);
+        }
+    }
+}
+
 impl Root {
     pub(super) fn open(original: PathBuf) -> Result<Self, FsError> {
         let canonical = fs::canonicalize(&original).map_err(|error| map_io(error, &original))?;
@@ -365,38 +383,87 @@ impl Located<'_> {
         destination: &Self,
         policy: &Self,
         had_index: bool,
+        before_publish: impl FnOnce() -> io::Result<()>,
     ) -> Result<(), FsError> {
-        let source = self.open(
-            DELETE | WRITE_DAC,
+        let mut source = self.open(
+            GENERIC_READ,
             FILE_OPEN,
             FILE_NON_DIRECTORY_FILE,
-            FILE_SHARE_READ_WRITE,
+            FILE_SHARE_READ,
         )?;
         self.verify_git_index_file(&source)?;
+
         let original = policy.open_publish_target()?;
         policy.verify_git_index_file(&original)?;
+        let original_info =
+            handle_information(&original).map_err(|error| map_io(error, &policy.path))?;
+        if had_index && original_info.attributes & FILE_ATTRIBUTE_READONLY != 0 {
+            return Err(cannot_replace(
+                &destination.path,
+                "the Git index is read-only",
+            ));
+        }
         let dacl = Dacl::read(&original).map_err(|error| map_io(error, &policy.path))?;
         if dacl.acl.is_null() {
             return Err(cannot_replace(
-                &destination.path,
+                &policy.path,
                 "the Git index policy has no DACL",
             ));
         }
-        drop(original);
+
+        // Matching the destination parent preserves inherited ACEs. The held
+        // handle denies other data opens through the DACL change and rename.
+        let mut stage = destination.create_git_index_stage()?;
+        io::copy(&mut source, &mut stage.file)
+            .and_then(|_| stage.file.sync_all())
+            .map_err(|error| map_io(error, &stage.path))?;
+        let current = policy.open_publish_target()?;
+        policy.verify_git_index_file(&current)?;
+        let current_info =
+            handle_information(&current).map_err(|error| map_io(error, &policy.path))?;
+        let current_dacl = Dacl::read(&current).map_err(|error| map_io(error, &policy.path))?;
+        if current_info.identity() != original_info.identity()
+            || current_dacl.protected != dacl.protected
+            || current_dacl.bytes() != dacl.bytes()
+        {
+            return Err(cannot_replace(&policy.path, "the Git index policy changed"));
+        }
+
+        destination.apply_stage_dacl(&stage.file, &dacl)?;
+        before_publish().map_err(|error| cannot_replace(&destination.path, error.to_string()))?;
         let flags = if had_index {
-            FILE_RENAME_REPLACE_IF_EXISTS
+            FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS
         } else {
             0
         };
-        destination.rename_handle(&source, FILE_RENAME_INFORMATION, flags)?;
-        // The handle still identifies the renamed file and has WRITE_DAC.
-        // Keep the staging ACL private until the file has left the staging directory.
-        dacl.apply(&source).map_err(|error| {
-            cannot_replace(
-                &destination.path,
-                format!("cannot restore the published Git index DACL: {error}"),
-            )
-        })
+        destination.rename_handle(&stage.file, FILE_RENAME_INFORMATION_EX, flags)?;
+        stage.published = true;
+        Ok(())
+    }
+
+    fn create_git_index_stage(&self) -> Result<GitIndexStage, FsError> {
+        for _ in 0..128 {
+            let sequence = GIT_INDEX_STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = self
+                .path
+                .with_file_name(format!("tm-stage.{}.{sequence}", std::process::id()));
+            let stage = self.root.locate(&path)?;
+            match stage.create_with_sharing(true, 0) {
+                Ok(file) => {
+                    return Ok(GitIndexStage {
+                        path,
+                        file,
+                        published: false,
+                    });
+                }
+                Err(FsError::AlreadyExists(_)) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(cannot_replace(
+            &self.path,
+            "Git index stage names are occupied",
+        ))
     }
 
     fn verify_git_index_file(&self, file: &File) -> Result<(), FsError> {
@@ -451,6 +518,10 @@ impl Located<'_> {
     }
 
     pub(super) fn create(&self, staged: bool) -> Result<File, FsError> {
+        self.create_with_sharing(staged, FILE_SHARE_ALL)
+    }
+
+    fn create_with_sharing(&self, staged: bool, share: u32) -> Result<File, FsError> {
         let sd = if staged {
             Some(restrictive_security_descriptor(&self.path)?)
         } else {
@@ -467,7 +538,7 @@ impl Located<'_> {
             },
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE,
-            FILE_SHARE_ALL,
+            share,
             sd.as_ref().map_or(ptr::null_mut(), |guard| guard.0),
             &self.path,
         )
@@ -1489,6 +1560,12 @@ pub(crate) mod tests {
     });
 
     use super::*;
+
+    pub(crate) fn git_test_link_count(path: &Path) -> u32 {
+        handle_information(&File::open(path).unwrap())
+            .unwrap()
+            .number_of_links
+    }
 
     #[test]
     fn normal_path_strips_verbatim_prefixes() {
