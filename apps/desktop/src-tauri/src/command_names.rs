@@ -19,6 +19,7 @@ const COMMANDS: &[&str] = &[
     "runtime_install_status",
     "runtime_install_cancel",
     "runtime_install_dismiss",
+    "runtime_install_recheck",
     "session_write",
     "session_fill_offer",
     "session_fill_password",

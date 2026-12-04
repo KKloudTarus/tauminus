@@ -52,6 +52,7 @@ async function waiting(first: Partial<InstallStatusView>, then: Partial<InstallS
     plan: (host, runtime) => installs.plan(host, runtime),
     run: (host, id, name, on) => installs.run(host, id, name, on),
     cancel: (host) => installs.cancel(host),
+    recheck: (host) => installs.recheck(host),
     dismiss: (host) => installs.dismiss(host),
     status: () => Promise.resolve({ ...base, ...(reads++ === 0 ? first : then) }),
   };
@@ -76,6 +77,7 @@ function flooding(send: (emit: (event: InstallEvent) => void) => void) {
     plan: (host, runtime) => installs.plan(host, runtime),
     status: (host) => installs.status(host),
     cancel: (host) => installs.cancel(host),
+    recheck: (host) => installs.recheck(host),
     dismiss: (host) => installs.dismiss(host),
     run: async (host, id, name, on) => {
       send(on);
@@ -289,6 +291,57 @@ describe("InstallDialog", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("offers Check again on a held host: it says what the look found and releases a host whose installer is gone", async () => {
+    const installs = new FakeInstalls();
+    const unseen =
+      "A step may still be running: its process could not be seen on the host. The host stays locked.";
+    installs.hold("h1", "Tauminus could not confirm that the installer stopped.");
+    installs.script = { held: { gone: false, note: unseen } };
+    open(installs);
+    await expect
+      .element(page.getByText(/could not confirm that the installer stopped/))
+      .toBeVisible();
+    // Hide and Check again are the two ways on; nothing offers a retry or a second install.
+    expect(page.getByRole("button", { name: "Retry" }).elements()).toHaveLength(0);
+    await userEvent.click(page.getByRole("button", { name: "Check again" }));
+    await expect.element(page.getByText(/its process could not be seen/)).toBeVisible();
+    expect(callsOf(installs, "recheck")).toHaveLength(1);
+    // The installer is gone now: the same button releases the host and the dialog shows the result.
+    installs.script = { held: { gone: true, note: "" } };
+    await userEvent.click(page.getByRole("button", { name: "Check again" }));
+    await expect.element(page.getByText(/The install was interrupted/)).toBeVisible();
+    expect(callsOf(installs, "recheck")).toHaveLength(2);
+    await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
+    expect(page.getByRole("button", { name: "Check again" }).elements()).toHaveLength(0);
+  });
+
+  it("says why a look could not be made and keeps the host held", async () => {
+    const installs = new FakeInstalls();
+    installs.hold("h1", "Tauminus could not confirm that the installer stopped.");
+    // The backend says no install is held (it was released a moment ago): the refusal shows.
+    const client: InstallClient = {
+      plan: (host, runtime) => installs.plan(host, runtime),
+      run: (host, id, name, on) => installs.run(host, id, name, on),
+      cancel: (host) => installs.cancel(host),
+      status: (host) => installs.status(host),
+      recheck: () => Promise.reject(new Error("The host could not be read.")),
+      dismiss: (host) => installs.dismiss(host),
+    };
+    void render(
+      <InstallDialog
+        client={client}
+        host="h1"
+        label="dev-box"
+        runtime="tmux"
+        onClose={() => undefined}
+        onEnded={() => undefined}
+      />,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Check again" }));
+    await expect.element(page.getByText("The host could not be read.")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Check again" })).toBeEnabled();
+  });
+
   it("keeps a held host held: the note shows, nothing offers a retry, and the end frees it", async () => {
     const installs = new FakeInstalls();
     const plan = await installs.plan("h1", "tmux");
@@ -299,6 +352,7 @@ describe("InstallDialog", () => {
       plan: (host, runtime) => installs.plan(host, runtime),
       run: (host, id, name, on) => installs.run(host, id, name, on),
       cancel: (host) => installs.cancel(host),
+      recheck: (host) => installs.recheck(host),
       dismiss: (host) => installs.dismiss(host),
       status: () =>
         Promise.resolve(
@@ -350,6 +404,7 @@ describe("InstallDialog", () => {
       plan: (host, runtime) => installs.plan(host, runtime),
       run: (host, id, name, on) => installs.run(host, id, name, on),
       cancel: (host) => installs.cancel(host),
+      recheck: (host) => installs.recheck(host),
       dismiss: (host) => installs.dismiss(host),
       status: () =>
         Promise.resolve({
@@ -514,6 +569,7 @@ describe("InstallDialog", () => {
       plan: (host, runtime) => installs.plan(host, runtime),
       run: (host, id, name, on) => installs.run(host, id, name, on),
       cancel: (host) => installs.cancel(host),
+      recheck: (host) => installs.recheck(host),
       dismiss: (host) => installs.dismiss(host),
       status: () => Promise.resolve(endedStatus),
     };

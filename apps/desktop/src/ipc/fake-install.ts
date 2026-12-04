@@ -45,6 +45,8 @@ export interface FakeInstallScript {
   end?: FakeEnd;
   /** The run waits for this before it ends. */
   hold?: Promise<void>;
+  /** What a look at a held slot finds: the installer is gone, or what the view says is why not. */
+  held?: { gone: boolean; note: string };
 }
 
 const refusedRun = (id: string, message: string): RunReply => ({
@@ -207,6 +209,38 @@ export class FakeInstalls implements InstallClient {
       this.#slots.delete(host);
     }
     return Promise.resolve();
+  }
+
+  /** Puts the host's slot in the held state, as a stop that could not be confirmed leaves it. */
+  hold(host: string | null, note: string): void {
+    this.#slots.set(host, { ...IDLE, phase: "held", note, sinceMs: 1_700_000_000_000 });
+  }
+
+  recheck(host: string | null): Promise<InstallStatusView> {
+    this.calls.push(`recheck ${host ?? "local"}`);
+    const slot = this.#slot(host);
+    if (slot.phase !== "held") {
+      return Promise.reject(new Error("No install is held on this host."));
+    }
+    const found = this.script.held ?? { gone: false, note: slot.note ?? "" };
+    if (found.gone) {
+      const ended: InstallStatusView = {
+        ...IDLE,
+        phase: "ended",
+        outcome: {
+          kind: "interrupted",
+          message: "The install was interrupted. The host's state is unknown until the next check.",
+          retry: true,
+          exit: null,
+          version: null,
+        },
+      };
+      this.#slots.set(host, ended);
+      return Promise.resolve(ended);
+    }
+    const still = { ...slot, note: found.note };
+    this.#slots.set(host, still);
+    return Promise.resolve(still);
   }
 
   dismiss(host: string | null): Promise<void> {

@@ -425,6 +425,22 @@ pub(crate) async fn runtime_install_cancel(
         .map_err(refused_error)
 }
 
+/// Looks again, now, at a held install: the check the watcher makes every few seconds. A host
+/// whose installer is gone is released by it. The reply is the slot as it stands afterwards.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn runtime_install_recheck(
+    state: State<'_, InstallState>,
+    host_id: Option<String>,
+) -> Result<InstallStatusView, CommandError> {
+    state
+        .ready()?
+        .recheck(&host(host_id)?)
+        .await
+        .map(status_view)
+        .map_err(refused_error)
+}
+
 /// Closes the result of an ended install.
 #[tauri::command]
 #[specta::specta]

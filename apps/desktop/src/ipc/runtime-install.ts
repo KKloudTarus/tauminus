@@ -45,6 +45,8 @@ export interface InstallClient {
   ): Promise<RunReply>;
   status(hostId: string | null): Promise<InstallStatusView>;
   cancel(hostId: string | null): Promise<void>;
+  /** Looks again at a held install now: a host whose installer is gone is released. */
+  recheck(hostId: string | null): Promise<InstallStatusView>;
   dismiss(hostId: string | null): Promise<void>;
 }
 
@@ -66,6 +68,7 @@ export function tauriInstalls(): InstallClient {
     },
     status: (hostId) => unwrap(commands.runtimeInstallStatus(hostId)),
     cancel: (hostId) => unwrap(commands.runtimeInstallCancel(hostId)).then(() => undefined),
+    recheck: (hostId) => unwrap(commands.runtimeInstallRecheck(hostId)),
     dismiss: (hostId) => unwrap(commands.runtimeInstallDismiss(hostId)).then(() => undefined),
   };
 }

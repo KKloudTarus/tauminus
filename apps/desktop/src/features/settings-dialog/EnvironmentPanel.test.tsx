@@ -190,6 +190,7 @@ async function pending(phase: string, unknownSinceMs: () => number | null): Prom
         unknownSinceMs: unknownSinceMs(),
       }),
     cancel: (host) => installs.cancel(host),
+    recheck: (host) => installs.recheck(host),
     dismiss: (host) => installs.dismiss(host),
   };
 }
@@ -305,6 +306,7 @@ describe("Terminal group install offer", () => {
           unknownSinceMs: Date.UTC(2026, 11, 4, 9, 30),
         }),
       cancel: (host) => installs.cancel(host),
+      recheck: (host) => installs.recheck(host),
       dismiss: (host) => installs.dismiss(host),
     };
     // The cached check still says no runtime was found.
@@ -348,6 +350,7 @@ describe("Terminal group install offer", () => {
           ],
         }),
       cancel: (host) => installs.cancel(host),
+      recheck: (host) => installs.recheck(host),
       dismiss: (host) => installs.dismiss(host),
     };
     await withRuntimes(runtimesView("notFound", []), elsewhere);
@@ -408,6 +411,7 @@ describe("Terminal group install offer", () => {
       plan: (host, runtime) => installs.plan(host, runtime),
       run: (host, id, name, on) => installs.run(host, id, name, on),
       cancel: (host) => installs.cancel(host),
+      recheck: (host) => installs.recheck(host),
       dismiss: (host) => installs.dismiss(host),
       status: (host) =>
         host === "h1"
@@ -449,6 +453,7 @@ describe("Terminal group install offer", () => {
       plan: (host, runtime) => installs.plan(host, runtime),
       run: (host, id, name, on) => installs.run(host, id, name, on),
       cancel: (host) => installs.cancel(host),
+      recheck: (host) => installs.recheck(host),
       dismiss: (host) => installs.dismiss(host),
       status: () =>
         reads++ === 0

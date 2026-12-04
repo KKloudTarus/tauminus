@@ -80,6 +80,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         runtime_install::runtime_install_status,
         runtime_install::runtime_install_cancel,
         runtime_install::runtime_install_dismiss,
+        runtime_install::runtime_install_recheck,
         commands::session_write,
         fill::session_fill_offer,
         fill::session_fill_password,

@@ -122,6 +122,9 @@ export function InstallDialog({
   const [tail] = useState(() => new LogTail());
   const [, rerender] = useState(0);
   const [logOpen, setLogOpen] = useState(false);
+  // A look at a held install that the person asked for: running, and what it could not do.
+  const [looking, setLooking] = useState(false);
+  const [lookFailed, setLookFailed] = useState<string | null>(null);
   // Where the log shown came from: this dialog's own stream (the last 1 MiB) or the backend's
   // tail of it (the last 64 KiB), which a reopened dialog has only.
   const [logFrom, setLogFrom] = useState<"live" | "status">("live");
@@ -303,6 +306,30 @@ export function InstallDialog({
     );
   };
 
+  const recheck = () => {
+    setLooking(true);
+    setLookFailed(null);
+    client.recheck(host).then(
+      (status) => {
+        if (!alive.current) return;
+        setLooking(false);
+        const next = polled(status);
+        if (next.kind === "replan") {
+          plan();
+        } else if (next.kind === "show") {
+          replaceLog(status);
+          setView(next.view);
+          if (next.ended) onEndedRef.current();
+        }
+      },
+      (e: unknown) => {
+        if (!alive.current) return;
+        setLooking(false);
+        setLookFailed(message(e));
+      },
+    );
+  };
+
   const leave = () => {
     // A result is read once: closing it frees the slot for the next install.
     if (view.step === "ended") void client.dismiss(host).catch(() => undefined);
@@ -332,6 +359,8 @@ export function InstallDialog({
           typed={typed}
           onRun={run}
           onCancel={() => void client.cancel(host)}
+          onRecheck={recheck}
+          looking={looking}
           onRetry={retry}
           onClose={leave}
         />
@@ -348,6 +377,7 @@ export function InstallDialog({
         {view.step === "holding" ? (
           <>
             {view.held ? <p role="alert">{view.note}</p> : <output>{view.note}</output>}
+            {lookFailed !== null ? <p role="alert">{lookFailed}</p> : null}
             {view.since !== null ? (
               <p>The install started at {new Date(view.since).toLocaleTimeString()}.</p>
             ) : null}
@@ -481,6 +511,8 @@ function Footer({
   typed,
   onRun,
   onCancel,
+  onRecheck,
+  looking,
   onRetry,
   onClose,
 }: {
@@ -488,6 +520,8 @@ function Footer({
   typed: string;
   onRun: (plan: InstallPlanView) => void;
   onCancel: () => void;
+  onRecheck: () => void;
+  looking: boolean;
   onRetry: () => void;
   onClose: () => void;
 }) {
@@ -509,7 +543,21 @@ function Footer({
     );
   }
   if (view.step === "holding") {
-    return <Button onClick={onClose}>Hide</Button>;
+    return (
+      <>
+        <Button onClick={onClose}>Hide</Button>
+        {view.held ? (
+          <Button
+            variant="primary"
+            disabled={looking}
+            reason="Looking at the host"
+            onClick={onRecheck}
+          >
+            Check again
+          </Button>
+        ) : null}
+      </>
+    );
   }
   if (view.step === "running") {
     return (

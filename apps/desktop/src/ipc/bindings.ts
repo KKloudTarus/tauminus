@@ -46,6 +46,11 @@ export const commands = {
 	runtimeInstallCancel: (hostId: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_install_cancel", { hostId })),
 	/**  Closes the result of an ended install. */
 	runtimeInstallDismiss: (hostId: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_install_dismiss", { hostId })),
+	/**
+	 *  Looks again, now, at a held install: the check the watcher makes every few seconds. A host
+	 *  whose installer is gone is released by it. The reply is the slot as it stands afterwards.
+	 */
+	runtimeInstallRecheck: (hostId: string | null) => typedError<InstallStatusView, CommandError>(__TAURI_INVOKE("runtime_install_recheck", { hostId })),
 	/**  Sends text input: keystrokes, paste, or terminal replies. */
 	sessionWrite: (id: SessionHandle, data: string) => typedError<null, CommandError>(__TAURI_INVOKE("session_write", { id, data })),
 	/**
