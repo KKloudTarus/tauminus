@@ -104,6 +104,7 @@
     "allow-serial-ports",
     "allow-serial-open",
     "allow-host-save",
+    "allow-host-test",
     "allow-host-duplicate",
     "allow-host-move",
     "allow-host-delete",

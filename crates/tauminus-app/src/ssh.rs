@@ -11,7 +11,8 @@ use thiserror::Error;
 
 use crate::connections::{DialPermit, Login};
 use crate::ports::{
-    ConnectError, Credentials, OutputSink, Prompter, ScriptOutcome, SshConnector, TerminalStream,
+    ConnectError, Credentials, KeyReplacement, OutputSink, Prompter, ScriptOutcome, SshConnector,
+    TerminalStream,
 };
 use crate::session::{SessionError, SessionManager};
 
@@ -60,6 +61,28 @@ impl SshSessions {
 
     /// Runs a one-off script on `target`, such as adding a key to
     /// `authorized_keys`. No session is kept.
+    /// Signs in to `login` once and closes the connection: the test of a
+    /// host before it is saved. `replace` is the changed host key the user
+    /// chose to replace, as [`SshConnector::probe`] takes it.
+    ///
+    /// # Errors
+    /// Why the sign-in failed.
+    pub async fn probe(
+        &self,
+        login: &Login,
+        prompter: Arc<dyn Prompter>,
+        replace: Option<&KeyReplacement>,
+    ) -> Result<(), ConnectError> {
+        self.connector
+            .probe(
+                &login.target,
+                prompter,
+                Arc::clone(&login.credentials),
+                replace,
+            )
+            .await
+    }
+
     pub async fn run_script(
         &self,
         target: &SshTarget,

@@ -576,6 +576,50 @@ fn ssh_open_refuses_a_proxy_command_before_connecting() {
 }
 
 #[test]
+fn host_test_refuses_what_it_cannot_try_before_connecting_and_saves_nothing() {
+    let (app, _dir) = app("host-test");
+    let host = |extra: Value| {
+        let mut host = json!({"label": "db", "address": "db.internal"});
+        host.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        host
+    };
+    let cases = [
+        (
+            host(json!({"settings": {"route": {"kind": "proxyCommand", "command": "id"}}})),
+            json!(null),
+        ),
+        (host(json!({"protocol": "telnet"})), json!(null)),
+        (host(json!({})), json!({"timeout": 4})),
+        (host(json!({})), json!({"timeout": 121})),
+        (host(json!({})), json!({"keepalive": 301})),
+    ];
+    for (host, limits) in cases {
+        // The channel is not reached: each is refused before a dial.
+        let refused = call(
+            &app,
+            "host_test",
+            json!({
+                "host": host,
+                "limits": limits,
+                "replace": null,
+                "onPrompt": "__CHANNEL__:1"
+            }),
+        );
+        let error = refused.unwrap_err();
+        assert_eq!(
+            error["code"], "invalid_argument",
+            "{host} {limits}: {error}"
+        );
+    }
+    assert_eq!(
+        call(&app, "hosts_list", json!({})),
+        Ok(json!({"groups": [], "hosts": [], "order": []}))
+    );
+}
+
+#[test]
 fn an_unreadable_host_file_is_reported_and_left_alone() {
     let dir = std::env::temp_dir().join(format!("tauminus-ipc-broken-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
