@@ -382,7 +382,10 @@ fn selected_shell(options: &SessionOptions) -> String {
 
     // decodes argv; no apostrophe escapes are interpreted by fish or tcsh.
 
-    let script = r#"sh -c 'folder=$1; shift; n=$#; while [ "$n" -gt 0 ]; do word=$1; shift; set -- "$@" "$(printf %b "$word")"; n=$((n-1)); done; if [ -n "$folder" ]; then cd -- "$(printf %b "$folder")" || exit 1; fi; exec "$@"' sh"#;
+    // A selected shell, given by absolute path, that is no longer an executable file here (removed after the
+    // inventory saved it) falls back to the account's login shell, as a connection without a
+    // selection starts it, so the terminal still opens.
+    let script = r#"sh -c 'folder=$1; shift; n=$#; while [ "$n" -gt 0 ]; do word=$1; shift; set -- "$@" "$(printf %b "$word")"; n=$((n-1)); done; if [ -n "$folder" ]; then cd -- "$(printf %b "$folder")" || exit 1; fi; case "$1" in /*) [ -x "$1" ] || set -- "${SHELL:-/bin/sh}" -l;; esac; exec "$@"' sh"#;
 
     let folder = options.folder.as_ref().map_or("", HostPath::as_str);
 
@@ -463,5 +466,48 @@ mod selected_shell_tests {
 
             assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removed_selected_shell_falls_back_to_the_login_shell() {
+        let dir = std::env::temp_dir().join(format!("tauminus-126-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let login = dir.join("login-shell");
+        std::fs::write(&login, "#!/bin/sh\necho login-shell-started \"$@\"\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let missing = dir.join("removed").join("fish");
+        let present = dir.join("present-shell");
+        std::fs::write(&present, "#!/bin/sh\necho chosen-shell-started \"$@\"\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&present, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for (path, expected) in [
+            (&missing, "login-shell-started -l\n"),
+            (&present, "chosen-shell-started -l\n"),
+        ] {
+            let options = SessionOptions {
+                shell: Some((path.to_str().unwrap().into(), vec!["-l".into()])),
+                ..Default::default()
+            };
+            let output = tokio::process::Command::new("/bin/sh")
+                .args(["-c", &selected_shell(&options)])
+                .env("SHELL", &login)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
