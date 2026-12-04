@@ -19,6 +19,7 @@ mod host_links;
 mod host_opens;
 mod hosts;
 mod import;
+mod inspector;
 mod inventory;
 mod ipc;
 mod layout;
@@ -245,6 +246,15 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         settings::settings_reset_group,
         settings::settings_import_legacy,
         settings::settings_settled,
+        inspector::inspector_context,
+        inspector::inspector_read::<tauri::Wry>,
+        inspector::inspector_read_range::<tauri::Wry>,
+        inspector::inspector_git_status,
+        inspector::inspector_git_diff,
+        inspector::inspector_branches_get,
+        inspector::inspector_branches_set,
+        inspector::inspector_reveal,
+        inspector::inspector_link_target,
         fs::fs_list,
         fs::fs_stat,
         fs::fs_read,
@@ -473,6 +483,7 @@ fn manage_projects<R: tauri::Runtime>(
     let hosts = match &*app.state::<hosts::Hosts>() {
         hosts::Hosts::Ready(book) => Arc::clone(book),
         hosts::Hosts::Unavailable(reason) => {
+            app.manage(inspector::GitState(None));
             app.manage(projects::ProjectLogins(None));
             app.manage(preflight::PreflightState(None, None));
             app.manage(inventory::InventoryState {
@@ -521,6 +532,7 @@ fn manage_projects<R: tauri::Runtime>(
         Arc::clone(&logins) as Arc<dyn tauminus_app::LoginSource>,
         Arc::clone(&connections),
     ));
+    app.manage(Arc::clone(&host_fs));
     app.manage(Arc::new(tauminus_app::ProjectFiles::new(
         host_fs,
         Arc::new(fs::CharsetFileCodec),
@@ -535,6 +547,12 @@ fn manage_projects<R: tauri::Runtime>(
     let git = Arc::new(tauminus_app::GitChanges::new(
         Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostExec>
     ));
+    app.manage(inspector::GitState(Some(Arc::new(
+        tauminus_app::project_git::ProjectGit::new(
+            Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostExec>,
+            Arc::clone(app.state::<Arc<tauminus_app::ProjectFiles>>().inner()),
+        ),
+    ))));
     manage_host_discovery(app, &access, &saved, &store);
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
@@ -661,6 +679,10 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     #[cfg(not(windows))]
     let connector = connector.with_security_key(Arc::new(tauminus_fido::HidSecurityKey::default()));
     let connector: Arc<dyn tauminus_app::ports::SshConnector> = Arc::new(connector);
+    #[cfg(test)]
+    let connector = app
+        .try_state::<Arc<dyn tauminus_app::ports::SshConnector>>()
+        .map_or(connector, |injected| Arc::clone(&injected));
     let connections = Arc::new(tauminus_app::Connections::new(Arc::clone(&connector)));
     app.manage(Arc::new(tauminus_app::Files::new(Arc::clone(&connections))));
     app.manage(files::UploadState(config_dir.join("transfers")));
