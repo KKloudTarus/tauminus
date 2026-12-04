@@ -702,3 +702,100 @@ mod certificates {
         assert_eq!(asked, Vec::<Prompt>::new());
     }
 }
+
+#[tokio::test]
+async fn replacing_leaves_an_unrelated_line_that_is_not_utf8_as_it_was_and_ignored() {
+    let fixture = Fixture::new("replace-bytes", "");
+    std::fs::create_dir_all(fixture.own().parent().unwrap()).unwrap();
+    // A key for web whose comment is not UTF-8: the reader skips the line,
+    // so web's key is not trusted. Mending the bytes would trust it.
+    let mut broken = format!("web {ED1} ").into_bytes();
+    broken.extend_from_slice(b"\xc3\x28\n");
+    let contents = [
+        broken.as_slice(),
+        format!("{}\n", own_line("db", 22, ED1)).as_bytes(),
+    ]
+    .concat();
+    std::fs::write(fixture.own(), &contents).unwrap();
+    let before = fixture.store.load().await.unwrap();
+    assert!(!matches!(
+        before.verify("web", 22, &key(ED1)),
+        Verdict::Known(_)
+    ));
+
+    replacing(
+        &fixture.store,
+        "db",
+        22,
+        &key(ED2),
+        ("db", 22, &fingerprint(ED2)),
+    )
+    .await
+    .unwrap();
+
+    let written = std::fs::read(fixture.own()).unwrap();
+    assert!(written.starts_with(&broken), "{written:?}");
+    let after = fixture.store.load().await.unwrap();
+    assert!(
+        !matches!(after.verify("web", 22, &key(ED1)), Verdict::Known(_)),
+        "the skipped line is still skipped"
+    );
+    assert!(matches!(
+        after.verify("db", 22, &key(ED2)),
+        Verdict::Known(_)
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_known_hosts_never_follows_a_link_laid_at_its_name() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new("replace-link", "");
+    let path = fixture.own();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "old\n").unwrap();
+    let elsewhere = fixture.dir.join("elsewhere");
+    std::fs::write(&elsewhere, "not yours\n").unwrap();
+    let laid = path.with_file_name(".known_hosts.laid.tmp");
+    std::os::unix::fs::symlink(&elsewhere, &laid).unwrap();
+    // A file left at a name, open to everyone, is not reused either.
+    let left = path.with_file_name(".known_hosts.left.tmp");
+    std::fs::write(&left, "left\n").unwrap();
+    std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let fresh = path.with_file_name(".known_hosts.fresh.tmp");
+
+    replace_file(
+        &path,
+        b"new\n",
+        [laid.clone(), left.clone(), fresh.clone()].into_iter(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "not yours\n");
+    assert!(
+        std::fs::symlink_metadata(&laid)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read_to_string(&left).unwrap(), "left\n");
+    assert!(!fresh.exists(), "the new file became known_hosts");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[tokio::test]
+async fn staging_names_are_hidden_siblings_that_differ() {
+    let path = Path::new("/home/me/.local/share/tauminus/known_hosts");
+    let names: Vec<_> = staging_names(path).collect();
+    assert_eq!(names.len(), 16);
+    assert!(names.iter().all(|n| n.parent() == path.parent()));
+    assert!(names.iter().all(|n| {
+        let name = n.file_name().unwrap().to_string_lossy();
+        name.starts_with(".known_hosts.") && name.ends_with(".tmp")
+    }));
+    assert_ne!(names[0], names[1]);
+}

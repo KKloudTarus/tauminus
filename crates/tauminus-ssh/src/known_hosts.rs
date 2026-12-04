@@ -404,20 +404,24 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> Hmac<Sha1> {
 /// `contents` of a `known_hosts` file without the plain lines that record a
 /// key for `host` on `port` alone. Comments, markers, lines for other hosts
 /// and lines that do not parse stay as they were. O(n).
-pub fn without_host(contents: &str, host: &str, port: u16) -> String {
+pub fn without_host(contents: &[u8], host: &str, port: u16) -> Vec<u8> {
     let name = host_name(host, port);
-    let mut kept = String::with_capacity(contents.len());
-    for line in contents.split_inclusive('\n') {
-        let location = Location {
-            file: PathBuf::new(),
-            line: 0,
-        };
-        let drop = matches!(
-            parse_line(line, location),
-            Ok(Some(entry)) if entry.marker == Marker::None && entry.names_only(&name)
-        );
+    let mut kept = Vec::with_capacity(contents.len());
+    for line in contents.split_inclusive(|&b| b == b'\n') {
+        // A line that is not UTF-8 is one the reader skips: it stays, byte
+        // for byte, as do all lines but the host's own.
+        let drop = std::str::from_utf8(line).is_ok_and(|text| {
+            let location = Location {
+                file: PathBuf::new(),
+                line: 0,
+            };
+            matches!(
+                parse_line(text, location),
+                Ok(Some(entry)) if entry.marker == Marker::None && entry.names_only(&name)
+            )
+        });
         if !drop {
-            kept.push_str(line);
+            kept.extend_from_slice(line);
         }
     }
     kept

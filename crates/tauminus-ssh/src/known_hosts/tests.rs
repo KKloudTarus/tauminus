@@ -340,17 +340,34 @@ fn without_host_drops_only_lines_for_that_host_alone() {
          db,web {ED1}\nd* {ED1}\n@revoked db {ED2}\n@cert-authority db {CA1}\nweb {ED1}\nnot a line\n"
     );
     assert_eq!(
-        without_host(&contents, "db", 22),
+        without_host(contents.as_bytes(), "db", 22),
         format!(
             "# comment\n[db]:2222 {ED1}\ndb,web {ED1}\nd* {ED1}\n@revoked db {ED2}\n\
              @cert-authority db {CA1}\nweb {ED1}\nnot a line\n"
         )
+        .into_bytes()
     );
     assert_eq!(
-        without_host(&format!("[db]:2222 {ED1}"), "db", 2222),
-        "",
+        without_host(format!("[db]:2222 {ED1}").as_bytes(), "db", 2222),
+        b"",
         "the last line needs no newline"
     );
+}
+
+#[test]
+fn without_host_keeps_a_line_that_is_not_utf8_byte_for_byte() {
+    // A record for db itself, but with a comment that is not UTF-8: the
+    // reader skips it, so a rewrite must neither drop nor mend it.
+    let mut own = format!("db {ED1} ").into_bytes();
+    own.extend_from_slice(b"\xff\xfe\n");
+    let mut other = format!("web {ED2} ").into_bytes();
+    other.extend_from_slice(b"\xc3\x28 comment\n");
+    let mut contents = [own.as_slice(), other.as_slice()].concat();
+    contents.extend_from_slice(format!("db {ED2}\n").as_bytes());
+
+    let kept = without_host(&contents, "db", 22);
+
+    assert_eq!(kept, [own, other].concat());
 }
 
 #[test]

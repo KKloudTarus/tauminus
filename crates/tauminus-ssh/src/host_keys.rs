@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rand::TryRng;
 use russh::keys::ssh_key::certificate::CertType;
 use russh::keys::ssh_key::{Certificate, HashAlg, PublicKey};
 use tauminus_app::ports::{Answer, ChangedKey, ConnectError, KeyReplacement, Prompt, Prompter};
@@ -118,26 +119,17 @@ impl HostKeyStore {
     async fn replace(&self, host: &str, port: u16, key: &PublicKey) -> std::io::Result<()> {
         let _writing = self.writing.lock().await;
         let contents = match tokio::fs::read(&self.remember_in).await {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
         let mut kept = known_hosts::without_host(&contents, host, port);
-        if !kept.is_empty() && !kept.ends_with('\n') {
-            kept.push('\n');
+        if !kept.is_empty() && !kept.ends_with(b"\n") {
+            kept.push(b'\n');
         }
-        kept.push_str(&known_hosts::hashed_line(host, port, key)?);
-        kept.push('\n');
-        let fresh = self.remember_in.with_extension("new");
-        let mut options = tokio::fs::OpenOptions::new();
-        options.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&fresh).await?;
-        file.write_all(kept.as_bytes()).await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::fs::rename(&fresh, &self.remember_in).await
+        kept.extend_from_slice(known_hosts::hashed_line(host, port, key)?.as_bytes());
+        kept.push(b'\n');
+        replace_file(&self.remember_in, &kept, staging_names(&self.remember_in)).await
     }
 
     /// Decides whether to continue with `presented`, given `known` from
@@ -252,6 +244,61 @@ impl HostKeyStore {
 pub(crate) enum Presented<'a> {
     Key(&'a PublicKey),
     Certificate(&'a Certificate),
+}
+
+/// Fresh names beside `path` for a file that replaces it: hidden, and
+/// random, so no one can lay a link or a file there first.
+fn staging_names(path: &Path) -> impl Iterator<Item = PathBuf> + use<'_> {
+    let name = path.file_name().map_or_else(
+        || "known_hosts".into(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    std::iter::repeat_with(move || {
+        let mut random = [0u8; 8];
+        // A failed random source still gives a name; `create_new` refuses
+        // one that is taken.
+        let _ = rand::rngs::SysRng.try_fill_bytes(&mut random);
+        let tag = u64::from_be_bytes(random);
+        path.with_file_name(format!(".{name}.{tag:016x}.tmp"))
+    })
+    .take(16)
+}
+
+/// Writes `bytes` to a new private file (0600 on Unix) under the first of
+/// `names` that does not exist yet, then renames it over `path`.
+/// `create_new` never follows a link already at a name, nor reuses a file
+/// there with other permissions. The new file is removed if anything fails.
+async fn replace_file(
+    path: &Path,
+    bytes: &[u8],
+    names: impl Iterator<Item = PathBuf>,
+) -> std::io::Result<()> {
+    for fresh in names {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = match options.open(&fresh).await {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = async {
+            file.write_all(bytes).await?;
+            file.sync_all().await?;
+            drop(file);
+            tokio::fs::rename(&fresh, path).await
+        }
+        .await;
+        if written.is_err() {
+            let _ = tokio::fs::remove_file(&fresh).await;
+        }
+        return written;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free name for the new known_hosts file",
+    ))
 }
 
 fn unix_now() -> u64 {
