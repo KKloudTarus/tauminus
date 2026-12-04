@@ -18,6 +18,8 @@ import type {
   KeyReplacementSpec,
   LinkLimitsSpec,
   PromptHandler,
+  SshConfigImported,
+  SshConfigPreview,
 } from "@/ipc/index.ts";
 
 import { type MoveOutcome, orderHosts } from "./reorder.ts";
@@ -52,7 +54,8 @@ export const IMPORT_SOURCES: Record<ImportKind, string> = {
   secureCrt: "SecureCRT",
 };
 
-function importNotice(result: ImportResult, from: string): string {
+/** What an import did, in a sentence: what it added, and each skip and why. */
+export function importNotice(result: ImportResult, from: string): string {
   const skipped = result.skippedCount;
   const unlisted = skipped - result.skipped.length;
   const listed = result.skipped.map((s) => `${s.alias} (${s.reason})`).join(", ");
@@ -254,19 +257,30 @@ export class HostsStore {
     this.#setView(await this.#client.deleteGroup(id));
   }
 
-  async importConfig(): Promise<void> {
-    const result = await this.#client.importConfig();
-    this.#setView(result.view, { notice: importNotice(result, "~/.ssh/config") });
+  /** What importing each alias of `~/.ssh/config` would do; nothing is saved. */
+  sshConfigPreview(): Promise<SshConfigPreview> {
+    return this.#client.sshConfigPreview();
+  }
+
+  /**
+   * Imports the aliases at `chosen`, positions in the preview `token`
+   * showed. The list shows the hosts saved; Add host reports the rest.
+   */
+  async importSshConfig(token: number, chosen: readonly number[]): Promise<SshConfigImported> {
+    const done = await this.#client.importSshConfig(token, chosen);
+    this.#setView(done.result.view);
+    return done;
   }
 
   /**
    * Imports from another client's file, which the backend asks the user
-   * for; picking nothing changes nothing.
+   * for; picking nothing changes nothing and gives `null`.
    */
-  async importFrom(kind: ImportKind): Promise<void> {
+  async importFrom(kind: ImportKind): Promise<ImportResult | null> {
     const result = await this.#client.importFrom(kind);
-    if (!result) return;
+    if (!result) return null;
     this.#setView(result.view, { notice: importNotice(result, IMPORT_SOURCES[kind] ?? kind) });
+    return result;
   }
 
   /** What importing a cloud account would do, as its CLI lists it now. */

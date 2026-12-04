@@ -1,0 +1,334 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tauminus_app::ports::{BoxFuture, ConfigHost, HostStore, SshConfigSource, StoreError};
+use tauminus_app::{HostBook, IMPORT_GROUP};
+use tauminus_domain::{Host, HostName, Inventory, Label, MAX_HOSTS, UserName};
+use tokio::sync::Notify;
+
+use super::*;
+use crate::ipc::ErrorCode;
+
+#[derive(Default)]
+struct MemoryStore {
+    saved: Mutex<Inventory>,
+    next: AtomicUsize,
+}
+
+impl HostStore for MemoryStore {
+    fn load(
+        &self,
+    ) -> BoxFuture<'_, Result<(Inventory, tauminus_app::ports::StoreVersion), StoreError>> {
+        let inventory = self.saved.lock().unwrap().clone();
+        Box::pin(async move { Ok((inventory, tauminus_app::ports::StoreVersion(None))) })
+    }
+
+    fn save<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+        _read: tauminus_app::ports::StoreVersion,
+    ) -> BoxFuture<'a, Result<tauminus_app::ports::StoreVersion, StoreError>> {
+        *self.saved.lock().unwrap() = inventory.clone();
+        Box::pin(async { Ok(tauminus_app::ports::StoreVersion(None)) })
+    }
+
+    fn new_id(&self) -> String {
+        format!("id{}", self.next.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A config that names `entries`, and counts its readings. Reading it is
+/// all a source does: it has no way to connect.
+#[derive(Default)]
+struct Config {
+    entries: Vec<ConfigHost>,
+    reads: AtomicUsize,
+    /// Held until notified, when set: a reading that takes a while.
+    hold: Option<Arc<Notify>>,
+    fails: bool,
+}
+
+impl SshConfigSource for Config {
+    fn hosts(&self) -> BoxFuture<'_, Result<Vec<ConfigHost>, std::io::Error>> {
+        Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(hold) = &self.hold {
+                hold.notified().await;
+            }
+            if self.fails {
+                return Err(std::io::Error::other("ssh -G refused the config"));
+            }
+            Ok(self.entries.clone())
+        })
+    }
+}
+
+async fn book() -> HostBook {
+    HostBook::open(Arc::new(MemoryStore::default()))
+        .await
+        .unwrap()
+}
+
+async fn save(book: &HostBook, label: &str, address: &str, user: &str) {
+    let mut host = Host::new(
+        book.new_host_id().unwrap(),
+        Label::parse(label).unwrap(),
+        HostName::parse(address).unwrap(),
+    );
+    host.settings.user = Some(UserName::parse(user).unwrap());
+    book.edit(|i| i.put_host(host)).await.unwrap();
+}
+
+fn alias(alias: &str, user: &str, hostname: &str, port: Option<u16>) -> ConfigHost {
+    ConfigHost {
+        alias: alias.into(),
+        hostname: hostname.into(),
+        user: Some(user.into()),
+        port,
+        ..ConfigHost::default()
+    }
+}
+
+/// The config of the UI reference, and one alias OpenSSH refused.
+fn config() -> Config {
+    Config {
+        entries: vec![
+            ConfigHost {
+                identity_files: vec!["~/.ssh/id_ed25519".into()],
+                ..alias("dev-box", "vinh", "10.24.0.8", None)
+            },
+            ConfigHost {
+                identity_files: vec!["~/.ssh/nas_rsa".into(), "~/.ssh/id_ed25519".into()],
+                ..alias("nas", "admin", "192.168.1.20", Some(2222))
+            },
+            alias("db", "ops", "DB.internal", None),
+            ConfigHost {
+                problem: Some("Bad configuration option: compresion".into()),
+                ..alias("broken", "vinh", "broken.test", None)
+            },
+        ],
+        ..Config::default()
+    }
+}
+
+fn states(preview: &SshConfigPreview) -> Vec<(&str, &SshConfigState)> {
+    preview
+        .hosts
+        .iter()
+        .map(|h| (h.alias.as_str(), &h.state))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_preview_shows_each_alias_with_what_an_import_would_do_and_saves_nothing() {
+    let book = book().await;
+    // Saved before, under another name: it connects as `db` would.
+    save(&book, "database", "db.internal", "ops").await;
+    let source = config();
+    let import = ConfigImport::default();
+
+    let shown = preview(&import, &book, &source).await.unwrap();
+
+    assert_eq!(shown.total, 4);
+    let dev = &shown.hosts[0];
+    assert_eq!(
+        (
+            dev.alias.as_str(),
+            dev.user.as_deref(),
+            dev.address.as_str(),
+            dev.port
+        ),
+        ("dev-box", Some("vinh"), "10.24.0.8", 22)
+    );
+    assert_eq!(dev.identity_file.as_deref(), Some("~/.ssh/id_ed25519"));
+    assert_eq!(dev.more_identity_files, 0);
+    let nas = &shown.hosts[1];
+    assert_eq!(nas.port, 2222);
+    assert_eq!(nas.identity_file.as_deref(), Some("~/.ssh/nas_rsa"));
+    assert_eq!(nas.more_identity_files, 1);
+    assert_eq!(shown.hosts[2].identity_file, None);
+    assert_eq!(
+        states(&shown),
+        [
+            ("dev-box", &SshConfigState::New),
+            ("nas", &SshConfigState::New),
+            (
+                "db",
+                &SshConfigState::Added {
+                    label: "database".into()
+                }
+            ),
+            (
+                "broken",
+                &SshConfigState::Problem {
+                    reason: "Bad configuration option: compresion".into()
+                }
+            ),
+        ]
+    );
+    assert_eq!(book.snapshot().await.hosts().count(), 1);
+}
+
+#[tokio::test]
+async fn an_import_saves_the_chosen_aliases_from_the_reading_shown_and_reads_nothing_again() {
+    let book = book().await;
+    let source = config();
+    let import = ConfigImport::default();
+    let shown = preview(&import, &book, &source).await.unwrap();
+
+    // Twice the same position counts once.
+    let done = import_chosen(&import, &book, shown.token, vec![1, 0, 1])
+        .await
+        .unwrap();
+
+    assert_eq!(done.result.added, 2);
+    assert_eq!(done.result.skipped_count, 0);
+    let saved = book.snapshot().await;
+    let mut labels: Vec<_> = saved.hosts().map(|h| h.label.as_str()).collect();
+    labels.sort_unstable();
+    assert_eq!(labels, ["dev-box", "nas"]);
+    assert!(saved.groups().any(|g| g.name.as_str() == IMPORT_GROUP));
+    // The import took the aliases from the reading the user saw.
+    assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+    // The same reading, shown again, marks what is saved now.
+    assert_eq!(done.preview.token, shown.token);
+    assert_eq!(
+        states(&done.preview)[..2],
+        [
+            (
+                "dev-box",
+                &SshConfigState::Added {
+                    label: "dev-box".into()
+                }
+            ),
+            (
+                "nas",
+                &SshConfigState::Added {
+                    label: "nas".into()
+                }
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_alias_saved_since_the_preview_is_skipped_with_its_reason() {
+    let book = book().await;
+    let source = config();
+    let import = ConfigImport::default();
+    let shown = preview(&import, &book, &source).await.unwrap();
+    assert_eq!(shown.hosts[0].state, SshConfigState::New);
+    // Another window saves dev-box's address, as its user, meanwhile.
+    save(&book, "dev", "10.24.0.8", "vinh").await;
+
+    let done = import_chosen(&import, &book, shown.token, vec![0, 1, 3])
+        .await
+        .unwrap();
+
+    assert_eq!(done.result.added, 1);
+    assert_eq!(done.result.skipped_count, 2);
+    let skipped: Vec<_> = done
+        .result
+        .skipped
+        .iter()
+        .map(|s| (s.alias.as_str(), s.reason.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            ("dev-box", "already added as dev"),
+            ("broken", "Bad configuration option: compresion"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_list_that_is_not_the_one_shown_imports_nothing() {
+    let book = book().await;
+    let source = config();
+    let import = ConfigImport::default();
+    let first = preview(&import, &book, &source).await.unwrap();
+    let second = preview(&import, &book, &source).await.unwrap();
+    assert_ne!(first.token, second.token);
+
+    let stale = import_chosen(&import, &book, first.token, vec![0])
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::NotFound);
+    let outside = import_chosen(&import, &book, second.token, vec![0, 4])
+        .await
+        .unwrap_err();
+    assert_eq!(outside.code, ErrorCode::InvalidArgument);
+    let too_many = (0..=u32::try_from(MAX_HOSTS).unwrap()).collect();
+    let refused = import_chosen(&import, &book, second.token, too_many)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidArgument);
+    assert_eq!(book.snapshot().await.hosts().count(), 0);
+}
+
+#[tokio::test]
+async fn only_the_first_ten_thousand_aliases_are_shown_and_can_be_chosen() {
+    let book = book().await;
+    let source = Config {
+        entries: (0..=MAX_HOSTS)
+            .map(|n| alias(&format!("h{n}"), "me", &format!("h{n}.test"), None))
+            .collect(),
+        ..Config::default()
+    };
+    let import = ConfigImport::default();
+    let shown = preview(&import, &book, &source).await.unwrap();
+    assert_eq!(shown.hosts.len(), MAX_HOSTS);
+    assert_eq!(shown.total, u32::try_from(MAX_HOSTS + 1).unwrap());
+
+    let past = u32::try_from(MAX_HOSTS).unwrap();
+    let error = import_chosen(&import, &book, shown.token, vec![past])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
+async fn one_reading_runs_at_a_time_and_a_failed_one_frees_the_next() {
+    let book = Arc::new(book().await);
+    let hold = Arc::new(Notify::new());
+    let slow = Arc::new(Config {
+        hold: Some(Arc::clone(&hold)),
+        ..config()
+    });
+    let import = Arc::new(ConfigImport::default());
+    let first = {
+        let (import, book, slow) = (Arc::clone(&import), Arc::clone(&book), Arc::clone(&slow));
+        tokio::spawn(async move { preview(&import, &book, &*slow).await })
+    };
+    while slow.reads.load(Ordering::Relaxed) == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    let busy = preview(&import, &book, &config()).await.unwrap_err();
+    assert_eq!(busy.code, ErrorCode::Busy);
+    hold.notify_one();
+    assert_eq!(first.await.unwrap().unwrap().total, 4);
+
+    let failing = Config {
+        fails: true,
+        ..config()
+    };
+    let failed = preview(&import, &book, &failing).await.unwrap_err();
+    assert_eq!(failed.code, ErrorCode::StoreFailed);
+    assert!(failed.message.contains("ssh -G refused the config"));
+    assert_eq!(preview(&import, &book, &config()).await.unwrap().total, 4);
+}
+
+#[test]
+fn a_shown_name_holds_no_control_or_reordering_character_and_is_cut_to_its_length() {
+    assert_eq!(printable("db\u{1b}[31m\u{202e}x", MAX_NAME), "db[31mx");
+    let long = "a".repeat(MAX_NAME + 1);
+    let shown = printable(&long, MAX_NAME);
+    assert_eq!(shown.chars().count(), MAX_NAME + 1);
+    assert!(shown.ends_with("a…"));
+    assert_eq!(printable("dev-box", MAX_NAME), "dev-box");
+}

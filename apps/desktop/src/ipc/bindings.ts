@@ -446,10 +446,16 @@ export const commands = {
 	 */
 	serialOpen: (spec: SerialSpec, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("serial_open", { spec, onOutput, onExit })),
 	/**
-	 *  Imports `~/.ssh/config` into the "SSH config" group. Hosts already saved
-	 *  are skipped, so importing again adds only new ones.
+	 *  Reads `~/.ssh/config` and shows what importing each alias would do.
+	 *  Nothing is saved.
 	 */
-	hostsImportSshConfig: () => typedError<ImportResult, CommandError>(__TAURI_INVOKE("hosts_import_ssh_config")),
+	sshConfigPreview: () => typedError<SshConfigPreview, CommandError>(__TAURI_INVOKE("ssh_config_preview")),
+	/**
+	 *  Imports the aliases at `chosen`, positions in the preview `token`
+	 *  showed, into the "SSH config" group. An alias a saved host now repeats
+	 *  is skipped and reported.
+	 */
+	hostsImportSshConfigChosen: (token: number, chosen: number[]) => typedError<SshConfigImported, CommandError>(__TAURI_INVOKE("hosts_import_ssh_config_chosen", { token, chosen })),
 	/**
 	 *  Imports hosts from `kind`: from the file or folder the user picks, or
 	 *  for [`ImportKind::Putty`] from PuTTY's own store. `None` when the user
@@ -2753,6 +2759,47 @@ export type SnippetView = {
 };
 
 export type SplitDirectionSpec = "row" | "column";
+
+/**  One alias of the config, as the user chooses it. */
+export type SshConfigHost = {
+	alias: string,
+	user: string | null,
+	/**  `HostName`, or the alias when none is set. */
+	address: string,
+	port: number,
+	/**
+	 *  The first `IdentityFile` the config names; none when OpenSSH's own
+	 *  defaults apply.
+	 */
+	identityFile: string | null,
+	/**  How many more it names. */
+	moreIdentityFiles: number,
+	state: SshConfigState,
+};
+
+/**  What an import did, and the same reading shown again after it. */
+export type SshConfigImported = {
+	result: ImportResult,
+	preview: SshConfigPreview,
+};
+
+/**  The config as read, for the user to choose from by `token`. */
+export type SshConfigPreview = {
+	token: number,
+	/**  The first 10 000 aliases, in the config's order. */
+	hosts: SshConfigHost[],
+	/**  How many aliases the config names in all. */
+	total: number,
+};
+
+/**  What importing an alias would do. */
+export type SshConfigState = 
+/**  No saved host repeats it. */
+{ kind: "new" } | 
+/**  A saved host has its name or connects the same way: `label`. */
+{ kind: "added"; label: string } | 
+/**  It cannot be saved, and why. */
+{ kind: "problem"; reason: string };
 
 /**
  *  Where and how to connect. Omitted auth fields take the defaults: agent,
