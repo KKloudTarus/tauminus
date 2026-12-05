@@ -22,7 +22,6 @@ test("opens a project diff from Changes without launching another terminal", asy
   const inspector = page.getByRole("region", { name: "Project Inspector" });
   if (!(await inspector.isVisible()))
     await page.getByRole("button", { name: "Show Inspector" }).click();
-  await inspector.getByRole("button", { name: "Refresh", exact: true }).click();
   await inspector.getByRole("tab", { name: "Changes" }).click();
   await inspector.getByRole("checkbox", { name: "Stage new notes.txt", exact: true }).click();
   await expect(

@@ -8,8 +8,7 @@ import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { ChangesPanel } from "./ChangesPanel.tsx";
 const stable = () => {};
-async function setup() {
-  const git = new FakeGitClient();
+async function setup(git = new FakeGitClient()) {
   const toast = vi.fn<(text: string) => void>();
   const open = vi.fn<(path: string, scope: string) => void>();
   const reveal = vi.fn<(path: string) => void>();
@@ -84,41 +83,174 @@ it("refreshes for a successful project file save and project command end", async
   await vi.waitFor(() => expect(status).toHaveBeenCalledWith("p", "commandEnded"));
   expect(status).toHaveBeenCalledTimes(2);
 });
-it("bounds diff reads on a large status and never stages an inexact or partial selection", async () => {
+it.each([false, true])(
+  "automatically totals 33 text files with binary present = %s",
+  async (binary) => {
+    const git = new FakeGitClient();
+    const status = await git.status("p", "manual");
+    const paths = Array.from({ length: 33 }, (_, i) => "file" + i);
+    if (binary) paths.push("photo.png");
+    status.entries = paths.map((path) => ({
+      path,
+      state: "modified",
+      staged: false,
+      exactPath: true,
+      origPath: null,
+    }));
+    vi.spyOn(git, "status").mockResolvedValue(status);
+    let active = 0,
+      peak = 0;
+    vi.spyOn(git, "diff").mockImplementation(async (_, path) => {
+      peak = Math.max(peak, ++active);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      active--;
+      const stats = { additions: 3, deletions: 1, binary: path === "photo.png" };
+      return {
+        path,
+        origPath: null,
+        content: stats.binary ? { kind: "binary", stats } : { kind: "patch", hunks: [], stats },
+      };
+    });
+    const { view } = await setup(git);
+    const total = "+99 \u221233" + (binary ? " (partial)" : "");
+    await expect
+      .element(
+        view
+          .getByRole("region", { name: "Changes", exact: true })
+          .getByText(total, { exact: true }),
+      )
+      .toBeVisible();
+    await expect
+      .element(
+        view.getByText("main \u00b7 " + paths.length + " changed files \u00b7 " + total, {
+          exact: true,
+        }),
+      )
+      .toBeVisible();
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(view.getByRole("button", { name: /photo.png.*Unavailable/u }).elements()).toHaveLength(
+      binary ? 1 : 0,
+    );
+  },
+);
+
+it("keeps unknown counts and partial selections honest on a truncated status", async () => {
   const git = new FakeGitClient();
   const status = await git.status("p", "manual");
-  status.entries = Array.from({ length: 400 }, (_, i) => ({
-    path: "folder/file" + i,
-    state: "modified",
-    staged: false,
-    exactPath: i !== 0,
-    origPath: null,
-  }));
+  status.entries = [
+    { path: "lossy", state: "modified", staged: false, exactPath: false, origPath: null },
+  ];
   status.truncated = true;
   vi.spyOn(git, "status").mockResolvedValue(status);
-  const diff = vi.spyOn(git, "diff").mockResolvedValue({
-    path: "x",
-    origPath: null,
-    content: { kind: "patch", stats: { additions: 3, deletions: 1, binary: false }, hunks: [] },
+  const diff = vi.spyOn(git, "diff");
+  const { view } = await setup(git);
+  await expect.element(view.getByRole("button", { name: "Stage all" })).toBeDisabled();
+  await expect
+    .element(view.getByText("main \u00b7 1 changed files \u00b7 Unavailable"))
+    .toBeVisible();
+  expect(diff).not.toHaveBeenCalled();
+});
+
+const entry = (path: string) => ({
+  path,
+  exactPath: true,
+  origPath: null,
+  staged: false,
+  state: "modified" as const,
+});
+it("publishes completed group and row counts while another group is still counting", async () => {
+  const git = new FakeGitClient();
+  const status = await git.status("p", "manual");
+  vi.spyOn(git, "status").mockResolvedValue({
+    ...status,
+    entries: [entry("fast"), { ...entry("slow"), staged: true }],
   });
-  const view = await render(
-    <ChangesPanel
-      project="p"
-      projectRoot="/demo/folder"
-      git={git}
-      onUnavailable={stable}
-      toast={stable}
-      open={stable}
-      reveal={stable}
-    />,
-  );
-  await expect.element(view.getByRole("button", { name: "Stage all", exact: true })).toBeDisabled();
-  await vi.waitFor(() => expect(diff).toHaveBeenCalledTimes(32));
-  expect(
-    view.getByText("+3 " + String.fromCharCode(8722) + "1", { exact: true }).elements().length,
-  ).toBe(32);
-  await view.getByRole("button", { name: "Load more line counts" }).click();
-  await vi.waitFor(() => expect(diff).toHaveBeenCalledTimes(64));
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  vi.spyOn(git, "diff").mockImplementation(async (_, path) => {
+    if (path === "slow") await pending;
+    return {
+      path,
+      origPath: null,
+      content: { kind: "patch", hunks: [], stats: { additions: 3, deletions: 1, binary: false } },
+    };
+  });
+  const { view } = await setup(git);
+  try {
+    await expect.element(view.getByRole("button", { name: /fast.*\+3/u })).toBeVisible();
+    await expect
+      .element(view.getByText("main \u00b7 2 changed files \u00b7 +3 \u22121 (counting...)"))
+      .toBeVisible();
+    expect(
+      view
+        .getByRole("region", { name: "Changes", exact: true })
+        .getByText("+3 \u22121", { exact: true })
+        .elements(),
+    ).toHaveLength(2);
+  } finally {
+    finish();
+  }
+  await expect
+    .element(view.getByText("main \u00b7 2 changed files \u00b7 +6 \u22122"))
+    .toBeVisible();
+});
+
+it.each([
+  { stale: false, truncated: false, expected: "+0 \u22120" },
+  { stale: false, truncated: true, expected: "Unavailable" },
+  { stale: true, truncated: false, expected: "Unavailable" },
+])(
+  "reports empty totals when stale=$stale, truncated=$truncated",
+  async ({ stale, truncated, expected }) => {
+    const git = new FakeGitClient();
+    const status = await git.status("p", "manual");
+    vi.spyOn(git, "status").mockResolvedValue({ ...status, entries: [], stale, truncated });
+    const diff = vi.spyOn(git, "diff");
+    const { view } = await setup(git);
+    await expect
+      .element(view.getByText("main \u00b7 0 changed files \u00b7 " + expected))
+      .toBeVisible();
+    expect(view.getByText("Working tree clean").elements()).toHaveLength(
+      stale || truncated ? 0 : 1,
+    );
+    expect(diff).not.toHaveBeenCalled();
+  },
+);
+
+it("drops obsolete diff work and counts the replacement snapshot after Refresh", async () => {
+  const git = new FakeGitClient();
+  const status = await git.status("p", "manual");
+  vi.spyOn(git, "status")
+    .mockResolvedValueOnce({ ...status, entries: ["old1", "old2", "obsolete"].map(entry) })
+    .mockResolvedValue({ ...status, entries: [entry("current")] });
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const diff = vi.spyOn(git, "diff").mockImplementation(async (_, path) => {
+    if (path !== "current") await pending;
+    return {
+      path,
+      origPath: null,
+      content: {
+        kind: "tooLarge",
+        limitBytes: 100,
+        stats: { additions: path === "current" ? 4 : 99, deletions: 0, binary: false },
+      },
+    };
+  });
+  const { view } = await setup(git);
+  await vi.waitFor(() => expect(diff).toHaveBeenCalledTimes(2));
+  await view.getByRole("button", { name: "Refresh" }).click();
+  await expect.element(view.getByTitle("current")).toBeVisible();
+  expect(diff).toHaveBeenCalledTimes(2);
+  finish();
+  await expect
+    .element(view.getByText("main \u00b7 1 changed files \u00b7 +4 \u22120"))
+    .toBeVisible();
+  expect(diff.mock.calls.map(([, path]) => path)).toEqual(["old1", "old2", "current"]);
 });
 
 it("retains commit feedback after closing the panel using the host receipt", async () => {

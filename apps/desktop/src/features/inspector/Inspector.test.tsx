@@ -207,7 +207,7 @@ it("does no hidden Inspector I/O and uses keyboard, filter Escape, menus and rea
   );
   await vi.waitFor(() => expect(row("src")).not.toBeNull());
   expect(row(".hidden")).toBeNull();
-  expect(document.querySelector('[role="tab"][disabled]')?.textContent).toBe("Changes");
+  await expect.element(view.getByRole("tab", { name: "Changes" })).toBeEnabled();
   row("src").focus();
   await userEvent.keyboard("{ArrowRight}");
   await vi.waitFor(() => expect(row("src").getAttribute("aria-expanded")).toBe("true"));
@@ -433,7 +433,7 @@ it("opens verified directory-link targets without alias recursion and shows inac
   await view.unmount();
 });
 
-it("keeps explicit Git refresh and Reveal in tree working from the Changes tab", async () => {
+it("opens Changes without a Files refresh and supports explicit refresh and Reveal in tree", async () => {
   const f = await fixture();
   const view = await render(
     <div style={{ height: 600, width: 340 }}>
@@ -441,8 +441,6 @@ it("keeps explicit Git refresh and Reveal in tree working from the Changes tab",
     </div>,
   );
   await vi.waitFor(() => expect(row("src")).not.toBeNull());
-  await view.getByRole("button", { name: "Refresh", exact: true }).click();
-  await vi.waitFor(() => expect(f.client.status).toHaveBeenCalledOnce());
   await view.getByRole("tab", { name: "Changes" }).click();
   await view.getByRole("button", { name: "Refresh" }).click();
   await vi.waitFor(() => expect(f.gitStatus).toHaveBeenCalledTimes(3));
@@ -465,8 +463,6 @@ it("keeps Files selected and Changes disabled with its reason for a plain folder
     </div>,
   );
   await vi.waitFor(() => expect(row("src")).not.toBeNull());
-  await view.getByRole("button", { name: "Refresh", exact: true }).click();
-  await vi.waitFor(() => expect(f.client.status).toHaveBeenCalledOnce());
   await expect
     .element(view.getByRole("tab", { name: "Files", exact: true }))
     .toHaveAttribute("aria-selected", "true");
@@ -474,6 +470,40 @@ it("keeps Files selected and Changes disabled with its reason for a plain folder
     .element(view.getByRole("tab", { name: "Changes" }))
     .toHaveAttribute("aria-disabled", "true");
   await expect.element(view.getByText(reason)).toBeVisible();
+});
+
+it("rechecks repository availability on reactivation and ignores a late failure", async () => {
+  const f = await fixture();
+  let fail!: (e: Error) => void;
+  f.gitStatus.mockReturnValueOnce(
+    new Promise((_, reject) => {
+      fail = reject;
+    }),
+  );
+  const view = await render(<Inspector {...f} project={project} visible />);
+  await vi.waitFor(() => expect(f.gitStatus).toHaveBeenCalledOnce());
+  await view.rerender(<Inspector {...f} project={project} visible={false} />);
+  await view.rerender(<Inspector {...f} project={project} visible />);
+  const changes = view.getByRole("tab", { name: "Changes" });
+  await expect.element(changes).toBeEnabled();
+  fail(new Error("Old connection failed"));
+  await changes.click();
+  await expect.element(view.getByRole("region", { name: "Git changes" })).toBeVisible();
+  expect(f.gitStatus).toHaveBeenCalledTimes(3);
+});
+
+it("retries a temporary repository check failure from Files", async () => {
+  const f = await fixture();
+  f.gitStatus.mockRejectedValueOnce(new Error("Temporarily offline"));
+  const view = await render(<Inspector {...f} project={project} visible />);
+  const changes = view.getByRole("tab", { name: "Changes" });
+  await expect.element(changes).toHaveAttribute("title", "Temporarily offline");
+  await expect.element(changes).toBeDisabled();
+  await view.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect.element(changes).toBeEnabled();
+  view.getByRole("tab", { name: "Files" }).element().focus();
+  await userEvent.keyboard("{ArrowRight}");
+  await expect.element(changes).toHaveAttribute("aria-selected", "true");
 });
 
 it("tells the user when a filter only checked the first listed names", async () => {

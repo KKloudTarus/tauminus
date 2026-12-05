@@ -52,15 +52,15 @@ export function ChangesPanel({
   onUnavailable: (reason: string) => void;
   reveal: (path: string) => void;
 }) {
-  const [status, setStatus] = useState<GitStatusView>();
+  const [snapshot, setSnapshot] = useState<{ status: GitStatusView; revision: number }>();
+  const status = snapshot?.status;
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [closed, setClosed] = useState<Set<string>>(new Set());
-  const [counting, setCounting] = useState(false);
-  const [statsPage, setStatsPage] = useState(0);
-  const [stats, setStats] = useState<Map<string, Count>>(new Map());
+  const workers = useRef([Promise.resolve(), Promise.resolve()]);
+  const [stats, setStats] = useState<Map<string, Count | null>>(new Map());
   const mounted = useRef(false);
   const generation = useRef(0);
   const mutation = useRef(false);
@@ -72,15 +72,13 @@ export function ChangesPanel({
         const next = await git.status(project, trigger);
         if (mounted.current && ticket === generation.current) {
           onUnavailable("");
-          setStatus(next);
+          setSnapshot({ status: next, revision: ticket });
           setStats(new Map());
-          setStatsPage(0);
-          setCounting(!next.stale);
           setError("");
         }
       } catch (e) {
         if (mounted.current && ticket === generation.current) {
-          setStatus(undefined);
+          setSnapshot(undefined);
           onUnavailable(reason(e));
           setError(
             e instanceof Error && "code" in e && e.code === "not_a_repository"
@@ -115,40 +113,51 @@ export function ChangesPanel({
     };
   }, [project, refresh]);
   useEffect(() => {
-    if (!status || status.stale) return undefined;
+    if (!status || status.stale || loading) return undefined;
+    const revision = snapshot.revision;
+    const counts = new Map<string, Count | null>();
+    let publishTimer: ReturnType<typeof setTimeout> | undefined;
     let active = true;
-    const entries = status.entries
-      .filter((e) => e.exactPath && e.state !== "conflicted")
-      .slice(statsPage * 32, (statsPage + 1) * 32)
-      .values();
+    const entries = status.entries.filter((e) => e.exactPath && e.state !== "conflicted").values();
 
     const worker = async () => {
       for (let item = entries.next(); !item.done; item = entries.next()) {
-        if (!active) return;
+        if (!active || generation.current !== revision) return;
         const e = item.value;
+        let count: Count | null = null;
         try {
           // oxlint-disable-next-line no-await-in-loop -- one diff in flight per worker.
           const { content } = await git.diff(project, e.path, scopeOf(e));
-          if (!active) return;
-          const count =
+          if (!active || generation.current !== revision) return;
+          count =
             content.kind === "empty"
               ? { additions: 0, deletions: 0 }
               : "stats" in content && content.stats && !content.stats.binary
                 ? content.stats
-                : undefined;
-          if (count) setStats((previous) => new Map(previous).set(keyOf(e), count));
+                : null;
         } catch {
           /* Unavailable counts stay unknown. */
         }
+        if (!active || generation.current !== revision) return;
+        counts.set(keyOf(e), count);
+        // Coalesce fast diffs, but show completed rows while slower reads are in flight.
+        publishTimer ??= setTimeout(() => {
+          publishTimer = undefined;
+          if (active && generation.current === revision) setStats(new Map(counts));
+        }, 150);
       }
     };
-    void Promise.all([worker(), worker()]).then(() => {
-      if (active) setCounting(false);
+    // A superseded read still occupies its slot until the IPC request settles.
+    workers.current = workers.current.map((previous) => previous.then(worker));
+    void Promise.all(workers.current).then(() => {
+      clearTimeout(publishTimer);
+      if (active && generation.current === revision) setStats(counts);
     });
     return () => {
       active = false;
+      clearTimeout(publishTimer);
     };
-  }, [git, project, status, statsPage]);
+  }, [git, project, snapshot, status, loading]);
   const rows = status?.entries ?? [];
   const staged = rows.filter((e) => e.staged && e.state !== "conflicted");
   const unstaged = rows.filter((e) => !e.staged && e.state !== "conflicted");
@@ -212,16 +221,31 @@ export function ChangesPanel({
     const full = norm(status.repoRoot) + "/" + path;
     return full.startsWith(root + "/") ? full.slice(root.length + 1) : undefined;
   };
-  const totals = (items: GitStatusEntryView[]) => {
-    let add = 0,
-      del = 0;
-    for (const e of items) {
-      const count = stats.get(keyOf(e));
-      if (!count) return "\u2014";
-      add += count.additions;
-      del += count.deletions;
+  const totals = (items: GitStatusEntryView[], omitted = false) => {
+    if (status?.stale) return "Unavailable";
+    let pending = false;
+    let additions = 0,
+      deletions = 0,
+      known = 0;
+    for (const entry of items) {
+      const count = stats.get(keyOf(entry));
+      if (count) {
+        additions += count.additions;
+        deletions += count.deletions;
+        known++;
+      } else if (count === undefined && entry.exactPath && entry.state !== "conflicted") {
+        pending = true;
+      }
     }
-    return "+" + add + " \u2212" + del;
+    const partial = omitted || known < items.length;
+    if (partial && !known) return pending ? "Counting..." : "Unavailable";
+    return (
+      "+" +
+      additions +
+      " \u2212" +
+      deletions +
+      (pending ? " (counting...)" : partial ? " (partial)" : "")
+    );
   };
   return (
     <section className="changes-panel inspector-scroll" aria-label="Git changes">
@@ -249,7 +273,7 @@ export function ChangesPanel({
         <>
           <p>
             {branch} {"\u00b7"} {new Set(rows.map((e) => e.path)).size} changed files {"\u00b7"}{" "}
-            {totals(rows)}
+            {totals(rows, status.truncated)}
           </p>
           {status.stale && <p>Offline. Showing last known Git status.</p>}
           {status.truncated && <p>Partial status. Git omitted some paths.</p>}
@@ -275,7 +299,7 @@ export function ChangesPanel({
                   >
                     {group} ({items.length})
                   </button>
-                  <span>{totals(items)}</span>
+                  <span>{totals(items, status.truncated)}</span>
                   {group !== groups[0] && (
                     <input
                       type="checkbox"
@@ -322,18 +346,6 @@ export function ChangesPanel({
               </section>
             );
           })}
-          {rows.filter((e) => e.exactPath && e.state !== "conflicted").length >
-            (statsPage + 1) * 32 && (
-            <button
-              disabled={counting}
-              onClick={() => {
-                setCounting(true);
-                setStatsPage((page) => page + 1);
-              }}
-            >
-              Load more line counts
-            </button>
-          )}
           {!!rows.length && (
             <footer>
               <textarea
