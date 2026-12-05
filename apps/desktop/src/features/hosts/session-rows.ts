@@ -49,6 +49,7 @@ export interface SessionRef {
   /** The creation second the runtime reported; `null` when it did not say. */
   readonly witness: number | null;
   readonly name: string;
+  readonly confirmed?: boolean;
   readonly windows: number;
   readonly reason?: string | undefined;
 }
@@ -101,6 +102,7 @@ function refOf(
     witness: session.witness,
     name: text(session.name, MAX_NAME),
     windows: session.windows.length,
+    ...(session.placement.kind === "project" && session.placement.confirmed && { confirmed: true }),
     ...(reason === undefined ? {} : { reason: text(reason, MAX_REASON) }),
   };
 }

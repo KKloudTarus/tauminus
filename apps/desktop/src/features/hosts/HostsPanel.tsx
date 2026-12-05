@@ -73,6 +73,7 @@ import {
 } from "./session-rows.ts";
 import { messageOf } from "./hosts-store.ts";
 import { ImportMenu } from "./ImportMenu.tsx";
+import { AssignSessionDialog, DiscoveredSessionInfo } from "./AssignSessionDialog.tsx";
 import { ProjectDialog, type ProjectDialogMode } from "./ProjectDialog.tsx";
 import { NEEDS_HOST_LINK, ProjectRowMenu, RemoveProjectDialog } from "./ProjectRowMenu.tsx";
 import { orderHosts } from "./reorder.ts";
@@ -95,10 +96,8 @@ const noSubscribe = () => noop;
 const noSnapshot = () => NO_INVENTORY;
 const NO_KEYS: ReadonlySet<string> = new Set();
 const NO_TAB_SESSIONS: ReadonlyMap<string, string> = new Map();
-/** Why Assign is off until the Assign session dialog exists. */
-export const ASSIGN_LATER = "Available with Assign session";
-/** Why Session info and End session are off for a row, which is no tab. */
-export const SESSION_ACTIONS_LATER = "Available with Session info and End session";
+/** Ending a discovered session is a separate runtime action. */
+const END_SESSION_LATER = "Ending a discovered session is unavailable";
 
 interface HostsPanelProps {
   shell: AppShell;
@@ -158,6 +157,24 @@ export function HostsPanel({
   const [editing, setEditing] = useState<Editing | undefined>();
   const [cloud, setCloud] = useState(false);
   const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
+  const [sessionDialog, setSessionDialog] = useState<{
+    kind: "assign" | "info";
+    session: SessionRef;
+  }>();
+  const selected = sessionDialog?.session;
+  const selectedSession =
+    selected &&
+    inventory
+      .get(selected.host)
+      ?.view?.sessions.find((s) => s.instance === selected.instance && s.id === selected.id);
+  const closeSessionDialog = () => {
+    setSessionDialog(undefined);
+    requestAnimationFrame(() => {
+      if (!aside.current?.contains(document.activeElement)) {
+        aside.current?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]')?.focus();
+      }
+    });
+  };
   const [projectDialog, setProjectDialog] = useState<ProjectDialogMode>();
   // Until the list is in, a new project could not be told from one it holds.
   const projectsReady = projects.status === "ready";
@@ -341,10 +358,18 @@ export function HostsPanel({
           reason: "This session has no creation time to check before it attaches",
         }
       : { label: "Attach", icon: <TerminalMark />, run: () => attachSession(session, project) },
-    { label: "Assign\u2026", icon: <FolderPlus />, reason: ASSIGN_LATER },
+    {
+      label: "Assign\u2026",
+      icon: <FolderPlus />,
+      run: () => setSessionDialog({ kind: "assign", session }),
+    },
     "sep",
-    { label: "Session info", icon: <Info />, reason: SESSION_ACTIONS_LATER },
-    { label: "End session", icon: <Power />, danger: true, reason: SESSION_ACTIONS_LATER },
+    {
+      label: "Session info",
+      icon: <Info />,
+      run: () => setSessionDialog({ kind: "info", session }),
+    },
+    { label: "End session", icon: <Power />, danger: true, reason: END_SESSION_LATER },
   ];
 
   const home = projects.projects.find((p) => p.host === null && p.id === HOME_PROJECT);
@@ -588,6 +613,7 @@ export function HostsPanel({
         sessions={sessionRows}
         lostTabs={lostTabs}
         onAttachSession={attachSession}
+        onAssignSession={(session) => setSessionDialog({ kind: "assign", session })}
         onShowMoreSessions={showMoreSessions}
         addProject={projectsReady}
         missingReason={
@@ -750,6 +776,29 @@ export function HostsPanel({
           }}
         />
       )}
+      {sessionDialog &&
+        selected &&
+        shell.inventory &&
+        (sessionDialog.kind === "assign" ? (
+          <AssignSessionDialog
+            shell={shell}
+            inventory={shell.inventory}
+            host={selected.host}
+            session={selectedSession}
+            name={selected.name}
+            projects={projects.projects}
+            onClose={closeSessionDialog}
+          />
+        ) : (
+          <DiscoveredSessionInfo
+            inventory={shell.inventory}
+            host={selected.host}
+            session={selectedSession}
+            name={selected.name}
+            projects={projects.projects}
+            onClose={closeSessionDialog}
+          />
+        ))}
       {projectDialog && (
         <ProjectDialog
           shell={shell}
