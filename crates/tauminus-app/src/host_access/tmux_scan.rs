@@ -985,7 +985,7 @@ pub(crate) fn agent_error(error: TmuxError) -> AgentRuntimeError {
         )),
         TmuxError::Connect(error) => AgentRuntimeError::Unavailable(error.to_string()),
         TmuxError::Unconfirmed => AgentRuntimeError::MayExist(
-            "the request was sent and its result is not known: look at the Agents list".into(),
+            "the start may have made a session: start the same agent again to find it".into(),
         ),
         TmuxError::Refused(reason) => AgentRuntimeError::Failed(reason),
         other => AgentRuntimeError::Failed(other.to_string()),

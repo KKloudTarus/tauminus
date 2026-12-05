@@ -392,7 +392,19 @@ impl Server {
         } else if let Some(rest) = then.strip_prefix("send-keys -t ") {
             let key = rest.rsplit(' ').next().expect("the key");
             self.keys.push((session.id, key.to_owned()));
-            self.pane_keys.push((self.eval_pane, key.to_owned()));
+            // A key to a pane goes to that pane. A key to a session goes to
+            // the session's active pane, which is the last one made: the
+            // window the user opened last, as in tmux.
+            let target = rest
+                .split(' ')
+                .next()
+                .expect("the target")
+                .trim_matches('\'');
+            let pane = match target.strip_prefix('%').map(str::parse::<u32>) {
+                Some(Ok(pane)) => pane,
+                _ => session.pane_ids.last().copied().unwrap_or(0),
+            };
+            self.pane_keys.push((pane, key.to_owned()));
         } else if then.starts_with("kill-session") {
             self.sessions.retain(|s| s.id != session.id);
             if self.sessions.is_empty() {
@@ -3812,6 +3824,18 @@ mod agent {
                 .expect("a cancel is allowed on a guarded host");
             assert_eq!(rig.server().pane_keys.len(), 1);
         }
+    }
+
+    /// The words of an unconfirmed start tell what to do: it may have made a
+    /// session, and the same start again finds it.
+    #[test]
+    fn an_unconfirmed_start_says_it_may_have_made_a_session_and_to_start_again() {
+        let error = agent_error(TmuxError::Unconfirmed);
+        assert!(
+            matches!(&error, AgentRuntimeError::MayExist(why)
+                if why.contains("may have made a session") && why.contains("start the same agent again")),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

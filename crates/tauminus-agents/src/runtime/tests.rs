@@ -696,6 +696,72 @@ async fn the_unconfirmed_starts_are_bounded_and_a_removed_host_drops_its_own() {
     assert!(world.runtime.registry().entries.is_empty());
 }
 
+/// A host full of unconfirmed starts is not stuck for good: a new start
+/// settles the oldest one first, by its own token. One that made no session
+/// is dropped, one that made a session is ended, since nothing lists it.
+#[tokio::test]
+async fn a_start_at_the_cap_settles_the_oldest_unconfirmed_start_first() {
+    for session_exists in [true, false] {
+        let world = world();
+        *world.tmux.lose_reply.lock().unwrap() = true;
+        *world.tmux.lookup_fails.lock().unwrap() = true;
+        for n in 0..MAX_PENDING {
+            let flag = format!("--n{n}");
+            let error = world.runtime.start(&start(AgentCli::Codex, &[&flag])).await;
+            assert!(matches!(error, Err(AgentRuntimeError::MayExist(_))));
+        }
+        let oldest = world.tmux.made.lock().unwrap()[0].1.key.clone();
+        if !session_exists {
+            world.tmux.made.lock().unwrap().clear();
+        }
+        // The host can be asked again, and the next start works.
+        *world.tmux.lose_reply.lock().unwrap() = false;
+        *world.tmux.lookup_fails.lock().unwrap() = false;
+        let started = world
+            .runtime
+            .start(&start(AgentCli::Codex, &["--more"]))
+            .await;
+        assert!(started.is_ok(), "{session_exists}: {started:?}");
+        // One entry went to make room and the start's own settled.
+        assert_eq!(
+            world.runtime.registry().entries.len(),
+            MAX_PENDING - 1,
+            "{session_exists}"
+        );
+        assert_eq!(
+            *world.tmux.discards.lock().unwrap(),
+            if session_exists { vec![oldest] } else { vec![] },
+            "{session_exists}"
+        );
+    }
+}
+
+/// A host that cannot be asked about its oldest start refuses the new one, in
+/// words that name what is in doubt, and ends nothing.
+#[tokio::test]
+async fn a_start_at_the_cap_on_a_host_that_cannot_be_asked_is_refused_and_ends_nothing() {
+    let world = world();
+    *world.tmux.lose_reply.lock().unwrap() = true;
+    *world.tmux.lookup_fails.lock().unwrap() = true;
+    for n in 0..MAX_PENDING {
+        let flag = format!("--n{n}");
+        let _ = world.runtime.start(&start(AgentCli::Codex, &[&flag])).await;
+    }
+    let before = world.tmux.starts.lock().unwrap().len();
+    let refused = world
+        .runtime
+        .start(&start(AgentCli::Codex, &["--more"]))
+        .await;
+    assert!(
+        matches!(&refused, Err(AgentRuntimeError::Failed(why))
+            if why.contains("may have made a session")),
+        "{refused:?}"
+    );
+    assert_eq!(world.tmux.starts.lock().unwrap().len(), before);
+    assert!(world.tmux.discards.lock().unwrap().is_empty());
+    assert_eq!(world.runtime.registry().entries.len(), MAX_PENDING);
+}
+
 /// The cap is a host's own: a host full of unconfirmed starts does not keep
 /// another from starting.
 #[tokio::test]

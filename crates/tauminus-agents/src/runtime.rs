@@ -56,8 +56,10 @@ pub struct TmuxAgentRuntime {
 }
 
 /// Starts of one host that are not settled at once. A start that would be
-/// one more is refused until a retry settles an earlier one; another host's
-/// starts are not counted, so one host cannot keep the others from starting.
+/// one more first settles the oldest unsettled one of that host (see
+/// [`TmuxAgentRuntime::make_room`]) and is refused only when none can be
+/// settled; another host's starts are not counted, so one host cannot keep
+/// the others from starting.
 const MAX_PENDING: usize = 16;
 
 /// What identifies a start for a retry: the same agent, with the same
@@ -278,13 +280,66 @@ impl TmuxAgentRuntime {
                 Err(_) => {
                     held.leave();
                     return Err(AgentRuntimeError::MayExist(
-                        "an earlier start of this agent is not settled and the host cannot be asked: nothing was started"
+                        "an earlier start of this agent may have made a session and the host cannot be asked about it: nothing was started now, start again once it is connected"
                             .into(),
                     ));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// When `host` is at its cap of unsettled starts, settles the oldest of
+    /// them, whatever it was a start of, one by its own token, until there
+    /// is room or one cannot be settled. A start that made no session is
+    /// dropped from the registry. One that made a session is ended: its
+    /// session never got a row, and this start has no row to give it, so it
+    /// would stay a running agent nothing lists. A host that cannot be asked,
+    /// or a session that cannot be ended, leaves the entry where it was and
+    /// the cap refuses the start.
+    async fn make_room(&self, host: &HostRef) {
+        loop {
+            let (attempt, held) = {
+                let mut registry = self.registry();
+                if registry.count(host) < MAX_PENDING {
+                    return;
+                }
+                let Some(entry) = registry
+                    .entries
+                    .iter_mut()
+                    .find(|entry| &entry.key.host == host && entry.phase == Phase::Unsettled)
+                else {
+                    return;
+                };
+                entry.phase = Phase::Claimed;
+                let claimed = entry.clone();
+                let id = claimed.id;
+                (
+                    claimed,
+                    Held {
+                        attempts: &self.attempts,
+                        id,
+                        settled: false,
+                    },
+                )
+            };
+            match self.tmux.find(host, &attempt.tokens.session).await {
+                Ok(None) => held.settle(),
+                Ok(Some(created)) if &created.key.host == host => {
+                    match self.tmux.discard(&created.key).await {
+                        Ok(()) | Err(AgentRuntimeError::NotFound) => held.settle(),
+                        Err(_) => {
+                            held.leave();
+                            return;
+                        }
+                    }
+                }
+                Ok(Some(_)) | Err(_) => {
+                    held.leave();
+                    return;
+                }
+            }
+        }
     }
 
     /// A version 4 UUID from 16 random bytes: what Claude Code takes as a
@@ -340,12 +395,13 @@ impl TmuxAgentRuntime {
             session,
             conversation,
         };
+        self.make_room(&key.host).await;
         // The entry exists before the request can be sent.
         let held = {
             let mut registry = self.registry();
             if registry.count(&key.host) >= MAX_PENDING {
                 return Err(AgentRuntimeError::Failed(
-                    "too many starts are unconfirmed on this host: reconnect it and retry those first"
+                    "too many starts on this host may have made a session and it cannot be asked about them: reconnect it and start again"
                         .into(),
                 ));
             }

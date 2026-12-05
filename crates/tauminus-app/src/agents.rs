@@ -790,14 +790,17 @@ impl AgentSessions {
             (record.cli, record.pane)
         };
         // A start that could not say which pane is the agent's left it
-        // unknown. The host is asked now, after the key is verified, and the
-        // answer is kept so it is not asked again. A cancel is never sent to
-        // "the active pane": without a pane the runtime refuses.
+        // unknown. The host is asked now, after the key is verified. A cancel
+        // is never sent to "the active pane": without a pane the runtime
+        // refuses. The answer is "the session's only pane", and nothing
+        // says that pane is the agent's (the agent's own may have closed and
+        // left a shell of the user's), since the command the pane started
+        // with is not recorded to compare it with. So it serves this cancel
+        // and is not kept: only a pane a start named itself is the record's.
         if pane.is_none()
             && let Ok(Some(found)) = self.runtime.locate_pane(key).await
         {
             pane = Some(found);
-            let _ = self.update(key, |record| record.pane = Some(found));
         }
         Ok(self.runtime.cancel(key, cli, pane).await?)
     }

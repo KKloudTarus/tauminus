@@ -800,10 +800,11 @@ impl AgentRuntime for FakeRuntimeAnswer {
     }
 }
 
-/// A start that could not say the agent's pane leaves it unknown; the cancel
-/// asks the host for it once, keeps it, and sends to that pane.
+/// A start that could not say the agent's pane leaves it unknown; each cancel
+/// asks the host for it and sends to that pane. The answer is the session's
+/// only pane, which nothing says is the agent's, so it is not kept.
 #[tokio::test]
-async fn a_cancel_finds_the_pane_a_start_could_not_say_and_keeps_it() {
+async fn a_cancel_finds_the_pane_a_start_could_not_say_and_does_not_keep_it() {
     let world = world();
     let web = host("web");
     world.runtime.no_pane.store(true, Ordering::Relaxed);
@@ -813,10 +814,10 @@ async fn a_cancel_finds_the_pane_a_start_could_not_say_and_keeps_it() {
     world.agents.cancel(&key).await.unwrap();
     world.agents.cancel(&key).await.unwrap();
 
-    // Asked once, and both cancels went to the pane that was found.
+    // Asked each time, and both cancels went to the pane that was found.
     assert_eq!(
         *world.runtime.located.lock().unwrap(),
-        std::slice::from_ref(&key)
+        [key.clone(), key.clone()]
     );
     let cancels = world.runtime.cancels.lock().unwrap();
     assert_eq!(cancels.len(), 2);
