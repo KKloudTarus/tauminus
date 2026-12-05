@@ -3138,6 +3138,218 @@ mod cancellation_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn round17_global_autocrlf_and_repo_override_preserve_clean_reads() {
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffScope, RefreshTrigger},
+        };
+
+        let repo = GitTestRepo::new("r17-autocrlf").await;
+        let root = &repo.0;
+        let home = &root.join(".git/home");
+        std::fs::create_dir(home).unwrap();
+        let global = home.join(".gitconfig");
+        std::fs::write(&global, "[core]\n autocrlf = true\n").unwrap();
+        let file = root.join("norm.txt");
+        std::fs::write(&file, b"before\r\n").unwrap();
+        for args in [&["add", "norm.txt"][..], &["commit", "-qm", "normalized"]] {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", &global)
+                .current_dir(root)
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        assert_eq!(repo.git(&["show", "HEAD:norm.txt"]).await, b"before\n");
+        let mut adapter = ObserveGit::new("", || {});
+        adapter.home = Some(home.clone());
+        let git = tauminus_app::GitChanges::new(Arc::new(adapter));
+        let scope = &repo.scope();
+        let id = ProjectId::home();
+
+        for override_global in [false, true] {
+            if override_global {
+                repo.git(&["config", "--local", "core.autocrlf", "false"])
+                    .await;
+            }
+            std::fs::File::open(&file)
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+            let status = git
+                .status(&id, scope, RefreshTrigger::Manual)
+                .await
+                .unwrap();
+            if override_global {
+                let [entry] = status.status.entries.as_slice() else {
+                    panic!("expected one modified path: {status:?}");
+                };
+                assert_eq!(entry.path, "norm.txt");
+                assert!(!entry.staged);
+                assert_eq!(
+                    entry.state,
+                    tauminus_domain::git_status::GitFileState::Modified
+                );
+            } else {
+                assert!(status.status.entries.is_empty(), "{status:?}");
+            }
+            for diff_scope in [DiffScope::Head, DiffScope::Unstaged] {
+                let diff = git.diff(&id, scope, "norm.txt", diff_scope).await.unwrap();
+                assert_eq!(
+                    matches!(diff.content, DiffContent::Empty),
+                    !override_global,
+                    "{diff:?}"
+                );
+            }
+
+            // Staged removal with the file still present exercises the private comparison index.
+            repo.git(&["rm", "--cached", "-f", "norm.txt"]).await;
+            let diff = git
+                .diff(&id, scope, "norm.txt", DiffScope::Head)
+                .await
+                .unwrap();
+            assert_eq!(
+                matches!(diff.content, DiffContent::Empty),
+                !override_global,
+                "{diff:?}"
+            );
+            repo.git(&["reset", "-q", "HEAD", "--", "norm.txt"]).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round17_status_refuses_a_clean_filter_on_byte_identical_tracked_content() {
+        use tauminus_app::GitError;
+        use tauminus_domain::{ProjectId, git_status::RefreshTrigger};
+
+        let repo = GitTestRepo::new("r17-clean-filter").await;
+        let root = &repo.0;
+        let home = &root.join(".git/home");
+        std::fs::create_dir(home).unwrap();
+        repo.git(&["config", "core.autocrlf", "false"]).await;
+        let file = root.join("norm.txt");
+        std::fs::write(&file, b"lowercase\n").unwrap();
+        repo.git(&["add", "norm.txt"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(
+            root.join(".git/external-attributes"),
+            "norm.txt filter=upper\n",
+        )
+        .unwrap();
+        let config = home.join(".gitconfig");
+        std::fs::write(
+            &config,
+            "[core]\n attributesFile = .git/external-attributes\n[filter \"upper\"]\n clean = touch helper-ran && tr '[:lower:]' '[:upper:]'\n",
+        )
+        .unwrap();
+        std::fs::File::open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        for (clean, expected) in [
+            (
+                "filter.upper.clean=tr '[:lower:]' '[:upper:]'",
+                b" M norm.txt\n".as_slice(),
+            ),
+            ("filter.upper.clean=", b"".as_slice()),
+        ] {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .current_dir(root)
+                .args([
+                    "-c",
+                    clean,
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain",
+                    "--",
+                    "norm.txt",
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(out.stdout, expected);
+        }
+        let mut adapter = ObserveGit::new("", || {});
+        adapter.home = Some(home.clone());
+        let git = tauminus_app::GitChanges::new(Arc::new(adapter));
+        let scope = &repo.scope();
+        let result = git
+            .status(&ProjectId::home(), scope, RefreshTrigger::Manual)
+            .await;
+        assert!(!root.join("helper-ran").exists());
+        assert!(
+            matches!(result, Err(GitError::Unavailable(message)) if message.contains("clean filters"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round17_git_241_refuses_unverified_system_attributes_for_status_and_diff() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tauminus_app::GitError;
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffScope, RefreshTrigger},
+        };
+
+        let repo = GitTestRepo::new("r17-git241").await;
+        let root = &repo.0;
+        let home = &root.join(".git/home");
+        std::fs::create_dir(home).unwrap();
+        repo.git(&["config", "core.autocrlf", "false"]).await;
+        std::fs::write(root.join("norm.txt"), b"before\r\n").unwrap();
+        repo.git(&["add", "norm.txt"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(home.join("system-gitattributes"), "norm.txt text\n").unwrap();
+
+        let wrapper = home.join("git");
+        let restore_path = "";
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n{restore_path}{}",
+                r#"
+    case "$*" in
+        *" var GIT_ATTR_SYSTEM")
+            test -s "$HOME/system-gitattributes" || exit 98
+            printf 'usage: git var (-l | <variable>)\n' >&2
+            exit 129 ;;
+        *" --version")
+            printf 'git version 2.41.0\n'
+            exit 0 ;;
+    esac
+    exec git "$@"
+    "#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut adapter = ObserveGit::new("", || {});
+        adapter.home = Some(home.clone());
+        adapter.executable = Some(wrapper.into_os_string());
+        let git = tauminus_app::GitChanges::new(Arc::new(adapter));
+        let scope = &repo.scope();
+        let id = ProjectId::home();
+        let status = git.status(&id, scope, RefreshTrigger::Manual).await;
+        assert!(
+            matches!(status, Err(GitError::Unavailable(ref message)) if message.contains("verify system Git attributes")),
+            "{status:?}"
+        );
+        let diff = git.diff(&id, scope, "norm.txt", DiffScope::Head).await;
+        assert!(
+            matches!(diff, Err(GitError::Unavailable(ref message)) if message.contains("verify system Git attributes")),
+            "{diff:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn round15_external_attributes_require_active_clean_filters() {
         use tauminus_app::{GitChanges, GitError};
         use tauminus_domain::{

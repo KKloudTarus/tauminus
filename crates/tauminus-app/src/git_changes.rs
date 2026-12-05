@@ -879,6 +879,7 @@ struct Repo {
     identity: RepoIdentity,
     empty_tree: &'static str,
     file_mode: bool,
+    conversion: ConversionConfig,
     attr_source: String,
     tracked_attributes: HashMap<Vec<u8>, Option<Arc<[u8]>>>,
     read_snapshot: Option<GitReadSnapshot>,
@@ -925,14 +926,10 @@ struct DiffAttributePolicy {
 struct ExternalAttributes {
     _user_bytes: Option<Vec<u8>>,
     system_bytes: Option<Vec<u8>>,
-    system_unverified: bool,
 }
 
 impl ExternalAttributes {
     fn verify_sentinel_drivers(&self, rules: &[&str]) -> Result<(), GitError> {
-        if self.system_unverified {
-            return Err(invalid_attributes());
-        }
         if let Some(bytes) = &self.system_bytes {
             attribute_rules(bytes, |_, attrs| {
                 if rules.iter().any(|rule| attrs.contains(rule)) {
@@ -1324,6 +1321,22 @@ impl<'a> GitHost<'a> {
                 paths.insert(entry.path.as_str());
                 paths.extend(entry.orig_path.as_deref());
             }
+        }
+        // Disabling helpers can hide modifications. Check the complete
+        // index as well as the paths reported by the isolated status.
+        let tracked = self
+            .runner
+            .read(&["ls-files", "-z", "--cached"], MAX_STATUS_BYTES)
+            .await?;
+        if tracked.code != Some(0) || !tracked.stderr.is_empty() {
+            return Err(clean_filter_status_error());
+        }
+        for path in nul_records(&tracked).ok_or_else(clean_filter_status_error)? {
+            let path = std::str::from_utf8(path).map_err(|_| clean_filter_status_error())?;
+            if path.is_empty() {
+                return Err(clean_filter_status_error());
+            }
+            paths.insert(path);
         }
         let paths: Vec<_> = paths.into_iter().collect();
         if self.uses_active_clean_filter(&paths).await? {
@@ -1870,7 +1883,7 @@ impl<'a> GitHost<'a> {
             if unset {
                 result.binary = true;
                 result.binary_drivers.push("diff.unset.binary".to_owned());
-            } else if (external.system_unverified || external.system_bytes.is_some())
+            } else if external.system_bytes.is_some()
                 && self.has_external_diff_unset(unset_paths).await?
             {
                 external_rules.push("diff=unset");
@@ -2913,6 +2926,7 @@ impl<'a> GitHost<'a> {
 }
 
 const FILTER_CONFIG_KEYS: &str = r"^(core\.worktree|filter\..*\.(clean|smudge|process|required))$";
+const CONVERSION_CONFIG_KEYS: &str = r"^core\.(autocrlf|eol|checkroundtripencoding)$";
 const DIFF_OUTPUT: usize = MAX_DIFF_BYTES + 8192;
 
 fn file_snapshot(path: String, file: &PinnedFile) -> PathPin {
@@ -3171,6 +3185,7 @@ fn parse_discovery(family: OsFamily, out: &ExecOutput) -> Result<(Repo, [HostPat
             },
             empty_tree,
             file_mode: family == OsFamily::Posix,
+            conversion: ConversionConfig::default(),
             attr_source: format!("--attr-source={empty_tree}"),
             tracked_attributes: HashMap::new(),
             read_snapshot: None,
@@ -3181,6 +3196,85 @@ fn parse_discovery(family: OsFamily, out: &ExecOutput) -> Result<(Repo, [HostPat
         },
         paths,
     ))
+}
+
+#[derive(Default)]
+struct ConversionConfig {
+    autocrlf: Option<&'static str>,
+    eol: Option<&'static str>,
+    check_roundtrip_encoding: Option<String>,
+}
+
+impl ConversionConfig {
+    fn parse(out: &ExecOutput) -> Result<Self, GitError> {
+        let invalid = || {
+            GitError::Unavailable(
+                "Git content conversion configuration could not be safely read".into(),
+            )
+        };
+        if !out.stderr.is_empty()
+            || !matches!(
+                (out.code, out.stdout.is_empty()),
+                (Some(0), false) | (Some(1), true)
+            )
+        {
+            return Err(invalid());
+        }
+        let mut config = Self::default();
+        // Git emits records from lowest to highest precedence.
+        for entry in nul_records(out).ok_or_else(invalid)? {
+            let entry = std::str::from_utf8(entry).map_err(|_| invalid())?;
+            let (key, value) = entry
+                .split_once('\n')
+                .map_or((entry, None), |(key, value)| (key, Some(value)));
+            match key {
+                "core.autocrlf" => {
+                    config.autocrlf = Some(
+                        match value.unwrap_or("true").to_ascii_lowercase().as_str() {
+                            "true" | "yes" | "on" | "1" => "true",
+                            "false" | "no" | "off" | "0" => "false",
+                            "input" => "input",
+                            _ => return Err(invalid()),
+                        },
+                    );
+                }
+                "core.eol" => {
+                    config.eol = Some(
+                        match value.ok_or_else(invalid)?.to_ascii_lowercase().as_str() {
+                            "lf" => "lf",
+                            "crlf" => "crlf",
+                            "native" => "native",
+                            _ => return Err(invalid()),
+                        },
+                    );
+                }
+                "core.checkroundtripencoding" => {
+                    let value = value.ok_or_else(invalid)?;
+                    if value.is_empty() || !value.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+                    {
+                        return Err(invalid());
+                    }
+                    config.check_roundtrip_encoding = Some(value.to_owned());
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(config)
+    }
+
+    fn args(&self) -> impl Iterator<Item = String> {
+        [
+            ("core.autocrlf", self.autocrlf),
+            ("core.eol", self.eol),
+            (
+                "core.checkRoundtripEncoding",
+                self.check_roundtrip_encoding.as_deref(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| ["-c".into(), format!("{key}={value}")]))
+        .flatten()
+    }
 }
 
 fn configured_filters(out: &ExecOutput) -> Result<(BTreeSet<String>, BTreeSet<String>), GitError> {
@@ -3496,6 +3590,12 @@ impl GitRunner<'_> {
                 SMALL_OUTPUT,
             )
             .await?;
+        let conversion = self
+            .read_policy(
+                &["config", "--null", "--get-regexp", CONVERSION_CONFIG_KEYS],
+                SMALL_OUTPUT,
+            )
+            .await?;
         let repo = self.repo.as_mut().expect("repository discovered");
         repo.file_mode = match (mode.code, mode.stdout.as_slice(), mode.stderr.as_slice()) {
             (Some(0), b"true\n" | b"true\r\n", []) if !mode.truncated => true,
@@ -3507,6 +3607,7 @@ impl GitRunner<'_> {
                 ));
             }
         };
+        repo.conversion = ConversionConfig::parse(&conversion)?;
         repo.read_snapshot = Some(snapshot);
         repo.external_attributes = external_attributes;
         Ok(())
@@ -3634,14 +3735,18 @@ impl GitRunner<'_> {
         let system = self
             .read_policy(&["var", "GIT_ATTR_SYSTEM"], SMALL_OUTPUT)
             .await?;
-        let system_unverified = system.code == Some(129);
         let system = match (
             system.code,
             system.stdout.as_slice(),
             system.stderr.as_slice(),
         ) {
             _ if system.truncated => return Err(invalid_attributes()),
-            (Some(129), [], _) | (Some(1), [], []) => None,
+            (Some(129), _, _) => {
+                return Err(GitError::Unavailable(
+                    "Git 2.42 or newer is required to verify system Git attributes policy".into(),
+                ));
+            }
+            (Some(1), [], []) => None,
             (Some(0), _, []) => {
                 let lines =
                     utf8_lines(&system, self.cwd.family()).map_err(|_| invalid_attributes())?;
@@ -3667,7 +3772,6 @@ impl GitRunner<'_> {
         Ok(ExternalAttributes {
             _user_bytes: user_bytes,
             system_bytes,
-            system_unverified,
         })
     }
 
@@ -3978,7 +4082,9 @@ impl GitRunner<'_> {
             request.git_snapshot = Some(snapshot.clone());
             request.argv.splice(
                 1..1,
-                ["-c".into(), format!("core.fileMode={}", repo.file_mode)],
+                ["-c".into(), format!("core.fileMode={}", repo.file_mode)]
+                    .into_iter()
+                    .chain(repo.conversion.args()),
             );
         }
         request.pins = self
