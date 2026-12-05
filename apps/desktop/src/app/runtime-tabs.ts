@@ -642,18 +642,23 @@ export class RuntimeTabs {
    */
   async openFullView(tabId: string): Promise<boolean> {
     const record = this.#recordOfTab(tabId);
-    const pane =
-      record &&
-      [record.primary, ...record.shown.values()].find((p) => this.#host.workspace.terminal(p));
-    if (!record || pane === undefined || record.control === undefined) return false;
+    const opener = record && this.#livePane(record);
+    if (!record || opener === undefined || record.control === undefined) return false;
+    const notice = record.split;
+    // Window choices still waiting on the host are outdated from here: what
+    // they answer later touches neither the panes nor the focus.
+    record.selection += 1;
     record.split = undefined;
     let wake: (() => void) | undefined;
     const ended = new Promise<void>((resolve) => {
       wake = resolve;
       (record.endWaiters ??= []).push(resolve);
     });
-    const done = this.detach(pane);
-    if (!done) return false;
+    const done = this.detach(opener);
+    if (!done) {
+      record.split = notice;
+      return false;
+    }
     await done;
     // The client's end is announced a round trip later; a host that never
     // answers does not hold the person back for more than a moment, and the
@@ -665,8 +670,23 @@ export class RuntimeTabs {
     await Promise.race([ended, late]);
     clearTimeout(timer);
     record.endWaiters = record.endWaiters?.filter((w) => w !== wake);
-    this.attachAgain(pane);
+    // The pane to attach again is the tab's now: a window chosen during the
+    // wait may have replaced the one the handoff began with.
+    const current = this.#owns(record) ? this.#livePane(record) : undefined;
+    if (current === undefined || !this.attachAgain(current)) {
+      record.split = notice;
+      this.#host.notify(
+        `${record.label}: could not open the full tmux view, the tab changed meanwhile. Try Open full tmux view again.`,
+      );
+      this.#publish();
+      return false;
+    }
     return true;
+  }
+
+  /** A pane of `record` that holds a terminal now: the one that opened it, else a shown one. O(P). */
+  #livePane(record: Record): PaneId | undefined {
+    return [record.primary, ...record.shown.values()].find((p) => this.#host.workspace.terminal(p));
   }
 
   /**
@@ -686,13 +706,22 @@ export class RuntimeTabs {
     return record?.detached === true ? paneId : undefined;
   }
 
-  /** The explicit Attach of a detached tab: the key and witness again. */
-  attachAgain(paneId: PaneId): void {
+  /**
+   * The explicit Attach of a detached tab: the key and witness again. `false`
+   * when it did not attach: a pane that belongs to no session says so, loudly,
+   * and one whose session is not detached has nothing to attach.
+   */
+  attachAgain(paneId: PaneId): boolean {
     const record = this.#recordOf(paneId);
-    if (!record?.detached) return;
+    if (!record) {
+      this.#host.notify("tmux: this tab has no session to attach again");
+      return false;
+    }
+    if (!record.detached) return false;
     record.detached = false;
     this.onKeptChange?.();
     this.reattach(paneId);
+    return true;
   }
 
   /**

@@ -426,7 +426,10 @@ function release(client: Client, key: string) {
  * does: its key is free at once, and the end is announced later.
  */
 function announceEnd(client: Client, event: TopologyView) {
-  const end = () => setTimeout(() => client.topology?.(event), EXIT_DELAY_MS);
+  const end = () => {
+    client.alive = false;
+    setTimeout(() => client.topology?.(event), EXIT_DELAY_MS);
+  };
   if (holdingEnds && event.kind === "ended" && event.reason === "detached") heldEnds.push(end);
   else end();
 }
@@ -783,7 +786,13 @@ export const fakeRuntimeClient: RuntimeClient = {
     const state = host(client.host);
     // The key is free at once, as the backend marks the client closing; its
     // end comes with tmux's `%exit`, a round trip later.
-    release(client, keyOf(client.host, state.instance, client.session));
+    if (holdingEnds) {
+      // The client lives until its end comes: the key is free, and a window
+      // can still be looked up through it, as with the backend's closing flag.
+      held.delete(keyOf(client.host, state.instance, client.session));
+    } else {
+      release(client, keyOf(client.host, state.instance, client.session));
+    }
     announceEnd(client, { kind: "ended", reason: "detached", lost: false });
   },
 };

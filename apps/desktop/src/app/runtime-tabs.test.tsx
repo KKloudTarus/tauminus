@@ -2138,3 +2138,47 @@ describe("the end of the control client that opened the full tmux view", () => {
     fakeRuntimeControls.holdEnds(false);
   });
 });
+
+describe("Open full tmux view while the tab's windows are chosen", () => {
+  it("attaches the tab's current pane after the handoff and drops the choice made before it", async () => {
+    const { app, bar, control } = await attachedWith(8);
+    fakeRuntimeControls.holdEnds(true);
+    fakeRuntimeControls.splitWindow(control, 0, 77);
+    await waitFor(() => expect(fullView()).not.toBeNull());
+    // A window chosen before the handoff is still waiting for the host.
+    fakeRuntimeControls.holdResolves(true);
+    barButton(4)!.click();
+    await waitFor(() => expect(fakeRuntimeControls.waitingResolves()).toBe(1));
+    fullView()!.click();
+    await waitFor(() => expect(fakeRuntimeControls.commands()).toContain(`detach ${control}`));
+    // Its answer comes during the handoff: it is discarded.
+    const before = shows().length;
+    fakeRuntimeControls.releaseResolves();
+    await settle();
+    expect(bar()?.active).toBe(0);
+    expect(shows().slice(before)).toEqual([]);
+    // A window chosen during the handoff does replace the pane.
+    fakeRuntimeControls.holdResolves(false);
+    barButton(3)!.click();
+    await waitFor(() => expect(bar()?.active).toBe(3));
+    // The old client ends: the full view opens for the pane the tab has now.
+    fakeRuntimeControls.releaseEnds();
+    await waitFor(() => expect(app.runtimeTabs.focused()).toEqual({ kind: "pty" }), PATIENT);
+    fakeRuntimeControls.holdEnds(false);
+  });
+
+  it("says so, and keeps its notice, when the tab is gone by then", async () => {
+    const { app, tabId, control } = await attachedWith(8);
+    fakeRuntimeControls.holdEnds(true);
+    fakeRuntimeControls.splitWindow(control, 0, 77);
+    await waitFor(() => expect(fullView()).not.toBeNull());
+    const opened = app.runtimeTabs.openFullView(tabId);
+    await waitFor(() => expect(fakeRuntimeControls.commands()).toContain(`detach ${control}`));
+    // The tab closes during the wait.
+    app.workspace.closeTab(tabId);
+    fakeRuntimeControls.releaseEnds();
+    await expect(opened).resolves.toBe(false);
+    expect(app.hosts.getSnapshot().notice).toContain("could not open the full tmux view");
+    fakeRuntimeControls.holdEnds(false);
+  });
+});
