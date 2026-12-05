@@ -68,17 +68,95 @@ const message: Record<PreviewFailureClass, string> = {
 const fail = (code: SessionCommandError["code"], text: string) =>
   Promise.reject(new SessionCommandError({ code, message: text }));
 
-/** `text` cut to `limit` bytes of UTF-8, without control or invisible characters. */
-export function reportUrl(text: string, limit = 200): string {
-  // eslint-disable-next-line no-control-regex
-  const clean = text.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g, "");
-  const encoder = new TextEncoder();
+/** The most code units of a URL looked at to find where its authority ends. */
+const MAX_SCAN = 8 * 1024;
+/** Shown instead of a URL that cannot be redacted with confidence. */
+const OMITTED = "[omitted]";
+
+const encoder = new TextEncoder();
+
+/** The first `limit` UTF-8 bytes of `text`, cut at a character. */
+function cutBytes(text: string, limit: number): string {
   let out = "";
-  for (const ch of clean) {
-    if (encoder.encode(out + ch).length > limit) break;
+  let bytes = 0;
+  for (const ch of text) {
+    bytes += encoder.encode(ch).length;
+    if (bytes > limit) break;
     out += ch;
   }
   return out;
+}
+
+/**
+ * What the backend shows of a blocked URL, by the same algorithm as
+ * `report_url` in the domain crate: scheme, host, port and path, never the
+ * query, the fragment or the userinfo, at most `limit` bytes of UTF-8, and
+ * no control or invisible character.
+ *
+ * It takes the raw text and prepares it itself, once: at most `MAX_SCAN`
+ * code units are looked at; leading C0 control characters and spaces go,
+ * and so do all tabs and newlines anywhere, as the engine's URL parser does
+ * before it parses. The scheme is a letter and then letters, digits, `+`,
+ * `-` or `.` up to a colon, of any length. The authority starts after the
+ * scheme and the run of `/` and `\` after it, or after a leading run of
+ * two or more slashes with no scheme, and ends at the first of `/`, `?`,
+ * `#` or `\`; everything in it up to the last `@` is dropped. With no slash
+ * after the scheme the scheme is part of that region. The end is found
+ * before the limit is applied.
+ *
+ * It fails closed, returning only `[omitted]`: when the authority end is
+ * not found within the budget, when there is no scheme and no leading `//`
+ * and an `@` appears, and when an authority holds a space or control
+ * character while an `@` appears.
+ */
+export function reportUrl(raw: string, limit = 200): string {
+  const window = raw.slice(0, MAX_SCAN);
+  const truncated = window.length < raw.length;
+  // eslint-disable-next-line no-control-regex
+  let stripped = window.replace(/^[\u0000-\u0020]+/, "");
+  // eslint-disable-next-line no-control-regex
+  if (!truncated) stripped = stripped.replace(/[\u0000-\u0020]+$/, "");
+  const text = stripped.replace(/[\t\n\r]/g, "");
+  const slashRun = (from: number) => /^[/\\]*/.exec(text.slice(from))?.[0].length ?? 0;
+
+  const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:/.exec(text)?.[0].length;
+  let keep = 0;
+  if (scheme !== undefined) {
+    const run = slashRun(scheme);
+    keep = run > 0 ? scheme + run : 0;
+  } else {
+    const run = slashRun(0);
+    keep = run >= 2 ? run : 0;
+  }
+  const regionFrom = keep;
+  const hasAt = text.includes("@");
+  if (scheme === undefined && keep === 0 && hasAt) return OMITTED;
+  const found = text.slice(regionFrom).search(/[/?#\\]/);
+  let end: number;
+  if (found >= 0) end = regionFrom + found;
+  else if (truncated) return OMITTED;
+  else end = text.length;
+  const region = text.slice(regionFrom, end);
+  // eslint-disable-next-line no-control-regex
+  if (keep > 0 && hasAt && /[\u0000-\u0020\u007f]/.test(region)) return OMITTED;
+  const at = region.lastIndexOf("@");
+  const hostFrom = at >= 0 ? regionFrom + at + 1 : regionFrom;
+  let shown = cutBytes(text.slice(0, keep), limit);
+  shown += cutBytes(text.slice(hostFrom, end), limit - byteLength(shown));
+  const tail = cutBytes(text.slice(end), limit - byteLength(shown));
+  const query = tail.search(/[?#]/);
+  shown += query >= 0 ? tail.slice(0, query) : tail;
+  return clean(shown, limit);
+}
+
+function byteLength(text: string): number {
+  return encoder.encode(text).length;
+}
+
+function clean(text: string, limit: number): string {
+  // eslint-disable-next-line no-control-regex
+  const kept = text.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g, "");
+  return cutBytes(kept, limit);
 }
 
 /**
@@ -177,7 +255,7 @@ export function fakePreview(
       const found = view(id);
       const path = addressPath(found.origin, found.destination, address);
       if (path === null) {
-        sinks.get(id)?.({ kind: "blocked", url: reportUrl(address) });
+        sinks.get(id)?.({ kind: "blocked", url: reportUrl(address), suppressed: 0 });
         return fail("invalid_argument", "outside this preview");
       }
       found.path = path;

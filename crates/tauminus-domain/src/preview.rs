@@ -305,27 +305,20 @@ fn judge(head: &[u8], policy: HeadPolicy) -> Result<HeadInfo, Refusal> {
             // Also a space before the colon.
             return Err(Refusal::new(C::Syntax, 400));
         }
-        if name.eq_ignore_ascii_case(b"host") {
-            hosts.push(value);
-        } else if name.eq_ignore_ascii_case(b"content-length") {
-            lengths.push(value);
-        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            encodings.push(value);
-        } else if name.eq_ignore_ascii_case(b"upgrade") {
-            upgrades.push(value);
-        } else if name.eq_ignore_ascii_case(b"sec-fetch-site") {
-            fetch_sites.push(value);
-        } else if name.eq_ignore_ascii_case(b"origin") {
-            origins.push(value);
-        } else if [
-            &b"x-http-method-override"[..],
-            b"x-method-override",
-            b"x-http-method",
-        ]
-        .iter()
-        .any(|n| name.eq_ignore_ascii_case(n))
-        {
-            overrides = true;
+        match classify(name) {
+            None => {}
+            // Spelled with an underscore: a parser that folds `_` to `-`
+            // reads it as the header it aliases, and this check would not.
+            Some(known) if name.contains(&b'_') && known != Known::Override => {
+                return Err(Refusal::new(C::Syntax, 400));
+            }
+            Some(Known::Host) => hosts.push(value),
+            Some(Known::Length) => lengths.push(value),
+            Some(Known::Encoding) => encodings.push(value),
+            Some(Known::Upgrade) => upgrades.push(value),
+            Some(Known::FetchSite) => fetch_sites.push(value),
+            Some(Known::Origin) => origins.push(value),
+            Some(Known::Override) => overrides = true,
         }
     }
 
@@ -346,6 +339,71 @@ fn judge(head: &[u8], policy: HeadPolicy) -> Result<HeadInfo, Refusal> {
         _ => return Err(Refusal::new(C::Syntax, 400)),
     };
     Ok(HeadInfo { body, upgrade })
+}
+
+/// The headers this module reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    Host,
+    Length,
+    Encoding,
+    Upgrade,
+    FetchSite,
+    Origin,
+    /// A method override header: `GET` that a framework reads as a write.
+    Override,
+}
+
+/// The header names this module reads, in their folded spelling (see
+/// [`fold`]).
+const KNOWN: [(&[u8], Known); 6] = [
+    (b"host", Known::Host),
+    (b"content-length", Known::Length),
+    (b"transfer-encoding", Known::Encoding),
+    (b"upgrade", Known::Upgrade),
+    (b"sec-fetch-site", Known::FetchSite),
+    (b"origin", Known::Origin),
+];
+
+/// The method override header names, folded. The one list: the head check
+/// reads it for `GET`s and nothing else spells them.
+const OVERRIDE_HEADERS: [&[u8]; 3] = [
+    b"x-http-method-override",
+    b"x-method-override",
+    b"x-http-method",
+];
+
+/// The one fold of a header name byte: `_` to `-`, ASCII lowercase. A
+/// parser that maps `_` to `-` (CGI and Rack style environments) reads
+/// `Content_Length` as `Content-Length`, so every check compares names
+/// through this fold, and a name that needed the `_` to match is refused
+/// unless it only names an override header.
+const fn fold(b: u8) -> u8 {
+    if b == b'_' {
+        b'-'
+    } else {
+        b.to_ascii_lowercase()
+    }
+}
+
+/// Whether `name`, folded, is `folded_want`. O(name length), no allocation.
+fn folds_to(name: &[u8], folded_want: &[u8]) -> bool {
+    name.len() == folded_want.len() && name.iter().zip(folded_want).all(|(a, b)| fold(*a) == *b)
+}
+
+/// Which header `name` is, by its fold. O(1): nine comparisons, each ending
+/// at the first byte that differs.
+fn classify(name: &[u8]) -> Option<Known> {
+    KNOWN
+        .iter()
+        .find(|(want, _)| folds_to(name, want))
+        .map(|(_, known)| *known)
+        .or_else(|| {
+            OVERRIDE_HEADERS
+                .iter()
+                .any(|want| folds_to(name, want))
+                .then_some(Known::Override)
+        })
 }
 
 /// Exactly one Host header, naming this listener.
@@ -494,11 +552,38 @@ fn looks_like_request_line(line: &[u8]) -> bool {
     end > 0 && end <= MAX_METHOD && end < line.len() && is_token(&line[..end])
 }
 
+/// Whether no trailer line names a header that frames or routes a request:
+/// Host, Content-Length, Transfer-Encoding or Upgrade, in any spelling the
+/// fold reads as one. A host that merges trailers into the headers of the
+/// request would otherwise take a second Host or length from them, after
+/// the head was judged. O(trailer bytes).
+fn trailers_allowed(trailers: &[u8]) -> bool {
+    trailers
+        .split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter_map(|line| line.iter().position(|b| *b == b':').map(|at| &line[..at]))
+        .all(|name| {
+            !matches!(
+                classify(trim_ows(name)),
+                Some(Known::Host | Known::Length | Known::Encoding | Known::Upgrade)
+            )
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes `syntax_error` looked at on this thread, for a test that the
+    /// trailer scan is linear.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A byte or line ending RFC 9110 does not allow in `head[from..]`.
 /// Looks one byte before `from`, so a CR and LF split across two reads are
 /// seen together.
 fn syntax_error(head: &[u8], from: usize) -> Option<Refusal> {
     let start = from.saturating_sub(1);
+    #[cfg(test)]
+    SCANNED.with(|n| n.set(n.get() + head.len().saturating_sub(start)));
     for i in start..head.len() {
         let b = head[i];
         let bad = is_forbidden_control(b)
@@ -823,13 +908,18 @@ impl HeadGate {
                     memmem::find(&self.held[from..], b"\r\n\r\n").map(|i| from + i + 4)
                 };
                 let Some(end) = ended else {
-                    if syntax_error(&self.held, 0).is_some() || self.held.len() >= MAX_HEAD {
+                    // Only the bytes this read added: O(n) over all reads.
+                    let found = syntax_error(&self.held, self.scanned);
+                    self.scanned = self.held.len();
+                    if found.is_some() || self.held.len() >= MAX_HEAD {
                         return Err(broken(self));
                     }
                     return Ok(take);
                 };
                 self.held.truncate(end);
-                if syntax_error(&self.held, 0).is_some() {
+                if syntax_error(&self.held, self.scanned.min(end)).is_some()
+                    || !trailers_allowed(&self.held)
+                {
                     return Err(broken(self));
                 }
                 self.pass_held(out);
@@ -1054,18 +1144,137 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
         .then(|| &text[prefix.len()..])
 }
 
-/// A URL the view blocked, safe to show: no control or invisible
-/// character, cut to 200 bytes.
-pub fn report_url(url: &str) -> String {
-    let mut cleaned = clean_text(url, usize::MAX);
-    if cleaned.len() > 200 {
-        let mut end = 200;
-        while !cleaned.is_char_boundary(end) {
-            end -= 1;
-        }
-        cleaned.truncate(end);
+/// The most bytes of a blocked URL that are ever shown or copied.
+const MAX_REPORTED: usize = 200;
+/// The most bytes of a blocked URL that are ever looked at to find where its
+/// authority ends. An authority that does not end inside them is not shown.
+const MAX_SCAN: usize = 8 * 1024;
+/// Shown instead of a URL that cannot be redacted with confidence: its
+/// authority end is not within [`MAX_SCAN`] bytes, or it has no scheme and
+/// an `@`.
+const OMITTED: &str = "[omitted]";
+
+/// `url` cut to at most `max` bytes at a char boundary.
+fn cut(url: &str, max: usize) -> &str {
+    let mut end = url.len().min(max);
+    while !url.is_char_boundary(end) {
+        end -= 1;
     }
-    cleaned
+    &url[..end]
+}
+
+/// The length of a leading `scheme:`, colon included: a letter, then
+/// letters, digits, `+`, `-` or `.` without a length limit of its own (the
+/// scan budget bounds it), then the colon.
+fn scheme_prefix(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if !bytes.first()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let colon = bytes
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))?;
+    (bytes[colon] == b':').then_some(colon + 1)
+}
+
+/// The length of the run of `/` and `\` at the start of `bytes`, which the
+/// engine reads as the same slash.
+fn slash_run(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take_while(|b| matches!(b, b'/' | b'\\'))
+        .count()
+}
+
+/// A URL the view blocked, safe to show: scheme, host, port and path only.
+/// The query, the fragment and the userinfo (`user:password@`) are left
+/// out, since each can carry a token, and no control or invisible character
+/// is kept. At most 200 bytes are shown.
+///
+/// A redactor never treats text it did not parse as safe, so this function
+/// takes the raw text, from the engine or from the address field, and does
+/// all of its own preparation, once, so no caller can forget it:
+///
+/// 1. At most [`MAX_SCAN`] bytes of the input are looked at.
+/// 2. The text is normalized as the engine's URL parser does before it
+///    parses: leading C0 control characters and spaces go, and so do all
+///    ASCII tabs and newlines, anywhere. So `\thttps://u:p@h/` and
+///    `https://us\ner:pw@h/` are read as the engine reads them.
+/// 3. The scheme is a letter and then letters, digits, `+`, `-` or `.`, up
+///    to a colon, of any length. The authority starts after the scheme and
+///    the run of `/` and `\` that follows it (the engine ignores extra
+///    slashes after a special scheme), or after a leading run of two or more
+///    slashes with no scheme. It ends at the first of `/`, `?`, `#` or
+///    `\`. Everything in it up to the last `@` is dropped. If no slash
+///    follows the scheme, the scheme is part of that region, since
+///    `https:u:p@h/` has a userinfo too.
+/// 4. The end of the authority is found before the display limit is
+///    applied, so the limit never cuts inside it.
+///
+/// It fails closed: it returns only [`OMITTED`], and nothing of the input,
+/// when the authority end is not found within the scan budget, when no
+/// scheme and no leading `//` can be established and an `@` appears in the
+/// scanned text, and when an authority holds a space or control character
+/// while an `@` appears somewhere, which no parser accepts. Cost:
+/// O([`MAX_SCAN`]) time, O(200) copied.
+pub fn report_url(raw: &str) -> String {
+    let window = cut(raw, MAX_SCAN);
+    let truncated = window.len() < raw.len();
+    let stripped = window.trim_start_matches(|c: char| c <= ' ');
+    let stripped = if truncated {
+        stripped
+    } else {
+        stripped.trim_end_matches(|c: char| c <= ' ')
+    };
+    let text: String = stripped
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let bytes = text.as_bytes();
+
+    // What precedes the authority and stays (`scheme://`, `//`), and where
+    // the region that may hold a userinfo starts.
+    let scheme = scheme_prefix(&text);
+    let (keep, region_from) = match scheme {
+        Some(s) => match slash_run(&bytes[s..]) {
+            0 => (0, 0),
+            run => (s + run, s + run),
+        },
+        None => match slash_run(bytes) {
+            0 | 1 => (0, 0),
+            run => (run, run),
+        },
+    };
+    let has_at = bytes.contains(&b'@');
+    if scheme.is_none() && keep == 0 && has_at {
+        // Not a URL this can read, and it may carry a userinfo.
+        return OMITTED.to_owned();
+    }
+    let end = match bytes[region_from..]
+        .iter()
+        .position(|b| matches!(b, b'/' | b'?' | b'#' | b'\\'))
+    {
+        Some(at) => region_from + at,
+        None if truncated => return OMITTED.to_owned(),
+        None => bytes.len(),
+    };
+    let region = &text[region_from..end];
+    if keep > 0 && has_at && region.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        // `https:/ /u:p@h`: no parser takes that for an authority, and the
+        // `@` that follows is not known to be path.
+        return OMITTED.to_owned();
+    }
+    let host_from = region
+        .rfind('@')
+        .map_or(region_from, |at| region_from + at + 1);
+    let mut shown = String::with_capacity(MAX_REPORTED);
+    shown.push_str(cut(&text[..keep], MAX_REPORTED));
+    shown.push_str(cut(&text[host_from..end], MAX_REPORTED - shown.len()));
+    // The path, without its query and fragment. `end` stands on the
+    // terminator, which is `?` or `#` when the authority is followed by one.
+    let tail = cut(&text[end..], MAX_REPORTED - shown.len());
+    shown.push_str(tail.find(['?', '#']).map_or(tail, |at| &tail[..at]));
+    clean_text(&shown, MAX_REPORTED)
 }
 
 #[cfg(test)]
