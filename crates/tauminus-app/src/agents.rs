@@ -20,6 +20,23 @@
 //! one that runs: no journal reader and no process check is started (see
 //! [`AgentSessions::follow_journal`]), and a row says so by what it tracks.
 //!
+//! Evidence that arrives while the host's link is down is dropped, and this
+//! use case does not keep it or replay it: a reader of the journal or a
+//! process check that is connected later has to replay what it missed after
+//! the link is back (the journal's own position gives the place), or the
+//! record stays stale until fresh evidence comes.
+//!
+//! What the agent's own channels say is advisory. A journal line is
+//! authenticated only by the launch key, which sits in the agent's
+//! environment and in the session's, so any program that runs as the same
+//! user can write a line for it. OSC 7501 reaches the app through the pane's
+//! tty, where anything that prints to the pane can write it. Such status
+//! shows a row and may let the user decide, and it must not by itself unlock
+//! an unattended send once [`AgentSessions::gate`] has a production caller
+//! (ADR 0038). [`agent_gate::check`] passes Hook and OSC 7501 status today;
+//! before a send path calls the gate unattended it has to ask for more: a
+//! source a program in the pane cannot forge, or the user's confirmation.
+//!
 //! # Nothing disappears
 //!
 //! A lost link marks every record of the host stale, and a detached session
@@ -368,8 +385,9 @@ impl AgentSessions {
     ///
     /// # Errors
     /// The runtime's, and [`AgentError::Duplicate`] when the runtime gives a
-    /// key that has a record already (that record is left alone) or a launch
-    /// key that does (the new session is ended).
+    /// key that has a record already (that record is left alone). A launch
+    /// key that a record has already is no error: the session is listed
+    /// without it, and nothing is ended.
     pub async fn start(&self, request: StartRequest) -> Result<SessionKey, AgentError> {
         let start = AgentStart {
             host: request.host.clone(),
@@ -641,6 +659,10 @@ impl AgentSessions {
 
     /// Applies what the journal reader of `host` passes on. An item for a
     /// launch with no record, or a record on another host, changes nothing.
+    /// An evidence item that comes while the host's link is down is dropped
+    /// and is not replayed here: the reader replays after the reconnect. Hook
+    /// status is advisory, since the launch key that authenticates a line is in
+    /// the agent's environment (see the module's Evidence section).
     ///
     /// The launch key is the record's generation: it names one launch, so a
     /// hook line reaches the record of that launch, attached or not, and no
@@ -768,8 +790,9 @@ impl AgentSessions {
     /// stream's reports come through [`Self::pane`], which knows their stream,
     /// and a hook's through [`Self::journal`], which knows their launch. The
     /// record is found and changed in one step, and a report is dropped while
-    /// the host's link is down. No process check runs in this build, so
-    /// nothing calls this yet.
+    /// the host's link is down, and is not replayed here: a process check
+    /// reports again after the reconnect. No process check runs in this build,
+    /// so nothing calls this yet.
     ///
     /// # Errors
     /// [`AgentError::NotFound`].

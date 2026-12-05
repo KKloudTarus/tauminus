@@ -66,6 +66,9 @@ pub const fn check(state: &AgentState) -> Result<(), Refusal> {
         Activity::Working | Activity::Idle => {}
     }
     match state.source() {
+        // Both are written by the agent's own channels (the launch key in its
+        // environment, the pane's tty): advisory, and no proof against a
+        // program that runs as the same user (ADR 0038).
         Some(Source::Hook | Source::Osc7501) => Ok(()),
         Some(Source::Screen | Source::Weak | Source::Process) | None => Err(Refusal::Inferred),
     }
