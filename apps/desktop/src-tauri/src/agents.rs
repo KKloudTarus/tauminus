@@ -354,6 +354,13 @@ impl AgentRuntime for GuardedHostGate {
     fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         self.inner.discard(key)
     }
+
+    /// What the runtime kept of the host's unconfirmed starts goes with the
+    /// host: the wrapper hides the runtime from the link watcher, so it
+    /// passes the removal on.
+    fn host_removed(&self, host: &HostRef) {
+        self.inner.host_removed(host);
+    }
 }
 
 /// The runtime of a build where the saved hosts or the host checks could not

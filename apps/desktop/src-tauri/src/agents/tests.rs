@@ -290,6 +290,8 @@ mod runtime {
         starts: Mutex<Vec<(HostRef, AgentTmuxStart)>>,
         keys: Mutex<Vec<(SessionKey, Option<PaneId>, CancelKey)>>,
         ended: Mutex<Vec<SessionKey>>,
+        /// The session is made and the reply is lost.
+        lose_replies: std::sync::atomic::AtomicBool,
     }
 
     impl AgentTmux for Tmux {
@@ -303,7 +305,11 @@ mod runtime {
                 .unwrap()
                 .push((host.clone(), start.clone()));
             let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+            let lost = self.lose_replies.load(Ordering::Relaxed);
             Box::pin(async move {
+                if lost {
+                    return Err(AgentRuntimeError::MayExist("the reply was lost".into()));
+                }
                 Ok(AgentTmuxCreated {
                     key: SessionKey::new(
                         host.clone(),
@@ -340,7 +346,8 @@ mod runtime {
             _host: &'a HostRef,
             _session: &'a tauminus_domain::agent_launch::LaunchToken,
         ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
-            Box::pin(async { Ok(None) })
+            // The host cannot be asked: what a lost reply leaves in doubt.
+            Box::pin(async { Err(AgentRuntimeError::Unavailable("not connected".into())) })
         }
     }
 
@@ -612,6 +619,61 @@ mod runtime {
         let watching = state.watching.lock().unwrap();
         assert!(watching.contains_key(&HostId::parse("web").unwrap()));
         assert!(!watching.contains_key(&HostId::parse("prod").unwrap()));
+    }
+
+    /// Through the production wrapper: 16 unconfirmed starts on a host fill
+    /// that host's own share and no other's, and when the host is removed
+    /// (the link watcher tells the use case, which tells the wrapper, which
+    /// tells the runtime) its share is free again.
+    #[tokio::test]
+    async fn the_unconfirmed_starts_of_a_removed_host_are_forgotten_through_the_wrapper() {
+        struct Open;
+        impl HostGuards for Open {
+            fn guarded<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<bool, String>> {
+                Box::pin(async { Ok(false) })
+            }
+        }
+        let tmux = Arc::new(Tmux::default());
+        let runtime: Arc<dyn AgentRuntime> = Arc::new(tauminus_agents::TmuxAgentRuntime::new(
+            Arc::new(Inventory),
+            Arc::clone(&tmux) as Arc<dyn AgentTmux>,
+        ));
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(GuardedHostGate::new(runtime, Arc::new(Open))),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1_700_000_000_000),
+        ));
+        let request = |host: &str, n: usize| StartRequest {
+            host: HostRef::Saved(HostId::parse(host).unwrap()),
+            cli: AgentCli::Codex,
+            args: vec![format!("--n{n}")],
+            project: None,
+            folder: None,
+            executable: None,
+        };
+        tmux.lose_replies.store(true, Ordering::Relaxed);
+        for n in 0..16 {
+            let lost = sessions.start(request("web", n)).await;
+            assert!(matches!(
+                lost,
+                Err(AgentError::Runtime(AgentRuntimeError::MayExist(_)))
+            ));
+        }
+        // The host's share is full, another host's is not.
+        tmux.lose_replies.store(false, Ordering::Relaxed);
+        assert!(sessions.start(request("web", 99)).await.is_err());
+        sessions.start(request("db", 0)).await.unwrap();
+
+        // The host is removed: its link's status channel closes.
+        let (gone, status) =
+            tokio::sync::watch::channel(tauminus_app::host_links::LinkStatus::Idle);
+        let watch = sessions.watch_link(HostId::parse("web").unwrap(), status);
+        drop(gone);
+        tokio::time::timeout(std::time::Duration::from_secs(1), watch)
+            .await
+            .unwrap()
+            .unwrap();
+        sessions.start(request("web", 100)).await.unwrap();
     }
 
     #[tokio::test]

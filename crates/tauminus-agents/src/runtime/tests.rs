@@ -55,6 +55,15 @@ struct Tmux {
     /// The host cannot be asked to look for a session.
     lookup_fails: Mutex<bool>,
     finds: Mutex<usize>,
+    /// Looks for a session wait here until released: a retry mid-lookup.
+    hold_finds: Mutex<bool>,
+    find_entered: tokio::sync::Notify,
+    find_release: tokio::sync::Notify,
+    /// Starts wait here after the host made the session, until released: a
+    /// start with its request out.
+    hold_starts: Mutex<bool>,
+    start_entered: tokio::sync::Notify,
+    start_release: tokio::sync::Notify,
 }
 
 impl AgentTmux for Tmux {
@@ -91,6 +100,10 @@ impl AgentTmux for Tmux {
                 pane: Some(PaneId(7)),
             };
             self.made.lock().unwrap().push((session, created.clone()));
+            if *self.hold_starts.lock().unwrap() {
+                self.start_entered.notify_one();
+                self.start_release.notified().await;
+            }
             if lost {
                 return Err(AgentRuntimeError::MayExist("reply lost".into()));
             }
@@ -113,6 +126,10 @@ impl AgentTmux for Tmux {
             .find(|(token, _)| token == session)
             .map(|(_, created)| created.clone());
         Box::pin(async move {
+            if *self.hold_finds.lock().unwrap() {
+                self.find_entered.notify_one();
+                self.find_release.notified().await;
+            }
             if failed {
                 return Err(AgentRuntimeError::Unavailable("not connected".into()));
             }
@@ -607,7 +624,7 @@ async fn a_retry_whose_listing_finds_no_session_starts_fresh_and_drops_the_attem
     assert_eq!(starts.len(), 2);
     assert_ne!(starts[0].1.session, starts[1].1.session);
     assert_eq!(started.agent, starts[1].1.agent);
-    assert!(world.runtime.pending().is_empty());
+    assert!(world.runtime.registry().entries.is_empty());
 }
 
 #[tokio::test]
@@ -640,7 +657,7 @@ async fn an_unconfirmed_start_is_not_taken_for_another_kind_of_start() {
     world.runtime.start(&elsewhere).await.unwrap();
     assert_eq!(world.tmux.starts.lock().unwrap().len(), 4);
     assert_eq!(*world.tmux.finds.lock().unwrap(), 0);
-    assert_eq!(world.runtime.pending().len(), 1);
+    assert_eq!(world.runtime.registry().entries.len(), 1);
 }
 
 #[tokio::test]
@@ -667,9 +684,41 @@ async fn the_unconfirmed_starts_are_bounded_and_a_removed_host_drops_its_own() {
     world
         .runtime
         .host_removed(&HostRef::Saved(HostId::parse("db-9").unwrap()));
-    assert_eq!(world.runtime.pending().len(), MAX_PENDING);
+    assert_eq!(world.runtime.registry().entries.len(), MAX_PENDING);
     world.runtime.host_removed(&web());
-    assert!(world.runtime.pending().is_empty());
+    assert!(world.runtime.registry().entries.is_empty());
+}
+
+/// The cap is a host's own: a host full of unconfirmed starts does not keep
+/// another from starting.
+#[tokio::test]
+async fn one_host_full_of_unconfirmed_starts_does_not_stop_another_from_starting() {
+    let world = world();
+    *world.tmux.lose_reply.lock().unwrap() = true;
+    *world.tmux.lookup_fails.lock().unwrap() = true;
+    for n in 0..MAX_PENDING {
+        let flag = format!("--n{n}");
+        assert!(
+            world
+                .runtime
+                .start(&start(AgentCli::Codex, &[&flag]))
+                .await
+                .is_err()
+        );
+    }
+    *world.tmux.lose_reply.lock().unwrap() = false;
+    let mut other = start(AgentCli::Codex, &[]);
+    other.host = HostRef::Saved(HostId::parse("db-1").unwrap());
+    world.runtime.start(&other).await.unwrap();
+    // The full host is still refused, and goes on once it is settled.
+    let refused = world
+        .runtime
+        .start(&start(AgentCli::Codex, &["--more"]))
+        .await;
+    assert!(
+        matches!(refused, Err(AgentRuntimeError::Failed(_))),
+        "{refused:?}"
+    );
 }
 
 /// Through the use case: a start that errors makes no row, and the retry that
@@ -711,4 +760,357 @@ async fn a_lost_reply_then_a_reconnect_and_a_retry_leave_one_session_and_one_row
     let rows = sessions.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].key, key);
+}
+
+// The ordering model. The runtime keeps, for each start that may have made a
+// session the list does not show, one entry with that session's own tokens,
+// until the host answered about that session; a retry claims one entry at a
+// time. These tests run every ordering of the events that can interleave and
+// check the invariants after each event:
+//
+// - no session of the host exists that has neither a row nor an entry of its
+//   own (unless its host was removed, which drops its entries);
+// - no session has two rows, and no row is for a session that does not exist;
+// - no entry is left claimed or in flight when nothing is running;
+// - no entry stands for a session that a successful lookup could find and
+//   that has a row.
+
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    /// A start whose reply arrives.
+    StartOk,
+    /// A start whose session is made and whose reply is lost.
+    StartLost,
+    /// A start the host refuses: nothing is made.
+    StartRefused,
+    /// Two starts of the one request with their requests out together, each
+    /// making a session and losing its reply.
+    StartLostTwice,
+    LookupDown,
+    LookupUp,
+    HostRemoved,
+}
+
+const EVENTS: [Event; 7] = [
+    Event::StartOk,
+    Event::StartLost,
+    Event::StartRefused,
+    Event::StartLostTwice,
+    Event::LookupDown,
+    Event::LookupUp,
+    Event::HostRemoved,
+];
+
+fn request() -> tauminus_app::agents::StartRequest {
+    tauminus_app::agents::StartRequest {
+        host: web(),
+        cli: AgentCli::Codex,
+        args: Vec::new(),
+        project: None,
+        folder: Some("/srv/web".into()),
+        executable: None,
+    }
+}
+
+/// Every sequence of up to `length` events.
+fn orderings(length: usize) -> Vec<Vec<Event>> {
+    let mut all = vec![Vec::new()];
+    let mut layer = vec![Vec::new()];
+    for _ in 0..length {
+        let mut next = Vec::new();
+        for sequence in &layer {
+            for event in EVENTS {
+                let mut longer = sequence.clone();
+                longer.push(event);
+                next.push(longer);
+            }
+        }
+        all.extend(next.iter().cloned());
+        layer = next;
+    }
+    all
+}
+
+async fn replay(sequence: &[Event]) {
+    use std::collections::HashSet;
+    use tauminus_app::agents::AgentSessions;
+    use tauminus_app::{SessionConfig, SessionManager};
+    use tauminus_domain::agent_status::HostTime;
+
+    let world = world();
+    let tmux = Arc::clone(&world.tmux);
+    let runtime = Arc::new(world.runtime);
+    let sessions = Arc::new(AgentSessions::new(
+        Arc::clone(&runtime) as Arc<dyn AgentRuntime>,
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        || HostTime(1),
+    ));
+    let mut forgotten: HashSet<String> = HashSet::new();
+    let mut sent = 0;
+    for (at, event) in sequence.iter().enumerate() {
+        let step = format!("{sequence:?} at {at}");
+        match event {
+            Event::StartOk | Event::StartLost | Event::StartRefused => {
+                *tmux.lose_reply.lock().unwrap() = matches!(event, Event::StartLost);
+                *tmux.answer.lock().unwrap() = matches!(event, Event::StartRefused)
+                    .then(|| AgentRuntimeError::Failed("refused".into()));
+                let before = tmux.starts.lock().unwrap().len();
+                let _ = sessions.start(request()).await;
+                sent += tmux.starts.lock().unwrap().len() - before;
+            }
+            Event::StartLostTwice => {
+                *tmux.lose_reply.lock().unwrap() = true;
+                *tmux.answer.lock().unwrap() = None;
+                *tmux.hold_starts.lock().unwrap() = true;
+                let before = tmux.starts.lock().unwrap().len();
+                let calls: Vec<_> = (0..2)
+                    .map(|_| {
+                        let sessions = Arc::clone(&sessions);
+                        tokio::spawn(async move { sessions.start(request()).await })
+                    })
+                    .collect();
+                // Each is held with its request out, unless it was refused at
+                // once because an earlier one it must settle first cannot be
+                // asked about: those end without sending.
+                for _ in 0..30 {
+                    tokio::task::yield_now().await;
+                }
+                *tmux.hold_starts.lock().unwrap() = false;
+                for _ in 0..2 {
+                    tmux.start_release.notify_one();
+                }
+                for call in calls {
+                    let _ = call.await;
+                }
+                sent += tmux.starts.lock().unwrap().len() - before;
+            }
+            Event::LookupDown => *tmux.lookup_fails.lock().unwrap() = true,
+            Event::LookupUp => *tmux.lookup_fails.lock().unwrap() = false,
+            Event::HostRemoved => {
+                runtime.host_removed(&web());
+                forgotten.extend(
+                    tmux.made
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(token, _)| token.as_str().to_owned()),
+                );
+            }
+        }
+        let rows: Vec<_> = sessions.rows().into_iter().map(|row| row.key).collect();
+        let made = tmux.made.lock().unwrap().clone();
+        let entries = runtime.registry().entries.clone();
+        for (token, created) in &made {
+            let has_row = rows.contains(&created.key);
+            let has_entry = entries.iter().any(|e| &e.tokens.session == token);
+            assert!(
+                has_row || has_entry || forgotten.contains(token.as_str()),
+                "a session with neither a row nor an entry: {step}"
+            );
+            assert!(
+                !(has_row && has_entry),
+                "a session with a row still has an entry: {step}"
+            );
+        }
+        let unique: HashSet<_> = rows.iter().collect();
+        assert_eq!(unique.len(), rows.len(), "two rows for one session: {step}");
+        assert!(
+            rows.iter()
+                .all(|key| made.iter().any(|(_, created)| &created.key == key)),
+            "a row for a session that does not exist: {step}"
+        );
+        assert!(
+            entries.iter().all(|e| e.phase == Phase::Unsettled),
+            "an entry is left claimed or in flight: {step}"
+        );
+        assert!(made.len() <= sent, "a session no start made: {step}");
+    }
+}
+
+#[tokio::test]
+async fn every_ordering_of_starts_lost_replies_and_lookups_keeps_the_invariants() {
+    let all = orderings(5);
+    assert_eq!(all.len(), 1 + 7 + 49 + 343 + 2401 + 16807);
+    for sequence in all {
+        replay(&sequence).await;
+    }
+}
+
+/// With the lookup up, one retry settles one start: the sessions of two lost
+/// starts of one request are adopted by two retries, one each, and nothing is
+/// started on top of them.
+#[tokio::test]
+async fn two_lost_starts_of_one_request_are_settled_by_their_own_tokens_one_retry_each() {
+    use tauminus_app::agents::AgentSessions;
+    use tauminus_app::{SessionConfig, SessionManager};
+    use tauminus_domain::agent_status::HostTime;
+
+    let world = world();
+    let tmux = Arc::clone(&world.tmux);
+    let runtime = Arc::new(world.runtime);
+    let sessions = Arc::new(AgentSessions::new(
+        Arc::clone(&runtime) as Arc<dyn AgentRuntime>,
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        || HostTime(1),
+    ));
+    *tmux.lose_reply.lock().unwrap() = true;
+    *tmux.lookup_fails.lock().unwrap() = true;
+    // Two starts at once, each making a session and losing its reply: both
+    // have their request out before either answers.
+    *tmux.hold_starts.lock().unwrap() = true;
+    let a = tokio::spawn({
+        let sessions = Arc::clone(&sessions);
+        async move { sessions.start(request()).await }
+    });
+    let b = tokio::spawn({
+        let sessions = Arc::clone(&sessions);
+        async move { sessions.start(request()).await }
+    });
+    tmux.start_entered.notified().await;
+    tmux.start_entered.notified().await;
+    assert_eq!(runtime.registry().entries.len(), 2);
+    *tmux.hold_starts.lock().unwrap() = false;
+    tmux.start_release.notify_one();
+    tmux.start_release.notify_one();
+    assert!(a.await.unwrap().is_err() && b.await.unwrap().is_err());
+    assert_eq!(tmux.made.lock().unwrap().len(), 2);
+    assert_eq!(runtime.registry().entries.len(), 2);
+
+    // The lookup works again; both retries look at once and are held there.
+    *tmux.lose_reply.lock().unwrap() = false;
+    *tmux.lookup_fails.lock().unwrap() = false;
+    *tmux.hold_finds.lock().unwrap() = true;
+    let first = tokio::spawn({
+        let sessions = Arc::clone(&sessions);
+        async move { sessions.start(request()).await }
+    });
+    tmux.find_entered.notified().await;
+    let second = tokio::spawn({
+        let sessions = Arc::clone(&sessions);
+        async move { sessions.start(request()).await }
+    });
+    tmux.find_entered.notified().await;
+    // Each holds a different entry: both are claimed.
+    assert!(
+        runtime
+            .registry()
+            .entries
+            .iter()
+            .all(|e| e.phase == Phase::Claimed)
+    );
+    tmux.find_release.notify_waiters();
+    tmux.find_release.notify_one();
+    tmux.find_release.notify_one();
+    let (first, second) = (
+        first.await.unwrap().unwrap(),
+        second.await.unwrap().unwrap(),
+    );
+    assert_ne!(first, second, "one session each");
+    assert_eq!(
+        tmux.starts.lock().unwrap().len(),
+        2,
+        "nothing was started on top"
+    );
+    assert_eq!(sessions.rows().len(), 2);
+    assert!(runtime.registry().entries.is_empty());
+}
+
+/// A retry that is dropped while it looks puts its claim back, and a start
+/// that is dropped with its request out leaves its entry for a retry.
+#[tokio::test]
+async fn a_dropped_retry_or_start_leaves_its_entry_for_the_next_retry() {
+    use tauminus_app::agents::AgentSessions;
+    use tauminus_app::{SessionConfig, SessionManager};
+    use tauminus_domain::agent_status::HostTime;
+
+    let world = world();
+    let tmux = Arc::clone(&world.tmux);
+    let runtime = Arc::new(world.runtime);
+    let sessions = Arc::new(AgentSessions::new(
+        Arc::clone(&runtime) as Arc<dyn AgentRuntime>,
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        || HostTime(1),
+    ));
+    // A start with its request out: the host made the session, the task ends.
+    *tmux.hold_starts.lock().unwrap() = true;
+    let started = tokio::spawn({
+        let sessions = Arc::clone(&sessions);
+        async move { sessions.start(request()).await }
+    });
+    tmux.start_entered.notified().await;
+    assert_eq!(runtime.registry().entries[0].phase, Phase::InFlight);
+    started.abort();
+    let _ = started.await;
+    *tmux.hold_starts.lock().unwrap() = false;
+    assert_eq!(runtime.registry().entries.len(), 1);
+    assert_eq!(runtime.registry().entries[0].phase, Phase::Unsettled);
+    assert_eq!(sessions.rows(), []);
+
+    // A retry that is dropped mid-lookup gives its claim back.
+    *tmux.hold_finds.lock().unwrap() = true;
+    let retry = tokio::spawn({
+        let sessions = Arc::clone(&sessions);
+        async move { sessions.start(request()).await }
+    });
+    tmux.find_entered.notified().await;
+    assert_eq!(runtime.registry().entries[0].phase, Phase::Claimed);
+    retry.abort();
+    let _ = retry.await;
+    *tmux.hold_finds.lock().unwrap() = false;
+    assert_eq!(runtime.registry().entries[0].phase, Phase::Unsettled);
+
+    // The next retry adopts the session the dropped start made: one row.
+    let key = sessions.start(request()).await.unwrap();
+    assert_eq!(tmux.starts.lock().unwrap().len(), 1);
+    assert_eq!(sessions.rows().len(), 1);
+    assert_eq!(sessions.rows()[0].key, key);
+    assert!(runtime.registry().entries.is_empty());
+}
+
+/// One retry settles one start and leaves the other's entry for the next.
+#[tokio::test]
+async fn a_retry_that_adopts_one_session_leaves_the_entry_of_the_other() {
+    use tauminus_app::agents::AgentSessions;
+    use tauminus_app::{SessionConfig, SessionManager};
+    use tauminus_domain::agent_status::HostTime;
+
+    let world = world();
+    let tmux = Arc::clone(&world.tmux);
+    let runtime = Arc::new(world.runtime);
+    let sessions = Arc::new(AgentSessions::new(
+        Arc::clone(&runtime) as Arc<dyn AgentRuntime>,
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        || HostTime(1),
+    ));
+    *tmux.lose_reply.lock().unwrap() = true;
+    *tmux.hold_starts.lock().unwrap() = true;
+    let calls: Vec<_> = (0..2)
+        .map(|_| {
+            let sessions = Arc::clone(&sessions);
+            tokio::spawn(async move { sessions.start(request()).await })
+        })
+        .collect();
+    tmux.start_entered.notified().await;
+    tmux.start_entered.notified().await;
+    *tmux.hold_starts.lock().unwrap() = false;
+    tmux.start_release.notify_one();
+    tmux.start_release.notify_one();
+    for call in calls {
+        assert!(call.await.unwrap().is_err());
+    }
+    assert_eq!(tmux.made.lock().unwrap().len(), 2);
+    *tmux.lose_reply.lock().unwrap() = false;
+
+    let first = sessions.start(request()).await.unwrap();
+    assert_eq!(
+        runtime.registry().entries.len(),
+        1,
+        "the other is not forgotten"
+    );
+    let second = sessions.start(request()).await.unwrap();
+    assert_ne!(first, second);
+    assert!(runtime.registry().entries.is_empty());
+    // Two sessions, two rows, and nothing was started on top of them.
+    assert_eq!(tmux.starts.lock().unwrap().len(), 2);
+    assert_eq!(sessions.rows().len(), 2);
 }

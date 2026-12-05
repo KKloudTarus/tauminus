@@ -52,12 +52,12 @@ pub struct TmuxAgentRuntime {
     launcher: Launcher,
     tmux: Arc<dyn AgentTmux>,
     entropy: Entropy,
-    /// Starts whose result is not known, oldest first. See [`Attempt`].
-    pending: Mutex<Vec<Attempt>>,
+    attempts: Mutex<Registry>,
 }
 
-/// Unconfirmed starts the runtime keeps at once. A start that would be one
-/// more is refused until a retry settles an earlier one.
+/// Starts of one host that are not settled at once. A start that would be
+/// one more is refused until a retry settles an earlier one; another host's
+/// starts are not counted, so one host cannot keep the others from starting.
 const MAX_PENDING: usize = 16;
 
 /// What identifies a start for a retry: the same agent, with the same
@@ -86,22 +86,108 @@ impl AttemptKey {
     }
 }
 
-/// A start that was sent and whose reply is lost, and the lookup that would
-/// settle it could not be made: the host may run an agent nothing lists. It
-/// keeps the launch tokens, so a retry looks for that session by its token
-/// before it starts another, instead of starting a second agent while the
-/// first runs on. It leaves the map only when the host answered: the session
-/// was found and adopted, or none carries the token.
+/// The tokens one start gives its session: its launch key, the tmux session's
+/// own token and, for Claude Code, the conversation's id.
 #[derive(Debug, Clone)]
-struct Attempt {
-    key: AttemptKey,
+struct Tokens {
     agent: LaunchToken,
     session: LaunchToken,
     conversation: Option<AgentRef>,
 }
 
-/// What an error that leaves a session in doubt carries for the retry.
-type Tokens = (LaunchToken, LaunchToken, Option<AgentRef>);
+/// Where one start is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The request is being sent: the task that made the entry owns it.
+    InFlight,
+    /// The reply is lost and the host has not answered about it: the host may
+    /// run an agent nothing lists. A retry may claim it.
+    Unsettled,
+    /// A retry is looking for its session.
+    Claimed,
+}
+
+/// One start the runtime has not seen the end of.
+#[derive(Debug, Clone)]
+struct Attempt {
+    id: u64,
+    key: AttemptKey,
+    tokens: Tokens,
+    phase: Phase,
+}
+
+/// The starts that may have made a session the list does not show.
+///
+/// The invariant: from before its request is sent until its own token has been
+/// looked up on the host and found (the retry adopts it, and the use case
+/// gives it its row) or listed and absent, every start that may have made a
+/// session has one entry here, with that session's own tokens. An entry is
+/// removed for its own session only: by the retry that found or missed it, or
+/// by the removal of its host. A start that is dropped while its request is
+/// out leaves its entry Unsettled, and a retry that is dropped while it
+/// looks puts its entry back, so nothing is forgotten by being cancelled. A
+/// retry claims one Unsettled entry at a time and settles it by its own
+/// token before it takes the next or starts fresh, so two retries never take
+/// the same one.
+#[derive(Debug, Default)]
+struct Registry {
+    next: u64,
+    entries: Vec<Attempt>,
+}
+
+impl Registry {
+    fn count(&self, host: &HostRef) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| &entry.key.host == host)
+            .count()
+    }
+
+    fn set(&mut self, id: u64, phase: Phase) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.phase = phase;
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.entries.retain(|entry| entry.id != id);
+    }
+}
+
+/// Holds one entry through a task. Dropped before it was settled, the entry
+/// is left Unsettled for a retry: whatever ended the task, the session the
+/// entry stands for may exist.
+struct Held<'a> {
+    attempts: &'a Mutex<Registry>,
+    id: u64,
+    settled: bool,
+}
+
+impl Held<'_> {
+    fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
+        self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session is known (found, absent or never asked for): the entry goes.
+    fn settle(mut self) {
+        self.registry().remove(self.id);
+        self.settled = true;
+    }
+
+    /// The session is in doubt: the entry waits for a retry.
+    fn leave(mut self) {
+        self.registry().set(self.id, Phase::Unsettled);
+        self.settled = true;
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.registry().set(self.id, Phase::Unsettled);
+        }
+    }
+}
 
 impl std::fmt::Debug for TmuxAgentRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -132,46 +218,73 @@ impl TmuxAgentRuntime {
             launcher: Launcher::new(inventory),
             tmux,
             entropy: Arc::new(entropy),
-            pending: Mutex::default(),
+            attempts: Mutex::default(),
         }
     }
 
-    fn pending(&self) -> std::sync::MutexGuard<'_, Vec<Attempt>> {
-        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
+        self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Settles the earlier start of the same kind, if one is unconfirmed:
-    /// `Ok(Some)` adopts the session it made, `Ok(None)` finds none and the
-    /// retry may start fresh, and an error leaves the start unsettled.
+    /// Takes one Unsettled entry of `key` for this retry, marking it Claimed
+    /// in the same step, so no other retry can take it. The oldest first.
+    fn claim(&self, key: &AttemptKey) -> Option<(Attempt, Held<'_>)> {
+        let mut registry = self.registry();
+        let entry = registry
+            .entries
+            .iter_mut()
+            .find(|entry| &entry.key == key && entry.phase == Phase::Unsettled)?;
+        entry.phase = Phase::Claimed;
+        let claimed = entry.clone();
+        let id = claimed.id;
+        drop(registry);
+        Some((
+            claimed,
+            Held {
+                attempts: &self.attempts,
+                id,
+                settled: false,
+            },
+        ))
+    }
+
+    /// Settles the earlier starts of the same kind that are unconfirmed, one
+    /// by its own token: `Ok(Some)` adopts the session one of them made,
+    /// `Ok(None)` means every one was listed and absent and the retry may
+    /// start fresh, and an error leaves the one that could not be settled
+    /// where it was.
     async fn settle_pending(
         &self,
         key: &AttemptKey,
     ) -> Result<Option<AgentStarted>, AgentRuntimeError> {
-        let Some(attempt) = self.pending().iter().find(|a| &a.key == key).cloned() else {
-            return Ok(None);
-        };
-        match self.tmux.find(&key.host, &attempt.session).await {
-            Ok(Some(created)) if created.key.host == key.host => {
-                self.pending().retain(|a| &a.key != key);
-                Ok(Some(AgentStarted {
-                    key: created.key,
-                    agent: attempt.agent,
-                    conversation: attempt.conversation,
-                    pane: created.pane,
-                }))
+        while let Some((attempt, held)) = self.claim(key) {
+            match self.tmux.find(&key.host, &attempt.tokens.session).await {
+                Ok(Some(created)) if created.key.host == key.host => {
+                    held.settle();
+                    return Ok(Some(AgentStarted {
+                        key: created.key,
+                        agent: attempt.tokens.agent,
+                        conversation: attempt.tokens.conversation,
+                        pane: created.pane,
+                    }));
+                }
+                Ok(Some(_)) => {
+                    held.leave();
+                    return Err(AgentRuntimeError::Failed(
+                        "the runtime found the session on another host".into(),
+                    ));
+                }
+                Ok(None) => held.settle(),
+                Err(_) => {
+                    held.leave();
+                    return Err(AgentRuntimeError::MayExist(
+                        "an earlier start of this agent is not settled and the host cannot be asked: nothing was started"
+                            .into(),
+                    ));
+                }
             }
-            Ok(Some(_)) => Err(AgentRuntimeError::Failed(
-                "the runtime found the session on another host".into(),
-            )),
-            Ok(None) => {
-                self.pending().retain(|a| &a.key != key);
-                Ok(None)
-            }
-            Err(_) => Err(AgentRuntimeError::MayExist(
-                "an earlier start of this agent is not settled and the host cannot be asked: nothing was started"
-                    .into(),
-            )),
         }
+        Ok(None)
     }
 
     /// A version 4 UUID from 16 random bytes: what Claude Code takes as a
@@ -210,48 +323,69 @@ impl TmuxAgentRuntime {
         if let Some(adopted) = self.settle_pending(&key).await? {
             return Ok(adopted);
         }
-        if self.pending().len() >= MAX_PENDING {
-            return Err(AgentRuntimeError::Failed(
-                "too many starts are unconfirmed: reconnect the hosts and retry those first".into(),
-            ));
-        }
-        let result = self.start_fresh(start).await;
-        if let Err((AgentRuntimeError::MayExist(_), Some((agent, session, conversation)))) = &result
-        {
-            self.pending().push(Attempt {
-                key,
-                agent: agent.clone(),
-                session: session.clone(),
-                conversation: conversation.clone(),
-            });
-        }
-        result.map_err(|(error, _)| error)
-    }
-
-    /// A start with tokens of its own. An error that leaves the session in
-    /// doubt carries the tokens, for the retry.
-    async fn start_fresh(
-        &self,
-        start: &AgentStart,
-    ) -> Result<AgentStarted, (AgentRuntimeError, Option<Tokens>)> {
-        let agent = self.token().map_err(|e| (e, None))?;
-        let session = self.token().map_err(|e| (e, None))?;
+        let agent = self.token()?;
+        let session = self.token()?;
         if agent == session {
-            return Err((
-                AgentRuntimeError::Failed("the random source repeated a token".into()),
-                None,
+            return Err(AgentRuntimeError::Failed(
+                "the random source repeated a token".into(),
             ));
         }
-        let mut args = resume_words(start.cli, start.resume.as_ref()).map_err(|e| (e, None))?;
-        args.extend(start.args.iter().cloned());
-        // A new Claude Code conversation gets an id the launch chooses, so the
-        // record can name it for a resume. No other agent takes one, and a
-        // resume names the conversation it continues.
         let conversation = if start.cli == AgentCli::ClaudeCode && start.resume.is_none() {
-            Some(self.new_conversation().map_err(|e| (e, None))?)
+            Some(self.new_conversation()?)
         } else {
             None
         };
+        let tokens = Tokens {
+            agent,
+            session,
+            conversation,
+        };
+        // The entry exists before the request can be sent.
+        let held = {
+            let mut registry = self.registry();
+            if registry.count(&key.host) >= MAX_PENDING {
+                return Err(AgentRuntimeError::Failed(
+                    "too many starts are unconfirmed on this host: reconnect it and retry those first"
+                        .into(),
+                ));
+            }
+            registry.next += 1;
+            let id = registry.next;
+            registry.entries.push(Attempt {
+                id,
+                key,
+                tokens: tokens.clone(),
+                phase: Phase::InFlight,
+            });
+            Held {
+                attempts: &self.attempts,
+                id,
+                settled: false,
+            }
+        };
+        let result = self.start_fresh(start, tokens).await;
+        // Only a start whose reply is lost is in doubt: every other answer
+        // says nothing was made, or what was made was ended or listed absent.
+        match &result {
+            Err(AgentRuntimeError::MayExist(_)) => held.leave(),
+            _ => held.settle(),
+        }
+        result
+    }
+
+    /// A start with the tokens its entry holds.
+    async fn start_fresh(
+        &self,
+        start: &AgentStart,
+        tokens: Tokens,
+    ) -> Result<AgentStarted, AgentRuntimeError> {
+        let Tokens {
+            agent,
+            session,
+            conversation,
+        } = tokens;
+        let mut args = resume_words(start.cli, start.resume.as_ref())?;
+        args.extend(start.args.iter().cloned());
         let request = LaunchRequest {
             cli: start.cli,
             args,
@@ -269,21 +403,18 @@ impl TmuxAgentRuntime {
             .launcher
             .plan(&start.host, &host_name(&start.host), &request)
             .await
-            .map_err(|e| (launch_error(e), None))?;
+            .map_err(launch_error)?;
         let expected = [
             ("TAUMINUS_AGENT", agent.to_string()),
             ("TAUMINUS_SESSION", session.to_string()),
         ];
         if plan.env != expected {
-            return Err((
-                AgentRuntimeError::Failed(
-                    "the launch plan carries an environment the runtime did not ask for".into(),
-                ),
-                None,
+            return Err(AgentRuntimeError::Failed(
+                "the launch plan carries an environment the runtime did not ask for".into(),
             ));
         }
         let name = SessionName::parse(&format!("tauminus-agent-{}", &session.as_str()[..8]))
-            .map_err(|error| (AgentRuntimeError::Failed(error.to_string()), None))?;
+            .map_err(|error| AgentRuntimeError::Failed(error.to_string()))?;
         let created = self
             .tmux
             .start(
@@ -296,16 +427,13 @@ impl TmuxAgentRuntime {
                     argv: plan.argv,
                 },
             )
-            .await
-            .map_err(|error| {
-                let tokens = matches!(error, AgentRuntimeError::MayExist(_))
-                    .then(|| (agent.clone(), session.clone(), conversation.clone()));
-                (error, tokens)
-            })?;
+            .await?;
         if created.key.host != start.host {
-            return Err((
-                AgentRuntimeError::Failed("the runtime made the session on another host".into()),
-                None,
+            // A session that exists and that nothing here can find again: it
+            // is ended, as far as the host lets it be.
+            let _ = self.tmux.discard(&created.key).await;
+            return Err(AgentRuntimeError::Failed(
+                "the runtime made the session on another host".into(),
             ));
         }
         Ok(AgentStarted {
@@ -342,7 +470,9 @@ impl AgentRuntime for TmuxAgentRuntime {
     }
 
     fn host_removed(&self, host: &HostRef) {
-        self.pending().retain(|attempt| &attempt.key.host != host);
+        self.registry()
+            .entries
+            .retain(|attempt| &attempt.key.host != host);
     }
 }
 
