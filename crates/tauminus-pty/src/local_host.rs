@@ -19,6 +19,8 @@ use tauminus_app::ports::{
     MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES, MAX_SCAN, OutputLimit, PathPin,
     PinnedFile, SubFolder, exec_cancelled, sha256_hex,
 };
+mod streaming;
+use tauminus_app::ports::{Dispatch, Run, StopSignal};
 use tauminus_domain::{HostPath, HostRef, OsFamily};
 #[cfg(windows)]
 use tokio::fs::File as ChildStderr;
@@ -48,6 +50,7 @@ const DRAIN: Duration = Duration::from_millis(200);
 #[derive(Debug, Clone)]
 pub struct LocalHost {
     slots: Arc<Semaphore>,
+    stop_grace: Duration,
 }
 
 impl Default for LocalHost {
@@ -61,7 +64,14 @@ impl LocalHost {
     pub fn new() -> Self {
         Self {
             slots: Arc::new(Semaphore::new(CONCURRENT)),
+            stop_grace: Duration::from_secs(30),
         }
+    }
+    /// With another bound for a stopped program to end, for tests.
+    #[must_use]
+    pub fn with_stop_grace(mut self, grace: Duration) -> Self {
+        self.stop_grace = grace;
+        self
     }
 }
 
@@ -78,6 +88,82 @@ impl HostExec for LocalHost {
         } else {
             Box::pin(async { Err(ExecError::Unreachable(REMOTE.to_owned())) })
         }
+    }
+
+    fn run_stoppable<'a>(
+        &'a self,
+        host: &'a HostRef,
+        request: ExecRequest,
+        sink: tauminus_app::ports::ExecSink<'a>,
+        stop: StopSignal,
+        escalate: bool,
+        dispatch: Dispatch,
+    ) -> BoxFuture<'a, Result<Run, ExecError>> {
+        let ending = streaming::Ending {
+            grace: self.stop_grace,
+            escalate,
+        };
+        Box::pin(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(streaming::STREAM_CHUNKS);
+            let mut call = Box::pin(self.run_with(
+                host,
+                request,
+                Some(tx),
+                Some((stop, ending)),
+                Some(dispatch),
+            ));
+            let ended = loop {
+                tokio::select! {
+                    chunk = rx.recv() => {
+                        if let Some(chunk) = chunk {
+                            sink(&chunk);
+                        }
+                    }
+                    ended = &mut call => break ended,
+                }
+            };
+            while let Ok(chunk) = rx.try_recv() {
+                sink(&chunk);
+            }
+            Ok(match ended? {
+                streaming::Ended::Done(output) => Run::Finished(output),
+                streaming::Ended::Stopped(confirmed) => Run::Stopped { confirmed },
+                streaming::Ended::NotSent => Run::NotSent,
+            })
+        })
+    }
+
+    fn run_streaming<'a>(
+        &'a self,
+        host: &'a HostRef,
+        request: ExecRequest,
+        sink: tauminus_app::ports::ExecSink<'a>,
+    ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(streaming::STREAM_CHUNKS);
+            let mut call = Box::pin(self.run_with(host, request, Some(tx), None, None));
+            let result = loop {
+                tokio::select! {
+                    chunk = rx.recv() => {
+                        if let Some(chunk) = chunk {
+                            sink(&chunk);
+                        }
+                    }
+                    result = &mut call => break result,
+                }
+            };
+            let result = result.and_then(|ended| match ended {
+                streaming::Ended::Done(output) => Ok(output),
+                streaming::Ended::Stopped(_) | streaming::Ended::NotSent => {
+                    Err(ExecError::Spawn("stopped".to_owned()))
+                }
+            });
+            // The call ended after queueing every chunk it read.
+            while let Ok(chunk) = rx.try_recv() {
+                sink(&chunk);
+            }
+            result
+        })
     }
 
     fn bind<'a>(
@@ -263,6 +349,17 @@ fn verify_pins(pins: &[PathPin]) -> Result<(), ExecError> {
     Ok(())
 }
 
+fn forward_path(request: &mut ExecRequest) {
+    if request.forward_path {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for word in request.argv.iter_mut().skip(1) {
+            if word == tauminus_app::ports::FORWARD_PATH_WORD {
+                *word = tauminus_app::ports::forwarded_path_word(&path);
+            }
+        }
+    }
+}
+
 fn local_run(
     slots: &Arc<Semaphore>,
     request: ExecRequest,
@@ -301,6 +398,7 @@ async fn run_local(
     deadline: tokio::time::Instant,
     cancellation: impl Future<Output = ()>,
 ) -> Result<ExecOutput, ExecError> {
+    forward_path(&mut request);
     tokio::pin!(cancellation);
     tokio::select! {
         biased;
@@ -1235,6 +1333,29 @@ fn probe_dir(path: &Path, links: &Links) -> Result<PathBuf, FolderProblem> {
     Ok(path)
 }
 
+/// A directory only this process can enter, with a name nobody can guess, for a test that writes
+/// files or reads pids back. A fixed name in the shared temp directory could be planted by another
+/// user (a link, a file with a pid to be killed), so nothing here is created by a predictable path.
+#[cfg(test)]
+fn private_dir(tag: &str) -> PathBuf {
+    use std::hash::{BuildHasher, Hasher};
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt;
+    loop {
+        let salt = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let dir = std::env::temp_dir().join(format!("tauminus-{tag}-{salt:016x}"));
+        // `create` fails when the name exists, even as a link: nothing planted is reused.
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        if builder.create(&dir).is_ok() {
+            return dir;
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::time::Duration;
@@ -1356,7 +1477,7 @@ mod tests {
 
     #[tokio::test]
     async fn folders_are_told_apart() {
-        let dir = std::env::temp_dir().join(format!("tauminus-pty-probe-{}", std::process::id()));
+        let dir = private_dir("pty-probe");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("file"), "x").unwrap();
@@ -1424,7 +1545,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_timeout_kills_the_whole_process_group() {
-        let dir = std::env::temp_dir().join(format!("tauminus-pty-group-{}", std::process::id()));
+        let dir = private_dir("pty-group");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let pidfile = dir.join("pid");
@@ -1539,7 +1660,7 @@ mod tests {
     #[tokio::test]
     async fn a_folder_that_lists_but_cannot_be_entered_is_unreadable() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("tauminus-pty-noexec-{}", std::process::id()));
+        let dir = private_dir("pty-noexec");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -1564,7 +1685,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_parent_segment_would_pick_another_folder_through_a_link() {
-        let dir = std::env::temp_dir().join(format!("tauminus-pty-link-{}", std::process::id()));
+        let dir = private_dir("pty-link");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("real/sub")).unwrap();
         std::fs::create_dir_all(dir.join("a")).unwrap();
@@ -1587,7 +1708,7 @@ mod tests {
     #[tokio::test]
     async fn a_program_in_the_folder_is_never_run_by_a_probe() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("tauminus-pty-hostile-{}", std::process::id()));
+        let dir = private_dir("pty-hostile");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("ran");
@@ -1639,7 +1760,7 @@ mod tests {
     }
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tauminus-pty-{tag}-{}", std::process::id()));
+        let dir = private_dir(&format!("pty-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // Resolved once, so a path the system returns is compared with one
@@ -1999,6 +2120,296 @@ mod tests {
             Err(FolderProblem::Unreadable(_))
         ));
     }
+
+    /// A tree like `sudo` in front of a package manager: the wrapper starts the grandchild,
+    /// passes `SIGTERM` on to it, and ends only after it ended. Each file name is made for the
+    /// test, so nothing here touches another process.
+    struct Tree {
+        dir: PathBuf,
+    }
+
+    impl Tree {
+        fn new(name: &str, grandchild_on_term: &str) -> Self {
+            let dir = private_dir(&format!("stop-{name}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let wrapper = r#"echo $$ > "$1/wrapper"
+sh "$1/grandchild.sh" "$1" &
+child=$!
+trap 'kill -TERM $child 2>/dev/null' TERM
+while kill -0 $child 2>/dev/null; do wait $child; done
+"#;
+            let grandchild = format!(
+                "echo $$ > \"$1/grandchild\"\ntrap '{grandchild_on_term}' TERM\nwhile :; do sleep 0.05; done\n"
+            );
+            std::fs::write(dir.join("wrapper.sh"), wrapper).unwrap();
+            std::fs::write(dir.join("grandchild.sh"), grandchild).unwrap();
+            Self { dir }
+        }
+
+        fn request(&self) -> ExecRequest {
+            run(&[
+                "sh",
+                self.dir.join("wrapper.sh").to_str().unwrap(),
+                self.dir.to_str().unwrap(),
+            ])
+            .limited(1000, Duration::from_secs(60))
+        }
+
+        fn pid(&self, file: &str) -> Option<i32> {
+            std::fs::read_to_string(self.dir.join(file))
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+        }
+
+        fn alive(&self, file: &str) -> bool {
+            self.pid(file).is_some_and(|pid| {
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+            })
+        }
+
+        /// Ends what a test left, by the pids the tree wrote and never by name.
+        fn clean(&self) {
+            for file in ["wrapper", "grandchild"] {
+                if let Some(pid) = self.pid(file) {
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(pid),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Runs `tree` until it has started, stops it, and returns how the call ended and when.
+    async fn stop_tree(
+        host: &LocalHost,
+        tree: &Tree,
+        escalate: bool,
+    ) -> (Result<Run, ExecError>, Duration) {
+        let (stop, signal) = watch::channel(false);
+        let sink = |_: &[u8]| {};
+        let call = host.run_stoppable(
+            &HostRef::Local,
+            tree.request(),
+            &sink,
+            signal,
+            escalate,
+            tauminus_app::ports::dispatch_always(),
+        );
+        let asker = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !tree.alive("grandchild") {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the stub tree started");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.send_replace(true);
+            tokio::time::Instant::now()
+        };
+        let (result, at) = tokio::join!(call, asker);
+        (result, at.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_sudo_like_parent_forwards_the_stop_and_the_call_returns_after_the_grandchild_ended()
+    {
+        // The grandchild takes 600 ms to end after the request, and leaves a marker when it does.
+        let tree = Tree::new("forward", r#"sleep 0.6; touch "$1/ended"; exit 0"#);
+        let host = LocalHost::new().with_stop_grace(Duration::from_secs(10));
+        let (result, waited) = stop_tree(&host, &tree, false).await;
+        assert_eq!(result, Ok(Run::Stopped { confirmed: true }));
+        // Not before the grandchild ended: the marker exists and the wait covered its delay.
+        assert!(tree.dir.join("ended").exists());
+        assert!(waited >= Duration::from_millis(500), "{waited:?}");
+        assert!(!tree.alive("wrapper") && !tree.alive("grandchild"));
+        tree.clean();
+    }
+
+    #[tokio::test]
+    async fn a_child_that_never_ends_is_not_killed_behind_a_sudo_and_the_stop_is_unconfirmed() {
+        // The grandchild ignores the request, so the wrapper never ends within the bound.
+        let tree = Tree::new("stubborn", "");
+        let host = LocalHost::new().with_stop_grace(Duration::from_millis(400));
+        let (result, _) = stop_tree(&host, &tree, false).await;
+        assert_eq!(result, Ok(Run::Stopped { confirmed: false }));
+        // Nothing killed it: both are alive after the bound, so the caller must hold the slot.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(tree.alive("wrapper") && tree.alive("grandchild"));
+        tree.clean();
+    }
+
+    #[tokio::test]
+    async fn a_program_we_own_is_killed_after_the_grace_and_then_confirmed_gone() {
+        let tree = Tree::new("owned", "");
+        let host = LocalHost::new().with_stop_grace(Duration::from_millis(400));
+        let (result, _) = stop_tree(&host, &tree, true).await;
+        assert_eq!(result, Ok(Run::Stopped { confirmed: true }));
+        assert!(!tree.alive("wrapper"));
+        tree.clean();
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_queued_for_a_permit_never_starts_the_command() {
+        let host = LocalHost::new();
+        let marker = private_dir("queued").join("marker");
+        let _ = std::fs::remove_file(&marker);
+        // Every permit is held, so the call waits in the queue.
+        let held = Arc::clone(&host.slots)
+            .acquire_many_owned(u32::try_from(CONCURRENT).unwrap())
+            .await
+            .unwrap();
+        let (stop, signal) = watch::channel(false);
+        let sink = |_: &[u8]| {};
+        // A program that does not exist: any attempt to start it is an error, so the test sees a
+        // spawn whatever the timing of the program itself.
+        let call = host.run_stoppable(
+            &HostRef::Local,
+            run(&["/nonexistent/tauminus-queued", marker.to_str().unwrap()]),
+            &sink,
+            signal,
+            false,
+            tauminus_app::ports::dispatch_always(),
+        );
+        let ask = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.send_replace(true);
+            // A permit opens after the stop request: the queued command must not start.
+            drop(held);
+        };
+        let (result, ()) = tokio::join!(call, ask);
+        assert_eq!(result, Ok(Run::Stopped { confirmed: true }));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !marker.exists(),
+            "the queued command started after the stop"
+        );
+        assert_eq!(host.slots.available_permits(), CONCURRENT);
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_check_that_refuses_while_queued_for_a_permit_starts_nothing() {
+        let host = LocalHost::new();
+        let held = Arc::clone(&host.slots)
+            .acquire_many_owned(u32::try_from(CONCURRENT).unwrap())
+            .await
+            .unwrap();
+        let (_stop, signal) = watch::channel(false);
+        let sink = |_: &[u8]| {};
+        // Allowed until the permit arrives, refused at the last moment. A program that does not
+        // exist turns any attempt to start it into an error, whatever the timing.
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = Arc::clone(&allowed);
+        let dispatch: Dispatch = Arc::new(move || {
+            let go = flag.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { go })
+        });
+        let call = host.run_stoppable(
+            &HostRef::Local,
+            run(&["/nonexistent/tauminus-dispatch"]),
+            &sink,
+            signal,
+            false,
+            dispatch,
+        );
+        let change = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+            drop(held);
+        };
+        let (result, ()) = tokio::join!(call, change);
+        assert_eq!(result, Ok(Run::NotSent));
+        assert_eq!(host.slots.available_permits(), CONCURRENT);
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_came_before_the_spawn_starts_nothing() {
+        let host = LocalHost::new();
+        let marker = private_dir("early").join("marker");
+        let _ = std::fs::remove_file(&marker);
+        let (_stop, signal) = watch::channel(true);
+        let sink = |_: &[u8]| {};
+        let result = host
+            .run_stoppable(
+                &HostRef::Local,
+                run(&["/nonexistent/tauminus-early", marker.to_str().unwrap()]),
+                &sink,
+                signal,
+                false,
+                tauminus_app::ports::dispatch_always(),
+            )
+            .await;
+        assert_eq!(result, Ok(Run::Stopped { confirmed: true }));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn a_streamed_call_hands_every_byte_to_the_sink_past_the_output_cap() {
+        let seen = std::sync::Mutex::new(0usize);
+        let sink = |bytes: &[u8]| *seen.lock().unwrap() += bytes.len();
+        let request = run(&["sh", "-c", "yes | head -c 3000000; exit 7"])
+            .limited(1000, Duration::from_secs(20));
+        let out = LocalHost::new()
+            .run_streaming(&HostRef::Local, request, &sink)
+            .await
+            .unwrap();
+        assert_eq!(out.code, Some(7));
+        assert!(!out.truncated && out.stdout.is_empty());
+        assert_eq!(*seen.lock().unwrap(), 3_000_000);
+    }
+
+    #[tokio::test]
+    async fn a_streamed_call_joins_stderr_through_the_install_wrapper() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let sink = |bytes: &[u8]| seen.lock().unwrap().extend_from_slice(bytes);
+        let request = run(&[
+            "sh",
+            "-c",
+            "exec 2>&1; exec \"$@\"",
+            "tauminus",
+            "sh",
+            "-c",
+            "echo out; echo err >&2; exit 1",
+        ]);
+        let out = LocalHost::new()
+            .run_streaming(&HostRef::Local, request, &sink)
+            .await
+            .unwrap();
+        assert_eq!(out.code, Some(1));
+        assert_eq!(&*seen.lock().unwrap(), b"out\nerr\n");
+    }
+
+    #[tokio::test]
+    async fn a_streamed_call_keeps_its_deadline_and_stops_when_the_caller_leaves() {
+        let sink = |_: &[u8]| {};
+        let slow = run(&["sleep", "30"]).limited(10, Duration::from_millis(100));
+        assert_eq!(
+            LocalHost::new()
+                .run_streaming(&HostRef::Local, slow, &sink)
+                .await,
+            Err(ExecError::TimedOut)
+        );
+        let marker = private_dir("stream").join("marker");
+        let script = format!("sleep 0.3; touch {}", marker.display());
+        let leaving = run(&["sh", "-c", &script]);
+        let host = LocalHost::new();
+        let call = host.run_streaming(&HostRef::Local, leaving, &sink);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), call)
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let started_and_finished = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+        // Dropping the call drops the process with it (the same guarantee as `run`).
+        assert!(!started_and_finished);
+        assert_eq!(host.slots.available_permits(), 4);
+    }
 }
 
 #[cfg(test)]
@@ -2008,8 +2419,7 @@ mod cancellation_tests {
     async fn cancelling_a_queued_call_cannot_start_it_after_a_slot_is_released() {
         let host = LocalHost::new();
         let held = Arc::clone(&host.slots).acquire_many_owned(4).await.unwrap();
-        let marker =
-            std::env::temp_dir().join(format!("tauminus-cancelled-{}", std::process::id()));
+        let marker = private_dir("cancelled").join("marker");
         let _ = std::fs::remove_file(&marker);
         let argv = if cfg!(windows) {
             vec![

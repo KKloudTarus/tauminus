@@ -61,7 +61,7 @@ use crate::ports::{
     ExecChannelStream, ExecCloseState, ExecError, ExecEvent, ExecOutput, ExecRequest,
     FolderProblem, FolderScan, HostExec, HostFolders, MAX_GIT_INDEX_SNAPSHOT_BYTES,
     MAX_PINNED_FILE_BYTES, OutputLimit, PathPin, PinnedFile, Prompter, RemoteEntry, SftpError,
-    SftpPort, SshConnection, SubFolder, TerminalStream, exec_cancelled,
+    SftpPort, SshConnection, SubFolder, exec_cancelled,
 };
 use crate::vault::Vault;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -229,6 +229,8 @@ pub struct PreflightLease {
     channels: ExecChannels,
     pub family: OsFamily,
     pub binding: String,
+    /// `user@host:port` of the login the link was made for. No secret is in it.
+    pub endpoint: String,
 }
 impl std::fmt::Debug for PreflightLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -237,6 +239,52 @@ impl std::fmt::Debug for PreflightLease {
             .finish_non_exhaustive()
     }
 }
+impl PreflightLease {
+    async fn run_lease(
+        &self,
+        host: &HostRef,
+        request: ExecRequest,
+        sink: Option<crate::ports::ExecSink<'_>>,
+        stop: Option<crate::ports::StopSignal>,
+        dispatch: Option<crate::ports::Dispatch>,
+    ) -> Result<Sent, ExecError> {
+        if host != &self.host {
+            return Err(ExecError::Unreachable(
+                "preflight lease belongs to another host".into(),
+            ));
+        }
+        if self.family == OsFamily::Windows {
+            return Err(ExecError::Spawn(
+                "Windows SSH login shell is unsupported".into(),
+            ));
+        }
+        // The fixed scripts hold newlines; the channel carries them as one plain word.
+        let mut request = request;
+        request.argv = crate::preflight::wire_argv(&request.argv);
+        let Some(sink) = sink else {
+            return self
+                .bound()
+                .run(request)
+                .await
+                .map(|out| Sent::Ran(out, None));
+        };
+        let command = remote_command(&request)?;
+        tokio::time::timeout(
+            request.timeout,
+            run_command_stoppable(
+                &self.channels,
+                &self.connection,
+                &command,
+                sink,
+                stop,
+                dispatch,
+            ),
+        )
+        .await
+        .unwrap_or(Err(ExecError::TimedOut))
+    }
+}
+
 impl HostExec for PreflightLease {
     fn run<'a>(
         &'a self,
@@ -244,20 +292,45 @@ impl HostExec for PreflightLease {
         request: ExecRequest,
     ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
         Box::pin(async move {
-            if host != &self.host {
-                return Err(ExecError::Unreachable(
-                    "preflight lease belongs to another host".into(),
-                ));
-            }
-            if self.family == OsFamily::Windows {
-                return Err(ExecError::Spawn(
-                    "Windows SSH login shell is unsupported".into(),
-                ));
-            }
-            // The fixed scripts hold newlines; the channel carries them as one plain word.
-            let mut request = request;
-            request.argv = crate::preflight::wire_argv(&request.argv);
-            self.bound().run(request).await
+            self.run_lease(host, request, None, None, None)
+                .await
+                .and_then(Sent::finished)
+        })
+    }
+
+    fn run_streaming<'a>(
+        &'a self,
+        host: &'a HostRef,
+        request: ExecRequest,
+        sink: crate::ports::ExecSink<'a>,
+    ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
+            self.run_lease(host, request, Some(sink), None, None)
+                .await
+                .and_then(Sent::finished)
+        })
+    }
+
+    /// The channel is asked to end on a stop request. The stop is confirmed only when the
+    /// channel then reports the exit of the command; a channel that merely closes is not proof.
+    fn run_stoppable<'a>(
+        &'a self,
+        host: &'a HostRef,
+        request: ExecRequest,
+        sink: crate::ports::ExecSink<'a>,
+        stop: crate::ports::StopSignal,
+        _escalate: bool,
+        dispatch: crate::ports::Dispatch,
+    ) -> BoxFuture<'a, Result<crate::ports::Run, ExecError>> {
+        Box::pin(async move {
+            let sent = self
+                .run_lease(host, request, Some(sink), Some(stop), Some(dispatch))
+                .await?;
+            Ok(match sent {
+                Sent::Ran(_, Some(confirmed)) => crate::ports::Run::Stopped { confirmed },
+                Sent::Ran(output, None) => crate::ports::Run::Finished(output),
+                Sent::Declined => crate::ports::Run::NotSent,
+            })
         })
     }
 
@@ -530,9 +603,22 @@ impl SshHosts {
     /// that login is the only attempt identity: it comes back with the lease and with
     /// every failure after the lookup, so no later lookup can name another endpoint.
     pub async fn preflight_lease(&self, host: &HostRef) -> Result<PreflightLease, LeaseFailure> {
+        self.lease(host, false).await
+    }
+
+    /// The lease of an install: only a connection that is already open and authorized.
+    /// It never logs in and never prompts, so an install cannot start a connection by itself.
+    pub async fn install_lease(&self, host: &HostRef) -> Result<PreflightLease, LeaseFailure> {
+        self.lease(host, true).await
+    }
+
+    async fn lease(&self, host: &HostRef, live_only: bool) -> Result<PreflightLease, LeaseFailure> {
         let seen = Mutex::new(None);
-        let outcome =
-            tokio::time::timeout(PROBE_TIMEOUT, self.acquire_preflight(host, &seen)).await;
+        let outcome = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            self.acquire_preflight(host, &seen, live_only),
+        )
+        .await;
         let binding = seen.lock().unwrap_or_else(PoisonError::into_inner).take();
         match outcome {
             Ok(Ok(lease)) => Ok(lease),
@@ -548,6 +634,7 @@ impl SshHosts {
         &self,
         host: &HostRef,
         seen: &Mutex<Option<String>>,
+        live_only: bool,
     ) -> Result<PreflightLease, crate::preflight::Reason> {
         let HostRef::Saved(id) = host else {
             return Err(crate::preflight::Reason::NotConnected);
@@ -558,12 +645,23 @@ impl SshHosts {
             .await
             .map_err(|_| crate::preflight::Reason::Unreachable)?;
         let binding = crate::preflight::login_binding(&login);
+        let destination = &login.target.destination;
+        let endpoint = format!(
+            "{}@{}:{}",
+            destination.user, destination.host, destination.port
+        );
         *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(binding.clone());
-        let connection = self
-            .connections
-            .acquire_background(&login)
-            .await
-            .map_err(|_| crate::preflight::Reason::ConnectFailed)?;
+        let connection = if live_only {
+            self.connection_with(host, true)
+                .await
+                .map(|(_, connection)| connection)
+                .map_err(|_| crate::preflight::Reason::NotConnected)?
+        } else {
+            self.connections
+                .acquire_background(&login)
+                .await
+                .map_err(|_| crate::preflight::Reason::ConnectFailed)?
+        };
         // The lease owns the exact connection and channel budget; no host-id
         // lookup occurs after this point, even if the saved endpoint changes.
         let family = self
@@ -577,6 +675,7 @@ impl SshHosts {
             channels,
             family,
             binding,
+            endpoint,
         })
     }
 
@@ -969,7 +1068,7 @@ fn sftp_problem(error: &SftpError) -> FolderProblem {
 /// word with either reaches the command changed, but still as one word. A
 /// control character (a newline breaks a csh word) is refused by the
 /// callers. O(text length).
-fn sh_quote(text: &str) -> String {
+pub(crate) fn sh_quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     let mut open = false;
     for c in text.chars() {
@@ -1113,8 +1212,145 @@ async fn run_command(
     .await
 }
 
+enum Sent {
+    /// The command ran. `Some` when a stop ended it, `true` if the channel reported its exit.
+    Ran(ExecOutput, Option<bool>),
+    /// The dispatch check said no with the channel open: nothing was sent and it was closed.
+    Declined,
+}
+
+impl Sent {
+    /// The output of a call that had no dispatch check to decline it.
+    fn finished(self) -> Result<ExecOutput, ExecError> {
+        match self {
+            Self::Ran(output, _) => Ok(output),
+            Self::Declined => Err(ExecError::Spawn("the command was not sent".to_owned())),
+        }
+    }
+}
+
+/// How long a channel that was asked to end may take to report its exit.
+const STOP_WAIT: Duration = Duration::from_secs(30);
+
+async fn wait_for_stop(stop: Option<crate::ports::StopSignal>) {
+    if let Some(mut signal) = stop
+        && signal.wait_for(|asked| *asked).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Writes `command` to the channel, deciding at the moment the connection's send queue accepts it.
+///
+/// `exec` waits when the queue is full, and a check made before that wait is stale when room
+/// comes. The send future is kept and polled only right after the check answered `go` in the
+/// same poll: each wake runs the check again (the dispatch future, then the stop request) and
+/// polls the send future only if it still says go. The poll that finds room writes the command
+/// inside that poll, so nothing is awaited between the last check and the write, and a refusal
+/// drops the send future without it ever having been given room. The send future keeps its place
+/// in the queue meanwhile, so waiting costs no turn.
+async fn send_checked(
+    mut exec: BoxFuture<'_, Result<(), ConnectError>>,
+    dispatch: Option<&crate::ports::Dispatch>,
+    stop: Option<&crate::ports::StopSignal>,
+) -> Result<bool, ConnectError> {
+    use std::task::Poll;
+    let mut check: Option<BoxFuture<'static, bool>> = None;
+    let asked = wait_for_stop(stop.cloned());
+    tokio::pin!(asked);
+    std::future::poll_fn(|cx| {
+        if asked.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Ok(false));
+        }
+        if let Some(dispatch) = dispatch {
+            let go = match check.get_or_insert_with(|| dispatch()).as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(go) => go,
+            };
+            // The answer is used by this poll alone; the next wake asks again.
+            check = None;
+            if !go || stop.is_some_and(|signal| *signal.borrow()) {
+                return Poll::Ready(Ok(false));
+            }
+        }
+        match exec.as_mut().poll(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(true)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+async fn run_command_stoppable(
+    channels: &ExecChannels,
+    connection: &Arc<dyn SshConnection>,
+    command: &str,
+    sink: crate::ports::ExecSink<'_>,
+    stop: Option<crate::ports::StopSignal>,
+    dispatch: Option<crate::ports::Dispatch>,
+) -> Result<Sent, ExecError> {
+    let permits = channels.admit(OpenClass::Regular)?;
+    let mut unsent = open_exec(&channels.opens, permits, connection).await?;
+    let channel = unsent.channel.as_ref().expect("confirmed SSH channel");
+    let sent = send_checked(
+        channel.exec(command.to_owned()),
+        dispatch.as_ref(),
+        stop.as_ref(),
+    )
+    .await
+    .map_err(|error| ExecError::Spawn(error.to_string()))?;
+    if !sent {
+        unsent.close().await;
+        return Ok(Sent::Declined);
+    }
+    let mut run = unsent.start(None, false);
+    let read = async {
+        while let Some(event) = run.stream.events.recv().await {
+            match event {
+                ExecEvent::Stdout(bytes) | ExecEvent::Stderr(bytes) => sink(&bytes),
+                ExecEvent::Exited { code } => {
+                    return Ok(code.and_then(|code| i32::try_from(code).ok()));
+                }
+                ExecEvent::Rejected => {
+                    return Err(ExecError::Spawn("remote host refused exec request".into()));
+                }
+                ExecEvent::Lost => break,
+            }
+        }
+        Err(ExecError::Unreachable(
+            "the channel closed without an exit report".into(),
+        ))
+    };
+    let (code, stopped) = {
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            result = &mut read => (result?, None),
+            () = wait_for_stop(stop) => {
+                run.stream.terminator.terminate();
+                let confirmed = matches!(tokio::time::timeout(STOP_WAIT, &mut read).await, Ok(Ok(_)));
+                (None, Some(confirmed))
+            }
+        }
+    };
+    run.close(stopped == Some(false), false).await;
+    Ok(Sent::Ran(
+        ExecOutput {
+            code,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            truncated: false,
+            stopped_at_cap: false,
+            post_pin_error: None,
+        },
+        stopped,
+    ))
+}
+
 struct ExecStream {
-    stream: TerminalStream,
+    stream: crate::ports::TerminalStream,
     complete: bool,
 }
 
@@ -1315,15 +1551,11 @@ async fn run_command_noting(
     .await
 }
 
-async fn run_admitted_exec(
+async fn open_exec(
     opens: &Arc<Semaphore>,
     permits: Arc<ExecPermits>,
     connection: &Arc<dyn SshConnection>,
-    command: &str,
-    request: &ExecRequest,
-    cancel: Option<watch::Receiver<bool>>,
-    receipt: ExecReceipt<'_>,
-) -> Result<ExecOutput, ExecError> {
+) -> Result<UnsentExec, ExecError> {
     if !connection.is_open() {
         return Err(ExecError::Unreachable("the connection was lost".into()));
     }
@@ -1334,8 +1566,7 @@ async fn run_admitted_exec(
     };
     let conn = Arc::clone(connection);
     let stream_connection = Arc::clone(connection);
-    let deadline = Instant::now() + request.timeout;
-    let open = open_owned(
+    open_owned(
         opens,
         class,
         Arc::clone(connection),
@@ -1346,21 +1577,36 @@ async fn run_admitted_exec(
             connection: stream_connection,
         },
         |mut late| async move { late.close().await },
-    );
+    )
+    .await
+    .map_err(|e| {
+        if !connection.is_open() {
+            return ExecError::Unreachable("the connection was lost".into());
+        }
+        match e {
+            OpenFailure::Busy => ExecError::Unreachable(e.text()),
+            OpenFailure::Failed(why) => ExecError::Spawn(why),
+        }
+    })
+}
+
+async fn run_admitted_exec(
+    opens: &Arc<Semaphore>,
+    permits: Arc<ExecPermits>,
+    connection: &Arc<dyn SshConnection>,
+    command: &str,
+    request: &ExecRequest,
+    cancel: Option<watch::Receiver<bool>>,
+    receipt: ExecReceipt<'_>,
+) -> Result<ExecOutput, ExecError> {
+    let deadline = Instant::now() + request.timeout;
+    let open = open_exec(opens, permits, connection);
     let mut cancelled = Box::pin(exec_cancelled(cancel));
     let mut unsent = tokio::select! {
         biased;
         () = &mut cancelled => return Err(ExecError::Cancelled),
         channel = tokio::time::timeout_at(deadline, open) =>
-            channel.map_err(|_| ExecError::TimedOut)?.map_err(|e| {
-                if !connection.is_open() {
-                    return ExecError::Unreachable("the connection was lost".into());
-                }
-                match e {
-                    OpenFailure::Busy => ExecError::Unreachable(e.text()),
-                    OpenFailure::Failed(why) => ExecError::Spawn(why),
-                }
-            })?,
+            channel.map_err(|_| ExecError::TimedOut)??,
     };
     // The caller owns the opened channel before queueing exec. A timed-out
     // open can therefore never start a command in its detached cleanup task.
@@ -1783,15 +2029,31 @@ fn check_marker(stdout: &str) -> Option<&'static str> {
     })
 }
 
+/// The launchers of the install path, absolute: the system's own `sh` and `env`, never names that
+/// an account's `PATH` resolves.
+pub(crate) const SH_LAUNCHER: &str = "/bin/sh";
+pub(crate) const ENV_LAUNCHER: &str = "/usr/bin/env";
+
 /// `sh -c 'exec "$@" 2>/dev/null' sh env [-u NAME] [NAME=value] argv...`:
 /// the login shell only has to read single-quoted words, and stderr (which
 /// an exec channel merges into the output) is dropped. A removal rule
 /// ending in `*` removes the bare prefix name; the remote environment is the
 /// account's own, so this is not a defence against its owner.
 ///
+/// A request with `trusted_launch` (the install path) has the absolute `/bin/sh` and `/usr/bin/env`
+/// in place of `sh` and `env`. One with `forward_path` carries the account's `PATH` as the word
+/// `TAUMINUS_OLDPATH="$PATH"`, which the login shell expands.
+///
 /// A word with a control character is refused: csh cannot quote a newline.
-fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
-    let mut words: Vec<String> = vec!["env".to_owned()];
+pub(crate) fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
+    // Only the install path (the facts read, the steps and the stop check) asks for the absolute
+    // launchers. Every other command keeps the names, as it always had.
+    let (sh, env) = if request.trusted_launch {
+        (SH_LAUNCHER, ENV_LAUNCHER)
+    } else {
+        ("sh", "env")
+    };
+    let mut words: Vec<String> = vec![env.to_owned()];
     let extended = request.max_stderr > 0
         || request.stdin.is_some()
         || request.git_snapshot.is_some()
@@ -1821,14 +2083,26 @@ fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
     if extended {
         return extended_remote_command(words, scrub_git_config, request);
     }
-    if !words.iter().all(|w| shell_safe(w)) {
+    let forwarded = |w: &String| request.forward_path && w == crate::ports::FORWARD_PATH_WORD;
+    if !words.iter().all(|w| forwarded(w) || shell_safe(w)) {
         return Err(ExecError::Spawn(
             "an argument holds a control character, which a login shell may misread".to_owned(),
         ));
     }
-    let quoted: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
+    // The one word the login shell expands is the account's `PATH`, in double quotes so that spaces
+    // and glob characters survive; the expansion is data and is never read as shell text again.
+    let quoted: Vec<String> = words
+        .iter()
+        .map(|w| {
+            if forwarded(w) {
+                "TAUMINUS_OLDPATH=\"$PATH\"".to_owned()
+            } else {
+                sh_quote(w)
+            }
+        })
+        .collect();
     Ok(format!(
-        "sh -c 'exec \"$@\" 2>/dev/null' sh {}",
+        "{sh} -c 'exec \"$@\" 2>/dev/null' sh {}",
         quoted.join(" ")
     ))
 }
@@ -1850,7 +2124,15 @@ fn extended_remote_command(
         // variables use this alphabet, including numbered key/value pairs.
         script.push_str(r#"names=$(awk "BEGIN { for (name in ENVIRON) if (name ~ /^GIT_CONFIG[A-Za-z0-9_]*$/) print name }") || exit 125; for name in $names; do unset "$name" || exit 125; done; "#);
     }
-    script.push_str(r#"for word do decoded=$(printf "%b_" "$word") || exit 125; shift; set -- "$@" "${decoded%_}"; done; "#);
+    script.push_str("for word do ");
+    if request.forward_path {
+        script.push_str(r#"case "$word" in TAUMINUS_OLDPATH=*) decoded=${word}_ ;; *) "#);
+    }
+    script.push_str(r#"decoded=$(printf "%b_" "$word") || exit 125; "#);
+    if request.forward_path {
+        script.push_str(";; esac; ");
+    }
+    script.push_str(r#"shift; set -- "$@" "${decoded%_}"; done; "#);
     let buffered = request.atomic_stdin && request.stdin.is_some();
     let snapshot = request.git_snapshot.as_ref();
     let transaction = request.git_index_transaction.as_ref();
@@ -1918,11 +2200,29 @@ fn extended_remote_command(
             (false, false) => script.push_str(r#"exec "$@""#),
         }
     }
+    encode_remote_command(&script, words, request)
+}
+
+fn encode_remote_command(
+    script: &str,
+    words: Vec<String>,
+    request: &ExecRequest,
+) -> Result<String, ExecError> {
+    use std::fmt::Write as _;
     if words.iter().any(|word| word.contains('\0')) {
         return Err(ExecError::Spawn("an argument contains NUL".to_owned()));
     }
-    let mut command = format!("sh -c {} sh", sh_quote(&script));
+    let sh = if request.trusted_launch {
+        SH_LAUNCHER
+    } else {
+        "sh"
+    };
+    let mut command = format!("{sh} -c {} sh", sh_quote(script));
     for word in words {
+        if request.forward_path && word == crate::ports::FORWARD_PATH_WORD {
+            command.push_str(r#" "TAUMINUS_OLDPATH=$PATH""#);
+            continue;
+        }
         command.push_str(" '");
         for byte in word.bytes() {
             let _ = write!(command, "\\0{byte:03o}");
@@ -2334,6 +2634,37 @@ impl<L: HostExec, S: HostExec> HostExec for Routed<L, S> {
         match host {
             HostRef::Local => self.local.is_live(host),
             HostRef::Saved(_) => self.saved.is_live(host),
+        }
+    }
+
+    fn run_streaming<'a>(
+        &'a self,
+        host: &'a HostRef,
+        request: ExecRequest,
+        sink: crate::ports::ExecSink<'a>,
+    ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        match host {
+            HostRef::Local => self.local.run_streaming(host, request, sink),
+            HostRef::Saved(_) => self.saved.run_streaming(host, request, sink),
+        }
+    }
+
+    fn run_stoppable<'a>(
+        &'a self,
+        host: &'a HostRef,
+        request: ExecRequest,
+        sink: crate::ports::ExecSink<'a>,
+        stop: crate::ports::StopSignal,
+        escalate: bool,
+        dispatch: crate::ports::Dispatch,
+    ) -> BoxFuture<'a, Result<crate::ports::Run, ExecError>> {
+        match host {
+            HostRef::Local => self
+                .local
+                .run_stoppable(host, request, sink, stop, escalate, dispatch),
+            HostRef::Saved(_) => self
+                .saved
+                .run_stoppable(host, request, sink, stop, escalate, dispatch),
         }
     }
 }

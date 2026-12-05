@@ -21,6 +21,7 @@ mod forwards;
 mod git_changes;
 pub mod history;
 mod host_access;
+pub mod host_install;
 pub mod host_links;
 mod hosts;
 pub mod inventory;

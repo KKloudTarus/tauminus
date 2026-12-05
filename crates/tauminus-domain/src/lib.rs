@@ -17,6 +17,7 @@ mod forward;
 pub mod git_status;
 mod guard;
 mod history;
+pub mod host_install;
 mod hosts;
 pub mod inspector;
 mod keys;
