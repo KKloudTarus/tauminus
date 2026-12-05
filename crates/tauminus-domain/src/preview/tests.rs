@@ -919,3 +919,116 @@ fn a_prod_host_reads_query_keys_as_a_framework_would_and_fails_closed() {
     // With writes allowed none of it is refused.
     passes(&read("%5Fmethod=DELETE"), policy());
 }
+
+/// A chunked request with `trailers` after the last chunk, then a second
+/// request that must still be judged.
+fn with_trailers(trailers: &[u8]) -> Vec<u8> {
+    let mut all = request("POST", "Transfer-Encoding: chunked\r\n");
+    all.extend_from_slice(b"3\r\nabc\r\n0\r\n");
+    all.extend_from_slice(trailers);
+    all.extend(get(&format!("127.0.0.1:{PORT}")));
+    all
+}
+
+/// Whether a gate is still open after some input, or why it closed.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    Open,
+    Closed(Option<RefusalClass>),
+}
+
+/// What a gate did with `pieces`: the bytes it sent and whether it closed.
+fn outcome(pieces: &[&[u8]]) -> (Vec<u8>, Ended) {
+    let mut gate = HeadGate::new(policy());
+    let mut out = Vec::new();
+    for piece in pieces {
+        let fed = gate.feed(piece);
+        out.extend(sent(piece, &fed));
+        if let Some(stop) = fed.stop {
+            return (out, Ended::Closed(stop.class));
+        }
+    }
+    (out, Ended::Open)
+}
+
+#[test]
+fn trailers_split_at_every_byte_give_the_outcome_of_one_feed() {
+    let streams: Vec<Vec<u8>> = vec![
+        with_trailers(b"\r\n"),
+        with_trailers(b"X-Sum: abc\r\n\r\n"),
+        with_trailers(b"X-A: 1\r\nX-B: 2\r\n\r\n"),
+        // Refused ones: a bare LF, a control byte, a lone CR, a framing name.
+        with_trailers(b"X-A: 1\nX-B: 2\r\n\r\n"),
+        with_trailers(b"X-A: a\x01b\r\n\r\n"),
+        with_trailers(b"X-A: a\rb\r\n\r\n"),
+        with_trailers(b"Host: evil.test\r\n\r\n"),
+        with_trailers(b"X-A: 1\r\nContent_Length: 5\r\n\r\n"),
+    ];
+    for stream in &streams {
+        let whole = outcome(&[stream]);
+        for at in 0..=stream.len() {
+            let (a, b) = stream.split_at(at);
+            assert_eq!(outcome(&[a, b]), whole, "split at {at}");
+        }
+        let bytes: Vec<&[u8]> = stream.chunks(1).collect();
+        assert_eq!(outcome(&bytes), whole, "one byte at a time");
+    }
+    // The good ones go through whole and the refused ones stop.
+    assert_eq!(outcome(&[&streams[1]]).1, Ended::Open);
+    assert_eq!(outcome(&[&streams[3]]).1, Ended::Closed(None));
+}
+
+#[test]
+fn a_trailer_that_frames_or_routes_a_request_closes_the_connection() {
+    for name in [
+        "Host",
+        "host",
+        "Content-Length",
+        "content_length",
+        "Transfer-Encoding",
+        "TRANSFER_ENCODING",
+        "Upgrade",
+        "UPGRADE",
+        "Host ",
+    ] {
+        let trailers = format!("X-Ok: 1\r\n{name}: 1\r\n\r\n");
+        let stream = with_trailers(trailers.as_bytes());
+        let (out, stop) = outcome(&[&stream]);
+        assert_eq!(stop, Ended::Closed(None), "{name}");
+        // The head and the chunks went on. The trailer lines did not.
+        assert!(!String::from_utf8_lossy(&out).contains("X-Ok"), "{name}");
+    }
+    // A trailer that only looks like one of them is the page's own.
+    let stream = with_trailers(b"X-Host: a\r\nContent-Type: x\r\nHosts: b\r\n\r\n");
+    assert_eq!(outcome(&[&stream]).1, Ended::Open);
+}
+
+#[test]
+fn the_trailer_scan_reads_each_byte_once() {
+    // A trailer that never ends, fed one byte at a time up to the cap.
+    let mut gate = HeadGate::new(policy());
+    let head = request("POST", "Transfer-Encoding: chunked\r\n");
+    assert!(gate.feed(&head).stop.is_none());
+    assert!(gate.feed(b"0\r\n").stop.is_none());
+    SCANNED.with(|n| n.set(0));
+    let mut fed = 0_usize;
+    let line: Vec<u8> = b"X-A: "
+        .iter()
+        .copied()
+        .chain(std::iter::repeat_n(b'a', MAX_HEAD))
+        .collect();
+    for byte in line.chunks(1) {
+        let step = gate.feed(byte);
+        fed += 1;
+        if step.stop.is_some() {
+            break;
+        }
+    }
+    assert!(
+        fed > MAX_HEAD - 10,
+        "the cap ended it, not an early refusal: {fed}"
+    );
+    let scanned = SCANNED.with(std::cell::Cell::get);
+    // Each call looks at its new byte and the one before it.
+    assert!(scanned <= 2 * fed, "{scanned} bytes scanned for {fed} fed");
+}

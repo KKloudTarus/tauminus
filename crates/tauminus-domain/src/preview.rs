@@ -552,11 +552,38 @@ fn looks_like_request_line(line: &[u8]) -> bool {
     end > 0 && end <= MAX_METHOD && end < line.len() && is_token(&line[..end])
 }
 
+/// Whether no trailer line names a header that frames or routes a request:
+/// Host, Content-Length, Transfer-Encoding or Upgrade, in any spelling the
+/// fold reads as one. A host that merges trailers into the headers of the
+/// request would otherwise take a second Host or length from them, after
+/// the head was judged. O(trailer bytes).
+fn trailers_allowed(trailers: &[u8]) -> bool {
+    trailers
+        .split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter_map(|line| line.iter().position(|b| *b == b':').map(|at| &line[..at]))
+        .all(|name| {
+            !matches!(
+                classify(trim_ows(name)),
+                Some(Known::Host | Known::Length | Known::Encoding | Known::Upgrade)
+            )
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes `syntax_error` looked at on this thread, for a test that the
+    /// trailer scan is linear.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A byte or line ending RFC 9110 does not allow in `head[from..]`.
 /// Looks one byte before `from`, so a CR and LF split across two reads are
 /// seen together.
 fn syntax_error(head: &[u8], from: usize) -> Option<Refusal> {
     let start = from.saturating_sub(1);
+    #[cfg(test)]
+    SCANNED.with(|n| n.set(n.get() + head.len().saturating_sub(start)));
     for i in start..head.len() {
         let b = head[i];
         let bad = is_forbidden_control(b)
@@ -881,13 +908,18 @@ impl HeadGate {
                     memmem::find(&self.held[from..], b"\r\n\r\n").map(|i| from + i + 4)
                 };
                 let Some(end) = ended else {
-                    if syntax_error(&self.held, 0).is_some() || self.held.len() >= MAX_HEAD {
+                    // Only the bytes this read added: O(n) over all reads.
+                    let found = syntax_error(&self.held, self.scanned);
+                    self.scanned = self.held.len();
+                    if found.is_some() || self.held.len() >= MAX_HEAD {
                         return Err(broken(self));
                     }
                     return Ok(take);
                 };
                 self.held.truncate(end);
-                if syntax_error(&self.held, 0).is_some() {
+                if syntax_error(&self.held, self.scanned.min(end)).is_some()
+                    || !trailers_allowed(&self.held)
+                {
                     return Err(broken(self));
                 }
                 self.pass_held(out);
