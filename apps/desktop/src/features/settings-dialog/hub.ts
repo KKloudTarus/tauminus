@@ -19,6 +19,7 @@ import { applyAppearance, osPrefersReducedMotion, readAppearance } from "./appea
 import { SettingsController } from "./controller.tsx";
 import {
   readAgentsRegion,
+  readAutoSave,
   readCloseBehavior,
   readHintShown,
   readKeymap,
@@ -280,6 +281,10 @@ export class SettingsHub {
   }
   get agentsRegion() {
     return readAgentsRegion(this.#views);
+  }
+  /** The editor reads it when an automatic save would start. */
+  get autoSave() {
+    return readAutoSave(this.#views);
   }
   get closeBehavior() {
     return readCloseBehavior(this.#views);
