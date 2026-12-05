@@ -280,10 +280,10 @@ impl Connection {
         if self.forward_agent && options.forward_agent {
             channel.agent_forward(false).await.map_err(protocol)?;
         }
-        match (&options.tmux, &options.folder) {
-            // The session survives the connection: the next connect joins it.
-            (Some(tmux), _) => channel
-                .exec(true, tmux.command(options.encoding == Encoding::Utf8))
+        match (&options.command, &options.folder) {
+            // An attach the app verified: the session survives the connection.
+            (Some(command), _) => channel
+                .exec(true, command.clone())
                 .await
                 .map_err(protocol)?,
             (None, _) if options.shell.is_some() => channel
@@ -296,7 +296,7 @@ impl Connection {
                 .map_err(protocol)?,
             (None, None) => channel.request_shell(true).await.map_err(protocol)?,
         }
-        Ok(bridge::spawn(channel, self.lease(), options.encoding))
+        Ok(bridge::spawn(channel, self.lease(), options.encoding, true))
     }
 
     /// No PTY, no environment, no agent: the command alone, its output
@@ -329,7 +329,7 @@ impl ControlChannel for Session {
     }
 
     fn stream(self: Box<Self>) -> TerminalStream {
-        bridge::spawn(self.channel, self.connection, Encoding::Utf8)
+        bridge::spawn(self.channel, self.connection, Encoding::Utf8, true)
     }
 
     fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
@@ -367,6 +367,22 @@ impl SshConnection for Connection {
         Box::pin(self.control(command))
     }
 
+    fn open_stdout_control<'a>(
+        &'a self,
+        command: &'a str,
+    ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
+        Box::pin(async move {
+            let session = self.session().await?;
+            session.exec(command.to_owned()).await?;
+            Ok(bridge::spawn(
+                session.channel,
+                session.connection,
+                Encoding::Utf8,
+                false,
+            ))
+        })
+    }
+
     fn start_forward<'a>(
         &'a self,
         forward: &'a Forward,
@@ -384,7 +400,7 @@ impl SshConnection for Connection {
                 .channel_open_direct_streamlocal(path)
                 .await
                 .map_err(protocol)?;
-            Ok(bridge::spawn(channel, self.lease(), Encoding::Utf8))
+            Ok(bridge::spawn(channel, self.lease(), Encoding::Utf8, true))
         })
     }
 

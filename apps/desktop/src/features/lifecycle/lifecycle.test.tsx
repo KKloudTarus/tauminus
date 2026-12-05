@@ -55,8 +55,6 @@ function makeHost(id: string, label: string): HostView {
     forwards: [],
     startup: [],
     protocol: "ssh",
-    joinsTmux: false,
-    tmuxTabs: false,
   };
 }
 
@@ -515,21 +513,13 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
     await expect.element(quitOnError).not.toHaveAttribute("aria-disabled", "true");
   });
 
-  it("classifies joinsTmux hosts vs explicit plain SSH and requires confirmed runtime evidence", async () => {
-    const tmuxHost: HostView = {
-      ...makeHost("h-tmux", "tmux-box"),
-      joinsTmux: true,
-      tmuxTabs: false,
-    };
-    const staleHost: HostView = {
-      ...makeHost("h-stale", "stale-box"),
-      joinsTmux: true,
-      tmuxTabs: true,
-    };
+  it("classifies runtime sessions vs plain SSH and requires confirmed runtime evidence", async () => {
+    const tmuxHost: HostView = makeHost("h-tmux", "tmux-box");
+    const staleHost: HostView = makeHost("h-stale", "stale-box");
 
     const impact = computeQuitImpact({
       tabs: [
-        // Pane launched via joinsTmux (windows-as-tabs disabled): NOT a plain SSH session.
+        // Attached persistent runtime session: NOT a plain SSH session.
         {
           id: "t1",
           host: "h-tmux",
@@ -547,7 +537,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
           root: { kind: "pane", id: "p-explicit-plain" },
           focused: "p-explicit-plain",
         },
-        // Restored tmux placeholder on a host whose clean scan says tmux is not running.
+        // Restored runtime placeholder on a host whose clean scan says tmux is not running.
         {
           id: "t3",
           host: "h-stale",
@@ -560,13 +550,11 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       specOf: (paneId) => {
         if (paneId === "p-tmux-shell") {
           return {
-            kind: "host",
+            kind: "runtime",
             hostId: "h-tmux",
             label: "tmux-box",
-            target: {
-              destination: { host: "tmux-box.example", port: 22, user: "dev" },
-              route: { kind: "direct" },
-            },
+            key: { instance: "i-tmux", runtimeId: "$1" },
+            witness: 1_700_000_000,
           };
         }
         if (paneId === "p-explicit-plain") {
@@ -581,7 +569,13 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
             },
           };
         }
-        return { kind: "tmux", hostId: "h-stale", label: "stale-box" };
+        return {
+          kind: "runtime",
+          hostId: "h-stale",
+          label: "stale-box",
+          key: { instance: "i-stale", runtimeId: "$2" },
+          witness: 1_700_000_000,
+        };
       },
       hosts: [tmuxHost, staleHost],
       links: new Map<string, LinkView>([
@@ -768,10 +762,9 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
     await expect.poll(() => shell.quitImpact().activeTransfers).toBe(0);
   });
 
-  it("preserves launch-time plain SSH mode, rejects stale rescanning inventory, and lists Herdr-only hosts", async () => {
+  it("counts specFor(host) as plain SSH, rejects stale rescanning inventory, and lists Herdr-only hosts", async () => {
     const baseHost: HostView = {
       ...makeHost("h-edited", "edited-box"),
-      joinsTmux: false,
       target: {
         destination: { host: "edited-box.example", port: 22, user: "dev" },
         route: { kind: "direct" },
@@ -780,9 +773,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
     const openedSpec = specFor(baseHost);
     if (typeof openedSpec === "string") throw new Error("expected SessionSpec");
 
-    // User edits host.joinsTmux to true AFTER the plain SSH pane was already opened.
-    const editedHost: HostView = { ...baseHost, joinsTmux: true };
-    const reconnectingHost: HostView = { ...makeHost("h-reconn", "reconn-box"), joinsTmux: true };
+    const reconnectingHost: HostView = makeHost("h-reconn", "reconn-box");
     const herdrHost: HostView = makeHost("h-herdr", "herdr-box");
 
     const impact = computeQuitImpact({
@@ -797,7 +788,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
         },
       ],
       specOf: (paneId) => (paneId === "p-edited" ? openedSpec : undefined),
-      hosts: [editedHost, reconnectingHost, herdrHost],
+      hosts: [baseHost, reconnectingHost, herdrHost],
       links: new Map<string, LinkView>([
         ["h-edited", { kind: "idle" }],
         ["h-reconn", { kind: "connected" }],
@@ -841,7 +832,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
   });
 
   it("overrides older connection tmux snapshot after a no-server rescan and keeps offline Herdr hosts visible", async () => {
-    const stoppedTmuxHost: HostView = { ...makeHost("h-stopped", "stopped-tmux"), joinsTmux: true };
+    const stoppedTmuxHost: HostView = makeHost("h-stopped", "stopped-tmux");
     const offlineHerdrHost: HostView = makeHost("h-herdr-off", "herdr-offline");
 
     const impact = computeQuitImpact({
@@ -962,7 +953,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
 
     // After a clean scan at t=2000 confirms tmux stopped, a later failed scan
     // must NOT revive the older t=1000 connection snapshot as "keeps running".
-    const flappedTmuxHost: HostView = { ...makeHost("h-flap", "flap-tmux"), joinsTmux: true };
+    const flappedTmuxHost: HostView = makeHost("h-flap", "flap-tmux");
     const failedAfterStop = computeQuitImpact({
       tabs: [],
       specOf: () => undefined,

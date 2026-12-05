@@ -24,6 +24,7 @@ mod ipc;
 mod layout;
 mod lifecycle;
 mod links;
+mod migration_notice;
 mod mosh;
 mod notices;
 mod preflight;
@@ -31,6 +32,7 @@ mod preview;
 mod projects;
 mod recents;
 mod recordings;
+mod runtime_sessions;
 mod secrets;
 mod serial;
 mod settings;
@@ -38,7 +40,6 @@ mod snippets;
 mod ssh;
 mod sync;
 mod telnet;
-mod tmux;
 mod triggers;
 mod update;
 mod vault;
@@ -78,10 +79,17 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         commands::session_write,
         fill::session_fill_offer,
         fill::session_fill_password,
-        tmux::tmux_open::<tauri::Wry>,
-        tmux::tmux_pane_attach,
-        tmux::tmux_new_window,
-        tmux::tmux_detach,
+        migration_notice::migration_notice_get,
+        migration_notice::migration_notice_dismiss,
+        runtime_sessions::runtime_attach::<tauri::Wry>,
+        runtime_sessions::runtime_create::<tauri::Wry>,
+        runtime_sessions::runtime_pane_attach,
+        runtime_sessions::runtime_window_new,
+        runtime_sessions::runtime_windows,
+        runtime_sessions::runtime_window_resolve,
+        runtime_sessions::runtime_detach,
+        runtime_sessions::runtime_rename::<tauri::Wry>,
+        runtime_sessions::runtime_end::<tauri::Wry>,
         zmodem::zmodem_listen,
         zmodem::zmodem_receive,
         zmodem::zmodem_choose::<tauri::Wry>,
@@ -254,6 +262,9 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         inspector::inspector_write::<tauri::Wry>,
         inspector::inspector_read::<tauri::Wry>,
         inspector::inspector_read_range::<tauri::Wry>,
+        inspector::inspector_search_range::<tauri::Wry>,
+        inspector::inspector_download::<tauri::Wry>,
+        inspector::pager::inspector_prepare_pager::<tauri::Wry>,
         inspector::inspector_git_status,
         inspector::inspector_git_diff,
         inspector::inspector_branches_get,
@@ -296,7 +307,11 @@ pub(crate) struct Paths {
 /// reported.
 fn manage_hosts<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::Path) {
     let store = Arc::new(JsonHostStore::new(config_dir.join("hosts.json")));
-    let book = tauri::async_runtime::block_on(HostBook::open(store));
+    let book = tauri::async_runtime::block_on(HostBook::open(Arc::clone(&store) as Arc<_>));
+    // What a file of version 16 or older held in the dropped tmux settings.
+    let pending = migration_notice::Pending::new(Arc::clone(&store));
+    pending.set(store.take_tmux_report());
+    app.manage(pending);
     app.manage(match book {
         Ok(book) => hosts::Hosts::Ready(Arc::new(book)),
         Err(e) => {
@@ -861,7 +876,7 @@ fn manage_sync<R: tauri::Runtime>(
 }
 
 /// The session kinds that reach other machines: serial ports, Telnet,
-/// Mosh, tmux tabs, and SSH shells.
+/// Mosh, tmux sessions, and SSH shells.
 fn manage_terminals<R: tauri::Runtime>(
     app: &tauri::App<R>,
     connector: Arc<dyn tauminus_app::ports::SshConnector>,

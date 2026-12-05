@@ -198,7 +198,6 @@ function confirmedRunningRuntime(
  * offline or rescanning (used only for the honest "state unknown" row).
  */
 function knownPersistentRuntime(
-  host: HostView,
   inventory: HostInventory | undefined,
   hasPersistentPane: boolean,
   lastConfirmed: LastConfirmedRuntime | undefined,
@@ -216,7 +215,7 @@ function knownPersistentRuntime(
   );
   if (tmux) return "tmux";
   if (lastConfirmed) return lastConfirmed.runtime;
-  if (hasPersistentPane || host.joinsTmux) return "tmux";
+  if (hasPersistentPane) return "tmux";
   return undefined;
 }
 
@@ -255,17 +254,12 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
       if (!spec) continue;
       if (spec.kind === "host") {
         const saved = hostById.get(spec.hostId);
-        const isPlainSsh = spec.plain === true || (spec.plain === undefined && !saved?.joinsTmux);
-        if (isPlainSsh) {
-          const hostName = saved?.label ?? spec.label;
-          const prev = plainSshCounts.get(spec.hostId);
-          if (prev) {
-            prev.count += 1;
-          } else {
-            plainSshCounts.set(spec.hostId, { hostName, count: 1 });
-          }
+        const hostName = saved?.label ?? spec.label;
+        const prev = plainSshCounts.get(spec.hostId);
+        if (prev) {
+          prev.count += 1;
         } else {
-          hostsWithPersistentPanes.add(spec.hostId);
+          plainSshCounts.set(spec.hostId, { hostName, count: 1 });
         }
       } else if (spec.kind === "ssh") {
         const host = spec.target.destination.host;
@@ -277,7 +271,7 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
         } else {
           plainSshCounts.set(savedId, { hostName, count: 1 });
         }
-      } else if (spec.kind === "tmux") {
+      } else if (spec.kind === "runtime" || spec.kind === "runtime-new") {
         hostsWithPersistentPanes.add(spec.hostId);
       }
     }
@@ -312,7 +306,7 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
       continue;
     }
 
-    const runtime = knownPersistentRuntime(host, inv, hasPersistentPane, lastConfirmed);
+    const runtime = knownPersistentRuntime(inv, hasPersistentPane, lastConfirmed);
     if (!runtime) continue;
 
     const sinceMs = link?.kind === "unreachable" ? link.sinceMs : null;

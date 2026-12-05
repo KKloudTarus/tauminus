@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { filePagerCommand } from "./file-pager.ts";
 import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
 import { loadKeymap } from "@/features/keymap/editing.ts";
@@ -95,10 +96,9 @@ import type {
   SerialSpec,
   SnippetsClient,
   SyncClient,
-  TabWindowView,
-  TmuxClient,
-  TmuxEvents,
-  TopologyView,
+  MigrationNoticeClient,
+  RuntimeClient,
+  SessionKeyView,
   TriggersClient,
   UpdatesClient,
   WorkspacesClient,
@@ -114,6 +114,8 @@ import { type FrameMode, INSPECTOR_WIDTH, clampInspector } from "./frame.ts";
 import { CommandRegistry, registerCommands } from "./commands.ts";
 import { LatestSave } from "./latest-save.ts";
 import { LegacyBridge } from "./legacy-bridge.ts";
+import { MigrationNoticeStore } from "./migration-notice-store.ts";
+import { RuntimeTabs } from "./runtime-tabs.ts";
 import { SettingsHub } from "@/features/settings-dialog/hub.ts";
 import {
   type EffectiveCloseBehavior,
@@ -307,6 +309,8 @@ export class AppShell {
   /** Lines capture rules kept. */
   readonly captures = new CapturesStore();
   readonly updates: UpdatesStore | undefined;
+  /** The notice for settings this build dropped, until it is dismissed. */
+  readonly migration: MigrationNoticeStore | undefined;
   /** The Settings dialog's controller, and the settings the shell reads. */
   readonly settings: SettingsHub;
   readonly #sends = new SendLimiter();
@@ -317,6 +321,8 @@ export class AppShell {
   readonly broadcast = new Broadcast();
   /** Stops saving the open tabs, once restoring started it. */
   #stopSaving: (() => void) | undefined;
+  /** Tells the saver that what is kept of a pane changed by itself. */
+  #specChanged: (() => void) | undefined;
   /** The saved workspace held for Restore session, and the tab launch opened instead. */
   #heldWorkspace: HeldWorkspace | undefined;
   /** What launch did with the saved workspace, for Start and the first-launch hint. */
@@ -327,13 +333,17 @@ export class AppShell {
   readonly recordings: RecordingsClient | undefined;
   /** Files hosts send with `sz`, for every pane. */
   readonly zmodem: ZmodemHub | undefined;
-  /** tmux control sessions, when this window can reach them. */
-  readonly tmux: TmuxClient | undefined;
-  /** tmux sessions shown as tabs: each control client's host, and the pane showing each window. */
-  readonly #tmux = new Map<
-    number,
-    { hostId: string; label: string; windows: Map<number, PaneId> }
-  >();
+  /** Attached persistent sessions, when this window can reach them. */
+  readonly runtime: RuntimeClient | undefined;
+  /** The tabs of persistent sessions: one live tab per key, and the window bars. */
+  readonly runtimeTabs: RuntimeTabs;
+  /**
+   * What New terminal makes on a host. No setting stores a host's default
+   * runtime yet (spec 22.2, a host-scope setting), so a window without a
+   * resolver opens a plain terminal. `tmux` makes a detached session and
+   * attaches it.
+   */
+  readonly #defaultRuntime: (hostId: string) => "plain" | "tmux";
   /** Settles once a host pane's session is up and its startup snippets typed. */
   readonly #ready = new WeakMap<
     TerminalController,
@@ -407,7 +417,11 @@ export class AppShell {
     triggers?: TriggersClient;
     serial?: SerialClient;
     recordings?: RecordingsClient;
-    tmux?: TmuxClient;
+    runtime?: RuntimeClient;
+    /** The notice for settings this build dropped, shown once at start. */
+    migrationNotice?: MigrationNoticeClient;
+    /** What New terminal makes on a host; plain when absent. */
+    defaultRuntime?: (hostId: string) => "plain" | "tmux";
     zmodem?: ZmodemClient;
     renderer?: RendererPreference;
     /** New versions; none never looks. */
@@ -467,12 +481,15 @@ export class AppShell {
       if (view === hostsSeen) return;
       hostsSeen = view;
       this.#refreshHighlights();
+      // A reload of the host file may have found settings this build drops.
+      void this.migration?.load();
     });
     this.updates = options.updates ? new UpdatesStore(options.updates, options.storage) : undefined;
     this.serial = options.serial;
     this.recordings = options.recordings;
     this.zmodem = options.zmodem ? new ZmodemHub(options.zmodem) : undefined;
-    this.tmux = options.tmux;
+    this.runtime = options.runtime;
+    this.#defaultRuntime = options.defaultRuntime ?? (() => "plain");
     this.#state = {
       paletteOpen: false,
       paletteScope: "all",
@@ -570,7 +587,10 @@ export class AppShell {
       (paneId, spec) => {
         const links = options.links;
         const saved =
-          spec?.kind === "host" || spec?.kind === "tmux" || spec?.kind === "unavailable"
+          spec?.kind === "host" ||
+          spec?.kind === "runtime" ||
+          spec?.kind === "runtime-new" ||
+          spec?.kind === "unavailable"
             ? sessionHost(spec)
             : undefined;
         // Set once the controller exists: triggers fire only after output.
@@ -632,8 +652,23 @@ export class AppShell {
             : {}),
           mac: this.platform === "mac",
           ...(this.zmodem ? { zmodem: this.zmodem } : {}),
-          ...(spec?.kind === "tmux" && spec.control === undefined
-            ? { tmux: this.#tmuxEvents(paneId, spec) }
+          specChanged: () => this.#specChanged?.(),
+          ...(spec?.kind === "runtime"
+            ? { mayReattach: () => this.runtimeTabs.mayReattach(paneId) }
+            : {}),
+          ...(spec?.kind === "runtime" && spec.control !== undefined
+            ? {
+                reattach: () => this.runtimeTabs.reattach(paneId),
+                retryByKey: () => this.runtimeTabs.retryPane(paneId),
+              }
+            : {}),
+          ...((spec?.kind === "runtime" && spec.control === undefined) ||
+          spec?.kind === "runtime-new"
+            ? {
+                runtime: this.runtimeTabs.events(paneId, spec),
+                newSession: () => this.#newSessionFrom(paneId, spec),
+                rescan: () => void this.inventory?.scan(spec.hostId),
+              }
             : {}),
           ...(links
             ? {
@@ -646,8 +681,8 @@ export class AppShell {
             : {}),
         });
         created = controller;
-        if (spec?.kind === "tmux" && spec.control !== undefined && spec.window !== undefined) {
-          this.#tmux.get(spec.control)?.windows.set(spec.window, paneId);
+        if (spec?.kind === "runtime" && spec.control === undefined) {
+          this.runtimeTabs.register(paneId, spec);
         }
         controller.setKeyHandler((event) => this.handleKey(event));
         controller.setInputListener(
@@ -664,6 +699,7 @@ export class AppShell {
         controller.subscribe(() => {
           if (controller.getStatus().kind !== "running") this.#forget(paneId);
           this.#surface(paneId);
+          if (spec?.kind === "runtime") this.#alreadyOpen(paneId, spec, controller);
         });
         // Not over Telnet: it reports running once TCP connects, and the text
         // would go to the device's login prompt.
@@ -678,6 +714,21 @@ export class AppShell {
       this.workspace.usePaneRatios(options.layout, (why) =>
         this.hosts.notify(`Pane sizes could not be stored or read: ${why}`),
       );
+    this.runtimeTabs = new RuntimeTabs({
+      workspace: this.workspace,
+      client: this.runtime,
+      notify: (message) => this.hosts.notify(message),
+      folderOf: (tab, hostId) =>
+        tab.host === hostId
+          ? this.projects
+              .getSnapshot()
+              .projects.find((p) => p.id === tab.project && p.host === tab.host)?.path
+          : undefined,
+    });
+    this.migration = options.migrationNotice
+      ? new MigrationNoticeStore(options.migrationNotice)
+      : undefined;
+    void this.migration?.load();
     this.tabNames = new TabNames(this.workspace);
     this.workspace.subscribe(() => this.#syncWatched());
     // A closed pane leaves the broadcast. Read from the layout, which
@@ -934,6 +985,78 @@ export class AppShell {
     void store.open();
   }
 
+  openFileInTerminal(project: ProjectView, path: string, reader: string | null = null): Opened {
+    // No control sequence or command separator may come from a filename.
+    if (/[\p{Cc}\p{Cf}]/u.test(path))
+      return this.#say({ ok: false, reason: "This path contains terminal control characters." });
+    if (project.host !== null) {
+      const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === project.host);
+      const launch = host && specFor(host);
+      if (!launch || typeof launch === "string" || launch.kind !== "host")
+        return this.#say({ ok: false, reason: "This file needs a project SSH terminal." });
+    }
+    const opened = this.newTerminalIn(project);
+    const pane = this.activeController();
+    if (!opened.ok || !pane) return opened;
+    // Encode filename bytes as data. The user's shell sees a fixed command
+    // and an ASCII argument, even for quotes, dollar signs and spaces.
+    const tab = this.workspace.activeTab;
+    let cancelled = false;
+    const stopFocus = this.workspace.subscribe(() => {
+      if (this.workspace.activeTab?.id !== tab?.id || this.activeController() !== pane) {
+        cancelled = true;
+        stopFocus();
+        stopStatus?.();
+      }
+    });
+    let stopStatus: (() => void) | undefined;
+    const send = (text: string) => {
+      stopFocus();
+      stopStatus?.();
+      const current = this.projects?.getSnapshot().projects.find((p) => p.id === project.id);
+      if (
+        !cancelled &&
+        this.activeController() === pane &&
+        tab?.host === project.host &&
+        current?.path === project.path &&
+        current.host === project.host &&
+        pane.getStatus().kind === "running" &&
+        !pane.used &&
+        !pane.atSecretPrompt
+      )
+        pane.type(text + "\r");
+    };
+    const ready = this.#ready.get(pane);
+    let preparing = false;
+    const whenRunning = () => {
+      if (preparing || cancelled) return;
+      preparing = true;
+      void filePagerCommand(project.path, path, reader).then(send, () => {
+        stopFocus();
+        stopStatus?.();
+        this.toast("Could not prepare the file pager.");
+      });
+    };
+    stopStatus = pane.subscribe(() => {
+      const status = pane.getStatus().kind;
+      if (status === "failed" || status === "exited" || status === "cached") {
+        cancelled = true;
+        stopFocus();
+        stopStatus?.();
+      } else if (!ready && status === "running") whenRunning();
+    });
+    if (ready)
+      void ready.promise.then((up) => {
+        if (up) whenRunning();
+        else {
+          stopFocus();
+          stopStatus?.();
+        }
+      });
+    else if (pane.getStatus().kind === "running") whenRunning();
+    return opened;
+  }
+
   closeFiles(): void {
     this.legacy.getState().files?.store.close();
     this.legacy.change({ files: undefined });
@@ -947,79 +1070,138 @@ export class AppShell {
   }
 
   /**
-   * What a pane that starts a tmux session's tabs hears: the windows to
-   * open tabs for, and the session's changes after.
+   * A pane the backend refused because its key is open already: the tab that
+   * holds the key is selected, and this pane, which opened nothing, closes.
+   * Only the pane goes: its siblings in a restored split stay, with the
+   * space the pane held given to its neighbour, and the tab stays while any
+   * pane is left. The last pane closes the tab.
    */
-  #tmuxEvents(paneId: PaneId, spec: { hostId: string; label: string }): TmuxEvents {
-    let control: number | undefined;
-    const tabFor = (window: TabWindowView, id: number) => {
-      this.#say(
-        this.workspace.newTab(HOME_TERMINAL, {
-          kind: "tmux",
-          hostId: spec.hostId,
-          label: `${spec.label}: ${window.name}`,
-          control: id,
-          primaryPane: paneId,
-          window: window.window,
-          pane: window.pane,
-        }),
-      );
-    };
-    return {
-      opened: (id, first, rest) => {
-        control = id;
-        this.#tmux.set(id, {
-          hostId: spec.hostId,
-          label: spec.label,
-          windows: new Map([[first.window, paneId]]),
-        });
-        const shown = this.workspace.activeTab?.id;
-        for (const window of rest) tabFor(window, id);
-        // The tab that asked stays in front.
-        if (shown) this.workspace.activateTab(shown);
-      },
-      topology: (event: TopologyView) => {
-        const session = control === undefined ? undefined : this.#tmux.get(control);
-        if (control === undefined || !session) return;
-        if (event.kind === "window") {
-          // A window shown before whose pane changed: its tab goes.
-          const before = session.windows.get(event.window);
-          if (before) this.#closeTabOf(before);
-          tabFor(event, control);
-        } else if (event.kind === "closed") {
-          const pane = session.windows.get(event.window);
-          session.windows.delete(event.window);
-          if (pane) this.#closeTabOf(pane);
-        } else if (event.kind === "ended") {
-          this.#tmux.delete(control);
-          if (event.lost || event.reason) {
-            this.hosts.notify(
-              `${spec.label}: tmux ${event.lost ? "connection lost" : event.reason}`,
-            );
-          }
-        }
-      },
-      fellBack: (reason) => this.hosts.notify(`${spec.label}: ${reason}; joined as one terminal`),
-    };
-  }
-
-  /** Closes the tab holding `paneId`, if it is open. */
-  #closeTabOf(paneId: PaneId): void {
-    const tab = this.workspace.getSnapshot().tabs.find((t) => paneIds(t.root).includes(paneId));
-    if (tab) this.workspace.closeTab(tab.id);
-  }
-
-  /** The control client the focused pane shows a window of, if any. */
-  focusedTmux(): number | undefined {
-    const pane = this.workspace.activeTab?.focused;
-    if (!pane) return undefined;
-    const spec = this.workspace.focusedSpec();
-    if (spec?.kind !== "tmux") return undefined;
-    if (spec.control !== undefined) return spec.control;
-    for (const [id, session] of this.#tmux) {
-      if ([...session.windows.values()].includes(pane)) return id;
+  #alreadyOpen(paneId: PaneId, spec: SessionSpec, controller: TerminalController): void {
+    const status = controller.getStatus();
+    if (spec.kind !== "runtime" || status.kind !== "failed" || status.code !== "already_exists") {
+      return;
     }
-    return undefined;
+    const tab = this.runtimeTabs.openTab(spec.hostId, spec.key);
+    const own = this.workspace.getSnapshot().tabs.find((t) => paneIds(t.root).includes(paneId));
+    if (!tab || tab.id === own?.id) {
+      this.hosts.notify(`${spec.label}: this session is already open`);
+      return;
+    }
+    queueMicrotask(() => {
+      this.workspace.closePane(paneId, true);
+      this.workspace.activateTab(tab.id);
+      this.focusActivePane();
+    });
+  }
+
+  /** A new session where a session that is gone was, an explicit choice. */
+  #newSessionFrom(paneId: PaneId, spec: SessionSpec): void {
+    if (spec.kind !== "runtime" && spec.kind !== "runtime-new") return;
+    this.#opened(this.runtimeTabs.newSession(paneId, spec.hostId, spec.label));
+  }
+
+  /**
+   * Attaches the session `key` names on a saved host, in a tab. A key that is
+   * open selects its tab and sends nothing to the backend. Never creates.
+   * `placement` is where the tab belongs: the host's tabs by default. Says why
+   * when it cannot open one.
+   */
+  attachRuntimeSession(
+    hostId: string,
+    key: SessionKeyView,
+    witness: number,
+    placement?: Placement,
+  ): Opened {
+    const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === hostId);
+    if (!host) return this.#say({ ok: false, reason: "The saved host is gone" });
+    if (!Number.isSafeInteger(witness) || witness < 0) {
+      return this.#say({ ok: false, reason: `${host.label}: the session is not one` });
+    }
+    const opened = this.runtimeTabs.open(
+      hostId,
+      host.label,
+      key,
+      witness,
+      placement ?? HOME_TERMINAL,
+    );
+    if (opened.selected) this.focusActivePane();
+    return opened.selected ? opened : this.#opened(opened);
+  }
+
+  /** Makes a detached session on a host and attaches it, an explicit choice. */
+  newRuntimeSession(
+    hostId: string,
+    options: { name?: string; project?: ProjectView } = {},
+  ): Opened {
+    const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === hostId);
+    if (!host) return this.#say({ ok: false, reason: "The saved host is gone" });
+    const spec = this.#newSessionSpec(host, options.project);
+    return this.#opened(
+      this.workspace.newTab(
+        options.project
+          ? { host: options.project.host, project: options.project.id, kind: "terminal" }
+          : HOME_TERMINAL,
+        options.name === undefined ? spec : { ...spec, name: options.name },
+      ),
+    );
+  }
+
+  #newSessionSpec(
+    host: HostView,
+    project: ProjectView | undefined,
+  ): Extract<SessionSpec, { kind: "runtime-new" }> {
+    return {
+      kind: "runtime-new",
+      hostId: host.id,
+      label: host.label,
+      ...(project?.path ? { folder: project.path } : {}),
+      ...(project ? { project: project.id } : {}),
+    };
+  }
+
+  /**
+   * What a new terminal on a saved host opens: a plain connection, or, where
+   * the host's default runtime is tmux, a detached session that is made and
+   * attached.
+   */
+  #terminalSpec(host: HostView, project?: ProjectView): SessionSpec | string {
+    const plain = specFor(host);
+    if (typeof plain === "string" || plain.kind !== "host") return plain;
+    if (this.#defaultRuntime(host.id) !== "tmux") return plain;
+    return this.#newSessionSpec(host, project);
+  }
+
+  /** The control client of the focused pane, or `pty` when tmux draws it. */
+  focusedRuntime(): { kind: "control"; control: number } | { kind: "pty" } | undefined {
+    return this.runtimeTabs.focused();
+  }
+
+  /** Detach the focused control-mode tab on purpose; it stays, detached. */
+  detachRuntime(): void {
+    const focused = this.workspace.activeTab?.focused;
+    const done = focused === undefined ? undefined : this.runtimeTabs.detach(focused);
+    done?.catch((error: unknown) => this.hosts.notify(`tmux: ${messageOf(error)}`));
+  }
+
+  /** Open full tmux view for the focused control-mode tab: tmux's own client in a PTY. */
+  openFullTmuxView(): void {
+    const tab = this.workspace.activeTab;
+    if (!tab) return;
+    this.runtimeTabs
+      .openFullView(tab.id)
+      .catch((error: unknown) => this.hosts.notify(`tmux: ${messageOf(error)}`));
+  }
+
+  /** The focused tab is a detached session: it can attach again. */
+  focusedDetached(): boolean {
+    const focused = this.workspace.activeTab?.focused;
+    return focused !== undefined && this.runtimeTabs.detachedPane(focused) !== undefined;
+  }
+
+  /** Attach the focused detached tab again, by its key and witness. */
+  attachRuntimeAgain(): void {
+    const focused = this.workspace.activeTab?.focused;
+    if (focused !== undefined) this.runtimeTabs.attachAgain(focused);
   }
 
   /** The saved host the focused pane opened over SSH or Mosh, if any. */
@@ -1224,11 +1406,6 @@ export class AppShell {
       const spec = host ? specFor(host) : "deleted";
       if (typeof spec === "string") {
         unable.push(`${host?.label ?? hostId} (${spec})`);
-        continue;
-      }
-      // Its windows open as tabs, not as one pane of the grid.
-      if (spec.kind === "tmux") {
-        unable.push(`${spec.label} (its tmux windows open as tabs)`);
         continue;
       }
       specs.push(spec);
@@ -1525,7 +1702,8 @@ export class AppShell {
 
   /**
    * Types a host's startup snippets each time the user brings its session
-   * up, and never into a tmux session.
+   * up. Only a plain connection runs them: a session that was running before
+   * would get the text typed into whatever it shows.
    * A host with none costs no call.
    */
   #startupOn(controller: TerminalController, hostId: string): void {
@@ -1549,9 +1727,7 @@ export class AppShell {
       }
       if (!started) return;
       const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === hostId);
-      // A tmux session may already be running, from another pane or an
-      // earlier run: the text would be typed into whatever it shows.
-      if (!snippets || !host || host.startup.length === 0 || host.joinsTmux) {
+      if (!snippets || !host || host.startup.length === 0) {
         this.#startupTyped.set(controller, true);
         done(true);
         return;
@@ -1957,15 +2133,29 @@ export class AppShell {
               launch,
             );
           }
-          if (launch.transport === "tmux" || (launch.transport === "ssh" && host.joinsTmux)) {
-            if (!host.tmuxTabs) {
-              return unavailablePane(
-                host.label,
-                "This pane stays cached while tmux windows as tabs is off.",
-                launch,
-              );
+          if (launch.kind === "session") {
+            // A restore only attaches: the host is asked whether this key still
+            // holds, and a tab whose key does not read stays as a placeholder.
+            const readable =
+              launch.instance !== "" &&
+              launch.runtimeId !== "" &&
+              launch.witness !== null &&
+              Number.isSafeInteger(launch.witness) &&
+              launch.witness >= 0;
+            if (!readable) {
+              return unavailablePane(host.label, "This session's key could not be read.", launch);
             }
-            return { kind: "tmux", hostId: host.id, label: host.label, reattach: launch.transport };
+            return {
+              kind: "runtime",
+              hostId: host.id,
+              label: host.label,
+              key: { instance: launch.instance, runtimeId: launch.runtimeId },
+              witness: launch.witness ?? 0,
+              ...(launch.detached === true ? { detached: true } : {}),
+              ...(placement.host === host.id && placement.project !== null
+                ? { project: placement.project }
+                : {}),
+            };
           }
           const spec =
             launch.transport === "plainSsh"
@@ -2085,9 +2275,17 @@ export class AppShell {
       workspaceSpecOf(
         this.workspace.getSharedSnapshot(),
         (pane) => this.workspace.terminal(pane)?.spec,
+        (pane) => this.runtimeTabs.isDetached(pane),
       ),
     );
-    this.#stopSaving = this.workspace.subscribe(() => saver.changed());
+    const stop = this.workspace.subscribe(() => saver.changed());
+    this.#specChanged = () => saver.changed();
+    this.runtimeTabs.onKeptChange = this.#specChanged;
+    this.#stopSaving = () => {
+      stop();
+      this.#specChanged = undefined;
+      this.runtimeTabs.onKeptChange = undefined;
+    };
     saver.changed();
     // A change still on its way when the window closes reaches the backend
     // before its last write.
@@ -2342,7 +2540,7 @@ export class AppShell {
       return this.#opened(this.workspace.newTab(placement, localSpec(project.id, shell)));
     }
     const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === project.host);
-    const spec = host ? specFor(host) : "the host was deleted";
+    const spec = host ? this.#terminalSpec(host, project) : "the host was deleted";
     if (typeof spec === "string") {
       const opened: Opened = { ok: false, reason: `${host?.label ?? project.name}: ${spec}` };
       return this.#say(opened);
@@ -2350,7 +2548,9 @@ export class AppShell {
     return this.#opened(
       this.workspace.newTab(
         placement,
-        spec.kind === "host" ? { ...spec, project: project.id } : spec,
+        spec.kind === "host" || spec.kind === "runtime-new"
+          ? { ...spec, project: project.id }
+          : spec,
       ),
     );
   }
@@ -2370,7 +2570,7 @@ export class AppShell {
     if (target.kind === "project") return this.newTerminalIn(target.project, shell);
     if (target.kind === "host") {
       const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === target.hostId);
-      const spec = host ? specFor(host) : "the host was deleted";
+      const spec = host ? this.#terminalSpec(host) : "the host was deleted";
       if (typeof spec === "string") {
         return this.#say({ ok: false, reason: `${host?.label ?? target.hostLabel}: ${spec}` });
       }
@@ -2527,7 +2727,7 @@ export class AppShell {
 
   /** Connects to a saved host in a new tab, or says why it cannot. */
   connectHost(host: HostView): void {
-    const spec = specFor(host);
+    const spec = this.#terminalSpec(host);
     if (typeof spec === "string") {
       this.hosts.notify(`${host.label}: ${spec}`);
       return;
@@ -3209,7 +3409,8 @@ export class AppShell {
       spec?.kind === "host" ||
       spec?.kind === "telnet" ||
       spec?.kind === "mosh" ||
-      spec?.kind === "tmux"
+      spec?.kind === "runtime" ||
+      spec?.kind === "runtime-new"
         ? spec.label
         : spec?.kind === "ssh"
           ? formatEndpoint(spec.target.destination)
@@ -3353,15 +3554,11 @@ export function specFor(host: HostView): SessionSpec | string {
     return { kind: "mosh", hostId: host.id, label: host.label };
   }
   if (!host.target) return host.problem ?? "cannot connect";
-  if (host.tmuxTabs) return { kind: "tmux", hostId: host.id, label: host.label };
   return {
     kind: "host",
     hostId: host.id,
     label: host.label,
     target: host.target,
-    // Record the launch-time session mode so editing host.joinsTmux later never
-    // reclassifies an already-open plain SSH pane.
-    plain: !host.joinsTmux,
   };
 }
 
@@ -3375,7 +3572,8 @@ function savedHostId(spec: SessionSpec | undefined): string | undefined {
   return spec?.kind === "host" ||
     spec?.kind === "telnet" ||
     spec?.kind === "mosh" ||
-    spec?.kind === "tmux"
+    spec?.kind === "runtime" ||
+    spec?.kind === "runtime-new"
     ? spec.hostId
     : undefined;
 }
