@@ -836,9 +836,9 @@ fn the_native_harness_is_built_for_linux_test_targets_only() {
 }
 
 #[test]
-fn the_engines_canonical_url_is_reported_without_its_userinfo_query_or_fragment() {
+fn the_engines_canonical_url_is_reported_omitted_or_without_its_query() {
     // What the guard hands the coalescer is `Url::as_str`, which keeps the
-    // credentials of the URL it parsed, and the report removes them.
+    // credentials of the URL it parsed. Any `@` omits the whole text.
     let sent = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&sent);
     let coalescer = Coalescer::new(Duration::ZERO);
@@ -851,6 +851,9 @@ fn the_engines_canonical_url_is_reported_without_its_userinfo_query_or_fragment(
         "https://user:pw@evil.test/x?token=s3cret#f",
         "http://user@evil.test:8080/",
         "https://evil.test/p@q",
+        r"x-app://user:some\password@outside.test/x",
+        "https://evil.test/x?token=s3cret#f",
+        "x-app://outside.test/y",
     ] {
         assert!(!guard.navigation(&url(text)));
     }
@@ -866,9 +869,116 @@ fn the_engines_canonical_url_is_reported_without_its_userinfo_query_or_fragment(
     assert_eq!(
         urls,
         [
+            "[omitted]",
+            "[omitted]",
+            "[omitted]",
+            "[omitted]",
             "https://evil.test/x",
-            "http://evil.test:8080/",
-            "https://evil.test/p@q"
+            "x-app://outside.test/y"
         ]
+    );
+}
+
+/// xorshift64 for the generated corpus, so a failure replays from its seed.
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % u64::try_from(n).unwrap()).unwrap()
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len())]
+    }
+}
+
+/// The invariant `report_url` rests on, checked against the engine's own
+/// parser (`tauri::Url` is the `url` crate's type, the one that parses what
+/// the engine navigates to): a URL has a username or a password only if its
+/// text holds a literal `@`. Percent-encoded and Unicode spellings of `@`
+/// (`%40`, `%2540`, U+FF20, U+FE6B), backslashes, colons and slash runs
+/// after special and non-special schemes create no userinfo, and parsing
+/// never adds an `@` to a text that had none. So a text with no `@` has no
+/// credentials, and `report_url` can omit every text that has one.
+#[test]
+fn a_url_has_credentials_only_if_its_text_holds_a_literal_at_sign() {
+    const SCHEMES: [&str; 12] = [
+        "http",
+        "https",
+        "ws",
+        "wss",
+        "ftp",
+        "file",
+        "x-app",
+        "custom+scheme.v1",
+        "a",
+        "mailto",
+        "data",
+        "javascript",
+    ];
+    const GLUE: [&str; 8] = ["://", ":/", ":\\", ":\\\\", ":////", ":", "//", ":\\/\\"];
+    const USER: [&str; 12] = [
+        "user",
+        "user:pw",
+        "user:some\\password",
+        "us\\er",
+        "user%40",
+        "user%2540x",
+        "user:pw%40",
+        "user\u{ff20}",
+        "user:pw\u{fe6b}",
+        "user\u{ff20}x:p\u{ff20}w",
+        "u:p:q",
+        "%75ser",
+    ];
+    const HOST: [&str; 6] = [
+        "outside.test",
+        "outside.test:8080",
+        "[::1]",
+        "[::1]:80",
+        "xn--nxasmq6b",
+        "\u{ff4f}utside.test",
+    ];
+    const TAIL: [&str; 6] = ["", "/", "/x", "/x?q=1", "/x#f", "\\x"];
+    let mut dice = Dice(0x0123_4567_89ab_cdef);
+    let (mut parsed_plain, mut with_credentials) = (0, 0);
+    for case in 0..20_000 {
+        let (scheme, glue) = (dice.pick(&SCHEMES), dice.pick(&GLUE));
+        let (user, host, tail) = (dice.pick(&USER), dice.pick(&HOST), dice.pick(&TAIL));
+        // The user part and the host, joined by `@` or by one of its
+        // lookalikes or by nothing.
+        let joiner = dice.pick(&["", "%40", "\u{ff20}", "\u{fe6b}", "\\", ":", "@"]);
+        let text = format!("{scheme}{glue}{user}{joiner}{host}{tail}");
+        let Ok(parsed) = tauri::Url::parse(&text) else {
+            continue;
+        };
+        if text.contains('@') {
+            with_credentials +=
+                i32::from(!parsed.username().is_empty() || parsed.password().is_some());
+            assert_eq!(report_url(&text), "[omitted]", "case {case}: {text:?}");
+        } else {
+            parsed_plain += 1;
+            assert_eq!(parsed.username(), "", "case {case}: {text:?}");
+            assert_eq!(parsed.password(), None, "case {case}: {text:?}");
+            // What the guard hands over: parsing added no `@`.
+            assert!(!parsed.as_str().contains('@'), "case {case}: {text:?}");
+        }
+        // The canonical text is judged by the same rule.
+        if !parsed.as_str().contains('@') {
+            let shown = report_url(parsed.as_str());
+            assert!(
+                shown.len() <= 200 && !shown.contains(['?', '#']),
+                "{shown:?}"
+            );
+        }
+    }
+    // The corpus reached both sides of the invariant.
+    assert!(parsed_plain > 1000, "{parsed_plain} plain texts parsed");
+    assert!(
+        with_credentials > 100,
+        "{with_credentials} texts with credentials"
     );
 }

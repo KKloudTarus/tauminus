@@ -1387,21 +1387,25 @@ async fn any_order_of_the_lifecycle_events_leaks_no_view_and_uses_none_after_clo
 }
 
 /// An address typed or pasted in the tab is raw text, not the engine's
-/// parsed URL, so the refusal reports it through the same redaction: the
-/// userinfo, query and fragment never reach the tab, with blanks in front
-/// of it or a scheme longer than any old limit.
+/// parsed URL, so the refusal reports it through the same rule: any `@`
+/// omits the whole text, whatever surrounds it, and a query or fragment is
+/// never shown.
 #[tokio::test]
-async fn a_refused_address_is_reported_redacted_whatever_blanks_surround_it() {
+async fn a_refused_address_is_reported_omitted_or_without_its_query() {
     let rig = rig();
     rig.start(&local("web")).await;
     rig.previews.open(rig.request("p1", "web")).await.unwrap();
     let long_scheme = "a".repeat(64);
     let pasted = [
         "  https://user:pw@evil.test/x?token=s3cret#f".to_owned(),
-        "\thttps://us\ner:pw@evil.test/x?token=s3cret".to_owned(),
+        "	https://us
+er:pw@evil.test/x?token=s3cret"
+            .to_owned(),
         format!(" {long_scheme}://user:pw@evil.test/x?token=s3cret"),
         "user:pw@evil.test/x".to_owned(),
         "(https://user:pw@evil.test/x".to_owned(),
+        r"x-app://user:some\password@outside.test/x".to_owned(),
+        "  https://evil.test/x?token=s3cret#f  ".to_owned(),
     ];
     for text in &pasted {
         assert!(rig.previews.navigate(1, text).is_err(), "{text:?}");
@@ -1416,14 +1420,7 @@ async fn a_refused_address_is_reported_redacted_whatever_blanks_surround_it() {
             PreviewEvent::Failed(_) => None,
         })
         .collect();
-    assert_eq!(
-        reported,
-        [
-            "https://evil.test/x".to_owned(),
-            "https://evil.test/x".to_owned(),
-            format!("{long_scheme}://evil.test/x"),
-            "evil.test/x".to_owned(),
-            "[omitted]".to_owned(),
-        ]
-    );
+    let mut expected = vec!["[omitted]".to_owned(); 6];
+    expected.push("https://evil.test/x".to_owned());
+    assert_eq!(reported, expected);
 }

@@ -1146,12 +1146,10 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
 
 /// The most bytes of a blocked URL that are ever shown or copied.
 const MAX_REPORTED: usize = 200;
-/// The most bytes of a blocked URL that are ever looked at to find where its
-/// authority ends. An authority that does not end inside them is not shown.
+/// The most bytes of a blocked URL that are ever looked at. A longer one is
+/// not shown at all.
 const MAX_SCAN: usize = 8 * 1024;
-/// Shown instead of a URL that cannot be redacted with confidence: its
-/// authority end is not within [`MAX_SCAN`] bytes, or it has no scheme and
-/// an `@`.
+/// Shown instead of a URL that cannot be shown without risking credentials.
 const OMITTED: &str = "[omitted]";
 
 /// `url` cut to at most `max` bytes at a char boundary.
@@ -1163,118 +1161,41 @@ fn cut(url: &str, max: usize) -> &str {
     &url[..end]
 }
 
-/// The length of a leading `scheme:`, colon included: a letter, then
-/// letters, digits, `+`, `-` or `.` without a length limit of its own (the
-/// scan budget bounds it), then the colon.
-fn scheme_prefix(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if !bytes.first()?.is_ascii_alphabetic() {
-        return None;
-    }
-    let colon = bytes
-        .iter()
-        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))?;
-    (bytes[colon] == b':').then_some(colon + 1)
-}
-
-/// The length of the run of `/` and `\` at the start of `bytes`, which the
-/// engine reads as the same slash.
-fn slash_run(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .take_while(|b| matches!(b, b'/' | b'\\'))
-        .count()
-}
-
-/// A URL the view blocked, safe to show: scheme, host, port and path only.
-/// The query, the fragment and the userinfo (`user:password@`) are left
-/// out, since each can carry a token, and no control or invisible character
-/// is kept. At most 200 bytes are shown.
+/// A URL the view blocked, as the tab may show it: [`OMITTED`], or the text
+/// up to its first `?` or `#`, cut to 200 bytes, with no control or
+/// invisible character.
 ///
-/// A redactor never treats text it did not parse as safe, so this function
-/// takes the raw text, from the engine or from the address field, and does
-/// all of its own preparation, once, so no caller can forget it:
+/// The invariant, and the whole of the rule: a URL cannot carry userinfo
+/// without an `@`, so a text with no `@` has no credentials in its
+/// authority; a text with one is not shown at all; the query and the
+/// fragment, which can carry tokens, are never shown. Nothing here parses a
+/// scheme, an authority, a backslash or a host, because every such rule
+/// depends on how one parser spells a URL and the engine's can differ.
 ///
-/// 1. At most [`MAX_SCAN`] bytes of the input are looked at.
-/// 2. The text is normalized as the engine's URL parser does before it
-///    parses: leading C0 control characters and spaces go, and so do all
-///    ASCII tabs and newlines, anywhere. So `\thttps://u:p@h/` and
-///    `https://us\ner:pw@h/` are read as the engine reads them.
-/// 3. The scheme is a letter and then letters, digits, `+`, `-` or `.`, up
-///    to a colon, of any length. The authority starts after the scheme and
-///    the run of `/` and `\` that follows it (the engine ignores extra
-///    slashes after a special scheme), or after a leading run of two or more
-///    slashes with no scheme. It ends at the first of `/`, `?`, `#` or
-///    `\`. Everything in it up to the last `@` is dropped. If no slash
-///    follows the scheme, the scheme is part of that region, since
-///    `https:u:p@h/` has a userinfo too.
-/// 4. The end of the authority is found before the display limit is
-///    applied, so the limit never cuts inside it.
-///
-/// It fails closed: it returns only [`OMITTED`], and nothing of the input,
-/// when the authority end is not found within the scan budget, when no
-/// scheme and no leading `//` can be established and an `@` appears in the
-/// scanned text, and when an authority holds a space or control character
-/// while an `@` appears somewhere, which no parser accepts. Cost:
-/// O([`MAX_SCAN`]) time, O(200) copied.
+/// The text is prepared the way the engine's URL parser prepares it before
+/// it parses, so that what is judged is what the engine reads: leading C0
+/// control characters and spaces go, and every ASCII tab, carriage return
+/// and newline is removed. At most [`MAX_SCAN`] bytes of the input are
+/// looked at, and a longer input is [`OMITTED`] without a look at the rest
+/// (it also covers a short text hidden behind a long run of blanks). The
+/// caller passes the raw text, from the engine's `Url::as_str` or from the
+/// address field, and prepares nothing. Cost: O([`MAX_SCAN`]) time, O(200)
+/// copied.
 pub fn report_url(raw: &str) -> String {
     let window = cut(raw, MAX_SCAN);
-    let truncated = window.len() < raw.len();
-    let stripped = window.trim_start_matches(|c: char| c <= ' ');
-    let stripped = if truncated {
-        stripped
-    } else {
-        stripped.trim_end_matches(|c: char| c <= ' ')
-    };
-    let text: String = stripped
+    if window.len() < raw.len() {
+        return OMITTED.to_owned();
+    }
+    let text: String = window
+        .trim_matches(|c: char| c <= ' ')
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
         .collect();
-    let bytes = text.as_bytes();
-
-    // What precedes the authority and stays (`scheme://`, `//`), and where
-    // the region that may hold a userinfo starts.
-    let scheme = scheme_prefix(&text);
-    let (keep, region_from) = match scheme {
-        Some(s) => match slash_run(&bytes[s..]) {
-            0 => (0, 0),
-            run => (s + run, s + run),
-        },
-        None => match slash_run(bytes) {
-            0 | 1 => (0, 0),
-            run => (run, run),
-        },
-    };
-    let has_at = bytes.contains(&b'@');
-    if scheme.is_none() && keep == 0 && has_at {
-        // Not a URL this can read, and it may carry a userinfo.
+    if text.contains('@') {
         return OMITTED.to_owned();
     }
-    let end = match bytes[region_from..]
-        .iter()
-        .position(|b| matches!(b, b'/' | b'?' | b'#' | b'\\'))
-    {
-        Some(at) => region_from + at,
-        None if truncated => return OMITTED.to_owned(),
-        None => bytes.len(),
-    };
-    let region = &text[region_from..end];
-    if keep > 0 && has_at && region.bytes().any(|b| b <= b' ' || b == 0x7f) {
-        // `https:/ /u:p@h`: no parser takes that for an authority, and the
-        // `@` that follows is not known to be path.
-        return OMITTED.to_owned();
-    }
-    let host_from = region
-        .rfind('@')
-        .map_or(region_from, |at| region_from + at + 1);
-    let mut shown = String::with_capacity(MAX_REPORTED);
-    shown.push_str(cut(&text[..keep], MAX_REPORTED));
-    shown.push_str(cut(&text[host_from..end], MAX_REPORTED - shown.len()));
-    // The path, without its query and fragment. `end` stands on the
-    // terminator, which is `?` or `#` when the authority is followed by one.
-    let tail = cut(&text[end..], MAX_REPORTED - shown.len());
-    shown.push_str(tail.find(['?', '#']).map_or(tail, |at| &tail[..at]));
-    clean_text(&shown, MAX_REPORTED)
+    let shown = text.find(['?', '#']).map_or(&text[..], |at| &text[..at]);
+    clean_text(cut(shown, MAX_REPORTED), MAX_REPORTED)
 }
 
 #[cfg(test)]

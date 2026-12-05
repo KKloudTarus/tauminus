@@ -802,130 +802,146 @@ fn a_reported_url_is_clean_and_short() {
     assert!(!shown.contains('\u{202e}') && !shown.contains('\0'));
 }
 
+/// The one rule: no `@` and the text up to its first `?` or `#`, cut; any
+/// `@` and nothing. The same table runs against the fake client.
 #[test]
-fn a_reported_url_keeps_scheme_host_port_and_path_only() {
+fn a_url_is_reported_without_an_at_sign_or_query_or_fragment_or_not_at_all() {
     for (url, shown) in [
+        ("  https://u:p@h/", "[omitted]"),
+        ("\u{9}https://u:p@h/", "[omitted]"),
+        ("\u{a}https://u:p@h/", "[omitted]"),
+        ("\u{0}https://u:p@h/", "[omitted]"),
+        ("\u{1}\u{1f} https://u:p@h/", "[omitted]"),
+        ("\u{d}\u{a}\u{9} https://u:p@h/", "[omitted]"),
+        ("https://u:p@h/  \u{a}", "[omitted]"),
+        ("https://u:p@h/\u{9}", "[omitted]"),
+        ("ht\u{9}tps://u:p@h/", "[omitted]"),
+        ("https://us\u{a}er:pw@h/", "[omitted]"),
+        ("https://u:p\u{d}@h/", "[omitted]"),
+        ("https://u:p@h\u{9}/x?t=1#f", "[omitted]"),
+        ("ht\u{0}tps://u:p@h/", "[omitted]"),
+        ("ht tps://u:p@h/", "[omitted]"),
+        ("(https://u:p@h/", "[omitted]"),
+        ("1http://u:p@h/", "[omitted]"),
+        ("foo@bar", "[omitted]"),
+        ("/a@b", "[omitted]"),
+        ("user:pw@host/x", "[omitted]"),
+        (" user:pw@host/x", "[omitted]"),
+        ("https:u:p@h/x", "[omitted]"),
+        ("https:/u:p@h/x", "[omitted]"),
+        ("https:\\\\u:p@h/x", "[omitted]"),
+        ("https:////u:p@h/x", "[omitted]"),
+        ("https:/ /u:p@h", "[omitted]"),
+        ("\\\\u:p@h/x", "[omitted]"),
+        ("/\\u:p@h/x", "[omitted]"),
+        ("//u:p@h/x", "[omitted]"),
+        ("x-app://user:some\\password@outside.test/x", "[omitted]"),
+        (
+            "x-app://user:some\\password@outside.test/x?t=1",
+            "[omitted]",
+        ),
+        ("x-app:\\\\user:pw@outside.test/x", "[omitted]"),
+        ("http://host/p@q", "[omitted]"),
+        ("http://host?u=a@b", "[omitted]"),
+        ("http://host#a@b", "[omitted]"),
+        ("http://a@b@c@host/p", "[omitted]"),
+        ("https://u@h", "[omitted]"),
+        (" http://h:80/p?q ", "http://h:80/p"),
+        (" http://h:80/p?q#f", "http://h:80/p"),
+        ("https://evil.test/x?token=s3cret#f", "https://evil.test/x"),
         (
             "http://localhost:3000/a/b?token=s3cret#frag",
             "http://localhost:3000/a/b",
         ),
         ("http://x/?a=1", "http://x/"),
         ("http://x#frag", "http://x"),
-        ("http://user:pw@host:80/p", "http://host:80/p"),
-        ("http://user@host/p?q", "http://host/p"),
-        ("https://a@b@host/p", "https://host/p"),
-        // An `@` after the authority is part of the path.
-        ("http://host/p@q", "http://host/p@q"),
-        ("tauri://localhost/", "tauri://localhost/"),
-        ("file:///etc/passwd", "file:///etc/passwd"),
         ("about:blank", "about:blank"),
+        ("data:text/html,hello", "data:text/html,hello"),
+        ("file:///etc/passwd", "file:///etc/passwd"),
+        ("tauri://localhost/", "tauri://localhost/"),
+        ("http://[::1]:3000/x", "http://[::1]:3000/x"),
+        ("http://a%40b/p", "http://a%40b/p"),
+        ("https://user:pw%40host/", "https://user:pw%40host/"),
+        ("http://a\u{ff20}b/p", "http://a\u{ff20}b/p"),
+        (
+            "x-app://user:some\\password\u{ff20}outside.test/x",
+            "x-app://user:some\\password\u{ff20}outside.test/x",
+        ),
+        ("just/a/path?q=1", "just/a/path"),
+        ("host.test:80/x", "host.test:80/x"),
+        ("/just/a/path?q=1", "/just/a/path"),
+        ("   ", ""),
         ("", ""),
+        ("http://good\\evil/p", "http://good\\evil/p"),
     ] {
-        assert_eq!(report_url(url), shown, "{url}");
+        assert_eq!(report_url(url), shown, "{url:?}");
     }
 }
 
 #[test]
-fn a_huge_url_is_bounded_in_what_it_is_scanned_and_what_it_is_copied() {
-    let started = std::time::Instant::now();
-    // 1 MiB with no terminator: the authority end is not found within the
-    // scan cap, so no prefix of it is shown.
-    let blob = "a".repeat(1 << 20);
-    assert_eq!(report_url(&format!("http://{blob}")), "[omitted]");
-    assert_eq!(report_url(&format!("data:{blob}")), "[omitted]");
-    assert_eq!(report_url(&blob), "[omitted]");
-    assert_eq!(report_url(&format!("//{blob}")), "[omitted]");
-    // 8 MiB of multibyte text after a path: cut at a char boundary.
-    let data = format!(
-        "data:text/html,{}{}",
-        "x".repeat(184),
-        "é".repeat(4_000_000)
-    );
-    let shown = report_url(&data);
-    assert!(shown.len() <= MAX_REPORTED && shown.starts_with("data:text/html,xxx"));
-    // A query that starts after the cut is never looked at.
-    let late = format!("http://x/{}?secret=1", "p".repeat(300));
-    assert_eq!(report_url(&late), format!("http://x/{}", "p".repeat(191)));
-    // Generous: it is O(8 KiB), the bound only catches a scan of the whole.
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+fn a_backslash_before_an_at_sign_hides_nothing() {
+    // A non-special scheme can hold a backslash in its userinfo, so the
+    // rule cannot stop at one: any `@` omits the whole text.
+    for url in [
+        r"x-app://user:some\password@outside.test/x",
+        r"x-app://user:some\\password@outside.test/x?t=1#f",
+        r"https://good\@evil/p",
+        r"a:\b\c\@d",
+    ] {
+        assert_eq!(report_url(url), "[omitted]", "{url}");
+    }
 }
 
 #[test]
-fn userinfo_is_dropped_whatever_its_length_and_whatever_the_display_limit() {
-    // Userinfo of 1 to 9000 bytes, around the limit and past the scan cap.
+fn a_userinfo_of_any_length_omits_the_whole_text() {
     for len in [
         1, 150, 198, 199, 200, 201, 202, 250, 1000, 8000, 8189, 8190, 9000,
     ] {
         let secret = "Q9".repeat(len).chars().take(len).collect::<String>();
-        let url = format!("http://{secret}@host.test:8080/p/a-t-h?x=1#f");
-        let shown = report_url(&url);
-        assert!(shown.len() <= MAX_REPORTED, "{len}");
-        assert!(!shown.contains("Q9Q9"), "{len}: {shown}");
-        if len + "http://@host.test:8080/p/a-t-h".len() < MAX_SCAN {
-            assert_eq!(shown, "http://host.test:8080/p/a-t-h", "{len}");
-        } else {
-            // Not found within the cap: nothing of the authority is shown.
-            assert_eq!(shown, "[omitted]", "{len}");
+        for url in [
+            format!("http://{secret}@host.test:8080/p/a-t-h?x=1#f"),
+            format!("{secret}@host"),
+            format!("http://host/{secret}@"),
+        ] {
+            assert_eq!(report_url(&url), "[omitted]", "{len}");
         }
     }
 }
 
 #[test]
-fn an_at_sign_is_userinfo_only_inside_the_authority() {
-    for (url, shown) in [
-        // In the path, the query or the fragment: not userinfo.
-        ("http://host/p@q", "http://host/p@q"),
-        ("http://host/a@b@c", "http://host/a@b@c"),
-        ("http://host?u=a@b", "http://host"),
-        ("http://host#a@b", "http://host"),
-        // Several in the authority: through the last one.
-        ("http://a@b@c@host/p", "http://host/p"),
-        ("http://u:p@w@host:1/p", "http://host:1/p"),
-        // Encoded: not a delimiter, shown as is.
-        ("http://a%40b/p", "http://a%40b/p"),
-        ("http://a%40b@host/p", "http://host/p"),
-        // A backslash ends the authority, as the engine reads it: the `@`
-        // after it is path.
-        ("http://good\\@evil/p", "http://good\\@evil/p"),
-        ("http://u@good\\p@q", "http://good\\p@q"),
-        // IPv6 literal hosts, with and without userinfo.
-        ("http://[::1]:3000/x", "http://[::1]:3000/x"),
-        (
-            "http://u:p@[2001:db8::1]:80/x?q",
-            "http://[2001:db8::1]:80/x",
-        ),
-        // Empty userinfo and an empty host.
-        ("http://@host/p", "http://host/p"),
-        ("http://u@/p", "http:///p"),
-        // No authority: data, javascript, about, no scheme, scheme-relative.
-        ("data:text/html,<a>x@y</a>", "data:text/html,<a>x@y</a>"),
-        ("javascript:alert(1)//@x", "javascript:alert(1)//@x"),
-        ("about:blank", "about:blank"),
-        ("/just/a/path?q=1", "/just/a/path"),
-        ("host:3000/x", "host:3000/x"),
-        ("user:pw@host/x", "host/x"),
-        ("//u:pw@host/x", "//host/x"),
-        ("mailto:a@b.test", "b.test"),
+fn a_long_url_without_an_at_sign_is_cut_at_the_limit_and_a_huge_one_is_omitted() {
+    let started = std::time::Instant::now();
+    // Exactly the budget is looked at and cut; one byte more is omitted.
+    let url = format!("http://h/{}", "p".repeat(MAX_SCAN - "http://h/".len()));
+    assert_eq!(url.len(), MAX_SCAN);
+    assert_eq!(report_url(&url), cut(&url, MAX_REPORTED));
+    assert_eq!(report_url(&format!("{url}p")), "[omitted]");
+    // 1 MiB, with and without an `@`, and a short text behind blanks.
+    let blob = "a".repeat(1 << 20);
+    for huge in [
+        format!("http://{blob}"),
+        format!("http://u:p@{blob}"),
+        " ".repeat(1 << 20) + "http://h/",
+        blob,
     ] {
-        assert_eq!(report_url(url), shown, "{url}");
+        assert_eq!(report_url(&huge), "[omitted]");
     }
-}
-
-#[test]
-fn a_multibyte_char_at_the_cut_is_cut_whole() {
-    // The 200 byte mark falls inside a 2 byte, a 3 byte and a 4 byte char.
+    // The 200 byte mark falls inside a 2, 3 and 4 byte char.
     for ch in ["é", "€", "😀"] {
         for pad in 0..4 {
-            let path = format!("{}{}", "p".repeat(190 + pad), ch.repeat(40));
-            let shown = report_url(&format!("http://h/{path}"));
-            assert!(shown.len() <= MAX_REPORTED, "{ch} {pad}");
-            assert!(shown.is_char_boundary(shown.len()));
+            let url = format!("http://h/{}{}", "p".repeat(190 + pad), ch.repeat(40));
+            let shown = report_url(&url);
+            assert!(
+                shown.len() <= MAX_REPORTED && url.starts_with(&shown),
+                "{ch} {pad}"
+            );
             assert!(shown.starts_with("http://h/ppp"));
         }
     }
-    // The same inside the host, after userinfo.
-    let shown = report_url(&format!("http://u@{}/x", "€".repeat(200)));
-    assert!(shown.len() <= MAX_REPORTED && shown.starts_with("http://€"));
+    // A query that starts after the cut is never shown either.
+    let late = format!("http://x/{}?secret=1", "p".repeat(300));
+    assert_eq!(report_url(&late), format!("http://x/{}", "p".repeat(191)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
 
 /// xorshift64 for the generated inputs, so a failure replays from its seed.
@@ -937,51 +953,6 @@ impl Dice {
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         usize::try_from(self.0 % u64::try_from(n).unwrap()).unwrap()
-    }
-}
-
-#[test]
-fn no_four_character_piece_of_a_userinfo_ever_reaches_the_report() {
-    // The userinfo is drawn from an alphabet the rest of the URL never
-    // uses, so a hit is the secret and not an accident. It sits at every
-    // kind of place: after a scheme, after `//`, at the start, with
-    // padding before it, with a long host, a long path and a long query.
-    const SECRET: &[u8] = b"QXZ0189WKJV";
-    let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
-    for case in 0..4000 {
-        let len = [1, 4, 5, 50, 195, 199, 200, 201, 260, 3000, 8200][dice.below(11)];
-        let secret: String = (0..len)
-            .map(|_| char::from(SECRET[dice.below(SECRET.len())]))
-            .collect();
-        let before = ["http://", "https://", "//", "", "x-app+v1://", "ws://"][dice.below(6)];
-        // A host and a path that may be long, and a tail with a query.
-        let host = "h".repeat([1, 20, 190, 400][dice.below(4)]);
-        let path = "/".to_owned() + &"p".repeat([0, 10, 190, 400][dice.below(4)]);
-        let tail = ["", "?q=1", "#f", "?q=1#f"][dice.below(4)];
-        let url = format!("{before}{secret}@{host}:80{path}{tail}");
-        let shown = report_url(&url);
-        assert!(shown.len() <= MAX_REPORTED, "case {case}");
-        for at in 0..secret.len().saturating_sub(3) {
-            assert!(
-                !shown.contains(&secret[at..at + 4]),
-                "case {case}: {} bytes of userinfo, {} shown: {shown}",
-                secret.len(),
-                shown.len()
-            );
-        }
-        // The same with a `user:pw` that has a colon in it.
-        let colon = format!(
-            "{before}{}:{}@{host}/x",
-            &secret[..len / 2],
-            &secret[len / 2..]
-        );
-        let shown = report_url(&colon);
-        for at in 0..secret.len().saturating_sub(3) {
-            assert!(
-                !shown.contains(&secret[at..at + 4]),
-                "case {case} colon: {shown}"
-            );
-        }
     }
 }
 
@@ -999,83 +970,11 @@ fn sprinkle(text: &str, dice: &mut Dice) -> String {
 }
 
 #[test]
-fn a_url_is_normalized_as_the_engine_does_and_redacted_or_omitted() {
-    for (url, shown) in [
-        ("  https://u:p@h/", "https://h/"),
-        ("\u{9}https://u:p@h/", "https://h/"),
-        ("\u{a}https://u:p@h/", "https://h/"),
-        ("\u{0}https://u:p@h/", "https://h/"),
-        ("\u{1}\u{1f} https://u:p@h/", "https://h/"),
-        ("\u{d}\u{a}\u{9} https://u:p@h/", "https://h/"),
-        ("https://u:p@h/  \u{a}", "https://h/"),
-        ("https://u:p@h/\u{9}", "https://h/"),
-        ("ht\u{9}tps://u:p@h/", "https://h/"),
-        ("https://us\u{a}er:pw@h/", "https://h/"),
-        ("https://u:p\u{d}@h/", "https://h/"),
-        ("https://u:p@h\u{9}/x?t=1#f", "https://h/x"),
-        (" http://h:80/p?q", "http://h:80/p"),
-        ("ht\u{0}tps://u:p@h/", "[omitted]"),
-        ("ht tps://u:p@h/", "[omitted]"),
-        ("(https://u:p@h/", "[omitted]"),
-        ("1http://u:p@h/", "[omitted]"),
-        ("foo@bar", "[omitted]"),
-        ("/a@b", "[omitted]"),
-        ("user:pw@host/x", "host/x"),
-        (" user:pw@host/x", "host/x"),
-        ("https:u:p@h/x", "h/x"),
-        ("https:/u:p@h/x", "https:/h/x"),
-        ("https:\\\\u:p@h/x", "https:\\\\h/x"),
-        ("https:////u:p@h/x", "https:////h/x"),
-        ("https:/ /u:p@h", "[omitted]"),
-        ("\\\\u:p@h/x", "\\\\h/x"),
-        ("/\\u:p@h/x", "/\\h/x"),
-        ("//u:p@h/x", "//h/x"),
-        ("just/a/path?q=1", "just/a/path"),
-        ("host.test:80/x", "host.test:80/x"),
-        ("   ", ""),
-        ("", ""),
-    ] {
-        assert_eq!(report_url(url), shown, "{url:?}");
-    }
-}
-
-#[test]
-fn a_scheme_of_any_length_is_read_and_a_budget_overrun_omits_everything() {
-    // 33, 64 and 200 characters, with credentials, plain and after blanks.
-    for len in [1, 32, 33, 64, 200, 4000] {
-        let scheme = "a".repeat(len);
-        for lead in ["", " ", "\t\n"] {
-            let shown = report_url(&format!("{lead}{scheme}://u:p@h/x?t=1"));
-            assert_eq!(
-                shown,
-                cut(&format!("{scheme}://h/x"), MAX_REPORTED),
-                "{len}"
-            );
-        }
-    }
-    // The authority end past the 8 KiB budget, after blanks or not.
-    for lead in ["", " ", "\t\n\r"] {
-        let host = "h".repeat(9000);
-        for url in [
-            format!("{lead}https://u:p@{host}/x"),
-            format!("{lead}https:u:p@{host}/x"),
-            format!("{lead}//u:p@{host}/x"),
-            format!("{lead}{host}"),
-            format!("{lead}{}https://u:p@{host}", "	".repeat(4000)),
-        ] {
-            assert_eq!(report_url(&url), "[omitted]", "{} bytes", url.len());
-        }
-    }
-    // An input that is all blanks to the budget has no authority end in it.
-    assert_eq!(report_url(&" ".repeat(1 << 20)), "[omitted]");
-}
-
-#[test]
-fn the_reported_url_never_holds_a_piece_of_a_userinfo_whatever_surrounds_it() {
-    // The secret is drawn from an alphabet that nothing else in the URL
-    // uses. Blanks and controls come before it, tabs, newlines and
-    // carriage returns come inside the scheme and inside the secret, and
-    // the URL takes every form the engine reads an authority from.
+fn no_four_character_piece_of_a_secret_before_an_at_sign_reaches_the_report() {
+    // The secret is drawn from an alphabet nothing else in the URL uses and
+    // sits anywhere before an `@`: after any scheme, slash run or backslash
+    // run, inside a path, with blanks and controls before it and tabs,
+    // newlines and carriage returns inside it.
     const SECRET: &[u8] = b"QXZ0189WKJV";
     const LEADS: [&str; 9] = [
         "",
@@ -1088,40 +987,61 @@ fn the_reported_url_never_holds_a_piece_of_a_userinfo_whatever_surrounds_it() {
         "  \t\n ",
         "\u{b}\u{c}",
     ];
+    const SCHEMES: [&str; 7] = [
+        "http",
+        "https",
+        "x-app",
+        "a",
+        "custom+scheme.v1",
+        "file",
+        "",
+    ];
+    const GLUE: [&str; 9] = ["://", ":", ":/", ":\\", ":\\\\", ":////", "//", "\\\\", ""];
     let mut dice = Dice(0x2545_f491_4f6c_dd1d);
-    for case in 0..4000 {
+    for case in 0..6000 {
         let len = [1, 4, 5, 50, 195, 199, 200, 201, 300][dice.below(9)];
         let secret: String = (0..len)
             .map(|_| char::from(SECRET[dice.below(SECRET.len())]))
             .collect();
-        let scheme = "abcdefghijklmnop"
-            .chars()
-            .cycle()
-            .skip(dice.below(16))
-            .take([1, 5, 32, 33, 64, 200][dice.below(6)])
-            .collect::<String>();
-        let (scheme, secret_in) = (sprinkle(&scheme, &mut dice), sprinkle(&secret, &mut dice));
-        let lead = LEADS[dice.below(LEADS.len())];
-        let trail = ["", " ", "\n", "\t \r"][dice.below(4)];
+        let inner = sprinkle(&secret, &mut dice);
+        let (lead, scheme, glue) = (
+            LEADS[dice.below(LEADS.len())],
+            sprinkle(SCHEMES[dice.below(SCHEMES.len())], &mut dice),
+            GLUE[dice.below(GLUE.len())],
+        );
+        let trail = ["", " ", "\n", "\t \r", "/x", "/x?q=1#f"][dice.below(6)];
         let host = "h".repeat([1, 20, 190][dice.below(3)]);
-        let form = match dice.below(8) {
-            0 => format!("{scheme}://{secret_in}@{host}/x?q=1#f"),
-            1 => format!("{scheme}:{secret_in}@{host}/x"),
-            2 => format!("{scheme}:/\\{secret_in}@{host}"),
-            3 => format!("//{secret_in}@{host}/x"),
-            4 => format!("\\\\{secret_in}@{host}/x"),
-            5 => format!("{scheme}:////{secret_in}:{secret_in}@{host}/x"),
-            6 => format!("{secret_in}@{host}/x"),
-            _ => format!("{scheme}://{secret_in}:{secret_in}@{host}"),
+        let url = match dice.below(5) {
+            0 => format!("{lead}{scheme}{glue}{inner}@{host}{trail}"),
+            1 => format!("{lead}{scheme}{glue}{inner}:{inner}@{host}{trail}"),
+            2 => format!("{lead}{scheme}{glue}u\\{inner}@{host}{trail}"),
+            3 => format!("{lead}{scheme}{glue}{host}/{inner}@{host}{trail}"),
+            _ => format!("{lead}{scheme}{glue}{host}?{inner}@{host}{trail}"),
         };
-        let shown = report_url(&format!("{lead}{form}{trail}"));
+        let shown = report_url(&url);
         assert!(shown.len() <= MAX_REPORTED, "case {case}");
         for at in 0..secret.len().saturating_sub(3) {
             assert!(
                 !shown.contains(&secret[at..at + 4]),
-                "case {case}: {lead:?}{form:?} gave {shown:?}"
+                "case {case}: {url:?} gave {shown:?}"
             );
         }
+        // And with no `@`, the output is the normalized text before its
+        // first `?` or `#`, cut.
+        let plain = format!("{lead}{scheme}{glue}{host}{trail}");
+        let normalized: String = plain
+            .trim_matches(|c: char| c <= ' ')
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect();
+        let before = normalized
+            .find(['?', '#'])
+            .map_or(&normalized[..], |i| &normalized[..i]);
+        let expected: String = cut(before, MAX_REPORTED)
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        assert_eq!(report_url(&plain), expected, "case {case}: {plain:?}");
     }
 }
 
