@@ -920,6 +920,33 @@ struct DiffAttributePolicy {
     requires_conversion: bool,
 }
 
+struct ExternalAttributes {
+    user_path: Option<String>,
+    files: Vec<Vec<u8>>,
+    system_unverified: bool,
+    pins: Vec<PathPin>,
+}
+
+impl ExternalAttributes {
+    fn verify_sentinel_drivers(&self, unspecified: bool, set: bool) -> Result<(), GitError> {
+        if self.system_unverified {
+            return Err(invalid_attributes());
+        }
+        for bytes in &self.files {
+            attribute_rules(bytes, |pattern, attrs| {
+                if pattern.starts_with("[attr]")
+                    || (unspecified && attrs.contains(&"diff=unspecified"))
+                    || (set && attrs.contains(&"diff=set"))
+                {
+                    return Err(invalid_attributes());
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
 impl DiffAttributePolicy {
     fn classify(&self, diff: &mut FileDiff) {
         if self.binary && !matches!(diff.content, DiffContent::Empty) {
@@ -1748,13 +1775,19 @@ impl<'a> GitHost<'a> {
         args.extend(paths.into_iter().flatten());
         // Git echoes both paths for every attribute.
         let cap = SMALL_OUTPUT + NAMES.len() * (path.len() + orig.map_or(0, str::len));
-        let attrs = check(self.runner.read(&args, cap).await?, false)?;
-        if !attrs.stderr.is_empty() {
+        let mut external = self.runner.external_attributes().await?;
+        let attrs = self
+            .runner
+            .read_attribute_policy(&args, cap, &mut external)
+            .await?;
+        if attrs.code != Some(0) || !attrs.stderr.is_empty() {
             return Err(invalid_attributes());
         }
         let mut fields = nul_records(&attrs).ok_or_else(invalid_attributes)?;
         let mut result = DiffAttributePolicy::default();
         let mut drivers = BTreeSet::new();
+        let mut saw_unspecified = false;
+        let mut saw_set = false;
         for path in paths.into_iter().flatten() {
             for name in NAMES {
                 let (Some(actual_path), Some(actual_name), Some(value)) =
@@ -1767,7 +1800,9 @@ impl<'a> GitHost<'a> {
                 }
                 match (name, value) {
                     ("diff", b"unset") => result.binary = true,
-                    (_, b"unset" | b"unspecified") | ("diff", b"set") => (),
+                    ("diff", b"unspecified") => saw_unspecified = true,
+                    ("diff", b"set") => saw_set = true,
+                    (_, b"unset" | b"unspecified") => (),
                     ("diff", driver) => {
                         drivers.insert(driver);
                     }
@@ -1800,6 +1835,25 @@ impl<'a> GitHost<'a> {
                 (Some(0), b"false\n" | b"false\r\n", []) | (Some(1), [], [])
                     if !policy.truncated => {}
                 _ => return Err(invalid_attributes()),
+            }
+        }
+        if saw_unspecified || saw_set {
+            let (unspecified, set) = self.runner.sentinel_binary_config().await?;
+            let unspecified = saw_unspecified && unspecified;
+            let set = saw_set && set;
+            if unspecified || set {
+                external.verify_sentinel_drivers(unspecified, set)?;
+                // The isolated diff can tell an attribute sentinel from a
+                // literal driver name when all relevant rules remain visible.
+                result.binary_drivers.extend(
+                    [
+                        (unspecified, "diff.unspecified.binary"),
+                        (set, "diff.set.binary"),
+                    ]
+                    .into_iter()
+                    .filter(|(active, _)| *active)
+                    .map(|(_, key)| key.to_owned()),
+                );
             }
         }
         Ok(result)
@@ -3436,6 +3490,24 @@ impl GitRunner<'_> {
         self.read_request(self.request(args, cap, true, true)).await
     }
 
+    async fn read_attribute_policy(
+        &self,
+        args: &[&str],
+        cap: usize,
+        external: &mut ExternalAttributes,
+    ) -> Result<ExecOutput, GitError> {
+        let mut request = self.request(args, cap, true, true);
+        // The temporary Git directory may change which includeIf.gitdir
+        // rules match. Use the file resolved against the original repository.
+        let attributes = external.user_path.as_deref().unwrap_or_default();
+        request.argv.splice(
+            1..1,
+            ["-c".into(), format!("core.attributesFile={attributes}")],
+        );
+        request.pins.append(&mut external.pins);
+        self.read_request(request).await
+    }
+
     async fn commit_release(&self) -> Result<(u32, u32, u32), GitError> {
         let unavailable =
             || GitError::Unavailable("Git version could not be verified for commit cleanup".into());
@@ -3449,56 +3521,12 @@ impl GitRunner<'_> {
     }
 
     async fn excludes_file(&self) -> Result<Option<PathPin>, GitError> {
-        let error = || GitError::Unavailable("Git ignore policy could not be safely read".into());
-        let out = check(
-            self.read_policy(
-                &["config", "--null", "--path", "--get", "core.excludesFile"],
-                SMALL_OUTPUT,
-            )
-            .await?,
-            true,
-        )?;
-        let root = &self
-            .repo
-            .as_ref()
-            .expect("repository discovered")
-            .identity
-            .toplevel;
-        let path = if out.code == Some(0) {
-            let mut records = nul_records(&out).ok_or_else(error)?;
-            let path =
-                std::str::from_utf8(records.next().ok_or_else(error)?).map_err(|_| error())?;
-            if records.next().is_some() || path.chars().any(char::is_control) {
-                return Err(error());
-            }
-            path.to_owned()
-        } else {
-            if out.truncated || !out.stderr.is_empty() {
-                return Err(error());
-            }
-            let Some(path) = self.default_excludes_file(root.family()).await? else {
-                return Ok(None);
-            };
-            path
-        };
-        if path.is_empty() {
+        let invalid = || GitError::Unavailable("Git ignore policy could not be safely read".into());
+        let Some(path) = self
+            .configured_policy_path("core.excludesFile", "ignore", invalid)
+            .await?
+        else {
             return Ok(None);
-        }
-        if path.chars().any(char::is_control) {
-            return Err(error());
-        }
-        let path = if let Some(path) = parse_root(root.family(), &path) {
-            path.as_str().to_owned()
-        } else {
-            match root.family() {
-                OsFamily::Posix if path.starts_with('/') => path,
-                OsFamily::Windows
-                    if path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':') =>
-                {
-                    return Err(error());
-                }
-                _ => format!("{}/{path}", root.as_str()),
-            }
         };
         let file = self.exec.inspect_file(&path).await?;
         Ok(Some(match file {
@@ -3507,33 +3535,203 @@ impl GitRunner<'_> {
         }))
     }
 
-    async fn default_excludes_file(&self, family: OsFamily) -> Result<Option<String>, GitError> {
+    async fn external_attributes(&self) -> Result<ExternalAttributes, GitError> {
+        let user = self
+            .configured_policy_path("core.attributesFile", "attributes", invalid_attributes)
+            .await?;
+        let system = self
+            .read_policy(&["var", "GIT_ATTR_SYSTEM"], SMALL_OUTPUT)
+            .await?;
+        let system_unverified = system.code == Some(129);
+        let system = match (
+            system.code,
+            system.stdout.as_slice(),
+            system.stderr.as_slice(),
+        ) {
+            _ if system.truncated => return Err(invalid_attributes()),
+            (Some(129), [], _) | (Some(1), [], []) => None,
+            (Some(0), _, []) => {
+                let lines =
+                    utf8_lines(&system, self.cwd.family()).map_err(|_| invalid_attributes())?;
+                let [path] = lines.as_slice() else {
+                    return Err(invalid_attributes());
+                };
+                if path.is_empty() {
+                    return Err(invalid_attributes());
+                }
+                self.resolve_policy_path(path, invalid_attributes)?
+            }
+            _ => return Err(invalid_attributes()),
+        };
+        let mut files = Vec::new();
+        let mut pins = Vec::new();
+        // Reject unsupported file types before Git opens any attributes file.
+        for path in user.iter().chain(system.iter()) {
+            self.check_active()?;
+            let file = self
+                .exec
+                .inspect_file(path)
+                .await
+                .map_err(|_| invalid_attributes())?;
+            self.check_active()?;
+            if let Some(file) = file {
+                pins.push(file_snapshot(path.clone(), &file));
+                files.push(file.bytes);
+            } else {
+                pins.push(PathPin::Absent { path: path.clone() });
+            }
+        }
+        Ok(ExternalAttributes {
+            user_path: user,
+            files,
+            system_unverified,
+            pins,
+        })
+    }
+
+    async fn sentinel_binary_config(&self) -> Result<(bool, bool), GitError> {
+        let config = self
+            .read_policy(
+                &[
+                    "config",
+                    "--null",
+                    "--type=bool",
+                    "--get-regexp",
+                    r"^diff\.(unspecified|set)\.binary$",
+                ],
+                SMALL_OUTPUT,
+            )
+            .await?;
+        if !config.stderr.is_empty() {
+            return Err(invalid_attributes());
+        }
+        match config.code {
+            Some(1) if config.stdout.is_empty() && !config.truncated => return Ok((false, false)),
+            Some(0) if !config.stdout.is_empty() => (),
+            _ => return Err(invalid_attributes()),
+        }
+        let records = nul_records(&config).ok_or_else(invalid_attributes)?;
+        let mut unspecified = false;
+        let mut set = false;
+        for record in records {
+            let mut fields = record.splitn(2, |byte| *byte == b'\n');
+            let (Some(key), Some(value)) = (fields.next(), fields.next()) else {
+                return Err(invalid_attributes());
+            };
+            let binary = match key {
+                b"diff.unspecified.binary" => &mut unspecified,
+                b"diff.set.binary" => &mut set,
+                _ => return Err(invalid_attributes()),
+            };
+            *binary = match value {
+                b"true" => true,
+                b"false" => false,
+                _ => return Err(invalid_attributes()),
+            };
+        }
+        Ok((unspecified, set))
+    }
+
+    async fn configured_policy_path(
+        &self,
+        key: &str,
+        default_name: &str,
+        invalid: fn() -> GitError,
+    ) -> Result<Option<String>, GitError> {
+        let out = self
+            .read_policy(&["config", "--null", "--path", "--get", key], SMALL_OUTPUT)
+            .await?;
+        if out.truncated || !out.stderr.is_empty() {
+            return Err(invalid());
+        }
+        match out.code {
+            Some(0) => {
+                let mut records = nul_records(&out).ok_or_else(invalid)?;
+                let path = std::str::from_utf8(records.next().ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?;
+                if records.next().is_some() {
+                    return Err(invalid());
+                }
+                self.resolve_policy_path(path, invalid)
+            }
+            Some(1) if out.stdout.is_empty() => {
+                let Some(path) = self.default_policy_path(default_name, invalid).await? else {
+                    return Ok(None);
+                };
+                self.resolve_policy_path(&path, invalid)
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    fn resolve_policy_path(
+        &self,
+        path: &str,
+        invalid: fn() -> GitError,
+    ) -> Result<Option<String>, GitError> {
+        let root = &self
+            .repo
+            .as_ref()
+            .expect("repository discovered")
+            .identity
+            .toplevel;
+        if path.is_empty() {
+            return Ok(None);
+        }
+        if path.chars().any(char::is_control) {
+            return Err(invalid());
+        }
+        let path = if let Some(path) = parse_root(root.family(), path) {
+            path.as_str().to_owned()
+        } else {
+            match root.family() {
+                OsFamily::Posix if path.starts_with('/') => path.to_owned(),
+                OsFamily::Windows
+                    if path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':') =>
+                {
+                    return Err(invalid());
+                }
+                _ => format!("{}/{path}", root.as_str()),
+            }
+        };
+        Ok(Some(path))
+    }
+
+    async fn default_policy_path(
+        &self,
+        name: &str,
+        invalid: fn() -> GitError,
+    ) -> Result<Option<String>, GitError> {
         let dirs = self
             .read_policy(&["var", "GIT_CONFIG_GLOBAL"], SMALL_OUTPUT)
             .await?;
-        if dirs.code == Some(129) {
+        if dirs.truncated {
+            return Err(invalid());
+        }
+        if dirs.code == Some(129) && dirs.stdout.is_empty() {
             // Git 2.41 supports attribute-source isolation but lacks this variable.
             self.check_active()?;
             let path = self.exec.default_git_ignore().await?;
             self.check_active()?;
-            return Ok(path);
+            return Ok(path.and_then(|path| {
+                path.strip_suffix("/ignore")
+                    .map(|dir| format!("{dir}/{name}"))
+            }));
         }
-        if dirs.code == Some(1)
-            && dirs.stdout.is_empty()
-            && dirs.stderr.is_empty()
-            && !dirs.truncated
-        {
+        if dirs.code == Some(1) && dirs.stdout.is_empty() && dirs.stderr.is_empty() {
             return Ok(None);
         }
         // Git lists the XDG config before ~/.gitconfig, even when it is absent.
-        let dirs = check(dirs, false)?;
-        let lines = utf8_lines(&dirs, family)?;
+        if dirs.code != Some(0) || !dirs.stderr.is_empty() {
+            return Err(invalid());
+        }
+        let lines = utf8_lines(&dirs, self.cwd.family()).map_err(|_| invalid())?;
         let Some(config) = lines.first() else {
             return Ok(None);
         };
         Ok(config
             .strip_suffix("/git/config")
-            .map(|dir| format!("{dir}/git/ignore")))
+            .map(|dir| format!("{dir}/git/{name}")))
     }
 
     async fn read_input(
@@ -3600,7 +3798,13 @@ impl GitRunner<'_> {
             "-c",
             "color.status=never",
         ];
-        if !allow_hooks {
+        let uses_attributes = readonly
+            && matches!(
+                subcommand.first(),
+                Some(&("status" | "diff" | "check-attr"))
+            );
+        let isolate_attributes = uses_attributes && !allow_hooks;
+        if !allow_hooks || uses_attributes {
             let hooks = if self.cwd.family() == OsFamily::Windows {
                 "core.hooksPath=NUL"
             } else {
@@ -3608,11 +3812,6 @@ impl GitRunner<'_> {
             };
             argv.extend(["-c", hooks]);
         }
-        let uses_attributes = readonly
-            && matches!(
-                subcommand.first(),
-                Some(&("status" | "diff" | "check-attr"))
-            );
         if readonly {
             argv.extend([
                 "-c",
@@ -3622,7 +3821,7 @@ impl GitRunner<'_> {
                 "--no-optional-locks",
             ]);
         }
-        if uses_attributes {
+        if isolate_attributes {
             let attributes = if self.cwd.family() == OsFamily::Windows {
                 "core.attributesFile=NUL"
             } else {
@@ -3659,8 +3858,10 @@ impl GitRunner<'_> {
             .limited(max_output, Duration::from_millis(GIT_TIMEOUT_MS))
             .with_stderr(MAX_STDERR_BYTES);
         request.live_only = self.passive;
+        // check-attr reads the index even with an explicit attribute source,
+        // which can refresh the mtime of a live shared index.
         if readonly
-            && !allow_hooks
+            && (!allow_hooks || uses_attributes)
             && !subcommand.contains(&"--git-path")
             && let Some(repo) = &self.repo
             && let Some(snapshot) = &repo.read_snapshot
@@ -3681,14 +3882,14 @@ impl GitRunner<'_> {
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
-        request.env = self.request_env(readonly, uses_attributes, !allow_hooks);
+        request.env = self.request_env(readonly, isolate_attributes, !allow_hooks);
         request
     }
 
     fn request_env(
         &self,
         readonly: bool,
-        uses_attributes: bool,
+        isolate_attributes: bool,
         isolated: bool,
     ) -> Vec<(String, String)> {
         let mut env = [
@@ -3722,7 +3923,7 @@ impl GitRunner<'_> {
                 ("GIT_ALLOW_PROTOCOL".into(), String::new()),
             ]);
         }
-        if uses_attributes {
+        if isolate_attributes {
             env.push(("GIT_ATTR_NOSYSTEM".into(), "1".into()));
         }
         env

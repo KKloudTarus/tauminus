@@ -3029,6 +3029,174 @@ mod cancellation_tests {
         }
     }
 
+    #[tokio::test]
+    async fn round14_external_attributes_keep_binary_diffs_and_disable_helpers() {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffScope, DiffStats},
+        };
+
+        let repo = GitTestRepo::new("external-binary").await;
+        let root = &repo.0;
+        let attributes = root.join(".git/external-attributes");
+        std::fs::write(root.join("data.dat"), "plain text before\n").unwrap();
+        repo.git(&["add", "data.dat"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(root.join("data.dat"), "plain text staged\n").unwrap();
+        repo.git(&["add", "data.dat"]).await;
+        std::fs::write(root.join("data.dat"), "plain text after\n").unwrap();
+        repo.git(&["config", "core.attributesFile", ".git/external-attributes"])
+            .await;
+        for (key, value) in [
+            ("diff.opaque.binary", "true"),
+            ("diff.opaque.command", "touch helper-ran"),
+            ("diff.opaque.textconv", "touch helper-ran"),
+            ("filter.opaque.clean", "touch helper-ran"),
+            ("diff.external", "touch helper-ran"),
+        ] {
+            repo.git(&["config", key, value]).await;
+        }
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        let scope = &repo.scope();
+        let id = ProjectId::home();
+        for rule in [
+            "*.dat -diff filter=opaque\n",
+            "*.dat diff=opaque filter=opaque\n",
+        ] {
+            std::fs::write(&attributes, rule).unwrap();
+            for diff_scope in [DiffScope::Head, DiffScope::Staged, DiffScope::Unstaged] {
+                let diff = git.diff(&id, scope, "data.dat", diff_scope).await.unwrap();
+                assert_eq!(
+                    diff.content,
+                    DiffContent::Binary {
+                        stats: DiffStats {
+                            additions: 0,
+                            deletions: 0,
+                            binary: true
+                        }
+                    },
+                    "{rule} {diff_scope:?}"
+                );
+                assert!(!root.join("helper-ran").exists());
+            }
+        }
+        std::fs::remove_file(&attributes).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("data.dat"), &attributes).unwrap();
+            assert!(matches!(
+                git.diff(&id, scope, "data.dat", DiffScope::Unstaged).await,
+                Err(GitError::Unavailable(_))
+            ));
+            std::fs::remove_file(&attributes).unwrap();
+        }
+        std::fs::create_dir(&attributes).unwrap();
+        assert!(matches!(
+            git.diff(&id, scope, "data.dat", DiffScope::Unstaged).await,
+            Err(GitError::Unavailable(_))
+        ));
+        assert!(!root.join("helper-ran").exists());
+    }
+
+    #[tokio::test]
+    async fn round14_literal_driver_names_preserve_ordinary_patches() {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffScope, DiffStats},
+        };
+
+        let repo = GitTestRepo::new("literal-driver").await;
+        let root = &repo.0;
+        let attributes = root.join(".git/external-attributes");
+        std::fs::write(
+            root.join(".gitattributes"),
+            "*.one diff=unspecified\n*.two diff=set\nforced.txt diff\n",
+        )
+        .unwrap();
+        let paths = ["file.one", "file.two", "plain.txt", "forced.txt"];
+        for path in paths {
+            std::fs::write(root.join(path), "plain text before\n").unwrap();
+        }
+        repo.git(&["add", "."]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        repo.git(&["config", "core.attributesFile", ".git/external-attributes"])
+            .await;
+        for path in paths {
+            std::fs::write(root.join(path), "plain text staged\n").unwrap();
+        }
+        repo.git(&["add", "file.one", "file.two", "plain.txt", "forced.txt"])
+            .await;
+        for path in paths {
+            std::fs::write(root.join(path), "plain text after\n").unwrap();
+        }
+        let untracked = ["new.one", "new.two", "new.txt"];
+        for path in untracked {
+            std::fs::write(root.join(path), "plain untracked text\n").unwrap();
+        }
+        #[cfg(unix)]
+        let git = {
+            let home = root.join(".git/home");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(
+                home.join(".gitconfig"),
+                "[diff \"unspecified\"]\n binary = true\n[diff \"set\"]\n binary = true\n",
+            )
+            .unwrap();
+            let mut adapter = ObserveGit::new("", || {});
+            adapter.home = Some(home);
+            GitChanges::new(Arc::new(adapter))
+        };
+        #[cfg(windows)]
+        let git = {
+            repo.git(&["config", "diff.unspecified.binary", "true"])
+                .await;
+            repo.git(&["config", "diff.set.binary", "true"]).await;
+            GitChanges::new(Arc::new(LocalHost::new()))
+        };
+        let scope = &repo.scope();
+        let id = ProjectId::home();
+        for diff_scope in [DiffScope::Staged, DiffScope::Unstaged, DiffScope::Head] {
+            let extra: &[&str] = if diff_scope == DiffScope::Staged {
+                &[]
+            } else {
+                &untracked
+            };
+            for path in paths.into_iter().chain(extra.iter().copied()) {
+                let diff = git.diff(&id, scope, path, diff_scope).await.unwrap();
+                if matches!(path, "plain.txt" | "forced.txt" | "new.txt") {
+                    assert!(
+                        matches!(diff.content, DiffContent::Patch { ref hunks, .. } if !hunks.is_empty()),
+                        "{path}: {diff:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        diff.content,
+                        DiffContent::Binary {
+                            stats: DiffStats {
+                                additions: 0,
+                                deletions: 0,
+                                binary: true
+                            }
+                        },
+                        "{path} {diff_scope:?}"
+                    );
+                }
+            }
+            if diff_scope == DiffScope::Unstaged {
+                let mut remove = vec!["rm", "--cached", "-f", "--"];
+                remove.extend(paths);
+                repo.git(&remove).await;
+            }
+        }
+        std::fs::write(&attributes, "plain.txt diff=unspecified\n").unwrap();
+        assert!(matches!(
+            git.diff(&id, scope, "plain.txt", DiffScope::Head).await,
+            Err(GitError::Unavailable(_))
+        ));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn round12_recreated_text_uses_named_binary_diff_driver() {
