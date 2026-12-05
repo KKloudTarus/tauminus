@@ -72,7 +72,7 @@ mod sessions {
 
     fn agents() -> AgentSessions {
         AgentSessions::new(
-            Arc::new(NoAgentRuntime),
+            Arc::new(Offline("hosts are not readable".into())),
             Arc::new(SessionManager::new(SessionConfig::default())),
             || HostTime(1_700_000_000_000),
         )
@@ -172,7 +172,10 @@ mod sessions {
             (AgentError::Cap, ErrorCode::LimitReached),
             (AgentError::NotFound, ErrorCode::NotFound),
             (AgentError::NoConversation, ErrorCode::NotAllowed),
-            (AgentError::Runtime(unavailable()), ErrorCode::Unsupported),
+            (
+                AgentError::Runtime(AgentRuntimeError::Unavailable("no host".into())),
+                ErrorCode::Unsupported,
+            ),
             (
                 AgentError::Runtime(AgentRuntimeError::Failed("no tmux".into())),
                 ErrorCode::LaunchFailed,
@@ -189,7 +192,7 @@ mod sessions {
     }
 
     #[tokio::test]
-    async fn until_sessions_attach_by_key_a_start_says_why_it_cannot() {
+    async fn a_build_without_readable_hosts_starts_nothing_and_says_why() {
         let error = agents()
             .start(
                 AgentStartView {
@@ -207,7 +210,7 @@ mod sessions {
             .unwrap_err();
         let error = CommandError::from(error);
         assert_eq!(error.code, ErrorCode::Unsupported);
-        assert!(error.message.contains("attach by key"));
+        assert!(error.message.contains("hosts are not readable"));
         let unknown = AgentStartView {
             host_id: None,
             cli: "aider".into(),
@@ -220,5 +223,361 @@ mod sessions {
             StartRequest::try_from(unknown).unwrap_err().code,
             ErrorCode::InvalidArgument
         );
+    }
+}
+
+/// A start through the commands, with the real use case and the real
+/// runtime, over a fake of the host's tmux and of its inventory.
+mod runtime {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use serde_json::{Value, json};
+    use tauminus_app::agents::MAX_ATTACHED;
+    use tauminus_app::ports::{
+        AgentInventory, AgentTmux, AgentTmuxCreated, AgentTmuxStart, CancelKey, FoundAgent,
+        InventoryError,
+    };
+    use tauminus_app::{SessionConfig, SessionManager};
+    use tauminus_domain::preflight::{CheckStatus, Discovery, HostInventory, ProbeResult, SignIn};
+    use tauminus_domain::{SessionId, SessionKey};
+    use tauri::ipc::{CallbackFn, InvokeResponseBody};
+    use tauri::test::mock_builder;
+
+    use super::super::*;
+    use crate::ipc_tests::{app_with_builder, call};
+
+    /// The agents a host has: Claude Code, Codex and a custom command's
+    /// absent from the check.
+    struct Inventory;
+
+    impl AgentInventory for Inventory {
+        fn find<'a>(
+            &'a self,
+            _host: &'a HostRef,
+            cli: AgentCli,
+        ) -> BoxFuture<'a, Result<Option<FoundAgent>, InventoryError>> {
+            let path = match cli {
+                AgentCli::ClaudeCode => Some("/usr/bin/claude"),
+                AgentCli::Codex => Some("/usr/bin/codex"),
+                _ => None,
+            };
+            Box::pin(async move {
+                Ok(path.map(|path| FoundAgent {
+                    executable: path.into(),
+                    version: None,
+                }))
+            })
+        }
+
+        fn refresh<'a>(
+            &'a self,
+            host: &'a HostRef,
+            cli: AgentCli,
+        ) -> BoxFuture<'a, Result<Option<FoundAgent>, InventoryError>> {
+            self.find(host, cli)
+        }
+    }
+
+    /// The tmux of a host that gives each session the next id.
+    #[derive(Default)]
+    struct Tmux {
+        next: AtomicU8,
+        starts: Mutex<Vec<(HostRef, AgentTmuxStart)>>,
+        keys: Mutex<Vec<(SessionKey, CancelKey)>>,
+    }
+
+    impl AgentTmux for Tmux {
+        fn start<'a>(
+            &'a self,
+            host: &'a HostRef,
+            start: &'a AgentTmuxStart,
+        ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>> {
+            self.starts
+                .lock()
+                .unwrap()
+                .push((host.clone(), start.clone()));
+            let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+            Box::pin(async move {
+                Ok(AgentTmuxCreated {
+                    key: SessionKey::new(
+                        host.clone(),
+                        RuntimeInstance::tmux(4242, 1_700_000_000),
+                        RuntimeId::parse(&format!("${id}")).unwrap(),
+                    ),
+                    witness: 1_700_000_100,
+                })
+            })
+        }
+
+        fn send_key<'a>(
+            &'a self,
+            session: &'a SessionKey,
+            key: CancelKey,
+        ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+            self.keys.lock().unwrap().push((session.clone(), key));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    type Events = Arc<Mutex<Vec<Value>>>;
+
+    fn app(
+        name: &str,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        crate::ipc_tests::Scratch,
+        Arc<Tmux>,
+        Events,
+    ) {
+        let tmux = Arc::new(Tmux::default());
+        let events: Events = Arc::default();
+        let seen = Arc::clone(&events);
+        let builder = mock_builder()
+            .manage(Arc::clone(&tmux) as Arc<dyn AgentTmux>)
+            .manage(Arc::new(Inventory) as Arc<dyn AgentInventory>)
+            .channel_interceptor(move |_, CallbackFn(_), _, body| {
+                let InvokeResponseBody::Json(text) = body else {
+                    panic!("the list sends JSON");
+                };
+                seen.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(text).unwrap());
+                true
+            });
+        let (app, scratch) = app_with_builder(name, |_| {}, builder);
+        (app, scratch, tmux, events)
+    }
+
+    fn start_request(cli: &str, project: &str) -> Value {
+        json!({ "request": {
+            "hostId": "web",
+            "cli": cli,
+            "args": [],
+            "projectId": project,
+            "folder": "/srv/web",
+            "executable": null,
+        } })
+    }
+
+    /// Waits for the list stream to have sent what `done` wants.
+    fn wait_for(events: &Events, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        for _ in 0..200 {
+            let seen = events.lock().unwrap().clone();
+            if done(&seen) {
+                return seen;
+            }
+            // `sleep` is not allowed here; a park with a timeout waits the same.
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        panic!("the list did not send it: {:?}", events.lock().unwrap());
+    }
+
+    #[test]
+    fn a_valid_start_succeeds_and_the_session_appears_in_the_list_with_its_key() {
+        let (app, _scratch, tmux, events) = app("agent-start-list");
+
+        let first = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        // A second start of the same agent in the same project is another
+        // session with its own key, and nothing merges them.
+        let second = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first["hostId"], "web");
+        assert_eq!(first["instance"], "tmux:4242:1700000000");
+        assert_eq!(first["runtimeId"], "$1");
+        assert_eq!(second["runtimeId"], "$2");
+
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        assert_eq!(seen[0]["kind"], "rows");
+        let rows = seen[0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for key in [&first, &second] {
+            let listed = rows.iter().find(|row| &row["key"] == key).unwrap();
+            assert_eq!(listed["cli"], "claude-code");
+            assert_eq!(listed["projectId"], "web-app");
+            assert_eq!(listed["attached"], false);
+        }
+
+        // A start after the subscription arrives as one change.
+        let third = call(&app, "agent_start", start_request("codex", "web-app")).unwrap();
+        let seen = wait_for(&events, |seen| seen.len() >= 2);
+        assert_eq!(seen[1]["kind"], "row");
+        assert_eq!(seen[1]["row"]["key"], third);
+        assert_eq!(seen[1]["row"]["cli"], "codex");
+
+        // The host saw the plan as words, with the two launch tokens, and
+        // each session its own.
+        let starts = tmux.starts.lock().unwrap();
+        assert_eq!(starts.len(), 3);
+        assert_eq!(
+            starts[0].1.argv,
+            ["/usr/bin/claude", "--permission-mode", "default"]
+        );
+        assert_ne!(starts[0].1.session, starts[1].1.session);
+        assert_ne!(starts[0].1.agent, starts[1].1.agent);
+        assert_eq!(starts[0].1.folder.as_deref(), Some("/srv/web"));
+    }
+
+    #[test]
+    fn a_start_the_runtime_cannot_make_has_a_code_and_leaves_no_record() {
+        let (app, _scratch, tmux, events) = app("agent-start-refused");
+        // An agent the host check did not find.
+        let absent = call(&app, "agent_start", start_request("gemini-cli", "web-app")).unwrap_err();
+        assert_eq!(absent["code"], "unsupported");
+        // An argument that turns approvals off.
+        let mut flag = start_request("claude-code", "web-app");
+        flag["request"]["args"] = json!(["--dangerously-skip-permissions"]);
+        let refused = call(&app, "agent_start", flag).unwrap_err();
+        assert_eq!(refused["code"], "launch_failed");
+        assert!(tmux.starts.lock().unwrap().is_empty());
+
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        assert_eq!(seen[0]["rows"], json!([]));
+    }
+
+    #[test]
+    fn the_app_plans_from_the_host_check_so_an_unchecked_host_starts_nothing() {
+        // The app as it installs itself, with no fake: the runtime reads the
+        // host check's inventory, which this host has none of.
+        let (app, _scratch) = crate::ipc_tests::app("agent-unchecked-host");
+        let error = call(&app, "agent_start", start_request("codex", "web-app")).unwrap_err();
+        assert_eq!(error["code"], "unsupported");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("not been checked"), "{message}");
+        let list = tauri::Manager::state::<AgentsState>(&app);
+        assert_eq!(list.sessions.rows(), []);
+    }
+
+    #[test]
+    fn a_cancel_by_key_sends_the_agents_cancel_key_to_that_session_only() {
+        let (app, _scratch, tmux, _events) = app("agent-cancel");
+        let claude = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let unknown =
+            json!({ "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$42" });
+
+        call(&app, "agent_cancel", json!({ "key": claude })).unwrap();
+        let gone = call(&app, "agent_cancel", json!({ "key": unknown })).unwrap_err();
+        assert_eq!(gone["code"], "not_found");
+        let keys = tmux.keys.lock().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0.runtime_id.as_str(), "$1");
+        assert_eq!(keys[0].1, CancelKey::Escape);
+    }
+
+    #[tokio::test]
+    async fn a_started_session_is_detached_gated_and_counted_in_the_stream_cap() {
+        let tmux = Arc::new(Tmux::default());
+        let runtime = tauminus_agents::TmuxAgentRuntime::new(
+            Arc::new(Inventory),
+            Arc::clone(&tmux) as Arc<dyn AgentTmux>,
+        );
+        let sessions = AgentSessions::new(
+            Arc::new(runtime),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1_700_000_000_000),
+        );
+        let request = |n: u8| StartRequest {
+            host: HostRef::Saved(HostId::parse("web").unwrap()),
+            cli: AgentCli::Codex,
+            args: vec![format!("--{n}")],
+            project: None,
+            folder: None,
+            executable: None,
+        };
+        let mut keys = Vec::new();
+        for n in 0..=MAX_ATTACHED {
+            keys.push(
+                sessions
+                    .start(request(u8::try_from(n).unwrap()))
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Started sessions are detached records, however many.
+        assert_eq!(sessions.rows().len(), MAX_ATTACHED + 1);
+        assert!(sessions.rows().iter().all(|row| row.attached.is_none()));
+        assert!(keys.iter().all(|key| sessions.is_agent(key)));
+
+        // A stream showing one is refused the send: no status source reports
+        // on this host, so its status is Unknown.
+        let slot = sessions.reserve(&keys[0]).unwrap();
+        sessions.attach(slot, SessionId::new(1)).unwrap();
+        let gated = sessions.gate(&[SessionId::new(1)]);
+        assert_eq!(gated.allowed, []);
+        assert_eq!(gated.skipped.len(), 1);
+        assert_eq!(gated.skipped[0].key.as_ref(), Some(&keys[0]));
+
+        // The 64 streams are taken, and the 65th session cannot attach.
+        for (n, key) in keys.iter().enumerate().take(MAX_ATTACHED).skip(1) {
+            let slot = sessions.reserve(key).unwrap();
+            sessions.attach(slot, SessionId::new(n as u64 + 1)).unwrap();
+        }
+        assert!(matches!(
+            sessions.reserve(&keys[MAX_ATTACHED]),
+            Err(AgentError::Cap)
+        ));
+    }
+
+    #[test]
+    fn what_the_host_check_found_is_what_the_launcher_plans_from() {
+        fn inventory(
+            status: CheckStatus,
+            path: Option<&str>,
+            reason: Option<&str>,
+        ) -> HostInventory {
+            HostInventory {
+                probes: vec![ProbeResult {
+                    group: "claude".into(),
+                    status,
+                    reason: reason.map(str::to_owned),
+                    checked_ms: 1,
+                    observed_ms: Some(1),
+                    data: path
+                        .map(|path| Discovery {
+                            name: "claude".into(),
+                            path: path.into(),
+                            version: Some("1.0.30".into()),
+                            signed_in: SignIn::Unknown,
+                            login: false,
+                            args: Vec::new(),
+                            observed_ms: Some(1),
+                        })
+                        .into_iter()
+                        .collect(),
+                }],
+                ..HostInventory::default()
+            }
+        }
+        let found = |inventory: &HostInventory| found_agent(inventory, AgentCli::ClaudeCode);
+        assert_eq!(
+            found(&inventory(
+                CheckStatus::Found,
+                Some("/usr/bin/claude"),
+                None
+            )),
+            Ok(Some(FoundAgent {
+                executable: "/usr/bin/claude".into(),
+                version: Some("1.0.30".into()),
+            }))
+        );
+        assert_eq!(
+            found(&inventory(CheckStatus::NotFound, None, None)),
+            Ok(None)
+        );
+        // A check that failed keeps what it knew; with nothing it says why.
+        assert!(matches!(
+            found(&inventory(CheckStatus::Failed, Some("/old/claude"), Some("timeout"))),
+            Ok(Some(agent)) if agent.executable == "/old/claude"
+        ));
+        assert_eq!(
+            found(&inventory(CheckStatus::Failed, None, Some("timeout"))),
+            Err(InventoryError("timeout".into()))
+        );
+        assert!(found(&inventory(CheckStatus::Unsupported, None, None)).is_err());
+        // A host never checked, and a custom command, are not "not installed".
+        assert!(found(&HostInventory::default()).is_err());
+        assert!(found_agent(&HostInventory::default(), AgentCli::Custom).is_err());
     }
 }

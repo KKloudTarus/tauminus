@@ -32,6 +32,12 @@ pub struct AttachRequest {
     /// this run created.
     pub witness: Option<u64>,
     pub size: TerminalSize,
+    /// The session runs an agent: tmux's own client on a PTY carries it, never
+    /// control mode, with agent forwarding off whatever the host's setting and
+    /// the session flagged, so no password is filled into it (spec 27-R8,
+    /// ADR 0038). The backend decides this from its records of agent
+    /// sessions, never from the view.
+    pub agent: bool,
 }
 
 /// How an attached session reaches the view.
@@ -257,7 +263,7 @@ impl TmuxSessions {
             let identity = match found {
                 Some(identity) => identity,
                 None => match access
-                    .create_tmux_session(&login.host, &connection, name, folder, token, &sent)
+                    .create_tmux_session(&login.host, &connection, name, folder, token, None, &sent)
                     .await
                 {
                     Ok(identity) => identity,
@@ -289,6 +295,7 @@ impl TmuxSessions {
                 key: identity.key,
                 witness: Some(identity.created_seconds),
                 size,
+                agent: false,
             };
             let attached = self
                 .attach_on(&connection, login, request, topology, sink, access)
@@ -476,7 +483,10 @@ impl TmuxSessions {
             witness: probe.created,
             how,
         };
-        if choose_path(probe.version, utf8, &probe.window_panes) == AttachPath::Control {
+        // An agent session is one terminal: tmux's own client carries it.
+        if !request.agent
+            && choose_path(probe.version, utf8, &probe.window_panes) == AttachPath::Control
+        {
             let command = verified_tmux_attach(&identity, Attach::Control).ok_or_else(|| {
                 TmuxError::CheckFailed("The session identity is not a tmux one.".into())
             })?;
@@ -505,7 +515,11 @@ impl TmuxSessions {
         )
         .ok_or_else(|| TmuxError::CheckFailed("The session identity is not a tmux one.".into()))?;
         let slot = self.sessions.reserve()?;
-        let mut options = login.target.session.clone();
+        let mut options = if request.agent {
+            crate::ssh::agent_options(&login.target.session)
+        } else {
+            login.target.session.clone()
+        };
         options.command = Some(command);
         let stream = tokio::time::timeout(ANSWER, connection.open_shell(request.size, &options))
             .await
@@ -524,7 +538,7 @@ impl TmuxSessions {
                 kind: SessionKind::Ssh,
                 host: Some(login.saved()),
                 transfers: false,
-                agent: false,
+                agent: request.agent,
             },
         );
         Ok(attached(AttachedHow::Pty(session)))

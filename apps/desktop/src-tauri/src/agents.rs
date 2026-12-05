@@ -13,9 +13,14 @@ use tauminus_agents::{Capabilities, Support, matrix};
 use tauminus_app::agents::{
     AgentChange, AgentError, AgentRow, AgentSessions, ListEvent, StartRequest,
 };
-use tauminus_app::ports::{AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, BoxFuture};
+use tauminus_app::ports::{
+    AgentInventory, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, BoxFuture,
+    FoundAgent, InventoryError,
+};
+use tauminus_app::preflight::Preflight;
 use tauminus_domain::agent_launch::AgentCli;
 use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
+use tauminus_domain::preflight::{CheckStatus, HostInventory};
 use tauminus_domain::{
     HostId, HostRef, OsFamily, ProjectId, RuntimeId, RuntimeInstance, SessionKey,
 };
@@ -176,25 +181,100 @@ impl AgentsState {
     }
 }
 
-/// The runtime until sessions attach by key (`M4-04`): it starts nothing,
-/// and says so.
-pub(crate) struct NoAgentRuntime;
+/// The host's own record of each agent CLI, from the host check, as the
+/// launcher plans from it.
+pub(crate) struct PreflightInventory(pub(crate) Arc<Preflight>);
 
-impl AgentRuntime for NoAgentRuntime {
+impl AgentInventory for PreflightInventory {
+    fn find<'a>(
+        &'a self,
+        host: &'a HostRef,
+        cli: AgentCli,
+    ) -> BoxFuture<'a, Result<Option<FoundAgent>, InventoryError>> {
+        Box::pin(async move {
+            let inventory = self
+                .0
+                .inventory_get(host)
+                .await
+                .map_err(|error| InventoryError(error.to_string()))?;
+            found_agent(&inventory, cli)
+        })
+    }
+
+    /// Checking one agent alone is not a check the host check offers: the
+    /// whole host is checked from Host tools, and its result is read here.
+    fn refresh<'a>(
+        &'a self,
+        _host: &'a HostRef,
+        _cli: AgentCli,
+    ) -> BoxFuture<'a, Result<Option<FoundAgent>, InventoryError>> {
+        Box::pin(async {
+            Err(InventoryError(
+                "an agent is checked again with the host check, from Host tools".into(),
+            ))
+        })
+    }
+}
+
+/// What the last host check says of `cli`: where it is, that it is not
+/// there, or why that is not known. The facts of a check that failed stand
+/// for what they are, the last known ones.
+fn found_agent(
+    inventory: &HostInventory,
+    cli: AgentCli,
+) -> Result<Option<FoundAgent>, InventoryError> {
+    let group = cli
+        .command()
+        .ok_or_else(|| InventoryError("a custom command is not part of the host check".into()))?;
+    let Some(probe) = inventory.probe(group) else {
+        return Err(InventoryError(
+            "this host has not been checked yet: run the host check first".into(),
+        ));
+    };
+    let last_known = || {
+        probe.data.first().map(|found| FoundAgent {
+            executable: found.path.clone(),
+            version: found.version.clone(),
+        })
+    };
+    match probe.status {
+        CheckStatus::Found => Ok(last_known()),
+        CheckStatus::NotFound => Ok(None),
+        CheckStatus::Failed => last_known().map(Some).ok_or_else(|| {
+            InventoryError(
+                probe
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "the last host check failed".into()),
+            )
+        }),
+        CheckStatus::Unsupported => {
+            Err(InventoryError(probe.reason.clone().unwrap_or_else(|| {
+                "this host cannot be checked for agents".into()
+            })))
+        }
+    }
+}
+
+/// The runtime of a build where the saved hosts or the host checks could not
+/// be read: it starts nothing and says why.
+pub(crate) struct Offline(pub(crate) String);
+
+impl AgentRuntime for Offline {
     fn start<'a>(
         &'a self,
         _start: &'a AgentStart,
     ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>> {
-        Box::pin(async { Err(unavailable()) })
+        Box::pin(async { Err(AgentRuntimeError::Unavailable(self.0.clone())) })
     }
 
-    fn cancel<'a>(&'a self, _key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        Box::pin(async { Err(unavailable()) })
+    fn cancel<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _cli: Option<AgentCli>,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        Box::pin(async { Err(AgentRuntimeError::Unavailable(self.0.clone())) })
     }
-}
-
-fn unavailable() -> AgentRuntimeError {
-    AgentRuntimeError::Unavailable("runtime sessions do not attach by key in this build yet".into())
 }
 
 impl From<AgentError> for CommandError {

@@ -18,7 +18,7 @@ use crate::ports::{BoxFuture, OutputSink, SinkClosed, TerminalStream, Terminator
 struct FakeRuntime {
     next: AtomicU8,
     starts: Mutex<Vec<AgentStart>>,
-    cancels: Mutex<Vec<SessionKey>>,
+    cancels: Mutex<Vec<(SessionKey, Option<AgentCli>)>>,
 }
 
 impl AgentRuntime for FakeRuntime {
@@ -36,8 +36,12 @@ impl AgentRuntime for FakeRuntime {
         })
     }
 
-    fn cancel<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        self.cancels.lock().unwrap().push(key.clone());
+    fn cancel<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        cli: Option<AgentCli>,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        self.cancels.lock().unwrap().push((key.clone(), cli));
         Box::pin(async { Ok(()) })
     }
 }
@@ -582,5 +586,26 @@ async fn cancel_goes_to_the_runtime_for_a_known_session_only() {
         world.agents.cancel(&key_on(&web, 42)).await,
         Err(AgentError::NotFound)
     ));
-    assert_eq!(*world.runtime.cancels.lock().unwrap(), [key]);
+    // A session found without a launch of ours has no known agent.
+    let found = key_on(&web, 50);
+    world
+        .agents
+        .discovered(found.clone(), None, None, None)
+        .unwrap();
+    world.agents.cancel(&found).await.unwrap();
+    assert_eq!(
+        *world.runtime.cancels.lock().unwrap(),
+        [(key, Some(AgentCli::ClaudeCode)), (found, None)]
+    );
+}
+
+#[tokio::test]
+async fn a_key_with_a_record_is_an_agent_session_and_one_without_is_not() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    assert!(world.agents.is_agent(&key));
+    assert!(!world.agents.is_agent(&key_on(&web, 42)));
+    world.agents.remove(&key).unwrap();
+    assert!(!world.agents.is_agent(&key));
 }

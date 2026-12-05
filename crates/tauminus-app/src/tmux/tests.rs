@@ -3344,6 +3344,7 @@ mod real {
                         key: identity.key.clone(),
                         witness: Some(identity.created_seconds),
                         size: TerminalSize::new(100, 30).unwrap(),
+                        agent: false,
                     },
                     prompter(),
                     topology.clone(),

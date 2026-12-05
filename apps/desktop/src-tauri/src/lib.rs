@@ -663,15 +663,41 @@ fn manage_host_discovery<R: tauri::Runtime>(
     });
 }
 
-/// The agent sessions of every host. Agents start once runtime sessions
-/// attach by key (`M4-04`); until then a start says why it cannot.
-fn manage_agents<R: tauri::Runtime>(app: &tauri::App<R>, sessions: &Arc<SessionManager>) {
+/// The agent sessions of every host. An agent starts in a new tmux session on
+/// a saved host through its link, planned from the host check's inventory.
+/// Without the saved hosts or the host checks, a start says why it cannot.
+fn manage_agents<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    sessions: &Arc<SessionManager>,
+    saved: Option<&Arc<tauminus_app::SshHosts>>,
+) {
+    let preflight = app
+        .state::<preflight::PreflightState>()
+        .0
+        .as_ref()
+        .map(|(preflight, _)| Arc::clone(preflight));
+    let runtime: Arc<dyn tauminus_app::ports::AgentRuntime> = match (saved, preflight) {
+        (Some(saved), Some(preflight)) => Arc::new(tauminus_agents::TmuxAgentRuntime::new(
+            Arc::new(agents::PreflightInventory(preflight)),
+            Arc::clone(saved) as Arc<dyn tauminus_app::ports::AgentTmux>,
+        )),
+        _ => Arc::new(agents::Offline(
+            "the saved hosts or their checks could not be read".into(),
+        )),
+    };
+    #[cfg(test)]
+    let runtime = match (
+        app.try_state::<Arc<dyn tauminus_app::ports::AgentTmux>>(),
+        app.try_state::<Arc<dyn tauminus_app::ports::AgentInventory>>(),
+    ) {
+        (Some(tmux), Some(inventory)) => Arc::new(tauminus_agents::TmuxAgentRuntime::new(
+            Arc::clone(&inventory),
+            Arc::clone(&tmux),
+        )) as Arc<dyn tauminus_app::ports::AgentRuntime>,
+        _ => runtime,
+    };
     app.manage(agents::AgentsState::new(Arc::new(
-        tauminus_app::agents::AgentSessions::new(
-            Arc::new(agents::NoAgentRuntime),
-            Arc::clone(sessions),
-            agents::now,
-        ),
+        tauminus_app::agents::AgentSessions::new(runtime, Arc::clone(sessions), agents::now),
     )));
 }
 
@@ -743,7 +769,6 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(forwards);
     manage_terminals(app, connector, &sessions);
     let recording_sessions = Arc::clone(&sessions);
-    manage_agents(app, &sessions);
     app.manage(Arc::clone(&sessions));
 
     manage_hosts(app, &config_dir);
@@ -789,6 +814,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         home.as_deref(),
         Arc::clone(&connections),
     );
+    manage_agents(app, &sessions, saved_access.as_ref());
     host_links::manage(app, connections, Arc::clone(&vault), saved_access);
     app.manage(vault);
     let local = ssh::local_user().unwrap_or_default();

@@ -396,6 +396,13 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
     use tauri::Manager as _;
     let host = parse_host(&id)?;
     let key = key_of(&host, &key)?;
+    // An agent session is flagged by what the backend knows of the key, never
+    // by what the view says: no password is filled into it and no agent is
+    // forwarded to it.
+    let agent = app
+        .state::<crate::agents::AgentsState>()
+        .sessions
+        .is_agent(&key);
     let witness = witness.map(witness_of).transpose()?;
     let opens = app.state::<PendingOpens>();
     let opening = opens.claim(attempt, &host, HostOpenKind::Runtime)?;
@@ -427,7 +434,12 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
                     .attach(
                         dial,
                         &login,
-                        AttachRequest { key, witness, size },
+                        AttachRequest {
+                            key,
+                            witness,
+                            size,
+                            agent,
+                        },
                         prompter(&broker, on_prompt),
                         ChannelTopology(on_topology),
                         sink,

@@ -690,10 +690,13 @@ impl AgentSessions {
     /// # Errors
     /// [`AgentError::NotFound`] and the runtime's.
     pub async fn cancel(&self, key: &SessionKey) -> Result<(), AgentError> {
-        if !self.book().records.contains_key(key) {
-            return Err(AgentError::NotFound);
-        }
-        Ok(self.runtime.cancel(key).await?)
+        let cli = self
+            .book()
+            .records
+            .get(key)
+            .ok_or(AgentError::NotFound)?
+            .cli;
+        Ok(self.runtime.cancel(key, cli).await?)
     }
 
     /// This device showed `key`'s result to the user.
@@ -704,6 +707,12 @@ impl AgentSessions {
         self.update(key, |record| {
             record.seen_serial = record.state.result_serial();
         })
+    }
+
+    /// Whether `key` is an agent session: it has a record. What attaches such
+    /// a session flags it, so no password or agent forwarding goes to it.
+    pub fn is_agent(&self, key: &SessionKey) -> bool {
+        self.book().records.contains_key(key)
     }
 
     /// Every row now.

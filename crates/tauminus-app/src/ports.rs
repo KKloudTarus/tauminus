@@ -2129,9 +2129,10 @@ pub struct AgentStarted {
 }
 
 /// Starts agent CLIs in runtime sessions and reaches them by key (ADR 0044).
-/// The adapter plans the launch (`tauminus-agents`), opens the session's
-/// connection with agent forwarding off ([`crate::SshSessions::open_agent`])
-/// and puts no vault secret in the environment (27-R8).
+/// The adapter plans the launch (`tauminus-agents`), makes the session on an
+/// exec channel, which never asks for agent forwarding, and puts no vault
+/// secret in the environment (27-R8). A session that attaches later does so
+/// flagged as an agent's ([`crate::AttachRequest::agent`]).
 pub trait AgentRuntime: Send + Sync + 'static {
     fn start<'a>(
         &'a self,
@@ -2140,9 +2141,76 @@ pub trait AgentRuntime: Send + Sync + 'static {
 
     /// Sends the agent CLI's own cancel key to the session: the user asked
     /// to stop the turn. Not a send the gate checks: the user gave it for
-    /// this session.
+    /// this session. `cli` is the agent the record names, `None` for a
+    /// session found without a launch of Tauminus.
     fn cancel<'a>(
         &'a self,
         key: &'a tauminus_domain::SessionKey,
+        cli: Option<tauminus_domain::agent_launch::AgentCli>,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
+}
+
+/// A key an agent CLI stops its turn on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelKey {
+    Escape,
+    CtrlC,
+}
+
+impl CancelKey {
+    /// The name tmux's `send-keys` knows the key by.
+    #[must_use]
+    pub const fn tmux_name(self) -> &'static str {
+        match self {
+            Self::Escape => "Escape",
+            Self::CtrlC => "C-c",
+        }
+    }
+}
+
+/// One agent launch for tmux on a saved host. The planner already checked
+/// the arguments, and the host side checks the shape again before it sends
+/// anything: it is the one that puts the words on a command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTmuxStart {
+    /// The name of the new tmux session. Never a way to find it again.
+    pub name: tauminus_domain::SessionName,
+    /// The folder the session starts in, in the host's spelling.
+    pub folder: Option<String>,
+    /// `TAUMINUS_SESSION`: the session's own token, also how a lost reply is
+    /// found again.
+    pub session: tauminus_domain::agent_launch::LaunchToken,
+    /// `TAUMINUS_AGENT`: the launch's key in the journal.
+    pub agent: tauminus_domain::agent_launch::LaunchToken,
+    /// The executable first, then its arguments, as words.
+    pub argv: Vec<String>,
+}
+
+/// A tmux session the host made for an agent: the key and the creation
+/// second the host's own server reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTmuxCreated {
+    pub key: tauminus_domain::SessionKey,
+    pub witness: u64,
+}
+
+/// The tmux of a host, as far as agent sessions need it: start one running
+/// an agent, and send a key to one by its verified key. Never attaches and
+/// never opens a shell channel, so no agent forwarding is asked for.
+pub trait AgentTmux: Send + Sync + 'static {
+    /// Makes a detached session that runs `start.argv`.
+    fn start<'a>(
+        &'a self,
+        host: &'a HostRef,
+        start: &'a AgentTmuxStart,
+    ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>>;
+
+    /// Sends `key` to the session `key` names, after the host's server
+    /// confirmed its instance and id. [`AgentRuntimeError::NotFound`] when
+    /// the session is gone or another server holds that id.
+    fn send_key<'a>(
+        &'a self,
+        session: &'a tauminus_domain::SessionKey,
+        key: CancelKey,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
 }

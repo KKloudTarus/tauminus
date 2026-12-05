@@ -40,6 +40,10 @@ struct Sess {
     windows: Vec<u32>,
     /// The `TAUMINUS_SESSION` the session was made with.
     token: Option<String>,
+    /// The `TAUMINUS_AGENT` it was made with, for an agent's session.
+    agent: Option<String>,
+    /// The command it runs in place of the login shell, one word each.
+    command: Vec<String>,
 }
 
 /// The host's tmux server, as far as the app can see it.
@@ -54,6 +58,8 @@ struct Server {
     now: u64,
     /// Every name `new-session` made.
     created: Vec<String>,
+    /// Every key `send-keys` sent: the session's id and the key's name.
+    keys: Vec<(u32, String)>,
 }
 
 const NO_SERVER: &str = "no server running on /tmp/tmux-1000/default\n";
@@ -69,6 +75,7 @@ impl Server {
             sessions: Vec::new(),
             now: 1_700_000_100,
             created: Vec::new(),
+            keys: Vec::new(),
         }
     }
 
@@ -84,6 +91,8 @@ impl Server {
             name: name.to_owned(),
             windows: windows.to_vec(),
             token: None,
+            agent: None,
+            command: Vec::new(),
         };
         self.next_id += 1;
         self.sessions.push(session.clone());
@@ -237,14 +246,28 @@ impl Server {
     }
 
     fn new_session(&mut self, args: &[&str]) -> Outcome {
-        let arg = |flag: &str| {
-            args.iter()
-                .position(|a| *a == flag)
-                .and_then(|i| args.get(i + 1))
-                .copied()
-        };
-        let name = arg("-s").unwrap_or("0");
-        let format = arg("-F").unwrap_or("");
+        let (mut name, mut format) = ("0", "");
+        let mut environment: Vec<&str> = Vec::new();
+        let mut command: Vec<String> = Vec::new();
+        let mut at = 1;
+        while at < args.len() {
+            match args[at] {
+                "-d" | "-P" => at += 1,
+                "-s" => (name, at) = (args[at + 1], at + 2),
+                "-F" => (format, at) = (args[at + 1], at + 2),
+                "-e" => {
+                    environment.push(args[at + 1]);
+                    at += 2;
+                }
+                "-c" => at += 2,
+                // After `--`, every word is the command.
+                "--" => {
+                    command = args[at + 1..].iter().map(|&w| w.to_owned()).collect();
+                    break;
+                }
+                other => panic!("the model does not know {other:?}"),
+            }
+        }
         if !self.running {
             self.restart();
         }
@@ -252,13 +275,18 @@ impl Server {
             return Outcome::exit(1, format!("duplicate session: {name}\n"));
         }
         let mut session = self.add(name, &[1]);
-        let token = arg("-e")
-            .and_then(|e| e.strip_prefix("TAUMINUS_SESSION="))
-            .map(str::to_owned);
+        let variable = |wanted: &str| {
+            environment
+                .iter()
+                .find_map(|e| e.strip_prefix(wanted)?.strip_prefix('='))
+                .map(str::to_owned)
+        };
+        session.token = variable("TAUMINUS_SESSION");
+        session.agent = variable("TAUMINUS_AGENT");
+        session.command = command;
         if let Some(made) = self.sessions.iter_mut().find(|s| s.id == session.id) {
-            made.token.clone_from(&token);
+            *made = session.clone();
         }
-        session.token = token;
         Outcome::exit(0, format!("{}\n", self.expand(format, Some(&session))))
     }
 
@@ -286,6 +314,9 @@ impl Server {
                 .find(|s| s.id == session.id)
                 .unwrap()
                 .name = name.to_owned();
+        } else if let Some(rest) = then.strip_prefix("send-keys -t ") {
+            let key = rest.rsplit(' ').next().expect("the key");
+            self.keys.push((session.id, key.to_owned()));
         } else if then.starts_with("kill-session") {
             self.sessions.retain(|s| s.id != session.id);
             if self.sessions.is_empty() {
@@ -371,6 +402,9 @@ struct HostState {
     /// Runs once, when a client opens and before the server judges its
     /// guard: the moment between the probe and the attach.
     before_attach: Option<Hook>,
+    /// Runs once, before the server judges the guard of a changing command
+    /// (`if-shell`): the moment between a probe and the action it allows.
+    before_action: Option<Hook>,
     /// Makes the next exec answer with this, whatever was asked.
     garble: Option<(Option<u32>, String)>,
     /// The chunks the next PTY client prints first, whatever the server
@@ -390,8 +424,12 @@ struct HostState {
     /// Becomes the next exec's answer once a `new-session` ran: the probe
     /// that follows a create.
     garble_after_create: Option<(Option<u32>, String)>,
+    /// Whether each shell channel opened asked for agent forwarding.
+    shell_forwards: Vec<bool>,
     /// The next `new-session` runs and its reply is lost.
     lose_create_reply: bool,
+    /// The next `new-session` runs and the host answers this instead.
+    create_says: Option<(Option<u32>, String)>,
     /// The next exec runs on the server and its reply is lost to a link that
     /// dropped: the channel reports the connection lost.
     lose_next_reply_to_a_dropped_link: bool,
@@ -422,6 +460,7 @@ impl Host {
             server,
             seen: Vec::new(),
             before_attach: None,
+            before_action: None,
             garble: None,
             pty_says: None,
             pty_greeting: None,
@@ -429,7 +468,9 @@ impl Host {
             pty_stream: PtyStream::Plain,
             pty_echoes_command: false,
             garble_after_create: None,
+            shell_forwards: Vec::new(),
             lose_create_reply: false,
+            create_says: None,
             hold_action_reply: false,
             stall_open_session: false,
             lose_next_reply_to_a_dropped_link: false,
@@ -596,6 +637,11 @@ impl ControlChannel for ExecChannel {
         let (code, text) = {
             let mut state = self.0.state();
             state.seen.push(Seen::Exec(args.clone()));
+            if args.first().is_some_and(|a| a == "if-shell")
+                && let Some(hook) = state.before_action.take()
+            {
+                hook(&mut state.server);
+            }
             if let Some(garbled) = state.garble.take() {
                 (garbled.0, garbled.1)
             } else {
@@ -603,6 +649,13 @@ impl ControlChannel for ExecChannel {
                     Outcome::Exit(code, text) => (Some(u32::try_from(code).unwrap()), text),
                     Outcome::Mismatch => (Some(0), "MISMATCH\n".to_owned()),
                     other @ Outcome::Attach(_) => panic!("an exec channel got {other:?}"),
+                };
+                let answer = match state.create_says.take() {
+                    Some(said) if args.first().is_some_and(|a| a == "new-session") => said,
+                    said => {
+                        state.create_says = said;
+                        answer
+                    }
                 };
                 if args.first().is_some_and(|a| a == "new-session") {
                     state.garble = state.garble_after_create.take();
@@ -695,6 +748,7 @@ impl SshConnection for Host {
         options: &'a SessionOptions,
     ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
         let args = tmux_args(options.command.as_deref().expect("an attach command"));
+        self.state().shell_forwards.push(options.forward_agent);
         Box::pin(async move {
             if self.state().drop_clients {
                 return Err(ConnectError::Cancelled);
@@ -986,6 +1040,7 @@ impl Rig {
                     key: key.clone(),
                     witness,
                     size: TerminalSize::new(100, 30).unwrap(),
+                    agent: false,
                 },
                 prompter(),
                 self.topology.clone(),
@@ -2091,6 +2146,8 @@ async fn a_stale_key_attaches_nothing_and_says_why() {
                     name: "other".into(),
                     windows: vec![1],
                     token: None,
+                    agent: None,
+                    command: Vec::new(),
                 });
             },
             Change::WitnessChanged,
@@ -2705,5 +2762,402 @@ async fn random_interleavings_hold_the_invariants() {
             live.len(),
             "seed {seed}: two live clients on one key"
         );
+    }
+}
+
+mod agent {
+    //! Agent sessions: a start that runs one agent, and a key sent by the
+    //! verified key. Nothing here attaches.
+
+    use tauminus_domain::agent_launch::LaunchToken;
+
+    use super::*;
+    use crate::host_links::TmuxSessionIdentity;
+    use crate::ports::{AgentRuntimeError, AgentTmux, AgentTmuxStart, CancelKey};
+
+    const SESSION: &str = "0123456789abcdef0123456789abcdef";
+    const AGENT: &str = "fedcba9876543210fedcba9876543210";
+
+    fn start_of(argv: &[&str]) -> AgentTmuxStart {
+        AgentTmuxStart {
+            name: SessionName::parse("tauminus-agent-01234567").unwrap(),
+            folder: Some("/srv/web".into()),
+            session: LaunchToken::parse(SESSION).unwrap(),
+            agent: LaunchToken::parse(AGENT).unwrap(),
+            argv: argv.iter().map(|&w| w.to_owned()).collect(),
+        }
+    }
+
+    impl Rig {
+        async fn link(&self) -> Arc<dyn SshConnection> {
+            let dial = self
+                .connections
+                .reserve_dial(&self.login.host)
+                .await
+                .unwrap();
+            dial.connect(
+                &self.login,
+                prompter(),
+                Arc::clone(&self.login.credentials),
+                false,
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn start_agent(
+            &self,
+            start: &AgentTmuxStart,
+        ) -> Result<TmuxSessionIdentity, TmuxError> {
+            self.access
+                .start_agent_session(&self.login.host, &self.link().await, start)
+                .await
+        }
+
+        async fn send(&self, key: &SessionKey, cancel: CancelKey) -> Result<(), TmuxError> {
+            self.access
+                .send_agent_key(&self.login.host, &self.link().await, key, cancel)
+                .await
+        }
+    }
+
+    /// Words a shell, tmux or a format would read as more than one thing.
+    const AWKWARD: [&str; 10] = [
+        "/home/dev/.local/bin/claude",
+        "--permission-mode",
+        "default",
+        "opus 4; rm -rf /",
+        "$(touch x)",
+        "it's",
+        "*",
+        "",
+        r"a\;b",
+        "--",
+    ];
+
+    #[tokio::test]
+    async fn a_start_makes_one_detached_session_that_runs_the_argv_as_words() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig.start_agent(&start_of(&AWKWARD)).await.unwrap();
+
+        let server = rig.server();
+        let [session] = server.sessions.as_slice() else {
+            panic!("one session expected, got {:?}", server.sessions);
+        };
+        assert_eq!(session.command, AWKWARD);
+        assert_eq!(session.agent.as_deref(), Some(AGENT));
+        assert_eq!(session.token.as_deref(), Some(SESSION));
+        // The key is what the server says: its instance and the session id.
+        assert_eq!(
+            (made.key.clone(), made.created_seconds),
+            server.key(session)
+        );
+        // The exact arguments tmux got: the environment, the folder, then the
+        // command after `--`, each word as it was.
+        let created: Vec<_> = rig
+            .host
+            .seen()
+            .into_iter()
+            .filter(|s| s.args().first().is_some_and(|a| a == "new-session"))
+            .collect();
+        let [Seen::Exec(args)] = created.as_slice() else {
+            panic!("one new-session expected, got {created:?}");
+        };
+        let mut expected: Vec<String> = [
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "P #{pid} #{start_time} #{session_id} #{session_created}",
+            "-s",
+            "tauminus-agent-01234567",
+            "-e",
+            &format!("TAUMINUS_SESSION={SESSION}"),
+            "-e",
+            &format!("TAUMINUS_AGENT={AGENT}"),
+            "-c",
+            "/srv/web",
+            "--",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        expected.extend(AWKWARD.map(str::to_owned));
+        assert_eq!(args, &expected);
+        // Nothing attached, and no `-A` joined an existing session.
+        assert_eq!(rig.host.clients(), 0);
+        assert!(!args.iter().any(|a| a == "-A" || a == "attach-session"));
+    }
+
+    impl Rig {
+        async fn attach_agent(
+            &self,
+            key: &SessionKey,
+            witness: u64,
+        ) -> Result<Attached, TmuxError> {
+            let dial = self
+                .connections
+                .reserve_dial(&self.login.host)
+                .await
+                .unwrap();
+            self.tmuxes
+                .attach(
+                    dial,
+                    &self.login,
+                    AttachRequest {
+                        key: key.clone(),
+                        witness: Some(witness),
+                        size: TerminalSize::new(100, 30).unwrap(),
+                        agent: true,
+                    },
+                    prompter(),
+                    self.topology.clone(),
+                    Sink::default(),
+                    &self.access,
+                )
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_session_attaches_on_a_pty_flagged_with_no_agent_forwarding() {
+        let mut rig = rig(Server::new("3.4"));
+        // The host setting is on: a plain session forwards the agent.
+        rig.login.target.session.forward_agent = true;
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        // Starting opened no shell channel, so asked for no forwarding.
+        assert_eq!(rig.host.state().shell_forwards, Vec::<bool>::new());
+
+        // One pane in one window: a plain attach takes control mode. An
+        // agent's goes by tmux's own client on a PTY.
+        let plain = rig
+            .attach(&made.key, Some(made.created_seconds))
+            .await
+            .unwrap();
+        assert!(is_control(&plain));
+        rig.close(&plain);
+        let agent = rig
+            .attach_agent(&made.key, made.created_seconds)
+            .await
+            .unwrap();
+        let AttachedHow::Pty(session) = agent.how else {
+            panic!("an agent attaches on a PTY: {agent:?}");
+        };
+        assert!(rig.sessions.meta(session).unwrap().agent);
+        // Only the agent's shell channel was opened, with forwarding off
+        // although the host's setting is on.
+        assert_eq!(rig.host.state().shell_forwards, [false]);
+        assert!(rig.login.target.session.forward_agent);
+
+        // A plain PTY session of the same host still forwards.
+        rig.sessions.close(session).unwrap();
+        rig.host.state().server.sessions[0].windows = vec![1, 2];
+        let plain = rig
+            .attach(&made.key, Some(made.created_seconds))
+            .await
+            .unwrap();
+        assert!(!is_control(&plain));
+        assert_eq!(rig.host.state().shell_forwards, [false, true]);
+        let AttachedHow::Pty(session) = plain.how else {
+            panic!();
+        };
+        assert!(!rig.sessions.meta(session).unwrap().agent);
+    }
+
+    #[tokio::test]
+    async fn a_launch_the_host_side_cannot_run_exactly_sends_nothing() {
+        let rig = rig(Server::new("3.4"));
+        let many: Vec<String> = (0..131).map(|n| format!("--{n}")).collect();
+        let mut cases: Vec<AgentTmuxStart> = [
+            // Not absolute: found through whatever PATH tmux's server has.
+            vec!["claude"],
+            vec!["./claude"],
+            // A path a single-word `default-shell -c` would split or expand.
+            vec!["/opt/my tools/claude"],
+            vec!["/opt/$HOME/claude"],
+            vec!["/opt/a;b"],
+            vec!["/opt/a'b"],
+            vec![],
+            // A word that ends in `;` would start another tmux command.
+            vec!["/usr/bin/claude", "--model", "x;"],
+            vec!["/usr/bin/claude", ";"],
+            vec!["/usr/bin/claude", "nul\0inside"],
+            vec!["/usr/bin/claude", "two\nlines"],
+        ]
+        .iter()
+        .map(|argv| start_of(argv))
+        .collect();
+        let mut long = start_of(&["/usr/bin/claude"]);
+        long.argv.extend(many);
+        cases.push(long);
+        let mut heavy = start_of(&["/usr/bin/claude"]);
+        heavy.argv.push("x".repeat(33 * 1024));
+        cases.push(heavy);
+        let mut folder = start_of(&["/usr/bin/claude"]);
+        folder.folder = Some("relative/dir".into());
+        cases.push(folder);
+
+        for case in cases {
+            let refused = rig.start_agent(&case).await;
+            assert!(
+                matches!(refused, Err(TmuxError::Refused(_))),
+                "{:?}: {refused:?}",
+                case.argv.first()
+            );
+        }
+        // Not one command reached the host, not even a version check.
+        assert_eq!(rig.host.seen(), []);
+        assert!(rig.server().sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_start_with_a_lost_reply_finds_its_session_by_token_and_never_makes_two() {
+        let rig = rig(Server::new("3.4"));
+        rig.host.state().lose_create_reply = true;
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/codex"]))
+            .await
+            .unwrap();
+        assert_eq!(made.key, rig.server().key(&rig.server().sessions[0]).0);
+        assert_eq!(super::made(&rig), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_no_session_id_is_not_a_started_session() {
+        let rig = rig(Server::new("3.4"));
+        {
+            let mut state = rig.host.state();
+            // The host answers a line with no session id, and what it says
+            // when asked again cannot be read either.
+            state.create_says = Some((Some(0), "P 4000 1700000000\n".to_owned()));
+            state.garble_after_create = Some((Some(0), "nonsense\n".to_owned()));
+        }
+        let failed = rig.start_agent(&start_of(&["/usr/bin/codex"])).await;
+        assert!(matches!(failed, Err(TmuxError::Refused(_))), "{failed:?}");
+
+        // Asked again, the session that carries the token is the answer: the
+        // key comes from the host's own listing, never from a guess.
+        let rig = super::rig(Server::new("3.4"));
+        rig.host.state().create_says = Some((Some(0), "P 4000 1700000000\n".to_owned()));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/codex"]))
+            .await
+            .unwrap();
+        assert_eq!(made.key, rig.server().key(&rig.server().sessions[0]).0);
+    }
+
+    #[tokio::test]
+    async fn a_host_with_no_tmux_or_an_old_one_starts_nothing() {
+        let rig = rig(Server::new("3.1"));
+        let old = rig.start_agent(&start_of(&["/usr/bin/codex"])).await;
+        assert!(matches!(old, Err(TmuxError::TooOld(_))), "{old:?}");
+        assert!(rig.server().sessions.is_empty());
+        let runtime =
+            AgentTmux::start(&rig.access, &HostRef::Local, &start_of(&["/usr/bin/codex"])).await;
+        assert!(
+            matches!(runtime, Err(AgentRuntimeError::Unavailable(_))),
+            "{runtime:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_that_is_not_connected_is_unavailable_and_nothing_is_sent() {
+        let rig = rig(Server::new("3.4"));
+        let host = HostRef::Saved(rig.login.host.clone());
+        let started = AgentTmux::start(&rig.access, &host, &start_of(&["/usr/bin/codex"])).await;
+        assert!(
+            matches!(started, Err(AgentRuntimeError::Unavailable(_))),
+            "{started:?}"
+        );
+        let mut server = Server::new("3.4");
+        let session = server.add("seed", &[1]);
+        let (key, _) = server.key(&session);
+        let sent = AgentTmux::send_key(&rig.access, &key, CancelKey::Escape).await;
+        assert!(
+            matches!(sent, Err(AgentRuntimeError::Unavailable(_))),
+            "{sent:?}"
+        );
+        assert_eq!(rig.host.seen(), []);
+    }
+
+    #[tokio::test]
+    async fn a_key_goes_to_the_session_the_key_names_after_two_checks() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        rig.send(&made.key, CancelKey::Escape).await.unwrap();
+        let server = rig.server();
+        assert_eq!(server.keys, [(server.sessions[0].id, "Escape".to_owned())]);
+        // One probe by the key, then one guarded send in the server's queue.
+        let seen = rig.host.seen();
+        let [.., probe, send] = seen.as_slice() else {
+            panic!("{seen:?}");
+        };
+        assert_eq!(probe.args()[0], "display-message");
+        assert_eq!(send.args()[0], "if-shell");
+        assert!(
+            send.args().iter().any(|a| a == "send-keys -t '$0' Escape"),
+            "{send:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_to_a_session_that_is_gone_or_another_server_s_sends_nothing() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        // The session ended.
+        rig.host.state().server.sessions.clear();
+        let gone = rig.send(&made.key, CancelKey::Escape).await;
+        assert!(
+            matches!(gone, Err(TmuxError::Changed(Change::Gone))),
+            "{gone:?}"
+        );
+        // The server restarted and another session took the id.
+        {
+            let mut state = rig.host.state();
+            state.server.restart();
+            state.server.add("other", &[1]);
+        }
+        let other = rig.send(&made.key, CancelKey::Escape).await;
+        assert!(
+            matches!(other, Err(TmuxError::Changed(Change::InstanceChanged))),
+            "{other:?}"
+        );
+        // No server runs.
+        rig.host.state().server.running = false;
+        let none = rig.send(&made.key, CancelKey::Escape).await;
+        assert!(
+            matches!(none, Err(TmuxError::Changed(Change::NotRunning))),
+            "{none:?}"
+        );
+        assert_eq!(rig.server().keys, []);
+    }
+
+    #[tokio::test]
+    async fn a_restart_between_the_probe_and_the_send_sends_nothing() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        // The probe passes, then the server restarts and a new session takes
+        // the same id: only the guard in the server's own queue can tell.
+        rig.host.state().before_action = Some(Box::new(|server: &mut Server| {
+            server.restart();
+            server.add("stranger", &[1]);
+        }));
+        let sent = rig.send(&made.key, CancelKey::Escape).await;
+        assert!(
+            matches!(sent, Err(TmuxError::Changed(Change::Mismatch))),
+            "{sent:?}"
+        );
+        assert_eq!(rig.server().keys, []);
     }
 }
