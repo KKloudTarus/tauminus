@@ -48,6 +48,13 @@ struct Tmux {
     answer: Mutex<Option<AgentRuntimeError>>,
     /// Makes the session on this host whatever host was asked.
     elsewhere: Mutex<Option<HostRef>>,
+    /// The sessions the host holds, by the token each was made with.
+    made: Mutex<Vec<(LaunchToken, AgentTmuxCreated)>>,
+    /// The next starts make their session and answer that the reply is lost.
+    lose_reply: Mutex<bool>,
+    /// The host cannot be asked to look for a session.
+    lookup_fails: Mutex<bool>,
+    finds: Mutex<usize>,
 }
 
 impl AgentTmux for Tmux {
@@ -68,11 +75,13 @@ impl AgentTmux for Tmux {
             .unwrap()
             .clone()
             .unwrap_or_else(|| host.clone());
+        let lost = *self.lose_reply.lock().unwrap();
+        let session = start.session.clone();
         Box::pin(async move {
             if let Some(error) = failed {
                 return Err(error);
             }
-            Ok(AgentTmuxCreated {
+            let created = AgentTmuxCreated {
                 key: SessionKey::new(
                     on,
                     RuntimeInstance::tmux(4242, 1_700_000_000),
@@ -80,7 +89,34 @@ impl AgentTmux for Tmux {
                 ),
                 witness: 1_700_000_100,
                 pane: Some(PaneId(7)),
-            })
+            };
+            self.made.lock().unwrap().push((session, created.clone()));
+            if lost {
+                return Err(AgentRuntimeError::MayExist("reply lost".into()));
+            }
+            Ok(created)
+        })
+    }
+
+    fn find<'a>(
+        &'a self,
+        _host: &'a HostRef,
+        session: &'a LaunchToken,
+    ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
+        *self.finds.lock().unwrap() += 1;
+        let failed = *self.lookup_fails.lock().unwrap();
+        let found = self
+            .made
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(token, _)| token == session)
+            .map(|(_, created)| created.clone());
+        Box::pin(async move {
+            if failed {
+                return Err(AgentRuntimeError::Unavailable("not connected".into()));
+            }
+            Ok(found)
         })
     }
 
@@ -419,4 +455,184 @@ async fn a_discard_ends_the_session_the_key_names() {
     let world = world();
     world.runtime.discard(&key()).await.unwrap();
     assert_eq!(*world.tmux.discards.lock().unwrap(), [key()]);
+}
+
+/// The case the review named: tmux starts the agent, the reply is lost and the
+/// lookup fails. A retry must settle that start before it starts another.
+#[tokio::test]
+async fn a_lost_reply_with_a_failed_lookup_is_settled_by_the_retry_and_starts_one_agent() {
+    let world = world();
+    *world.tmux.lose_reply.lock().unwrap() = true;
+    *world.tmux.lookup_fails.lock().unwrap() = true;
+    let first = world.runtime.start(&start(AgentCli::Codex, &[])).await;
+    assert!(
+        matches!(first, Err(AgentRuntimeError::MayExist(_))),
+        "{first:?}"
+    );
+    assert_eq!(world.tmux.starts.lock().unwrap().len(), 1);
+
+    // The host still cannot be asked: nothing is started, and it says so.
+    let again = world.runtime.start(&start(AgentCli::Codex, &[])).await;
+    assert!(
+        matches!(again, Err(AgentRuntimeError::MayExist(_))),
+        "{again:?}"
+    );
+    assert_eq!(world.tmux.starts.lock().unwrap().len(), 1);
+
+    // The link is back: the retry finds the session by the first attempt's
+    // token and adopts it, with that attempt's launch key.
+    *world.tmux.lookup_fails.lock().unwrap() = false;
+    *world.tmux.lose_reply.lock().unwrap() = false;
+    let adopted = world
+        .runtime
+        .start(&start(AgentCli::Codex, &[]))
+        .await
+        .unwrap();
+    {
+        let starts = world.tmux.starts.lock().unwrap();
+        assert_eq!(starts.len(), 1, "exactly one agent was started");
+        assert_eq!(adopted.agent, starts[0].1.agent);
+    }
+    assert_eq!(adopted.key.runtime_id.as_str(), "$1");
+    assert_eq!(adopted.pane, Some(PaneId(7)));
+
+    // The attempt is settled: the next start is a new one.
+    let next = world
+        .runtime
+        .start(&start(AgentCli::Codex, &[]))
+        .await
+        .unwrap();
+    assert_ne!(next.key, adopted.key);
+    assert_eq!(world.tmux.starts.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_retry_whose_listing_finds_no_session_starts_fresh_and_drops_the_attempt() {
+    let world = world();
+    *world.tmux.lose_reply.lock().unwrap() = true;
+    *world.tmux.lookup_fails.lock().unwrap() = true;
+    assert!(
+        world
+            .runtime
+            .start(&start(AgentCli::Codex, &[]))
+            .await
+            .is_err()
+    );
+    // The session never existed: the host lists and none carries the token.
+    world.tmux.made.lock().unwrap().clear();
+    *world.tmux.lookup_fails.lock().unwrap() = false;
+    *world.tmux.lose_reply.lock().unwrap() = false;
+    let started = world
+        .runtime
+        .start(&start(AgentCli::Codex, &[]))
+        .await
+        .unwrap();
+    let starts = world.tmux.starts.lock().unwrap();
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[0].1.session, starts[1].1.session);
+    assert_eq!(started.agent, starts[1].1.agent);
+    assert!(world.runtime.pending().is_empty());
+}
+
+#[tokio::test]
+async fn an_unconfirmed_start_is_not_taken_for_another_kind_of_start() {
+    let world = world();
+    *world.tmux.lose_reply.lock().unwrap() = true;
+    *world.tmux.lookup_fails.lock().unwrap() = true;
+    assert!(
+        world
+            .runtime
+            .start(&start(AgentCli::Codex, &[]))
+            .await
+            .is_err()
+    );
+    *world.tmux.lose_reply.lock().unwrap() = false;
+    // Another agent, other arguments and another folder are other starts: they
+    // start without asking about the first, which stays unsettled.
+    world
+        .runtime
+        .start(&start(AgentCli::ClaudeCode, &[]))
+        .await
+        .unwrap();
+    world
+        .runtime
+        .start(&start(AgentCli::Codex, &["--model", "x"]))
+        .await
+        .unwrap();
+    let mut elsewhere = start(AgentCli::Codex, &[]);
+    elsewhere.folder = Some("/srv/other".into());
+    world.runtime.start(&elsewhere).await.unwrap();
+    assert_eq!(world.tmux.starts.lock().unwrap().len(), 4);
+    assert_eq!(*world.tmux.finds.lock().unwrap(), 0);
+    assert_eq!(world.runtime.pending().len(), 1);
+}
+
+#[tokio::test]
+async fn the_unconfirmed_starts_are_bounded_and_a_removed_host_drops_its_own() {
+    let world = world();
+    *world.tmux.lose_reply.lock().unwrap() = true;
+    *world.tmux.lookup_fails.lock().unwrap() = true;
+    for n in 0..MAX_PENDING {
+        let flag = format!("--n{n}");
+        let error = world.runtime.start(&start(AgentCli::Codex, &[&flag])).await;
+        assert!(matches!(error, Err(AgentRuntimeError::MayExist(_))));
+    }
+    let before = world.tmux.starts.lock().unwrap().len();
+    let refused = world
+        .runtime
+        .start(&start(AgentCli::Codex, &["--more"]))
+        .await;
+    assert!(
+        matches!(refused, Err(AgentRuntimeError::Failed(_))),
+        "{refused:?}"
+    );
+    assert_eq!(world.tmux.starts.lock().unwrap().len(), before);
+
+    world
+        .runtime
+        .host_removed(&HostRef::Saved(HostId::parse("db-9").unwrap()));
+    assert_eq!(world.runtime.pending().len(), MAX_PENDING);
+    world.runtime.host_removed(&web());
+    assert!(world.runtime.pending().is_empty());
+}
+
+/// Through the use case: a start that errors makes no row, and the retry that
+/// adopts the session makes exactly one.
+#[tokio::test]
+async fn a_lost_reply_then_a_reconnect_and_a_retry_leave_one_session_and_one_row() {
+    use tauminus_app::agents::{AgentSessions, StartRequest};
+    use tauminus_app::{SessionConfig, SessionManager};
+    use tauminus_domain::agent_status::HostTime;
+
+    let world = world();
+    let tmux = Arc::clone(&world.tmux);
+    let sessions = AgentSessions::new(
+        Arc::new(world.runtime),
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        || HostTime(1),
+    );
+    let request = StartRequest {
+        host: web(),
+        cli: AgentCli::Codex,
+        args: Vec::new(),
+        project: None,
+        folder: Some("/srv/web".into()),
+        executable: None,
+    };
+    *tmux.lose_reply.lock().unwrap() = true;
+    *tmux.lookup_fails.lock().unwrap() = true;
+    assert!(sessions.start(request.clone()).await.is_err());
+    assert_eq!(sessions.rows(), [], "no row for a start nobody confirmed");
+    // The lookup still fails on the retry: nothing is started.
+    assert!(sessions.start(request.clone()).await.is_err());
+    assert_eq!(tmux.starts.lock().unwrap().len(), 1);
+    assert_eq!(sessions.rows(), []);
+    // Reconnected: the retry adopts the session the first start made.
+    *tmux.lookup_fails.lock().unwrap() = false;
+    let key = sessions.start(request).await.unwrap();
+    assert_eq!(tmux.starts.lock().unwrap().len(), 1);
+    assert_eq!(tmux.made.lock().unwrap().len(), 1);
+    let rows = sessions.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, key);
 }

@@ -331,6 +331,14 @@ mod runtime {
         ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
             Box::pin(async { Ok(()) })
         }
+
+        fn find<'a>(
+            &'a self,
+            _host: &'a HostRef,
+            _session: &'a tauminus_domain::agent_launch::LaunchToken,
+        ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
+            Box::pin(async { Ok(None) })
+        }
     }
 
     /// The saved hosts of the tests: `web` is open, `prod` carries the prod

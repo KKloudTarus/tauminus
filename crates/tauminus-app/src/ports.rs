@@ -2557,6 +2557,10 @@ pub trait AgentRuntime: Send + Sync + 'static {
         &'a self,
         key: &'a tauminus_domain::SessionKey,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
+
+    /// The host was removed: whatever the runtime kept of unconfirmed starts
+    /// on it is dropped.
+    fn host_removed(&self, _host: &HostRef) {}
 }
 
 /// A key an agent CLI stops its turn on.
@@ -2634,4 +2638,15 @@ pub trait AgentTmux: Send + Sync + 'static {
         &'a self,
         session: &'a tauminus_domain::SessionKey,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
+
+    /// Looks, on the verified path, for the session a start made with
+    /// `session` as its `TAUMINUS_SESSION`, whatever its name is now. `Some`
+    /// is that session, alive; `None` is a host that listed its sessions and
+    /// none carries the token; an error is a host that could not be asked,
+    /// which settles nothing.
+    fn find<'a>(
+        &'a self,
+        host: &'a HostRef,
+        session: &'a tauminus_domain::agent_launch::LaunchToken,
+    ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>>;
 }

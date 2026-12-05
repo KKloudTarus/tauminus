@@ -3542,6 +3542,29 @@ mod agent {
         let failed = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
         assert!(matches!(failed, Err(TmuxError::Unconfirmed)), "{failed:?}");
         assert_eq!(made(&rig), (1, 1), "the session does exist");
+        // The link is still down: a look for it settles nothing.
+        let link = crate::host_access::AgentLink {
+            host: rig.login.host.clone(),
+            connection: Arc::new(rig.host.clone()),
+            mode: rig.connections.gate(&rig.login.host).mode.subscribe(),
+            sign_in: None,
+        };
+        let token = start_of(&["/usr/bin/claude"]).session;
+        assert!(rig.access.find_on(&link, token.as_str()).await.is_err());
+        // Reconnected: the same token finds the session the first start made.
+        rig.host.state().fail_execs = false;
+        let (found, pane) = rig
+            .access
+            .find_on(&link, token.as_str())
+            .await
+            .unwrap()
+            .expect("the session carries the token");
+        assert_eq!(found.key, rig.server().key(&rig.server().sessions[0]).0);
+        assert!(pane.is_some());
+        // A token no session carries is a settled "none".
+        let other = "ffffffffffffffffffffffffffffffff";
+        assert!(rig.access.find_on(&link, other).await.unwrap().is_none());
+        assert_eq!(made(&rig), (1, 1), "nothing was made by looking");
         assert!(matches!(
             agent_error(TmuxError::Unconfirmed),
             AgentRuntimeError::MayExist(_)

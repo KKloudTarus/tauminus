@@ -32,7 +32,7 @@
 //! One start is one inventory read, one planning pass in O(n) over the
 //! arguments and one create on the host. A cancel is one probe and one send.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tauminus_app::ports::{
     AgentInventory, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, AgentTmux,
@@ -51,6 +51,51 @@ pub struct TmuxAgentRuntime {
     launcher: Launcher,
     tmux: Arc<dyn AgentTmux>,
     entropy: Entropy,
+    /// Starts whose result is not known, oldest first. See [`Attempt`].
+    pending: Mutex<Vec<Attempt>>,
+}
+
+/// Unconfirmed starts the runtime keeps at once. A start that would be one
+/// more is refused until a retry settles an earlier one.
+const MAX_PENDING: usize = 16;
+
+/// What identifies a start for a retry: the same agent, with the same
+/// arguments, in the same folder, on the same host, resuming the same
+/// conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AttemptKey {
+    host: HostRef,
+    cli: AgentCli,
+    args: Vec<String>,
+    folder: Option<String>,
+    executable: Option<String>,
+    resume: Option<AgentRef>,
+}
+
+impl AttemptKey {
+    fn of(start: &AgentStart) -> Self {
+        Self {
+            host: start.host.clone(),
+            cli: start.cli,
+            args: start.args.clone(),
+            folder: start.folder.clone(),
+            executable: start.executable.clone(),
+            resume: start.resume.clone(),
+        }
+    }
+}
+
+/// A start that was sent and whose reply is lost, and the lookup that would
+/// settle it could not be made: the host may run an agent nothing lists. It
+/// keeps the launch tokens, so a retry looks for that session by its token
+/// before it starts another, instead of starting a second agent while the
+/// first runs on. It leaves the map only when the host answered: the session
+/// was found and adopted, or none carries the token.
+#[derive(Debug, Clone)]
+struct Attempt {
+    key: AttemptKey,
+    agent: LaunchToken,
+    session: LaunchToken,
 }
 
 impl std::fmt::Debug for TmuxAgentRuntime {
@@ -82,6 +127,44 @@ impl TmuxAgentRuntime {
             launcher: Launcher::new(inventory),
             tmux,
             entropy: Arc::new(entropy),
+            pending: Mutex::default(),
+        }
+    }
+
+    fn pending(&self) -> std::sync::MutexGuard<'_, Vec<Attempt>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Settles the earlier start of the same kind, if one is unconfirmed:
+    /// `Ok(Some)` adopts the session it made, `Ok(None)` finds none and the
+    /// retry may start fresh, and an error leaves the start unsettled.
+    async fn settle_pending(
+        &self,
+        key: &AttemptKey,
+    ) -> Result<Option<AgentStarted>, AgentRuntimeError> {
+        let Some(attempt) = self.pending().iter().find(|a| &a.key == key).cloned() else {
+            return Ok(None);
+        };
+        match self.tmux.find(&key.host, &attempt.session).await {
+            Ok(Some(created)) if created.key.host == key.host => {
+                self.pending().retain(|a| &a.key != key);
+                Ok(Some(AgentStarted {
+                    key: created.key,
+                    agent: attempt.agent,
+                    pane: created.pane,
+                }))
+            }
+            Ok(Some(_)) => Err(AgentRuntimeError::Failed(
+                "the runtime found the session on another host".into(),
+            )),
+            Ok(None) => {
+                self.pending().retain(|a| &a.key != key);
+                Ok(None)
+            }
+            Err(_) => Err(AgentRuntimeError::MayExist(
+                "an earlier start of this agent is not settled and the host cannot be asked: nothing was started"
+                    .into(),
+            )),
         }
     }
 
@@ -92,14 +175,41 @@ impl TmuxAgentRuntime {
     }
 
     async fn start_session(&self, start: &AgentStart) -> Result<AgentStarted, AgentRuntimeError> {
-        let agent = self.token()?;
-        let session = self.token()?;
-        if agent == session {
+        let key = AttemptKey::of(start);
+        if let Some(adopted) = self.settle_pending(&key).await? {
+            return Ok(adopted);
+        }
+        if self.pending().len() >= MAX_PENDING {
             return Err(AgentRuntimeError::Failed(
-                "the random source repeated a token".into(),
+                "too many starts are unconfirmed: reconnect the hosts and retry those first".into(),
             ));
         }
-        let mut args = resume_words(start.cli, start.resume.as_ref())?;
+        let result = self.start_fresh(start).await;
+        if let Err((AgentRuntimeError::MayExist(_), Some((agent, session)))) = &result {
+            self.pending().push(Attempt {
+                key,
+                agent: agent.clone(),
+                session: session.clone(),
+            });
+        }
+        result.map_err(|(error, _)| error)
+    }
+
+    /// A start with tokens of its own. An error that leaves the session in
+    /// doubt carries the tokens, for the retry.
+    async fn start_fresh(
+        &self,
+        start: &AgentStart,
+    ) -> Result<AgentStarted, (AgentRuntimeError, Option<(LaunchToken, LaunchToken)>)> {
+        let agent = self.token().map_err(|e| (e, None))?;
+        let session = self.token().map_err(|e| (e, None))?;
+        if agent == session {
+            return Err((
+                AgentRuntimeError::Failed("the random source repeated a token".into()),
+                None,
+            ));
+        }
+        let mut args = resume_words(start.cli, start.resume.as_ref()).map_err(|e| (e, None))?;
         args.extend(start.args.iter().cloned());
         let request = LaunchRequest {
             cli: start.cli,
@@ -117,18 +227,21 @@ impl TmuxAgentRuntime {
             .launcher
             .plan(&start.host, &host_name(&start.host), &request)
             .await
-            .map_err(launch_error)?;
+            .map_err(|e| (launch_error(e), None))?;
         let expected = [
             ("TAUMINUS_AGENT", agent.to_string()),
             ("TAUMINUS_SESSION", session.to_string()),
         ];
         if plan.env != expected {
-            return Err(AgentRuntimeError::Failed(
-                "the launch plan carries an environment the runtime did not ask for".into(),
+            return Err((
+                AgentRuntimeError::Failed(
+                    "the launch plan carries an environment the runtime did not ask for".into(),
+                ),
+                None,
             ));
         }
         let name = SessionName::parse(&format!("tauminus-agent-{}", &session.as_str()[..8]))
-            .map_err(|error| AgentRuntimeError::Failed(error.to_string()))?;
+            .map_err(|error| (AgentRuntimeError::Failed(error.to_string()), None))?;
         let created = self
             .tmux
             .start(
@@ -136,15 +249,21 @@ impl TmuxAgentRuntime {
                 &AgentTmuxStart {
                     name,
                     folder: start.folder.clone(),
-                    session,
+                    session: session.clone(),
                     agent: agent.clone(),
                     argv: plan.argv,
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                let tokens = matches!(error, AgentRuntimeError::MayExist(_))
+                    .then(|| (agent.clone(), session.clone()));
+                (error, tokens)
+            })?;
         if created.key.host != start.host {
-            return Err(AgentRuntimeError::Failed(
-                "the runtime made the session on another host".into(),
+            return Err((
+                AgentRuntimeError::Failed("the runtime made the session on another host".into()),
+                None,
             ));
         }
         Ok(AgentStarted {
@@ -177,6 +296,10 @@ impl AgentRuntime for TmuxAgentRuntime {
 
     fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         Box::pin(self.tmux.discard(key))
+    }
+
+    fn host_removed(&self, host: &HostRef) {
+        self.pending().retain(|attempt| &attempt.key.host != host);
     }
 }
 

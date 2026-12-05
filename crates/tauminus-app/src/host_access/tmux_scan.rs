@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use tauminus_domain::agent_launch::LaunchToken;
 use tauminus_domain::{
     Acted, CreateError, HostRef, PaneId, Probe, ProbeError, RuntimeId, RuntimeInstance, SessionKey,
     SessionName, SessionVerdict, TmuxVersion, judge, read_action, read_by_token, read_created,
@@ -808,6 +809,30 @@ impl SshHosts {
         .await
     }
 
+    /// Looks for the session made with `token` over `link`, under the same
+    /// race, and reads its pane. `None` when the host listed its sessions and
+    /// none carries the token.
+    pub(crate) async fn find_on(
+        &self,
+        link: &AgentLink,
+        token: &str,
+    ) -> Result<Option<(TmuxSessionIdentity, Option<PaneId>)>, TmuxError> {
+        let sent = Arc::new(AtomicBool::new(false));
+        interruptible(&sent, link.revoked(), link.sign_in_changed(), async {
+            let Some(identity) = self
+                .find_created_tmux_session(&link.host, &link.connection, token)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let pane = self
+                .agent_pane(&link.host, &link.connection, &identity)
+                .await;
+            Ok(Some((identity, pane)))
+        })
+        .await
+    }
+
     /// Ends the session `key` names over `link`, under the same race.
     pub(crate) async fn discard_on(
         &self,
@@ -899,6 +924,25 @@ impl AgentTmux for SshHosts {
         Box::pin(async move {
             let link = self.agent_link(&session.host).await?;
             self.discard_on(&link, session).await.map_err(agent_error)
+        })
+    }
+
+    fn find<'a>(
+        &'a self,
+        host: &'a HostRef,
+        session: &'a LaunchToken,
+    ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
+        Box::pin(async move {
+            let link = self.agent_link(host).await?;
+            let found = self
+                .find_on(&link, session.as_str())
+                .await
+                .map_err(agent_error)?;
+            Ok(found.map(|(identity, pane)| AgentTmuxCreated {
+                key: identity.key,
+                witness: identity.created_seconds,
+                pane,
+            }))
         })
     }
 }
