@@ -14,7 +14,8 @@ use tauminus_domain::{
 use crate::connections::LiveKey;
 use crate::host_links::{TmuxSessionIdentity, TmuxSessionScan};
 use crate::ports::{
-    AgentRuntimeError, AgentTmux, AgentTmuxCreated, AgentTmuxStart, BoxFuture, CancelKey,
+    AdmissionFence, AgentRuntimeError, AgentTmux, AgentTmuxCreated, AgentTmuxStart, BoxFuture,
+    CancelKey,
 };
 use crate::tmux::{Change, TmuxError, interruptible};
 
@@ -579,6 +580,19 @@ impl AgentLink {
     }
 }
 
+/// Resolves when `fence` goes stale while `sent` is still unset, and never
+/// after. The operation it is raced against sets `sent` in its own poll,
+/// right before it hands the request to the channel, and a `select!` polls
+/// one branch at a time: a poll of this future that sees `sent` unset
+/// means the request has not left, so dropping the operation then sends
+/// nothing.
+async fn stale_before_send(fence: AdmissionFence, sent: &AtomicBool) {
+    fence.stale().await;
+    if sent.load(std::sync::atomic::Ordering::SeqCst) {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// The program must exist and be executable, and the folder must be one the
 /// session can enter: `cd` is what tmux would do, and it starts in the
 /// home folder when it cannot. Only the two validated words reach `sh`, as
@@ -836,16 +850,31 @@ impl SshHosts {
             })
         })?;
         let sent = Arc::new(AtomicBool::new(false));
+        // The fence ends a start only until the request is sent. After it the
+        // host holds a session, and the start goes on to read it and give the
+        // record: an edit of the saved hosts then is no reason to forget it
+        // (a guard turned on after the send leaves a listed row that can be
+        // cancelled, which a guarded host allows). A revocation of the host
+        // or its login is a different cause and still ends the wait, as
+        // `Unconfirmed`.
+        let start_unless_stale = async {
+            tokio::select! {
+                biased;
+                () = stale_before_send(fence, &sent) => Err(TmuxError::CheckFailed(
+                    "the saved hosts were edited before the agent was started: \
+                     nothing was started, start again"
+                        .into(),
+                )),
+                started = self.start_agent_session(&link.host, &link.connection, start, &sent) => {
+                    started
+                }
+            }
+        };
         interruptible(
             &sent,
             link.revoked(),
-            async {
-                tokio::select! {
-                    () = link.sign_in_changed() => {}
-                    () = fence.stale() => {}
-                }
-            },
-            self.start_agent_session(&link.host, &link.connection, start, &sent),
+            link.sign_in_changed(),
+            start_unless_stale,
         )
         .await
     }

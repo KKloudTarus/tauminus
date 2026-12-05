@@ -481,6 +481,9 @@ struct HostState {
     /// Runs once, before the server judges the guard of a changing command
     /// (`if-shell`): the moment between a probe and the action it allows.
     before_action: Option<Hook>,
+    /// Runs once, right after a `new-session` ran on the server and before
+    /// its reply is read: an edit that comes after the request was sent.
+    after_create: Option<Box<dyn FnOnce() + Send>>,
     /// Makes the next exec answer with this, whatever was asked.
     garble: Option<(Option<u32>, String)>,
     /// The chunks the next PTY client prints first, whatever the server
@@ -541,6 +544,7 @@ impl Host {
             seen: Vec::new(),
             before_attach: None,
             before_action: None,
+            after_create: None,
             garble: None,
             pty_says: None,
             pty_greeting: None,
@@ -748,6 +752,9 @@ impl ControlChannel for ExecChannel {
                     state.garble = state.garble_after_probe.take();
                 }
                 if args.first().is_some_and(|a| a == "new-session") {
+                    if let Some(hook) = state.after_create.take() {
+                        hook();
+                    }
                     state.garble = state.garble_after_create.take();
                     if std::mem::take(&mut state.stall_after_create) {
                         state.stall_open_session = true;
@@ -3762,7 +3769,8 @@ mod agent {
                 .unwrap();
             // Nothing was sent, and no session was made.
             assert!(
-                matches!(result, Err(TmuxError::Connect(ConnectError::LoginChanged))),
+                matches!(&result, Err(TmuxError::CheckFailed(why))
+                    if why.contains("edited") && why.contains("nothing was started")),
                 "{result:?}"
             );
             assert!(!rig.host.created_any());
@@ -3780,30 +3788,30 @@ mod agent {
         assert_eq!(rig.host.seen(), []);
     }
 
-    /// After the send there is nothing to undo: the start is unconfirmed and
-    /// the retry settles it. A guard turned on then does not make the host
-    /// forget a session it holds.
+    /// After the send the host holds a session. An edit of the saved hosts
+    /// then, related to agents or not, does not abort the start: it finishes
+    /// and gives the row, so the session is listed and not lost.
     #[tokio::test]
-    async fn a_guard_turned_on_after_the_send_is_an_unconfirmed_start() {
-        let rig = Arc::new(rig(Server::new("3.4")));
-        rig.host.state().hold_action_reply = true;
-        let call = {
-            let rig = Arc::clone(&rig);
-            tokio::spawn(async move { rig.start_agent(&start_of(&["/usr/bin/claude"])).await })
-        };
-        for _ in 0..400 {
-            if rig.host.created_any() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    async fn an_edit_after_the_send_leaves_the_start_to_finish_with_a_row() {
+        for edit in [
+            Admission::guard as fn(&Admission),
+            Admission::unrelated_edit,
+        ] {
+            let rig = rig(Server::new("3.4"));
+            let admission = Arc::clone(&rig.admission);
+            rig.host.state().after_create = Some(Box::new(move || edit(&admission)));
+            let made = rig
+                .start_agent(&start_of(&["/usr/bin/claude"]))
+                .await
+                .expect("the start finishes after the send");
+            assert_eq!(rig.server().sessions.len(), 1);
+            assert!(lock(&rig.pane).is_some(), "the pane is read after the send");
+            // A guarded host still lets the user stop the agent.
+            rig.send(&made.key, CancelKey::Escape)
+                .await
+                .expect("a cancel is allowed on a guarded host");
+            assert_eq!(rig.server().pane_keys.len(), 1);
         }
-        rig.admission.guard();
-        let result = tokio::time::timeout(Duration::from_secs(5), call)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(result, Err(TmuxError::Unconfirmed)), "{result:?}");
-        assert_eq!(rig.server().sessions.len(), 1);
     }
 
     #[tokio::test]
