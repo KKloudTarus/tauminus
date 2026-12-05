@@ -792,12 +792,12 @@ export function failureOf(error: unknown): Failure | undefined {
 /**
  * The vault identity whose key a try of `draft` offered: the one the draft
  * sets, else the one it inherits as `login` read it (ADR 0007). Its key is
- * offered whenever the methods let a key sign in. Methods the draft leaves
- * to its group or the Connections settings are not known here; the default
- * ones offer keys.
+ * offered only when the methods the try used let a key sign in: the
+ * draft's own, else those it inherits from its group or the Connections
+ * settings, as `login` read them. Unread, the default methods offer keys.
  */
 export function triedIdentity(draft: HostInput, login?: HostLoginView): string | undefined {
-  const methods = draft.settings?.methods;
+  const methods = draft.settings?.methods ?? login?.methods;
   if (methods && !methods.some((m) => m === "publicKey" || m === "agent")) return undefined;
   const seen = login?.identity;
   return draft.settings?.identity ?? (seen?.inherited ? seen.id : undefined);

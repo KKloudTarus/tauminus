@@ -560,9 +560,10 @@ fn host_login_says_who_a_host_signs_in_as_before_it_is_saved() {
     let plain = login(
         json!({"label": "db", "address": "db.internal", "settings": {"user": "bob", "port": 2200}}),
     );
+    let defaults = json!(["agent", "publicKey", "keyboardInteractive", "password"]);
     assert_eq!(
         plain,
-        json!({"user": "bob", "port": 2200, "identity": null})
+        json!({"user": "bob", "port": 2200, "methods": defaults, "identity": null})
     );
 
     call(
@@ -590,6 +591,19 @@ fn host_login_says_who_a_host_signs_in_as_before_it_is_saved() {
         login(agent.clone())["identity"],
         json!({"id": id, "inherited": true, "name": "deploy", "user": "alice", "locked": false})
     );
+    assert_eq!(login(agent.clone())["methods"], json!(["agent"]));
+    // Methods its group sets: a password alone offers no key, so the
+    // inherited identity's key is not tried (the caller reads the methods).
+    let group = call(
+        &app,
+        "group_save",
+        json!({"group": {"name": "pw", "settings": {"methods": ["password"]}}}),
+    )
+    .unwrap();
+    let group_id = group["groups"][0]["id"].as_str().unwrap().to_owned();
+    let grouped = login(json!({"label": "db", "address": "db.internal", "group": group_id}));
+    assert_eq!(grouped["methods"], json!(["password"]));
+    assert_eq!(grouped["identity"]["inherited"], true);
     // Its own: what Add host saves for a vault key, which the key signs in with alone.
     let own = json!({"label": "db", "address": "db.internal", "settings": {
         "user": "alice", "identity": id, "identityFiles": [], "identitiesOnly": true,

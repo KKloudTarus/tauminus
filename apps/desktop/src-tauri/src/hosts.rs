@@ -1007,6 +1007,9 @@ pub(crate) struct HostLoginView {
     user: String,
     /// The port, the host's own or the one it inherits.
     port: u16,
+    /// The methods a try offers, in order: the host's own, or those it
+    /// inherits. A vault key is offered only when one of them takes keys.
+    methods: Vec<AuthMethodSpec>,
     /// The vault identity the host signs in with, if any.
     identity: Option<LoginIdentityView>,
 }
@@ -1062,6 +1065,14 @@ pub(crate) async fn host_login(
     Ok(HostLoginView {
         user: destination.user.as_str().to_owned(),
         port: destination.port,
+        methods: draft
+            .target
+            .auth
+            .methods
+            .iter()
+            .copied()
+            .map(AuthMethodSpec::from)
+            .collect(),
         identity,
     })
 }

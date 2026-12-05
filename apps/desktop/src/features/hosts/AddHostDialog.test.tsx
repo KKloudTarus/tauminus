@@ -10,7 +10,7 @@ import { render } from "vitest-browser-react";
 import { AppShell } from "@/app/shell.ts";
 import { FAKE_FINGERPRINT, FAKE_PASSWORD, fakeSessionsOver } from "@/ipc/fake.ts";
 import { FAKE_NEW_FINGERPRINT } from "@/ipc/fake-host-test.ts";
-import { fakeHosts } from "@/ipc/fake-hosts.ts";
+import { DEFAULT_LOGIN_METHODS, fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
@@ -376,6 +376,7 @@ describe("Add host, Connection", () => {
         login: async (host) => ({
           user: host.settings?.user ?? "me",
           port: 22,
+          methods: DEFAULT_LOGIN_METHODS,
           identity: { id: "deploy", inherited: true, name: "Deploy", user: "alice", locked: false },
         }),
       }),
@@ -412,6 +413,7 @@ describe("Add host, Connection", () => {
           return {
             user: host.settings?.user ?? "me",
             port: 22,
+            methods: DEFAULT_LOGIN_METHODS,
             identity: {
               id: "deploy",
               inherited: true,
@@ -452,6 +454,7 @@ describe("Add host, Connection", () => {
         login: async () => ({
           user: "bob",
           port: 22,
+          methods: DEFAULT_LOGIN_METHODS,
           identity: { id: "work", inherited: false, name: null, user: null, locked: true },
         }),
       }),
@@ -483,7 +486,12 @@ describe("Add host, Connection", () => {
       wrap: (client) => ({
         ...client,
         // Its group gives it port 2200, as the backend resolves it.
-        login: async () => ({ user: "me", port: 2200, identity: null }),
+        login: async () => ({
+          user: "me",
+          port: 2200,
+          methods: DEFAULT_LOGIN_METHODS,
+          identity: null,
+        }),
         test: async (host, limits, replace, ask) => {
           await client.test(host, limits, replace, ask).catch(() => undefined);
           return { kind: "connected" };
@@ -510,7 +518,12 @@ describe("Add host, Connection", () => {
       saved: { label: "edge", address: "edge.test", tags: [], settings: { user: "bob" } },
       wrap: (client) => ({
         ...client,
-        login: async () => ({ user: "bob", port: 22, identity: null }),
+        login: async () => ({
+          user: "bob",
+          port: 22,
+          methods: DEFAULT_LOGIN_METHODS,
+          identity: null,
+        }),
         test: async (host, limits, replace, ask) => {
           await client.test(host, limits, replace, ask).catch(() => undefined);
           return { kind: "connected" };
@@ -539,6 +552,7 @@ describe("Add host, Connection", () => {
         login: async (host) => ({
           user: host.settings?.user ?? "me",
           port: 22,
+          methods: DEFAULT_LOGIN_METHODS,
           identity: {
             id: host.settings?.identity ?? "deploy",
             inherited: !host.settings?.identity,
@@ -581,6 +595,7 @@ describe("Add host, Connection", () => {
         login: async () => ({
           user: "vinh",
           port: 22,
+          methods: DEFAULT_LOGIN_METHODS,
           identity: { id: "deploy", inherited: true, name: null, user: null, locked: false },
         }),
         test: async () => {
@@ -599,6 +614,45 @@ describe("Add host, Connection", () => {
     await expect.element(button("Spare")).toBeVisible();
     await expect.element(button("SSH agent")).toBeVisible();
     await expect.element(button("Deploy")).not.toBeInTheDocument();
+  });
+
+  it("offers the inherited vault key after a refused password its group's methods allowed alone", async () => {
+    const deploy: IdentityView = { ...WORK, id: "deploy", name: "Deploy" };
+    const spare: IdentityView = { ...WORK, id: "spare", name: "Spare" };
+    const tries: HostInput[] = [];
+    const made = await setup({
+      saved: { label: "edge", address: "edge.test", tags: [], settings: { user: "vinh" } },
+      wrap: (client) => ({
+        ...client,
+        // Its group gives it Deploy and lets a password alone sign in, so
+        // the try offers no key and the host refuses the password.
+        login: async () => ({
+          user: "vinh",
+          port: 22,
+          methods: ["password"],
+          identity: { id: "deploy", inherited: true, name: null, user: null, locked: false },
+        }),
+        test: async (host) => {
+          tries.push(host);
+          throw new SessionCommandError({
+            code: "auth_failed",
+            message: "Permission denied (password)",
+          });
+        },
+      }),
+    });
+    const [host] = savedHosts(made);
+    if (!host) throw new Error("no host");
+    await open(made, { host, identities: [deploy, spare] });
+    await connectButton().click();
+    await expect.element(page.getByText("Authentication failed")).toBeVisible();
+    await expect.element(button("Spare")).toBeVisible();
+    // Choosing it fills the form; connecting again offers its key, never offered before.
+    await button("Deploy").click();
+    await connectButton().click();
+    await expect.poll(() => tries.length).toBe(2);
+    expect(tries[1]?.settings).toMatchObject({ identity: "deploy" });
+    expect(tries[1]?.settings?.methods).toContain("publicKey");
   });
 
   it("sends the connect timeout Advanced sets with the try", async () => {
