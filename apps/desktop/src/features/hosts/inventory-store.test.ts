@@ -65,6 +65,7 @@ function view(scannedMs: number, names: string[] = []): SessionInventoryView {
       name,
       attached: 0,
       windows: [],
+      placement: { kind: "unassigned", reason: "Window 0 has no working directory" },
     })),
     skipped: 0,
     unassigned: null,
