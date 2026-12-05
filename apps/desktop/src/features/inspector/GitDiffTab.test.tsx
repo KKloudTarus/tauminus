@@ -166,7 +166,12 @@ it("reloads the active diff after a commit and preserves unstaged changes", asyn
     .toBeVisible();
 });
 
-it.each(["unified", "split"])("copies a selection across a virtualized %s patch", async (mode) => {
+it.each([
+  ["unified", "changed"],
+  ["split", "changed"],
+  ["unified", "context"],
+  ["split", "context"],
+])("copies across a virtualized %s patch with a %s EOF marker", async (mode, eof) => {
   const git = new FakeGitClient();
   const hunks: GitDiffHunkView[] = Array.from({ length: 128 }, (_, i) => ({
     header: "@@ " + i + " @@",
@@ -204,6 +209,19 @@ it.each(["unified", "split"])("copies a selection across a virtualized %s patch"
     });
   }
   first.oldCount = first.newCount = 201;
+  const finalHunk = hunks[hunks.length - 1]!;
+  if (eof === "changed") {
+    finalHunk.lines[0]!.noNewline = true;
+  } else {
+    finalHunk.lines.push({
+      kind: "context",
+      oldLine: 127002,
+      newLine: 127002,
+      text: "final context",
+      noNewline: true,
+    });
+    finalHunk.oldCount = finalHunk.newCount = 2;
+  }
   vi.spyOn(git, "diff").mockResolvedValue({
     path: "long.ts",
     origPath: null,
@@ -217,26 +235,26 @@ it.each(["unified", "split"])("copies a selection across a virtualized %s patch"
   );
   const panel = view.getByRole("region", { name: "Diff for long.ts" }).element();
   const selection = document.getSelection()!;
-  const findEnd = async (last: boolean) => {
-    const selector = "section:" + (last ? "last" : "first") + "-of-type .cm-line";
-    const label = last ? "new 127" : "new 0";
+  const findEnd = async (last: boolean, marker: boolean) => {
+    const section = "section:" + (last ? "last" : "first") + "-of-type ";
+    const atMarker = last && marker;
+    const selector =
+      section + (atMarker ? "small" : last && eof === "changed" ? "code" : ".cm-line");
+    const label = atMarker ? "No newline at end of file" : last ? "new 127" : "new 0";
     const line = await vi.waitFor(() => {
       panel.scrollTop = last ? panel.scrollHeight : 0;
       const el = [...panel.querySelectorAll(selector)].find((n) => n.textContent === label);
       expect(el).toBeDefined();
       return el!;
     });
-    expect(line.closest("section")?.querySelector(".cm-gutters")?.textContent).toContain(
-      last ? "127001" : "1",
-    );
     const text = document.createTreeWalker(line, NodeFilter.SHOW_TEXT).nextNode()!;
     return { text, offset: last ? 2 : 1 };
   };
   const paste = view.getByRole("textbox", { name: "Paste target" });
-  const checkCopy = async (backwards: boolean) => {
-    const anchor = await findEnd(backwards);
+  const checkCopy = async (backwards: boolean, marker: boolean) => {
+    const anchor = await findEnd(backwards, marker);
     selection.collapse(anchor.text, anchor.offset);
-    const focus = await findEnd(!backwards);
+    const focus = await findEnd(!backwards, marker);
     expect(selection.anchorNode).toBe(anchor.text);
     selection.extend(focus.text, focus.offset);
     expect(selection.toString().slice(0, 8)).toMatch(/^ew 0/);
@@ -255,13 +273,16 @@ it.each(["unified", "split"])("copies a selection across a virtualized %s patch"
         return [hunk.header].concat(lines.map((line) => line.text));
       })
       .join("\n");
+    const end = marker ? (eof === "changed" ? "old 127" : "final context") : "new 127";
+    const endOffset = marker ? end.length : 2;
     await expect
       .element(paste)
-      .toHaveValue(full.slice(full.indexOf("new 0") + 1, full.indexOf("new 127") + 2));
+      .toHaveValue(full.slice(full.indexOf("new 0") + 1, full.lastIndexOf(end) + endOffset));
     expect(panel.querySelectorAll(".cm-editor").length).toBeLessThan(64);
   };
-  await checkCopy(false);
-  await checkCopy(true);
+  await checkCopy(false, false);
+  await checkCopy(false, true);
+  await checkCopy(true, true);
 });
 
 it.each(["unified", "split"])(

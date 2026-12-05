@@ -109,6 +109,20 @@ export async function mountDiff(
         column: lines[lines.length - 1]!.length,
       };
     }
+    const note = element.closest("small");
+    if (note) {
+      // A marker beside an exact Git record belongs to that side. The shared
+      // marker below a merge view follows the final context line of the hunk.
+      const adjacent = note.previousElementSibling?.matches(".diff-record")
+        ? note.previousElementSibling.querySelector("code")
+        : null;
+      const rows = records(hunk);
+      const row = adjacent
+        ? Array.from(body.querySelectorAll("code")).indexOf(adjacent)
+        : rows.length - 1;
+      const source = rows[row];
+      return source && { hunk, row, column: source.text.length };
+    }
     const code = element.closest("code");
     const deleted = element.closest<HTMLElement>(".cm-deletedChunk > .cm-deletedLine");
     const editor = EditorView.findFromDOM(element);
