@@ -40,6 +40,10 @@ impl AgentRuntime for FakeRuntime {
             Ok(crate::ports::AgentStarted {
                 key: key_on(&start.host, n),
                 agent: agent.unwrap_or_else(|| token(n)),
+                // As the real runtime: Claude Code's new conversation gets an id.
+                conversation: (start.cli == AgentCli::ClaudeCode && start.resume.is_none()).then(
+                    || AgentRef::parse(&format!("00000000-0000-4000-8000-{n:012x}")).unwrap(),
+                ),
                 pane: Some(PaneId(u32::from(n) * 10)),
             })
         })
@@ -568,27 +572,56 @@ async fn resume_starts_the_conversation_in_a_new_session_and_keeps_the_old_recor
     let world = world();
     let web = host("web");
     world.agents.set_tracking(&web, HOOKS);
+    // The runtime gave the new Claude Code conversation its id at the start,
+    // so the record can name it: no evidence is needed first.
     let old = world.agents.start(request(&web)).await.unwrap();
-    assert!(matches!(
-        world.agents.resume(&old).await,
-        Err(AgentError::NoConversation)
-    ));
-    let conversation = AgentRef::parse("c0ffee").unwrap();
-    world
-        .agents
-        .set_conversation(&old, conversation.clone())
-        .unwrap();
+    let conversation = AgentRef::parse("00000000-0000-4000-8000-000000000001").unwrap();
+    assert_eq!(
+        row(&world.agents, &old).conversation,
+        Some(conversation.clone())
+    );
 
     let new = world.agents.resume(&old).await.unwrap();
 
+    // A resume is another session with its own key and row, and the first
+    // row stays as it was, with its conversation.
     assert_ne!(new, old);
     assert_eq!(world.agents.rows().len(), 2);
+    assert_eq!(
+        row(&world.agents, &old).conversation,
+        Some(conversation.clone())
+    );
     let starts = world.runtime.starts.lock().unwrap().clone();
     assert_eq!(starts[1].resume, Some(conversation.clone()));
     assert_eq!(starts[1].folder.as_deref(), Some("/srv/web"));
     let row = row(&world.agents, &new);
     assert_eq!(row.conversation, Some(conversation));
     assert_eq!(row.project, Some(project()));
+}
+
+#[tokio::test]
+async fn an_agent_whose_reference_is_not_known_at_launch_cannot_resume_until_one_is_stored() {
+    let world = world();
+    let web = host("web");
+    // Codex gives no id at launch: the record has none, and a resume says so.
+    let mut codex = request(&web);
+    codex.cli = AgentCli::Codex;
+    let old = world.agents.start(codex).await.unwrap();
+    assert_eq!(row(&world.agents, &old).conversation, None);
+    assert!(matches!(
+        world.agents.resume(&old).await,
+        Err(AgentError::NoConversation)
+    ));
+    assert_eq!(world.agents.rows().len(), 1);
+    assert_eq!(world.runtime.starts.lock().unwrap().len(), 1);
+    // A reference that evidence stores later makes it resumable.
+    let conversation = AgentRef::parse("c0ffee").unwrap();
+    world
+        .agents
+        .set_conversation(&old, conversation.clone())
+        .unwrap();
+    let new = world.agents.resume(&old).await.unwrap();
+    assert_eq!(row(&world.agents, &new).conversation, Some(conversation));
 }
 
 #[tokio::test]
@@ -678,6 +711,7 @@ impl AgentRuntime for FakeRuntimeAnswer {
             Ok(crate::ports::AgentStarted {
                 key,
                 agent: token(n),
+                conversation: None,
                 pane: None,
             })
         })

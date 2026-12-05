@@ -475,10 +475,18 @@ mod runtime {
         // each session its own.
         let starts = tmux.starts.lock().unwrap();
         assert_eq!(starts.len(), 3);
+        // The real UUID the launch chose is the row's conversation.
         assert_eq!(
-            starts[0].1.argv,
-            ["/usr/bin/claude", "--permission-mode", "default"]
+            starts[0].1.argv[..4],
+            [
+                "/usr/bin/claude",
+                "--permission-mode",
+                "default",
+                "--session-id"
+            ]
         );
+        assert_eq!(starts[0].1.argv.len(), 5);
+        assert_ne!(starts[0].1.argv[4], starts[1].1.argv[4]);
         assert_ne!(starts[0].1.session, starts[1].1.session);
         assert_ne!(starts[0].1.agent, starts[1].1.agent);
         assert_eq!(starts[0].1.folder.as_deref(), Some("/srv/web"));
@@ -622,6 +630,59 @@ mod runtime {
         );
         let request = crate::runtime_sessions::attach_request(&state.sessions, other, None, size);
         assert!(!request.agent);
+    }
+
+    /// A resume through the commands: the Claude Code record has its
+    /// conversation from the start, the resume launches the CLI's resume
+    /// words with that exact id, and the first row stays as it was.
+    #[test]
+    fn a_started_claude_code_agent_can_be_resumed_and_its_record_is_retained() {
+        let (app, _scratch, tmux, events) = app("agent-resume");
+        let first = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let conversation = {
+            let starts = tmux.starts.lock().unwrap();
+            let argv = &starts[0].1.argv;
+            let at = argv.iter().position(|w| w == "--session-id").unwrap();
+            argv[at + 1].clone()
+        };
+        assert!(tauminus_agents::is_conversation_uuid(&conversation));
+
+        let second = call(&app, "agent_resume", json!({ "key": first })).unwrap();
+        assert_ne!(second, first);
+        {
+            let starts = tmux.starts.lock().unwrap();
+            let argv = &starts[1].1.argv;
+            assert_eq!(argv[argv.len() - 2..], ["--resume", conversation.as_str()]);
+            assert!(!argv.iter().any(|w| w == "--session-id"));
+        }
+
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        let rows = seen[0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "the first row is retained, not replaced");
+        for key in [&first, &second] {
+            let row = rows.iter().find(|row| &row["key"] == key).unwrap();
+            assert_eq!(row["conversation"], conversation);
+            assert_eq!(row["cli"], "claude-code");
+        }
+    }
+
+    /// Codex gives no reference at launch, and nothing verified captures one,
+    /// so its resume is refused with a reason and starts nothing.
+    #[test]
+    fn a_codex_agent_has_no_reference_to_resume_and_says_so() {
+        let (app, _scratch, tmux, _events) = app("agent-resume-codex");
+        let codex = call(&app, "agent_start", start_request("codex", "web-app")).unwrap();
+        let error = call(&app, "agent_resume", json!({ "key": codex })).unwrap_err();
+        assert_eq!(error["code"], "not_allowed");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("no conversation"),
+            "{error}"
+        );
+        assert_eq!(tmux.starts.lock().unwrap().len(), 1);
     }
 
     #[test]

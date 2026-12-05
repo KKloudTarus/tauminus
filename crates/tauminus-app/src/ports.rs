@@ -2522,6 +2522,11 @@ pub struct AgentStarted {
     /// The launch's key, as `TAUMINUS_AGENT`: the journal names the launch
     /// by it.
     pub agent: tauminus_domain::agent_launch::LaunchToken,
+    /// The agent's conversation reference, when the launch gave the
+    /// conversation an id of its own (Claude Code, `--session-id`): what a
+    /// resume names. `None` for an agent whose reference cannot be known at
+    /// launch.
+    pub conversation: Option<tauminus_domain::AgentRef>,
     /// The pane the agent runs in, `None` when the host could not say. A
     /// cancel goes to this pane and no other: the session's active pane may
     /// be another window's.

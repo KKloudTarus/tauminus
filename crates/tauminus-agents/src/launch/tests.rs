@@ -25,6 +25,7 @@ fn request(cli: AgentCli, args: &[&str]) -> LaunchRequest {
         hook: None,
         family: OsFamily::Posix,
         executable: None,
+        conversation: None,
     }
 }
 
@@ -513,4 +514,59 @@ async fn a_launch_not_found_checks_that_agent_once_and_plans_again_with_what_it_
         Recheck::NotChecked
     );
     assert!(inventory.refreshes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_claude_code_launch_names_its_conversation_with_a_validated_uuid_only() {
+    let id = "4f2c1a90-7b3e-4d6a-9c10-2e8b5d7f3a61";
+    let mut launch = request(AgentCli::ClaudeCode, &["--model", "x"]);
+    launch.conversation = Some(id.to_owned());
+    let plan = plan("/usr/bin/claude", &launch).unwrap();
+    // After the approval flags and before the user's words.
+    assert_eq!(
+        plan.argv,
+        [
+            "/usr/bin/claude",
+            "--permission-mode",
+            "default",
+            "--session-id",
+            id,
+            "--model",
+            "x"
+        ]
+    );
+    // Anything that is not a lower-case hex UUID is refused, whole.
+    for bad in [
+        "",
+        "abc",
+        "4F2C1A90-7B3E-4D6A-9C10-2E8B5D7F3A61",
+        "4f2c1a90-7b3e-4d6a-9c10-2e8b5d7f3a6",
+        "4f2c1a90-7b3e-4d6a-9c10-2e8b5d7f3a611",
+        "4f2c1a907b3e4d6a9c102e8b5d7f3a61----",
+        "--dangerously-skip-permissions-aaaaaaaaaaaaaa",
+        "4f2c1a90-7b3e-4d6a-9c10-2e8b5d7f3a6g",
+    ] {
+        launch.conversation = Some(bad.to_owned());
+        assert_eq!(
+            plan_of(&launch),
+            Err(LaunchError::BadConversation),
+            "{bad:?}"
+        );
+    }
+    // No other agent takes an id at launch.
+    for cli in [AgentCli::Codex, AgentCli::GeminiCli, AgentCli::OpenCode] {
+        let mut other = request(cli, &[]);
+        other.conversation = Some(id.to_owned());
+        assert_eq!(plan_of(&other), Err(LaunchError::BadConversation), "{cli}");
+    }
+    // The user cannot pass the flag: it would undo the launch's own.
+    let user = request(AgentCli::ClaudeCode, &["--session-id", id]);
+    assert!(matches!(
+        plan_of(&user),
+        Err(LaunchError::Reserved { flag, .. }) if flag == "--session-id"
+    ));
+}
+
+fn plan_of(request: &LaunchRequest) -> Result<(), LaunchError> {
+    plan("/usr/bin/agent", request).map(drop)
 }

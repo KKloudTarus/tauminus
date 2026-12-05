@@ -207,13 +207,22 @@ async fn a_start_passes_the_plan_as_words_and_answers_with_the_key_the_host_gave
         panic!("one start expected, got {starts:?}");
     };
     assert_eq!(host, &web());
+    // The third random draw is the conversation's UUID, with the version and
+    // variant bits of a version 4 UUID set on it.
+    let conversation = "03030303-0303-4303-8303-030303030303";
     let mut planned = vec![
         "/home/dev/.local/bin/claude",
         "--permission-mode",
         "default",
+        "--session-id",
+        conversation,
     ];
     planned.extend(args);
     assert_eq!(sent.argv, planned);
+    assert_eq!(
+        started.conversation.as_ref().map(AgentRef::as_str),
+        Some(conversation)
+    );
     assert_eq!(sent.folder.as_deref(), Some("/srv/web"));
     // The tokens are the ones the launch carries, and the name is a label
     // made from the session's.
@@ -360,17 +369,21 @@ async fn without_random_numbers_or_with_a_repeated_one_nothing_starts() {
 #[tokio::test]
 async fn a_resume_names_the_conversation_for_the_agents_that_take_one() {
     let world = world();
-    let id = AgentRef::parse("abc-123").unwrap();
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let id = AgentRef::parse(uuid).unwrap();
     for (cli, words) in [
-        (AgentCli::ClaudeCode, ["--resume", "abc-123"]),
-        (AgentCli::Codex, ["resume", "abc-123"]),
+        (AgentCli::ClaudeCode, ["--resume", uuid]),
+        (AgentCli::Codex, ["resume", uuid]),
     ] {
         let mut request = start(cli, &[]);
         request.resume = Some(id.clone());
-        world.runtime.start(&request).await.unwrap();
+        let started = world.runtime.start(&request).await.unwrap();
         let starts = world.tmux.starts.lock().unwrap();
         let argv = &starts.last().unwrap().1.argv;
         assert_eq!(&argv[argv.len() - 2..], words, "{cli}");
+        // A resume gives the conversation no new id, and names the old one.
+        assert!(!argv.iter().any(|word| word == "--session-id"), "{cli}");
+        assert_eq!(started.conversation, Some(id.clone()), "{cli}");
     }
     let before = world.tmux.starts.lock().unwrap().len();
     // An agent with no resume starts nothing: a new conversation is not a
@@ -381,14 +394,77 @@ async fn a_resume_names_the_conversation_for_the_agents_that_take_one() {
         world.runtime.start(&request).await,
         Err(AgentRuntimeError::Unavailable(_))
     ));
-    // An id that reads as a flag is refused.
-    let mut request = start(AgentCli::ClaudeCode, &[]);
-    request.resume = Some(AgentRef::parse("--dangerously-skip-permissions").unwrap());
-    assert!(matches!(
-        world.runtime.start(&request).await,
-        Err(AgentRuntimeError::Failed(_))
-    ));
+    // An id that reads as a flag, or that is not a UUID for the agent that
+    // resumes by UUID, never reaches the command line.
+    for bad in [
+        "--dangerously-skip-permissions",
+        "abc-123",
+        "11111111-1111-4111-8111-11111111111",
+        "11111111-1111-4111-8111-1111111111111",
+        "11111111-1111-4111-8111-11111111111G",
+        "11111111-1111-4111-8111-11111111111A",
+        "11111111-1111-4111-8111-111111111111; rm -rf /",
+        "$(touch x)",
+    ] {
+        let mut request = start(AgentCli::ClaudeCode, &[]);
+        request.resume = Some(AgentRef::parse(bad).unwrap());
+        assert!(
+            matches!(
+                world.runtime.start(&request).await,
+                Err(AgentRuntimeError::Failed(_))
+            ),
+            "{bad}"
+        );
+    }
     assert_eq!(world.tmux.starts.lock().unwrap().len(), before);
+}
+
+/// Claude Code's new conversation gets a UUID the launch chose; the others
+/// give none, since nothing verified says what theirs will be.
+#[tokio::test]
+async fn only_a_new_claude_code_conversation_gets_an_id_at_launch() {
+    let world = world();
+    for cli in [AgentCli::Codex, AgentCli::OpenCode] {
+        let started = world.runtime.start(&start(cli, &[])).await.unwrap();
+        assert_eq!(started.conversation, None, "{cli}");
+        let starts = world.tmux.starts.lock().unwrap();
+        assert!(
+            !starts
+                .last()
+                .unwrap()
+                .1
+                .argv
+                .iter()
+                .any(|w| w == "--session-id")
+        );
+    }
+    let first = world
+        .runtime
+        .start(&start(AgentCli::ClaudeCode, &[]))
+        .await
+        .unwrap();
+    let second = world
+        .runtime
+        .start(&start(AgentCli::ClaudeCode, &[]))
+        .await
+        .unwrap();
+    let (first, second) = (first.conversation.unwrap(), second.conversation.unwrap());
+    assert_ne!(first, second);
+    for id in [first, second] {
+        assert!(is_conversation_uuid(id.as_str()));
+        // Version 4, variant 1.
+        assert_eq!(&id.as_str()[14..15], "4");
+        assert!(matches!(&id.as_str()[19..20], "8" | "9" | "a" | "b"));
+    }
+    // A user argument cannot set the id: the launch's own would be undone.
+    let error = world
+        .runtime
+        .start(&start(AgentCli::ClaudeCode, &["--session-id", "x"]))
+        .await;
+    assert!(
+        matches!(error, Err(AgentRuntimeError::Failed(_))),
+        "{error:?}"
+    );
 }
 
 fn key() -> SessionKey {

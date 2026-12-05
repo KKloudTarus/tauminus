@@ -17,7 +17,9 @@ pub mod screen;
 pub mod tap;
 
 pub use capability::{Capabilities, Support, capabilities, matrix};
-pub use launch::{HookCommand, LaunchError, LaunchPlan, LaunchRequest, Launcher, Recheck};
+pub use launch::{
+    HookCommand, LaunchError, LaunchPlan, LaunchRequest, Launcher, Recheck, is_conversation_uuid,
+};
 pub use rules::{RuleBook, RuleSet, RuleSetError};
 pub use runtime::TmuxAgentRuntime;
 pub use screen::{Screen, Tail};

@@ -32,6 +32,7 @@
 //! One start is one inventory read, one planning pass in O(n) over the
 //! arguments and one create on the host. A cancel is one probe and one send.
 
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tauminus_app::ports::{
@@ -41,7 +42,7 @@ use tauminus_app::ports::{
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::{AgentRef, HostRef, OsFamily, PaneId, SessionKey, SessionName};
 
-use crate::launch::{LaunchError, LaunchRequest, Launcher};
+use crate::launch::{LaunchError, LaunchRequest, Launcher, is_conversation_uuid};
 
 /// 16 random bytes, or `None` when the system has none.
 type Entropy = Arc<dyn Fn() -> Option<[u8; 16]> + Send + Sync>;
@@ -96,7 +97,11 @@ struct Attempt {
     key: AttemptKey,
     agent: LaunchToken,
     session: LaunchToken,
+    conversation: Option<AgentRef>,
 }
+
+/// What an error that leaves a session in doubt carries for the retry.
+type Tokens = (LaunchToken, LaunchToken, Option<AgentRef>);
 
 impl std::fmt::Debug for TmuxAgentRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -151,6 +156,7 @@ impl TmuxAgentRuntime {
                 Ok(Some(AgentStarted {
                     key: created.key,
                     agent: attempt.agent,
+                    conversation: attempt.conversation,
                     pane: created.pane,
                 }))
             }
@@ -166,6 +172,31 @@ impl TmuxAgentRuntime {
                     .into(),
             )),
         }
+    }
+
+    /// A version 4 UUID from 16 random bytes: what Claude Code takes as a
+    /// conversation id.
+    fn new_conversation(&self) -> Result<AgentRef, AgentRuntimeError> {
+        let mut bytes = (self.entropy)()
+            .ok_or_else(|| AgentRuntimeError::Failed("no source of random numbers".into()))?;
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let mut hex = String::with_capacity(32);
+        for byte in bytes {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        let id = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        );
+        AgentRef::parse(&id)
+            .ok()
+            .filter(|id| is_conversation_uuid(id.as_str()))
+            .ok_or_else(|| AgentRuntimeError::Failed("the conversation id is malformed".into()))
     }
 
     fn token(&self) -> Result<LaunchToken, AgentRuntimeError> {
@@ -185,11 +216,13 @@ impl TmuxAgentRuntime {
             ));
         }
         let result = self.start_fresh(start).await;
-        if let Err((AgentRuntimeError::MayExist(_), Some((agent, session)))) = &result {
+        if let Err((AgentRuntimeError::MayExist(_), Some((agent, session, conversation)))) = &result
+        {
             self.pending().push(Attempt {
                 key,
                 agent: agent.clone(),
                 session: session.clone(),
+                conversation: conversation.clone(),
             });
         }
         result.map_err(|(error, _)| error)
@@ -200,7 +233,7 @@ impl TmuxAgentRuntime {
     async fn start_fresh(
         &self,
         start: &AgentStart,
-    ) -> Result<AgentStarted, (AgentRuntimeError, Option<(LaunchToken, LaunchToken)>)> {
+    ) -> Result<AgentStarted, (AgentRuntimeError, Option<Tokens>)> {
         let agent = self.token().map_err(|e| (e, None))?;
         let session = self.token().map_err(|e| (e, None))?;
         if agent == session {
@@ -211,6 +244,14 @@ impl TmuxAgentRuntime {
         }
         let mut args = resume_words(start.cli, start.resume.as_ref()).map_err(|e| (e, None))?;
         args.extend(start.args.iter().cloned());
+        // A new Claude Code conversation gets an id the launch chooses, so the
+        // record can name it for a resume. No other agent takes one, and a
+        // resume names the conversation it continues.
+        let conversation = if start.cli == AgentCli::ClaudeCode && start.resume.is_none() {
+            Some(self.new_conversation().map_err(|e| (e, None))?)
+        } else {
+            None
+        };
         let request = LaunchRequest {
             cli: start.cli,
             args,
@@ -222,6 +263,7 @@ impl TmuxAgentRuntime {
             // tmux runs on POSIX hosts only.
             family: OsFamily::Posix,
             executable: start.executable.clone(),
+            conversation: conversation.as_ref().map(|id| id.as_str().to_owned()),
         };
         let plan = self
             .launcher
@@ -257,7 +299,7 @@ impl TmuxAgentRuntime {
             .await
             .map_err(|error| {
                 let tokens = matches!(error, AgentRuntimeError::MayExist(_))
-                    .then(|| (agent.clone(), session.clone()));
+                    .then(|| (agent.clone(), session.clone(), conversation.clone()));
                 (error, tokens)
             })?;
         if created.key.host != start.host {
@@ -269,6 +311,7 @@ impl TmuxAgentRuntime {
         Ok(AgentStarted {
             key: created.key,
             agent,
+            conversation: conversation.or_else(|| start.resume.clone()),
             pane: created.pane,
         })
     }
@@ -320,6 +363,10 @@ fn resume_words(
         ));
     }
     match cli {
+        // Claude Code's ids are UUIDs: anything else is not one of its own.
+        AgentCli::ClaudeCode if !is_conversation_uuid(id) => Err(AgentRuntimeError::Failed(
+            "the conversation id is not a UUID, which Claude Code resumes by".into(),
+        )),
         AgentCli::ClaudeCode => Ok(vec!["--resume".to_owned(), id.to_owned()]),
         AgentCli::Codex => Ok(vec!["resume".to_owned(), id.to_owned()]),
         AgentCli::OpenCode | AgentCli::GeminiCli | AgentCli::Custom => Err(

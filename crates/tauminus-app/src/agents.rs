@@ -314,7 +314,7 @@ impl AgentSessions {
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
-                conversation: None,
+                conversation: started.conversation,
             },
         )
         .await
@@ -375,7 +375,7 @@ impl AgentSessions {
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
-                conversation: start.resume,
+                conversation: started.conversation.or(start.resume),
             },
         )
         .await

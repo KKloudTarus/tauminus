@@ -1694,6 +1694,7 @@ impl crate::ports::AgentRuntime for Sessions {
                 agent: tauminus_domain::agent_launch::LaunchToken::from_bytes(
                     [u8::try_from(n).unwrap(); 16],
                 ),
+                conversation: None,
                 pane: None,
             })
         })
