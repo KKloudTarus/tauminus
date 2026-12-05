@@ -360,6 +360,39 @@ impl HostExec for PreflightLease {
     }
 }
 
+impl crate::inventory::HerdrSource for PreflightLease {
+    /// The socket snapshot of the login's default Herdr core, on the lease's
+    /// own connection: it never logs in and never starts a core.
+    fn read(&self) -> BoxFuture<'_, Result<HerdrScan, ExecError>> {
+        Box::pin(async move {
+            let HostRef::Saved(id) = &self.host else {
+                return Err(ExecError::Unreachable(
+                    "Herdr is read on saved hosts only".into(),
+                ));
+            };
+            if self.family == OsFamily::Windows || !self.connection.is_open() {
+                return Err(ExecError::Unreachable(
+                    "preflight lease is unavailable".into(),
+                ));
+            }
+            let read = async {
+                let (sftp, env) = snapshot_env(&self.channels, &self.connection).await?;
+                herdr_scan::scan_herdr(
+                    id,
+                    &self.connection,
+                    &self.channels.opens,
+                    sftp.as_ref(),
+                    &env,
+                )
+                .await
+            };
+            tokio::time::timeout(PROBE_TIMEOUT, read)
+                .await
+                .unwrap_or(Err(ExecError::TimedOut))
+        })
+    }
+}
+
 impl PreflightLease {
     fn bound(&self) -> SshBoundExec {
         SshBoundExec {
@@ -554,39 +587,7 @@ impl SshHosts {
     ) -> Result<(HerdrScan, Option<JournalCursor>), ExecError> {
         let read = async {
             let channels = self.exec_channels(host, connection);
-            let sftp = open_sftp(&channels.opens, OpenClass::Regular, connection)
-                .await
-                .map_err(ExecError::Unreachable)?;
-            let home = sftp
-                .canonicalize(".")
-                .await
-                .map_err(|e| ExecError::Unreachable(e.to_string()))?;
-            if family_of_login_dir(&home) == OsFamily::Windows {
-                return Err(ExecError::Spawn(
-                    "Herdr and journal snapshots are unavailable on Windows hosts".into(),
-                ));
-            }
-            let request = ExecRequest::new(vec![
-                "sh".into(),
-                "-c".into(),
-                r#"printf '%s\000' "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"; id -ru"#.into(),
-            ]).limited(16_400, PROBE_TIMEOUT);
-            let output = run_exec_command(
-                &channels,
-                OpenClass::Regular,
-                connection,
-                &remote_command(&request)?,
-                &request,
-                None,
-                None,
-            )
-            .await?;
-            if output.code != Some(0) || output.truncated {
-                return Err(ExecError::Spawn(
-                    "Could not determine the saved host's state paths".into(),
-                ));
-            }
-            let env = SnapshotEnv::parse(&output.stdout)?;
+            let (sftp, env) = snapshot_env(&channels, connection).await?;
             let herdr =
                 herdr_scan::scan_herdr(host, connection, &channels.opens, sftp.as_ref(), &env)
                     .await
@@ -1181,6 +1182,47 @@ where
     rx.await
         .map_err(|_| OpenFailure::Failed("the open ended without an answer".to_owned()))?
         .map_err(OpenFailure::Failed)
+}
+
+/// An SFTP session on `connection` and the state paths of its login, which
+/// the Herdr and journal reads look under. Refused on a Windows login.
+async fn snapshot_env(
+    channels: &ExecChannels,
+    connection: &Arc<dyn SshConnection>,
+) -> Result<(Arc<dyn SftpPort>, SnapshotEnv), ExecError> {
+    let sftp = open_sftp(&channels.opens, OpenClass::Regular, connection)
+        .await
+        .map_err(ExecError::Unreachable)?;
+    let home = sftp
+        .canonicalize(".")
+        .await
+        .map_err(|e| ExecError::Unreachable(e.to_string()))?;
+    if family_of_login_dir(&home) == OsFamily::Windows {
+        return Err(ExecError::Spawn(
+            "Herdr and journal snapshots are unavailable on Windows hosts".into(),
+        ));
+    }
+    let request = ExecRequest::new(vec![
+        "sh".into(),
+        "-c".into(),
+        r#"printf '%s\000' "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"; id -ru"#.into(),
+    ]).limited(16_400, PROBE_TIMEOUT);
+    let output = run_exec_command(
+        channels,
+        OpenClass::Regular,
+        connection,
+        &remote_command(&request)?,
+        &request,
+        None,
+        None,
+    )
+    .await?;
+    if output.code != Some(0) || output.truncated {
+        return Err(ExecError::Spawn(
+            "Could not determine the saved host's state paths".into(),
+        ));
+    }
+    Ok((sftp, SnapshotEnv::parse(&output.stdout)?))
 }
 
 async fn open_sftp(
@@ -2074,8 +2116,13 @@ pub(crate) fn remote_command(request: &ExecRequest) -> Result<String, ExecError>
         .git_snapshot
         .as_ref()
         .is_some_and(|policy| policy.blob_comparison.is_some());
+    let untracked = request
+        .git_snapshot
+        .as_ref()
+        .is_some_and(|policy| policy.untracked_comparison);
     for name in &request.env_remove {
-        if (scrub_git_config && name == "GIT_CONFIG*")
+        if (untracked && matches!(name.as_str(), "GIT_INDEX_FILE" | "GIT_OBJECT_DIRECTORY"))
+            || (scrub_git_config && name == "GIT_CONFIG*")
             || ((request.git_index_transaction.is_some() || comparison) && name == "GIT_INDEX_FILE")
         {
             continue;
@@ -2084,7 +2131,9 @@ pub(crate) fn remote_command(request: &ExecRequest) -> Result<String, ExecError>
         words.push(name.trim_end_matches('*').to_owned());
     }
     for (name, value) in &request.env {
-        if !comparison || name != "GIT_INDEX_FILE" {
+        if !(comparison && name == "GIT_INDEX_FILE"
+            || untracked && matches!(name.as_str(), "GIT_INDEX_FILE" | "GIT_OBJECT_DIRECTORY"))
+        {
             words.push(format!("{name}={value}"));
         }
     }
@@ -2470,7 +2519,7 @@ fn append_remote_snapshot(
         r#"for name in packed-refs shallow info/exclude; do snapshot_file "$cdpath/$name" "$sc/$name"; done; "#,
         r#"for name in gitdir MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD REBASE_HEAD BISECT_LOG; do snapshot_file "$gd/$name" "$sg/$name"; done; "#,
     ));
-    if policy.blob_comparison.is_none() {
+    if policy.blob_comparison.is_none() && !policy.untracked_comparison {
         script.push_str(concat!(
             r#"snapshot_file "$gd/index" "$sg/index"; "#,
             r#"for entry in "$gd"/sharedindex.*; do snapshot_file "$entry" "$sg/${entry##*/}"; done; "#,
@@ -2495,26 +2544,58 @@ fn append_remote_snapshot(
         script,
         r#"index=0; for word do if test "$index" = "{replacement_index}"; then word=$sg; fi; {replacements}shift; set -- "$@" "$word"; index=$((index + 1)); done; "#
     );
+    if policy.untracked_comparison {
+        append_untracked_comparison(script, request, env_count)?;
+    }
     if let Some(command) = comparison {
-        let prefix = env_count + command;
-        let _ = write!(
-            script,
-            concat!(
-                r#"export GIT_INDEX_FILE="$sn/cmp-idx"; "#,
-                r#"seed_index() {{ n={prefix}; for arg do if test "$n" = 0; then break; fi; "#,
-                r#"shift; set -- "$@" "$arg"; n=$((n - 1)); done; shift "$(($# - {prefix}))"; "#,
-                r#"printf '%s\000' "$record" | "$@" update-index -z --index-info >/dev/null; }}; "#,
-                r#"seed_index "$@" || exit 125; "#,
-                r#"p=$operand; parent=${{p%/*}}; test -n "$parent" || parent=/; "#,
-                r#"while test ! -e "$parent" && ! test -L "$parent"; do parent=${{parent%/*}}; test -n "$parent" || parent=/; done; "#,
-                r#"(cd -P -- "$parent" && test "$(pwd -P)" = "$parent") && "#,
-                r#"{{ {{ {absent}; }} || {{ test -f "$p" && ! test -L "$p"; }}; }} || scope_changed; "#,
-            ),
-            prefix = prefix,
-            absent = REMOTE_PATH_ABSENT,
-        );
+        append_blob_comparison(script, env_count, command);
     }
     Ok(())
+}
+
+fn append_untracked_comparison(
+    script: &mut String,
+    request: &ExecRequest,
+    env_count: usize,
+) -> Result<(), ExecError> {
+    use std::fmt::Write as _;
+    let (command, separator) =
+        crate::ports::GitReadSnapshot::untracked_setup(&request.argv).ok_or_else(pin_changed)?;
+    let prefix = env_count + command;
+    let operands = env_count + separator + 1;
+    let _ = write!(
+        script,
+        concat!(
+            r#"export GIT_INDEX_FILE="$sn/count-index" GIT_OBJECT_DIRECTORY="$sn/count-objects"; "#,
+            r#"mkdir -p "$GIT_OBJECT_DIRECTORY/info" && printf '%s\n' '../common/objects' >"$GIT_OBJECT_DIRECTORY/info/alternates" || exit 125; "#,
+            r#"seed_untracked() {{ i=0; for arg do shift; if test "$i" -lt {prefix} || test "$i" -ge {operands}; then set -- "$@" "$arg"; fi; "#,
+            r#"i=$((i+1)); if test "$i" = {prefix}; then set -- "$@" add -N -f --; fi; done; "$@" 3<&-; }}; seed_untracked "$@" || exit 125; "#
+        ),
+        prefix = prefix,
+        operands = operands
+    );
+    Ok(())
+}
+
+fn append_blob_comparison(script: &mut String, env_count: usize, command: usize) {
+    use std::fmt::Write as _;
+    let prefix = env_count + command;
+    let _ = write!(
+        script,
+        concat!(
+            r#"export GIT_INDEX_FILE="$sn/cmp-idx"; "#,
+            r#"seed_index() {{ n={prefix}; for arg do if test "$n" = 0; then break; fi; "#,
+            r#"shift; set -- "$@" "$arg"; n=$((n - 1)); done; shift "$(($# - {prefix}))"; "#,
+            r#"printf '%s\000' "$record" | "$@" update-index -z --index-info >/dev/null; }}; "#,
+            r#"seed_index "$@" || exit 125; "#,
+            r#"p=$operand; parent=${{p%/*}}; test -n "$parent" || parent=/; "#,
+            r#"while test ! -e "$parent" && ! test -L "$parent"; do parent=${{parent%/*}}; test -n "$parent" || parent=/; done; "#,
+            r#"(cd -P -- "$parent" && test "$(pwd -P)" = "$parent") && "#,
+            r#"{{ {{ {absent}; }} || {{ test -f "$p" && ! test -L "$p"; }}; }} || scope_changed; "#,
+        ),
+        prefix = prefix,
+        absent = REMOTE_PATH_ABSENT,
+    );
 }
 
 fn append_git_file_copy(script: &mut String) {
