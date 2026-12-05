@@ -110,6 +110,9 @@ const pageWaiters: (() => void)[] = [];
 let loseCreateReply = false;
 /** The next detach request is sent, and its end never arrives. */
 let loseDetach = false;
+/** Detach ends are held, as tmux's `%exit` that comes late, until released. */
+let holdingEnds = false;
+const heldEnds: (() => void)[] = [];
 /** The next create's first pane fails to attach, after its reply came. */
 let failFirstPaneAttach = false;
 
@@ -190,6 +193,8 @@ export const fakeRuntimeControls = {
     checkFailure = null;
     loseCreateReply = false;
     loseDetach = false;
+    holdingEnds = false;
+    heldEnds.length = 0;
     failFirstPaneAttach = false;
     holdingPages = false;
     pageWaiters.length = 0;
@@ -369,6 +374,14 @@ export const fakeRuntimeControls = {
   loseNextCreateReply() {
     loseCreateReply = true;
   },
+  /** The end of a detached client arrives late: held until `releaseEnds`. */
+  holdEnds(hold: boolean) {
+    holdingEnds = hold;
+  },
+  /** The held ends of detached clients arrive now. */
+  releaseEnds() {
+    for (const end of heldEnds.splice(0)) end();
+  },
   /** The next Detach is sent, then the link drops: its end never arrives. */
   loseNextDetach() {
     loseDetach = true;
@@ -402,7 +415,9 @@ function release(client: Client, key: string) {
  * does: its key is free at once, and the end is announced later.
  */
 function announceEnd(client: Client, event: TopologyView) {
-  setTimeout(() => client.topology?.(event), EXIT_DELAY_MS);
+  const end = () => setTimeout(() => client.topology?.(event), EXIT_DELAY_MS);
+  if (holdingEnds && event.kind === "ended" && event.reason === "detached") heldEnds.push(end);
+  else end();
 }
 
 /**

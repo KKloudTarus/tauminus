@@ -2087,3 +2087,31 @@ describe("a window another client split, in a tab with no window bar", () => {
     expect(notice()).toBeNull();
   });
 });
+
+describe("the end of the control client that opened the full tmux view", () => {
+  it("arriving after the PTY attached leaves the working terminal alone", async () => {
+    const { app, control } = await attachedWith(8);
+    // The old client's end is held: tmux's `%exit` comes late.
+    fakeRuntimeControls.holdEnds(true);
+    fakeRuntimeControls.splitWindow(control, 0, 77);
+    await waitFor(() => expect(fullView()).not.toBeNull());
+    fullView()!.click();
+    // The wait for the end runs out, and the session attaches by the PTY.
+    await waitFor(() => expect(app.runtimeTabs.focused()).toEqual({ kind: "pty" }), {
+      timeout: 8000,
+    });
+    const terminal = () => app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    await waitFor(() => expect(terminal().getStatus().kind).toBe("running"));
+    const before = attaches().length;
+    // The old end arrives now: it is not the record's client any more.
+    fakeRuntimeControls.releaseEnds();
+    await waitFor(() =>
+      expect(app.runtimeTabs.staleEvents.some((e) => e.startsWith("ended"))).toBe(true),
+    );
+    await settle();
+    expect(attaches()).toHaveLength(before);
+    expect(app.runtimeTabs.focused()).toEqual({ kind: "pty" });
+    expect(terminal().getStatus().kind).toBe("running");
+    fakeRuntimeControls.holdEnds(false);
+  });
+});

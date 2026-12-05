@@ -89,7 +89,7 @@ interface Record {
   /** The window another client split, until the person acts on it or it closes. */
   split?: number | undefined;
   /** What waits for the control client to end: the full tmux view attaches after it. */
-  endWaiters?: (() => void)[];
+  endWaiters?: (() => void)[] | undefined;
   /** The pane that is attaching the key again after its link returned. */
   reattaching?: PaneId | undefined;
   /**
@@ -354,6 +354,10 @@ export class RuntimeTabs {
     if (record.detached === true) this.onKeptChange?.();
     record.detached = false;
     record.path = info.path;
+    // The client the record had is no longer its own: what it says later (its
+    // end, a round trip after it was detached) is ignored, whatever the path
+    // that replaced it.
+    if (info.path !== "control") record.control = undefined;
     if (info.path === "control") {
       record.control = info.control;
       record.windows = info.windows.slice(0, MAX_WINDOWS).map(cleaned);
@@ -640,15 +644,24 @@ export class RuntimeTabs {
       [record.primary, ...record.shown.values()].find((p) => this.#host.workspace.terminal(p));
     if (!record || pane === undefined || record.control === undefined) return false;
     record.split = undefined;
+    let wake: (() => void) | undefined;
     const ended = new Promise<void>((resolve) => {
+      wake = resolve;
       (record.endWaiters ??= []).push(resolve);
     });
     const done = this.detach(pane);
     if (!done) return false;
     await done;
     // The client's end is announced a round trip later; a host that never
-    // answers does not hold the person back for more than a moment.
-    await Promise.race([ended, new Promise<void>((resolve) => setTimeout(resolve, 3000))]);
+    // answers does not hold the person back for more than a moment, and the
+    // wait stops when the end comes.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, 3000);
+    });
+    await Promise.race([ended, late]);
+    clearTimeout(timer);
+    record.endWaiters = record.endWaiters?.filter((w) => w !== wake);
     this.attachAgain(pane);
     return true;
   }
