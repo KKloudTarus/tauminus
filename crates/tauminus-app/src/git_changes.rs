@@ -2108,19 +2108,18 @@ impl<'a> GitHost<'a> {
         message: &str,
         normalize: bool,
     ) -> Result<Option<String>, GitError> {
+        let version = self.runner.commit_release().await?;
         let unavailable =
             || GitError::Unavailable("Git commit comment policy could not be read".into());
+        let has_comment_string = version >= (2, 45, 0);
+        let keys = if has_comment_string {
+            r"^(core\.commentchar|core\.commentstring)$"
+        } else {
+            r"^core\.commentchar$"
+        };
         let policy = self
             .runner
-            .read_policy(
-                &[
-                    "config",
-                    "--null",
-                    "--get-regexp",
-                    r"^(core\.commentchar|core\.commentstring)$",
-                ],
-                SMALL_OUTPUT,
-            )
+            .read_policy(&["config", "--null", "--get-regexp", keys], SMALL_OUTPUT)
             .await
             .map_err(|_| unavailable())?;
         if policy.truncated || !policy.stderr.is_empty() {
@@ -2136,19 +2135,35 @@ impl<'a> GitHost<'a> {
         else {
             return Err(unavailable());
         };
-        // Git treats both names as aliases and reads config in precedence order.
-        let last = entries
-            .rsplit(|&byte| byte == 0)
-            .next()
-            .ok_or_else(unavailable)?;
-        let mut entry = last.splitn(2, |&byte| byte == b'\n');
-        let key = entry.next().ok_or_else(unavailable)?;
-        let setting = entry.next().ok_or_else(unavailable)?;
-        if !matches!(key, b"core.commentchar" | b"core.commentstring") {
-            return Err(unavailable());
+        // Git reads the aliases in config order. Git 2.51 still uses the last
+        // literal prefix to locate trailing comments when auto is enabled.
+        let mut auto = false;
+        let mut prefix = &b"#"[..];
+        for entry in entries.split(|&byte| byte == 0) {
+            let mut entry = entry.splitn(2, |&byte| byte == b'\n');
+            let key = entry.next().ok_or_else(unavailable)?;
+            let setting = entry.next().ok_or_else(unavailable)?;
+            if key != b"core.commentchar" && !(has_comment_string && key == b"core.commentstring") {
+                return Err(unavailable());
+            }
+            auto = setting.eq_ignore_ascii_case(b"auto");
+            if !auto {
+                if setting.is_empty()
+                    || (has_comment_string && setting.contains(&b'\n'))
+                    || (!has_comment_string && setting.len() != 1)
+                {
+                    return Err(unavailable());
+                }
+                prefix = setting;
+            }
         }
-        if !setting.eq_ignore_ascii_case(b"auto") {
+        if !auto {
             return Ok(None);
+        }
+        if version.0 != 2 {
+            return Err(GitError::Unavailable(
+                "Git commit comment auto-selection is unsupported on this version".into(),
+            ));
         }
         // Git runs stripspace before selecting a character except in verbatim mode.
         let normalized;
@@ -2166,9 +2181,16 @@ impl<'a> GitHost<'a> {
         } else {
             message.as_bytes()
         };
-        // Git always tests the first byte, even when a first-line scissors
-        // marker sets the cutoff to zero.
-        let candidates = &bytes[..commit_comment_cutoff(bytes).max(1).min(bytes.len())];
+        let cutoff = if version < (2, 51, 0) {
+            bytes.len()
+        } else {
+            if version >= (2, 52, 0) {
+                prefix = b"#";
+            }
+            // Git tests the first byte even when the scissors cutoff is zero.
+            commit_comment_cutoff(bytes, prefix).max(1).min(bytes.len())
+        };
+        let candidates = &bytes[..cutoff];
         let marker = b"#;@!$%^&|:"
             .iter()
             .copied()
@@ -2802,22 +2824,61 @@ fn verify_file(
     }
 }
 
-/// Git 2.56.1's `wt_status_locate_end` and `ignored_log_message_bytes` use
+fn git_release(version: &ExecOutput) -> Option<(u32, u32, u32)> {
+    if version.code != Some(0)
+        || version.truncated
+        || version.stopped_at_cap
+        || !version.stderr.is_empty()
+    {
+        return None;
+    }
+    let line = std::str::from_utf8(&version.stdout).ok()?;
+    let release = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))?
+        .strip_prefix("git version ")?;
+    let number = |part: &str| {
+        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u32>().ok()
+    };
+    let (major, rest) = release.split_once('.')?;
+    let (minor, rest) = rest.split_once('.')?;
+    let (patch, suffix) = rest.split_at(rest.bytes().take_while(u8::is_ascii_digit).count());
+    if let Some(build) = suffix.strip_prefix(".windows.") {
+        number(build)?;
+    } else if let Some(build) = suffix
+        .strip_prefix(" (Apple Git-")
+        .and_then(|build| build.strip_suffix(')'))
+    {
+        for part in build.split('.') {
+            number(part)?;
+        }
+    } else if !suffix.is_empty() {
+        return None;
+    }
+    Some((number(major)?, number(minor)?, number(patch)?))
+}
+
+/// Git's `wt_status_locate_end` and `ignored_log_message_bytes` use
 /// LF-delimited lines and treat a trailing run starting at byte zero as absent.
-fn commit_comment_cutoff(message: &[u8]) -> usize {
-    const SCISSORS: &[u8] = b"# ------------------------ >8 ------------------------\n";
+fn commit_comment_cutoff(message: &[u8], prefix: &[u8]) -> usize {
+    const SCISSORS: &[u8] = b" ------------------------ >8 ------------------------\n";
     let mut trailing = 0;
     let mut offset = 0;
     let mut old_conflicts = false;
     for line in message.split_inclusive(|&byte| byte == b'\n') {
-        if line == SCISSORS {
+        let uncommented = line.strip_prefix(prefix);
+        if uncommented == Some(SCISSORS) {
             break;
         }
-        let conflicts_header = line == b"Conflicts:\n";
-        if conflicts_header {
+        if line == b"\n" || uncommented.is_some() {
+            if trailing == 0 {
+                trailing = offset;
+            }
+        } else if line == b"Conflicts:\n" {
             old_conflicts = true;
-        }
-        if line == b"\n" || line.starts_with(b"#") || conflicts_header {
             if trailing == 0 {
                 trailing = offset;
             }
@@ -3295,6 +3356,18 @@ impl GitRunner<'_> {
 
     async fn read_policy(&self, args: &[&str], cap: usize) -> Result<ExecOutput, GitError> {
         self.read_request(self.request(args, cap, true, true)).await
+    }
+
+    async fn commit_release(&self) -> Result<(u32, u32, u32), GitError> {
+        let unavailable =
+            || GitError::Unavailable("Git version could not be verified for commit cleanup".into());
+        let output = self
+            .read(&["--version"], 256)
+            .await
+            .map_err(|_| unavailable())?;
+        git_release(&output)
+            .filter(|version| *version >= (2, 41, 0))
+            .ok_or_else(unavailable)
     }
 
     async fn excludes_file(&self) -> Result<Option<PathPin>, GitError> {

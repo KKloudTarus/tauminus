@@ -14,6 +14,7 @@ struct Script {
     resolved: watch::Sender<bool>,
     calls: Mutex<Vec<ExecRequest>>,
     replies: Mutex<VecDeque<(&'static str, Result<ExecOutput, ExecError>)>>,
+    git_version: Mutex<Result<ExecOutput, ExecError>>,
     heads: Mutex<HashMap<String, Vec<u8>>>,
     present_paths: Mutex<HashSet<String>>,
     online: AtomicBool,
@@ -28,6 +29,7 @@ impl Default for Script {
             resolved: watch::channel(false).0,
             calls: Mutex::default(),
             replies: Mutex::default(),
+            git_version: Mutex::new(Ok(ok(b"git version 2.56.1\n"))),
             heads: Mutex::default(),
             present_paths: Mutex::default(),
             online: AtomicBool::new(true),
@@ -138,6 +140,7 @@ impl BoundHostExec for ScriptedGit {
                         )
                         .as_bytes()),
                         "probe" => ok(b"true\n"),
+                        "--version" => self.0.git_version.lock().unwrap().clone()?,
                         "symbolic-ref" => ok(b"refs/heads/main\n"),
                         "publication-paths" => ok([
                             "MERGE_HEAD",
@@ -868,6 +871,137 @@ fn commit_preflight(cleaned: &[u8]) -> [(&'static str, ExecOutput); 14] {
         ("status", ok(b"On branch main\n")),
         ("rev-parse", oid(OLD_HEAD)),
     ]
+}
+
+#[tokio::test]
+async fn commit_comment_auto_uses_the_host_git_config_keys_and_scan() {
+    const DUAL: &str = "subject\n\n# note\n// note\n";
+    const TRAILING: &str = "subject\n\n# note\n";
+    const CUSTOM_SCISSORS: &str =
+        "subject\n// ------------------------ >8 ------------------------\n# note\nbody\n";
+    for (version, policy, input, marker, body) in [
+        (
+            &b"git version 2.44.4\n"[..],
+            &b"core.commentchar\nAuTo\0"[..],
+            DUAL,
+            Some("core.commentChar=;"),
+            DUAL.as_bytes(),
+        ),
+        (
+            b"git version 2.45.0\n",
+            b"core.commentchar\nauto\0core.commentstring\n//\0",
+            DUAL,
+            None,
+            &b"subject\n\n# note\n"[..],
+        ),
+        (
+            b"git version 2.50.2.windows.1\r\n",
+            b"core.commentchar\nauto\0",
+            TRAILING,
+            Some("core.commentChar=;"),
+            &b"subject\n\n# note\n"[..],
+        ),
+        (
+            b"git version 2.51.0\n",
+            b"core.commentchar\nauto\0",
+            TRAILING,
+            Some("core.commentChar=#"),
+            &b"subject\n"[..],
+        ),
+        (
+            b"git version 2.51.2\n",
+            b"core.commentstring\n//\0core.commentchar\nAuTo\0",
+            CUSTOM_SCISSORS,
+            Some("core.commentChar=#"),
+            b"subject\n// ------------------------ >8 ------------------------\nbody\n",
+        ),
+        (
+            b"git version 2.52.0 (Apple Git-155.1)\n",
+            b"core.commentstring\n//\0core.commentchar\nAuTo\0",
+            CUSTOM_SCISSORS,
+            Some("core.commentChar=;"),
+            CUSTOM_SCISSORS.as_bytes(),
+        ),
+    ] {
+        let mut replies = Vec::from(commit_preflight(body));
+        let mut cleanup = vec![("config", ok(b"strip\n")), ("config", ok(policy))];
+        if marker.is_some() {
+            cleanup.push(("stripspace", ok(input.as_bytes())));
+        }
+        replies.splice(4..4, cleanup);
+        replies.push(("update-ref", ok(b"")));
+        let (exec, git, id, scope) = setup(replies);
+        *exec.git_version.lock().unwrap() = Ok(ok(version));
+        git.commit(&id, &scope, input).await.unwrap();
+
+        let calls = exec.calls.lock().unwrap();
+        let policy = calls
+            .iter()
+            .filter_map(|request| request.argv.last())
+            .find(|argument| argument.contains("commentchar"))
+            .unwrap();
+        assert_eq!(
+            policy.contains("commentstring"),
+            version != b"git version 2.44.4\n",
+            "Git version {version:?}"
+        );
+        let strip = calls
+            .iter()
+            .find(|request| request.argv.last().unwrap() == "--strip-comments")
+            .unwrap();
+        assert_eq!(
+            strip
+                .argv
+                .iter()
+                .find(|arg| arg.starts_with("core.commentChar="))
+                .map(String::as_str),
+            marker
+        );
+        let create = calls
+            .iter()
+            .find(|request| command(request).1 == "commit-tree")
+            .unwrap();
+        assert_eq!(create.stdin.as_deref(), Some(body));
+        assert!(
+            calls
+                .iter()
+                .any(|request| command(request).1 == "update-ref")
+        );
+    }
+}
+
+#[tokio::test]
+async fn commit_refuses_an_unreadable_host_git_version_before_publishing() {
+    let mut truncated = ok(b"git version 2.44.4\n");
+    truncated.truncated = true;
+    for version in [
+        Ok(truncated),
+        Ok(ok(b"git version 2.44\n")),
+        Ok(ok(b"git version 2.44.4\nextra\n")),
+        Ok(ok(b"git version 2.44.4garbage\n")),
+        Ok(output(0, b"git version 2.44.4\n", b"warning")),
+        Ok(output(1, b"git version 2.44.4\n", b"")),
+        Err(ExecError::Unreachable("Git unavailable".into())),
+    ] {
+        let mut replies = Vec::from(commit_preflight(b"subject\n"));
+        replies.splice(
+            4..4,
+            [
+                ("config", ok(b"strip\n")),
+                ("config", ok(b"core.commentchar\nauto\0")),
+                ("stripspace", ok(b"subject\n")),
+            ],
+        );
+        replies.push(("update-ref", ok(b"")));
+        let (exec, git, id, scope) = setup(replies);
+        *exec.git_version.lock().unwrap() = version;
+        let result = git.commit(&id, &scope, "subject").await;
+        assert!(matches!(result, Err(GitError::Unavailable(reason)) if reason.contains("version")));
+        assert!(!exec.calls.lock().unwrap().iter().any(|request| matches!(
+            command(request).1,
+            "stripspace" | "hook" | "commit-tree" | "update-ref"
+        )));
+    }
 }
 
 #[tokio::test]

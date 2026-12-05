@@ -2269,11 +2269,15 @@ mod cancellation_tests {
         use tauminus_app::{GitChanges, GitError};
         use tauminus_domain::ProjectId;
 
+        let version = git_test_version(std::ffi::OsStr::new("git")).await;
         for (comment, core) in [
             ("# comment", ""),
             ("; comment", "[core]\n commentChar = \";\"\n"),
             ("// comment", "[core]\n commentString = //\n"),
         ] {
+            if version < (2, 45) && comment.starts_with("//") {
+                continue;
+            }
             let repo = GitTestRepo::new(&format!("round7-cleanup-{}", comment.as_bytes()[0])).await;
             let home = repo.0.join("test-home");
             std::fs::create_dir(&home).unwrap();
@@ -2328,6 +2332,22 @@ mod cancellation_tests {
         message: &str,
         expected: Option<&[u8]>,
     ) {
+        assert_commit_matches_git(std::ffi::OsStr::new("git"), tag, config, message, expected)
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[expect(
+        clippy::print_stdout,
+        reason = "parity verification records HEAD and %B"
+    )]
+    async fn assert_commit_matches_git(
+        program: &std::ffi::OsStr,
+        tag: &str,
+        config: &str,
+        message: &str,
+        expected: Option<&[u8]>,
+    ) {
         use tauminus_app::{GitChanges, GitError};
         use tauminus_domain::ProjectId;
 
@@ -2344,23 +2364,26 @@ mod cancellation_tests {
         std::fs::write(home.join(".gitconfig"), config).unwrap();
         let input = home.join("message");
         std::fs::write(&input, message).unwrap();
-        let native = Command::new("git")
+        let native = Command::new(program)
             .arg("-C")
             .arg(&repo.0)
             .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("xdg"))
             .args(["commit", "-q", "-F", "-"])
             .stdin(std::fs::File::open(&input).unwrap())
             .output()
             .await
             .unwrap();
-        assert_eq!(native.status.success(), expected.is_some(), "{native:?}");
+        let native_head = repo.git(&["rev-parse", "HEAD"]).await;
         assert_eq!(
-            repo.git(&["rev-parse", "HEAD"]).await != base,
-            expected.is_some()
+            native.status.success(),
+            expected.is_some(),
+            "{tag}: {native:?}"
         );
+        assert_eq!(native_head != base, expected.is_some(), "{tag}");
         let native_message = if let Some(expected) = expected {
             let stored = repo.git(&["log", "-1", "--format=%B"]).await;
-            assert_eq!(stored, expected);
+            assert_eq!(stored, expected, "{tag}");
             repo.git(&[
                 "reset",
                 "--soft",
@@ -2374,24 +2397,150 @@ mod cancellation_tests {
 
         let mut adapter = ObserveGit::new("", || {});
         adapter.home = Some(home);
+        adapter.executable = Some(program.to_owned());
         let result = GitChanges::new(Arc::new(adapter))
             .commit(&ProjectId::home(), &repo.scope(), message)
             .await;
-        assert_eq!(
-            repo.git(&["rev-parse", "HEAD"]).await != base,
-            expected.is_some(),
-            "{result:?}"
+        let actual_head = repo.git(&["rev-parse", "HEAD"]).await;
+        let actual_message = if actual_head == base {
+            None
+        } else {
+            Some(repo.git(&["log", "-1", "--format=%B"]).await)
+        };
+        let message_text = |message: Option<&[u8]>| {
+            message.map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
+        };
+        println!(
+            "{tag} base={:?} native HEAD={:?} %B={:?} status={} stdout={:?} stderr={:?}",
+            std::str::from_utf8(&base).unwrap().trim_end(),
+            std::str::from_utf8(&native_head).unwrap().trim_end(),
+            message_text(native_message.as_deref()),
+            native.status,
+            String::from_utf8_lossy(&native.stdout),
+            String::from_utf8_lossy(&native.stderr),
         );
-        if let Some(native_message) = native_message {
+        println!(
+            "{tag} Tauminus HEAD={:?} %B={:?} result={result:?}",
+            std::str::from_utf8(&actual_head).unwrap().trim_end(),
+            message_text(actual_message.as_deref()),
+        );
+        assert_eq!(actual_head != base, expected.is_some(), "{tag}: {result:?}");
+        assert_eq!(actual_message, native_message, "{tag}");
+        if native_message.is_some() {
             result.unwrap();
-            assert_eq!(
-                repo.git(&["log", "-1", "--format=%B"]).await,
-                native_message
-            );
         } else {
             assert!(
                 matches!(result, Err(GitError::Unavailable(reason)) if reason.contains("comment"))
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[expect(
+        clippy::print_stdout,
+        reason = "parity verification records the Git executable"
+    )]
+    async fn git_test_version(program: &std::ffi::OsStr) -> (u32, u32) {
+        let output = Command::new(program)
+            .arg("--version")
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = std::str::from_utf8(&output.stdout).unwrap();
+        println!("{}: {}", program.to_string_lossy(), text.trim_end());
+        let mut version = text.strip_prefix("git version ").unwrap().split('.');
+        (
+            version.next().unwrap().parse().unwrap(),
+            version.next().unwrap().parse().unwrap(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commit_comment_policy_matches_each_real_git_version() {
+        let system_git = std::ffi::OsStr::new("git");
+        let git_244 = std::env::var_os("TAUMINUS_TEST_GIT_244");
+        for (label, program) in [("system", Some(system_git)), ("git244", git_244.as_deref())] {
+            let Some(program) = program else { continue };
+            let version = git_test_version(program).await;
+            if label == "git244" {
+                assert_eq!(version, (2, 44));
+            }
+            for (case, alias, message, expected) in [
+                (
+                    "trailing-hash",
+                    "",
+                    "subject\n\n# note\n",
+                    if version < (2, 51) {
+                        &b"subject\n\n# note\n\n"[..]
+                    } else {
+                        &b"subject\n\n"[..]
+                    },
+                ),
+                (
+                    "slash-alias",
+                    " commentString = //\n",
+                    "// note\n# note\n",
+                    if version < (2, 45) {
+                        &b"// note\n# note\n\n"[..]
+                    } else {
+                        &b"# note\n\n"[..]
+                    },
+                ),
+                (
+                    "semicolon-alias",
+                    " commentString = \";\"\n",
+                    "; note\n# note\n",
+                    if version < (2, 45) {
+                        &b"; note\n# note\n\n"[..]
+                    } else {
+                        &b"# note\n\n"[..]
+                    },
+                ),
+            ] {
+                assert_commit_matches_git(
+                    program,
+                    &format!("comment-{label}-{case}"),
+                    &format!("[commit]\n cleanup = strip\n[core]\n commentChar = AuTo\n{alias}"),
+                    message,
+                    Some(expected),
+                )
+                .await;
+            }
+            let custom_scissors =
+                "subject\n// ------------------------ >8 ------------------------\n# note\nbody\n";
+            let expected = if version == (2, 51) {
+                &b"subject\n// ------------------------ >8 ------------------------\nbody\n\n"[..]
+            } else {
+                &b"subject\n// ------------------------ >8 ------------------------\n# note\nbody\n\n"[..]
+            };
+            assert_commit_matches_git(
+                program,
+                &format!("comment-{label}-custom-scissors"),
+                "[commit]\n cleanup = strip\n[core]\n commentString = //\n commentChar = auto\n",
+                custom_scissors,
+                Some(expected),
+            )
+            .await;
+            let scissors = "subject\n# ------------------------ >8 ------------------------\n# a\n; b\n@ c\n! d\n$ e\n% f\n^ g\n& h\n| i\n: j\n";
+            for mode in ["strip", "whitespace", "scissors", "verbatim", "default"] {
+                let expected = if version < (2, 51) {
+                    None
+                } else if mode == "strip" {
+                    Some("subject\n; b\n@ c\n! d\n$ e\n% f\n^ g\n& h\n| i\n: j\n\n".to_owned())
+                } else {
+                    Some(format!("{scissors}\n"))
+                };
+                assert_commit_matches_git(
+                    program,
+                    &format!("comment-{label}-{mode}-scissors"),
+                    &format!("[commit]\n cleanup = {mode}\n[core]\n commentChar = auto\n"),
+                    scissors,
+                    expected.as_deref().map(str::as_bytes),
+                )
+                .await;
+            }
         }
     }
 
@@ -2422,11 +2571,16 @@ mod cancellation_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn round8_commit_auto_comment_uses_last_alias() {
+        let version = git_test_version(std::ffi::OsStr::new("git")).await;
         assert_noninteractive_commit_matches_git(
             "round8-auto-first-alias",
             "[commit]\n cleanup = strip\n[core]\n commentChar = auto\n commentString = //\n",
             "// discarded\n# literal\n",
-            Some(b"# literal\n\n"),
+            Some(if version < (2, 45) {
+                b"// discarded\n# literal\n\n"
+            } else {
+                b"# literal\n\n"
+            }),
         )
         .await;
         assert_noninteractive_commit_matches_git(
@@ -2454,13 +2608,14 @@ mod cancellation_tests {
     #[tokio::test]
     async fn round9_commit_auto_comment_excludes_trailing_hash_block() {
         let config = "[commit]\n cleanup = strip\n[core]\n commentChar = auto\n";
+        let trailing = if git_test_version(std::ffi::OsStr::new("git")).await < (2, 51) {
+            &b"subject\n\n# trailing note\n\n"[..]
+        } else {
+            &b"subject\n\n"[..]
+        };
         for (tag, input, expected) in [
-            ("lf", "subject\n\n# trailing note\n", &b"subject\n\n"[..]),
-            (
-                "crlf",
-                "subject\r\n\r\n# trailing note\r\n",
-                &b"subject\n\n"[..],
-            ),
+            ("lf", "subject\n\n# trailing note\n", trailing),
+            ("crlf", "subject\r\n\r\n# trailing note\r\n", trailing),
             (
                 "middle",
                 "subject\n\n# middle\n\nbody\n\n# trailing\n",
@@ -2481,6 +2636,7 @@ mod cancellation_tests {
     #[tokio::test]
     async fn commit_auto_comment_matches_git_scissors_and_conflict_boundaries() {
         let config = "[commit]\n cleanup = strip\n[core]\n commentChar = auto\n";
+        let full_scan = git_test_version(std::ffi::OsStr::new("git")).await < (2, 51);
         for (tag, input, expected) in [
             (
                 "cut",
@@ -2538,8 +2694,28 @@ mod cancellation_tests {
                 "subject\r# keep\n; keep\n\n",
             ),
         ] {
-            assert_noninteractive_commit_matches_git(tag, config, input, Some(expected.as_bytes()))
-                .await;
+            let legacy = match tag {
+                "all-after-cut" => None,
+                "cut-crlf" => Some(
+                    "subject\n# ------------------------ >8 ------------------------\n; keep\n\n"
+                        .to_owned(),
+                ),
+                "cut-no-lf" => Some(format!("{input}\n\n")),
+                "cut" | "cut-first" | "legacy-tail" => Some(format!("{input}\n")),
+                _ => Some(expected.to_owned()),
+            };
+            let expected = if full_scan {
+                legacy.as_deref()
+            } else {
+                Some(expected)
+            };
+            assert_noninteractive_commit_matches_git(
+                tag,
+                config,
+                input,
+                expected.map(str::as_bytes),
+            )
+            .await;
         }
     }
 
@@ -2550,11 +2726,13 @@ mod cancellation_tests {
         let candidates = "# a\n; b\n@ c\n! d\n$ e\n% f\n^ g\n& h\n| i\n: j\n";
         let cut_line = "subject\n# ------------------------ >8 ------------------------";
         let exact = format!("{cut_line}\n{candidates}");
+        let stored = format!("{exact}\n");
+        let honors_cutoff = git_test_version(std::ffi::OsStr::new("git")).await >= (2, 51);
         assert_noninteractive_commit_matches_git(
             "verbatim-exact-cut",
             config,
             &exact,
-            Some(format!("{exact}\n").as_bytes()),
+            honors_cutoff.then_some(stored.as_bytes()),
         )
         .await;
         for (tag, ending) in [("verbatim-space-cut", " \n"), ("verbatim-crlf-cut", "\r\n")] {
@@ -2702,6 +2880,10 @@ mod cancellation_tests {
             git_status::{DiffScope, RefreshTrigger},
         };
 
+        // Git 2.46 added the migration command used to build this fixture.
+        if git_test_version(std::ffi::OsStr::new("git")).await < (2, 46) {
+            return;
+        }
         let repo = GitTestRepo::new("round6-reftable").await;
         repo.git(&["refs", "migrate", "--ref-format=reftable"])
             .await;
@@ -3685,6 +3867,7 @@ mod cancellation_tests {
         effect: Arc<std::sync::Mutex<Option<GitInterception>>>,
         wrapper: Option<(PathBuf, &'static str)>,
         home: Option<PathBuf>,
+        executable: Option<std::ffi::OsString>,
     }
 
     #[cfg(unix)]
@@ -3710,6 +3893,7 @@ mod cancellation_tests {
                 effect: Arc::new(std::sync::Mutex::new(Some(Box::pin(effect)))),
                 wrapper: None,
                 home: None,
+                executable: None,
             }
         }
     }
@@ -3738,6 +3922,7 @@ mod cancellation_tests {
                     effect: Arc::clone(&self.effect),
                     wrapper: self.wrapper.clone(),
                     home: self.home.clone(),
+                    executable: self.executable.clone(),
                 }) as Arc<dyn BoundHostExec>)
             })
         }
@@ -3780,6 +3965,11 @@ mod cancellation_tests {
                             home.join("xdg").to_str().unwrap().into(),
                         ),
                     ]);
+                }
+                if let Some(program) = &self.executable
+                    && request.argv[0] == "git"
+                {
+                    request.argv[0] = program.to_str().unwrap().to_owned();
                 }
                 let observed = request
                     .argv
