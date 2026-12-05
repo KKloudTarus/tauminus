@@ -87,6 +87,11 @@ struct Server {
     /// The user keeps dead panes (`remain-on-exit on`): a pane that ends stays,
     /// dead, in its session.
     keep_dead: bool,
+    /// The launch pane dies once this many pane lists were answered (with
+    /// `keep_dead`): a program that ends during the settle delay.
+    die_after_lists: Option<u32>,
+    /// Pane lists answered so far.
+    lists: u32,
     /// Folders that were there when the host was asked and are gone when the
     /// launch wrapper runs: it exits 97 and the session ends with its pane.
     missing_folders: Vec<String>,
@@ -118,6 +123,8 @@ impl Server {
             pane_pids: Vec::new(),
             missing_folders: Vec::new(),
             keep_dead: false,
+            die_after_lists: None,
+            lists: 0,
             hook_split: false,
         }
     }
@@ -462,7 +469,7 @@ impl Server {
             });
         self.eval_pane = by_pane.map_or(0, |(_, n)| n);
         let found = by_pane.map(|(s, _)| s).or(by_name);
-        let Some(session) = found.or_else(|| self.find(target)).cloned() else {
+        let Some(mut session) = found.or_else(|| self.find(target)).cloned() else {
             assert!(otherwise.contains("MISMATCH"), "{otherwise}");
             return Outcome::Mismatch;
         };
@@ -487,6 +494,17 @@ impl Server {
         }
         // The panes of a session: one `K %N <pid> <state> <0|1>` line each.
         if then.starts_with("list-panes -s -t ") {
+            // A program that ends while the start settles: its pane is dead
+            // from this list on, and kept.
+            self.lists += 1;
+            if self.keep_dead
+                && self.die_after_lists.is_some_and(|n| self.lists > n)
+                && let Some(made) = self.sessions.iter_mut().find(|s| s.id == session.id)
+                && made.dead.is_none()
+            {
+                made.dead = Some((made.pane_ids[0], 1));
+                session = made.clone();
+            }
             // `<0|1>`: whether the pane's tag equals the key the format
             // compares it with, then the pane's own current pid. The tag's
             // own text is never printed.
@@ -656,6 +674,8 @@ struct HostState {
     no_tmux_path: bool,
     /// The check of the program prints `T ` with no path and exits 0.
     empty_tmux_answer: bool,
+    /// The next this many reads of a session's panes answer nonsense.
+    garble_pane_lists: u32,
     /// The next `new-session` runs and its reply is lost.
     lose_create_reply: bool,
     /// The next `new-session` runs and the host answers this instead.
@@ -712,6 +732,7 @@ impl Host {
             garble_after_probe: None,
             shell_forwards: Vec::new(),
             absent_paths: Vec::new(),
+            garble_pane_lists: 0,
             lose_create_reply: false,
             no_tmux_path: false,
             empty_tmux_answer: false,
@@ -913,7 +934,12 @@ impl ControlChannel for ExecChannel {
             {
                 hook(&mut state.server);
             }
-            if let Some(garbled) = state.garble.take() {
+            let panes_read = args.first().is_some_and(|a| a == "if-shell")
+                && args.iter().any(|a| a.starts_with("list-panes -s"));
+            if panes_read && state.garble_pane_lists > 0 {
+                state.garble_pane_lists -= 1;
+                (Some(0), "nonsense\n".to_owned())
+            } else if let Some(garbled) = state.garble.take() {
                 (garbled.0, garbled.1)
             } else {
                 let answer = match state.server.run(&args) {
@@ -4422,9 +4448,10 @@ mod agent {
         assert!(matches!(wrong, Err(TmuxError::Refused(_))), "{wrong:?}");
     }
 
-    /// A start whose verification of the tag was lost leaves the pane unknown.
-    /// The tag was written, so after the reconnect a cancel finds the pane by
-    /// it, with its pid, and sends to it and to no other pane.
+    /// A start whose verification of the tag was lost goes on with the pane the
+    /// create named: its id and pid are the create's own. The tag was written,
+    /// so a cancel after the reconnect finds the pane by it, with its pid, and
+    /// sends to it and to no other pane.
     #[tokio::test]
     async fn a_pane_whose_tag_could_not_be_verified_is_found_by_the_cancel_after_a_reconnect() {
         let rig = rig(Server::new("3.4"));
@@ -4438,11 +4465,15 @@ mod agent {
             .start_agent(&start_of(&["/usr/bin/claude"]))
             .await
             .unwrap();
-        assert_eq!(*lock(&rig.pane), None, "the start could not say the pane");
         let agent_pane = LaunchPane {
             id: PaneId(rig.server().sessions[0].pane_ids[0]),
             pid: rig.server().pane_pid(rig.server().sessions[0].pane_ids[0]),
         };
+        assert_eq!(
+            *lock(&rig.pane),
+            Some(agent_pane),
+            "the reply's pane, tag unverified"
+        );
         assert_eq!(
             rig.server().sessions[0].launch_tag.as_ref().map(|t| t.0),
             Some(agent_pane.id.0),
@@ -4629,6 +4660,107 @@ mod agent {
                 "{setup}"
             );
         }
+    }
+
+    /// With `remain-on-exit`, a pane that dies during the settle delay leaves its
+    /// session in place, and a probe of the session alone would call the start
+    /// a success. The launch pane is read again after the delay: a dead one is a
+    /// launch that failed, with no row, and the retained pane and its session are
+    /// left as they are.
+    #[tokio::test]
+    async fn a_pane_that_dies_during_the_settle_delay_is_no_start_though_its_session_stays() {
+        let rig = rig(Server::new("3.4"));
+        {
+            let mut state = rig.host.state();
+            state.server.keep_dead = true;
+            // The first read finds it alive, the one after the delay dead.
+            state.server.die_after_lists = Some(1);
+        }
+        let failed = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+        let Err(TmuxError::Refused(why)) = &failed else {
+            panic!("{failed:?}");
+        };
+        assert!(
+            why.contains("exited at once") && why.contains("kept"),
+            "{why}"
+        );
+        assert_eq!(rig.server().sessions.len(), 1, "the session is the user's");
+        assert!(
+            rig.host.seen().iter().all(|s| s
+                .args()
+                .iter()
+                .all(|a| !a.contains("kill-") && !a.contains("respawn"))),
+            "nothing touched the retained pane or ended the session"
+        );
+        // The same start with a pane that lives is a start.
+        let live = self::rig(Server::new("3.4"));
+        assert!(
+            live.start_agent(&start_of(&["/usr/bin/claude"]))
+                .await
+                .is_ok()
+        );
+    }
+
+    /// The create's reply was lost and the session was found by its token. The
+    /// launch pane is read: one that is confirmed dead (kept by the user's
+    /// setting) is no live agent and no row, one that cannot be read leaves the
+    /// start in doubt, and a retry that finds the session adopts nothing for a
+    /// dead pane and stays unconfirmed for an unreadable one.
+    #[tokio::test]
+    async fn after_a_lost_reply_a_dead_launch_pane_is_not_adopted_and_an_unreadable_one_stays_in_doubt()
+     {
+        // Confirmed dead: no row, whatever the session still holds.
+        let rig = rig(Server::new("3.4"));
+        {
+            let mut state = rig.host.state();
+            state.server.keep_dead = true;
+            state.server.dying = vec!["/usr/bin/stale".to_owned()];
+            state.lose_create_reply = true;
+        }
+        let dead = rig.start_agent(&start_of(&["/usr/bin/stale"])).await;
+        assert!(
+            matches!(&dead, Err(TmuxError::Refused(why)) if why.contains("kept")),
+            "{dead:?}"
+        );
+        assert_eq!(rig.server().sessions.len(), 1);
+        // A later look for the session by its token adopts nothing.
+        let link = rig.agent_link().await;
+        let token = start_of(&["/usr/bin/stale"]).session;
+        let agent = start_of(&["/usr/bin/stale"]).agent;
+        let found = rig
+            .access
+            .find_on(&link, token.as_str(), agent.as_str())
+            .await
+            .unwrap();
+        assert!(found.is_none(), "a dead launch pane is no live agent");
+
+        // Unreadable: the start and the later look both stay in doubt.
+        let rig = self::rig(Server::new("3.4"));
+        {
+            let mut state = rig.host.state();
+            state.lose_create_reply = true;
+            state.garble_pane_lists = 1000;
+        }
+        let doubt = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+        assert!(matches!(doubt, Err(TmuxError::Unconfirmed)), "{doubt:?}");
+        let link = rig.agent_link().await;
+        let token = start_of(&["/usr/bin/claude"]).session;
+        let agent = start_of(&["/usr/bin/claude"]).agent;
+        let looked = rig
+            .access
+            .find_on(&link, token.as_str(), agent.as_str())
+            .await;
+        assert!(matches!(looked, Err(TmuxError::Unconfirmed)), "{looked:?}");
+        // The host answers again: the session is adopted with its pane, which is
+        // read from the tag.
+        rig.host.state().garble_pane_lists = 0;
+        let (_, pane) = rig
+            .access
+            .find_on(&link, token.as_str(), agent.as_str())
+            .await
+            .unwrap()
+            .expect("alive and tagged");
+        assert!(pane.is_some());
     }
 
     /// With no tmux on the host the answer is that it is not installed, and
