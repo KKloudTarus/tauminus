@@ -98,6 +98,15 @@ function fallbackTarget(): HTMLElement | null {
   return main;
 }
 
+/**
+ * Whether a closed layer left focus nowhere of its own: on the page body, or
+ * on the main landmark it falls back to when its opener is gone.
+ */
+export function focusFellBack(): boolean {
+  const active = document.activeElement;
+  return active === null || active === document.body || active.matches("main, [role='main']");
+}
+
 export interface ModalFocusOptions {
   /** Escape was pressed in the innermost layer, also when focus had fallen to the page body. */
   onEscape: () => void;

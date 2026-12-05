@@ -19,6 +19,7 @@ import {
 } from "react";
 
 import { Button, IconButton } from "@/design/Button.tsx";
+import { focusFellBack } from "@/design/focus.ts";
 import {
   Close,
   CollapseAll,
@@ -299,6 +300,13 @@ export function HostsPanel({
     if (addFromRail.current) {
       addFromRail.current = false;
       shell.addHostDone();
+      // The dialog gives focus back to what opened it: a row, or the pane the
+      // palette focused before it ran Add host. When that is gone, focus
+      // falls to the page: it goes to the pane, or the view over it, as
+      // after a Host tools dialog.
+      requestAnimationFrame(() => {
+        if (focusFellBack()) shell.focusActivePane();
+      });
     }
   };
   // A pane's session kind never changes, so the set follows the tabs. O(panes).

@@ -183,6 +183,42 @@ describe("Root", () => {
       .toHaveTextContent("Sync is not available in this window");
   });
 
+  it("gives the view over the pane the keyboard before a palette command, so Add host goes back to it", async () => {
+    const app = shell();
+    app.workspace.newTab(HOME_TERMINAL);
+    // A view over the work area, as the editor is, that takes the pane's focus.
+    const over = document.createElement("textarea");
+    over.setAttribute("aria-label", "Edit notes.txt");
+    document.body.append(over);
+    const uncover = app.coverWorkArea(() => {
+      over.focus();
+      return true;
+    });
+    try {
+      // The tree docked, as the editor's e2e has it: Add host opens over it.
+      const view = await render(
+        <div style={{ width: 900, height: 600 }}>
+          <Root shell={app} />
+        </div>,
+      );
+      await vi.waitFor(() => expect(dock()).not.toBeNull());
+      await userEvent.click(
+        view.getByRole("banner").getByRole("button", { name: "Search commands" }),
+      );
+      await view.getByRole("combobox", { name: "Search commands" }).fill("Add host");
+      await userEvent.keyboard("{Enter}");
+      const dialog = page.getByRole("dialog", { name: "Add host" });
+      await expect.element(dialog).toBeVisible();
+      await userEvent.keyboard("{Escape}");
+      await expect.element(dialog).not.toBeInTheDocument();
+      // Not the header's button that opened the palette.
+      await expect.element(page.getByRole("textbox", { name: "Edit notes.txt" })).toHaveFocus();
+    } finally {
+      uncover();
+      over.remove();
+    }
+  });
+
   it("opens the tree as a sheet over the rail of a narrow window from hosts.toggle, and saves no choice", async () => {
     const layout = fakeLayout();
     const app = shell(fakeSessions, fakeHosts(), layout);

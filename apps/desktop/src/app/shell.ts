@@ -3183,15 +3183,10 @@ export class AppShell {
     };
   };
 
-  /**
-   * The editor that `addHost` opened closed. Focus goes back to the pane, or
-   * the view over it, as after a Host tools dialog: opened from the palette,
-   * Add host has no opener to give it back to.
-   */
+  /** The editor that `addHost` opened closed. */
   addHostDone(): void {
     if (!this.#state.addingHost) return;
     this.#set({ ...this.#state, addingHost: false });
-    this.focusActivePane();
   }
 
   /**
@@ -3636,10 +3631,17 @@ export class AppShell {
 
   focusActivePane(): void {
     // Wait a frame: a split or new tab mounts its view first.
-    requestAnimationFrame(() => {
-      if (this.#cover?.()) return;
-      this.activeController()?.focus();
-    });
+    requestAnimationFrame(() => this.focusShownPane());
+  }
+
+  /**
+   * Focuses the active pane, or the view over it such as the editor, now:
+   * for a view already in the page, as the palette's before it runs a
+   * command, so a dialog that command opens has that view as its opener.
+   */
+  focusShownPane(): void {
+    if (this.#cover?.()) return;
+    this.activeController()?.focus();
   }
 
   #cover: (() => boolean) | undefined;

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
@@ -223,12 +223,8 @@ describe("AppShell sidebar", () => {
     expect(app.getState()).toMatchObject({ addingHost: true, navSheet: false });
     // The user's form is kept for when the editor closes.
     expect(app.getState().sidebar.form).toBe("rail");
-    // Closing it gives focus back to the pane, once.
-    const focus = vi.spyOn(app, "focusActivePane");
-    app.addHostDone();
     app.addHostDone();
     expect(app.getState().addingHost).toBe(false);
-    expect(focus).toHaveBeenCalledOnce();
     app.setFrameMode("narrow");
     app.addHost();
     expect(app.getState()).toMatchObject({ addingHost: true, navSheet: true });
