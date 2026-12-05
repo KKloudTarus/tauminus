@@ -47,7 +47,11 @@ function identity(id: string, publicKey: string | null = "ssh-ed25519 AAAA"): Id
 const WORK = identity("work");
 const SPARE = identity("spare");
 const YUBI = identity("yubi", "sk-ssh-ed25519@openssh.com AAAA");
-const PASSWORD_ONLY = identity("pw", null);
+const PASSWORD_ONLY: IdentityView = {
+  ...identity("pw", null),
+  name: "Ops password",
+  hasPassword: true,
+};
 const VAULT = [WORK, SPARE, YUBI, PASSWORD_ONLY];
 
 function saved(settings: HostView["settings"] = {}): HostView {
@@ -439,7 +443,7 @@ describe("Add host authentication", () => {
   it("sends the agent or a password with no identity, and keeps no password", () => {
     const agent = toInput({ ...filled(VAULT), auth: "agent" }).settings;
     expect(agent).toMatchObject({ methods: ["agent"], identity: null, identityFiles: null });
-    const password = toInput({ ...filled(VAULT), auth: "password" }).settings;
+    const password = toInput(withAuth(filled(VAULT), "password", VAULT)).settings;
     expect(password).toMatchObject({
       methods: ["password", "keyboardInteractive"],
       identity: null,
@@ -447,12 +451,40 @@ describe("Add host authentication", () => {
     expect(JSON.stringify(password)).not.toMatch(/secret/i);
   });
 
+  it("keeps a vault identity's password through Password, and reads it back from the host", () => {
+    // Its password alone signs in: choosing it makes the method Password.
+    const form = withIdentity(filled(VAULT), PASSWORD_ONLY);
+    expect(form).toMatchObject({ auth: "password", identity: "pw" });
+    const settings = toInput(form, undefined, VAULT).settings;
+    expect(settings).toMatchObject({
+      identity: "pw",
+      identityFiles: null,
+      identitiesOnly: null,
+      methods: ["password", "keyboardInteractive"],
+    });
+    // Saved so, the host opens with Password and the identity again.
+    expect(formFrom(saved(settings), VAULT)).toMatchObject({ auth: "password", identity: "pw" });
+    // Switching to Password keeps an identity that holds one, and drops a key.
+    expect(withAuth(form, "password", VAULT).identity).toBe("pw");
+    expect(withAuth(filled(VAULT), "password", VAULT).identity).toBe("");
+    // Its user, when it names one, fills the form as a key's does.
+    const ops = { ...PASSWORD_ONLY, user: "ops" };
+    expect(withIdentityUser(withIdentity({ ...filled(), user: "" }, ops), [ops]).user).toBe("ops");
+  });
+
   it("offers every other vault key after a refused one, and the tried one never", () => {
     const others = (form: HostForm) =>
-      otherIdentities(triedIdentity(toInput(form, undefined, VAULT)), VAULT).map((i) => i.id);
+      otherIdentities(triedIdentity(toInput(form, undefined, VAULT), undefined, VAULT), VAULT).map(
+        (i) => i.id,
+      );
     const tried = filled(VAULT);
-    expect(others(tried)).toEqual(["spare", "yubi"]);
-    expect(others({ ...tried, auth: "agent" })).toEqual(["work", "spare", "yubi"]);
+    // A password-only identity is offered too: its password may get in.
+    expect(others(tried)).toEqual(["spare", "yubi", "pw"]);
+    expect(others({ ...tried, auth: "agent" })).toEqual(["work", "spare", "yubi", "pw"]);
+    // A refused password of its own is not offered again.
+    expect(others(withIdentity(tried, PASSWORD_ONLY))).toEqual(["work", "spare", "yubi"]);
+    // Asked when connecting, no identity was offered.
+    expect(others(withAuth(tried, "password", VAULT))).toEqual(["work", "spare", "yubi", "pw"]);
   });
 
   it("never offers again the inherited vault key a saved host was refused with", () => {
@@ -461,15 +493,15 @@ describe("Add host authentication", () => {
     const host = saved({ user: "vinh" });
     const form = formFrom(host, vault);
     const login = inherits("deploy");
-    const tried = triedIdentity(toInput(form, host, vault), login);
+    const tried = triedIdentity(toInput(form, host, vault), login, vault);
     expect(tried).toBe("deploy");
     expect(otherIdentities(tried, vault).map((i) => i.id)).toEqual(["spare"]);
     // The host's own identity is the one tried, inherited or not.
     const own = saved({ user: "vinh", identity: "spare" });
-    expect(triedIdentity(toInput(formFrom(own, vault), own, vault), login)).toBe("spare");
+    expect(triedIdentity(toInput(formFrom(own, vault), own, vault), login, vault)).toBe("spare");
     // With a password alone no key was offered, so the inherited one stays.
-    const password = toInput({ ...form, auth: "password" }, host, vault);
-    expect(triedIdentity(password, login)).toBeUndefined();
+    const password = toInput(withAuth(form, "password", vault), host, vault);
+    expect(triedIdentity(password, login, vault)).toBeUndefined();
   });
 
   it("offers the inherited vault key when the methods the host inherits offered no key", () => {
@@ -480,15 +512,18 @@ describe("Add host authentication", () => {
     // The draft leaves its methods to its group, which lets a password alone sign in.
     expect(draft.settings?.methods ?? undefined).toBeUndefined();
     const password = { ...inherits("deploy"), methods: ["password" as const] };
-    const tried = triedIdentity(draft, password);
+    const tried = triedIdentity(draft, password, vault);
     expect(tried).toBeUndefined();
     expect(otherIdentities(tried, vault).map((i) => i.id)).toEqual(["deploy", "spare"]);
     // Methods the group sets that take keys offered it, as the defaults do.
     const keys = { ...inherits("deploy"), methods: ["password" as const, "agent" as const] };
-    expect(triedIdentity(draft, keys)).toBe("deploy");
+    expect(triedIdentity(draft, keys, vault)).toBe("deploy");
     // The draft's own methods are the ones tried, whatever the group sets.
     const own = toInput({ ...formFrom(host, vault), auth: "agent" }, host, vault);
-    expect(triedIdentity(own, password)).toBe("deploy");
+    expect(triedIdentity(own, password, vault)).toBe("deploy");
+    // An inherited identity with a password was offered by a password try.
+    const ops = { ...PASSWORD_ONLY, id: "deploy", hasKey: true };
+    expect(triedIdentity(draft, password, [ops, SPARE])).toBe("deploy");
   });
 });
 

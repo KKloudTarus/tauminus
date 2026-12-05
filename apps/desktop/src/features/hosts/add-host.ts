@@ -92,8 +92,12 @@ const SECURITY_KEY = /^sk-/;
 export const isSecurityKey = (identity: IdentityView): boolean =>
   SECURITY_KEY.test(identity.publicKey ?? "");
 
-/** The identities a method can use: keys, and for FIDO2 only security keys. */
+/**
+ * The identities a method can use: keys, for FIDO2 only security keys, and
+ * for a password those that hold one (ADR 0007).
+ */
 export function identitiesFor(auth: AuthMethod, identities: readonly IdentityView[]) {
+  if (auth === "password") return identities.filter((i) => i.hasPassword);
   if (auth !== "key" && auth !== "fido2") return [];
   return identities.filter((i) => i.hasKey && isSecurityKey(i) === (auth === "fido2"));
 }
@@ -134,6 +138,11 @@ export function withAuth(
   auth: AuthMethod,
   identities: readonly IdentityView[],
 ): HostForm {
+  // A password keeps a chosen identity that holds one, else asks when connecting.
+  if (auth === "password") {
+    const keeps = identitiesFor(auth, identities).some((i) => i.id === form.identity);
+    return { ...form, auth, identity: keeps ? form.identity : "" };
+  }
   if (auth !== "key" && auth !== "fido2") return { ...form, auth };
   const usable = identitiesFor(auth, identities);
   // A key file the person typed stays; the other method's usual file does not.
@@ -158,9 +167,18 @@ export function withChoice(form: HostForm, identity: string): HostForm {
     : { ...form, identity };
 }
 
-/** Signs in with vault identity `id` next time, by the method its key needs. */
+/**
+ * Signs in with vault identity `id` next time, by the method its key needs,
+ * or by its password when it holds no key.
+ */
 export function withIdentity(form: HostForm, identity: IdentityView): HostForm {
-  return { ...form, auth: isSecurityKey(identity) ? "fido2" : "key", identity: identity.id };
+  const auth =
+    !identity.hasKey && identity.hasPassword
+      ? "password"
+      : isSecurityKey(identity)
+        ? "fido2"
+        : "key";
+  return { ...form, auth, identity: identity.id };
 }
 
 /**
@@ -171,7 +189,7 @@ export function identityUser(
   form: HostForm,
   identities: readonly IdentityView[],
 ): { name: string; user: string } | undefined {
-  if (form.auth !== "key" && form.auth !== "fido2") return undefined;
+  if (form.auth === "agent") return undefined;
   const chosen = identities.find((i) => i.id === form.identity);
   return chosen?.user ? { name: chosen.name, user: chosen.user } : undefined;
 }
@@ -608,6 +626,10 @@ export function formFrom(host: HostView, identities: readonly IdentityView[]): H
     jump: jumpText(s),
     options: optionsText(s),
   };
+  // An identity whose password alone signs in, as Add host saves one.
+  if (s.identity && s.methods?.includes("password") && !s.methods.includes("publicKey")) {
+    return { ...base, auth: "password", identity: s.identity };
+  }
   if (s.identity) return withIdentityId(base, s.identity, identities);
   if (s.identityFiles?.length) {
     const file = s.identityFiles[0] ?? "";
@@ -705,7 +727,11 @@ export function toInput(
 function authSettings(form: HostForm): SettingsSpec {
   const none = { identity: null, identityFiles: null, identitiesOnly: null };
   if (form.auth === "agent") return { ...none, methods: ["agent"] };
-  if (form.auth === "password") return { ...none, methods: ["password", "keyboardInteractive"] };
+  // A vault identity's password, or one asked when connecting.
+  if (form.auth === "password") {
+    const identity = form.identity === "" || form.identity === KEY_FILE ? null : form.identity;
+    return { ...none, identity, methods: ["password", "keyboardInteractive"] };
+  }
   // Only the chosen key: no agent key or default key file in its place.
   // A vault key needs `publicKey` to be offered at all; under
   // IdentitiesOnly with no file listed, it is the only key tried.
@@ -790,25 +816,39 @@ export function failureOf(error: unknown): Failure | undefined {
 }
 
 /**
- * The vault identity whose key a try of `draft` offered: the one the draft
- * sets, else the one it inherits as `login` read it (ADR 0007). Its key is
- * offered only when the methods the try used let a key sign in: the
- * draft's own, else those it inherits from its group or the Connections
- * settings, as `login` read them. Unread, the default methods offer keys.
+ * The vault identity whose credential a try of `draft` offered: the one the
+ * draft sets, else the one it inherits as `login` read it (ADR 0007). Its key
+ * is offered when the methods the try used let a key sign in, and its
+ * password when they let a password in: the draft's own methods, else those
+ * it inherits from its group or the Connections settings, as `login` read
+ * them. Unread, the default methods offer both. An identity the vault does
+ * not list (locked) counts as offered.
  */
-export function triedIdentity(draft: HostInput, login?: HostLoginView): string | undefined {
-  const methods = draft.settings?.methods ?? login?.methods;
-  if (methods && !methods.some((m) => m === "publicKey" || m === "agent")) return undefined;
+export function triedIdentity(
+  draft: HostInput,
+  login: HostLoginView | undefined,
+  identities: readonly IdentityView[],
+): string | undefined {
   const seen = login?.identity;
-  return draft.settings?.identity ?? (seen?.inherited ? seen.id : undefined);
+  const id = draft.settings?.identity ?? (seen?.inherited ? seen.id : undefined);
+  if (id === undefined) return undefined;
+  const methods = draft.settings?.methods ?? login?.methods;
+  const identity = identities.find((i) => i.id === id);
+  const takes = (...names: string[]) => !methods || methods.some((m) => names.includes(m));
+  const key = (identity?.hasKey ?? true) && takes("publicKey", "agent");
+  const password = (identity?.hasPassword ?? true) && takes("password", "keyboardInteractive");
+  return key || password ? id : undefined;
 }
 
-/** The vault keys to offer after a refused credential: all but the one `tried`. */
+/**
+ * The vault identities to offer after a refused credential: all but the one
+ * `tried`, with a key or a password to sign in with.
+ */
 export function otherIdentities(
   tried: string | undefined,
   identities: readonly IdentityView[],
 ): IdentityView[] {
-  return identities.filter((i) => i.hasKey && i.id !== tried);
+  return identities.filter((i) => (i.hasKey || i.hasPassword) && i.id !== tried);
 }
 
 /** Toast copy. Host names keep their exact case, so they never start a sentence. */

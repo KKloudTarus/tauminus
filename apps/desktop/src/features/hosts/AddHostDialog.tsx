@@ -674,11 +674,17 @@ function ConnectionStep({
     !usable.some((i) => i.id === form.identity)
       ? [{ value: form.identity, label: `${form.identity} (vault locked)` }]
       : []),
-    { value: KEY_FILE, label: "Key file on this computer" },
+    form.auth === "password"
+      ? { value: "", label: "None: ask when connecting" }
+      : { value: KEY_FILE, label: "Key file on this computer" },
   ];
+  const passwordOf =
+    form.auth === "password" ? usable.find((i) => i.id === form.identity) : undefined;
   // The key the refused try offered, chosen or inherited, is not offered again.
   const others =
-    failure?.kind === "auth" ? otherIdentities(triedIdentity(draft, login), identities) : [];
+    failure?.kind === "auth"
+      ? otherIdentities(triedIdentity(draft, login, identities), identities)
+      : [];
   const signs = signsAs(draft, identities, login);
   const first = keyFirst(form, draft, identities, login);
   // Read-only while a try or a save runs: what it sends is what shows.
@@ -837,7 +843,7 @@ function ConnectionStep({
               </p>
             )}
           </div>
-          {(form.auth === "key" || form.auth === "fido2") && (
+          {(form.auth === "key" || form.auth === "fido2" || form.auth === "password") && (
             <div className="tm-field min-w-0 flex-1">
               <span id={identityId} className="tm-field-label">
                 Identity
@@ -884,7 +890,9 @@ function ConnectionStep({
         )}
         {form.auth === "password" && (
           <p className="mt-2 mb-0 text-xs text-muted">
-            Asked when you connect. Tauminus keeps no password in the host.
+            {passwordOf
+              ? `${passwordOf.name}'s password, from the vault. Tauminus keeps no password in the host.`
+              : "Asked when you connect. Tauminus keeps no password in the host."}
           </p>
         )}
         {form.auth === "agent" && !shown("auth") && (

@@ -655,6 +655,61 @@ describe("Add host, Connection", () => {
     expect(tries[1]?.settings?.methods).toContain("publicKey");
   });
 
+  it("offers a vault identity's password after a refused key, and prepares that retry without connecting", async () => {
+    const ops: IdentityView = {
+      ...WORK,
+      id: "ops",
+      name: "Ops password",
+      hasKey: false,
+      publicKey: null,
+      hasPassword: true,
+    };
+    const tries: HostInput[] = [];
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        // A host that refuses both, so each try shows what is offered next.
+        test: async (host) => {
+          tries.push(host);
+          throw new SessionCommandError({
+            code: "auth_failed",
+            message: "Permission denied (publickey,password)",
+          });
+        },
+      }),
+    });
+    await open(made, { identities: [WORK, ops] });
+    await quick("vinh@edge.test");
+    // Work key is chosen first and refused.
+    await connectButton().click();
+    await expect.element(page.getByText("Authentication failed")).toBeVisible();
+    expect(tries[0]?.settings).toMatchObject({ identity: "work" });
+    await expect.element(button("Work key")).not.toBeInTheDocument();
+    // Its password may get in where the key did not, so it is offered.
+    await button("Ops password").click();
+    await expect
+      .element(page.getByRole("button", { name: "Method" }))
+      .toHaveTextContent("Password");
+    await expect
+      .element(page.getByRole("button", { name: "Identity" }))
+      .toHaveTextContent("Ops password");
+    await expect.element(page.getByText(/Ops password's password, from the vault/)).toBeVisible();
+    await expect.element(page.getByText("Authentication failed")).not.toBeInTheDocument();
+    // Nothing connects until the user does.
+    expect(tries).toHaveLength(1);
+    await connectButton().click();
+    await expect.poll(() => tries.length).toBe(2);
+    expect(tries[1]?.settings).toMatchObject({
+      identity: "ops",
+      identityFiles: null,
+      methods: ["password", "keyboardInteractive"],
+    });
+    // Refused too, its password is not offered again; the key is, as another identity.
+    await expect.element(page.getByText("Authentication failed")).toBeVisible();
+    await expect.element(button("Ops password")).not.toBeInTheDocument();
+    await expect.element(button("Work key")).toBeVisible();
+  });
+
   it("sends the connect timeout Advanced sets with the try", async () => {
     const made = await setup();
     await open(made);
