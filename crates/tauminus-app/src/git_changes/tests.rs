@@ -1095,39 +1095,76 @@ async fn round17_status_refuses_an_incomplete_tracked_path_list_with_active_filt
 }
 
 #[tokio::test]
-async fn round17_git_241_refuses_unverified_system_attributes_for_status_and_diff() {
-    for diff in [false, true] {
-        let (exec, git, id, scope) = setup([
-            ("attributes-system", output(129, b"", b"usage: git var")),
-            ("status", ok(b"")),
-            ("status", ok(b"")),
-            ("check-attr", diff_attributes("norm.txt", "unspecified")),
-            ("diff", ok(b"")),
-        ]);
-        *exec.git_version.lock().unwrap() = Ok(ok(b"git version 2.41.0\n"));
-        exec.external_attributes
-            .lock()
-            .unwrap()
-            .insert("/etc/gitattributes".into(), Ok(b"norm.txt text\n".to_vec()));
-        let result = if diff {
-            git.diff(&id, &scope, "norm.txt", DiffScope::Head)
-                .await
-                .map(|_| ())
-        } else {
-            git.status(&id, &scope, RefreshTrigger::Manual)
-                .await
-                .map(|_| ())
-        };
-        assert!(
-            matches!(result, Err(GitError::Unavailable(message)) if message.contains("verify system Git attributes"))
-        );
-        assert!(
-            exec.calls
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|call| !matches!(command(call).1, "status" | "diff"))
-        );
+async fn round17_git_241_keeps_system_attributes_enabled_for_status_and_diff() {
+    let usage = || output(129, b"", b"usage: git var");
+    for (global, system, isolate) in [
+        (None, usage(), false),
+        (Some(usage()), usage(), false),
+        (Some(usage()), ok(b"/etc/gitattributes\n"), true),
+        (None, output(1, b"", b""), true),
+    ] {
+        for diff in [false, true] {
+            let mut replies = Vec::new();
+            if let Some(global) = &global {
+                replies.push(("var", global.clone()));
+            }
+            replies.extend([("attributes-system", system.clone()), ("status", ok(b""))]);
+            if diff {
+                replies.extend([
+                    ("status", ok(b"")),
+                    ("check-attr", diff_attributes("norm.txt", "unspecified")),
+                    ("diff", ok(b"")),
+                ]);
+            }
+            let (exec, git, id, scope) = setup(replies);
+            if !isolate {
+                *exec.git_version.lock().unwrap() = Ok(ok(b"git version 2.41.0\n"));
+            }
+            exec.external_attributes.lock().unwrap().insert(
+                "/etc/gitattributes".into(),
+                Ok(b"# non-converting\n".to_vec()),
+            );
+            if diff {
+                git.diff(&id, &scope, "norm.txt", DiffScope::Head)
+                    .await
+                    .unwrap();
+            } else {
+                git.status(&id, &scope, RefreshTrigger::Manual)
+                    .await
+                    .unwrap();
+            }
+            assert!(exec.replies.lock().unwrap().is_empty());
+            for request in exec.calls.lock().unwrap().iter() {
+                let name = command(request).1;
+                if matches!(name, "status" | "diff" | "check-attr") {
+                    assert_eq!(
+                        request.env.iter().find_map(|(key, value)| {
+                            (key == "GIT_ATTR_NOSYSTEM").then_some(value.as_str())
+                        }),
+                        (isolate && name != "check-attr").then_some("1"),
+                        "{:?}",
+                        request.argv
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_system_attributes_probe_fails_closed() {
+    for system in [
+        output(129, b"/etc/gitattributes\n", b"usage: git var"),
+        ExecOutput {
+            truncated: true,
+            ..output(129, b"", b"usage: git var")
+        },
+    ] {
+        let (_, git, id, scope) = setup([("attributes-system", system)]);
+        assert!(matches!(
+            git.status(&id, &scope, RefreshTrigger::Manual).await,
+            Err(GitError::Unavailable(_))
+        ));
     }
 }
 

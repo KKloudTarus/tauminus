@@ -884,6 +884,7 @@ struct Repo {
     tracked_attributes: HashMap<Vec<u8>, Option<Arc<[u8]>>>,
     read_snapshot: Option<GitReadSnapshot>,
     external_attributes: ExternalAttributes,
+    isolate_system_attributes: bool,
     filters: Vec<String>,
     active_clean_filters: BTreeSet<String>,
     tracked_filter_names: BTreeSet<String>,
@@ -3190,6 +3191,7 @@ fn parse_discovery(family: OsFamily, out: &ExecOutput) -> Result<(Repo, [HostPat
             tracked_attributes: HashMap::new(),
             read_snapshot: None,
             external_attributes: ExternalAttributes::default(),
+            isolate_system_attributes: true,
             filters: Vec::new(),
             active_clean_filters: BTreeSet::new(),
             tracked_filter_names: BTreeSet::new(),
@@ -3780,10 +3782,15 @@ impl GitRunner<'_> {
             system.stderr.as_slice(),
         ) {
             _ if system.truncated => return Err(invalid_attributes()),
-            (Some(129), _, _) => {
-                return Err(GitError::Unavailable(
-                    "Git 2.42 or newer is required to verify system Git attributes policy".into(),
-                ));
+            (Some(129), [], _) => {
+                // Git 2.41 cannot report its compiled-in path. Let Git apply
+                // the same system rules in both comparisons and policy checks.
+                // Environment overrides are removed and read filters stay disabled.
+                self.repo
+                    .as_mut()
+                    .expect("repository discovered")
+                    .isolate_system_attributes = false;
+                None
             }
             (Some(1), [], []) => None,
             (Some(0), _, []) => {
@@ -4177,7 +4184,12 @@ impl GitRunner<'_> {
                 ("GIT_ALLOW_PROTOCOL".into(), String::new()),
             ]);
         }
-        if isolate_attributes {
+        if isolate_attributes
+            && self
+                .repo
+                .as_ref()
+                .is_none_or(|repo| repo.isolate_system_attributes)
+        {
             env.push(("GIT_ATTR_NOSYSTEM".into(), "1".into()));
         }
         env

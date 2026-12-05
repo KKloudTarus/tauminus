@@ -3432,13 +3432,48 @@ mod cancellation_tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn round17_git_241_refuses_unverified_system_attributes_for_status_and_diff() {
+    fn git_241_wrapper(home: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
+
+        let wrapper = home.join("git");
+        std::fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+case "$*" in
+    *" var GIT_ATTR_SYSTEM"|*" var GIT_CONFIG_GLOBAL")
+        printf 'usage: git var (-l | <variable>)\n' >&2
+        exit 129 ;;
+    *" --version")
+        printf 'git version 2.41.0\n'
+        exit 0 ;;
+esac
+if test "$GIT_ATTR_NOSYSTEM" != 1 && test -f "$HOME/system-gitattributes"; then
+    export GIT_ATTR_SYSTEM="$HOME/system-gitattributes"
+    # Git var reports the path but Git does not use it as an override.
+    # The fixture has no user attributes, so use their slot for system rules.
+    for arg do
+        shift
+        case "$arg" in
+            core.attributesFile=*) arg="core.attributesFile=$GIT_ATTR_SYSTEM" ;;
+        esac
+        set -- "$@" "$arg"
+    done
+fi
+exec git "$@"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        wrapper
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round17_git_241_supports_git_changes_with_system_attributes() {
         use tauminus_app::GitError;
         use tauminus_domain::{
             ProjectId,
-            git_status::{DiffScope, RefreshTrigger},
+            git_status::{DiffContent, DiffScope, DiffStats, GitFileState, RefreshTrigger},
         };
 
         let repo = GitTestRepo::new("r17-git241").await;
@@ -3446,33 +3481,14 @@ mod cancellation_tests {
         let home = &root.join(".git/home");
         std::fs::create_dir(home).unwrap();
         repo.git(&["config", "core.autocrlf", "false"]).await;
-        std::fs::write(root.join("norm.txt"), b"before\r\n").unwrap();
-        repo.git(&["add", "norm.txt"]).await;
+        let norm = root.join("norm.txt");
+        std::fs::write(&norm, b"before\r\n").unwrap();
+        std::fs::write(root.join("clean.txt"), b"lowercase\n").unwrap();
+        repo.git(&["add", "norm.txt", "clean.txt"]).await;
         repo.git(&["commit", "-qm", "base"]).await;
-        std::fs::write(home.join("system-gitattributes"), "norm.txt text\n").unwrap();
+        std::fs::write(&norm, b"after\r\n").unwrap();
 
-        let wrapper = home.join("git");
-        let restore_path = "";
-        std::fs::write(
-            &wrapper,
-            format!(
-                "#!/bin/sh\n{restore_path}{}",
-                r#"
-    case "$*" in
-        *" var GIT_ATTR_SYSTEM")
-            test -s "$HOME/system-gitattributes" || exit 98
-            printf 'usage: git var (-l | <variable>)\n' >&2
-            exit 129 ;;
-        *" --version")
-            printf 'git version 2.41.0\n'
-            exit 0 ;;
-    esac
-    exec git "$@"
-    "#
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let wrapper = git_241_wrapper(home);
 
         let mut adapter = ObserveGit::new("", || {});
         adapter.home = Some(home.clone());
@@ -3480,16 +3496,83 @@ mod cancellation_tests {
         let git = tauminus_app::GitChanges::new(Arc::new(adapter));
         let scope = &repo.scope();
         let id = ProjectId::home();
-        let status = git.status(&id, scope, RefreshTrigger::Manual).await;
+        let paths = ["norm.txt".into()];
+        let status = git
+            .status(&id, scope, RefreshTrigger::Manual)
+            .await
+            .unwrap();
+        assert!(status.status.entries.iter().any(|entry| {
+            entry.path == "norm.txt" && !entry.staged && entry.state == GitFileState::Modified
+        }));
+        let diff = git
+            .diff(&id, scope, "norm.txt", DiffScope::Head)
+            .await
+            .unwrap();
         assert!(
-            matches!(status, Err(GitError::Unavailable(ref message)) if message.contains("verify system Git attributes")),
-            "{status:?}"
-        );
-        let diff = git.diff(&id, scope, "norm.txt", DiffScope::Head).await;
-        assert!(
-            matches!(diff, Err(GitError::Unavailable(ref message)) if message.contains("verify system Git attributes")),
+            matches!(diff.content, DiffContent::Patch { .. }),
             "{diff:?}"
         );
+
+        git.stage(&id, scope, &paths).await.unwrap();
+        assert_eq!(repo.git(&["show", ":norm.txt"]).await, b"after\r\n");
+        git.unstage(&id, scope, &paths).await.unwrap();
+        assert_eq!(repo.git(&["show", ":norm.txt"]).await, b"before\r\n");
+        git.stage(&id, scope, &paths).await.unwrap();
+        let commit = git.commit(&id, scope, "ordinary change").await.unwrap();
+        assert_eq!(commit.summary, "ordinary change");
+        assert_eq!(repo.git(&["show", "HEAD:norm.txt"]).await, b"after\r\n");
+
+        // Changing only the system policy makes the existing CRLF blob differ.
+        let attributes = home.join("system-gitattributes");
+        std::fs::write(&attributes, "norm.txt text\n").unwrap();
+        std::fs::File::open(&norm)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let status = git
+            .status(&id, scope, RefreshTrigger::Manual)
+            .await
+            .unwrap();
+        assert!(status.status.entries.iter().any(|entry| {
+            entry.path == "norm.txt" && !entry.staged && entry.state == GitFileState::Modified
+        }));
+        for comparison in [DiffScope::Head, DiffScope::Unstaged] {
+            let diff = git.diff(&id, scope, "norm.txt", comparison).await.unwrap();
+            assert!(
+                matches!(
+                    diff.content,
+                    DiffContent::Patch {
+                        stats: DiffStats {
+                            additions: 1,
+                            deletions: 1,
+                            binary: false,
+                        },
+                        ..
+                    }
+                ),
+                "{comparison:?}: {diff:?}"
+            );
+        }
+
+        std::fs::write(&attributes, "clean.txt filter=normalize\n").unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[filter \"normalize\"]\n clean = touch helper-ran && tr '[:lower:]' '[:upper:]'\n",
+        )
+        .unwrap();
+        let status = git.status(&id, scope, RefreshTrigger::Manual).await;
+        assert!(
+            matches!(status, Err(GitError::Unavailable(ref message)) if message.contains("clean filters")),
+            "{status:?}"
+        );
+        for comparison in [DiffScope::Head, DiffScope::Unstaged] {
+            let diff = git.diff(&id, scope, "clean.txt", comparison).await;
+            assert!(
+                matches!(diff, Err(GitError::Unavailable(ref message)) if message.contains("clean filters")),
+                "{comparison:?}: {diff:?}"
+            );
+        }
+        assert!(!root.join("helper-ran").exists());
     }
 
     #[cfg(unix)]
