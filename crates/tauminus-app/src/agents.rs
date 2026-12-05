@@ -698,7 +698,7 @@ impl AgentSessions {
         // a second attach of the same session could open as many as it liked.
         // Its own end then reaches `stream_ended`, which ignores a stream
         // that is not the current one.
-        if let Some(before) = before {
+        if let Some(before) = before.filter(|&before| before != id) {
             let _ = self.sessions.close(before);
         }
         Ok(())

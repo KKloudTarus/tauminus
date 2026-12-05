@@ -1224,6 +1224,23 @@ mod streams {
         }
     }
 
+    /// Attaching the stream the record already shows closes nothing.
+    #[tokio::test]
+    async fn attaching_the_stream_the_row_already_shows_does_not_close_it() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let (session, _sink) = attach_through(&world, &key, &screens, Quiet);
+        let slot = world.agents.reserve(&key).unwrap();
+        world
+            .agents
+            .stream_started(slot, session, &StreamHandle::default(), &screens, size())
+            .unwrap();
+        assert!(world.sessions.meta(session).is_ok());
+        assert_eq!(row(&world.agents, &key).attached, Some(session));
+    }
+
     #[tokio::test]
     async fn the_cap_holds_for_streams_started_through_the_lifecycle() {
         let world = world();
