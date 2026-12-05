@@ -450,24 +450,23 @@ export const commands = {
 	cloudPreview: (ask: CloudAsk) => typedError<CloudPreview, CommandError>(__TAURI_INVOKE("cloud_preview", { ask })),
 	/**  Imports the listing preview `token` showed. */
 	cloudImport: (token: number) => typedError<CloudResult, CommandError>(__TAURI_INVOKE("cloud_import", { token })),
+	/**  Returns the running application's version string. */
+	updateVersion: () => __TAURI_INVOKE<string>("update_version"),
 	/**
-	 *  Asks the release for a newer version. `None` when this one is the
-	 *  newest.
+	 *  Asks the release for a newer version. `update` is `None` when this one is
+	 *  the newest; `current` is always the running app's version.
 	 */
-	updateCheck: () => typedError<{
-	version: string,
-	current: string,
-	date: string | null,
-	notes: string,
-} | null, CommandError>(__TAURI_INVOKE("update_check")),
+	updateCheck: () => typedError<UpdateCheckView, CommandError>(__TAURI_INVOKE("update_check")),
 	/**
-	 *  Downloads the update last found, checks its signature, and installs it
-	 *  without restarting. Call [`update_restart`] once the user confirms.
+	 *  Downloads the update last found, verifies its signature, and prepares it
+	 *  for restart without restarting the app. Call [`update_restart`] once the
+	 *  user confirms the restart impact list.
 	 */
 	updateInstall: (onProgress: Channel<number>) => typedError<null, CommandError>(__TAURI_INVOKE("update_install", { onProgress })),
 	/**
-	 *  Restarts the app into the update installed by [`update_install`].
-	 *  Refuses to restart when no update is waiting in Ready to restart.
+	 *  Restarts the app into the update prepared by [`update_install`].
+	 *  On Windows, launches the staged verified installer here rather than during
+	 *  download. Refuses to restart when no update is waiting in Ready to restart.
 	 */
 	updateRestart: () => typedError<null, CommandError>(__TAURI_INVOKE("update_restart")),
 	/**  Connects to a saved host, with its settings and its groups' applied. */
@@ -2823,6 +2822,15 @@ export type UnavailableReasonSpec =
 "connectionNotSaved" | 
 /**  The pane cannot be opened again, or its saved form did not read. */
 "notRestorable";
+
+/**
+ *  Answer to `update_check`: always carries the running app's version, plus the
+ *  newer release when one is available.
+ */
+export type UpdateCheckView = {
+	current: string,
+	update: UpdateView | null,
+};
 
 /**  A newer version, as the user sees it. */
 export type UpdateView = {

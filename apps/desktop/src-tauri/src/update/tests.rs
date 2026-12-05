@@ -39,6 +39,7 @@ fn webview_capability_holds_no_updater_plugin_permission() {
             "webview capability must not grant plugin updater permission: {name}"
         );
     }
+    assert!(perms.iter().any(|p| p == "allow-update-version"));
     assert!(perms.iter().any(|p| p == "allow-update-check"));
     assert!(perms.iter().any(|p| p == "allow-update-install"));
     assert!(perms.iter().any(|p| p == "allow-update-restart"));
@@ -52,7 +53,9 @@ fn webview_capability_holds_no_updater_plugin_permission() {
 mod signed {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::time::Instant;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
     use tauri::Manager;
@@ -60,8 +63,8 @@ mod signed {
     use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
 
     use super::super::{
-        CommandError, ErrorCode, Updates, WATCH, download, update_check, update_install,
-        update_restart,
+        CommandError, ErrorCode, ReadyUpdate, Updates, WATCH, download, install_with_options,
+        update_check, update_install, update_restart, update_version,
     };
 
     /// A bundle and its signatures, made with the test key in
@@ -158,7 +161,10 @@ mod signed {
         let found = update_check::<MockRuntime>(app.handle().clone(), app.state())
             .await
             .unwrap();
-        assert_eq!(found.map(|view| view.version).as_deref(), Some("99.0.0"));
+        assert_eq!(
+            found.update.map(|view| view.version).as_deref(),
+            Some("99.0.0")
+        );
         let update = app
             .state::<Updates>()
             .0
@@ -224,6 +230,7 @@ mod signed {
         let app = mock_builder().build(context).unwrap();
         app.manage(Updates::default());
         let err = update_restart::<MockRuntime>(app.handle().clone(), app.state())
+            .await
             .expect_err("must refuse to restart when no update is installed");
         assert_eq!(err.code, ErrorCode::NotFound);
     }
@@ -253,7 +260,7 @@ mod signed {
         let found = update_check::<MockRuntime>(app.handle().clone(), app.state())
             .await
             .unwrap();
-        assert_eq!(found.map(|v| v.version).as_deref(), Some("99.0.0"));
+        assert_eq!(found.update.map(|v| v.version).as_deref(), Some("99.0.0"));
 
         let err = update_install(app.state(), Channel::new(|_| Ok(())))
             .await
@@ -265,5 +272,178 @@ mod signed {
         let state = updates.0.lock().unwrap();
         assert!(state.pending.is_some());
         assert!(state.ready.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn staged_download_defers_install_until_confirmed_restart() {
+        let bundle = fixture("bundle");
+        let mut settings = app_settings();
+        settings["endpoints"] = json!([serve(bundle.clone(), &text("bundle-99.0.0.sig"))]);
+        settings["pubkey"] = json!(text("signer.key.pub").trim());
+        let mut context = mock_context(noop_assets());
+        context
+            .config_mut()
+            .plugins
+            .0
+            .insert("updater".into(), settings);
+        let app = mock_builder()
+            .plugin(
+                tauri_plugin_updater::Builder::new()
+                    .target("tauminus-test")
+                    .build(),
+            )
+            .build(context)
+            .unwrap();
+        app.manage(Updates::default());
+        let found = update_check::<MockRuntime>(app.handle().clone(), app.state())
+            .await
+            .unwrap();
+        assert_eq!(found.update.map(|v| v.version).as_deref(), Some("99.0.0"));
+
+        // Windows stages the verified bundle without launching the installer.
+        install_with_options(
+            &app.state::<Updates>(),
+            Channel::new(|_| Ok(())),
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let updates = app.state::<Updates>();
+        let state = updates.0.lock().unwrap();
+        assert!(state.pending.is_none());
+        match &state.ready {
+            Some(ReadyUpdate::Staged { update, bytes }) => {
+                assert_eq!(update.version, "99.0.0");
+                assert_eq!(bytes, &bundle);
+            }
+            _ => panic!("expected staged verified update waiting for Restart now"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stalled_download_preserves_pending_for_retry_without_recheck() {
+        let bundle = fixture("bundle");
+        let signature = text("bundle-99.0.0.sig");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let latest = json!({
+            "version": "99.0.0",
+            "notes": "",
+            "pub_date": "2026-10-27T00:00:00Z",
+            "platforms": {
+                "tauminus-test": { "url": format!("{base}/bundle"), "signature": signature },
+            },
+        })
+        .to_string()
+        .into_bytes();
+        let bundle_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_server = Arc::clone(&bundle_attempts);
+        let bundle_server = bundle.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    request.push(byte[0]);
+                }
+                if request.starts_with(b"GET /latest.json ") {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        latest.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&latest);
+                } else {
+                    let attempt = attempts_server.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        // First attempt stalls without sending any bytes.
+                        std::thread::sleep(Duration::from_secs(2));
+                    } else {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bundle_server.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&bundle_server);
+                    }
+                }
+            }
+        });
+
+        let mut settings = app_settings();
+        settings["endpoints"] = json!([format!("{base}/latest.json")]);
+        settings["pubkey"] = json!(text("signer.key.pub").trim());
+        let mut context = mock_context(noop_assets());
+        context
+            .config_mut()
+            .plugins
+            .0
+            .insert("updater".into(), settings);
+        let app = mock_builder()
+            .plugin(
+                tauri_plugin_updater::Builder::new()
+                    .target("tauminus-test")
+                    .build(),
+            )
+            .build(context)
+            .unwrap();
+        app.manage(Updates::default());
+
+        let found = update_check::<MockRuntime>(app.handle().clone(), app.state())
+            .await
+            .unwrap();
+        assert_eq!(found.update.map(|v| v.version).as_deref(), Some("99.0.0"));
+
+        // First download stalls and is aborted by the watchdog.
+        let err = install_with_options(
+            &app.state::<Updates>(),
+            Channel::new(|_| Ok(())),
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+            true,
+        )
+        .await
+        .expect_err("stalled download must fail");
+        assert_eq!(err.code, ErrorCode::ConnectFailed);
+        assert!(err.message.contains("download stopped"), "{}", err.message);
+        {
+            let updates = app.state::<Updates>();
+            let state = updates.0.lock().unwrap();
+            assert!(
+                state.pending.is_some(),
+                "pending update must be preserved for Retry"
+            );
+            assert!(state.ready.is_none());
+        }
+
+        // Retry succeeds WITHOUT calling update_check again.
+        install_with_options(
+            &app.state::<Updates>(),
+            Channel::new(|_| Ok(())),
+            Duration::from_secs(5),
+            Duration::from_millis(25),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bundle_attempts.load(Ordering::SeqCst), 2);
+        let updates = app.state::<Updates>();
+        let state = updates.0.lock().unwrap();
+        assert!(matches!(state.ready, Some(ReadyUpdate::Staged { .. })));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_version_reports_running_package_version() {
+        let context = mock_context(noop_assets());
+        let expected = context.package_info().version.to_string();
+        let app = mock_builder().build(context).unwrap();
+        assert_eq!(
+            update_version::<MockRuntime>(app.handle().clone()),
+            expected
+        );
     }
 }

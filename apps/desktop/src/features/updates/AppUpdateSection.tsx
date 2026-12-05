@@ -51,15 +51,20 @@ export function AppUpdateSection({
 
   const showImpact = state.phase === "ready" && askingRestart;
   useEffect(() => {
+    void store.loadVersion();
+  }, [store]);
+
+  useEffect(() => {
     if (!showImpact || !onWatchImpact) return undefined;
     return onWatchImpact();
   }, [showImpact, onWatchImpact]);
 
   const busy = state.phase === "checking" || state.phase === "downloading";
+  const installedText = state.current ? `Tauminus ${state.current}` : "Loading…";
   const latestText = state.update
     ? `Tauminus ${state.update.version}`
     : state.phase === "up-to-date"
-      ? `Tauminus ${state.current}`
+      ? installedText
       : "Not checked this session";
 
   const showUpdateDetails =
@@ -99,7 +104,7 @@ export function AppUpdateSection({
 
       <dl className="tm-set-kv">
         <dt>Installed</dt>
-        <dd>Tauminus {state.current}</dd>
+        <dd>{installedText}</dd>
         <dt>Latest</dt>
         <dd>{latestText}</dd>
       </dl>
@@ -211,25 +216,28 @@ export function AppUpdateSection({
                     {!hasLocalImpact && <li>Nothing is running on this computer.</li>}
                   </ul>
 
-                  {(impact.keeping.length > 0 || impact.unknown.length > 0) && (
-                    <ul className="tm-set-impact-remote">
-                      {impact.keeping.map((host) => (
-                        <li key={host.hostId}>
-                          {host.hostName}: {host.runtime} session keeps running on the host
-                        </li>
-                      ))}
-                      {impact.unknown.map((host) => (
-                        <li key={host.hostId}>
-                          {host.hostName}: {host.text}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-
                   <p className="tm-set-desc">
-                    tmux and Herdr sessions keep running on their hosts; everything listed above
-                    does not.
+                    Everything listed above stops on this computer; tmux and Herdr sessions on
+                    remote hosts are not stopped by this restart.
                   </p>
+
+                  {(impact.keeping.length > 0 || impact.unknown.length > 0) && (
+                    <div className="tm-set-impact-remote">
+                      <strong>On remote hosts:</strong>
+                      <ul>
+                        {impact.keeping.map((host) => (
+                          <li key={host.hostId}>
+                            {host.hostName}: {host.runtime} session keeps running on the host
+                          </li>
+                        ))}
+                        {impact.unknown.map((host) => (
+                          <li key={host.hostId}>
+                            {host.hostName}: {host.text}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
 
                   {state.error && <p className="tm-set-error">{state.error}</p>}
 

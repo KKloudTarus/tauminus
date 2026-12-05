@@ -122,6 +122,7 @@ const COMMANDS: &[&str] = &[
     "hosts_import_from",
     "cloud_preview",
     "cloud_import",
+    "update_version",
     "update_check",
     "update_install",
     "update_restart",

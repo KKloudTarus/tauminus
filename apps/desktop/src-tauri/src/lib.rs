@@ -186,6 +186,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         import::hosts_import_from::<tauri::Wry>,
         cloud::cloud_preview,
         cloud::cloud_import,
+        update::update_version::<tauri::Wry>,
         update::update_check::<tauri::Wry>,
         update::update_install,
         update::update_restart::<tauri::Wry>,

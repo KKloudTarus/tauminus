@@ -19,11 +19,34 @@ const RELEASE: UpdateView = {
 };
 
 describe("AppUpdateSection", () => {
+  it("loads the running app version and shows it for Installed and Latest when up to date", async () => {
+    const store = new UpdatesStore(
+      {
+        version: async () => "1.2.3",
+        check: async () => ({ current: "1.2.3", update: null }),
+        install: async () => {},
+        restart: async () => {},
+      },
+      undefined,
+    );
+
+    const screen = await render(<AppUpdateSection store={store} />);
+    await expect.element(screen.getByText("Tauminus 1.2.3")).toBeVisible();
+    await expect.element(screen.getByText("Not checked this session")).toBeVisible();
+
+    await screen.getByRole("button", { name: "Check for updates" }).click();
+    await expect.element(screen.getByText("Up to date.")).toBeVisible();
+    // Both Installed and Latest show the running version, never 0.0.0.
+    const matches = screen.getByText("Tauminus 1.2.3").elements();
+    expect(matches.length).toBe(2);
+  });
+
   it("stops at Ready to restart after download and never restarts on its own", async () => {
     const restarted = vi.fn<() => Promise<void>>(async () => {});
     const store = new UpdatesStore(
       {
-        check: async () => RELEASE,
+        version: async () => "0.14.0",
+        check: async () => ({ current: "0.14.0", update: RELEASE }),
         install: async (progress) => {
           progress(50);
           progress(100);
@@ -47,12 +70,13 @@ describe("AppUpdateSection", () => {
     expect(restarted).not.toHaveBeenCalled();
   });
 
-  it("shows live counts and names plain SSH sessions per host before Restart now", async () => {
+  it("shows live counts, names plain SSH per host, and scopes the stop statement before remote states", async () => {
     const restarted = vi.fn<() => Promise<void>>(async () => {});
     const watched = vi.fn<() => () => void>(() => () => {});
     const store = new UpdatesStore(
       {
-        check: async () => RELEASE,
+        version: async () => "0.14.0",
+        check: async () => ({ current: "0.14.0", update: RELEASE }),
         install: async (progress) => progress(100),
         restart: restarted,
       },
@@ -99,18 +123,25 @@ describe("AppUpdateSection", () => {
     await expect.element(group.getByText(/2 plain SSH sessions on staging-web end/)).toBeVisible();
     await expect.element(group.getByText(/1 plain SSH session on legacy-db end/)).toBeVisible();
     await expect
+      .element(
+        group.getByText(
+          "Everything listed above stops on this computer; tmux and Herdr sessions on remote hosts are not stopped by this restart.",
+        ),
+      )
+      .toBeVisible();
+    await expect.element(group.getByText("On remote hosts:")).toBeVisible();
+    await expect
       .element(group.getByText("dev-box: tmux session keeps running on the host"))
       .toBeVisible();
     await expect
       .element(group.getByText("prod-eu: last seen 14:32, state unknown until reconnect"))
       .toBeVisible();
-    await expect
-      .element(
-        group.getByText(
-          "tmux and Herdr sessions keep running on their hosts; everything listed above does not.",
-        ),
-      )
-      .toBeVisible();
+
+    // The local-stop disclaimer appears before the remote hosts list so it never contradicts remote rows.
+    const text = group.element().textContent ?? "";
+    expect(text.indexOf("Everything listed above stops on this computer")).toBeLessThan(
+      text.indexOf("On remote hosts:"),
+    );
 
     expect(restarted).not.toHaveBeenCalled();
     await screen.getByRole("button", { name: "Restart now" }).click();
@@ -122,7 +153,8 @@ describe("AppUpdateSection", () => {
     const notified: string[] = [];
     const store = new UpdatesStore(
       {
-        check: async () => RELEASE,
+        version: async () => "0.14.0",
+        check: async () => ({ current: "0.14.0", update: RELEASE }),
         install: async (progress) => progress(100),
         restart: restarted,
       },
@@ -152,6 +184,7 @@ describe("AppUpdateSection", () => {
     let mode: "offline" | "failed" | "ok" = "offline";
     const store = new UpdatesStore(
       {
+        version: async () => "0.14.0",
         check: async () => {
           if (mode === "offline") {
             throw new SessionCommandError({
@@ -165,7 +198,7 @@ describe("AppUpdateSection", () => {
               message: "Release manifest returned HTTP 500",
             });
           }
-          return null;
+          return { current: "0.14.0", update: null };
         },
         install: async () => {},
         restart: async () => {},
@@ -193,7 +226,8 @@ describe("AppUpdateSection", () => {
   it("has no control that updates the app and a host together", async () => {
     const store = new UpdatesStore(
       {
-        check: async () => RELEASE,
+        version: async () => "0.14.0",
+        check: async () => ({ current: "0.14.0", update: RELEASE }),
         install: async () => {},
         restart: async () => {},
       },
@@ -215,7 +249,8 @@ describe("UpdateStatusMark", () => {
     const onOpen = vi.fn<() => void>();
     const store = new UpdatesStore(
       {
-        check: async () => RELEASE,
+        version: async () => "0.14.0",
+        check: async () => ({ current: "0.14.0", update: RELEASE }),
         install: async (progress) => progress(100),
         restart: async () => {},
       },

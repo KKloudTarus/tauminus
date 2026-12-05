@@ -3,25 +3,30 @@
 
 import { Channel } from "@tauri-apps/api/core";
 
-import { type UpdateView, commands } from "./bindings.ts";
+import { type UpdateCheckView, type UpdateView, commands } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 
-export type { UpdateView };
+export type { UpdateCheckView, UpdateView };
 
 /** New versions from the project's releases, signed with its key (ADR 0033). */
 export interface UpdatesClient {
-  /** A newer version than this one, or `null`. */
-  check(): Promise<UpdateView | null>;
+  /** The running application's installed version. */
+  version(): Promise<string>;
+  /** Always reports the running version, plus a newer release when one exists. */
+  check(): Promise<UpdateCheckView>;
   /**
-   * Downloads, checks and installs the version `check` last found without
+   * Downloads, checks and prepares the version `check` last found without
    * restarting; `progress` hears each whole percent downloaded.
    */
   install(progress: (percent: number) => void): Promise<void>;
-  /** Restarts into the update that `install` finished installing. */
+  /** Restarts into the update that `install` finished preparing. */
   restart(): Promise<void>;
 }
 
 export const tauriUpdates: UpdatesClient = {
+  async version() {
+    return await commands.updateVersion();
+  },
   async check() {
     const result = await commands.updateCheck();
     if (result.status === "error") throw new SessionCommandError(result.error);
