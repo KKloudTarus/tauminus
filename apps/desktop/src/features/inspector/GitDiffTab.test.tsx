@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import "./inspector.css";
 import { useSyncExternalStore } from "react";
 import { expect, it, vi } from "vitest";
+import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { Workspace } from "@/features/workspace/workspace.ts";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
-import type { GitDiffView } from "@/ipc/git.ts";
+import type { GitDiffHunkView, GitDiffView } from "@/ipc/git.ts";
+import { ChangesPanel } from "./ChangesPanel.tsx";
 import { GitDiffTab } from "./GitDiffTab.tsx";
 
 it("reads again on reopening the active diff and ignores an older response", async () => {
@@ -44,7 +47,7 @@ it("reads again on reopening the active diff and ignores an older response", asy
   const view = await render(<ActiveDiff />);
   await vi.waitFor(() => expect(diff).toHaveBeenCalledTimes(1));
   reopen();
-  await expect.element(view.getByText("No differences.")).toBeVisible();
+  await expect.element(view.getByText("No staged changes. The index matches HEAD.")).toBeVisible();
   expect(workspace.getSnapshot().tabs.map((tab) => tab.id)).toEqual([original]);
   expect(diff.mock.calls).toEqual([
     ["p", "README.md", "staged"],
@@ -52,8 +55,490 @@ it("reads again on reopening the active diff and ignores an older response", asy
   ]);
   first({ path: "README.md", origPath: null, content: { kind: "conflicted" } });
   await new Promise((resolve) => setTimeout(resolve, 0));
-  await expect.element(view.getByText("No differences.")).toBeVisible();
+  await expect.element(view.getByText("No staged changes. The index matches HEAD.")).toBeVisible();
   expect(view.getByText("Merge conflict.").query()).toBeNull();
   await view.unmount();
   workspace.dispose();
+});
+
+it("shows host coordinates across two hunks and switches at the width of the diff", async () => {
+  const git = new FakeGitClient();
+  const hunks = [
+    { old: 3, next: 4 },
+    { old: 41, next: 53 },
+  ].map(({ old, next }) => ({
+    header: "@@ -" + old + ",2 +" + next + ",2 @@",
+    oldStart: old,
+    newStart: next,
+    oldCount: 2,
+    newCount: 2,
+    lines: [
+      { kind: "context" as const, oldLine: old, newLine: next, text: "shared\r", noNewline: false },
+      {
+        kind: "deletion" as const,
+        oldLine: old + 1,
+        newLine: null,
+        text: "before",
+        noNewline: false,
+      },
+      {
+        kind: "addition" as const,
+        oldLine: null,
+        newLine: next + 1,
+        text: "after",
+        noNewline: false,
+      },
+    ],
+  }));
+  const readDiff = vi.spyOn(git, "diff").mockResolvedValue({
+    path: "code.ts",
+    origPath: null,
+    content: { kind: "patch", hunks, stats: { additions: 2, deletions: 2, binary: false } },
+  });
+  const renderAt = (width: number) => (
+    <div style={{ width }}>
+      <GitDiffTab git={git} project="p" path="code.ts" />
+    </div>
+  );
+  const view = await render(renderAt(840));
+  await vi.waitFor(() => expect(document.querySelectorAll(".cm-mergeView")).toHaveLength(2), {
+    timeout: 10000,
+  });
+  for (const n of [3, 4, 5, 41, 42, 53, 54])
+    expect(
+      [...document.querySelectorAll(".cm-lineNumbers .cm-gutterElement")].some(
+        (el) => el.textContent === String(n),
+      ),
+    ).toBe(true);
+  await expect.element(view.getByText("+2 \u22122")).toBeVisible();
+  await view.rerender(renderAt(720));
+  await vi.waitFor(() => expect(document.querySelectorAll(".cm-deletedChunk")).toHaveLength(2));
+  expect(document.querySelectorAll('[contenteditable="true"]')).toHaveLength(0);
+  expect(document.querySelectorAll(".cm-mergeView")).toHaveLength(0);
+  await expect.element(view.getByText(hunks[1]!.header, { exact: true })).toBeVisible();
+  expect(document.querySelectorAll(".diff-coordinates")[1]?.textContent).toContain("41\t53");
+  expect(document.querySelectorAll(".diff-coordinates")[1]?.textContent).toContain("42\t");
+  expect(
+    [...document.querySelectorAll(".cm-deletedChunk")].every(
+      (el) => !el.textContent.includes("shared"),
+    ),
+  ).toBe(true);
+  expect(readDiff).toHaveBeenCalledOnce();
+});
+
+it("reloads the active diff after a commit and preserves unstaged changes", async () => {
+  const git = new FakeGitClient();
+  await git.stage("p", ["conflict.txt"]);
+  const noop = vi.fn<() => void>();
+  const view = await render(
+    <>
+      <GitDiffTab git={git} project="p" path="new name.txt" />
+      <GitDiffTab git={git} project="p" path="README.md" scope="unstaged" />
+      <ChangesPanel
+        git={git}
+        project="p"
+        projectRoot="/demo"
+        toast={noop}
+        open={noop}
+        reveal={noop}
+        onUnavailable={noop}
+      />
+    </>,
+  );
+  await vi.waitFor(() =>
+    expect(document.querySelectorAll(".cm-editor").length).toBeGreaterThanOrEqual(2),
+  );
+  await view.getByRole("textbox", { name: /Commit message/ }).fill("Publish staged change");
+  await view.getByRole("button", { name: /^Commit/ }).click();
+  await expect
+    .element(
+      view
+        .getByRole("region", { name: "Diff for new name.txt" })
+        .getByText("No changes. It matches HEAD."),
+    )
+    .toBeVisible();
+  await expect
+    .element(
+      view
+        .getByRole("region", { name: "Diff for README.md" })
+        .getByText("Updated content", { exact: true }),
+    )
+    .toBeVisible();
+});
+
+it.each([
+  ["unified", "changed"],
+  ["split", "changed"],
+  ["unified", "context"],
+  ["split", "context"],
+])("copies across a virtualized %s patch with a %s EOF marker", async (mode, eof) => {
+  const git = new FakeGitClient();
+  const hunks: GitDiffHunkView[] = Array.from({ length: 128 }, (_, i) => ({
+    header: "@@ " + i + " @@",
+    oldStart: i * 1000 + 1,
+    newStart: i * 1000 + 1,
+    oldCount: 1,
+    newCount: 1,
+    lines: [
+      {
+        kind: "deletion" as const,
+        oldLine: i * 1000 + 1,
+        newLine: null,
+        text: "old " + i,
+        noNewline: false,
+      },
+      {
+        kind: "addition" as const,
+        oldLine: null,
+        newLine: i * 1000 + 1,
+        text: "new " + i,
+        noNewline: false,
+      },
+    ],
+  }));
+  // Even a mounted endpoint hunk can contain offscreen CodeMirror line gaps.
+  const first = hunks[0]!;
+
+  for (let i = 0; i < 200; i++) {
+    first.lines.push({
+      kind: "context",
+      oldLine: i + 2,
+      newLine: i + 2,
+      text: "after " + i,
+      noNewline: false,
+    });
+  }
+  first.oldCount = first.newCount = 201;
+  const finalHunk = hunks[hunks.length - 1]!;
+  if (eof === "changed") {
+    finalHunk.lines[0]!.noNewline = true;
+  } else {
+    finalHunk.lines.push({
+      kind: "context",
+      oldLine: 127002,
+      newLine: 127002,
+      text: "final context",
+      noNewline: true,
+    });
+    finalHunk.oldCount = finalHunk.newCount = 2;
+  }
+  vi.spyOn(git, "diff").mockResolvedValue({
+    path: "long.ts",
+    origPath: null,
+    content: { kind: "patch", hunks, stats: { binary: false, additions: 128, deletions: 128 } },
+  });
+  const view = await render(
+    <div style={{ height: 320, width: mode === "split" ? 840 : 640 }}>
+      <GitDiffTab git={git} project="p" path="long.ts" />
+      <textarea aria-label="Paste target" />
+    </div>,
+  );
+  const panel = view.getByRole("region", { name: "Diff for long.ts" }).element();
+  const selection = document.getSelection()!;
+  const findEnd = async (last: boolean, marker: boolean) => {
+    const section = "section:" + (last ? "last" : "first") + "-of-type ";
+    const atMarker = last && marker;
+    const selector =
+      section + (atMarker ? "small" : last && eof === "changed" ? "code" : ".cm-line");
+    const label = atMarker ? "No newline at end of file" : last ? "new 127" : "new 0";
+    const line = await vi.waitFor(() => {
+      panel.scrollTop = last ? panel.scrollHeight : 0;
+      const el = [...panel.querySelectorAll(selector)].find((n) => n.textContent === label);
+      expect(el).toBeDefined();
+      return el!;
+    });
+    const text = document.createTreeWalker(line, NodeFilter.SHOW_TEXT).nextNode()!;
+    return { text, offset: last ? 2 : 1 };
+  };
+  const paste = view.getByRole("textbox", { name: "Paste target" });
+  const checkCopy = async (backwards: boolean, marker: boolean) => {
+    const anchor = await findEnd(backwards, marker);
+    selection.collapse(anchor.text, anchor.offset);
+    const focus = await findEnd(!backwards, marker);
+    expect(selection.anchorNode).toBe(anchor.text);
+    selection.extend(focus.text, focus.offset);
+    expect(selection.toString().slice(0, 8)).toMatch(/^ew 0/);
+    await userEvent.keyboard("{Control>}c{/Control}");
+    await paste.fill("");
+    await paste.click();
+    await userEvent.keyboard("{Control>}v{/Control}");
+    const full = hunks
+      .flatMap((hunk) => {
+        const lines =
+          mode === "split"
+            ? hunk.lines
+                .filter((line) => line.oldLine !== null)
+                .concat(hunk.lines.filter((line) => line.newLine !== null))
+            : hunk.lines;
+        return [hunk.header].concat(lines.map((line) => line.text));
+      })
+      .join("\n");
+    const end = marker ? (eof === "changed" ? "old 127" : "final context") : "new 127";
+    const endOffset = marker ? end.length : 2;
+    await expect
+      .element(paste)
+      .toHaveValue(full.slice(full.indexOf("new 0") + 1, full.lastIndexOf(end) + endOffset));
+    expect(panel.querySelectorAll(".cm-editor").length).toBeLessThan(64);
+  };
+  await checkCopy(false, false);
+  await checkCopy(false, true);
+  await checkCopy(true, true);
+});
+
+it.each(["forward", "backward"])(
+  "copies %s from a unified deleted widget across virtualized lines",
+  async (direction) => {
+    const git = new FakeGitClient();
+    const tail = Array.from({ length: 250 }, (_, i) => ({
+      kind: "context" as const,
+      oldLine: i + 4,
+      newLine: i + 3,
+      text: "unchanged " + i,
+      noNewline: false,
+    }));
+    const hunks: GitDiffHunkView[] = [
+      {
+        header: "@@ -1,253 +1,252 @@",
+        oldStart: 1,
+        newStart: 1,
+        oldCount: 253,
+        newCount: 252,
+        lines: [
+          { kind: "context", oldLine: 1, newLine: 1, text: "// start", noNewline: false },
+          {
+            kind: "deletion",
+            oldLine: 2,
+            newLine: null,
+            text: "const deletedFirst = 1;",
+            noNewline: false,
+          },
+          {
+            kind: "deletion",
+            oldLine: 3,
+            newLine: null,
+            text: "const deletedSecond = 2;",
+            noNewline: false,
+          },
+          {
+            kind: "addition",
+            oldLine: null,
+            newLine: 2,
+            text: "let replacement = 0;",
+            noNewline: false,
+          },
+          ...tail,
+        ],
+      },
+      {
+        header: "@@ -500 +499 @@",
+        oldStart: 500,
+        newStart: 499,
+        oldCount: 1,
+        newCount: 1,
+        lines: [
+          { kind: "deletion", oldLine: 500, newLine: null, text: "before", noNewline: false },
+          { kind: "addition", oldLine: null, newLine: 499, text: "finish", noNewline: false },
+        ],
+      },
+    ];
+    vi.spyOn(git, "diff").mockResolvedValue({
+      path: "widget.ts",
+      origPath: null,
+      content: { kind: "patch", hunks, stats: { binary: false, additions: 2, deletions: 3 } },
+    });
+    const view = await render(
+      <div style={{ height: 320, width: 640 }}>
+        <GitDiffTab git={git} project="p" path="widget.ts" />
+        <textarea aria-label="Paste target" />
+      </div>,
+    );
+    const panel = view.getByRole("region", { name: "Diff for widget.ts" }).element();
+    const endpoint = (deleted: boolean) =>
+      vi.waitFor(() => {
+        panel.scrollTop = deleted ? 0 : panel.scrollHeight;
+        const selector = deleted
+          ? "section:first-of-type .cm-deletedChunk .cm-deletedLine:nth-child(2) del span"
+          : "section:last-of-type .cm-line";
+        const element = [...panel.querySelectorAll(selector)].find(
+          (el) => el.textContent === (deleted ? "const" : "finish"),
+        );
+        expect(element).toBeDefined();
+        return document.createTreeWalker(element!, NodeFilter.SHOW_TEXT).nextNode()!;
+      });
+    const selection = document.getSelection()!;
+    const forward = direction === "forward";
+    const anchor = await endpoint(forward);
+    selection.collapse(anchor, 2);
+    const focus = await endpoint(!forward);
+    selection.extend(focus, 2);
+    expect(selection.anchorNode).toBe(anchor);
+    expect(panel.querySelectorAll(".cm-line").length).toBeLessThan(tail.length);
+    await userEvent.keyboard("{Control>}c{/Control}");
+    const paste = view.getByRole("textbox", { name: "Paste target" });
+    await paste.click();
+    await userEvent.keyboard("{Control>}v{/Control}");
+    await expect
+      .element(paste)
+      .toHaveValue(
+        [
+          "nst deletedSecond = 2;",
+          "let replacement = 0;",
+          ...tail.map((line) => line.text),
+          hunks[1]!.header,
+          "before",
+          "fi",
+        ].join("\n"),
+      );
+  },
+);
+
+it.each(["unified", "split"])(
+  "preserves Git's exact blank and newline-only records in %s mode",
+  async (mode) => {
+    const git = new FakeGitClient();
+    const hunks = [
+      {
+        header: "@@ -0,0 +1 @@",
+        oldStart: 0,
+        newStart: 1,
+        oldCount: 0,
+        newCount: 1,
+        lines: [
+          { kind: "addition" as const, oldLine: null, newLine: 1, text: "", noNewline: false },
+        ],
+      },
+      {
+        header: "@@ -4 +3,0 @@",
+        oldStart: 4,
+        newStart: 3,
+        oldCount: 1,
+        newCount: 0,
+        lines: [
+          { kind: "deletion" as const, oldLine: 4, newLine: null, text: "", noNewline: false },
+        ],
+      },
+      {
+        header: "@@ -7 +7 @@",
+        oldStart: 7,
+        newStart: 7,
+        oldCount: 1,
+        newCount: 1,
+        lines: [
+          {
+            kind: "deletion" as const,
+            oldLine: 7,
+            newLine: null,
+            text: "const oldValue = 1;",
+            noNewline: true,
+          },
+          {
+            kind: "addition" as const,
+            oldLine: null,
+            newLine: 7,
+            text: "const newValue = 2;",
+            noNewline: false,
+          },
+        ],
+      },
+    ];
+    vi.spyOn(git, "diff").mockResolvedValue({
+      path: "a.ts",
+      origPath: null,
+      content: { kind: "patch", hunks, stats: { binary: false, additions: 2, deletions: 2 } },
+    });
+    const view = await render(
+      <div style={{ width: mode === "split" ? 820 : 640, height: 500 }}>
+        <GitDiffTab git={git} project="p" path="a.ts" />
+      </div>,
+    );
+    const panel = view.getByRole("region", { name: "Diff for a.ts" }).element();
+    await vi.waitFor(() =>
+      expect(
+        panel.querySelectorAll(mode === "split" ? ".diff-exact.split" : ".diff-exact:not(.split)"),
+      ).toHaveLength(3),
+    );
+    expect(
+      [...panel.querySelectorAll(".diff-record")].map((row) => [
+        row.className,
+        row.querySelector(".diff-coordinate")?.textContent,
+        row.querySelector("code")?.textContent,
+      ]),
+    ).toEqual([
+      ["diff-record addition", mode === "split" ? "1" : "\t1", ""],
+      ["diff-record deletion", mode === "split" ? "4" : "4\t", ""],
+      ["diff-record deletion", mode === "split" ? "7" : "7\t", "const oldValue = 1;"],
+      ["diff-record addition", mode === "split" ? "7" : "\t7", "const newValue = 2;"],
+    ]);
+    expect(
+      [...panel.querySelectorAll(".diff-record code span")].filter(
+        (el) => el.textContent === "const",
+      ),
+    ).toHaveLength(2);
+    expect(panel.querySelectorAll("small")).toHaveLength(1);
+    expect(
+      panel.querySelector("small")?.previousElementSibling?.classList.contains("deletion"),
+    ).toBe(true);
+  },
+);
+
+it("refreshes an open staged deletion after an external commit and keeps connection failures visible", async () => {
+  const git = new FakeGitClient();
+  const before = await git.status("p", "manual");
+  const path = "removed.txt";
+  let committed = false;
+  let offline = false;
+  let projectRemoved = false;
+  const entry = { path, state: "deleted" as const, origPath: null, exactPath: true, staged: true };
+  vi.spyOn(git, "status").mockImplementation(async () => ({
+    ...before,
+    entries: committed ? [] : [entry],
+    branch: { ...before.branch, oid: committed ? "2222222" : before.branch.oid },
+  }));
+  vi.spyOn(git, "diff").mockImplementation(async () => {
+    if (projectRemoved) throw Object.assign(new Error("Project removed"), { code: "not_found" });
+    if (offline) throw Object.assign(new Error("Connection lost"), { code: "connect_failed" });
+    if (committed) throw Object.assign(new Error("File absent"), { code: "git_file_absent" });
+    return {
+      path,
+      origPath: null,
+      metadata: ["deleted file mode 100644"],
+      content: { kind: "patch", hunks: [], stats: { additions: 0, deletions: 1, binary: false } },
+    };
+  });
+  const noop = vi.fn<() => void>();
+  const view = await render(
+    <>
+      <ChangesPanel
+        git={git}
+        project="p"
+        projectRoot="/demo"
+        toast={noop}
+        open={noop}
+        reveal={noop}
+        onUnavailable={noop}
+      />
+      <GitDiffTab git={git} project="p" path={path} scope="staged" />
+    </>,
+  );
+  await expect.element(view.getByText("deleted file mode 100644")).toBeVisible();
+  committed = true;
+  await view.getByRole("button", { name: "Refresh" }).click();
+  await expect.element(view.getByText("Working tree clean")).toBeVisible();
+  await expect.element(view.getByText("No staged changes. The index matches HEAD.")).toBeVisible();
+  offline = true;
+  await view.getByRole("button", { name: "Refresh" }).click();
+  await expect.element(view.getByRole("alert")).toHaveTextContent("Connection lost");
+  offline = false;
+  projectRemoved = true;
+  await view.getByRole("button", { name: "Refresh" }).click();
+  await expect.element(view.getByRole("alert")).toHaveTextContent("Project removed");
+  await view.unmount();
+  projectRemoved = false;
+  // The backend has verified literal absence in status, the index and the worktree.
+  // A saved diff may first mount after another tab has committed the deletion.
+  const restored = await render(<GitDiffTab git={git} project="p" path={path} scope="staged" />);
+  await expect
+    .element(restored.getByText("No staged changes. The index matches HEAD."))
+    .toBeVisible();
+  await restored.unmount();
 });
