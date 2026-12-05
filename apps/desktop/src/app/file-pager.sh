@@ -24,7 +24,7 @@ cd -P "$root"
 physical=$(pwd -P && printf .); physical=${physical%??}
 platform=$(uname -s)
 case "$platform" in
-    Linux) target=$(realpath -e -- "./$path" && printf .); target=${target%??} ;;
+    Linux) target=$(realpath "./$path" && printf .); target=${target%??} ;;
     Darwin) target=$(/usr/bin/perl -MCwd=abs_path -e 'my $p=abs_path($ARGV[0]); defined($p) or die; print $p,"."' "./$path"); target=${target%.} ;;
     *) fail 'Cannot verify the open file on this host' ;;
 esac
@@ -45,38 +45,27 @@ name=./${target##*/}
 # Only the snapshot is classified and paged. It cannot change with the source.
 umask 077
 scratch=$(mktemp -d /tmp/tauminus-pager.XXXXXXXX)
-trap 'rm -f "$scratch/snapshot" "$scratch/source.tar"; rmdir "$scratch" 2>/dev/null || :' EXIT
+trap 'rm -f "$scratch/snapshot"; rmdir "$scratch" 2>/dev/null || :' EXIT
 trap 'exit 1' HUP INT TERM
 exec 4>"$scratch/snapshot"
-exec 3<"$scratch/snapshot"
+exec 3<"$scratch/snapshot" 5<"$scratch/snapshot"
 rm "$scratch/snapshot"
 
-# Called from the verified physical parent directory with a single ./basename.
-# GNU tar opens regular inputs nonblocking and without following a final symlink,
-# checks the opened file, and reports changes during archiving via its exit status.
-snapshot_linux() (
+# Keep the archive as the sole snapshot. Validate its one member before
+# extracting directly into the classifier and pager.
+snapshot_gnu() (
     unset TAR_OPTIONS
     export LC_ALL=C
-    archive=$scratch/source.tar
-    # Independent read offsets allow validation and extraction after unlinking.
-    exec 5>"$archive" 6<"$archive" 7<"$archive" || return 1
-    rm -- "$archive" || return 1
-    before=$(stat --printf='%d:%i:%f:%s:%y:%z' -- "$1") || return 1
-    tar --create --format=gnu --no-recursion --file=- -- "$1" >&5 2>/dev/null || return 1
-    exec 5>&-
-    after=$(stat --printf='%d:%i:%f:%s:%y:%z' -- "$1") || return 1
+    before=$(stat -c '%d:%i:%f:%s:%y:%z' "$1") || return 1
+    tar --create --format=gnu --no-recursion --file=- -- "$1" >&4 2>/dev/null || return 1
+    after=$(stat -c '%d:%i:%f:%s:%y:%z' "$1") || return 1
     [ "$before" = "$after" ] || return 1
-
-    # No recursion and a single operand yield at most one member. GNU tar's
-    # verbose listing starts with '-' for a regular file, including an empty one.
-    # Escaping keeps names with line breaks on a single line.
-    member=$(tar --list --verbose --quoting-style=escape --file=- <&6 2>/dev/null) || return 1
+    member=$(tar --list --verbose --quoting-style=escape --file=- <&5 2>/dev/null) || return 1
     case "$member" in -*) ;; *) return 1 ;; esac
-    tar --extract --to-stdout --file=- <&7 >&4 2>/dev/null
 )
 
 if [ "$platform" = Linux ]; then
-    snapshot_linux "$name" || fail 'Cannot snapshot a stable regular project file'
+    snapshot_gnu "$name" || fail 'Cannot snapshot a stable regular project file'
 else
     /usr/bin/perl -MFcntl=:DEFAULT,:mode -e '
         sysopen(my $f, $ARGV[0], O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY) or die "Cannot open file";
@@ -97,9 +86,10 @@ fi
 exec 4>&-
 check_parent
 
+page_snapshot() {
 # dd reads one bounded block from descriptor 3. Encode it as octal so the
 # shell can replay the same bytes, including NULs, when the header is allowed.
-prefix=$({ if dd bs=512 count=1 <&3 2>/dev/null; then printf S; else printf F; fi; } | od -A n -t u1 -v)
+prefix=$({ if dd bs=1 count=512 <&3 2>/dev/null; then printf S; else printf F; fi; } | od -A n -t u1 -v)
 escaped=$(printf '%s\n' "$prefix" | LC_ALL=C awk '
     { for (i=1; i<=NF; i++) b[++n]=$i }
     END {
@@ -137,3 +127,10 @@ escaped=$(printf '%s\n' "$prefix" | LC_ALL=C awk '
         print out
     }') || private
 { printf '%b' "$escaped"; cat <&3; } | LESSSECURE=1 LESSOPEN= LESSCLOSE= LESS= less --
+}
+if [ "$platform" = Linux ]; then
+    unset TAR_OPTIONS
+    tar --extract --to-stdout --file=- <&3 | page_snapshot 3<&0
+else
+    page_snapshot
+fi
