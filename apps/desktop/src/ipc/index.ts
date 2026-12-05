@@ -327,6 +327,7 @@ function wakeHostLinks(): void {
 export type {
   ConnectionView,
   ErrorClassView,
+  FreshnessView,
   HostLinkClient,
   KnownView,
   LinkView,

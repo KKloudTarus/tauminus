@@ -161,6 +161,9 @@ export function HostsPanel({
   const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
   const [projectDialog, setProjectDialog] = useState<ProjectDialogMode>();
   const [fixing, setFixing] = useState<{ host: HostView; status: HostStatusView }>();
+  // The dialog follows the host's status while it is open.
+  const fixingLink = useHostLink(shell.hostLinks, fixing?.host.id);
+  const fixingStatus = fixingLink?.kind === "status" ? fixingLink : fixing?.status;
   const hostReconnect = useHostReconnect(shell.hostLinks);
   const reconnectHost = (host: HostView) =>
     hostReconnect
@@ -409,6 +412,12 @@ export function HostsPanel({
     const address = user ? `${user}@${view.address}` : view.address;
     entries.push(
       { label: "Reconnect", icon: <RemoteMark />, reason: NEEDS_HOST_LINK },
+      {
+        label: "Connection details…",
+        ...(link?.kind === "status"
+          ? { run: () => setFixing({ host: view, status: link }) }
+          : { reason: "The connection status is not known yet" }),
+      },
       rescanEntry(view, link),
       { label: "Copy address", icon: <Copy />, run: () => shell.copyText(address) },
       "sep",
@@ -752,10 +761,10 @@ export function HostsPanel({
           )}
         </div>
       </div>
-      {fixing && (
+      {fixing && fixingStatus && (
         <HostFixDialog
           name={fixing.host.label}
-          status={fixing.status}
+          status={fixingStatus}
           onReconnect={() => hostReconnect.reconnect(fixing.host.id)}
           onEditHost={() => setEditing({ kind: "host", host: fixing.host })}
           onClose={() => setFixing(undefined)}
