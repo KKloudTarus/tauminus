@@ -1289,7 +1289,9 @@ async fn a_guard_edit_and_the_queueing_of_a_start_are_ordered_by_the_fence() {
     assert!(book.admit_agent(&id).await.is_err());
 
     // The edit comes while the command is being queued: it waits for the
-    // queueing, so it is published after it, and the start was admitted.
+    // queueing, so it is published after it, and the start was admitted. The
+    // edit task does not begin until the command is inside the queueing, which
+    // holds the lock, so the edit cannot come first.
     let (_store, book) = self::book().await;
     let book = Arc::new(book);
     let host = sample(&book, "Beta");
@@ -1297,17 +1299,20 @@ async fn a_guard_edit_and_the_queueing_of_a_start_are_ordered_by_the_fence() {
     book.edit(|i| i.put_host(host)).await.unwrap();
     let fence = book.admit_agent(&id).await.unwrap();
     let log = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+    let (inside, entered) = tokio::sync::oneshot::channel::<()>();
     let edit = {
         let (book, id, log) = (Arc::clone(&book), id.clone(), Arc::clone(&log));
         let edit = guard_on(book, id);
         tokio::spawn(async move {
+            entered.await.unwrap();
             edit.await;
             log.lock().unwrap().push("edit published");
         })
     };
-    // The queueing takes long enough that an edit that did not wait would be
-    // published inside it.
+    // The queueing signals that it holds the lock, then takes long enough that
+    // an edit that did not wait would be published inside it.
     let result = fence.enqueue(async {
+        inside.send(()).unwrap();
         std::thread::park_timeout(std::time::Duration::from_millis(300));
         log.lock().unwrap().push("command queued");
     });
