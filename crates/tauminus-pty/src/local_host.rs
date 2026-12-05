@@ -335,10 +335,37 @@ async fn run_local(
             .as_ref()
             .is_some_and(|policy| policy.blob_comparison.is_some())
     {
-        snapshot
-            .prepare_blob_comparison(&mut request, deadline, cancellation.as_mut())
-            .await?;
+        let setup = snapshot.comparison_index_request(&mut request)?;
+        let output = Box::pin(run_local_process(
+            setup,
+            deadline,
+            cancellation.as_mut(),
+            None,
+        ))
+        .await?;
+        if let Some(error) = output.post_pin_error {
+            return Err(error);
+        }
+        if output.code != Some(0) {
+            return Err(ExecError::Spawn(format!(
+                "could not prepare private Git comparison index: {}",
+                String::from_utf8_lossy(&output.stderr),
+            )));
+        }
+        git_snapshot::verify_comparison_file(&request)?;
     }
+    let output = run_local_process(request, deadline, cancellation, transaction.as_ref()).await;
+    drop(snapshot);
+    output
+}
+
+async fn run_local_process(
+    mut request: ExecRequest,
+    deadline: tokio::time::Instant,
+    cancellation: impl Future<Output = ()>,
+    transaction: Option<&IndexTransaction>,
+) -> Result<ExecOutput, ExecError> {
+    tokio::pin!(cancellation);
     let (mut child, mut stdin, stdout, stderr, group) = spawn_process(&request)?;
     let input = request.stdin.take();
     let write_input = async {
@@ -371,7 +398,7 @@ async fn run_local(
         () = &mut cancellation => ExecError::Cancelled,
         result = tokio::time::timeout_at(deadline, work) => match result {
             Ok(Ok(mut output)) => {
-                if let Some(transaction) = &transaction
+                if let Some(transaction) = transaction
                     && output.code == Some(0)
                 {
                     transaction.publish(&request.pins, &request.dispatch_pins)?;
@@ -2960,31 +2987,115 @@ mod cancellation_tests {
         assert_eq!((state(&index), state(&shared)), before);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round12_passive_reads_refuse_global_clean_filter() {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffScope, RefreshTrigger},
+        };
+
+        let repo = GitTestRepo::new("global-clean-filter").await;
+        let root = &repo.0;
+        let home = root.join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(root.join(".gitattributes"), "norm.txt filter=norm\n").unwrap();
+        std::fs::write(root.join("norm.txt"), "HELLO\n").unwrap();
+        repo.git(&["add", ".gitattributes", "norm.txt"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[filter \"norm\"]\n clean = touch helper-ran; exit 1\n required = true\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("norm.txt"), "hello\n").unwrap();
+        let mut adapter = ObserveGit::new("", || {});
+        adapter.home = Some(home);
+        let git = GitChanges::new(Arc::new(adapter));
+        let scope = &repo.scope();
+        let id = ProjectId::home();
+        let status = git.status(&id, scope, RefreshTrigger::Manual).await;
+        assert!(!root.join("helper-ran").exists());
+        assert!(
+            matches!(status, Err(GitError::Unavailable(message)) if message.contains("clean filters"))
+        );
+        for diff_scope in [DiffScope::Unstaged, DiffScope::Head] {
+            let diff = git.diff(&id, scope, "norm.txt", diff_scope).await;
+            assert!(!root.join("helper-ran").exists());
+            assert!(
+                matches!(diff, Err(GitError::Unavailable(message)) if message.contains("clean filters"))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round12_recreated_text_uses_named_binary_diff_driver() {
+        use tauminus_app::GitChanges;
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffScope, DiffStats},
+        };
+
+        let repo = GitTestRepo::new("binary-driver").await;
+        let root = &repo.0;
+        std::fs::write(root.join(".gitattributes"), "*.dat diff=opaque\n").unwrap();
+        std::fs::write(root.join("data.dat"), "plain text before\n").unwrap();
+        repo.git(&["add", ".gitattributes", "data.dat"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        repo.git(&["rm", "--cached", "data.dat"]).await;
+        std::fs::write(root.join("data.dat"), "plain text after\n").unwrap();
+        repo.git(&["config", "diff.opaque.binary", "true"]).await;
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        let scope = &repo.scope();
+        let diff = git
+            .diff(&ProjectId::home(), scope, "data.dat", DiffScope::Head)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                diff.content,
+                DiffContent::Binary {
+                    stats: DiffStats {
+                        additions: 0,
+                        deletions: 0,
+                        binary: true
+                    }
+                }
+            ),
+            "{diff:?}"
+        );
+    }
+
     #[tokio::test]
     async fn round7_large_head_blob_comparison_uses_patch_size_and_line_counts() {
-        use tauminus_app::{
-            GitChanges, GitError,
-            ports::{GIT_COMPARISON_LIMIT, MAX_GIT_COMPARISON_BYTES},
-        };
+        use tauminus_app::GitChanges;
         use tauminus_domain::{
             ProjectId,
             git_status::{DiffContent, DiffScope, DiffStats},
         };
 
         let repo = GitTestRepo::new("round6-large-recreated").await;
-        let old = "a".repeat(255) + "\n";
-        let new = "b".repeat(255) + "\n";
-        let body = old.repeat(140_000);
-        std::fs::write(repo.0.join("file"), &body).unwrap();
-        repo.git(&["add", "file"]).await;
+        let path = "nested/file with spaces";
+        std::fs::create_dir(repo.0.join("nested")).unwrap();
+        let old = "a".repeat(1023) + "\n";
+        let new = "b".repeat(1023) + "\n";
+        let body = old.repeat(130 * 1024);
+        let file = repo.0.join(path);
+        std::fs::write(&file, body).unwrap();
+        repo.git(&["add", path]).await;
         repo.git(&["commit", "-qm", "base"]).await;
-        repo.git(&["rm", "--cached", "file"]).await;
+        repo.git(&["rm", "--cached", path]).await;
+        let index = repo.0.join(".git/index");
+        let index_before = std::fs::read(&index).unwrap();
         let git = GitChanges::new(Arc::new(LocalHost::new()));
         let id = ProjectId::home();
         let scope = repo.scope();
-        let diff = || git.diff(&id, &scope, "file", DiffScope::Head);
+        let diff = || git.diff(&id, &scope, path, DiffScope::Head);
         assert!(matches!(diff().await.unwrap().content, DiffContent::Empty));
-        std::fs::write(repo.0.join("file"), format!("{new}{}", &body[256..])).unwrap();
+        let mut edited = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        std::io::Write::write_all(&mut edited, new.as_bytes()).unwrap();
         assert!(matches!(
             diff().await.unwrap().content,
             DiffContent::Patch {
@@ -2996,37 +3107,20 @@ mod cancellation_tests {
                 ..
             }
         ));
-        std::fs::write(repo.0.join("file"), new.repeat(140_000)).unwrap();
+        edited.set_len(127 * 1024 * 1024).unwrap();
         assert!(matches!(
             diff().await.unwrap().content,
             DiffContent::TooLarge {
                 stats: Some(DiffStats {
-                    additions: 140_000,
-                    deletions: 140_000,
-                    ..
+                    additions: 1,
+                    deletions: 3073,
+                    binary: false,
                 }),
                 ..
             }
         ));
-        let file = repo.0.join("file");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&file)
-            .unwrap()
-            .set_len(MAX_GIT_COMPARISON_BYTES + 1)
-            .unwrap();
-        assert!(
-            matches!(diff().await, Err(GitError::Unavailable(message)) if message.contains(GIT_COMPARISON_LIMIT))
-        );
-
-        repo.git(&["add", "file"]).await;
-        repo.git(&["commit", "-qm", "above comparison budget"])
-            .await;
-        repo.git(&["rm", "--cached", "file"]).await;
-        std::fs::write(&file, b"small\n").unwrap();
-        assert!(
-            matches!(diff().await, Err(GitError::Unavailable(message)) if message.contains(GIT_COMPARISON_LIMIT))
-        );
+        assert_eq!(std::fs::read(index).unwrap(), index_before);
+        assert!(!repo.0.join(".git/index.lock").exists());
     }
 
     #[cfg(unix)]

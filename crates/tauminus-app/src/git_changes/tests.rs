@@ -164,7 +164,7 @@ impl BoundHostExec for ScriptedGit {
                         "hook" if request.argv.iter().any(|word| word == "list") => {
                             output(1, b"", b"")
                         }
-                        "hook" | "ls-tree" | "diff-tree" | "attr-status" | "config-origins" | "list-attributes" => ok(b""),
+                        "hook" | "ls-tree" | "diff-tree" | "cat-file" | "attr-status" | "config-origins" | "list-attributes" => ok(b""),
                         "ls-files" => {
                             let paths = request.argv.split(|word| word == "--").nth(1).unwrap();
                             ok(format!("{}\0", paths.join("\0")).as_bytes())
@@ -266,7 +266,7 @@ async fn every_read_after_discovery_is_pinned_and_disables_configured_filters() 
         let host_policy = request.argv.last().is_some_and(|word| {
             matches!(
                 word.as_str(),
-                "core.excludesFile" | "GIT_CONFIG_GLOBAL" | "core.fileMode"
+                "core.excludesFile" | "GIT_CONFIG_GLOBAL" | "core.fileMode" | FILTER_CONFIG_KEYS
             )
         });
         for pair in [
@@ -341,6 +341,43 @@ async fn every_read_after_discovery_is_pinned_and_disables_configured_filters() 
             assert!(request.argv.contains(&format!("filter.{filter}.{suffix}")));
         }
     }
+}
+
+#[tokio::test]
+async fn status_reuses_head_attribute_blobs_for_all_paths() {
+    let mut replies = Vec::new();
+    for _ in 0..2 {
+        replies.extend([
+            ("attr-head", ok(format!("{OLD_HEAD}\n").as_bytes())),
+            ("diff-tree", ok(format!(
+                ":000000 100644 {EMPTY_TREE_SHA1} {OLD_HEAD} A\0.gitattributes\0:000000 100644 {EMPTY_TREE_SHA1} {OLD_HEAD} A\0nested/.gitattributes\0:000000 100644 {EMPTY_TREE_SHA1} {NEW_HEAD} A\0other/.gitattributes\0",
+            ).as_bytes())),
+            ("cat-file", ok(b"# identical comment\n")),
+            ("cat-file", ok(b"# different comment\n")),
+            ("status", ok(b"")),
+        ]);
+    }
+    let (exec, git, id, scope) = setup(replies);
+    for _ in 0..2 {
+        git.status(&id, &scope, RefreshTrigger::Manual)
+            .await
+            .unwrap();
+    }
+    let calls = exec.calls.lock().unwrap();
+    let reads = calls
+        .iter()
+        .filter(|r| command(r).1 == "cat-file")
+        .map(|r| (r.argv.last().unwrap().as_str(), r.git_snapshot.is_some()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reads,
+        [
+            (OLD_HEAD, true),
+            (NEW_HEAD, true),
+            (OLD_HEAD, true),
+            (NEW_HEAD, true)
+        ]
+    );
 }
 
 #[tokio::test]

@@ -1636,8 +1636,6 @@ pub struct PinnedFile {
 
 pub const MAX_PINNED_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_GIT_INDEX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
-pub const MAX_GIT_COMPARISON_BYTES: u64 = 128 * 1024 * 1024;
-pub const GIT_COMPARISON_LIMIT: &str = "Git blob comparison exceeds the 128 MiB host limit";
 
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -1659,8 +1657,7 @@ pub struct GitReadSnapshot {
     pub worktree_config: PathPin,
     pub info_attributes: PathPin,
     pub excludes_file: Option<PathPin>,
-    /// Compare a HEAD blob with a privately copied regular file.
-    /// An absent worktree file uses the platform's null device.
+    /// Compare one HEAD blob against the worktree using a private index.
     pub blob_comparison: Option<GitBlobComparison>,
 }
 
@@ -1668,8 +1665,7 @@ pub struct GitReadSnapshot {
 pub struct GitBlobComparison {
     pub head_object: String,
     pub head_executable: bool,
-    pub file_mode: bool,
-    pub worktree_file: Option<String>,
+    pub worktree_file: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1695,14 +1691,35 @@ impl GitReadSnapshot {
             .position(|pair| pair[0] == "-c" && pair[1] == "core.excludesFile=")
             .map(|option| option + 1)
     }
+}
 
-    /// The first of two operands reserved for a private blob comparison.
+impl GitBlobComparison {
+    /// Git subcommand and the single record to seed the comparison index.
+    /// The adapter appends a NUL when feeding this record to Git.
     #[must_use]
-    pub fn blob_arguments(&self, argv: &[String]) -> Option<usize> {
-        self.blob_comparison.as_ref()?;
-        argv.windows(4)
-            .position(|words| words == ["--no-index", "--", "-", "-"])
-            .map(|index| index + 2)
+    pub fn index_info(&self, argv: &[String]) -> Option<(usize, String)> {
+        let command = argv.iter().position(|arg| arg == "-C")? + 2;
+        let [.., separator, operand] = argv else {
+            return None;
+        };
+        if argv.get(command)? != "diff"
+            || separator != "--"
+            || operand.is_empty()
+            || operand.contains('\0')
+            || !matches!(self.head_object.len(), 40 | 64)
+            || !self
+                .head_object
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let mode = if self.head_executable {
+            "100755"
+        } else {
+            "100644"
+        };
+        Some((command, format!("{mode} {}\t{operand}", self.head_object)))
     }
 }
 

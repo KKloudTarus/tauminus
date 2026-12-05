@@ -3676,27 +3676,111 @@ async fn remote_index_transaction_rechecks_the_ref_after_git_exits() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn round7_saved_git_large_recreated_file_uses_the_private_comparison() {
-    use crate::{
-        GitError,
-        ports::{GIT_COMPARISON_LIMIT, MAX_GIT_COMPARISON_BYTES},
+async fn round12_passive_reads_refuse_global_clean_filter() {
+    use crate::GitError;
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffScope, RefreshTrigger},
     };
+
+    let repo = SavedGitFixture::new("global-clean-filter").await;
+    let root = &repo.root;
+    let home = &repo.home;
+    std::fs::write(root.join(".gitattributes"), "norm.txt filter=norm\n").unwrap();
+    std::fs::write(root.join("norm.txt"), "HELLO\n").unwrap();
+    repo.git(&["add", ".gitattributes", "norm.txt"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[filter \"norm\"]\n clean = touch helper-ran; exit 1\n required = true\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("norm.txt"), "hello\n").unwrap();
+    let git = &repo.git;
+    let scope = &repo.scope;
+    let id = ProjectId::home();
+    let status = git.status(&id, scope, RefreshTrigger::Manual).await;
+    assert!(!root.join("helper-ran").exists());
+    assert!(
+        matches!(status, Err(GitError::Unavailable(message)) if message.contains("clean filters"))
+    );
+    for diff_scope in [DiffScope::Unstaged, DiffScope::Head] {
+        let diff = git.diff(&id, scope, "norm.txt", diff_scope).await;
+        assert!(!root.join("helper-ran").exists());
+        assert!(
+            matches!(diff, Err(GitError::Unavailable(message)) if message.contains("clean filters"))
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round12_recreated_text_uses_named_binary_diff_driver() {
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope, DiffStats},
+    };
+
+    let repo = SavedGitFixture::new("binary-driver").await;
+    let root = &repo.root;
+    let home = &repo.home;
+    std::fs::write(root.join(".gitattributes"), "*.dat diff=opaque\n").unwrap();
+    std::fs::write(root.join("data.dat"), "plain text before\n").unwrap();
+    repo.git(&["add", ".gitattributes", "data.dat"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    repo.git(&["rm", "--cached", "data.dat"]).await;
+    std::fs::write(root.join("data.dat"), "plain text after\n").unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[diff \"opaque\"]\n binary = true\n",
+    )
+    .unwrap();
+    let git = &repo.git;
+    let scope = &repo.scope;
+    let diff = git
+        .diff(&ProjectId::home(), scope, "data.dat", DiffScope::Head)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            diff.content,
+            DiffContent::Binary {
+                stats: DiffStats {
+                    additions: 0,
+                    deletions: 0,
+                    binary: true
+                }
+            }
+        ),
+        "{diff:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round7_saved_git_large_recreated_file_uses_the_private_comparison() {
     use tauminus_domain::{
         ProjectId,
         git_status::{DiffContent, DiffScope, DiffStats},
     };
     let repo = SavedGitFixture::new("blob").await;
     let id = ProjectId::home();
-    let line = "a".repeat(255) + "\n";
-    let body = line.repeat(140_000);
-    let file = repo.root.join("file");
-    std::fs::write(&file, &body).unwrap();
-    repo.git(&["add", "file"]).await;
+    let path = "nested/file with spaces";
+    std::fs::create_dir(repo.root.join("nested")).unwrap();
+    let old = "a".repeat(1023) + "\n";
+    let new = "b".repeat(1023) + "\n";
+    let body = old.repeat(130 * 1024);
+    let file = repo.root.join(path);
+    std::fs::write(&file, body).unwrap();
+    repo.git(&["add", path]).await;
     repo.git(&["commit", "-qm", "base"]).await;
-    repo.git(&["rm", "--cached", "file"]).await;
-    let diff = || repo.git.diff(&id, &repo.scope, "file", DiffScope::Head);
+    repo.git(&["rm", "--cached", path]).await;
+    let index = repo.root.join(".git/index");
+    let index_before = std::fs::read(&index).unwrap();
+    let diff = || repo.git.diff(&id, &repo.scope, path, DiffScope::Head);
     assert!(matches!(diff().await.unwrap().content, DiffContent::Empty));
-    std::fs::write(&file, format!("changed\n{}", &body[256..])).unwrap();
+    let mut edited = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    std::io::Write::write_all(&mut edited, new.as_bytes()).unwrap();
     assert!(matches!(
         diff().await.unwrap().content,
         DiffContent::Patch {
@@ -3708,36 +3792,21 @@ async fn round7_saved_git_large_recreated_file_uses_the_private_comparison() {
             ..
         }
     ));
-    std::fs::write(&file, ("b".repeat(255) + "\n").repeat(140_000)).unwrap();
+    edited.set_len(127 * 1024 * 1024).unwrap();
     assert!(matches!(
         diff().await.unwrap().content,
         DiffContent::TooLarge {
             stats: Some(DiffStats {
-                additions: 140_000,
-                deletions: 140_000,
+                additions: 1,
+                deletions: 3073,
                 binary: false
             }),
             ..
         }
     ));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&file)
-        .unwrap()
-        .set_len(MAX_GIT_COMPARISON_BYTES + 1)
-        .unwrap();
-    assert!(
-        matches!(diff().await, Err(GitError::Unavailable(message)) if message.contains(GIT_COMPARISON_LIMIT))
-    );
-
-    repo.git(&["add", "file"]).await;
-    repo.git(&["commit", "-qm", "above comparison budget"])
-        .await;
-    repo.git(&["rm", "--cached", "file"]).await;
-    std::fs::write(&file, b"small\n").unwrap();
-    assert!(
-        matches!(diff().await, Err(GitError::Unavailable(message)) if message.contains(GIT_COMPARISON_LIMIT))
-    );
+    assert_eq!(std::fs::read(index).unwrap(), index_before);
+    assert!(!repo.root.join(".git/index.lock").exists());
+    assert_eq!(std::fs::read_dir(repo.home.join("tmp")).unwrap().count(), 0);
 }
 
 #[cfg(unix)]

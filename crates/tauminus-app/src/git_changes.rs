@@ -880,7 +880,7 @@ struct Repo {
     empty_tree: &'static str,
     file_mode: bool,
     attr_source: String,
-    tracked_attributes: HashSet<Vec<u8>>,
+    tracked_attributes: HashMap<Vec<u8>, Option<Arc<[u8]>>>,
     read_snapshot: Option<GitReadSnapshot>,
     filters: Vec<String>,
     active_clean_filters: BTreeSet<String>,
@@ -1009,19 +1009,14 @@ impl<'a> GitHost<'a> {
     async fn load_attributes(&mut self) -> Result<(), GitError> {
         let config = self
             .runner
-            .read(
-                &[
-                    "config",
-                    "--null",
-                    "--get-regexp",
-                    r"^(core\.worktree|filter\..*\.(clean|smudge|process|required))$",
-                ],
+            .read_policy(
+                &["config", "--null", "--get-regexp", FILTER_CONFIG_KEYS],
                 MAX_PINNED_FILE_BYTES,
             )
             .await?;
         let (mut names, active_clean_filters) = configured_filters(&config)?;
         let mut tracked_filter_names = BTreeSet::new();
-        let mut paths = HashSet::new();
+        let mut paths = HashMap::new();
         let head = self.ref_oid("HEAD^{commit}").await?;
         if let Some(oid) = &head {
             self.tracked_attributes(oid, &mut tracked_filter_names, &mut paths)
@@ -1051,7 +1046,7 @@ impl<'a> GitHost<'a> {
         &self,
         head: &str,
         names: &mut BTreeSet<String>,
-        paths: &mut HashSet<Vec<u8>>,
+        paths: &mut HashMap<Vec<u8>, Option<Arc<[u8]>>>,
     ) -> Result<(), GitError> {
         let mut request = self.runner.request(
             &[
@@ -1080,27 +1075,28 @@ impl<'a> GitHost<'a> {
             .push(("GIT_LITERAL_PATHSPECS".into(), "0".into()));
         let tree = check(self.runner.read_request(request).await?, false)?;
         let mut records = nul_records(&tree).ok_or_else(invalid_attributes)?;
-        let mut blobs = HashSet::new();
+        let mut blobs = HashMap::<_, Arc<[u8]>>::new();
         while let Some(header) = records.next() {
             let path = records
                 .next()
                 .filter(|path| attribute_path(path))
                 .ok_or_else(invalid_attributes)?;
-            paths.insert(path.to_vec());
             let header = std::str::from_utf8(header).map_err(|_| invalid_attributes())?;
             let [":000000", mode, _, oid, "A"] = header.split(' ').collect::<Vec<_>>()[..] else {
                 return Err(invalid_attributes());
             };
             if !matches!(mode, "100644" | "100755") {
+                paths.insert(path.to_vec(), None);
                 continue;
             }
             if !valid_oid(oid, self.repo().empty_tree.len()) {
                 return Err(invalid_attributes());
             }
-            if !blobs.insert(oid) {
+            if let Some(blob) = blobs.get(oid) {
+                paths.insert(path.to_vec(), Some(Arc::clone(blob)));
                 continue;
             }
-            if blobs.len() > 256 {
+            if blobs.len() == 256 {
                 return Err(invalid_attributes());
             }
             let blob = self.read_attribute_blob(oid).await?;
@@ -1115,6 +1111,9 @@ impl<'a> GitHost<'a> {
                 }
                 Ok(())
             })?;
+            let blob = Arc::<[u8]>::from(blob);
+            blobs.insert(oid, Arc::clone(&blob));
+            paths.insert(path.to_vec(), Some(blob));
         }
         Ok(())
     }
@@ -1323,7 +1322,7 @@ impl<'a> GitHost<'a> {
             .collect::<BTreeSet<_>>();
         for path in nul_records(&files)
             .ok_or_else(unsafe_change)?
-            .chain(self.repo().tracked_attributes.iter().map(Vec::as_slice))
+            .chain(self.repo().tracked_attributes.keys().map(Vec::as_slice))
         {
             let path = std::str::from_utf8(path).map_err(|_| unsafe_change())?;
             let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
@@ -1470,7 +1469,6 @@ impl<'a> GitHost<'a> {
                         head.as_deref().expect("born HEAD"),
                         path,
                         None,
-                        false,
                     )
                     .await;
             }
@@ -1492,11 +1490,8 @@ impl<'a> GitHost<'a> {
                 let (Some(source), Some(head)) = (orig, head.as_deref()) else {
                     return Err(GitParseError::MultipleFiles.into());
                 };
-                let deleted = entries
-                    .clone()
-                    .any(|entry| !entry.staged && entry.state == GitFileState::Deleted);
                 return self
-                    .diff_head_blob_to_worktree(path, head, source, Some(source), deleted)
+                    .diff_head_blob_to_worktree(path, head, source, Some(source))
                     .await;
             }
             result => result?,
@@ -1572,26 +1567,29 @@ impl<'a> GitHost<'a> {
         ignore_comments: bool,
     ) -> Result<(), GitError> {
         let repo = self.repo();
-        let head = if repo.tracked_attributes.contains(path.as_bytes()) {
-            let source = repo.attr_source.trim_start_matches("--attr-source=");
-            Some(
-                self.read_attribute_blob(&format!("{source}:{path}"))
-                    .await?,
-            )
-        } else {
-            None
+        let fallback;
+        let head = match repo.tracked_attributes.get(path.as_bytes()) {
+            Some(Some(blob)) => Some(blob.as_ref()),
+            Some(None) => {
+                let source = repo.attr_source.trim_start_matches("--attr-source=");
+                fallback = self
+                    .read_attribute_blob(&format!("{source}:{path}"))
+                    .await?;
+                Some(fallback.as_slice())
+            }
+            None => None,
         };
         let validate = |bytes: Option<&[u8]>| {
             if ignore_comments {
                 // A changed attribute name can invoke a macro defined in
                 // another file, so compare all rules that Git might apply.
                 if !attribute_rule_lines(bytes.unwrap_or_default())
-                    .eq(attribute_rule_lines(head.as_deref().unwrap_or_default()))
+                    .eq(attribute_rule_lines(head.unwrap_or_default()))
                 {
                     return Err(invalid_attributes());
                 }
-            } else if let Some(head) = &head {
-                if bytes != Some(head.as_slice()) {
+            } else if let Some(head) = head {
+                if bytes != Some(head) {
                     return Err(invalid_attributes());
                 }
             } else if let Some(bytes) = bytes {
@@ -1623,13 +1621,12 @@ impl<'a> GitHost<'a> {
         head: &str,
         head_path: &str,
         orig_path: Option<&str>,
-        deleted: bool,
     ) -> Result<FileDiff, GitError> {
         let finish = |mut diff: FileDiff| {
             diff.orig_path = orig_path.map(str::to_owned);
             diff
         };
-        let binary = self.check_blob_diff_attributes(path, head_path).await?;
+        let (binary, binary_drivers) = self.check_blob_diff_attributes(path, head_path).await?;
         let tree = check(
             self.runner
                 .read(&["ls-tree", "-z", head, "--", head_path], SMALL_OUTPUT)
@@ -1640,20 +1637,41 @@ impl<'a> GitHost<'a> {
             comparison_tree_entry(&tree, head_path, self.repo().empty_tree.len()).ok_or_else(
                 || GitError::Unavailable("HEAD comparison requires a regular Git blob".into()),
             )?;
-        let worktree_file = if deleted {
-            None
-        } else {
-            Some(
-                repo_file(&self.repo().identity.toplevel, path)?
-                    .as_str()
-                    .to_owned(),
-            )
-        };
+        let root = &self.repo().identity.toplevel;
+        let worktree_file = repo_file(root, path)?;
         let mut args = diff_args();
-        // Git 2.56.1 reads stdin twice for --numstat with --patch. Use
-        // private regular files so both passes compare the same bytes.
-        args.extend(["--numstat", "--no-index", "--", "-", "-"]);
+        args.extend(["--numstat", "--", path]);
         let mut request = self.runner.request(&args, DIFF_OUTPUT, true, false);
+        request.argv.splice(
+            1..1,
+            ["-c".into(), "core.splitIndex=false".into()]
+                .into_iter()
+                .chain(
+                    binary_drivers
+                        .into_iter()
+                        .flat_map(|key| ["-c".into(), format!("{key}=true")]),
+                ),
+        );
+        for (end, _) in path.match_indices('/') {
+            let ancestor = repo_file(root, &path[..end])?;
+            let ancestor = ancestor.as_str();
+            match self.runner.exec.dir_identity(ancestor).await {
+                Ok(Some(id)) => request.pins.push(PathPin::Dir {
+                    path: ancestor.into(),
+                    id,
+                }),
+                Ok(None) => (),
+                Err(ExecError::ScopeChanged(_))
+                    if self.runner.exec.path_absent(ancestor).await? =>
+                {
+                    request.pins.push(PathPin::Absent {
+                        path: ancestor.into(),
+                    });
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         request
             .git_snapshot
             .as_mut()
@@ -1661,10 +1679,9 @@ impl<'a> GitHost<'a> {
             .blob_comparison = Some(GitBlobComparison {
             head_object: head_object.to_owned(),
             head_executable,
-            file_mode: self.repo().file_mode,
-            worktree_file,
+            worktree_file: worktree_file.as_str().to_owned(),
         });
-        let out = check(self.runner.read_request(request).await?, true)?;
+        let out = check(self.runner.read_request(request).await?, false)?;
         let mut diff = parse_diff_with_numstat(path, &out.stdout, out.truncated)?;
         if binary && !matches!(diff.content, DiffContent::Empty) {
             diff.content = DiffContent::Binary {
@@ -1681,7 +1698,7 @@ impl<'a> GitHost<'a> {
         &self,
         path: &str,
         head_path: &str,
-    ) -> Result<bool, GitError> {
+    ) -> Result<(bool, Vec<String>), GitError> {
         let attrs = check(
             self.runner
                 .read(
@@ -1713,9 +1730,46 @@ impl<'a> GitHost<'a> {
             return Err(invalid_attributes());
         }
         let (attributes, _) = fields.as_chunks::<3>();
-        let binary = attributes
-            .iter()
-            .any(|[_, name, value]| *name == b"diff" && *value == b"unset");
+        let mut binary = false;
+        let mut drivers = BTreeSet::new();
+        let mut binary_drivers = Vec::new();
+        for [_, name, value] in attributes {
+            if *name != b"diff" {
+                continue;
+            }
+            match *value {
+                b"unset" => binary = true,
+                b"set" | b"unspecified" => (),
+                driver if drivers.insert(driver) => {
+                    let driver = std::str::from_utf8(driver).map_err(|_| invalid_attributes())?;
+                    if driver.is_empty()
+                        || driver.contains('=')
+                        || driver.chars().any(char::is_control)
+                    {
+                        return Err(invalid_attributes());
+                    }
+                    let key = format!("diff.{driver}.binary");
+                    let policy = self
+                        .runner
+                        .read_policy(&["config", "--type=bool", "--get", &key], SMALL_OUTPUT)
+                        .await?;
+                    match (
+                        policy.code,
+                        policy.stdout.as_slice(),
+                        policy.stderr.as_slice(),
+                    ) {
+                        (Some(0), b"true\n" | b"true\r\n", []) if !policy.truncated => {
+                            binary = true;
+                            binary_drivers.push(key);
+                        }
+                        (Some(0), b"false\n" | b"false\r\n", []) | (Some(1), [], [])
+                            if !policy.truncated => {}
+                        _ => return Err(invalid_attributes()),
+                    }
+                }
+                _ => (),
+            }
+        }
         if !binary
             && attributes.iter().any(|[_, name, value]| {
                 *name != b"diff" && !matches!(*value, b"unset" | b"unspecified")
@@ -1725,7 +1779,7 @@ impl<'a> GitHost<'a> {
                 "Git attributes require content conversion for this comparison".into(),
             ));
         }
-        Ok(binary)
+        Ok((binary, binary_drivers))
     }
 
     async fn update_index(
@@ -2732,6 +2786,7 @@ impl<'a> GitHost<'a> {
     }
 }
 
+const FILTER_CONFIG_KEYS: &str = r"^(core\.worktree|filter\..*\.(clean|smudge|process|required))$";
 const DIFF_OUTPUT: usize = MAX_DIFF_BYTES + 8192;
 
 fn file_snapshot(path: String, file: &PinnedFile) -> PathPin {
@@ -2991,7 +3046,7 @@ fn parse_discovery(family: OsFamily, out: &ExecOutput) -> Result<(Repo, [HostPat
             empty_tree,
             file_mode: family == OsFamily::Posix,
             attr_source: format!("--attr-source={empty_tree}"),
-            tracked_attributes: HashSet::new(),
+            tracked_attributes: HashMap::new(),
             read_snapshot: None,
             filters: Vec::new(),
             active_clean_filters: BTreeSet::new(),

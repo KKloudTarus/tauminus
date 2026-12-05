@@ -58,10 +58,9 @@ use crate::hosts::HostBook;
 use crate::ports::{
     BoundHostExec, BoxFuture, ConnectError, ControlChannel, DirIdentity, EntryKind,
     ExecChannelStream, ExecCloseState, ExecError, ExecEvent, ExecOutput, ExecRequest,
-    FolderProblem, FolderScan, GIT_COMPARISON_LIMIT, HostExec, HostFolders,
-    MAX_GIT_COMPARISON_BYTES, MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES, OutputLimit,
-    PathPin, PinnedFile, Prompter, RemoteEntry, SftpError, SftpPort, SshConnection, SubFolder,
-    TerminalStream, exec_cancelled,
+    FolderProblem, FolderScan, HostExec, HostFolders, MAX_GIT_INDEX_SNAPSHOT_BYTES,
+    MAX_PINNED_FILE_BYTES, OutputLimit, PathPin, PinnedFile, Prompter, RemoteEntry, SftpError,
+    SftpPort, SshConnection, SubFolder, TerminalStream, exec_cancelled,
 };
 use crate::vault::Vault;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -1590,15 +1589,6 @@ impl BoundHostExec for SshBoundExec {
             {
                 return Err(pin_changed());
             }
-            if request
-                .git_snapshot
-                .as_ref()
-                .is_some_and(|policy| policy.blob_comparison.is_some())
-                && output.code == Some(123)
-                && output.stdout == GIT_COMPARISON_LIMIT.as_bytes()
-            {
-                return Err(ExecError::Spawn(GIT_COMPARISON_LIMIT.into()));
-            }
             if !request.pins.is_empty() {
                 let mut verify =
                     ExecRequest::new(vec!["true".into()]).limited(128, request.timeout);
@@ -1768,9 +1758,13 @@ fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
         || !request.pins.is_empty()
         || !request.dispatch_pins.is_empty();
     let scrub_git_config = extended && request.env_remove.iter().any(|name| name == "GIT_CONFIG*");
+    let comparison = request
+        .git_snapshot
+        .as_ref()
+        .is_some_and(|policy| policy.blob_comparison.is_some());
     for name in &request.env_remove {
         if (scrub_git_config && name == "GIT_CONFIG*")
-            || (request.git_index_transaction.is_some() && name == "GIT_INDEX_FILE")
+            || ((request.git_index_transaction.is_some() || comparison) && name == "GIT_INDEX_FILE")
         {
             continue;
         }
@@ -1778,7 +1772,9 @@ fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
         words.push(name.trim_end_matches('*').to_owned());
     }
     for (name, value) in &request.env {
-        words.push(format!("{name}={value}"));
+        if !comparison || name != "GIT_INDEX_FILE" {
+            words.push(format!("{name}={value}"));
+        }
     }
     words.extend(request.argv.iter().cloned());
     if extended {
@@ -1817,7 +1813,6 @@ fn extended_remote_command(
     let buffered = request.atomic_stdin && request.stdin.is_some();
     let snapshot = request.git_snapshot.as_ref();
     let transaction = request.git_index_transaction.as_ref();
-    let blob = snapshot.and_then(|snapshot| snapshot.blob_comparison.as_ref());
     if buffered || snapshot.is_some() || transaction.is_some() {
         script.push_str(concat!(
             r#"tmpsrc=; payload=; sn=; ti=; index_lock=; head_lock=; ref_lock=; packed_lock=; ref_dirs=; cleanup() { "#,
@@ -1848,10 +1843,6 @@ fn extended_remote_command(
         .map(|policy| policy.git_dir_argument(&words).ok_or_else(pin_changed))
         .transpose()?;
     let replacement_excludes = snapshot.and_then(|policy| policy.excludes_file_argument(&words));
-    let replacement_blob = snapshot.and_then(|policy| policy.blob_arguments(&words));
-    if blob.is_some() && replacement_blob.is_none() {
-        return Err(pin_changed());
-    }
     let pin_count = request.pins.len() + request.dispatch_pins.len();
     if let Some(transaction) = transaction {
         if !buffered || snapshot.is_some() {
@@ -1874,7 +1865,6 @@ fn extended_remote_command(
                 pin_count,
                 replacement_index.expect("Git directory argument"),
                 replacement_excludes,
-                replacement_blob,
             )?;
         }
         match (snapshot.is_some(), buffered) {
@@ -2025,7 +2015,6 @@ fn append_remote_snapshot(
     offset: usize,
     replacement_index: usize,
     replacement_excludes: Option<usize>,
-    replacement_blob: Option<usize>,
 ) -> Result<(), ExecError> {
     use std::fmt::Write as _;
     let policy = request.git_snapshot.as_ref().ok_or_else(pin_changed)?;
@@ -2069,24 +2058,27 @@ fn append_remote_snapshot(
     script.push_str(concat!(
         r#"snapshot_file() { copy_git_file "$1" "$2"; if test -f "$2"; then chmod 444 "$2" || exit 125; fi; }; "#,
         r#"for name in packed-refs shallow info/exclude; do snapshot_file "$cdpath/$name" "$sc/$name"; done; "#,
-        r#"for name in index gitdir MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD REBASE_HEAD BISECT_LOG; do snapshot_file "$gd/$name" "$sg/$name"; done; "#,
-        r#"for entry in "$gd"/sharedindex.*; do snapshot_file "$entry" "$sg/${entry##*/}"; done; "#,
+        r#"for name in gitdir MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD REBASE_HEAD BISECT_LOG; do snapshot_file "$gd/$name" "$sg/$name"; done; "#,
     ));
-    let comparison = if let Some(index) = replacement_blob {
-        let offset = offset + 5 + usize::from(replacement_excludes.is_some());
-        let comparison = policy.blob_comparison.as_ref().ok_or_else(pin_changed)?;
-        append_remote_blob_comparison(script, words, comparison, offset, env_count)?;
-        format!(
-            concat!(
-                r#"if test "$index" = "{}"; then word=$sn/before; fi; "#,
-                r#"if test "$index" = "{}"; then word=$after; fi; "#,
-            ),
-            index,
-            index + 1
-        )
-    } else {
-        String::new()
-    };
+    if policy.blob_comparison.is_none() {
+        script.push_str(concat!(
+            r#"snapshot_file "$gd/index" "$sg/index"; "#,
+            r#"for entry in "$gd"/sharedindex.*; do snapshot_file "$entry" "$sg/${entry##*/}"; done; "#,
+        ));
+    }
+    let comparison = policy
+        .blob_comparison
+        .as_ref()
+        .map(|comparison| {
+            let (command, record) = comparison
+                .index_info(&request.argv)
+                .ok_or_else(pin_changed)?;
+            let offset = offset + 5 + usize::from(replacement_excludes.is_some());
+            words.splice(offset..offset, [record, comparison.worktree_file.clone()]);
+            script.push_str("record=$1; operand=$2; shift 2; ");
+            Ok::<_, ExecError>(command)
+        })
+        .transpose()?;
     let excludes = replacement_excludes.map_or_else(String::new, |index| {
         format!(
             r#"if test "$index" = "{index}"; then word=core.excludesFile=$sc/global-exclude; fi; "#
@@ -2094,81 +2086,27 @@ fn append_remote_snapshot(
     });
     let _ = write!(
         script,
-        r#"index=0; for word do if test "$index" = "{replacement_index}"; then word=$sg; fi; {excludes}{comparison}shift; set -- "$@" "$word"; index=$((index + 1)); done; "#
+        r#"index=0; for word do if test "$index" = "{replacement_index}"; then word=$sg; fi; {excludes}shift; set -- "$@" "$word"; index=$((index + 1)); done; "#
     );
-    Ok(())
-}
-
-fn append_remote_blob_comparison(
-    script: &mut String,
-    words: &mut Vec<String>,
-    comparison: &crate::ports::GitBlobComparison,
-    offset: usize,
-    env_count: usize,
-) -> Result<(), ExecError> {
-    use std::fmt::Write as _;
-    let object = &comparison.head_object;
-    if !matches!(object.len(), 40 | 64) || !object.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(pin_changed());
-    }
-    // Reuse the isolated command environment for cat-file, including the
-    // transport and lazy-fetch restrictions. Keep the two operand budgets independent.
-    words.insert(offset, object.clone());
-    let _ = write!(
-        script,
-        "object=$1; shift; cap={MAX_GIT_COMPARISON_BYTES}; comparison_limit() {{ printf '%s' '{GIT_COMPARISON_LIMIT}'; exit 123; }}; ",
-    );
-    if let Some(path) = &comparison.worktree_file {
-        let (parent, name) = path.rsplit_once('/').ok_or_else(pin_changed)?;
-        let parent = if parent.is_empty() { "/" } else { parent };
-        let name = format!("./{name}");
-        let file_offset = offset + 1;
-        words.splice(file_offset..file_offset, [parent.to_owned(), name]);
+    if let Some(command) = comparison {
+        let prefix = env_count + command;
         let _ = write!(
             script,
             concat!(
-                r#"wp=$1; file=$2; shift 2; after=$sn/after; "#,
-                r#"copy_comparison() (cd -P -- "$wp" && test "$(pwd -P)" = "$wp" || scope_changed; p=$file; "#,
-                r#"file_id() {{ {REMOTE_FILE_ID}; }}; "#,
-                r#"file_stat() {{ stat -c '%s:%a:%y:%z' -- "$p" 2>/dev/null || stat -f '%z:%Lp:%m:%c' -- "$p" 2>/dev/null; }}; "#,
-                r#"id=$(file_id) && details=$(file_stat) || scope_changed; "#,
-                r#"size=${{details%%:*}}; mode=${{details#*:}}; mode=${{mode%%:*}}; "#,
-                r#"case "$size" in ''|*[!0-9]*) scope_changed;; esac; "#,
-                r#"test "${{#size}}" -le 9 && test "$size" -le "$cap" || comparison_limit; "#,
-                r#"case "$mode" in ''|*[!0-7]*) scope_changed;; esac; "#,
-                r#"(exec 4<"$p" && test "$(file_id)" = "$id" && head -c "$((cap + 1))" <&4 >"$after") || scope_changed; "#,
-                r#"bytes=$(wc -c <"$after") || exit 125; test "$((bytes))" -le "$cap" || comparison_limit; "#,
-                r#"test "$((bytes))" = "$size" && test "$(file_id)" = "$id" && test "$(file_stat)" = "$details" && test "$(pwd -P)" = "$wp" || scope_changed; "#,
-                r#"if test {file_mode} = true && test "$((0$mode & 0100))" != 0; then chmod 555 "$after"; else chmod 444 "$after"; fi); "#,
-                r#"copy_comparison || exit $?; "#,
+                r#"export GIT_INDEX_FILE="$sn/cmp-idx"; "#,
+                r#"seed_index() {{ n={prefix}; for arg do if test "$n" = 0; then break; fi; "#,
+                r#"shift; set -- "$@" "$arg"; n=$((n - 1)); done; shift "$(($# - {prefix}))"; "#,
+                r#"printf '%s\000' "$record" | "$@" update-index -z --index-info >/dev/null; }}; "#,
+                r#"seed_index "$@" || exit 125; "#,
+                r#"p=$operand; parent=${{p%/*}}; test -n "$parent" || parent=/; "#,
+                r#"while test ! -e "$parent" && ! test -L "$parent"; do parent=${{parent%/*}}; test -n "$parent" || parent=/; done; "#,
+                r#"(cd -P -- "$parent" && test "$(pwd -P)" = "$parent") && "#,
+                r#"{{ {{ {absent}; }} || {{ test -f "$p" && ! test -L "$p"; }}; }} || scope_changed; "#,
             ),
-            REMOTE_FILE_ID = REMOTE_FILE_ID,
-            file_mode = comparison.file_mode,
+            prefix = prefix,
+            absent = REMOTE_PATH_ABSENT,
         );
-    } else {
-        script.push_str("after=/dev/null; ");
     }
-    let mode = if comparison.file_mode && comparison.head_executable {
-        "555"
-    } else {
-        "444"
-    };
-    let _ = write!(
-        script,
-        concat!(
-            r#"extract_blob() {{ n={env_count}; for arg do if test "$n" = 0; then break; fi; "#,
-            r#"shift; set -- "$@" "$arg"; n=$((n - 1)); done; shift "$(($# - {env_count}))"; "#,
-            r#""$@" git --git-dir "$sg" cat-file "$blob_action" "$object"; }}; "#,
-            r#"blob_action=-s; size=$(extract_blob "$@") || exit 125; "#,
-            r#"case "$size" in ''|*[!0-9]*) exit 125;; esac; "#,
-            r#"test "${{#size}}" -le 9 && test "$size" -le "$cap" || comparison_limit; "#,
-            r#"blob_action=blob; {{ extract_blob "$@" && : >"$sn/blob-ok"; }} | head -c "$((cap + 1))" >"$sn/before" || exit 125; "#,
-            r#"bytes=$(wc -c <"$sn/before") || exit 125; test "$((bytes))" -le "$cap" || comparison_limit; "#,
-            r#"test "$((bytes))" = "$size" && test -f "$sn/blob-ok" && chmod {mode} "$sn/before" || exit 125; "#,
-        ),
-        env_count = env_count,
-        mode = mode,
-    );
     Ok(())
 }
 

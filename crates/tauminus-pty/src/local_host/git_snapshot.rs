@@ -8,14 +8,8 @@ use std::os::unix::fs::{DirBuilderExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{
-    ExecError, ExecRequest, GitReadSnapshot, PathPin, directory_pin, inspect_file,
-    open_pinned_file, spawn_process,
-};
-use tauminus_app::ports::{
-    GIT_COMPARISON_LIMIT, MAX_GIT_COMPARISON_BYTES, MAX_GIT_INDEX_SNAPSHOT_BYTES, sha256_hex,
-};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use super::{ExecError, ExecRequest, GitReadSnapshot, PathPin, inspect_file, open_pinned_file};
+use tauminus_app::ports::{MAX_GIT_INDEX_SNAPSHOT_BYTES, sha256_hex};
 
 /// Owns the private Git directory through command exit and cancellation.
 pub(super) struct GitSnapshotDir(PathBuf);
@@ -100,7 +94,6 @@ impl GitSnapshotDir {
                 source,
                 git.as_path(),
                 &[
-                    "index",
                     "gitdir",
                     "MERGE_HEAD",
                     "CHERRY_PICK_HEAD",
@@ -120,18 +113,8 @@ impl GitSnapshotDir {
                 .map_err(setup_failed)?;
             }
         }
-        for entry in fs::read_dir(source).map_err(setup_failed)? {
-            let entry = entry.map_err(setup_failed)?;
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("sharedindex.") {
-                remaining -= copy_metadata_file(
-                    &entry.path(),
-                    &git.join(name),
-                    remaining,
-                    CopyMode::ReadOnly,
-                )
-                .map_err(setup_failed)?;
-            }
+        if policy.blob_comparison.is_none() {
+            copy_index_snapshot(source, &git, remaining).map_err(setup_failed)?;
         }
         git.to_str()
             .ok_or_else(changed)?
@@ -169,181 +152,104 @@ impl GitSnapshotDir {
         &self.0
     }
 
-    pub(super) async fn prepare_blob_comparison(
+    pub(super) fn comparison_index_request(
         &self,
         request: &mut ExecRequest,
-        deadline: tokio::time::Instant,
-        cancellation: impl Future<Output = ()>,
-    ) -> Result<(), ExecError> {
-        let policy = request.git_snapshot.as_ref().ok_or_else(changed)?;
-        let comparison = policy.blob_comparison.as_ref().ok_or_else(changed)?;
-        let argv = &mut request.argv;
-        let start = policy.blob_arguments(argv).ok_or_else(changed)?;
-        let before = self.0.join("before");
-        let after = if let Some(source) = &comparison.worktree_file {
-            let source = Path::new(source);
-            let parent = source.parent().ok_or_else(changed)?;
-            let root = argv
-                .windows(2)
-                .find(|pair| pair[0] == "--work-tree")
-                .map(|pair| Path::new(&pair[1]))
-                .ok_or_else(changed)?;
-            let relative = parent.strip_prefix(root).map_err(|_| changed())?;
-            if !relative
-                .components()
-                .all(|component| matches!(component, std::path::Component::Normal(_)))
-            {
-                return Err(changed());
-            }
-            let canonical_parent = fs::canonicalize(parent).map_err(|_| changed())?;
-            if canonical_parent
-                != fs::canonicalize(root)
-                    .map_err(|_| changed())?
-                    .join(relative)
-            {
-                return Err(changed());
-            }
-            let parent_id = directory_pin(parent)?;
-            let after = self.0.join("after");
-            copy_metadata_file(
-                source,
-                &after,
-                MAX_GIT_COMPARISON_BYTES,
-                CopyMode::Comparison {
-                    file_mode: comparison.file_mode,
-                },
-            )
-            .map_err(setup_failed)?;
-            if !after.is_file() || directory_pin(parent)? != parent_id {
-                return Err(changed());
-            }
-            after
-        } else {
-            PathBuf::from("/dev/null")
-        };
-        let git_dir = argv
-            .windows(2)
-            .find(|pair| pair[0] == "--git-dir")
-            .map(|pair| &pair[1])
+    ) -> Result<ExecRequest, ExecError> {
+        let comparison = request
+            .git_snapshot
+            .as_ref()
+            .and_then(|policy| policy.blob_comparison.as_ref())
             .ok_or_else(changed)?;
-        let object = &comparison.head_object;
-        if !matches!(object.len(), 40 | 64) || !object.bytes().all(|byte| byte.is_ascii_hexdigit())
+        let (command, record) = comparison.index_info(&request.argv).ok_or_else(changed)?;
+        let index = self.0.join("cmp-idx");
+        request.env_remove.retain(|name| name != "GIT_INDEX_FILE");
+        request.env.retain(|(name, _)| name != "GIT_INDEX_FILE");
+        request.env.push((
+            "GIT_INDEX_FILE".into(),
+            index.to_str().ok_or_else(changed)?.into(),
+        ));
+
+        let mut setup = ExecRequest::new(request.argv[..command].to_vec());
+        setup
+            .argv
+            .extend(["update-index", "-z", "--index-info"].map(str::to_owned));
+        let mut input = record.into_bytes();
+        input.push(0);
+        setup.stdin = Some(input);
+        setup.atomic_stdin = true;
+        setup.max_stderr = request.max_stderr;
+        setup.env.clone_from(&request.env);
+        setup.env_remove.clone_from(&request.env_remove);
+        setup.pins.clone_from(&request.pins);
+        Ok(setup)
+    }
+}
+
+pub(super) fn verify_comparison_file(request: &ExecRequest) -> Result<(), ExecError> {
+    let comparison = request
+        .git_snapshot
+        .as_ref()
+        .and_then(|policy| policy.blob_comparison.as_ref())
+        .ok_or_else(changed)?;
+    let file = Path::new(&comparison.worktree_file);
+    let root = request
+        .argv
+        .windows(2)
+        .find(|pair| pair[0] == "--work-tree")
+        .map(|pair| Path::new(&pair[1]))
+        .ok_or_else(changed)?;
+    let parent = file.parent().ok_or_else(changed)?;
+    let canonical_root = fs::canonicalize(root).map_err(|_| changed())?;
+    for ancestor in parent.ancestors() {
+        let relative = ancestor.strip_prefix(root).map_err(|_| changed())?;
+        if !relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
         {
             return Err(changed());
         }
-        let blob_request = |action: &str| {
-            let mut blob = ExecRequest::new(
-                ["git", "--git-dir", git_dir, "cat-file", action, object]
-                    .map(str::to_owned)
-                    .to_vec(),
-            );
-            blob.env.clone_from(&request.env);
-            blob.env_remove.clone_from(&request.env_remove);
-            blob.pins.clone_from(&request.pins);
-            blob
-        };
-        tokio::pin!(cancellation);
-        let size = Box::pin(blob_size(
-            blob_request("-s"),
-            deadline,
-            cancellation.as_mut(),
-        ))
-        .await?;
-        extract_blob(
-            &blob_request("blob"),
-            &before,
-            comparison.file_mode && comparison.head_executable,
-            size,
-            deadline,
-            cancellation,
-        )
-        .await?;
-        before
-            .to_str()
-            .ok_or_else(changed)?
-            .clone_into(&mut argv[start]);
-        after
-            .to_str()
-            .ok_or_else(changed)?
-            .clone_into(&mut argv[start + 1]);
-        Ok(())
+        if fs::symlink_metadata(ancestor).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
+            continue;
+        }
+        if fs::canonicalize(ancestor).map_err(|_| changed())? != canonical_root.join(relative) {
+            return Err(changed());
+        }
+        break;
+    }
+    match open_pinned_file(file) {
+        Ok(_) => Ok(()),
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                && fs::symlink_metadata(file)
+                    .is_err_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(())
+        }
+        Err(_) => Err(changed()),
     }
 }
 
-async fn blob_size(
-    mut request: ExecRequest,
-    deadline: tokio::time::Instant,
-    cancellation: impl Future<Output = ()>,
-) -> Result<u64, ExecError> {
-    request.max_output = 64;
-    let (mut child, _, stdout, stderr, group) = spawn_process(&request)?;
-    let output = tokio::select! {
-        biased;
-        () = cancellation => Err(ExecError::Cancelled),
-        result = tokio::time::timeout_at(deadline, super::collect(&mut child, stdout, stderr, &request, &group)) =>
-            result.unwrap_or(Err(ExecError::TimedOut)),
-    };
-    let output = match output {
-        Ok(output) => output,
-        Err(error) => {
-            group.cancel(&mut child).await;
-            return Err(error);
+fn copy_index_snapshot(source: &Path, git: &Path, mut remaining: u64) -> io::Result<()> {
+    remaining -= copy_metadata_file(
+        &source.join("index"),
+        &git.join("index"),
+        remaining,
+        CopyMode::ReadOnly,
+    )?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("sharedindex.") {
+            remaining -= copy_metadata_file(
+                &entry.path(),
+                &git.join(name),
+                remaining,
+                CopyMode::ReadOnly,
+            )?;
         }
-    };
-    let size = std::str::from_utf8(&output.stdout)
-        .ok()
-        .and_then(|text| text.trim_end().parse::<u64>().ok())
-        .filter(|_| output.code == Some(0) && !output.truncated)
-        .ok_or_else(|| {
-            ExecError::Spawn("could not determine the HEAD blob size for comparison".into())
-        })?;
-    if size > MAX_GIT_COMPARISON_BYTES {
-        return Err(ExecError::Spawn(GIT_COMPARISON_LIMIT.into()));
     }
-    Ok(size)
-}
-
-async fn extract_blob(
-    request: &ExecRequest,
-    before: &Path,
-    executable: bool,
-    size: u64,
-    deadline: tokio::time::Instant,
-    cancellation: impl Future<Output = ()>,
-) -> Result<(), ExecError> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(before)
-        .map_err(setup_failed)?;
-    let mut writer = tokio::fs::File::from_std(file.try_clone().map_err(setup_failed)?);
-    let (mut child, _, stdout, _, group) = spawn_process(request)?;
-    let work = async {
-        let bytes = tokio::io::copy(&mut stdout.take(MAX_GIT_COMPARISON_BYTES + 1), &mut writer)
-            .await
-            .map_err(setup_failed)?;
-        if bytes > MAX_GIT_COMPARISON_BYTES {
-            return Err(ExecError::Spawn(GIT_COMPARISON_LIMIT.into()));
-        }
-        writer.flush().await.map_err(setup_failed)?;
-        if super::child_code(&mut child).await.map_err(setup_failed)? != Some(0) || bytes != size {
-            return Err(ExecError::Spawn(
-                "could not extract the HEAD blob for comparison".into(),
-            ));
-        }
-        readonly(&file, executable).map_err(setup_failed)
-    };
-    let result = tokio::select! {
-        biased;
-        () = cancellation => Err(ExecError::Cancelled),
-        result = tokio::time::timeout_at(deadline, work) => result.unwrap_or(Err(ExecError::TimedOut)),
-    };
-    if result.is_err() {
-        group.cancel(&mut child).await;
-        // Flush any Tokio file operation still in flight before deleting the snapshot.
-        let _ = writer.flush().await;
-    }
-    result
+    Ok(())
 }
 
 fn changed() -> ExecError {
@@ -365,19 +271,17 @@ fn write_readonly(path: &Path, bytes: &[u8]) -> Result<(), ExecError> {
         .open(path)
         .map_err(setup_failed)?;
     file.write_all(bytes).map_err(setup_failed)?;
-    readonly(&file, false).map_err(setup_failed)
+    readonly(&file).map_err(setup_failed)
 }
 
-fn readonly(file: &fs::File, executable: bool) -> io::Result<()> {
+fn readonly(file: &fs::File) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = if executable { 0o555 } else { 0o444 };
-        file.set_permissions(fs::Permissions::from_mode(mode))
+        file.set_permissions(fs::Permissions::from_mode(0o444))
     }
     #[cfg(windows)]
     {
-        let _ = executable;
         let mut permissions = file.metadata()?.permissions();
         permissions.set_readonly(true);
         file.set_permissions(permissions)
@@ -388,7 +292,6 @@ fn readonly(file: &fs::File, executable: bool) -> io::Result<()> {
 pub(super) enum CopyMode {
     ReadOnly,
     Writable,
-    Comparison { file_mode: bool },
 }
 
 pub(super) fn copy_metadata_file(
@@ -405,11 +308,7 @@ pub(super) fn copy_metadata_file(
     let metadata = file.metadata()?;
     if metadata.len() > cap {
         return Err(io::Error::other(
-            if matches!(mode, CopyMode::Comparison { .. }) {
-                GIT_COMPARISON_LIMIT
-            } else {
-                "Git metadata exceeds the snapshot size limit"
-            },
+            "Git metadata exceeds the snapshot size limit",
         ));
     }
     let mut copy = OpenOptions::new()
@@ -417,9 +316,6 @@ pub(super) fn copy_metadata_file(
         .create_new(true)
         .open(destination)?;
     let bytes = io::copy(&mut (&file).take(cap + 1), &mut copy)?;
-    if bytes > cap && matches!(mode, CopyMode::Comparison { .. }) {
-        return Err(io::Error::other(GIT_COMPARISON_LIMIT));
-    }
     let modified = metadata.modified()?;
     let current = file.metadata()?;
     if bytes != metadata.len()
@@ -431,16 +327,8 @@ pub(super) fn copy_metadata_file(
         return Err(io::Error::other("Git metadata changed during the snapshot"));
     }
     copy.set_modified(modified)?;
-    if mode != CopyMode::Writable {
-        #[cfg(unix)]
-        let executable = {
-            use std::os::unix::fs::PermissionsExt as _;
-            matches!(mode, CopyMode::Comparison { file_mode: true })
-                && metadata.permissions().mode() & 0o100 != 0
-        };
-        #[cfg(windows)]
-        let executable = false;
-        readonly(&copy, executable)?;
+    if mode == CopyMode::ReadOnly {
+        readonly(&copy)?;
     }
     Ok(bytes)
 }
