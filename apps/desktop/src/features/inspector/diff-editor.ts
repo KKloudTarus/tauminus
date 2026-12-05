@@ -123,7 +123,7 @@ export async function mountDiff(
       const source = rows[row];
       return source && { hunk, row, column: source.text.length };
     }
-    const code = element.closest("code");
+    const code = element.closest(".diff-record")?.querySelector("code");
     const deleted = element.closest<HTMLElement>(".cm-deletedChunk > .cm-deletedLine");
     const editorRoot = element.closest<HTMLElement>(".cm-editor");
     const editor = editorRoot && EditorView.findFromDOM(editorRoot);
@@ -133,6 +133,7 @@ export async function mountDiff(
       const prefix = document.createRange();
       prefix.selectNodeContents(line);
       prefix.setEnd(node, offset);
+      // A boundary in the row's number or sign precedes the first source character.
       column = prefix.toString().length;
       if (code) row = Array.from(body.querySelectorAll("code")).indexOf(code);
       else {
@@ -257,22 +258,34 @@ export async function mountDiff(
     },
     { signal },
   );
-  function pinDeletedAnchor() {
+  function pinSelectionEndpoints() {
     const selection = document.getSelection();
-    const anchor = selection?.anchorNode;
-    const element = anchor instanceof HTMLElement ? anchor : anchor?.parentElement;
-    const widget = element?.closest<HTMLElement>(".cm-deletedChunk");
-    const root = widget?.closest<HTMLElement>(".cm-editor");
-    const editor = root && EditorView.findFromDOM(root);
-    // CodeMirror can otherwise recycle this widget inside a still-mounted
-    // hunk as the viewport moves, collapsing the browser's original anchor.
-    if (widget && editor && parent.contains(widget)) {
-      const pos = editor.posAtDOM(widget);
-      if (editor.state.selection.main.head !== pos) editor.dispatch({ selection: { anchor: pos } });
+    if (!selection || !parent.contains(selection.anchorNode)) return;
+    // CodeMirror retains the lines at both ends of its own selection while
+    // scrolling. A browser selection can span two editors or two rows in one.
+    const pinned = new Map<EditorView, { anchor: number; head: number }>();
+    for (const [node, offset] of [
+      [selection.anchorNode, selection.anchorOffset],
+      [selection.focusNode, selection.focusOffset],
+    ] as const) {
+      if (!node || !parent.contains(node)) continue;
+      const element = node instanceof HTMLElement ? node : node.parentElement;
+      const root = element?.closest<HTMLElement>(".cm-editor");
+      const editor = root && EditorView.findFromDOM(root);
+      if (!editor || !editor.contentDOM.contains(node)) continue;
+      const widget = element?.closest(".cm-deletedChunk");
+      const pos = widget ? editor.posAtDOM(widget) : editor.posAtDOM(node, offset);
+      const existing = pinned.get(editor);
+      if (existing) existing.head = pos;
+      else pinned.set(editor, { anchor: pos, head: pos });
+    }
+    for (const [editor, range] of pinned) {
+      const { anchor, head } = editor.state.selection.main;
+      if (anchor !== range.anchor || head !== range.head) editor.dispatch({ selection: range });
     }
   }
-  document.addEventListener("selectionchange", pinDeletedAnchor, { signal });
-  parent.closest(".git-diff-tab")?.addEventListener("scroll", pinDeletedAnchor, { signal });
+  document.addEventListener("selectionchange", pinSelectionEndpoints, { signal });
+  parent.closest(".git-diff-tab")?.addEventListener("scroll", pinSelectionEndpoints, { signal });
   const observer = new IntersectionObserver(
     (entries) => {
       for (const { target, isIntersecting } of entries) {

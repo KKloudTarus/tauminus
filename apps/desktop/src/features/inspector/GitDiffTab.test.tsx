@@ -235,26 +235,35 @@ it.each([
   );
   const panel = view.getByRole("region", { name: "Diff for long.ts" }).element();
   const selection = document.getSelection()!;
-  const findEnd = async (last: boolean, marker: boolean) => {
+  type Surface = "code" | "marker" | "coordinate" | "sign";
+  const findEnd = async (last: boolean, surface: Surface) => {
     const section = "section:" + (last ? "last" : "first") + "-of-type ";
-    const atMarker = last && marker;
-    const selector =
-      section + (atMarker ? "small" : last && eof === "changed" ? "code" : ".cm-line");
+    const atMarker = last && surface === "marker";
+    const margin = last && (surface === "coordinate" || surface === "sign");
+    const surfaces = {
+      code: eof === "changed" ? "code" : ".cm-line",
+      marker: "small",
+      coordinate: ".diff-record.addition > .diff-coordinate",
+      sign: ".diff-record.addition > .diff-coordinate + span",
+    };
+    const selector = section + (last ? surfaces[surface] : ".cm-line");
     const label = atMarker ? "No newline at end of file" : last ? "new 127" : "new 0";
     const line = await vi.waitFor(() => {
       panel.scrollTop = last ? panel.scrollHeight : 0;
-      const el = [...panel.querySelectorAll(selector)].find((n) => n.textContent === label);
+      const el = [...panel.querySelectorAll(selector)].find(
+        (n) => margin || n.textContent === label,
+      );
       expect(el).toBeDefined();
       return el!;
     });
     const text = document.createTreeWalker(line, NodeFilter.SHOW_TEXT).nextNode()!;
-    return { text, offset: last ? 2 : 1 };
+    return { text, offset: margin ? 1 : last ? 2 : 1 };
   };
   const paste = view.getByRole("textbox", { name: "Paste target" });
-  const checkCopy = async (backwards: boolean, marker: boolean) => {
-    const anchor = await findEnd(backwards, marker);
+  const checkCopy = async (backwards: boolean, surface: Surface) => {
+    const anchor = await findEnd(backwards, surface);
     selection.collapse(anchor.text, anchor.offset);
-    const focus = await findEnd(!backwards, marker);
+    const focus = await findEnd(!backwards, surface);
     expect(selection.anchorNode).toBe(anchor.text);
     selection.extend(focus.text, focus.offset);
     expect(selection.toString().slice(0, 8)).toMatch(/^ew 0/);
@@ -273,21 +282,33 @@ it.each([
         return [hunk.header].concat(lines.map((line) => line.text));
       })
       .join("\n");
-    const end = marker ? (eof === "changed" ? "old 127" : "final context") : "new 127";
-    const endOffset = marker ? end.length : 2;
+    const end =
+      surface === "marker" ? (eof === "changed" ? "old 127" : "final context") : "new 127";
+    const endOffset = surface === "marker" ? end.length : surface === "code" ? 2 : 0;
     await expect
       .element(paste)
       .toHaveValue(full.slice(full.indexOf("new 0") + 1, full.lastIndexOf(end) + endOffset));
     expect(panel.querySelectorAll(".cm-editor").length).toBeLessThan(64);
   };
-  await checkCopy(false, false);
-  await checkCopy(false, true);
-  await checkCopy(true, true);
+  await checkCopy(false, "code");
+  await checkCopy(false, "marker");
+  await checkCopy(true, "marker");
+  if (eof === "changed") {
+    await checkCopy(false, "coordinate");
+    await checkCopy(true, "coordinate");
+    await checkCopy(false, "sign");
+    await checkCopy(true, "sign");
+  }
 });
 
-it.each(["forward", "backward"])(
-  "copies %s from a unified deleted widget across virtualized lines",
-  async (direction) => {
+it.each([
+  ["forward", "different hunks"],
+  ["backward", "different hunks"],
+  ["forward", "one hunk"],
+  ["backward", "one hunk"],
+])(
+  "copies %s from a unified deleted widget after scrolling within %s",
+  async (direction, location) => {
     const git = new FakeGitClient();
     const tail = Array.from({ length: 250 }, (_, i) => ({
       kind: "context" as const,
@@ -341,6 +362,28 @@ it.each(["forward", "backward"])(
         ],
       },
     ];
+    const sameHunk = location === "one hunk";
+    if (sameHunk) {
+      const first = hunks[0]!;
+      hunks.pop();
+      first.header = "@@ -1,254 +1,253 @@";
+      first.lines.push(
+        {
+          kind: "deletion",
+          oldLine: ++first.oldCount,
+          newLine: null,
+          text: "before",
+          noNewline: false,
+        },
+        {
+          kind: "addition",
+          oldLine: null,
+          newLine: ++first.newCount,
+          text: "finish",
+          noNewline: false,
+        },
+      );
+    }
     vi.spyOn(git, "diff").mockResolvedValue({
       path: "widget.ts",
       origPath: null,
@@ -353,14 +396,16 @@ it.each(["forward", "backward"])(
       </div>,
     );
     const panel = view.getByRole("region", { name: "Diff for widget.ts" }).element();
-    const endpoint = (deleted: boolean) =>
+    const endpoint = (first: boolean) =>
       vi.waitFor(() => {
-        panel.scrollTop = deleted ? 0 : panel.scrollHeight;
-        const selector = deleted
+        panel.scrollTop = first ? 0 : panel.scrollHeight;
+        const selector = first
           ? "section:first-of-type .cm-deletedChunk .cm-deletedLine:nth-child(2) del span"
-          : "section:last-of-type .cm-line";
+          : sameHunk
+            ? ".cm-deletedLine"
+            : "section:last-of-type .cm-line";
         const element = [...panel.querySelectorAll(selector)].find(
-          (el) => el.textContent === (deleted ? "const" : "finish"),
+          (el) => el.textContent === (first ? "const" : sameHunk ? "before" : "finish"),
         );
         expect(element).toBeDefined();
         return document.createTreeWalker(element!, NodeFilter.SHOW_TEXT).nextNode()!;
@@ -371,7 +416,16 @@ it.each(["forward", "backward"])(
     selection.collapse(anchor, 2);
     const focus = await endpoint(!forward);
     selection.extend(focus, 2);
+    panel.scrollTop = panel.scrollHeight / 2;
+    await vi.waitFor(() =>
+      expect(
+        [...panel.querySelectorAll(".cm-line")].some((line) =>
+          /^unchanged 1[0-4]\d$/.test(line.textContent ?? ""),
+        ),
+      ).toBe(true),
+    );
     expect(selection.anchorNode).toBe(anchor);
+    expect(selection.focusNode).toBe(focus);
     expect(panel.querySelectorAll(".cm-line").length).toBeLessThan(tail.length);
     await userEvent.keyboard("{Control>}c{/Control}");
     const paste = view.getByRole("textbox", { name: "Paste target" });
@@ -384,9 +438,7 @@ it.each(["forward", "backward"])(
           "nst deletedSecond = 2;",
           "let replacement = 0;",
           ...tail.map((line) => line.text),
-          hunks[1]!.header,
-          "before",
-          "fi",
+          ...(sameHunk ? ["be"] : [hunks[1]!.header, "before", "fi"]),
         ].join("\n"),
       );
   },
