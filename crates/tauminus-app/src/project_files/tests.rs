@@ -14,8 +14,8 @@ use crate::ports::{
     ProjectReadHandle, ProjectStage, PublishTarget, RemoteEntry,
 };
 use crate::project_files::{
-    CreateKind, FsEntry, MetadataReason, ProjectFiles, ProjectFilesError, ProjectScope,
-    ReadOutcome, WriteOptions,
+    Baseline, CreateKind, Expected, FsEntry, MetadataReason, ProjectFiles, ProjectFilesError,
+    ProjectScope, ReadOutcome, SaveGate, WriteOptions, sha256_hex,
 };
 
 use super::BINARY_WINDOW;
@@ -2426,4 +2426,297 @@ async fn copy_tree_preserves_structure_and_counts_files() {
         pf.copy_tree(&scope, "src", "dst", true).await,
         Err(ProjectFilesError::IsADirectory)
     ));
+}
+
+/// A project with `app.rs` holding `text`, and its use case.
+fn saving_project(text: &[u8]) -> (ProjectFiles, Arc<Mutex<FakeFsState>>) {
+    let (fs, state) = FakeFs::new();
+    {
+        let mut s = state.lock().unwrap();
+        s.entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        s.entries.insert(
+            "/srv/project/app.rs".into(),
+            (EntryKind::File, text.to_vec(), Some(0o644)),
+        );
+    }
+    let pf = ProjectFiles::new(Arc::new(FakeHostFs(Arc::clone(&fs))), Arc::new(TestCodec));
+    (pf, state)
+}
+
+/// What the fake reports for `text`: its size, the fake's fixed time and its hash.
+fn identity(text: &[u8]) -> Baseline {
+    Baseline {
+        size: text.len() as u64,
+        modified: Some(1_700_000_000),
+        sha256: sha256_hex(text),
+    }
+}
+
+fn staged_left(state: &Mutex<FakeFsState>) -> bool {
+    state
+        .lock()
+        .unwrap()
+        .entries
+        .keys()
+        .any(|k| k.contains(".tauminus-save-"))
+}
+
+#[tokio::test]
+async fn a_save_checks_the_baseline_and_a_same_size_same_time_edit_is_caught_by_its_hash() {
+    let (pf, state) = saving_project(b"original");
+    let expected = Expected::Baseline(identity(b"original"));
+    let saved = pf
+        .save(
+            &scope(),
+            "app.rs",
+            "updated",
+            WriteOptions::default(),
+            &expected,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.sha256, sha256_hex(b"updated"));
+    assert_eq!(
+        state.lock().unwrap().entries["/srv/project/app.rs"].1,
+        b"updated"
+    );
+
+    // Another tool writes the same number of bytes within the same second.
+    state
+        .lock()
+        .unwrap()
+        .entries
+        .get_mut("/srv/project/app.rs")
+        .unwrap()
+        .1 = b"UPDATED".to_vec();
+    state.lock().unwrap().ops.clear();
+    let next = Expected::Baseline(Baseline {
+        size: saved.bytes_written,
+        modified: saved.entry.modified,
+        sha256: saved.sha256,
+    });
+    let err = pf
+        .save(
+            &scope(),
+            "app.rs",
+            "mine",
+            WriteOptions::default(),
+            &next,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ProjectFilesError::Conflict {
+            observed: identity(b"UPDATED")
+        }
+    );
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.entries["/srv/project/app.rs"].1, b"UPDATED");
+        assert!(
+            !s.ops.iter().any(|op| op.starts_with("write_staged:")),
+            "a conflict found before staging writes nothing: {:?}",
+            s.ops
+        );
+    }
+
+    // Overwrite approves what the conflict observed, and the save goes through.
+    let approved = Expected::Baseline(identity(b"UPDATED"));
+    pf.save(
+        &scope(),
+        "app.rs",
+        "mine",
+        WriteOptions::default(),
+        &approved,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        state.lock().unwrap().entries["/srv/project/app.rs"].1,
+        b"mine"
+    );
+}
+
+#[tokio::test]
+async fn a_change_while_the_save_stages_is_a_conflict_and_the_staged_file_goes() {
+    let (pf, state) = saving_project(b"original");
+    state.lock().unwrap().contents_on_stage =
+        Some(("/srv/project/app.rs".into(), b"ORIGINAL".to_vec()));
+    let err = pf
+        .save(
+            &scope(),
+            "app.rs",
+            "updated",
+            WriteOptions::default(),
+            &Expected::Baseline(identity(b"original")),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ProjectFilesError::Conflict {
+            observed: identity(b"ORIGINAL")
+        }
+    );
+    assert_eq!(
+        state.lock().unwrap().entries["/srv/project/app.rs"].1,
+        b"ORIGINAL"
+    );
+    assert!(!staged_left(&state), "the staged file is removed");
+}
+
+#[tokio::test]
+async fn a_gone_file_is_recreated_only_when_asked() {
+    let (pf, state) = saving_project(b"original");
+    state.lock().unwrap().entries.remove("/srv/project/app.rs");
+    let err = pf
+        .save(
+            &scope(),
+            "app.rs",
+            "kept",
+            WriteOptions::default(),
+            &Expected::Baseline(identity(b"original")),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, ProjectFilesError::Gone);
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key("/srv/project/app.rs")
+    );
+    assert!(!staged_left(&state));
+
+    // Recreate expects nothing there.
+    pf.save(
+        &scope(),
+        "app.rs",
+        "kept",
+        WriteOptions::default(),
+        &Expected::Missing,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        state.lock().unwrap().entries["/srv/project/app.rs"].1,
+        b"kept"
+    );
+
+    // A file that came back meanwhile is a conflict, not replaced.
+    let err = pf
+        .save(
+            &scope(),
+            "app.rs",
+            "again",
+            WriteOptions::default(),
+            &Expected::Missing,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ProjectFilesError::Conflict {
+            observed: identity(b"kept")
+        }
+    );
+    assert_eq!(
+        state.lock().unwrap().entries["/srv/project/app.rs"].1,
+        b"kept"
+    );
+}
+
+/// Answers each check in turn and counts the calls.
+struct ScriptedGate {
+    answers: Mutex<Vec<Result<(), String>>>,
+    calls: Mutex<usize>,
+}
+
+impl ScriptedGate {
+    fn new(answers: Vec<Result<(), String>>) -> Self {
+        Self {
+            answers: Mutex::new(answers.into_iter().rev().collect()),
+            calls: Mutex::new(0),
+        }
+    }
+}
+
+impl SaveGate for ScriptedGate {
+    fn check(&self) -> BoxFuture<'_, Result<(), String>> {
+        *self.calls.lock().unwrap() += 1;
+        let answer = self.answers.lock().unwrap().pop().unwrap_or(Ok(()));
+        Box::pin(async move { answer })
+    }
+}
+
+#[tokio::test]
+async fn an_automatic_save_stops_when_the_gate_refuses_before_it_starts_or_before_the_rename() {
+    let (pf, state) = saving_project(b"original");
+    let expected = Expected::Baseline(identity(b"original"));
+
+    // Refused before it starts: nothing on the host is touched.
+    let gate = ScriptedGate::new(vec![Err("guarded".into())]);
+    let err = pf
+        .save(
+            &scope(),
+            "app.rs",
+            "auto",
+            WriteOptions::default(),
+            &expected,
+            Some(&gate),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, ProjectFilesError::NotEligible("guarded".into()));
+    assert!(state.lock().unwrap().ops.is_empty(), "no I/O on the host");
+
+    // The host turns guarded while the file is staged: the rename never runs.
+    let gate = ScriptedGate::new(vec![Ok(()), Err("policy changed".into())]);
+    let err = pf
+        .save(
+            &scope(),
+            "app.rs",
+            "auto",
+            WriteOptions::default(),
+            &expected,
+            Some(&gate),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, ProjectFilesError::NotEligible("policy changed".into()));
+    assert_eq!(*gate.calls.lock().unwrap(), 2);
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.entries["/srv/project/app.rs"].1, b"original");
+        assert!(!s.ops.iter().any(|op| op.starts_with("publish_replace:")));
+    }
+    assert!(!staged_left(&state));
+
+    // Both checks pass: saved.
+    let gate = ScriptedGate::new(vec![]);
+    pf.save(
+        &scope(),
+        "app.rs",
+        "auto",
+        WriteOptions::default(),
+        &expected,
+        Some(&gate),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*gate.calls.lock().unwrap(), 2);
+    assert_eq!(
+        state.lock().unwrap().entries["/srv/project/app.rs"].1,
+        b"auto"
+    );
 }
