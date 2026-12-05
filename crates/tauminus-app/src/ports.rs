@@ -2131,6 +2131,10 @@ pub struct AgentStarted {
     /// The launch's key, as `TAUMINUS_AGENT`: the journal names the launch
     /// by it.
     pub agent: tauminus_domain::agent_launch::LaunchToken,
+    /// The pane the agent runs in, `None` when the host could not say. A
+    /// cancel goes to this pane and no other: the session's active pane may
+    /// be another window's.
+    pub pane: Option<tauminus_domain::PaneId>,
 }
 
 /// Starts agent CLIs in runtime sessions and reaches them by key (ADR 0044).
@@ -2152,6 +2156,7 @@ pub trait AgentRuntime: Send + Sync + 'static {
         &'a self,
         key: &'a tauminus_domain::SessionKey,
         cli: Option<tauminus_domain::agent_launch::AgentCli>,
+        pane: Option<tauminus_domain::PaneId>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
 
     /// Ends a session this runtime started and the use case could not record,
@@ -2205,6 +2210,8 @@ pub struct AgentTmuxStart {
 pub struct AgentTmuxCreated {
     pub key: tauminus_domain::SessionKey,
     pub witness: u64,
+    /// The one pane the new session has.
+    pub pane: Option<tauminus_domain::PaneId>,
 }
 
 /// The tmux of a host, as far as agent sessions need it: start one running
@@ -2218,12 +2225,15 @@ pub trait AgentTmux: Send + Sync + 'static {
         start: &'a AgentTmuxStart,
     ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>>;
 
-    /// Sends `key` to the session `key` names, after the host's server
-    /// confirmed its instance and id. [`AgentRuntimeError::NotFound`] when
-    /// the session is gone or another server holds that id.
+    /// Sends `key` to `pane` of the session `session` names, after the host's
+    /// server confirmed its instance and id and that the pane is still in it.
+    /// [`AgentRuntimeError::NotFound`] when the session or the pane is gone or
+    /// another server holds that id: nothing is sent. Without a pane nothing is
+    /// sent either, since the session's active pane may be another's.
     fn send_key<'a>(
         &'a self,
         session: &'a tauminus_domain::SessionKey,
+        pane: Option<tauminus_domain::PaneId>,
         key: CancelKey,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
 

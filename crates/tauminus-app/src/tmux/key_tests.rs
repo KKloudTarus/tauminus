@@ -44,6 +44,8 @@ struct Sess {
     agent: Option<String>,
     /// The command it runs in place of the login shell, one word each.
     command: Vec<String>,
+    /// Every pane of the session, in window order: `%N`.
+    pane_ids: Vec<u32>,
 }
 
 /// The host's tmux server, as far as the app can see it.
@@ -60,6 +62,11 @@ struct Server {
     created: Vec<String>,
     /// Every key `send-keys` sent: the session's id and the key's name.
     keys: Vec<(u32, String)>,
+    /// The same keys by the pane they went to.
+    pane_keys: Vec<(u32, String)>,
+    next_pane: u32,
+    /// The pane a guard is being judged for: `#{pane_id}`.
+    eval_pane: u32,
     /// Programs that end the moment they start: tmux prints the session, and
     /// the session is gone before anyone can ask.
     dying: Vec<String>,
@@ -81,6 +88,9 @@ impl Server {
             now: 1_700_000_100,
             created: Vec::new(),
             keys: Vec::new(),
+            pane_keys: Vec::new(),
+            next_pane: 0,
+            eval_pane: 0,
             dying: Vec::new(),
             refuse_create: false,
         }
@@ -100,7 +110,11 @@ impl Server {
             token: None,
             agent: None,
             command: Vec::new(),
+            pane_ids: (0..windows.iter().sum::<u32>())
+                .map(|n| self.next_pane + n)
+                .collect(),
         };
+        self.next_pane += windows.iter().sum::<u32>();
         self.next_id += 1;
         self.sessions.push(session.clone());
         self.created.push(name.to_owned());
@@ -156,6 +170,7 @@ impl Server {
             "session_id" => session.map_or_else(String::new, |s| format!("${}", s.id)),
             "session_created" => session.map_or_else(String::new, |s| s.created.to_string()),
             "session_name" => session.map_or_else(String::new, |s| s.name.clone()),
+            "pane_id" => format!("%{}", self.eval_pane),
             "TAUMINUS_SESSION" => session.and_then(|s| s.token.clone()).unwrap_or_default(),
             "window_id" | "window_panes" => String::new(),
             other => panic!("the model does not know #{{{other}}}"),
@@ -324,10 +339,24 @@ impl Server {
             .strip_prefix('=')
             .and_then(|t| t.strip_suffix(':'))
             .and_then(|name| self.sessions.iter().find(|s| s.name == name));
-        let Some(session) = by_name.or_else(|| self.find(target)).cloned() else {
+        let by_pane = target
+            .strip_prefix('%')
+            .and_then(|n| n.parse::<u32>().ok())
+            .and_then(|n| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.pane_ids.contains(&n))
+                    .map(|s| (s, n))
+            });
+        self.eval_pane = by_pane.map_or(0, |(_, n)| n);
+        let found = by_pane.map(|(s, _)| s).or(by_name);
+        let Some(session) = found.or_else(|| self.find(target)).cloned() else {
             assert!(otherwise.contains("MISMATCH"), "{otherwise}");
             return Outcome::Mismatch;
         };
+        if by_pane.is_none() && !target.starts_with('%') {
+            self.eval_pane = session.pane_ids.first().copied().unwrap_or(0);
+        }
         if !self.truth(guard, &session) {
             assert!(otherwise.contains("MISMATCH"), "{otherwise}");
             return Outcome::Mismatch;
@@ -344,6 +373,14 @@ impl Server {
             let length = session.agent.as_deref().map_or(0, str::len);
             return Outcome::exit(0, format!("A {length}\n"));
         }
+        // The panes of a session: one `K %N` line each.
+        if then.starts_with("list-panes -s -t ") {
+            let mut lines = String::new();
+            for n in &session.pane_ids {
+                writeln!(lines, "K %{n}").unwrap();
+            }
+            return Outcome::exit(0, lines);
+        }
         if let Some(rest) = then.strip_prefix("rename-session -t ") {
             let name = rest.split('\'').nth(3).expect("the new name, quoted");
             self.sessions
@@ -354,6 +391,7 @@ impl Server {
         } else if let Some(rest) = then.strip_prefix("send-keys -t ") {
             let key = rest.rsplit(' ').next().expect("the key");
             self.keys.push((session.id, key.to_owned()));
+            self.pane_keys.push((self.eval_pane, key.to_owned()));
         } else if then.starts_with("kill-session") {
             self.sessions.retain(|s| s.id != session.id);
             if self.sessions.is_empty() {
@@ -1071,6 +1109,8 @@ struct Rig {
     access: SshHosts,
     login: Login,
     topology: Topology,
+    /// The pane the last agent start answered with.
+    pane: StdMutex<Option<PaneId>>,
 }
 
 fn rig(server: Server) -> Rig {
@@ -1084,6 +1124,7 @@ fn rig(server: Server) -> Rig {
         sessions,
         login: login("db", "db.example"),
         topology: Topology::default(),
+        pane: StdMutex::new(None),
         host,
     }
 }
@@ -1837,11 +1878,13 @@ enum Act {
 /// Runs `act` against a host that holds its reply (after the command ran) or
 /// never opens a channel (before anything was sent), revokes, and returns what
 /// the call said and the server as it is.
+#[expect(clippy::too_many_lines, reason = "one table of acts, each one call")]
 async fn interrupted(act: Act, cause: Revoke, after_send: bool) -> (Result<(), TmuxError>, Server) {
     let mut server = Server::new("3.4");
     let session = server.add("work", &[1]);
     server.add("other", &[1]);
     let (key, witness) = server.key(&session);
+    let pane = PaneId(session.pane_ids[0]);
     let rig = Arc::new(rig(server));
     let (changes, source) = tokio::sync::watch::channel(0_u64);
     let login = rig.login.clone().with_sign_in_sources([source]);
@@ -1889,7 +1932,7 @@ async fn interrupted(act: Act, cause: Revoke, after_send: bool) -> (Result<(), T
                             .map(drop)
                     } else {
                         rig.access
-                            .send_on(&link, &key, crate::ports::CancelKey::Escape)
+                            .send_on(&link, &key, pane, crate::ports::CancelKey::Escape)
                             .await
                     }
                 }
@@ -2263,6 +2306,7 @@ async fn a_stale_key_attaches_nothing_and_says_why() {
                     token: None,
                     agent: None,
                     command: Vec::new(),
+                    pane_ids: vec![900],
                 });
             },
             Change::WitnessChanged,
@@ -2936,18 +2980,24 @@ mod agent {
             &self,
             start: &AgentTmuxStart,
         ) -> Result<TmuxSessionIdentity, TmuxError> {
-            self.access.start_on(&self.agent_link().await, start).await
+            let (identity, pane) = self
+                .access
+                .start_on(&self.agent_link().await, start)
+                .await?;
+            *lock(&self.pane) = pane;
+            Ok(identity)
         }
 
         async fn send(&self, key: &SessionKey, cancel: CancelKey) -> Result<(), TmuxError> {
+            let pane = lock(&self.pane).expect("the start answered with a pane");
             self.access
-                .send_on(&self.agent_link().await, key, cancel)
+                .send_on(&self.agent_link().await, key, pane, cancel)
                 .await
         }
     }
 
     /// Words a shell, tmux or a format would read as more than one thing.
-    const AWKWARD: [&str; 10] = [
+    const AWKWARD: [&str; 15] = [
         "/home/dev/.local/bin/claude",
         "--permission-mode",
         "default",
@@ -2956,7 +3006,12 @@ mod agent {
         "it's",
         "*",
         "",
-        r"a\;b",
+        "a;b",
+        r"a\b",
+        "#(x)",
+        "#{pid}",
+        "%Y",
+        "h\u{e9}llo \u{1f916}",
         "--",
     ];
 
@@ -3181,6 +3236,10 @@ mod agent {
             vec!["/usr/bin/claude", "--model", "x;"],
             vec!["/usr/bin/claude", ";"],
             vec!["/usr/bin/claude", "nul\0inside"],
+            // tmux rewrites `\;` inside a word: one backslash is lost.
+            vec!["/usr/bin/claude", r"a\;b"],
+            vec!["/usr/bin/claude", r"a\\;b"],
+            vec!["/usr/bin/claude", r"x\;"],
             vec!["/usr/bin/claude", "two\nlines"],
         ]
         .iter()
@@ -3271,7 +3330,7 @@ mod agent {
         let mut server = Server::new("3.4");
         let session = server.add("seed", &[1]);
         let (key, _) = server.key(&session);
-        let sent = AgentTmux::send_key(&rig.access, &key, CancelKey::Escape).await;
+        let sent = AgentTmux::send_key(&rig.access, &key, Some(PaneId(0)), CancelKey::Escape).await;
         assert!(
             matches!(sent, Err(AgentRuntimeError::Unavailable(_))),
             "{sent:?}"
@@ -3297,7 +3356,7 @@ mod agent {
         assert_eq!(probe.args()[0], "display-message");
         assert_eq!(send.args()[0], "if-shell");
         assert!(
-            send.args().iter().any(|a| a == "send-keys -t '$0' Escape"),
+            send.args().iter().any(|a| a == "send-keys -t '%0' Escape"),
             "{send:?}"
         );
     }
@@ -3507,5 +3566,69 @@ mod agent {
             .discard_on(&rig.agent_link().await, &made.key)
             .await;
         assert!(matches!(again, Err(TmuxError::Changed(_))), "{again:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_goes_to_the_agent_s_pane_and_to_no_other() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        let agent_pane = lock(&rig.pane).expect("the start answered with the agent's pane");
+        // The user opens a second window and its pane is the active one: the
+        // session now has two panes, and the key still goes to the agent's.
+        {
+            let mut state = rig.host.state();
+            let extra = state.server.next_pane;
+            state.server.next_pane += 1;
+            state.server.sessions[0].pane_ids.push(extra);
+        }
+        rig.send(&made.key, CancelKey::Escape).await.unwrap();
+        assert_eq!(
+            rig.server().pane_keys,
+            [(agent_pane.0, "Escape".to_owned())]
+        );
+        assert_eq!(rig.server().sessions[0].pane_ids.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_to_a_pane_that_is_gone_answers_not_found_and_sends_nothing() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        // The agent's pane closed; the session lives on in another one.
+        {
+            let mut state = rig.host.state();
+            state.server.sessions[0].pane_ids = vec![state.server.next_pane];
+            state.server.next_pane += 1;
+        }
+        let gone = rig.send(&made.key, CancelKey::Escape).await;
+        assert!(
+            matches!(gone, Err(TmuxError::Changed(Change::Mismatch))),
+            "{gone:?}"
+        );
+        assert!(matches!(
+            agent_error(gone.unwrap_err()),
+            AgentRuntimeError::NotFound
+        ));
+        assert_eq!(rig.server().pane_keys, []);
+        assert_eq!(rig.server().keys, []);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_with_no_known_pane_is_refused_before_any_command() {
+        let rig = rig(Server::new("3.4"));
+        let mut server = Server::new("3.4");
+        let session = server.add("seed", &[1]);
+        let (key, _) = server.key(&session);
+        let refused = AgentTmux::send_key(&rig.access, &key, None, CancelKey::Escape).await;
+        assert!(
+            matches!(&refused, Err(AgentRuntimeError::Unavailable(why)) if why.contains("pane")),
+            "{refused:?}"
+        );
+        assert_eq!(rig.host.seen(), []);
     }
 }

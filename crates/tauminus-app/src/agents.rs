@@ -57,7 +57,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tauminus_domain::agent_gate::{self, Refusal};
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::agent_status::{AgentState, Evidence, HostTime, Source};
-use tauminus_domain::{AgentRef, HostRef, ProjectId, SessionId, SessionKey};
+use tauminus_domain::{AgentRef, HostRef, PaneId, ProjectId, SessionId, SessionKey};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
@@ -179,6 +179,8 @@ pub struct StartRequest {
 #[derive(Debug, Clone)]
 struct Record {
     agent: Option<LaunchToken>,
+    /// The pane the agent runs in, where a cancel goes.
+    pane: Option<PaneId>,
     cli: Option<AgentCli>,
     project: Option<ProjectId>,
     folder: Option<String>,
@@ -304,6 +306,7 @@ impl AgentSessions {
             started.key,
             Record {
                 agent: Some(started.agent),
+                pane: started.pane,
                 cli: Some(request.cli),
                 project: request.project,
                 folder: request.folder,
@@ -364,6 +367,7 @@ impl AgentSessions {
             started.key,
             Record {
                 agent: Some(started.agent),
+                pane: started.pane,
                 cli: Some(start.cli),
                 project,
                 folder: start.folder,
@@ -392,6 +396,7 @@ impl AgentSessions {
             key,
             Record {
                 agent,
+                pane: None,
                 cli,
                 project,
                 folder: None,
@@ -710,13 +715,12 @@ impl AgentSessions {
     /// # Errors
     /// [`AgentError::NotFound`] and the runtime's.
     pub async fn cancel(&self, key: &SessionKey) -> Result<(), AgentError> {
-        let cli = self
-            .book()
-            .records
-            .get(key)
-            .ok_or(AgentError::NotFound)?
-            .cli;
-        Ok(self.runtime.cancel(key, cli).await?)
+        let (cli, pane) = {
+            let book = self.book();
+            let record = book.records.get(key).ok_or(AgentError::NotFound)?;
+            (record.cli, record.pane)
+        };
+        Ok(self.runtime.cancel(key, cli, pane).await?)
     }
 
     /// This device showed `key`'s result to the user.

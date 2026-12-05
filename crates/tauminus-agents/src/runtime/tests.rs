@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use tauminus_app::ports::{AgentTmuxCreated, FoundAgent, InventoryError};
-use tauminus_domain::{HostId, RuntimeId, RuntimeInstance};
+use tauminus_domain::{HostId, PaneId, RuntimeId, RuntimeInstance};
 
 use super::*;
 
@@ -43,7 +43,7 @@ impl AgentInventory for Inventory {
 struct Tmux {
     next: AtomicU8,
     starts: Mutex<Vec<(HostRef, AgentTmuxStart)>>,
-    keys: Mutex<Vec<(SessionKey, CancelKey)>>,
+    keys: Mutex<Vec<(SessionKey, Option<PaneId>, CancelKey)>>,
     discards: Mutex<Vec<SessionKey>>,
     answer: Mutex<Option<AgentRuntimeError>>,
     /// Makes the session on this host whatever host was asked.
@@ -79,6 +79,7 @@ impl AgentTmux for Tmux {
                     RuntimeId::parse(&format!("${id}")).unwrap(),
                 ),
                 witness: 1_700_000_100,
+                pane: Some(PaneId(7)),
             })
         })
     }
@@ -86,9 +87,10 @@ impl AgentTmux for Tmux {
     fn send_key<'a>(
         &'a self,
         session: &'a SessionKey,
+        pane: Option<PaneId>,
         key: CancelKey,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        self.keys.lock().unwrap().push((session.clone(), key));
+        self.keys.lock().unwrap().push((session.clone(), pane, key));
         let failed = self.answer.lock().unwrap().clone();
         Box::pin(async move { failed.map_or(Ok(()), Err) })
     }
@@ -184,6 +186,8 @@ async fn a_start_passes_the_plan_as_words_and_answers_with_the_key_the_host_gave
     assert_eq!(sent.name.as_str(), "tauminus-agent-02020202");
     // The key is the host's: its server and the id it gave, not the name.
     assert_eq!(started.agent, sent.agent);
+    // The pane the host made the agent's is kept for the cancel.
+    assert_eq!(started.pane, Some(PaneId(7)));
     assert_eq!(started.key.runtime_id.as_str(), "$1");
     assert_eq!(started.key.instance.as_str(), "tmux:4242:1700000000");
     assert_eq!(started.key.host, web());
@@ -368,13 +372,20 @@ async fn a_cancel_sends_escape_by_the_key_to_the_agents_that_stop_on_it() {
         AgentCli::OpenCode,
         AgentCli::GeminiCli,
     ] {
-        world.runtime.cancel(&key(), Some(cli)).await.unwrap();
+        world
+            .runtime
+            .cancel(&key(), Some(cli), Some(PaneId(7)))
+            .await
+            .unwrap();
     }
     let keys = world.tmux.keys.lock().unwrap();
     assert_eq!(keys.len(), 4);
+    // Each key goes to the pane the start gave, and to that session only.
     assert!(
         keys.iter()
-            .all(|(session, key)| session == &self::key() && *key == CancelKey::Escape)
+            .all(|(session, pane, key)| session == &self::key()
+                && *pane == Some(PaneId(7))
+                && *key == CancelKey::Escape)
     );
 }
 
@@ -383,7 +394,7 @@ async fn a_cancel_of_an_agent_with_no_known_cancel_key_sends_nothing() {
     let world = world();
     for cli in [Some(AgentCli::Custom), None] {
         assert!(matches!(
-            world.runtime.cancel(&key(), cli).await,
+            world.runtime.cancel(&key(), cli, Some(PaneId(7))).await,
             Err(AgentRuntimeError::Unavailable(_))
         ));
     }
@@ -397,7 +408,7 @@ async fn a_cancel_of_a_session_the_host_no_longer_holds_is_not_found() {
     assert_eq!(
         world
             .runtime
-            .cancel(&key(), Some(AgentCli::ClaudeCode))
+            .cancel(&key(), Some(AgentCli::ClaudeCode), Some(PaneId(7)))
             .await,
         Err(AgentRuntimeError::NotFound)
     );

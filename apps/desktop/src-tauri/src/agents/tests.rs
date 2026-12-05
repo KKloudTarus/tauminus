@@ -310,6 +310,7 @@ mod runtime {
                         RuntimeId::parse(&format!("${id}")).unwrap(),
                     ),
                     witness: 1_700_000_100,
+                    pane: Some(PaneId(0)),
                 })
             })
         }
@@ -317,6 +318,7 @@ mod runtime {
         fn send_key<'a>(
             &'a self,
             session: &'a SessionKey,
+            _pane: Option<PaneId>,
             key: CancelKey,
         ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
             self.keys.lock().unwrap().push((session.clone(), key));

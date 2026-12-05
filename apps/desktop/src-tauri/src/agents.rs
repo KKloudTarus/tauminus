@@ -23,7 +23,7 @@ use tauminus_domain::agent_launch::AgentCli;
 use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
 use tauminus_domain::preflight::{CheckStatus, HostInventory};
 use tauminus_domain::{
-    HostId, HostRef, OsFamily, ProjectId, RuntimeId, RuntimeInstance, SessionKey,
+    HostId, HostRef, OsFamily, PaneId, ProjectId, RuntimeId, RuntimeInstance, SessionKey,
 };
 use tauri::State;
 use tauri::ipc::Channel;
@@ -317,8 +317,9 @@ impl AgentRuntime for GuardedHostGate {
         &'a self,
         key: &'a SessionKey,
         cli: Option<AgentCli>,
+        pane: Option<PaneId>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        self.inner.cancel(key, cli)
+        self.inner.cancel(key, cli, pane)
     }
 
     fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
@@ -342,6 +343,7 @@ impl AgentRuntime for Offline {
         &'a self,
         _key: &'a SessionKey,
         _cli: Option<AgentCli>,
+        _pane: Option<PaneId>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         Box::pin(async { Err(AgentRuntimeError::Unavailable(self.0.clone())) })
     }

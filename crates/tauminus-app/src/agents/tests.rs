@@ -5,20 +5,24 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use tauminus_domain::agent_journal::Position;
 use tauminus_domain::agent_status::{Activity, HookReport, InputKind, Stamp};
-use tauminus_domain::{HostId, RuntimeId, RuntimeInstance, SessionKind, SessionMeta};
+use tauminus_domain::{HostId, PaneId, RuntimeId, RuntimeInstance, SessionKind, SessionMeta};
 use tokio::sync::mpsc;
 
 use super::*;
 use crate::SessionConfig;
 use crate::ports::{BoxFuture, OutputSink, SinkClosed, TerminalStream, Terminator};
 
+/// A cancel as the runtime got it: the key, the agent and the pane.
+type Cancel = (SessionKey, Option<AgentCli>, Option<PaneId>);
+
 /// Starts sessions `$1`, `$2`, … on the host asked, with launch keys that
 /// count up too, and records every start and cancel.
+
 #[derive(Default)]
 struct FakeRuntime {
     next: AtomicU8,
     starts: Mutex<Vec<AgentStart>>,
-    cancels: Mutex<Vec<(SessionKey, Option<AgentCli>)>>,
+    cancels: Mutex<Vec<Cancel>>,
     discards: Mutex<Vec<SessionKey>>,
     /// Every start answers with this launch key, whatever the count.
     same_agent: Mutex<Option<LaunchToken>>,
@@ -36,6 +40,7 @@ impl AgentRuntime for FakeRuntime {
             Ok(crate::ports::AgentStarted {
                 key: key_on(&start.host, n),
                 agent: agent.unwrap_or_else(|| token(n)),
+                pane: Some(PaneId(u32::from(n) * 10)),
             })
         })
     }
@@ -44,8 +49,9 @@ impl AgentRuntime for FakeRuntime {
         &'a self,
         key: &'a SessionKey,
         cli: Option<AgentCli>,
+        pane: Option<PaneId>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        self.cancels.lock().unwrap().push((key.clone(), cli));
+        self.cancels.lock().unwrap().push((key.clone(), cli, pane));
         Box::pin(async { Ok(()) })
     }
 
@@ -604,7 +610,10 @@ async fn cancel_goes_to_the_runtime_for_a_known_session_only() {
     world.agents.cancel(&found).await.unwrap();
     assert_eq!(
         *world.runtime.cancels.lock().unwrap(),
-        [(key, Some(AgentCli::ClaudeCode)), (found, None)]
+        [
+            (key, Some(AgentCli::ClaudeCode), Some(PaneId(10))),
+            (found, None, None)
+        ]
     );
 }
 
@@ -669,6 +678,7 @@ impl AgentRuntime for FakeRuntimeAnswer {
             Ok(crate::ports::AgentStarted {
                 key,
                 agent: token(n),
+                pane: None,
             })
         })
     }
@@ -677,6 +687,7 @@ impl AgentRuntime for FakeRuntimeAnswer {
         &'a self,
         _key: &'a SessionKey,
         _cli: Option<AgentCli>,
+        _pane: Option<PaneId>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         Box::pin(async { Ok(()) })
     }
