@@ -173,7 +173,7 @@ it("Enter keeps the indent and adds a level after an opener, by the file's langu
   await userEvent.keyboard("{Enter}y");
   expect(ts.state.doc.line(4).text).toBe("    y");
 
-  f.store.close("p");
+  void f.store.close("p");
   await expect.element(page.getByRole("dialog")).toBeVisible();
   await page.getByRole("button", { name: "Discard" }).click();
   // Python opens a level after a colon: only its grammar knows that.
@@ -311,6 +311,58 @@ it("Save and close keeps the editor, and the text, when more is typed while it w
   expect(f.store.getSnapshot().docs.get("p")?.path).toBe("src/app.ts");
   expect(await f.text("src/app.ts")).toBe(`${SOURCE}// one two`);
   expect((await viewOf("src/app.ts")).state.doc.toString()).toBe(`${SOURCE}// one two three`);
+});
+
+it("an Undo during a slow save: Close and another open wait for the write, then ask", async () => {
+  const f = await fixture();
+  await render(<Mounted f={f} />);
+  const focusPane = vi.spyOn(f.shell, "focusActivePane");
+  const releases: (() => void)[] = [];
+  vi.mocked(f.client.write).mockImplementation(
+    (project, _scope, path, text) =>
+      new Promise((resolve) => {
+        releases.push(() => resolve(f.files.write(project, path, text)));
+      }),
+  );
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  await userEvent.keyboard(`{${mod()}>}s{/${mod()}}`);
+  await expect.element(page.getByText("Saving", { exact: true })).toBeVisible();
+  // The user takes the edit back while it writes: the text is the saved one again.
+  await userEvent.keyboard(`{${mod()}>}z{/${mod()}}`);
+  expect((await viewOf("notes.txt")).state.doc.toString()).toBe("list (");
+
+  // Close waits for the write; the editor stays meanwhile.
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await expect.element(textbox("notes.txt")).toBeVisible();
+  // The write lands the edit the user undid, so the text now differs from the file: it asks.
+  releases.shift()?.();
+  const dialog = page.getByRole("dialog", { name: "Unsaved changes in notes.txt" });
+  await expect.element(dialog).toBeVisible();
+  expect(await f.text("notes.txt")).toBe("list ()");
+  await dialog.getByRole("button", { name: "Save and close" }).click();
+  await expect.poll(() => releases.length).toBe(1);
+  releases.shift()?.();
+  await expect.element(textbox("notes.txt")).not.toBeInTheDocument();
+  expect(await f.text("notes.txt")).toBe("list (");
+  expect(focusPane).toHaveBeenCalled();
+
+  // The same with another file asked to open: it waits, then the question names it.
+  f.store.open(f.request("src/app.ts"));
+  await toEnd("src/app.ts");
+  await userEvent.keyboard("// gone");
+  await userEvent.keyboard(`{${mod()}>}s{/${mod()}}`);
+  await expect.element(page.getByText("Saving", { exact: true })).toBeVisible();
+  await userEvent.keyboard(`{${mod()}>}z{/${mod()}}`);
+  f.store.open(f.request("notes.txt"));
+  expect(f.store.getSnapshot().docs.get("p")?.path).toBe("src/app.ts");
+  releases.shift()?.();
+  await expect
+    .element(page.getByRole("dialog", { name: "Unsaved changes in app.ts" }))
+    .toMatchTextContent("Opening notes.txt without saving drops your edits.");
+  expect(await f.text("src/app.ts")).toBe(`${SOURCE}// gone`);
+  expect((await viewOf("src/app.ts")).state.doc.toString()).toBe(SOURCE);
 });
 
 it("a language that fails to load after editing leaves the text shown, editable and savable", async () => {

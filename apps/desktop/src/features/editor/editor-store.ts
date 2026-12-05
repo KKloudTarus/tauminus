@@ -127,6 +127,10 @@ export class EditorStore {
   readonly #sources = new Map<string, OpenRequest>();
   readonly #next = new Map<string, OpenRequest>();
   readonly #focus = new Set<string>();
+  /** The write in flight for a project, until it settles. */
+  readonly #writing = new Map<string, Promise<boolean>>();
+  /** A file asked to open while a write was in flight: the latest ask. */
+  readonly #waiting = new Map<string, OpenRequest>();
   #generation = 0;
 
   /** `load` brings in the editor chunk; tests may pass it in directly. */
@@ -171,7 +175,20 @@ export class EditorStore {
     const current = this.#snapshot.docs.get(request.projectId);
     this.#focus.add(request.projectId);
     if (current?.path === request.path) {
+      this.#waiting.delete(request.projectId);
       this.#views.get(request.projectId)?.focus();
+      return;
+    }
+    // The write in flight may land text the user has undone since: the ask
+    // waits for it, then the unsaved question applies to what the host holds.
+    const writing = this.#writing.get(request.projectId);
+    if (writing) {
+      this.#waiting.set(request.projectId, request);
+      void writing.then(() => {
+        if (this.#waiting.get(request.projectId) !== request) return;
+        this.#waiting.delete(request.projectId);
+        this.open(request);
+      });
       return;
     }
     if (current?.dirty) {
@@ -361,11 +378,22 @@ export class EditorStore {
    * encoding, byte order mark and line endings. True once the host confirms.
    * One write per document at a time; a read-only one is never written.
    */
-  async save(projectId: string): Promise<boolean> {
+  save(projectId: string): Promise<boolean> {
+    const doc = this.#snapshot.docs.get(projectId);
+    if (!doc || doc.saving) return Promise.resolve(false);
+    const write = this.#save(projectId);
+    this.#writing.set(projectId, write);
+    void write.then(() => {
+      if (this.#writing.get(projectId) === write) this.#writing.delete(projectId);
+    });
+    return write;
+  }
+
+  async #save(projectId: string): Promise<boolean> {
     const doc = this.#snapshot.docs.get(projectId);
     const source = this.#sources.get(projectId);
     const state = this.#states.get(projectId);
-    if (!doc || !source || !state || doc.saving) return false;
+    if (!doc || !source || !state) return false;
     if (doc.body.kind !== "text" || doc.body.readOnly !== undefined) return false;
     const { body, generation } = doc;
     const written = state.doc;
@@ -397,8 +425,18 @@ export class EditorStore {
     }
   }
 
-  /** Closes the project's document. Unsaved text asks first; false while it asks. */
-  close(projectId: string): boolean {
+  /**
+   * Closes the project's document. A write in flight settles first, since it
+   * may land text the user has undone since; then unsaved text asks first.
+   * True once closed; false while it asks.
+   */
+  async close(projectId: string): Promise<boolean> {
+    const writing = this.#writing.get(projectId);
+    if (writing) {
+      this.#waiting.delete(projectId);
+      await writing;
+      return this.close(projectId);
+    }
     const doc = this.#snapshot.docs.get(projectId);
     if (!doc) return true;
     if (doc.dirty) {
@@ -440,6 +478,7 @@ export class EditorStore {
   }
 
   #drop(projectId: string): void {
+    this.#waiting.delete(projectId);
     this.#views.get(projectId)?.destroy();
     this.#views.delete(projectId);
     this.#states.delete(projectId);

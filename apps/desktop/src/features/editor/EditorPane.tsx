@@ -102,7 +102,9 @@ function DocumentView({
   // Closing returns to the session the user was in.
   const leave = () => shell.focusActivePane();
   const close = () => {
-    if (store.close(projectId)) leave();
+    void store.close(projectId).then((closed) => {
+      if (closed) leave();
+    });
   };
   const answer = (choice: "keep" | "discard" | "save") => {
     void store.answer(choice).then((result) => {
