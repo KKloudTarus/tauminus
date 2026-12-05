@@ -305,6 +305,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
           {
             scanning: false,
             error: undefined,
+            seen: new Set(),
             view: {
               scanning: false,
               scannedMs: 1_700_000_000_000,
@@ -322,6 +323,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
           {
             scanning: false,
             error: undefined,
+            seen: new Set(),
             view: {
               scanning: false,
               scannedMs: 1_700_000_000_000,
@@ -588,6 +590,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
           {
             scanning: false,
             error: undefined,
+            seen: new Set(),
             view: {
               scanning: false,
               scannedMs: 1_700_000_000_000,
@@ -605,6 +608,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
           {
             scanning: false,
             error: undefined,
+            seen: new Set(),
             view: {
               scanning: false,
               scannedMs: 1_700_000_000_000,
@@ -801,6 +805,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
             // Reconnected, new scan still running: old view must NOT be treated as confirmed.
             scanning: true,
             error: undefined,
+            seen: new Set(),
             view: {
               scanning: true,
               scannedMs: 1_700_000_000_000,
@@ -854,6 +859,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
           {
             scanning: false,
             error: undefined,
+            seen: new Set(),
             view: {
               scanning: false,
               scannedMs: 1_700_000_005_000,
@@ -967,6 +973,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
           {
             scanning: false,
             error: undefined,
+            seen: new Set(),
             view: {
               scanning: false,
               scannedMs: 2_000,
@@ -1006,6 +1013,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
           {
             scanning: false,
             error: undefined,
+            seen: new Set(),
             view: {
               scanning: false,
               scannedMs: null,

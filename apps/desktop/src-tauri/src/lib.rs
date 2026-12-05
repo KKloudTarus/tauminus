@@ -13,6 +13,7 @@ mod files;
 mod fill;
 mod forwards;
 mod fs;
+mod git;
 mod history;
 mod host_links;
 mod host_opens;
@@ -32,6 +33,7 @@ mod preview;
 mod projects;
 mod recents;
 mod recordings;
+mod runtime_install;
 mod runtime_sessions;
 mod secrets;
 mod serial;
@@ -76,6 +78,12 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         inventory::inventory_scan,
         inventory::inventory_sessions_get,
         preflight::host_default_shell_set,
+        runtime_install::runtime_install_plan,
+        runtime_install::runtime_install,
+        runtime_install::runtime_install_status,
+        runtime_install::runtime_install_cancel,
+        runtime_install::runtime_install_dismiss,
+        runtime_install::runtime_install_recheck,
         commands::session_write,
         fill::session_fill_offer,
         fill::session_fill_password,
@@ -279,6 +287,11 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         fs::fs_create,
         fs::fs_rename,
         fs::fs_copy,
+        git::git_status,
+        git::git_diff,
+        git::git_stage,
+        git::git_unstage,
+        git::git_commit,
         lifecycle::app_lifecycle_status::<tauri::Wry>,
         lifecycle::app_lifecycle_watch,
         lifecycle::app_window_minimize::<tauri::Wry>,
@@ -509,6 +522,7 @@ fn manage_projects<R: tauri::Runtime>(
             app.manage(inspector::GitState(None));
             app.manage(projects::ProjectLogins(None));
             app.manage(preflight::PreflightState(None, None));
+            app.manage(runtime_install::InstallState(None));
             app.manage(inventory::InventoryState {
                 inventory: None,
                 access: None,
@@ -520,6 +534,9 @@ fn manage_projects<R: tauri::Runtime>(
                 Arc::new(LocalOnlyHostFs(Arc::new(LocalProjectFs::new()))),
                 Arc::new(fs::CharsetFileCodec),
             )));
+            app.manage(Arc::new(tauminus_app::GitChanges::new(Arc::new(
+                LocalHost::new(),
+            ))));
             return None;
         }
     };
@@ -564,13 +581,16 @@ fn manage_projects<R: tauri::Runtime>(
         local: Arc::new(LocalHost::new()),
         saved: Arc::clone(&saved),
     });
+    let git = Arc::new(tauminus_app::GitChanges::new(
+        Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostExec>
+    ));
     app.manage(inspector::GitState(Some(Arc::new(
         tauminus_app::project_git::ProjectGit::new(
             Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostExec>,
             Arc::clone(app.state::<Arc<tauminus_app::ProjectFiles>>().inner()),
         ),
     ))));
-    manage_host_discovery(app, &access, &saved, &store);
+    manage_host_discovery(app, &access, &saved, &store, &hosts);
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
         Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,
@@ -579,13 +599,27 @@ fn manage_projects<R: tauri::Runtime>(
         home,
     ));
     app.manage(match opened {
-        Ok(projects) => projects::ProjectsState::Ready(Arc::new(projects)),
+        Ok(projects) => {
+            let projects = Arc::new(projects);
+            projects
+                .attach_scope_fence(Arc::clone(&git) as Arc<dyn tauminus_app::ProjectScopeFence>);
+            let current = Arc::downgrade(&projects);
+            git.attach_scope_lookup(Arc::new(move |id| {
+                let project = current.upgrade()?.find(id).ok()?;
+                Some(tauminus_app::ProjectScope {
+                    host: project.host,
+                    root: project.path,
+                })
+            }));
+            projects::ProjectsState::Ready(projects)
+        }
         Err(e) => {
             // Keep the file as it is; saving now would destroy it.
             tracing::error!(error = %e, "saved projects unavailable");
             projects::ProjectsState::Unavailable(e.to_string())
         }
     });
+    app.manage(git);
     Some(saved)
 }
 
@@ -594,6 +628,7 @@ fn manage_host_discovery<R: tauri::Runtime>(
     access: &Arc<tauminus_app::Routed<LocalHost, tauminus_app::SshHosts>>,
     saved: &Arc<tauminus_app::SshHosts>,
     store: &Arc<JsonProjectStore>,
+    hosts: &Arc<HostBook>,
 ) {
     let state_db = app.state::<settings::StateDb>();
     let state_store = state_db.store.as_ref().ok();
@@ -609,6 +644,33 @@ fn manage_host_discovery<R: tauri::Runtime>(
             Arc::clone(access) as Arc<dyn tauminus_app::ports::HostFolders>,
         )
     });
+    // The install use case shares the inventory and reaches a host only through a live link.
+    let installs = preflight
+        .as_ref()
+        .zip(state_store)
+        .map(|((preflight, _), state)| {
+            let installs = Arc::new(tauminus_app::host_install::HostInstalls::new(
+                Arc::new(runtime_install::Leases {
+                    saved: Arc::clone(saved),
+                    local: Arc::clone(&access.local) as Arc<dyn tauminus_app::ports::HostExec>,
+                }),
+                Arc::new(runtime_install::Guard {
+                    book: Arc::clone(hosts),
+                }),
+                Arc::clone(preflight),
+                Arc::new(tauminus_app::ports::SystemClock),
+                // Each run is written to state.db before its first command (ADR 0043).
+                Arc::new(tauminus_store::install_runs::StateInstallRuns::new(
+                    Arc::clone(state),
+                )),
+            ));
+            // A successful check of a host's runtimes ends the unknown state of an interrupted run.
+            installs.observe_checks();
+            // A run a stop left open is read back before any plan: its host stays locked.
+            tauri::async_runtime::block_on(installs.recover());
+            installs
+        });
+    app.manage(runtime_install::InstallState(installs));
     app.manage(preflight::PreflightState(
         preflight,
         Some(Arc::clone(saved)),

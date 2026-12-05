@@ -7,12 +7,14 @@ import type { InspectorClient } from "./inspector.ts";
 import type { HostLinkClient } from "./host-links.ts";
 import type { ClipboardGateClient, TextClipboard } from "./clipboard.ts";
 import type { FilesClient } from "./files.ts";
+import type { GitClient } from "./git.ts";
 import type { ProjectFilesClient } from "./project-files.ts";
 import type { FakeRules, ForwardsClient } from "./forwards.ts";
 import type { PreviewClient } from "./preview.ts";
 import type { FakeRule } from "./fake-preview.ts";
 import type { SerialClient } from "./serial.ts";
 import type { PreflightClient } from "./preflight.ts";
+import type { InstallClient } from "./runtime-install.ts";
 import type { SessionInventoryClient } from "./inventory.ts";
 import type { ProjectsClient } from "./projects.ts";
 import type { WorkspacesClient } from "./workspaces.ts";
@@ -80,6 +82,23 @@ export {
   toSpec as settingToSpec,
 } from "./settings.ts";
 export type { UpdatesClient, UpdateView } from "./updates.ts";
+export {
+  type GitBranchView,
+  type GitClient,
+  type GitCommitView,
+  type GitDiffContentView,
+  type GitDiffHunkView,
+  type GitDiffLineKindSpec,
+  type GitDiffLineView,
+  type GitDiffScopeSpec,
+  type GitDiffStatsView,
+  type GitDiffView,
+  type GitFileStateSpec,
+  type GitRefreshTriggerSpec,
+  type GitStatusEntryView,
+  type GitStatusView,
+  tauriGit,
+} from "./git.ts";
 export {
   type CreateKindSpec,
   type FsEntryView,
@@ -500,6 +519,15 @@ export async function projectFilesClient(): Promise<ProjectFilesClient> {
   return (await import("./project-files.ts")).tauriProjectFiles;
 }
 
+/** Project repository operations. */
+export async function gitClient(): Promise<GitClient> {
+  if (import.meta.env.MODE === "e2e") {
+    const { sharedFakeGit } = await import("./fake-git.ts");
+    return sharedFakeGit();
+  }
+  return (await import("./git.ts")).tauriGit;
+}
+
 /**
  * Session recordings; the `e2e` build keeps them in memory, sealed to the
  * fake vault, and offers `__tauminusSeedRecording(title, cast)` and
@@ -559,6 +587,25 @@ export async function clipboardGateClient(): Promise<ClipboardGateClient | undef
 export async function preflightClient(): Promise<PreflightClient | undefined> {
   if (import.meta.env.MODE === "e2e") return (await import("./fake-preflight.ts")).fakePreflight();
   return (await import("./preflight.ts")).tauriPreflight();
+}
+
+export {
+  type InstallClient,
+  type InstallEvent,
+  type InstallPlanView,
+  type InstallRuntime,
+  type InstallStatusView,
+  type InterruptedView,
+  type PlanReply,
+  type RefusalView,
+  type RunReply,
+  tauriInstalls,
+} from "./runtime-install.ts";
+
+/** Installing a runtime on a host; the `e2e` build keeps an in-memory flow. */
+export async function installClient(): Promise<InstallClient> {
+  if (import.meta.env.MODE === "e2e") return (await import("./fake-install.ts")).fakeInstalls();
+  return (await import("./runtime-install.ts")).tauriInstalls();
 }
 
 export type { SessionInventoryClient, SessionInventoryView } from "./inventory.ts";

@@ -30,6 +30,27 @@ export const commands = {
 	inventoryScan: (hostId: string) => typedError<SessionInventoryView, CommandError>(__TAURI_INVOKE("inventory_scan", { hostId })),
 	inventorySessionsGet: (hostId: string) => typedError<SessionInventoryView, CommandError>(__TAURI_INVOKE("inventory_sessions_get", { hostId })),
 	hostDefaultShellSet: (hostId: string | null, path: string) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("host_default_shell_set", { hostId, path })),
+	/**  Reads the host and offers one plan. Nothing on the host changes. */
+	runtimeInstallPlan: (hostId: string | null, runtime: string) => typedError<PlanReply, CommandError>(__TAURI_INVOKE("runtime_install_plan", { hostId, runtime })),
+	/**
+	 *  Runs the plan the user confirmed. `typed_name` is what the person typed on a guarded host;
+	 *  the backend compares it with the host's own name. The log streams on `on_event`.
+	 */
+	runtimeInstall: (hostId: string | null, planId: string, typedName: string | null, onEvent: Channel<InstallEvent>) => typedError<RunReply, CommandError>(__TAURI_INVOKE("runtime_install", { hostId, planId, typedName, onEvent })),
+	/**  The slot of a host: what is on offer, what runs, how the last install ended. */
+	runtimeInstallStatus: (hostId: string | null) => typedError<InstallStatusView, CommandError>(__TAURI_INVOKE("runtime_install_status", { hostId })),
+	/**
+	 *  Withdraws an offer or stops a running install. A stopped install is never reported as
+	 *  installed or as undone.
+	 */
+	runtimeInstallCancel: (hostId: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_install_cancel", { hostId })),
+	/**  Closes the result of an ended install. */
+	runtimeInstallDismiss: (hostId: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_install_dismiss", { hostId })),
+	/**
+	 *  Looks again, now, at a held install: the check the watcher makes every few seconds. A host
+	 *  whose installer is gone is released by it. The reply is the slot as it stands afterwards.
+	 */
+	runtimeInstallRecheck: (hostId: string | null) => typedError<InstallStatusView, CommandError>(__TAURI_INVOKE("runtime_install_recheck", { hostId })),
 	/**  Sends text input: keystrokes, paste, or terminal replies. */
 	sessionWrite: (id: SessionHandle, data: string) => typedError<null, CommandError>(__TAURI_INVOKE("session_write", { id, data })),
 	/**
@@ -761,6 +782,11 @@ export const commands = {
 	fsRename: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_rename", { projectId, from, to, replace })),
 	/**  Copies a regular file inside a project root via staged atomic rename. */
 	fsCopy: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_copy", { projectId, from, to, replace })),
+	gitStatus: (projectId: string, trigger: GitRefreshTriggerSpec) => typedError<GitStatusView, CommandError>(__TAURI_INVOKE("git_status", { projectId, trigger })),
+	gitDiff: (projectId: string, path: string, scope: "head" | "staged" | "unstaged" | null) => typedError<GitDiffView, CommandError>(__TAURI_INVOKE("git_diff", { projectId, path, scope })),
+	gitStage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { projectId, paths })),
+	gitUnstage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths })),
+	gitCommit: (projectId: string, message: string) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message })),
 	appLifecycleStatus: () => __TAURI_INVOKE<LifecycleStatus>("app_lifecycle_status"),
 	appLifecycleWatch: (events: Channel<LifecycleEvent>) => __TAURI_INVOKE<void>("app_lifecycle_watch", { events }),
 	appWindowMinimize: () => typedError<null, CommandError>(__TAURI_INVOKE("app_window_minimize")),
@@ -1158,7 +1184,7 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  A request was sent and its result is not known. It is never repeated
  *  by itself.
  */
-"unconfirmed" | "internal";
+"unconfirmed" | "internal" | "not_a_repository";
 
 export type ExitFilterSpec = "any" | "success" | "failure";
 
@@ -1367,6 +1393,74 @@ export type FsWriteView = {
 	entry: FsEntryView,
 	sha256: string,
 	bytesWritten: number | null,
+};
+
+export type GitBranchView = {
+	name: string | null,
+	oid: string | null,
+	detached: boolean,
+	upstream: string | null,
+	ahead: number,
+	behind: number,
+};
+
+export type GitCommitView = {
+	summary: string,
+};
+
+export type GitDiffContentView = { kind: "empty" } | { kind: "conflicted" } | { kind: "patch"; hunks: GitDiffHunkView[]; stats: GitDiffStatsView } | { kind: "binary"; stats: GitDiffStatsView } | { kind: "tooLarge"; limitBytes: number; stats: GitDiffStatsView | null };
+
+export type GitDiffHunkView = {
+	header: string,
+	oldStart: number,
+	oldCount: number,
+	newStart: number,
+	newCount: number,
+	lines: GitDiffLineView[],
+};
+
+export type GitDiffLineKindSpec = "context" | "addition" | "deletion";
+
+export type GitDiffLineView = {
+	kind: GitDiffLineKindSpec,
+	oldLine: number | null,
+	newLine: number | null,
+	text: string,
+	noNewline: boolean,
+};
+
+export type GitDiffScopeSpec = "head" | "staged" | "unstaged";
+
+export type GitDiffStatsView = {
+	additions: number,
+	deletions: number,
+	binary: boolean,
+};
+
+export type GitDiffView = {
+	path: string,
+	origPath: string | null,
+	content: GitDiffContentView,
+};
+
+export type GitFileStateSpec = "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflicted";
+
+export type GitRefreshTriggerSpec = "openChanges" | "editorSaved" | "commandEnded" | "agentTurnEnded" | "manual";
+
+export type GitStatusEntryView = {
+	path: string,
+	origPath: string | null,
+	state: GitFileStateSpec,
+	staged: boolean,
+	exactPath: boolean,
+};
+
+export type GitStatusView = {
+	repoRoot: string,
+	branch: GitBranchView,
+	entries: GitStatusEntryView[],
+	truncated: boolean,
+	stale: boolean,
 };
 
 export type GitView = {
@@ -1639,6 +1733,63 @@ export type InspectorSpec = {
 	width: number,
 };
 
+export type InstallEvent = { kind: "step"; index: number; total: number; command: string } | { kind: "log"; line: string };
+
+export type InstallPlanView = {
+	id: string,
+	hostLabel: string,
+	runtime: string,
+	account: string,
+	permission: string,
+	changes: string,
+	commands: string[],
+	confirmName: string | null,
+	expiresMs: number | null,
+};
+
+export type InstallStatusView = {
+	/**
+	 *  `idle`, `offered`, `running`, `stopping`, `held` or `ended`. `stopping` and `held` keep the
+	 *  host locked for installs.
+	 */
+	phase: string,
+	plan: InstallPlanView | null,
+	step: StepView | null,
+	outcome: OutcomeView | null,
+	ready: boolean,
+	/**  Sanitized and bounded: the tail of the log. */
+	log: string,
+	logCut: boolean,
+	/**  A fixed sentence while the slot is held: the installer is not yet known to be gone. */
+	note: string | null,
+	/**
+	 *  When the run of this slot started, in unix milliseconds: the time an interrupted run is
+	 *  shown with, also after a restart. Set while the host is unknown (the run is held, or its
+	 *  installer is gone and no check has read the host since), and unset once a check has.
+	 */
+	sinceMs: number | null,
+	/**
+	 *  While what is installed on the host is unknown (a run was interrupted and no check has
+	 *  read the host since): when that run started. It does not depend on the result being shown
+	 *  or dismissed, so the host keeps its warning until a check ends it.
+	 */
+	unknownSinceMs: number | null,
+	/**
+	 *  Every interruption no check has resolved, each with its endpoint and whether the host
+	 *  points at that endpoint now. One on another endpoint does not make this host's state
+	 *  unknown.
+	 */
+	interrupted: InterruptedView[],
+};
+
+export type InterruptedView = {
+	/**  `user@host:port` of the endpoint the run was on. No secret is in it. */
+	endpoint: string,
+	sinceMs: number | null,
+	/**  The host points at this endpoint now. */
+	current: boolean,
+};
+
 export type InventoryView = {
 	probes: ProbeView[],
 	defaultShell: string | null,
@@ -1828,6 +1979,15 @@ export type Osc52ReadOutcomeSpec = { kind: "allowed"; payload: string } | { kind
 /**  Result of an OSC 52 write attempt from a session. */
 export type Osc52WriteOutcomeSpec = { kind: "allowed" } | { kind: "denied"; hostId: string | null };
 
+export type OutcomeView = {
+	/**  A fixed code: `succeeded`, `tooOld`, `checkFailed`, `failed`, `interrupted`, `rejected`. */
+	kind: string,
+	message: string,
+	retry: boolean,
+	exit: number | null,
+	version: string | null,
+};
+
 /**  One override a host holds. */
 export type OverrideView = {
 	id: string,
@@ -1874,6 +2034,21 @@ export type PathCheckView =
 { kind: "problem"; problem: ProblemView };
 
 export type PathReason = "empty" | "notAbsolute" | "other";
+
+/**
+ *  A project that takes the session, or why none does. The tree shows the
+ *  first as a proposed row under the project and the second in the host's
+ *  Unassigned group.
+ */
+export type PlacementView = { kind: "project"; 
+/**  The project's id on the session's host. */
+projectId: string; 
+/**  A mapping the user confirmed, or a match the app suggests. */
+confirmed: boolean } | { kind: "unassigned"; 
+/**  The words the group shows: from a fixed set, with a window number. */
+reason: string };
+
+export type PlanReply = { kind: "offered"; plan: InstallPlanView } | { kind: "refused"; refusal: RefusalView };
 
 export type PreparedView = {
 	handle: number,
@@ -2077,6 +2252,12 @@ export type RecordingView = {
 	complete: boolean,
 };
 
+export type RefusalView = {
+	id: string,
+	message: string,
+	manual: string | null,
+};
+
 export type ReportView = {
 	/**  Milliseconds since the Unix epoch. */
 	at: number | null,
@@ -2121,6 +2302,8 @@ export type RuleSpec = {
 	enabled: boolean,
 	action: ActionSpec,
 };
+
+export type RunReply = { kind: "ended"; status: InstallStatusView } | { kind: "refused"; refusal: RefusalView };
 
 /**
  *  What an attach or a create gives the view: the key and witness the host
@@ -2326,6 +2509,8 @@ export type SessionView = {
 	name: string,
 	attached: number,
 	windows: WindowView[],
+	/**  Where the project list puts the session (spec 6.2, 6.3). */
+	placement: PlacementView,
 };
 
 /**  What a setting accepts. */
@@ -2484,6 +2669,11 @@ export type StartupView = {
  *  status stays Unknown.
  */
 export type StatusSourceView = "hook" | "osc7501" | "screen" | "process";
+
+export type StepView = {
+	index: number,
+	total: number,
+};
 
 /**
  *  How a rule colours. Colours are `"0"` to `"15"` for the theme's

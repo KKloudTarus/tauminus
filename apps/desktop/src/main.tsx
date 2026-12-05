@@ -26,6 +26,7 @@ import {
   linkOpener,
   projectsClient,
   recentsClient,
+  installClient,
   preflightClient,
   sessionInventoryClient,
   zmodemClient,
@@ -73,6 +74,7 @@ const editor = new EditorStore();
 const shell = new AppShell({
   sessions: await sessionClient(),
   preflight: await preflightClient(),
+  installs: await installClient(),
   hosts: await hostsClient(),
   hostLinks: await hostLinksClient(),
   inventory: await sessionInventoryClient(),
