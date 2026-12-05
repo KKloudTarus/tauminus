@@ -852,6 +852,25 @@ export function triedIdentity(
 }
 
 /**
+ * The vault identity whose password a Password form with none of its own
+ * sends first: the one the host inherits from its group or the Connections
+ * settings, as `login` read it (ADR 0007). Locked, the vault cannot say what
+ * it holds, so it may. None: the password is asked when connecting.
+ */
+export function inheritedPassword(
+  form: HostForm,
+  login: HostLoginView | undefined,
+  identities: readonly IdentityView[],
+): { name: string; locked: boolean } | undefined {
+  if (form.auth !== "password" || form.identity !== "") return undefined;
+  const seen = login?.identity;
+  if (!seen?.inherited) return undefined;
+  const known = identities.find((i) => i.id === seen.id);
+  if (known) return known.hasPassword ? { name: known.name, locked: false } : undefined;
+  return seen.locked ? { name: seen.name ?? seen.id, locked: true } : undefined;
+}
+
+/**
  * The vault identities to offer after a refused credential: all but the one
  * `tried`, with a key or a password to sign in with.
  */

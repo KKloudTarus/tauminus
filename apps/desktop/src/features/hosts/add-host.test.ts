@@ -24,6 +24,7 @@ import {
   signsAs,
   toInput,
   triedIdentity,
+  inheritedPassword,
   savedForm,
   validate,
   withAuth,
@@ -491,6 +492,38 @@ describe("Add host authentication", () => {
     const locked = savedForm(host, []);
     expect(toInput(locked.shown, locked).settings).toEqual(host.settings);
     expect(validate(locked.shown, VAULT, { saved: locked })).toEqual({});
+  });
+
+  it("names the inherited identity whose password a Password form with none of its own sends", () => {
+    const deploy = { ...PASSWORD_ONLY, id: "deploy", name: "Deploy" };
+    const form = withAuth(filled(VAULT), "password", VAULT);
+    expect(form.identity).toBe("");
+    expect(inheritedPassword(form, inherits("deploy"), [deploy])).toEqual({
+      name: "Deploy",
+      locked: false,
+    });
+    // An inherited key alone, or no identity inherited: the password is asked.
+    expect(inheritedPassword(form, inherits("work"), VAULT)).toBeUndefined();
+    expect(inheritedPassword(form, undefined, VAULT)).toBeUndefined();
+    // The host's own identity is no inheritance.
+    const own = {
+      ...inherits("deploy"),
+      identity: { ...inherits("deploy").identity, inherited: false },
+    };
+    expect(inheritedPassword(form, own, [deploy])).toBeUndefined();
+    // Locked, the vault cannot say: it may hold one.
+    const locked = {
+      ...inherits("deploy"),
+      identity: { ...inherits("deploy").identity, locked: true },
+    };
+    expect(inheritedPassword(form, locked, [])).toEqual({ name: "deploy", locked: true });
+    // An identity chosen, or a method that is no password: none.
+    expect(
+      inheritedPassword({ ...form, identity: "pw" }, inherits("deploy"), [deploy]),
+    ).toBeUndefined();
+    expect(
+      inheritedPassword({ ...form, auth: "agent" }, inherits("deploy"), [deploy]),
+    ).toBeUndefined();
   });
 
   it("offers every other vault key after a refused one, and the tried one never", () => {
