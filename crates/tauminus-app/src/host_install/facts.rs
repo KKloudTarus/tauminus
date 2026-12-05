@@ -2655,7 +2655,17 @@ mod tests {
             .status()
             .unwrap();
         shell.wait().unwrap();
-        assert_eq!(check(token), "idle");
+        // The shell leaves a helper for a second that stops the program a second time, and the
+        // helper carries the token too: the check reads busy until it is gone, and idle then.
+        let mut after = check(token);
+        for _ in 0..40 {
+            if after == "idle" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            after = check(token);
+        }
+        assert_eq!(after, "idle");
     }
 
     #[cfg(unix)]
