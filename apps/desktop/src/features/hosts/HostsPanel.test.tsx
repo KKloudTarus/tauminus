@@ -16,7 +16,9 @@ import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import type {
+  ConnectionView,
   HostLinkClient,
+  HostRuntimeView,
   HostView,
   LinkView,
   ProjectView,
@@ -146,13 +148,29 @@ const names = () =>
     .elements()
     .map((el) => el.getAttribute("aria-label"));
 
+/** A link status with `connection` and the runtime the check gave. */
+function linkStatus(
+  connection: ConnectionView,
+  runtime: HostRuntimeView = { kind: "unchecked" },
+): LinkView {
+  return {
+    kind: "status",
+    connection,
+    runtime,
+    freshness: { kind: "live", atMs: 1 },
+    runtimes: [],
+    survivesLogout: "unknown",
+    survivesReboot: "unknown",
+  };
+}
+
 /** Links the test drives. */
 class DrivenLinks implements HostLinkClient {
   readonly #watchers = new Set<(link: LinkView) => void>();
-  #now: LinkView = { kind: "idle" };
+  #now: LinkView | undefined;
   subscribe(_id: string, status: (link: LinkView) => void): () => void {
     this.#watchers.add(status);
-    status(this.#now);
+    if (this.#now) status(this.#now);
     return () => this.#watchers.delete(status);
   }
   emit(link: LinkView): void {
@@ -695,6 +713,35 @@ describe("HostsPanel", () => {
     await expect.poll(names).toEqual(["This computer", "Home", "web", "ui", "api"]);
   });
 
+  it("shows a host's connection details from its menu, and follows them while open", async () => {
+    const links = new DrivenLinks();
+    const { app } = await setup({ links });
+    await show(app);
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    await expect
+      .element(page.getByRole("menuitem", { name: "Connection details…" }))
+      .toHaveAttribute("aria-disabled", "true");
+    await userEvent.keyboard("{Escape}");
+    links.emit(
+      linkStatus({
+        kind: "reconnecting",
+        attempt: 3,
+        retryAtMs: Date.now() + 60_000,
+        reason: "The SSH link stopped answering",
+        class: "timeout",
+      }),
+    );
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    await page.getByRole("menuitem", { name: "Connection details…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Reconnect: web" });
+    await expect.element(dialog.getByText(/^Reconnecting, attempt 3, next try /)).toBeVisible();
+    await expect.element(dialog.getByText("Runtime not checked yet")).toBeVisible();
+    links.emit(linkStatus({ kind: "connected" }, { kind: "running", version: null }));
+    const live = page.getByRole("dialog", { name: "Connection: web" });
+    await expect.element(live).toBeVisible();
+    await expect.element(live.getByText("Live")).toBeVisible();
+  });
+
   describe("session scans", () => {
     it("shows Scanning sessions while a scan runs and disables Rescan with its reason", async () => {
       const links = new DrivenLinks();
@@ -709,7 +756,7 @@ describe("HostsPanel", () => {
       expect(held.calls).toEqual([]);
 
       // Connecting starts one scan, and the tree says so under the host.
-      links.emit({ kind: "connected" });
+      links.emit(linkStatus({ kind: "connected" }));
       await expect.element(scanning()).toBeVisible();
       expect(held.calls).toHaveLength(1);
       await page.getByRole("button", { name: "More actions for web" }).click();
@@ -730,7 +777,7 @@ describe("HostsPanel", () => {
       const held = new HeldInventory();
       const { app, web } = await setup({ inventory: held, links });
       await show(app);
-      links.emit({ kind: "connected" });
+      links.emit(linkStatus({ kind: "connected" }));
       held.end(inventoryAnswer(["build"]));
       await expect.poll(() => app.inventory?.state(web.id).view?.sessions.length).toBe(1);
 
@@ -758,7 +805,7 @@ describe("HostsPanel", () => {
       await show(app);
       const before = names();
       const projectsBefore = app.projects.getSnapshot().projects;
-      links.emit({ kind: "stateUnavailable", reason: "x" });
+      links.emit(linkStatus({ kind: "connected" }, { kind: "checkFailed", reason: "x" }));
       held.end(inventoryAnswer(["build", "logs", "notes"]));
       await expect.element(scanning()).not.toBeInTheDocument();
       // The sessions wait in the host's Unassigned list, which is no project:

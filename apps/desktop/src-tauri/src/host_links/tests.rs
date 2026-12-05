@@ -440,3 +440,188 @@ fn a_failed_herdr_or_journal_read_is_incomplete_but_an_absence_is_complete() {
     assert!(state.reason.contains("Could not read Herdr session state"));
     assert_eq!(state.tmux.as_deref(), Some(&TmuxSessionScan::NotRunning));
 }
+
+fn snapshot(tmux: TmuxSessionScan) -> LinkStatus {
+    LinkStatus::Connected(Arc::new(HostSnapshot {
+        tmux,
+        herdr: HerdrScan::Absent,
+        journal: None,
+    }))
+}
+
+fn axes(view: &LinkView) -> (&ConnectionView, &HostRuntimeView, FreshnessView) {
+    match view {
+        LinkView::Status {
+            connection,
+            runtime,
+            freshness,
+            ..
+        } => (connection, runtime, *freshness),
+        LinkView::Removed => panic!("a status, not removal"),
+    }
+}
+
+/// The shared record as the link keeps it.
+fn fresh(at_ms: Option<u64>, link: Option<&LinkStatus>) -> Fresh {
+    Fresh {
+        at_ms,
+        snapshot: match link {
+            Some(LinkStatus::Connected(snapshot)) => Some(Arc::clone(snapshot)),
+            _ => None,
+        },
+    }
+}
+
+#[test]
+fn status_axes_change_independently_and_freshness_follows_the_link() {
+    let mut tracker = StatusTracker::new();
+    let first = tracker.update(&LinkStatus::Connecting, &Fresh::default());
+    assert_eq!(
+        axes(&first).0,
+        &ConnectionView::Connecting { syncing: false }
+    );
+    assert_eq!(axes(&first).1, &HostRuntimeView::Unchecked);
+    assert_eq!(axes(&first).2, FreshnessView::NeverRead);
+
+    let connected = snapshot(TmuxSessionScan::NotRunning);
+    let live = tracker.update(&connected, &fresh(Some(20), Some(&connected)));
+    assert_eq!(
+        axes(&live),
+        (
+            &ConnectionView::Connected,
+            &HostRuntimeView::NotRunning,
+            FreshnessView::Live { at_ms: 20.0 }
+        )
+    );
+
+    // A lost link: connection changes, the runtime keeps its last value and
+    // freshness reads Cached at the time the state was last fresh.
+    let lost = tracker.update(
+        &LinkStatus::Reconnecting {
+            attempt: 1,
+            retry_at_ms: 1_500,
+            reason: "The SSH link stopped answering".into(),
+            class: ConnectionErrorClass::Timeout,
+        },
+        &fresh(Some(30), Some(&connected)),
+    );
+    let (connection, runtime, cached) = axes(&lost);
+    assert!(matches!(
+        connection,
+        ConnectionView::Reconnecting {
+            attempt: 1,
+            class: ErrorClassView::Timeout,
+            ..
+        }
+    ));
+    assert_eq!(runtime, &HostRuntimeView::NotRunning);
+    assert_eq!(cached, FreshnessView::Cached { at_ms: 30.0 });
+
+    // Connected again but not yet refreshed keeps the cached time.
+    let syncing = tracker.update(&LinkStatus::Syncing, &fresh(Some(30), Some(&connected)));
+    assert_eq!(axes(&syncing).2, FreshnessView::Cached { at_ms: 30.0 });
+    let again = snapshot(TmuxSessionScan::Sessions(Vec::new()));
+    let fresh_again = tracker.update(&again, &fresh(Some(50), Some(&again)));
+    assert_eq!(
+        axes(&fresh_again),
+        (
+            &ConnectionView::Connected,
+            &HostRuntimeView::Running { version: None },
+            FreshnessView::Live { at_ms: 50.0 }
+        )
+    );
+    // Only the live snapshot names the runtimes it confirmed running.
+    assert!(matches!(
+        &fresh_again,
+        LinkView::Status { runtimes, .. } if runtimes == &["tmux".to_owned()]
+    ));
+    assert!(matches!(
+        &syncing,
+        LinkView::Status { runtimes, .. } if runtimes.is_empty()
+    ));
+}
+
+#[test]
+fn a_late_subscriber_reads_the_links_cached_time_and_runtime() {
+    // The view reloaded while the host was down: its new tracker has seen
+    // nothing, yet reads the time and runtime the link kept, not its own
+    // subscription time.
+    let connected = snapshot(TmuxSessionScan::Sessions(Vec::new()));
+    let mut tracker = StatusTracker::new();
+    let view = tracker.update(
+        &LinkStatus::Unreachable {
+            since_ms: 900,
+            reason: "refused".into(),
+            class: ConnectionErrorClass::NetworkOrDns,
+        },
+        &fresh(Some(800), Some(&connected)),
+    );
+    assert_eq!(
+        axes(&view),
+        (
+            &ConnectionView::Unreachable {
+                since_ms: 900.0,
+                reason: "refused".into(),
+                class: ErrorClassView::NetworkOrDns,
+            },
+            &HostRuntimeView::Running { version: None },
+            FreshnessView::Cached { at_ms: 800.0 }
+        )
+    );
+    // Down before any state was read: nothing reads live or cached.
+    let mut first = StatusTracker::new();
+    let never = first.update(
+        &LinkStatus::Reconnecting {
+            attempt: 2,
+            retry_at_ms: 5,
+            reason: "x".into(),
+            class: ConnectionErrorClass::Timeout,
+        },
+        &Fresh::default(),
+    );
+    assert_eq!(axes(&never).2, FreshnessView::NeverRead);
+}
+
+#[test]
+fn connected_host_whose_state_is_unreadable_keeps_connected_and_is_not_live() {
+    let connected = snapshot(TmuxSessionScan::NotRunning);
+    let unavailable = LinkStatus::StateUnavailable("tmux did not answer".to_owned().into());
+    let mut tracker = StatusTracker::new();
+    tracker.update(&connected, &fresh(Some(10), Some(&connected)));
+    let view = tracker.update(&unavailable, &fresh(Some(20), Some(&connected)));
+    assert_eq!(
+        axes(&view),
+        (
+            &ConnectionView::Connected,
+            &HostRuntimeView::CheckFailed {
+                reason: "tmux did not answer".into()
+            },
+            FreshnessView::Cached { at_ms: 20.0 }
+        )
+    );
+    // Subscribing while the state read fails: Connected, never Live.
+    let mut late = StatusTracker::new();
+    let view = late.update(&unavailable, &Fresh::default());
+    assert_eq!(axes(&view).0, &ConnectionView::Connected);
+    assert_eq!(axes(&view).2, FreshnessView::NeverRead);
+}
+
+#[test]
+fn needs_attention_carries_its_class_to_the_view() {
+    let mut tracker = StatusTracker::new();
+    let view = tracker.update(
+        &LinkStatus::NeedsAttention {
+            reason: "host key changed".into(),
+            retry_at_ms: None,
+            class: ConnectionErrorClass::HostKey,
+        },
+        &Fresh::default(),
+    );
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["kind"], "status");
+    assert_eq!(json["connection"]["kind"], "needsAttention");
+    assert_eq!(json["connection"]["class"], "hostKey");
+    assert_eq!(json["runtime"]["kind"], "unchecked");
+    assert_eq!(json["survivesLogout"], "unknown");
+    assert_eq!(json["freshness"]["kind"], "neverRead");
+}

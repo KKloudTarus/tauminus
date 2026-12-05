@@ -74,6 +74,7 @@ impl LinkSource for Source {
                     .await
                     .map_err(|error| LinkFailure {
                         kind: Failure::SignInRequired,
+                        class: ConnectionErrorClass::Authentication,
                         reason: error.to_string(),
                     })
             });
@@ -622,6 +623,23 @@ async fn heartbeat_probes_after_five_seconds_and_loses_a_silent_link_ten_seconds
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_link_keeps_its_last_fresh_state_for_late_subscribers() {
+    let mut rig = Rig::new(Snapshot::Fresh);
+    let last = rig.links.last_fresh(&rig.host);
+    assert!(last.get().at_ms.is_none());
+    assert!(last.get().snapshot.is_none());
+    rig.online().await.disconnect();
+    rig.wait_for(|status| matches!(status, LinkStatus::Reconnecting { .. }))
+        .await;
+    // Down, the link still has the state it read and the time it was fresh;
+    // a handle taken now reads the same.
+    let late = rig.links.last_fresh(&rig.host).get();
+    assert!(late.at_ms.is_some());
+    assert!(late.snapshot.is_some());
+    assert_eq!(late.at_ms, last.get().at_ms);
+}
+
+#[tokio::test(start_paused = true)]
 async fn manual_reconnect_skips_backoff_and_cancel_leaves_the_failure_visible() {
     let mut rig = Rig::new(Snapshot::Fresh);
     rig.online().await.disconnect();
@@ -987,7 +1005,8 @@ async fn an_automatic_password_prompt_needs_attention_without_an_answer_or_retry
             .await,
         LinkStatus::NeedsAttention {
             reason: "Sign-in needs you".into(),
-            retry_at_ms: None
+            retry_at_ms: None,
+            class: ConnectionErrorClass::Authentication,
         }
     );
     rig.links.wake();
@@ -1668,4 +1687,72 @@ async fn a_login_reads_the_identity_it_asked_the_gate_about_when_the_default_cha
     // The gate was asked about the identity the credentials were read for, and no other.
     assert_eq!(*gate.seen.lock().unwrap(), [Some(first.clone())]);
     assert_eq!(login.identity, Some(first));
+}
+
+#[test]
+fn connect_errors_map_to_the_eight_classes() {
+    use std::io::{Error, ErrorKind};
+    let cases = [
+        (
+            ConnectError::Resolve { host: "db".into() },
+            ConnectionErrorClass::NetworkOrDns,
+        ),
+        (
+            ConnectError::Refused {
+                host: "db".into(),
+                port: 22,
+            },
+            ConnectionErrorClass::NetworkOrDns,
+        ),
+        (
+            ConnectError::Timeout {
+                host: "db".into(),
+                port: 22,
+                seconds: 10,
+            },
+            ConnectionErrorClass::Timeout,
+        ),
+        (
+            ConnectError::Io(Error::from(ErrorKind::TimedOut)),
+            ConnectionErrorClass::Timeout,
+        ),
+        (
+            ConnectError::Proxy("jump closed".into()),
+            ConnectionErrorClass::ProxyOrJump,
+        ),
+        (
+            ConnectError::HostKeyRejected {
+                host: "db".into(),
+                port: 22,
+            },
+            ConnectionErrorClass::HostKey,
+        ),
+        (
+            ConnectError::AuthFailed {
+                endpoint: "db".into(),
+                tried: vec![],
+            },
+            ConnectionErrorClass::Authentication,
+        ),
+        (
+            ConnectError::HostDisabled,
+            ConnectionErrorClass::MissingPermission,
+        ),
+        (
+            ConnectError::Io(Error::from(ErrorKind::PermissionDenied)),
+            ConnectionErrorClass::MissingPermission,
+        ),
+    ];
+    for (error, class) in cases {
+        let failure = LinkFailure::from(error);
+        assert_eq!(failure.class, class, "{}", failure.reason);
+        // A passing class is retried by itself; every other class waits
+        // for the user.
+        assert_eq!(
+            failure.kind == Failure::Passing,
+            class.is_passing(),
+            "{}",
+            failure.reason
+        );
+    }
 }

@@ -14,11 +14,13 @@ import { snapshot } from "@/features/recording/snapshot.ts";
 import type { RecordingView } from "@/ipc/recordings.ts";
 import { describePort } from "@/ipc/serial.ts";
 import { formatEndpoint } from "@/features/ssh/destination.ts";
+import { connectionOf } from "@/features/hosts/host-status.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import {
   type AnswerSpec,
   type ClipboardAccess,
   type ClipboardGateClient,
+  type ErrorClassView,
   type ErrorCode,
   type GridSize,
   type HostLinkClient,
@@ -159,6 +161,8 @@ export type TerminalStatus =
       kind: "failed";
       message: string;
       code: ErrorCode | undefined;
+      /** For a failed connect, its class of spec 4.3 as the backend named it. */
+      errorClass?: ErrorClassView;
       /** The screen holds the lost session's work. */
       afterLoss?: boolean;
     };
@@ -183,9 +187,9 @@ function creationToken(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** A link on which a session can attach: SSH is up, with or without the host state. */
+/** A link whose SSH connection is up, with or without the host state. */
 function linkIsUp(link: LinkView | undefined): boolean {
-  return link?.kind === "connected" || link?.kind === "stateUnavailable";
+  return connectionOf(link)?.kind === "connected";
 }
 
 /**
@@ -261,6 +265,11 @@ export class TerminalController {
   #openingAbort: AbortController | undefined;
   /** The open in progress follows a lost session, whose screen stays. */
   #afterLoss = false;
+  /**
+   * The screen is a cached one: input stays locked until a session sends a
+   * fresh screen, even once it is attached again (spec 4.6-R7).
+   */
+  #staleScreen = false;
   /** Set while a pointer event is being handled, so its keys stay here. */
   #fromPointer = false;
   /** What the shell's OSC 133 marks say. */
@@ -738,7 +747,8 @@ export class TerminalController {
    * and never `new-session`. The host is asked first, so a server that
    * restarted shows its error, with New session, and not a stale screen.
    * Only a link seen down since the pane was cached counts, or a reconnect
-   * the user asked for.
+   * the user asked for. Input stays locked until the session sends a fresh
+   * screen (spec 4.6-R7).
    */
   #linkChanged(link: LinkView): void {
     const spec = this.#spec;
@@ -842,7 +852,7 @@ export class TerminalController {
   }
 
   #inputLocked(): boolean {
-    return this.#afterLoss || this.#status.kind === "cached";
+    return this.#afterLoss || this.#staleScreen || this.#status.kind === "cached";
   }
 
   /** Hears what the user types here, for broadcast input. */
@@ -1460,6 +1470,11 @@ export class TerminalController {
     return this.#status;
   }
 
+  /** The saved host's link status once this pane watches it: the source of host state. */
+  get hostLink(): LinkView | undefined {
+    return this.#link;
+  }
+
   /** The backend's id for the session running now, if one is. */
   get sessionId(): number | undefined {
     return this.#session?.id;
@@ -2041,7 +2056,12 @@ export class TerminalController {
         onPrompt: (prompt, withdrawn) =>
           current() ? this.#ask(prompt, withdrawn) : Promise.resolve(CANCEL),
         onOutput: (data) => {
-          if (current()) this.#write(data);
+          if (!current()) return;
+          if (this.#staleScreen && data.length > 0) {
+            this.#staleScreen = false;
+            this.#notify();
+          }
+          this.#write(data);
         },
         onExit: (code, lost) => {
           ended = true;
@@ -2104,11 +2124,13 @@ export class TerminalController {
         // Questions the connect left unanswered no longer matter.
         for (const pending of this.#prompts.splice(0)) pending.resolve(CANCEL);
         const code = error instanceof SessionCommandError ? error.code : undefined;
+        const errorClass = error instanceof SessionCommandError ? error.errorClass : undefined;
         const message = errorMessage(error);
         this.#setStatus({
           kind: "failed",
           message,
           code,
+          ...(errorClass ? { errorClass } : {}),
           ...(this.#afterLoss ? { afterLoss: true } : {}),
         });
         return undefined;
@@ -2135,6 +2157,7 @@ export class TerminalController {
     if (this.#savedLinkHost) {
       this.#watchLink();
       if (!linkIsUp(this.#link)) this.#linkWasDown = true;
+      this.#staleScreen = true;
       this.#setStatus({ kind: "cached", since: now, link: this.#link, error: this.#linkError });
       // The link may have gone down and come back before this loss arrived.
       if (this.#link) this.#linkChanged(this.#link);

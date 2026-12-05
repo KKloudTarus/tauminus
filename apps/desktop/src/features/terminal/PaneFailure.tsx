@@ -1,11 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import type { ErrorCode } from "@/ipc/index.ts";
+import { ERROR_CLASSES, errorClassOf } from "@/features/hosts/host-status.ts";
+import type { ErrorClassView, ErrorCode } from "@/ipc/index.ts";
 
-interface ConnectFailureProps {
+interface PaneFailureProps {
   target: string;
   code: ErrorCode | undefined;
+  /** The class the backend named; without it, the code's usual class. */
+  errorClass?: ErrorClassView | undefined;
   message: string;
   onRetry: () => void;
   docked?: boolean;
@@ -19,10 +22,14 @@ interface ConnectFailureProps {
   onRescan?: () => void;
 }
 
-/** Why an SSH connect failed, and what to do next. */
-export function ConnectFailure({
+/**
+ * Why a pane's connection failed, by error class (spec 4.3), and what to do
+ * next. A changed or revoked host key offers no way around it.
+ */
+export function PaneFailure({
   target,
   code,
+  errorClass,
   message,
   onRetry,
   docked = false,
@@ -30,8 +37,9 @@ export function ConnectFailure({
   onUnlockVault,
   onReview,
   onRescan,
-}: ConnectFailureProps) {
-  const danger = code === "host_key_changed" || code === "host_key_revoked";
+}: PaneFailureProps) {
+  const klass = errorClass ?? errorClassOf(code);
+  const danger = klass === "hostKey";
   // A session that is gone cannot be attached by trying again.
   const gone = code === "session_changed" || code === "session_gone";
   // A request was sent and its result is not known: it is never sent again by
@@ -47,12 +55,14 @@ export function ConnectFailure({
     >
       <div
         role="alert"
+        data-class={klass}
         className={`w-[min(560px,100%)] rounded-lg border p-4 text-sm ${
           danger ? "border-red-500/60 bg-red-500/10" : "border-current/15"
         }`}
       >
-        <h2 className="mb-2 font-semibold">{heading(code, target)}</h2>
-        <p className="mb-2 opacity-80">{advice(code)}</p>
+        <h2 className="mb-2 font-semibold">{heading(code, klass, target)}</h2>
+        {klass && <p className="mb-2">{ERROR_CLASSES[klass].message}</p>}
+        <p className="mb-2 opacity-80">{advice(code, klass)}</p>
         <p className="mb-4 font-mono text-xs break-words opacity-70">{message}</p>
         {code === "vault_locked" && onUnlockVault && (
           <button
@@ -88,7 +98,16 @@ export function ConnectFailure({
   );
 }
 
-function heading(code: ErrorCode | undefined, target: string): string {
+function heading(
+  code: ErrorCode | undefined,
+  klass: ErrorClassView | undefined,
+  target: string,
+): string {
+  // One code covers several classes: the class names the cause.
+  if (code === "connect_failed" && klass === "timeout") return `${target} did not answer in time`;
+  if (code === "connect_failed" && klass === "proxyOrJump") {
+    return `Could not reach ${target} through its jump host`;
+  }
   switch (code) {
     case "host_key_changed":
       return `Warning: the host key for ${target} has changed`;
@@ -119,7 +138,13 @@ function heading(code: ErrorCode | undefined, target: string): string {
   }
 }
 
-function advice(code: ErrorCode | undefined): string {
+function advice(code: ErrorCode | undefined, klass: ErrorClassView | undefined): string {
+  if (code === "connect_failed" && klass === "timeout") {
+    return "The host was reached but did not finish the SSH sign-in in time. Check that it is up and not overloaded, then try again.";
+  }
+  if (code === "connect_failed" && klass === "proxyOrJump") {
+    return "A jump host or proxy refused to pass the connection on. Check the jump hosts in this host's settings.";
+  }
   switch (code) {
     case "host_key_changed":
       return (
