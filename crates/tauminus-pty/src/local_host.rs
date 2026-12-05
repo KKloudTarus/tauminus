@@ -5285,6 +5285,95 @@ exec git "$@"
     }
 
     #[tokio::test]
+    async fn unstage_exact_deletion_with_independent_added_descendant() {
+        let repo = GitTestRepo::new("unstage-independent-descendant").await;
+        let parent = repo.0.join("target");
+        std::fs::write(&parent, b"original file").unwrap();
+        repo.git(&["add", "target"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        let original = repo.git(&["ls-files", "-s", "-z"]).await;
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        let child = parent.join("child");
+        std::fs::write(&child, b"unrelated staged bytes").unwrap();
+        repo.git(&["add", "-A"]).await;
+        let staged = repo.git(&["diff", "--cached", "--name-status", "-M"]).await;
+        assert_eq!(staged, b"D\ttarget\nA\ttarget/child\n");
+        let before = repo.git(&["ls-files", "-s", "-z"]).await;
+        std::fs::write(&child, b"newer worktree bytes").unwrap();
+        let git = tauminus_app::GitChanges::new(Arc::new(LocalHost::new()));
+        let id = tauminus_domain::ProjectId::home();
+        let scope = repo.scope();
+        assert!(git.unstage(&id, &scope, &["target".into()]).await.is_err());
+        assert_eq!(repo.git(&["ls-files", "-s", "-z"]).await, before);
+        git.unstage(&id, &scope, &["target".into(), "target/child".into()])
+            .await
+            .unwrap();
+        assert_eq!(repo.git(&["ls-files", "-s", "-z"]).await, original);
+        assert_eq!(std::fs::read(child).unwrap(), b"newer worktree bytes");
+    }
+
+    #[tokio::test]
+    async fn unstage_rename_with_a_separate_deletion_at_its_destination() {
+        for (destination, deleted) in [("target", "target/child"), ("target/child", "target")] {
+            let tag = format!("rename-destination-{}", destination.replace('/', "-"));
+            let repo = GitTestRepo::new(&tag).await;
+            let root = &repo.0;
+            let git = tauminus_app::GitChanges::new(Arc::new(LocalHost::new()));
+            let scope = &repo.scope();
+            if deleted == "target/child" {
+                std::fs::create_dir(root.join("target")).unwrap();
+                std::fs::write(root.join("target/sibling"), b"independent sibling").unwrap();
+            }
+            std::fs::write(root.join("old.txt"), b"rename source").unwrap();
+            std::fs::write(root.join(deleted), b"separate deletion").unwrap();
+            repo.git(&["add", "."]).await;
+            repo.git(&["commit", "-qm", "base"]).await;
+            std::fs::write(root.join("keep"), b"unrelated staging").unwrap();
+            repo.git(&["add", "keep"]).await;
+            if deleted == "target/child" {
+                repo.git(&["rm", "--", "target/sibling"]).await;
+            }
+            let with_deletion_restored = repo.git(&["ls-files", "-s", "-z"]).await;
+            repo.git(&["rm", "--", deleted]).await;
+            let with_deletion_staged = repo.git(&["ls-files", "-s", "-z"]).await;
+            if destination == "target/child" {
+                std::fs::create_dir(root.join("target")).unwrap();
+            }
+            std::fs::rename(root.join("old.txt"), root.join(destination)).unwrap();
+            let id = tauminus_domain::ProjectId::home();
+            for (endpoint, together) in [(destination, false), ("old.txt", true)] {
+                std::fs::write(root.join(destination), b"rename source").unwrap();
+                repo.git(&["add", "-A"]).await;
+                let staged = repo.git(&["diff", "--cached", "--name-status", "-M"]).await;
+                assert!(
+                    std::str::from_utf8(&staged)
+                        .unwrap()
+                        .lines()
+                        .any(|line| line == format!("R100\told.txt\t{destination}"))
+                );
+                std::fs::write(root.join(destination), b"newer worktree bytes").unwrap();
+                let mut selection = vec![endpoint.to_owned()];
+                if together {
+                    selection.push(deleted.to_owned());
+                }
+                git.unstage(&id, scope, &selection).await.unwrap();
+                let expected = if together {
+                    &with_deletion_restored
+                } else {
+                    &with_deletion_staged
+                };
+                assert_eq!(&repo.git(&["ls-files", "-s", "-z"]).await, expected);
+                assert_eq!(
+                    std::fs::read(root.join(destination)).unwrap(),
+                    b"newer worktree bytes"
+                );
+                assert!(!root.join("old.txt").exists());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn unstage_rename_with_a_separate_child_at_its_source() {
         assert_unstage_rename_with_replaced_source("target", "target/child").await;
     }

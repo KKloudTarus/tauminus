@@ -2050,10 +2050,8 @@ impl<'a> GitHost<'a> {
                 validate_repo_path(self.repo().identity.toplevel.family(), source)?;
                 validate_repo_path(self.repo().identity.toplevel.family(), &entry.path)?;
                 if staged {
-                    unstage_paths.sources.insert(source);
-                    if is_nested_rename(source, &entry.path) {
-                        unstage_paths.index_only.insert(entry.path.as_str());
-                    }
+                    unstage_paths.head_files.insert(source);
+                    unstage_paths.destinations.insert(entry.path.as_str());
                 }
                 unique.extend([entry.path.as_str(), source]);
             }
@@ -2073,13 +2071,15 @@ impl<'a> GitHost<'a> {
             })
             .collect();
         if staged {
-            unstage_paths.include_selected_additions(&status.entries, &paths);
+            unstage_paths.include_selected_changes(&status.entries, &paths);
         }
         let to_verify: Vec<_> = paths
             .iter()
             .copied()
             .filter(|path| {
-                !unstage_paths.sources.contains(path) && !unstage_paths.index_only.contains(path)
+                !unstage_paths.head_files.contains(path)
+                    && !unstage_paths.index_only.contains(path)
+                    && !unstage_paths.destinations.contains(path)
             })
             .collect();
         self.verify_paths(&to_verify, |path| {
@@ -2202,21 +2202,30 @@ impl<'a> GitHost<'a> {
         let zero = format!("0 {}", "0".repeat(self.repo().empty_tree.len()));
         let mut restorations = Vec::new();
         while !paths.is_empty() {
-            let (batch, remaining) = next_batch(paths);
+            let (candidate, _) = next_batch(paths);
+            // Combining a directory and a descendant in one ls-tree pathspec
+            // can recursively list unrelated siblings or suppress a file record.
+            let count = candidate
+                .iter()
+                .position(|path| {
+                    path.match_indices('/')
+                        .any(|(slash, _)| candidate.binary_search(&&path[..slash]).is_ok())
+                })
+                .unwrap_or(candidate.len());
+            let (batch, remaining) = paths.split_at(count);
             paths = remaining;
             let mut entries = HashMap::new();
             if let Some(head) = head
                 && batch.iter().any(|p| unstage_paths.can_have_head_file(p))
             {
                 let mut args = vec!["ls-tree", "-z", head, "--"];
-                // A rename source was a file in HEAD. Asking ls-tree for it
-                // alongside a descendant can suppress the source record.
                 args.extend(
                     batch
                         .iter()
                         .copied()
                         .filter(|p| unstage_paths.can_have_head_file(p)),
                 );
+                let mut expected: HashSet<&str> = args[4..].iter().copied().collect();
                 let out = check(self.runner.read(&args, SMALL_OUTPUT * 2).await?, false)?;
                 for record in nul_records(&out).ok_or(GitPathError)? {
                     let mut fields = record.splitn(2, |byte| *byte == b'\t');
@@ -2227,23 +2236,31 @@ impl<'a> GitHost<'a> {
                     let [mode, kind, oid] = header.split(' ').collect::<Vec<_>>()[..] else {
                         return Err(GitPathError.into());
                     };
+                    if !valid_oid(oid, zero.len() - 2) || !expected.remove(path) {
+                        return Err(GitPathError.into());
+                    }
+                    if (mode, kind) == ("040000", "tree")
+                        && unstage_paths.destinations.contains(path)
+                    {
+                        // The rename created an exact file at a HEAD directory.
+                        // Removing this index entry must not restore its children.
+                        continue;
+                    }
                     if !matches!(
                         (mode, kind),
                         ("100644" | "100755" | "120000", "blob") | ("160000", "commit")
-                    ) || !valid_oid(oid, zero.len() - 2)
-                        || batch.binary_search(&path).is_err()
-                        || entries
-                            .insert(path.to_owned(), format!("{mode} {oid}"))
-                            .is_some()
-                    {
+                    ) {
                         return Err(GitPathError.into());
                     }
+                    entries.insert(path.to_owned(), format!("{mode} {oid}"));
                 }
             }
             for path in batch {
                 let mode_oid = match entries.get(*path) {
                     Some(record) => record,
-                    None if unstage_paths.sources.contains(path) => return Err(GitPathError.into()),
+                    None if unstage_paths.head_files.contains(path) => {
+                        return Err(GitPathError.into());
+                    }
                     None => &zero,
                 };
                 let records = if mode_oid == &zero {
@@ -3132,37 +3149,34 @@ fn comparison_tree_entry<'a>(
 
 #[derive(Default)]
 struct UnstagePaths<'a> {
-    sources: HashSet<&'a str>,
+    head_files: HashSet<&'a str>,
+    destinations: HashSet<&'a str>,
     index_only: HashSet<&'a str>,
 }
 
 impl<'a> UnstagePaths<'a> {
-    fn include_selected_additions(&mut self, entries: &'a [GitStatusEntry], paths: &[&str]) {
-        // HEAD may hold a directory here; unstage removes only the exact index file.
-        self.index_only.extend(entries.iter().filter_map(|entry| {
-            let path = entry.path.as_str();
-            (entry.staged
-                && entry.exact_path
-                && entry.state == GitFileState::Added
-                && paths.binary_search(&path).is_ok())
-            .then_some(path)
-        }));
+    fn include_selected_changes(&mut self, entries: &'a [GitStatusEntry], paths: &[&str]) {
+        for entry in entries.iter().filter(|entry| {
+            entry.staged && entry.exact_path && paths.binary_search(&entry.path.as_str()).is_ok()
+        }) {
+            match entry.state {
+                GitFileState::Added => {
+                    self.index_only.insert(&entry.path);
+                }
+                GitFileState::Deleted => {
+                    self.head_files.insert(&entry.path);
+                }
+                _ => (),
+            }
+        }
     }
 
     fn can_have_head_file(&self, path: &str) -> bool {
         !self.index_only.contains(path)
             && !path
                 .match_indices('/')
-                .any(|(slash, _)| self.sources.contains(&path[..slash]))
+                .any(|(slash, _)| self.head_files.contains(&path[..slash]))
     }
-}
-
-fn is_nested_rename(source: &str, destination: &str) -> bool {
-    let below = |path: &str, parent: &str| {
-        path.strip_prefix(parent)
-            .is_some_and(|tail| tail.starts_with('/'))
-    };
-    below(source, destination) || below(destination, source)
 }
 
 fn verify_file(
