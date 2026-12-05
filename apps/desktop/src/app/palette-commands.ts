@@ -94,13 +94,22 @@ export function paletteCommands(
           target: host.label,
           keywords: ["tmux", "session", "attach", session.name, host.label],
           run: () => {
+            const placement = shell.inventory
+              ?.state(host.id)
+              .view?.sessions.find(
+                (current) => current.instance === session.instance && current.id === session.id,
+              )?.placement;
+            const project =
+              placement?.kind === "project" && placement.confirmed
+                ? shell.projects
+                    .getSnapshot()
+                    .projects.find((p) => p.host === host.id && p.id === placement.projectId)
+                : undefined;
             shell.attachRuntimeSession(
               host.id,
               { instance: session.instance, runtimeId: session.id },
               session.witness ?? 0,
-              session.placement.kind === "project" && session.placement.confirmed
-                ? { host: host.id, project: session.placement.projectId, kind: "terminal" }
-                : undefined,
+              project ? { host: host.id, project: project.id, kind: "terminal" } : undefined,
             );
           },
         })),

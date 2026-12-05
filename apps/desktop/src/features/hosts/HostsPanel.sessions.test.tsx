@@ -525,6 +525,37 @@ describe("Assign session", () => {
     expect(app.workspace.activeTab?.id).toBe(tab.id);
   });
 
+  it("attaches on the host when a confirmed project disappears while the palette is open", async () => {
+    const { app, host, ops, inventory, dialog, picker } = await openAssignment();
+    await picker.click();
+    await page.getByRole("option", { name: "ops (/srv/ops)" }).click();
+    await dialog.getByRole("button", { name: "Assign", exact: true }).click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    app.setPaletteOpen(true);
+    const palette = page.getByRole("dialog", { name: "Command palette" });
+    await palette.getByRole("combobox").fill("Attach tmux session build");
+    const command = palette.getByRole("option", { name: /Attach tmux session build/u });
+    await expect.element(command).toBeVisible();
+    await app.projects.remove(ops.id);
+    const listedBuild = () =>
+      app.inventory?.state(host.id).view?.sessions.find((s) => s.id === "$0");
+    expect(listedBuild()?.placement).toEqual({
+      kind: "project",
+      projectId: ops.id,
+      confirmed: true,
+    });
+    await command.click();
+    const tab = app.workspace.activeTab!;
+    expect(app.tabPlace(tab)).toMatchObject({ host: host.id, project: null });
+    const key = { instance: fakeRuntimeControls.instance(host.id), runtimeId: "$0" };
+    // The real placement source ignores mappings whose project has been deleted.
+    inventory.mappings.set(host.id, key, null);
+    await app.inventory!.scan(host.id);
+    expect(listedBuild()?.placement.kind).toBe("unassigned");
+    expect(app.workspace.activeTab?.id).toBe(tab.id);
+    expect(app.tabPlace(tab)).toMatchObject({ host: host.id, project: null });
+  });
+
   it("removes a mapping from Session info when the attached tab lives in Home", async () => {
     const { app, host, inventory, ops } = await setup();
     await show(app, host);
