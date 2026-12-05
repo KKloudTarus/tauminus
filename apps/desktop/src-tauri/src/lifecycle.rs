@@ -151,21 +151,137 @@ pub(crate) const fn detect_tray_host_available(
     }
 }
 
+/// Active display information used to verify whether a Plasma System Tray
+/// panel belongs to a currently connected screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux active display tracking")
+)]
+pub(crate) struct ActiveScreens {
+    /// Number of currently connected displays (`0` if none could be confirmed).
+    pub(crate) count: usize,
+    /// Connector names of currently connected displays (e.g. `"eDP-1"`, `"DP-1"`),
+    /// when available from DRM sysfs.
+    pub(crate) connected_names: Vec<String>,
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux display connector matching")
+)]
+fn connector_matches(mapped: &str, connected: &str) -> bool {
+    if mapped.eq_ignore_ascii_case(connected) {
+        return true;
+    }
+    // XRandR names `HDMI-1` while kernel DRM / Wayland names `HDMI-A-1`.
+    let normalize = |name: &str| name.to_ascii_lowercase().replace("hdmi-a-", "hdmi-");
+    normalize(mapped) == normalize(connected)
+}
+
 /// Checks whether a KDE Plasma `plasma-org.kde.plasma.desktop-appletsrc` config
-/// contains an active System Tray widget (`plugin=org.kde.plasma.systemtray`).
+/// contains an active System Tray widget (`plugin=org.kde.plasma.systemtray`)
+/// placed on a containment whose display is currently connected.
 #[cfg_attr(
     not(any(target_os = "linux", test)),
     allow(dead_code, reason = "KDE Plasma System Tray widget check")
 )]
-pub(crate) fn plasma_has_system_tray_widget(appletsrc: &str) -> bool {
-    let mut in_applet_section = false;
+pub(crate) fn plasma_has_active_system_tray_widget(
+    appletsrc: &str,
+    screens: &ActiveScreens,
+) -> bool {
+    use std::collections::{HashMap, HashSet};
+
+    enum Section {
+        Other,
+        ScreenMapping,
+        Containment(String),
+        Applet { containment: String },
+    }
+
+    if screens.count == 0 && screens.connected_names.is_empty() {
+        return false;
+    }
+
+    let mut containment_screen: HashMap<String, i32> = HashMap::new();
+    let mut tray_containments: HashSet<String> = HashSet::new();
+    let mut screen_mapping: HashMap<i32, String> = HashMap::new();
+
+    let mut current = Section::Other;
     for raw in appletsrc.lines() {
         let line = raw.trim();
         if line.starts_with('[') && line.ends_with(']') {
-            in_applet_section = line.contains("[Applets][");
+            if line == "[ScreenMapping]" {
+                current = Section::ScreenMapping;
+            } else if let Some(rest) = line.strip_prefix("[Containments][") {
+                if let Some((cid, tail)) = rest.split_once(']') {
+                    if tail.is_empty() {
+                        current = Section::Containment(cid.to_string());
+                    } else if tail.starts_with("[Applets][") {
+                        current = Section::Applet {
+                            containment: cid.to_string(),
+                        };
+                    } else {
+                        current = Section::Other;
+                    }
+                } else {
+                    current = Section::Other;
+                }
+            } else {
+                current = Section::Other;
+            }
             continue;
         }
-        if in_applet_section && line == "plugin=org.kde.plasma.systemtray" {
+
+        match &current {
+            Section::ScreenMapping => {
+                if let Some(entries) = line.strip_prefix("screenMapping=") {
+                    for pair in entries.split(',') {
+                        if let Some((idx_str, connector)) = pair.trim().split_once(':')
+                            && let Ok(idx) = idx_str.trim().parse::<i32>()
+                            && !connector.trim().is_empty()
+                        {
+                            screen_mapping.insert(idx, connector.trim().to_string());
+                        }
+                    }
+                }
+            }
+            Section::Containment(cid) => {
+                if let Some(val) = line.strip_prefix("lastScreen=")
+                    && let Ok(idx) = val.trim().parse::<i32>()
+                {
+                    containment_screen.insert(cid.clone(), idx);
+                }
+            }
+            Section::Applet { containment } => {
+                if line == "plugin=org.kde.plasma.systemtray" {
+                    tray_containments.insert(containment.clone());
+                }
+            }
+            Section::Other => {}
+        }
+    }
+
+    for cid in tray_containments {
+        let Some(&screen_idx) = containment_screen.get(&cid) else {
+            continue;
+        };
+        if screen_idx < 0 {
+            continue;
+        }
+        if !screens.connected_names.is_empty()
+            && let Some(mapped_connector) = screen_mapping.get(&screen_idx)
+        {
+            if screens
+                .connected_names
+                .iter()
+                .any(|c| connector_matches(mapped_connector, c))
+            {
+                return true;
+            }
+            continue;
+        }
+        if screens.count > 0 && usize::try_from(screen_idx).is_ok_and(|idx| idx < screens.count) {
             return true;
         }
     }
@@ -186,6 +302,8 @@ pub(crate) enum HideOutcome {
     /// Tray host disappeared while the window was already hidden in the tray;
     /// caller MUST `show()` the window before `minimize()` to restore a taskbar entry.
     ShowAndMinimize,
+    /// A newer Show or Quit action superseded this pending hide probe; do nothing.
+    Cancelled,
 }
 
 /// Returns `true` when an `XEmbed` selection owner's `WM_CLASS`, `WM_NAME`, or
@@ -378,6 +496,53 @@ fn is_kde_plasma_session() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn x11_active_screen_count() -> Option<usize> {
+    use x11rb::connection::Connection as _;
+
+    if std::env::var_os("DISPLAY").is_none() {
+        return None;
+    }
+    let (conn, _) = x11rb::connect(None).ok()?;
+    Some(conn.setup().roots.len())
+}
+
+#[cfg(target_os = "linux")]
+fn active_linux_screens() -> ActiveScreens {
+    let mut connected_names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.starts_with("card") {
+                continue;
+            }
+            let Some((_, connector)) = name.split_once('-') else {
+                continue;
+            };
+            if let Ok(status) = std::fs::read_to_string(entry.path().join("status"))
+                && status.trim() == "connected"
+            {
+                connected_names.push(connector.to_string());
+            }
+        }
+    }
+    if !connected_names.is_empty() {
+        return ActiveScreens {
+            count: connected_names.len(),
+            connected_names,
+        };
+    }
+
+    // Fallback for X11 environments without DRM sysfs (e.g. Xvfb / virtual displays).
+    ActiveScreens {
+        count: x11_active_screen_count().unwrap_or(0),
+        connected_names,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn plasma_widget_confirmed() -> bool {
     if !is_kde_plasma_session() {
         return true;
@@ -391,8 +556,9 @@ fn plasma_widget_confirmed() -> bool {
     else {
         return false;
     };
+    let screens = active_linux_screens();
     std::fs::read_to_string(path)
-        .map(|content| plasma_has_system_tray_widget(&content))
+        .map(|content| plasma_has_active_system_tray_widget(&content, &screens))
         .unwrap_or(false)
 }
 
@@ -512,6 +678,13 @@ pub(crate) enum LifecycleEvent {
     },
 }
 
+/// Generation-tracked state for single-flight Linux hide probes.
+#[derive(Debug, Default)]
+struct HideProbeState {
+    generation: u64,
+    in_flight: Option<u64>,
+}
+
 /// Shared lifecycle state managed by Tauri.
 #[derive(Default)]
 pub(crate) struct LifecycleState {
@@ -519,8 +692,11 @@ pub(crate) struct LifecycleState {
     linux_tray_fallback: AtomicBool,
     in_tray: AtomicBool,
     quitting: AtomicBool,
-    /// Serializes asynchronous Linux hide probes so rapid Close actions never overlap.
-    hide_probe_in_flight: AtomicBool,
+    /// Tracks the single-flight Linux hide probe and its invalidation generation.
+    hide_probe: Mutex<HideProbeState>,
+    /// Serializes hide-probe invalidation (Show / Quit) with final window transitions
+    /// so a stale probe can never hide or minimize a freshly restored window or Quit dialog.
+    transition_lock: Mutex<()>,
     /// Set when Quit is requested before the main webview registers its channel,
     /// so confirmation is never bypassed during startup.
     pending_quit: AtomicBool,
@@ -589,40 +765,120 @@ impl LifecycleState {
 
     /// Marks the app as quitting. Returns `true` on the first call only.
     pub(crate) fn begin_quit(&self) -> bool {
+        self.invalidate_hide_probes();
         !self.quitting.swap(true, Ordering::SeqCst)
     }
 
-    /// Acquires the single-flight hide-probe slot. Returns `false` if a probe is already running.
+    /// Runs a window transition under the serialization lock so Show, Quit,
+    /// hidden-window recovery, and hide-probe completion never interleave.
+    pub(crate) fn with_window_transition<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _guard = self
+            .transition_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f()
+    }
+
+    /// Invalidates any in-flight hide probe so its completion cannot hide or
+    /// minimize a window after a Show or Quit action.
+    pub(crate) fn invalidate_hide_probes(&self) {
+        let mut probe = self
+            .hide_probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        probe.generation = probe.generation.wrapping_add(1);
+        probe.in_flight = None;
+    }
+
+    /// Acquires the single-flight hide-probe slot and returns its generation
+    /// token, or `None` if a probe is already running or the app is quitting.
     #[cfg_attr(
         not(any(target_os = "linux", test)),
         allow(dead_code, reason = "Linux hide probe serialization")
     )]
-    pub(crate) fn begin_hide_probe(&self) -> bool {
-        !self.hide_probe_in_flight.swap(true, Ordering::SeqCst)
+    pub(crate) fn begin_hide_probe(&self) -> Option<u64> {
+        if self.is_quitting() {
+            return None;
+        }
+        let mut probe = self
+            .hide_probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if probe.in_flight.is_some() {
+            return None;
+        }
+        probe.generation = probe.generation.wrapping_add(1);
+        let token = probe.generation;
+        probe.in_flight = Some(token);
+        Some(token)
     }
 
-    /// Releases the single-flight hide-probe slot.
-    #[cfg_attr(
-        not(any(target_os = "linux", test)),
-        allow(dead_code, reason = "Linux hide probe serialization")
-    )]
-    pub(crate) fn end_hide_probe(&self) {
-        self.hide_probe_in_flight.store(false, Ordering::SeqCst);
-    }
-
-    /// Resolves the outcome of a hide-to-tray probe, guaranteeing that an
-    /// already-hidden window is shown before minimizing if the tray disappeared.
+    /// Completes a hide-to-tray probe atomically with its final window transition.
+    ///
+    /// If Show or Quit invalidated `token` while the probe was running, updates
+    /// tray availability on failure without touching the window and returns
+    /// [`HideOutcome::Cancelled`].
     #[cfg_attr(
         not(any(target_os = "linux", test)),
         allow(dead_code, reason = "Linux hide probe transition")
     )]
-    pub(crate) fn resolve_hide_probe(&self, probe_ok: bool) -> HideOutcome {
-        if probe_ok {
-            HideOutcome::HideToTray
-        } else if self.set_tray_status(false, true) {
-            HideOutcome::ShowAndMinimize
+    pub(crate) fn finish_hide_probe<F>(&self, token: u64, probe_ok: bool, apply: F) -> HideOutcome
+    where
+        F: FnOnce(HideOutcome),
+    {
+        self.with_window_transition(|| {
+            let active = {
+                let mut probe = self
+                    .hide_probe
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let matches = probe.in_flight == Some(token) && probe.generation == token;
+                if matches {
+                    probe.in_flight = None;
+                }
+                matches
+            };
+
+            if !active || self.is_quitting() {
+                if !probe_ok {
+                    let _ = self.set_tray_status(false, true);
+                }
+                return HideOutcome::Cancelled;
+            }
+
+            let outcome = if probe_ok {
+                HideOutcome::HideToTray
+            } else if self.set_tray_status(false, true) {
+                HideOutcome::ShowAndMinimize
+            } else {
+                HideOutcome::Minimize
+            };
+            apply(outcome);
+            outcome
+        })
+    }
+
+    /// Reconciles Linux tray availability with live icon creation: when a tray
+    /// host becomes available, `ensure_icon` MUST succeed before the tray is
+    /// reported as usable. Returns `true` when an already-hidden window must be
+    /// recovered to the taskbar.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        allow(dead_code, reason = "Linux live tray availability reconciliation")
+    )]
+    pub(crate) fn reconcile_tray_availability<F>(
+        &self,
+        host_available: bool,
+        ensure_icon: F,
+    ) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        if host_available {
+            let icon_ready = ensure_icon();
+            self.set_tray_status(icon_ready, !icon_ready)
         } else {
-            HideOutcome::Minimize
+            self.set_tray_status(false, true)
         }
     }
 
@@ -645,10 +901,11 @@ impl LifecycleState {
 
     /// Requests the Quit confirmation dialog in the main webview.
     ///
-    /// Never bypasses confirmation: if the webview channel is not registered
-    /// yet or delivery fails, queues the request until the listener attaches
-    /// and keeps the application open.
+    /// Invalidates any pending hide probe so a slow Close check cannot hide or
+    /// minimize the Quit dialog, and queues the request if the webview channel
+    /// is not registered yet.
     pub(crate) fn request_quit(&self) -> bool {
+        self.invalidate_hide_probes();
         if self.send(LifecycleEvent::QuitRequested) {
             self.pending_quit.store(false, Ordering::SeqCst);
             true
@@ -659,49 +916,32 @@ impl LifecycleState {
     }
 }
 
-/// Builds the OS system tray icon with `Show` and `Quit` menu entries.
-///
-/// On Linux, verifies that a `StatusNotifier` host is registered or a standalone
-/// `XEmbed` tray selection owner exists before marking the tray usable;
-/// otherwise records `tray_available = false` and `linux_tray_fallback = true`
-/// so Close minimizes instead of hiding into an invisible tray.
-pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
-    if !probe_tray_host() {
-        tracing::info!("no usable system tray host detected; falling back to minimize");
-        let _ = app
-            .state::<LifecycleState>()
-            .set_tray_status(false, cfg!(target_os = "linux"));
-        return;
+/// Creates the OS system tray icon (`Show`, `Quit`) if it does not already exist.
+/// Returns `true` when the tray icon is ready.
+fn ensure_tray_icon<R: Runtime>(app: &AppHandle<R>) -> bool {
+    if app.tray_by_id(TRAY_ID).is_some() {
+        return true;
     }
 
     let show = match MenuItemBuilder::with_id(TRAY_MENU_SHOW, "Show").build(app) {
         Ok(item) => item,
         Err(error) => {
             tracing::warn!(%error, "could not build tray Show item");
-            let _ = app
-                .state::<LifecycleState>()
-                .set_tray_status(false, cfg!(target_os = "linux"));
-            return;
+            return false;
         }
     };
     let quit = match MenuItemBuilder::with_id(TRAY_MENU_QUIT, "Quit").build(app) {
         Ok(item) => item,
         Err(error) => {
             tracing::warn!(%error, "could not build tray Quit item");
-            let _ = app
-                .state::<LifecycleState>()
-                .set_tray_status(false, cfg!(target_os = "linux"));
-            return;
+            return false;
         }
     };
     let menu = match MenuBuilder::new(app).items(&[&show, &quit]).build() {
         Ok(menu) => menu,
         Err(error) => {
             tracing::warn!(%error, "could not build tray menu");
-            let _ = app
-                .state::<LifecycleState>()
-                .set_tray_status(false, cfg!(target_os = "linux"));
-            return;
+            return false;
         }
     };
 
@@ -739,23 +979,42 @@ pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
     }
 
     match builder.build(app) {
-        Ok(_tray) => {
-            let _ = app.state::<LifecycleState>().set_tray_status(true, false);
-            #[cfg(target_os = "linux")]
-            spawn_linux_tray_monitor(app.handle().clone());
-        }
+        Ok(_tray) => true,
         Err(error) => {
             tracing::warn!(%error, "system tray is unavailable; falling back to minimize");
-            let _ = app
-                .state::<LifecycleState>()
-                .set_tray_status(false, cfg!(target_os = "linux"));
+            false
         }
     }
 }
 
+/// Initializes the OS system tray icon with `Show` and `Quit` menu entries.
+///
+/// On Linux, verifies that a usable tray host exists before creating the icon
+/// and marking the tray usable; always starts the background Linux tray monitor
+/// so adding a tray widget while Tauminus is running creates the icon and leaves
+/// fallback mode without requiring a restart.
+pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
+    let handle = app.handle();
+    if probe_tray_host() {
+        let icon_ready = ensure_tray_icon(handle);
+        let _ = app
+            .state::<LifecycleState>()
+            .set_tray_status(icon_ready, cfg!(target_os = "linux") && !icon_ready);
+    } else {
+        tracing::info!("no usable system tray host detected; falling back to minimize");
+        let _ = app
+            .state::<LifecycleState>()
+            .set_tray_status(false, cfg!(target_os = "linux"));
+    }
+
+    #[cfg(target_os = "linux")]
+    spawn_linux_tray_monitor(handle.clone());
+}
+
 /// Polls Linux tray host availability periodically while the app runs so
-/// tooltips and Settings update promptly if the desktop tray disappears, and
-/// returns an already-hidden window to the taskbar on tray loss.
+/// tooltips and Settings update promptly when a tray host appears or disappears,
+/// creates the tray icon before reporting availability, and returns an
+/// already-hidden window to the taskbar on tray loss.
 #[cfg(target_os = "linux")]
 fn spawn_linux_tray_monitor<R: Runtime>(app: AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
@@ -767,30 +1026,37 @@ fn spawn_linux_tray_monitor<R: Runtime>(app: AppHandle<R>) {
             if lifecycle.is_quitting() {
                 break;
             }
-            let available = probe_with_timeout(probe_tray_host, TRAY_PROBE_TIMEOUT).await;
-            if lifecycle.set_tray_status(available, !available)
-                && let Some(window) = app.get_webview_window("main")
-            {
-                // Tray disappeared while hidden: bring the window back to the taskbar.
-                let _ = window.show();
-                let _ = window.minimize();
+            let host_available = probe_with_timeout(probe_tray_host, TRAY_PROBE_TIMEOUT).await;
+            if lifecycle.reconcile_tray_availability(host_available, || ensure_tray_icon(&app)) {
+                lifecycle.with_window_transition(|| {
+                    if let Some(window) = app.get_webview_window("main") {
+                        // Tray disappeared while hidden: bring the window back to the taskbar.
+                        let _ = window.show();
+                        let _ = window.minimize();
+                    }
+                });
             }
         }
     });
 }
 
 /// Restores, unminimizes, and focuses the main window without touching sessions.
+/// Serialized with pending hide probes so an in-flight Close probe cannot hide
+/// or minimize the restored window.
 pub(crate) fn restore_main_window<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
     let state = app.state::<LifecycleState>();
-    if state.in_tray() {
-        state.set_in_tray(false);
-        state.send(LifecycleEvent::RestoredFromTray);
-    }
+    state.with_window_transition(|| {
+        state.invalidate_hide_probes();
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        if state.in_tray() {
+            state.set_in_tray(false);
+            state.send(LifecycleEvent::RestoredFromTray);
+        }
+    });
 }
 
 /// Hides the main window into the tray while keeping all sessions alive.
@@ -806,21 +1072,19 @@ pub(crate) fn hide_to_tray<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindo
 
 /// Hides the window to tray, verifying Linux tray availability off the UI thread
 /// with a bounded timeout and single-flight serialization so rapid Close actions
-/// never race or strand a hidden window without a taskbar entry.
+/// or concurrent Show/Quit actions never race or strand a hidden window.
 fn hide_to_tray_or_minimize<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
     #[cfg(target_os = "linux")]
     {
-        if !app.state::<LifecycleState>().begin_hide_probe() {
+        let Some(token) = app.state::<LifecycleState>().begin_hide_probe() else {
             return;
-        }
+        };
         let app = app.clone();
         let window = window.clone();
         tauri::async_runtime::spawn(async move {
             let available = probe_with_timeout(probe_tray_host, TRAY_PROBE_TIMEOUT).await;
             let lifecycle = app.state::<LifecycleState>();
-            let outcome = lifecycle.resolve_hide_probe(available);
-            lifecycle.end_hide_probe();
-            match outcome {
+            let _ = lifecycle.finish_hide_probe(token, available, |outcome| match outcome {
                 HideOutcome::HideToTray => hide_to_tray(&app, &window),
                 HideOutcome::ShowAndMinimize => {
                     let _ = window.show();
@@ -833,7 +1097,8 @@ fn hide_to_tray_or_minimize<R: Runtime>(app: &AppHandle<R>, window: &WebviewWind
                         tracing::warn!(%error, "could not minimize window on tray fallback");
                     }
                 }
-            }
+                HideOutcome::Cancelled => {}
+            });
         });
     }
     #[cfg(not(target_os = "linux"))]
@@ -1126,11 +1391,99 @@ mod tests {
             false
         ));
 
-        let with_tray = "[Containments][2][Applets][8]\nplugin=org.kde.plasma.systemtray\n";
-        let without_tray = "[Containments][2][Applets][4]\nplugin=org.kde.plasma.digitalclock\n";
-        assert!(plasma_has_system_tray_widget(with_tray));
-        assert!(!plasma_has_system_tray_widget(without_tray));
-        assert!(!plasma_has_system_tray_widget(""));
+        let single_edp = ActiveScreens {
+            count: 1,
+            connected_names: vec!["eDP-1".into()],
+        };
+        let dual_displays = ActiveScreens {
+            count: 2,
+            connected_names: vec!["eDP-1".into(), "HDMI-A-1".into()],
+        };
+        let only_hdmi = ActiveScreens {
+            count: 1,
+            connected_names: vec!["HDMI-A-1".into()],
+        };
+
+        let tray_on_screen_0 = "\
+[ScreenMapping]
+screenMapping=0:eDP-1,1:HDMI-A-1
+
+[Containments][2]
+lastScreen=0
+plugin=org.kde.panel
+
+[Containments][2][Applets][8]
+plugin=org.kde.plasma.systemtray
+";
+        let tray_on_disconnected_screen_1 = "\
+[ScreenMapping]
+screenMapping=0:eDP-1,1:HDMI-A-1
+
+[Containments][1]
+lastScreen=0
+plugin=org.kde.panel
+
+[Containments][1][Applets][4]
+plugin=org.kde.plasma.digitalclock
+
+[Containments][2]
+lastScreen=1
+plugin=org.kde.panel
+
+[Containments][2][Applets][8]
+plugin=org.kde.plasma.systemtray
+";
+        let tray_on_detached_screen = "\
+[Containments][2]
+lastScreen=-1
+plugin=org.kde.panel
+
+[Containments][2][Applets][8]
+plugin=org.kde.plasma.systemtray
+";
+        let without_tray = "\
+[Containments][2]
+lastScreen=0
+plugin=org.kde.panel
+
+[Containments][2][Applets][4]
+plugin=org.kde.plasma.digitalclock
+";
+
+        // Connected screen with System Tray widget -> usable.
+        assert!(plasma_has_active_system_tray_widget(
+            tray_on_screen_0,
+            &single_edp
+        ));
+        // Saved panel on screen 1 (HDMI-A-1) while only eDP-1 is connected -> NOT usable.
+        assert!(!plasma_has_active_system_tray_widget(
+            tray_on_disconnected_screen_1,
+            &single_edp
+        ));
+        // Same saved panel becomes usable when HDMI-A-1 is connected.
+        assert!(plasma_has_active_system_tray_widget(
+            tray_on_disconnected_screen_1,
+            &dual_displays
+        ));
+        // Saved panel on screen 0 (eDP-1) while only HDMI-A-1 is connected -> NOT usable.
+        assert!(!plasma_has_active_system_tray_widget(
+            tray_on_screen_0,
+            &only_hdmi
+        ));
+        // Detached panel (lastScreen=-1), missing widget, or no active displays -> NOT usable.
+        assert!(!plasma_has_active_system_tray_widget(
+            tray_on_detached_screen,
+            &single_edp
+        ));
+        assert!(!plasma_has_active_system_tray_widget(
+            without_tray,
+            &single_edp
+        ));
+        assert!(!plasma_has_active_system_tray_widget(
+            tray_on_screen_0,
+            &ActiveScreens::default()
+        ));
+        assert!(!plasma_has_active_system_tray_widget("", &single_edp));
 
         assert!(is_xembed_proxy_window("xembedsniproxy\0xembedsniproxy\0"));
         assert!(is_xembed_proxy_window("XEmbedSNIProxy"));
@@ -1144,10 +1497,14 @@ mod tests {
         assert!(!state.set_tray_status(true, false));
 
         // First probe acquires the single-flight slot; an overlapping probe is rejected.
-        assert!(state.begin_hide_probe());
-        assert!(!state.begin_hide_probe());
-        assert_eq!(state.resolve_hide_probe(true), HideOutcome::HideToTray);
-        state.end_hide_probe();
+        let token1 = state.begin_hide_probe().expect("first probe should start");
+        assert!(state.begin_hide_probe().is_none());
+        let mut applied = Vec::new();
+        assert_eq!(
+            state.finish_hide_probe(token1, true, |outcome| applied.push(outcome)),
+            HideOutcome::HideToTray
+        );
+        assert_eq!(applied, vec![HideOutcome::HideToTray]);
 
         // First close hid the window into the tray.
         state.set_in_tray(true);
@@ -1156,12 +1513,13 @@ mod tests {
         // returns to the taskbar rather than minimizing while still hidden.
         let (channel, seen) = capture_channel();
         state.set_channel(channel);
-        assert!(state.begin_hide_probe());
+        let token2 = state.begin_hide_probe().expect("second probe should start");
+        applied.clear();
         assert_eq!(
-            state.resolve_hide_probe(false),
+            state.finish_hide_probe(token2, false, |outcome| applied.push(outcome)),
             HideOutcome::ShowAndMinimize
         );
-        state.end_hide_probe();
+        assert_eq!(applied, vec![HideOutcome::ShowAndMinimize]);
         assert!(!state.in_tray());
         assert!(!state.tray_available());
         assert_eq!(
@@ -1173,6 +1531,98 @@ mod tests {
                     linux_tray_fallback: true,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn hide_probe_cancelled_when_show_or_quit_runs_while_in_flight() {
+        let state = LifecycleState::default();
+        assert!(!state.set_tray_status(true, false));
+
+        // 1. Show invalidates a pending probe that later succeeds -> must NOT hide.
+        let token_show_ok = state.begin_hide_probe().expect("probe should start");
+        state.invalidate_hide_probes();
+        let mut applied = false;
+        assert_eq!(
+            state.finish_hide_probe(token_show_ok, true, |_| applied = true),
+            HideOutcome::Cancelled
+        );
+        assert!(!applied);
+        assert!(!state.in_tray());
+
+        // 2. Show invalidates a pending probe that later fails -> must NOT minimize,
+        //    while still updating tray availability.
+        let token_show_fail = state.begin_hide_probe().expect("probe should start");
+        state.invalidate_hide_probes();
+        assert_eq!(
+            state.finish_hide_probe(token_show_fail, false, |_| applied = true),
+            HideOutcome::Cancelled
+        );
+        assert!(!applied);
+        assert!(!state.tray_available());
+
+        // Restore tray availability for Quit tests.
+        assert!(!state.set_tray_status(true, false));
+
+        // 3. Quit requested while probe is running, probe later succeeds -> must NOT hide Quit dialog.
+        let token_quit_ok = state.begin_hide_probe().expect("probe should start");
+        let _ = state.request_quit();
+        assert_eq!(
+            state.finish_hide_probe(token_quit_ok, true, |_| applied = true),
+            HideOutcome::Cancelled
+        );
+        assert!(!applied);
+
+        // 4. Quit requested while probe is running, probe later fails -> must NOT minimize Quit dialog.
+        let token_quit_fail = state.begin_hide_probe().expect("probe should start");
+        let _ = state.request_quit();
+        assert_eq!(
+            state.finish_hide_probe(token_quit_fail, false, |_| applied = true),
+            HideOutcome::Cancelled
+        );
+        assert!(!applied);
+
+        // 5. Confirmed quit cancels any pending probe and blocks new probes.
+        assert!(!state.set_tray_status(true, false));
+        let token_quitting = state.begin_hide_probe().expect("probe should start");
+        assert!(state.begin_quit());
+        assert_eq!(
+            state.finish_hide_probe(token_quitting, true, |_| applied = true),
+            HideOutcome::Cancelled
+        );
+        assert!(!applied);
+        assert!(state.begin_hide_probe().is_none());
+    }
+
+    #[test]
+    fn live_tray_appearance_creates_icon_before_reporting_available() {
+        let state = LifecycleState::default();
+        assert!(!state.set_tray_status(false, true));
+
+        let (channel, seen) = capture_channel();
+        state.set_channel(channel);
+
+        // If creating the tray icon fails, the app stays in fallback mode.
+        assert!(!state.reconcile_tray_availability(true, || false));
+        assert!(!state.tray_available());
+        assert!(state.linux_tray_fallback());
+        assert!(seen.lock().unwrap().is_empty());
+
+        // When creating the tray icon succeeds, icon creation runs BEFORE tray_available turns true.
+        let mut icon_created_before_available = false;
+        assert!(!state.reconcile_tray_availability(true, || {
+            icon_created_before_available = !state.tray_available();
+            true
+        }));
+        assert!(icon_created_before_available);
+        assert!(state.tray_available());
+        assert!(!state.linux_tray_fallback());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![LifecycleEvent::TrayAvailabilityChanged {
+                tray_available: true,
+                linux_tray_fallback: false,
+            }]
         );
     }
 
