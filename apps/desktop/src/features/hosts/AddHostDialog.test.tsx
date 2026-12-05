@@ -589,7 +589,7 @@ describe("Add host, Connection", () => {
     expect(savedHosts(made)[0]?.settings).toEqual(host.settings);
   });
 
-  it("refuses an Agent retry while an inherited vault key would sign in first", async () => {
+  it("an Agent retry tries the agent, after the inherited vault key it names first", async () => {
     const deploy: IdentityView = { ...WORK, id: "deploy", name: "Deploy" };
     const made = await setup({
       wrap: (client) => ({
@@ -620,14 +620,22 @@ describe("Add host, Connection", () => {
     await expect.element(page.getByText("Authentication failed")).toBeVisible();
     expect(made.tried).toHaveLength(1);
     await button("SSH agent").click();
-    const refused =
-      "Deploy, which this host inherits, signs in with its vault key before the SSH agent: choose Deploy as the identity, or remove it from the group or Connections settings";
-    await expect.element(page.getByText(refused, { exact: true })).toBeVisible();
+    // The order it signs in by is said, and nothing stops the try.
+    await expect
+      .element(
+        page.getByText(
+          "Deploy's vault key, which this host inherits, is tried first, then the SSH agent",
+          { exact: true },
+        ),
+      )
+      .toBeVisible();
     await connectButton().click();
-    await expect.element(page.getByText(refused, { exact: true })).toBeVisible();
-    // Nothing tried with the agent, as the vault key would have gone first.
-    expect(made.tried).toHaveLength(1);
-    expect(savedHosts(made)).toEqual([]);
+    await button("Trust and continue").click();
+    // auth.test lets the agent in: the try reaches it, and the host is saved.
+    await expect.poll(() => savedHosts(made).map((h) => h.label)).toEqual(["auth"]);
+    expect(made.tried).toHaveLength(2);
+    expect(made.tried[1]?.settings?.methods).toEqual(["agent"]);
+    expect(made.tried[1]?.settings?.identity ?? null).toBeNull();
   });
 
   it("never offers again the inherited vault key a saved host was refused with", async () => {

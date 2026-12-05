@@ -900,7 +900,7 @@ function ConnectionStep({
             className="mt-3"
             label="Key file"
             error={shown("keyFile")}
-            {...(first && !shown("identity") && { hint: keyFirstHint(first) })}
+            {...(first && !shown("identity") && { hint: keyFirstHint(first, form) })}
           >
             {(control) => (
               <TextInput
@@ -932,7 +932,7 @@ function ConnectionStep({
         {form.auth === "agent" && !shown("auth") && (
           <p className="mt-2 mb-0 text-xs text-muted">
             {first
-              ? keyFirstHint(first)
+              ? keyFirstHint(first, form)
               : "Uses keys loaded in the SSH agent on This computer."}
           </p>
         )}
@@ -1047,10 +1047,11 @@ function ConnectionStep({
 
 /** What the User name field says of the identity that signs in, if any. */
 /** Says the identity the host inherits signs in before the agent or key file chosen. */
-function keyFirstHint(first: SignsAs): string {
+function keyFirstHint(first: SignsAs, form: HostForm): string {
+  const then = form.auth === "agent" ? "then the SSH agent" : "then the key file";
   return first.key === undefined
-    ? `${first.name}, which this host inherits, is in the locked vault: a key it holds signs in first`
-    : `${first.name}, which this host inherits, signs in with its vault key first`;
+    ? `${first.name}, which this host inherits, is in the locked vault: a key it holds is tried first, ${then}`
+    : `${first.name}'s vault key, which this host inherits, is tried first, ${then}`;
 }
 
 function signsHint(signs: SignsAs | undefined): string | undefined {

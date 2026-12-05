@@ -304,25 +304,22 @@ describe("Add host validation", () => {
     });
   });
 
-  it("refuses the agent or a key file when an inherited vault key signs in before it", () => {
+  it("names an inherited vault key the agent or a key file goes after, and lets them go", () => {
     const deploy = { ...identity("deploy"), name: "Deploy" };
     const vault = [WORK, deploy, PASSWORD_ONLY];
     const agent = { ...filled(vault), auth: "agent" as const };
     const keyFile = { ...filled(vault), identity: KEY_FILE, keyFile: "~/.ssh/id_ed25519" };
-    expect(validate(agent, vault, { login: inherits("deploy") })).toEqual({
-      auth: "Deploy, which this host inherits, signs in with its vault key before the SSH agent: choose Deploy as the identity, or remove it from the group or Connections settings",
-    });
-    expect(validate(keyFile, vault, { login: inherits("deploy") })).toEqual({
-      identity:
-        "Deploy, which this host inherits, signs in with its vault key before the key file: choose Deploy as the identity, or remove it from the group or Connections settings",
-    });
-    // A password, the identity itself, or one that holds no key, is as it says.
+    // The key is tried first, and the form says so: the choice is not refused.
+    expect(validate(agent, vault, { login: inherits("deploy") })).toEqual({});
+    expect(validate(keyFile, vault, { login: inherits("deploy") })).toEqual({});
+    expect(keyFirst(agent, toInput(agent), vault, inherits("deploy"))?.name).toBe("Deploy");
+    expect(keyFirst(keyFile, toInput(keyFile), vault, inherits("deploy"))?.name).toBe("Deploy");
+    // A password, the identity itself, or one that holds no key, goes first by itself.
     const password = { ...filled(vault), auth: "password" as const };
-    expect(validate(password, vault, { login: inherits("deploy") })).toEqual({});
-    expect(
-      validate({ ...filled(vault), identity: "deploy" }, vault, { login: inherits("deploy") }),
-    ).toEqual({});
-    expect(validate(agent, vault, { login: inherits("pw") })).toEqual({});
+    expect(keyFirst(password, toInput(password), vault, inherits("deploy"))).toBeUndefined();
+    const own = { ...filled(vault), identity: "deploy" };
+    expect(keyFirst(own, toInput(own), vault, inherits("deploy"))).toBeUndefined();
+    expect(keyFirst(agent, toInput(agent), vault, inherits("pw"))).toBeUndefined();
     // A saved host left as it showed changes nothing, so nothing is refused.
     const host = saved({ methods: ["agent"] });
     expect(
