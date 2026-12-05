@@ -142,7 +142,13 @@ fn check_launch(launch: &Launch<'_>) -> Result<(), TmuxError> {
 
 /// The variables through which a program reaches an SSH agent: the agent's
 /// socket and its process. An agent session gets both empty (27-R8).
-const AGENT_FORWARDING_VARIABLES: [&str; 2] = ["SSH_AUTH_SOCK", "SSH_AGENT_PID"];
+const AGENT_FORWARDING_VARIABLES: [&str; 5] = [
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_AGENT_INFO",
+    "KRB5CCNAME",
+    "SSH_ASKPASS",
+];
 
 /// The arguments of the `new-session` a create sends. `folder` has its `#`
 /// doubled already.
@@ -1297,13 +1303,18 @@ fn identity_guard(identity: &TmuxSessionIdentity) -> Option<(String, String)> {
 /// How an attach reaches tmux.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Attach<'a> {
-    /// `-C`, for a channel with no PTY.
-    Control,
+    /// `-C`, for a channel with no PTY. `agent`: the session is an agent's.
+    Control { agent: bool },
     /// tmux's own client on a PTY; `-u` when the host's character set is
     /// UTF-8. The guard prints `TAUMINUS-ATTACH <nonce>` once it passed,
     /// immediately before the attach, and the reader takes nothing else as
     /// the acknowledgement: a greeting the login shell prints cannot know it.
-    Pty { utf8: bool, nonce: &'a str },
+    /// `agent`: the session is an agent's.
+    Pty {
+        utf8: bool,
+        nonce: &'a str,
+        agent: bool,
+    },
 }
 
 /// The acknowledgement of this attempt: an operating system command that the
@@ -1343,9 +1354,19 @@ pub(crate) fn verified_tmux_attach(
 ) -> Option<String> {
     let (id, guard) = identity_guard(identity)?;
     let (wire, flags): (Wire, &[&str]) = match how {
-        Attach::Control => (Wire::Listing, &["-u", "-C"]),
+        Attach::Control { .. } => (Wire::Listing, &["-u", "-C"]),
         Attach::Pty { utf8: true, .. } => (Wire::Client, &["-u"]),
         Attach::Pty { utf8: false, .. } => (Wire::Client, &[]),
+    };
+    // An agent session is attached with `-E`: tmux then does not apply its
+    // `update-environment` list to the session, which would overwrite the
+    // empty SSH_AUTH_SOCK and the rest the create gave it with this client's
+    // own, and a window or pane made in the session later would carry them.
+    let (Attach::Control { agent } | Attach::Pty { agent, .. }) = how;
+    let attach_session = if agent {
+        format!("attach-session -E -t '{id}'")
+    } else {
+        format!("attach-session -t '{id}'")
     };
     let (attach, otherwise) = match how {
         Attach::Pty { nonce, .. } => {
@@ -1359,16 +1380,13 @@ pub(crate) fn verified_tmux_attach(
             // the current one. A failed guard writes its own refusal.
             (
                 format!(
-                    "attach-session -t '{id}' ; {}",
+                    "{attach_session} ; {}",
                     write_to_own_tty(nonce, "\\033]777;tauminus-ack;$A$B\\007")
                 ),
                 write_to_own_tty(nonce, "MISMATCH $A$B\\n"),
             )
         }
-        Attach::Control => (
-            format!("attach-session -t '{id}'"),
-            "display-message -p MISMATCH".to_owned(),
-        ),
+        Attach::Control { .. } => (attach_session, "display-message -p MISMATCH".to_owned()),
     };
     let target = format!("{id}:");
     let args = flags
@@ -2121,6 +2139,155 @@ mod tests {
             std::fs::read_to_string(&agent_out).unwrap(),
             "AUTH=[] PID=[]"
         );
+    }
+
+    #[test]
+    fn an_agent_attach_never_applies_the_update_environment_list_and_a_plain_one_does() {
+        let identity = TmuxSessionIdentity {
+            key: SessionKey::new(
+                HostRef::Saved(HostId::parse("web").unwrap()),
+                RuntimeInstance::tmux(4000, 1_700_000_000),
+                RuntimeId::parse("$3").unwrap(),
+            ),
+            created_seconds: 1_700_000_101,
+        };
+        let nonce = "0123456789abcdef0123456789abcdef";
+        for (agent, flag) in [(true, " -E"), (false, "")] {
+            let pty = verified_tmux_attach(
+                &identity,
+                Attach::Pty {
+                    utf8: true,
+                    nonce,
+                    agent,
+                },
+            )
+            .unwrap();
+            let control = verified_tmux_attach(&identity, Attach::Control { agent }).unwrap();
+            for command in [pty, control] {
+                assert!(
+                    command.contains(&format!("attach-session{flag} -t")),
+                    "{agent}: {command}"
+                );
+                assert_eq!(command.contains("attach-session -E"), agent, "{command}");
+            }
+        }
+    }
+
+    /// The first scenario of a real attach, on a server with tmux's default
+    /// configuration: a client that carries a forwarded agent attaches to an
+    /// agent session, and a window made in that session afterwards must not
+    /// see it. Attached the plain way, it does (which is why `-E` is there).
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_real_tmux_client_attaching_to_an_agent_session_leaves_its_environment_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncWriteExt as _;
+        let Some(real) = RealTmux::new("attachenv").await else {
+            return;
+        };
+        let keeper = created_tmux_command([
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            FORMAT_CREATED,
+            "-s",
+            "keeper",
+            "--",
+            "/bin/sleep",
+            "60",
+        ])
+        .unwrap();
+        // The default configuration: tmux's own update-environment list.
+        real.identity(
+            &SessionName::parse("keeper").unwrap(),
+            real.sh(&keeper, &[]).await,
+        );
+
+        let name = SessionName::parse("agent").unwrap();
+        let words = ["/bin/sleep".to_owned(), "60".to_owned()];
+        let launch = Launch {
+            agent: "fedcba9876543210fedcba9876543210",
+            argv: &words,
+        };
+        check_launch(&launch).unwrap();
+        let args = new_session_args(
+            &name,
+            "0123456789abcdef0123456789abcdef",
+            None,
+            Some(&launch),
+        );
+        let command = created_tmux_command(args.iter().map(String::as_str)).unwrap();
+        let identity = real.identity(&name, real.sh(&command, &[]).await);
+        let id = identity.key.runtime_id.as_str().to_owned();
+
+        let dump = real.dir.join("dump.sh");
+        std::fs::write(
+            &dump,
+            "#!/bin/sh\nprintf 'AUTH=[%s] PID=[%s] GPG=[%s]' \"$SSH_AUTH_SOCK\" \"$SSH_AGENT_PID\" \"$GPG_AGENT_INFO\" > \"$1\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&dump, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let window_sees = |tag: &str| {
+            let out = real.dir.join(format!("{tag}.out"));
+            real.tmux(&[
+                "new-window",
+                "-d",
+                "-t",
+                &format!("{id}:"),
+                "--",
+                &dump.to_string_lossy(),
+                &out.to_string_lossy(),
+            ]);
+            out
+        };
+        let text_of = |out: &std::path::Path| {
+            for _ in 0..60 {
+                if let Ok(text) = std::fs::read_to_string(out) {
+                    return text;
+                }
+                std::thread::park_timeout(Duration::from_millis(50));
+            }
+            panic!("no output at {}", out.display());
+        };
+        // Before any attach: empty.
+        assert_eq!(text_of(&window_sees("before")), "AUTH=[] PID=[] GPG=[]");
+
+        // A client with a forwarded agent attaches, as the app does, in the
+        // way it does for an agent session; then a new window.
+        let client_env = [
+            ("SSH_AUTH_SOCK", std::ffi::OsStr::new("/tmp/client.sock")),
+            ("SSH_AGENT_PID", std::ffi::OsStr::new("999")),
+        ];
+        for (agent, expected) in [
+            (true, "AUTH=[] PID=[] GPG=[]"),
+            (false, "AUTH=[/tmp/client.sock] PID=[999] GPG=[]"),
+        ] {
+            let attach = verified_tmux_attach(&identity, Attach::Control { agent }).unwrap();
+            let mut run = tokio::process::Command::new("sh");
+            run.args(["-c", &attach])
+                .env("TMUX_TMPDIR", &real.dir)
+                .env_remove("TMUX")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            for (name, value) in client_env {
+                run.env(name, value);
+            }
+            let mut client = run.spawn().unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let seen = text_of(&window_sees(if agent { "agent" } else { "plain" }));
+            assert_eq!(seen, expected, "agent attach: {agent}");
+            // End the control client: an empty line detaches it.
+            let mut stdin = client.stdin.take().unwrap();
+            stdin.write_all(b"\n").await.unwrap();
+            drop(stdin);
+            let _ = client.wait().await;
+            // The plain attach changed the session's environment: put it back
+            // for the next round.
+            real.tmux(&["set-environment", "-t", &id, "SSH_AUTH_SOCK", ""]);
+            real.tmux(&["set-environment", "-t", &id, "SSH_AGENT_PID", ""]);
+        }
     }
 
     #[test]

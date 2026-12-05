@@ -3106,6 +3106,12 @@ mod agent {
             "SSH_AUTH_SOCK=",
             "-e",
             "SSH_AGENT_PID=",
+            "-e",
+            "GPG_AGENT_INFO=",
+            "-e",
+            "KRB5CCNAME=",
+            "-e",
+            "SSH_ASKPASS=",
             "-c",
             "/srv/web",
             "--",
@@ -3170,6 +3176,23 @@ mod agent {
             panic!("an agent attaches on a PTY: {agent:?}");
         };
         assert!(rig.sessions.meta(session).unwrap().agent);
+        // The attach does not let tmux apply its update-environment list to
+        // the agent's session.
+        let command = rig
+            .host
+            .seen()
+            .into_iter()
+            .find_map(|seen| match seen {
+                Seen::Pty(args) => Some(args),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            command
+                .iter()
+                .any(|word| word.starts_with("attach-session -E -t ")),
+            "{command:?}"
+        );
         // Only the agent's shell channel was opened, with forwarding off
         // although the host's setting is on.
         assert_eq!(rig.host.state().shell_forwards, [false]);

@@ -501,7 +501,13 @@ impl TmuxSessions {
         if !request.agent
             && choose_path(probe.version, utf8, &probe.window_panes) == AttachPath::Control
         {
-            let command = verified_tmux_attach(&identity, Attach::Control).ok_or_else(|| {
+            let command = verified_tmux_attach(
+                &identity,
+                Attach::Control {
+                    agent: request.agent,
+                },
+            )
+            .ok_or_else(|| {
                 TmuxError::CheckFailed("The session identity is not a tmux one.".into())
             })?;
             let stream = tokio::time::timeout(ANSWER, connection.open_control(&command))
@@ -525,6 +531,7 @@ impl TmuxSessions {
             Attach::Pty {
                 utf8,
                 nonce: &nonce,
+                agent: request.agent,
             },
         )
         .ok_or_else(|| TmuxError::CheckFailed("The session identity is not a tmux one.".into()))?;
