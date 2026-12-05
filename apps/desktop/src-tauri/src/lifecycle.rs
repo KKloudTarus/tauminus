@@ -135,6 +135,10 @@ pub(crate) const fn decide_minimize(
 /// - If a `StatusNotifier` watcher is running with **no** registered host -> `false`.
 /// - Only when no SNI watcher exists at all does a standalone (non-proxy)
 ///   `XEmbed` tray selection owner count as usable.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux tray host availability decision")
+)]
 pub(crate) const fn detect_tray_host_available(
     is_linux: bool,
     sni: SniWatcherState,
@@ -189,20 +193,25 @@ pub(crate) fn parse_drm_connector_active(status: &str, enabled: Option<&str>) ->
     status.trim() == "connected" && enabled.is_some_and(|state| state.trim() == "enabled")
 }
 
-/// Parses `kscreen-doctor -j` JSON output into the set of currently connected
-/// AND enabled outputs in KDE Plasma's Display Configuration.
+/// Parses `kscreen-doctor -j` JSON output into the set of currently active
+/// logical outputs in KDE Plasma's Display Configuration, excluding disconnected,
+/// disabled, and replicated (`replicationSource != 0`) outputs.
 #[cfg_attr(
     not(any(target_os = "linux", test)),
-    allow(dead_code, reason = "KDE Plasma KScreen active output parser")
+    allow(dead_code, reason = "KDE Plasma KScreen active logical output parser")
 )]
 pub(crate) fn parse_kscreen_active_screens(json: &str) -> Option<ActiveScreens> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct KScreenOutput {
         name: String,
         #[serde(default)]
         connected: bool,
         #[serde(default)]
         enabled: bool,
+        /// Non-zero output id when configured as "Replica of" another output.
+        #[serde(default)]
+        replication_source: Option<i64>,
     }
     #[derive(Deserialize)]
     struct KScreenState {
@@ -213,7 +222,12 @@ pub(crate) fn parse_kscreen_active_screens(json: &str) -> Option<ActiveScreens> 
     let connected_names: Vec<String> = parsed
         .outputs
         .into_iter()
-        .filter(|out| out.connected && out.enabled && !out.name.trim().is_empty())
+        .filter(|out| {
+            out.connected
+                && out.enabled
+                && out.replication_source.unwrap_or(0) == 0
+                && !out.name.trim().is_empty()
+        })
         .map(|out| out.name)
         .collect();
     Some(ActiveScreens {
@@ -385,23 +399,52 @@ pub(crate) fn parse_dbus_bool_property(output: &str) -> Option<bool> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn probe_sni_watcher(bus_name: &str) -> SniWatcherState {
-    use std::process::Command;
+/// Spawns an external helper command asynchronously with a strict deadline.
+/// On timeout, drops the `kill_on_drop(true)` child future so the helper
+/// process is killed and reaped instead of lingering.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Bounded async helper command runner")
+)]
+pub(crate) async fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let child = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
 
-    if let Ok(out) = Command::new("dbus-send")
-        .args([
+#[cfg(target_os = "linux")]
+async fn probe_sni_watcher(bus_name: &str) -> SniWatcherState {
+    let dest_arg = format!("--dest={bus_name}");
+    let iface_arg = format!("string:{bus_name}");
+    if let Some(out) = run_command_with_timeout(
+        "dbus-send",
+        &[
             "--session",
-            &format!("--dest={bus_name}"),
+            &dest_arg,
             "--type=method_call",
             "--print-reply=literal",
             "--reply-timeout=400",
             "/StatusNotifierWatcher",
             "org.freedesktop.DBus.Properties.Get",
-            &format!("string:{bus_name}"),
+            &iface_arg,
             "string:IsStatusNotifierHostRegistered",
-        ])
-        .output()
+        ],
+        TRAY_PROBE_TIMEOUT,
+    )
+    .await
         && out.status.success()
         && let Some(registered) = parse_dbus_bool_property(&String::from_utf8_lossy(&out.stdout))
     {
@@ -412,8 +455,9 @@ fn probe_sni_watcher(bus_name: &str) -> SniWatcherState {
         };
     }
 
-    if let Ok(out) = Command::new("gdbus")
-        .args([
+    if let Some(out) = run_command_with_timeout(
+        "gdbus",
+        &[
             "call",
             "--session",
             "--timeout",
@@ -426,8 +470,10 @@ fn probe_sni_watcher(bus_name: &str) -> SniWatcherState {
             "org.freedesktop.DBus.Properties.Get",
             bus_name,
             "IsStatusNotifierHostRegistered",
-        ])
-        .output()
+        ],
+        TRAY_PROBE_TIMEOUT,
+    )
+    .await
         && out.status.success()
         && let Some(registered) = parse_dbus_bool_property(&String::from_utf8_lossy(&out.stdout))
     {
@@ -438,8 +484,9 @@ fn probe_sni_watcher(bus_name: &str) -> SniWatcherState {
         };
     }
 
-    if let Ok(out) = Command::new("busctl")
-        .args([
+    if let Some(out) = run_command_with_timeout(
+        "busctl",
+        &[
             "--user",
             "--timeout=400ms",
             "get-property",
@@ -447,8 +494,10 @@ fn probe_sni_watcher(bus_name: &str) -> SniWatcherState {
             "/StatusNotifierWatcher",
             bus_name,
             "IsStatusNotifierHostRegistered",
-        ])
-        .output()
+        ],
+        TRAY_PROBE_TIMEOUT,
+    )
+    .await
         && out.status.success()
         && let Some(registered) = parse_dbus_bool_property(&String::from_utf8_lossy(&out.stdout))
     {
@@ -539,21 +588,8 @@ fn is_kde_plasma_session() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn x11_active_screen_count() -> Option<usize> {
-    use x11rb::connection::Connection as _;
-
-    if std::env::var_os("DISPLAY").is_none() {
-        return None;
-    }
-    let (conn, _) = x11rb::connect(None).ok()?;
-    Some(conn.setup().roots.len())
-}
-
-#[cfg(target_os = "linux")]
-fn kscreen_active_screens() -> Option<ActiveScreens> {
-    use std::process::Command;
-
-    let out = Command::new("kscreen-doctor").arg("-j").output().ok()?;
+async fn kscreen_active_screens() -> Option<ActiveScreens> {
+    let out = run_command_with_timeout("kscreen-doctor", &["-j"], TRAY_PROBE_TIMEOUT).await?;
     if !out.status.success() {
         return None;
     }
@@ -561,58 +597,7 @@ fn kscreen_active_screens() -> Option<ActiveScreens> {
 }
 
 #[cfg(target_os = "linux")]
-fn active_linux_screens() -> ActiveScreens {
-    // On KDE Plasma, prefer KScreen's live Display Configuration state so
-    // connected-but-disabled outputs are excluded accurately.
-    if is_kde_plasma_session()
-        && let Some(screens) = kscreen_active_screens()
-    {
-        return screens;
-    }
-
-    // Fall back to DRM sysfs, requiring BOTH `status == "connected"` and
-    // `enabled == "enabled"` so plugged-in disabled monitors are excluded.
-    let mut saw_drm_connector = false;
-    let mut connected_names = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            if !name.starts_with("card") {
-                continue;
-            }
-            let Some((_, connector)) = name.split_once('-') else {
-                continue;
-            };
-            saw_drm_connector = true;
-            let status = std::fs::read_to_string(entry.path().join("status")).ok();
-            let enabled = std::fs::read_to_string(entry.path().join("enabled")).ok();
-            if status
-                .as_deref()
-                .is_some_and(|s| parse_drm_connector_active(s, enabled.as_deref()))
-            {
-                connected_names.push(connector.to_string());
-            }
-        }
-    }
-    if saw_drm_connector {
-        return ActiveScreens {
-            count: connected_names.len(),
-            connected_names,
-        };
-    }
-
-    // Fallback for X11 environments without DRM sysfs (e.g. Xvfb / virtual displays).
-    ActiveScreens {
-        count: x11_active_screen_count().unwrap_or(0),
-        connected_names,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn plasma_widget_confirmed() -> bool {
+async fn plasma_widget_confirmed() -> bool {
     if !is_kde_plasma_session() {
         return true;
     }
@@ -625,87 +610,119 @@ fn plasma_widget_confirmed() -> bool {
     else {
         return false;
     };
-    let screens = active_linux_screens();
-    std::fs::read_to_string(path)
+    // Require KScreen's live logical-output state (connected, enabled, non-replica)
+    // so disabled or mirrored displays never pass as a visible tray display route.
+    let Some(screens) = kscreen_active_screens().await else {
+        return false;
+    };
+    tokio::fs::read_to_string(path)
+        .await
         .map(|content| plasma_has_active_system_tray_widget(&content, &screens))
         .unwrap_or(false)
 }
 
-/// Probes whether the current OS session provides a usable tray host.
-pub(crate) fn probe_tray_host() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let sni = if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
-            match probe_sni_watcher("org.kde.StatusNotifierWatcher") {
-                SniWatcherState::Absent => {
-                    probe_sni_watcher("org.freedesktop.StatusNotifierWatcher")
-                }
-                state => state,
+/// Probes asynchronously whether the current Linux session provides a usable tray host.
+#[cfg(target_os = "linux")]
+async fn probe_tray_host_async() -> bool {
+    let sni = if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+        match probe_sni_watcher("org.kde.StatusNotifierWatcher").await {
+            SniWatcherState::Absent => {
+                probe_sni_watcher("org.freedesktop.StatusNotifierWatcher").await
             }
-        } else {
-            SniWatcherState::Absent
-        };
-        let xembed = if matches!(sni, SniWatcherState::Absent) {
-            xembed_tray_status()
-        } else {
-            XEmbedTray::Absent
-        };
-        let plasma_ok = if matches!(sni, SniWatcherState::HostRegistered) {
-            plasma_widget_confirmed()
-        } else {
-            false
-        };
-        detect_tray_host_available(true, sni, xembed, plasma_ok)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        detect_tray_host_available(false, SniWatcherState::Absent, XEmbedTray::Absent, true)
-    }
+            state => state,
+        }
+    } else {
+        SniWatcherState::Absent
+    };
+    let xembed = if matches!(sni, SniWatcherState::Absent) {
+        tokio::time::timeout(
+            TRAY_PROBE_TIMEOUT,
+            tokio::task::spawn_blocking(xembed_tray_status),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(XEmbedTray::Absent)
+    } else {
+        XEmbedTray::Absent
+    };
+    let plasma_ok = if matches!(sni, SniWatcherState::HostRegistered) {
+        plasma_widget_confirmed().await
+    } else {
+        false
+    };
+    detect_tray_host_available(true, sni, xembed, plasma_ok)
 }
 
-/// Runs blocking Linux tray probes off the UI thread with a strict timeout
-/// while ensuring at most **one** underlying blocking task is ever in flight.
+/// Coalesces Linux tray probes off the UI thread with a strict timeout while
+/// ensuring at most **one** underlying probe runs at a time and sharing its
+/// result with any concurrent caller (e.g. background monitor + Close action).
 ///
-/// If a previous timed-out probe is still stuck (for example on an unresponsive
-/// Xwayland socket), subsequent calls return `false` immediately without
-/// spawning additional blocking threads or starving Tokio's blocking pool.
+/// If a previous probe is already running for a working tray, concurrent
+/// callers await the same result instead of falsely returning `false`. If a
+/// probe hangs past `timeout`, callers still fall back cleanly within `timeout`
+/// without spawning additional tasks.
 #[derive(Default)]
 #[cfg_attr(
     not(any(target_os = "linux", test)),
-    allow(dead_code, reason = "Linux single-flight blocking tray probe runner")
+    allow(dead_code, reason = "Linux single-flight shared tray probe runner")
 )]
 pub(crate) struct BoundedProbeRunner {
-    in_flight: std::sync::Arc<AtomicBool>,
+    in_flight: std::sync::Arc<Mutex<Option<tokio::sync::watch::Receiver<Option<bool>>>>>,
 }
 
 impl BoundedProbeRunner {
     #[cfg_attr(
         not(any(target_os = "linux", test)),
-        allow(dead_code, reason = "Linux single-flight blocking tray probe runner")
+        allow(dead_code, reason = "Linux single-flight shared tray probe runner")
     )]
-    pub(crate) async fn run<F>(&self, probe: F, timeout: Duration) -> bool
+    pub(crate) async fn run_shared<F, Fut>(&self, make_probe: F, timeout: Duration) -> bool
     where
-        F: FnOnce() -> bool + Send + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = bool> + Send + 'static,
     {
-        if self.in_flight.swap(true, Ordering::SeqCst) {
-            return false;
-        }
-        let flag = std::sync::Arc::clone(&self.in_flight);
-        let handle = tokio::task::spawn_blocking(move || {
-            struct ClearOnDrop(std::sync::Arc<AtomicBool>);
-            impl Drop for ClearOnDrop {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::SeqCst);
+        let mut rx = {
+            let mut slot = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = slot.as_ref() {
+                existing.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                *slot = Some(rx.clone());
+                let slot_arc = std::sync::Arc::clone(&self.in_flight);
+                let fut = make_probe();
+                tokio::spawn(async move {
+                    struct ClearOnDrop(
+                        std::sync::Arc<Mutex<Option<tokio::sync::watch::Receiver<Option<bool>>>>>,
+                    );
+                    impl Drop for ClearOnDrop {
+                        fn drop(&mut self) {
+                            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        }
+                    }
+                    let guard = ClearOnDrop(slot_arc);
+                    let result = fut.await;
+                    // Clear the slot before broadcasting so subsequent probes can start immediately.
+                    drop(guard);
+                    let _ = tx.send(Some(result));
+                });
+                rx
+            }
+        };
+
+        let wait = async {
+            loop {
+                if let Some(result) = *rx.borrow_and_update() {
+                    return result;
+                }
+                if rx.changed().await.is_err() {
+                    return false;
                 }
             }
-            let _guard = ClearOnDrop(flag);
-            probe()
-        });
-        tokio::time::timeout(timeout, handle)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(false)
+        };
+        tokio::time::timeout(timeout, wait).await.unwrap_or(false)
     }
 }
 
@@ -917,17 +934,18 @@ impl LifecycleState {
         Some(token)
     }
 
-    /// Runs a blocking Linux tray probe with a bounded timeout while ensuring at
-    /// most one underlying blocking task is ever in flight.
+    /// Runs an async Linux tray probe with a bounded timeout, sharing any
+    /// in-flight probe result across concurrent callers.
     #[cfg_attr(
         not(any(target_os = "linux", test)),
-        allow(dead_code, reason = "Linux bounded tray probe")
+        allow(dead_code, reason = "Linux shared bounded tray probe")
     )]
-    pub(crate) async fn run_bounded_probe<F>(&self, probe: F, timeout: Duration) -> bool
+    pub(crate) async fn run_shared_probe<F, Fut>(&self, make_probe: F, timeout: Duration) -> bool
     where
-        F: FnOnce() -> bool + Send + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = bool> + Send + 'static,
     {
-        self.probe_runner.run(probe, timeout).await
+        self.probe_runner.run_shared(make_probe, timeout).await
     }
 
     /// Completes a hide-to-tray probe atomically with its final window transition.
@@ -1076,12 +1094,7 @@ fn ensure_tray_icon<R: Runtime>(app: &AppHandle<R>) -> bool {
             };
             match action {
                 TrayMenuAction::Show => restore_main_window(app),
-                TrayMenuAction::Quit => {
-                    restore_main_window(app);
-                    // Never bypass the Quit confirmation dialog if the view is
-                    // still starting up; queue until the channel attaches.
-                    let _ = app.state::<LifecycleState>().request_quit();
-                }
+                TrayMenuAction::Quit => request_quit_with_restore(app),
             }
         })
         .on_tray_icon_event(|tray, event| {
@@ -1110,37 +1123,35 @@ fn ensure_tray_icon<R: Runtime>(app: &AppHandle<R>) -> bool {
 
 /// Initializes the OS system tray icon with `Show` and `Quit` menu entries.
 ///
-/// On Linux, verifies that a usable tray host exists before creating the icon
-/// and marking the tray usable; always starts the background Linux tray monitor
-/// so adding a tray widget while Tauminus is running creates the icon and leaves
-/// fallback mode without requiring a restart.
+/// On Linux, starts immediately in taskbar fallback without blocking the setup
+/// thread on external D-Bus or `KScreen` helpers, and launches the background
+/// Linux tray monitor to perform initial and ongoing detection off-thread,
+/// creating the tray icon before reporting availability.
 pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
     let handle = app.handle();
-    if probe_tray_host() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app.state::<LifecycleState>().set_tray_status(false, true);
+        spawn_linux_tray_monitor(handle.clone());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
         let icon_ready = ensure_tray_icon(handle);
         let _ = app
             .state::<LifecycleState>()
-            .set_tray_status(icon_ready, cfg!(target_os = "linux") && !icon_ready);
-    } else {
-        tracing::info!("no usable system tray host detected; falling back to minimize");
-        let _ = app
-            .state::<LifecycleState>()
-            .set_tray_status(false, cfg!(target_os = "linux"));
+            .set_tray_status(icon_ready, false);
     }
-
-    #[cfg(target_os = "linux")]
-    spawn_linux_tray_monitor(handle.clone());
 }
 
-/// Polls Linux tray host availability periodically while the app runs so
-/// tooltips and Settings update promptly when a tray host appears or disappears,
-/// creates the tray icon before reporting availability, and returns an
-/// already-hidden window to the taskbar on tray loss.
+/// Polls Linux tray host availability starting immediately off the setup thread
+/// and periodically thereafter so tooltips and Settings update promptly when a
+/// tray host appears or disappears, creates the tray icon on the UI thread
+/// before reporting availability, and recovers an already-hidden window to the
+/// taskbar on tray loss.
 #[cfg(target_os = "linux")]
 fn spawn_linux_tray_monitor<R: Runtime>(app: AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
-        interval.tick().await;
         loop {
             interval.tick().await;
             let lifecycle = app.state::<LifecycleState>();
@@ -1148,19 +1159,25 @@ fn spawn_linux_tray_monitor<R: Runtime>(app: AppHandle<R>) {
                 break;
             }
             let host_available = lifecycle
-                .run_bounded_probe(probe_tray_host, TRAY_PROBE_TIMEOUT)
+                .run_shared_probe(probe_tray_host_async, TRAY_PROBE_TIMEOUT)
                 .await;
-            let _ = lifecycle.reconcile_tray_availability_and_recover(
-                host_available,
-                || ensure_tray_icon(&app),
-                || {
-                    if let Some(window) = app.get_webview_window("main") {
-                        // Tray disappeared while hidden: bring the window back to the taskbar.
-                        let _ = window.show();
-                        let _ = window.minimize();
-                    }
-                },
-            );
+            let app_main = app.clone();
+            if let Err(error) = app.run_on_main_thread(move || {
+                let lifecycle = app_main.state::<LifecycleState>();
+                let _ = lifecycle.reconcile_tray_availability_and_recover(
+                    host_available,
+                    || ensure_tray_icon(&app_main),
+                    || {
+                        if let Some(window) = app_main.get_webview_window("main") {
+                            // Tray disappeared while hidden: bring the window back to the taskbar.
+                            let _ = window.show();
+                            let _ = window.minimize();
+                        }
+                    },
+                );
+            }) {
+                tracing::warn!(%error, "could not reconcile Linux tray state on main thread");
+            }
         }
     });
 }
@@ -1184,6 +1201,26 @@ pub(crate) fn restore_main_window<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
+/// Restores and focuses the main window, invalidates any in-flight hide probe,
+/// and requests the Quit confirmation dialog atomically under `transition_lock`.
+/// Shared by tray Quit, app-menu/palette Quit, and Close-triggered Quit.
+pub(crate) fn request_quit_with_restore<R: Runtime>(app: &AppHandle<R>) {
+    let state = app.state::<LifecycleState>();
+    state.with_window_transition(|| {
+        state.invalidate_hide_probes();
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        if state.in_tray() {
+            state.set_in_tray(false);
+            state.send(LifecycleEvent::RestoredFromTray);
+        }
+        let _ = state.request_quit();
+    });
+}
+
 /// Hides the main window into the tray while keeping all sessions alive.
 pub(crate) fn hide_to_tray<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
     if let Err(error) = window.hide() {
@@ -1196,8 +1233,9 @@ pub(crate) fn hide_to_tray<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindo
 }
 
 /// Hides the window to tray, verifying Linux tray availability off the UI thread
-/// with a bounded timeout and single-flight serialization so rapid Close actions
-/// or concurrent Show/Quit actions never race or strand a hidden window.
+/// with a bounded timeout and dispatching the token check + native transition
+/// together on the main UI thread so Show or Quit can never interleave between
+/// probe validation and the window action.
 fn hide_to_tray_or_minimize<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
     #[cfg(target_os = "linux")]
     {
@@ -1207,25 +1245,32 @@ fn hide_to_tray_or_minimize<R: Runtime>(app: &AppHandle<R>, window: &WebviewWind
         let app = app.clone();
         let window = window.clone();
         tauri::async_runtime::spawn(async move {
-            let lifecycle = app.state::<LifecycleState>();
-            let available = lifecycle
-                .run_bounded_probe(probe_tray_host, TRAY_PROBE_TIMEOUT)
+            let available = app
+                .state::<LifecycleState>()
+                .run_shared_probe(probe_tray_host_async, TRAY_PROBE_TIMEOUT)
                 .await;
-            let _ = lifecycle.finish_hide_probe(token, available, |outcome| match outcome {
-                HideOutcome::HideToTray => hide_to_tray(&app, &window),
-                HideOutcome::ShowAndMinimize => {
-                    let _ = window.show();
-                    if let Err(error) = window.minimize() {
-                        tracing::warn!(%error, "could not minimize recovered window");
+            let app_main = app.clone();
+            if let Err(error) = app.run_on_main_thread(move || {
+                let lifecycle = app_main.state::<LifecycleState>();
+                let _ = lifecycle.finish_hide_probe(token, available, |outcome| match outcome {
+                    HideOutcome::HideToTray => hide_to_tray(&app_main, &window),
+                    HideOutcome::ShowAndMinimize => {
+                        let _ = window.show();
+                        if let Err(error) = window.minimize() {
+                            tracing::warn!(%error, "could not minimize recovered window");
+                        }
                     }
-                }
-                HideOutcome::Minimize => {
-                    if let Err(error) = window.minimize() {
-                        tracing::warn!(%error, "could not minimize window on tray fallback");
+                    HideOutcome::Minimize => {
+                        if let Err(error) = window.minimize() {
+                            tracing::warn!(%error, "could not minimize window on tray fallback");
+                        }
                     }
-                }
-                HideOutcome::Cancelled => {}
-            });
+                    HideOutcome::Cancelled => {}
+                });
+            }) {
+                tracing::warn!(%error, "could not apply hide transition on main thread");
+                app.state::<LifecycleState>().invalidate_hide_probes();
+            }
         });
     }
     #[cfg(not(target_os = "linux"))]
@@ -1247,11 +1292,7 @@ pub(crate) fn handle_close_request<R: Runtime>(app: &AppHandle<R>, window: &Webv
     }
     let setting = read_close_setting(&app.state::<Settings>());
     match decide_close(setting, lifecycle.tray_available()) {
-        CloseAction::AskQuit => {
-            // Keep the window open and queue the request if the view has not
-            // registered its lifecycle channel yet.
-            let _ = lifecycle.request_quit();
-        }
+        CloseAction::AskQuit => request_quit_with_restore(app),
         CloseAction::MinimizeFallback => {
             if let Err(error) = window.minimize() {
                 tracing::warn!(%error, "could not minimize window on tray fallback");
@@ -1395,10 +1436,8 @@ pub(crate) fn app_window_restore<R: Runtime>(app: AppHandle<R>) {
 #[expect(clippy::needless_pass_by_value, reason = "tauri command")]
 pub(crate) fn app_quit_request<R: Runtime>(app: AppHandle<R>) {
     // Route app-menu and command-palette Quit through the same serialized
-    // cancellation + restore path as tray Quit so a pending Close probe cannot
-    // hide or minimize the Quit confirmation dialog.
-    restore_main_window(&app);
-    let _ = app.state::<LifecycleState>().request_quit();
+    // cancellation + restore path as tray Quit and Close-triggered Quit.
+    request_quit_with_restore(&app);
 }
 
 #[tauri::command]
@@ -1641,6 +1680,24 @@ plugin=org.kde.plasma.digitalclock
             &active_from_kscreen
         ));
 
+        // Connected AND enabled replica output ("Replica of" eDP-1):
+        // KWin exposes one logical output and Plasma removes the replica's panel view,
+        // so a tray saved on HDMI-A-1 has NO visible display route.
+        let kscreen_replica_second = r#"{
+            "outputs": [
+                { "id": 1, "name": "eDP-1", "connected": true, "enabled": true, "replicationSource": 0 },
+                { "id": 2, "name": "HDMI-A-1", "connected": true, "enabled": true, "replicationSource": 1 }
+            ]
+        }"#;
+        let active_from_replica =
+            parse_kscreen_active_screens(kscreen_replica_second).expect("valid replica json");
+        assert_eq!(active_from_replica.count, 1);
+        assert_eq!(active_from_replica.connected_names, vec!["eDP-1"]);
+        assert!(!plasma_has_active_system_tray_widget(
+            tray_on_disconnected_screen_1,
+            &active_from_replica
+        ));
+
         assert!(parse_drm_connector_active("connected\n", Some("enabled\n")));
         assert!(!parse_drm_connector_active(
             "connected\n",
@@ -1783,7 +1840,28 @@ plugin=org.kde.plasma.digitalclock
         );
         assert!(!applied);
 
-        // 6. Confirmed quit cancels any pending probe and blocks new probes.
+        // 6. Close-triggered Quit arriving after a Minimize-to-tray probe completed off-thread
+        //    but before the UI-thread transition closure validates the token:
+        //    the serialized Quit invalidates the token so the UI-thread transition is Cancelled
+        //    and cannot hide or minimize the Quit confirmation dialog.
+        assert!(!state.set_tray_status(true, false));
+        let token_min = state
+            .begin_hide_probe()
+            .expect("minimize probe should start");
+        let off_thread_probe_result = true;
+        // Close (set to Quit) arrives before the UI-thread transition runs.
+        state.with_window_transition(|| {
+            state.invalidate_hide_probes();
+            let _ = state.request_quit();
+        });
+        assert_eq!(
+            state.finish_hide_probe(token_min, off_thread_probe_result, |_| applied = true),
+            HideOutcome::Cancelled
+        );
+        assert!(!applied);
+        assert!(!state.in_tray());
+
+        // 7. Confirmed quit cancels any pending probe and blocks new probes.
         assert!(!state.set_tray_status(true, false));
         let token_quitting = state.begin_hide_probe().expect("probe should start");
         assert!(state.begin_quit());
@@ -1874,54 +1952,137 @@ plugin=org.kde.plasma.digitalclock
 
     #[tokio::test]
     async fn unresponsive_tray_watcher_falls_back_within_timeout() {
-        let state = LifecycleState::default();
-        let fast = state
-            .run_bounded_probe(|| true, Duration::from_millis(200))
-            .await;
-        assert!(fast);
+        let state = Arc::new(LifecycleState::default());
 
-        // Simulate a hung blocking probe (e.g. unresponsive Xwayland socket).
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        let hanging = state
-            .run_bounded_probe(
-                move || {
-                    let _ = rx.recv();
-                    let _ = done_tx.send(());
+        // Fast probe succeeds.
+        assert!(
+            state
+                .run_shared_probe(|| async { true }, Duration::from_millis(200))
+                .await
+        );
+
+        // Overlap order 1 (monitor starts probe -> Close joins -> probe succeeds):
+        // BOTH receive `true` and only ONE underlying probe executes.
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let probe_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let monitor_state = Arc::clone(&state);
+        let started_clone = Arc::clone(&started);
+        let runs_clone = Arc::clone(&probe_runs);
+        let monitor_task = tokio::spawn(async move {
+            monitor_state
+                .run_shared_probe(
+                    move || async move {
+                        runs_clone.fetch_add(1, Ordering::SeqCst);
+                        started_clone.notify_one();
+                        let _ = gate_rx.await;
+                        true
+                    },
+                    Duration::from_millis(400),
+                )
+                .await
+        });
+        started.notified().await;
+        let close_state = Arc::clone(&state);
+        let runs_clone2 = Arc::clone(&probe_runs);
+        let close_task = tokio::spawn(async move {
+            close_state
+                .run_shared_probe(
+                    move || async move {
+                        runs_clone2.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                    Duration::from_millis(400),
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        let _ = gate_tx.send(());
+        assert!(monitor_task.await.unwrap());
+        assert!(close_task.await.unwrap());
+        assert_eq!(probe_runs.load(Ordering::SeqCst), 1);
+
+        // Overlap order 2 (Close starts probe -> monitor joins -> probe succeeds):
+        // BOTH receive `true` (no false tray loss) and only ONE underlying probe executes.
+        let (gate_tx2, gate_rx2) = tokio::sync::oneshot::channel::<()>();
+        let started2 = Arc::new(tokio::sync::Notify::new());
+        let probe_runs2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let close_state2 = Arc::clone(&state);
+        let started2_clone = Arc::clone(&started2);
+        let runs2_clone = Arc::clone(&probe_runs2);
+        let close_task2 = tokio::spawn(async move {
+            close_state2
+                .run_shared_probe(
+                    move || async move {
+                        runs2_clone.fetch_add(1, Ordering::SeqCst);
+                        started2_clone.notify_one();
+                        let _ = gate_rx2.await;
+                        true
+                    },
+                    Duration::from_millis(400),
+                )
+                .await
+        });
+        started2.notified().await;
+        let monitor_state2 = Arc::clone(&state);
+        let runs2_clone2 = Arc::clone(&probe_runs2);
+        let monitor_task2 = tokio::spawn(async move {
+            monitor_state2
+                .run_shared_probe(
+                    move || async move {
+                        runs2_clone2.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                    Duration::from_millis(400),
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        let _ = gate_tx2.send(());
+        assert!(close_task2.await.unwrap());
+        assert!(monitor_task2.await.unwrap());
+        assert_eq!(probe_runs2.load(Ordering::SeqCst), 1);
+
+        // Stalled startup / background probe: starts in fallback, times out cleanly,
+        // does not spawn extra probes while stuck, and resumes once unblocked.
+        assert!(!state.set_tray_status(false, true));
+        let (stall_tx, stall_rx) = tokio::sync::oneshot::channel::<()>();
+        let extra_spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stalled = state
+            .run_shared_probe(
+                move || async move {
+                    let _ = stall_rx.await;
                     true
                 },
                 Duration::from_millis(40),
             )
             .await;
-        assert!(!hanging);
+        assert!(!stalled);
+        assert!(!state.reconcile_tray_availability_and_recover(stalled, || true, || {}));
+        assert!(!state.tray_available());
+        assert!(state.linux_tray_fallback());
 
-        // Subsequent monitor ticks while the hung probe is still running must return
-        // `false` immediately without spawning additional blocking tasks.
-        let extra_spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for _ in 0..3 {
             let counter = Arc::clone(&extra_spawns);
             let res = state
-                .run_bounded_probe(
-                    move || {
+                .run_shared_probe(
+                    move || async move {
                         counter.fetch_add(1, Ordering::SeqCst);
                         true
                     },
-                    Duration::from_millis(40),
+                    Duration::from_millis(20),
                 )
                 .await;
             assert!(!res);
         }
         assert_eq!(extra_spawns.load(Ordering::SeqCst), 0);
 
-        // Once the hung probe finishes, probing resumes normally.
-        drop(tx);
-        let _ = done_rx.await;
-        // Wait briefly for ClearOnDrop to finish on the blocking thread.
+        let _ = stall_tx.send(());
         tokio::task::yield_now().await;
         let mut recovered = false;
         for _ in 0..20 {
             if state
-                .run_bounded_probe(|| true, Duration::from_millis(200))
+                .run_shared_probe(|| async { true }, Duration::from_millis(200))
                 .await
             {
                 recovered = true;
@@ -1930,6 +2091,15 @@ plugin=org.kde.plasma.digitalclock
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(recovered);
+
+        // Bounded child helper kills and reaps a stalled helper process within deadline.
+        #[cfg(unix)]
+        {
+            let stalled_child =
+                run_command_with_timeout("sh", &["-c", "sleep 60"], Duration::from_millis(60))
+                    .await;
+            assert!(stalled_child.is_none());
+        }
     }
 
     #[test]
