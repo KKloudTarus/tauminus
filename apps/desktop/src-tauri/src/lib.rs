@@ -1014,9 +1014,9 @@ pub fn run() -> anyhow::Result<()> {
                 downloads: app.path().download_dir().ok(),
             };
             let update_staging = paths.local_data_dir.join("updates");
-            app.state::<update::Updates>()
-                .set_staging_dir(update_staging.clone());
-            let _ = update::apply_postponed_on_startup(app.handle(), &update_staging);
+            let updates = app.state::<update::Updates>();
+            updates.set_staging_dir(update_staging.clone());
+            let _ = update::apply_postponed_on_startup(app.handle(), &updates, &update_staging);
             install(app, paths);
             lifecycle::setup_tray(app);
             let notifier = app.handle().clone();

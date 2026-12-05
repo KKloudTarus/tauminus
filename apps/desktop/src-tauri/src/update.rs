@@ -64,7 +64,7 @@ pub(crate) struct StagedManifest {
 /// Result of inspecting the staging directory on startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PostponedOutcome {
-    /// No postponed update was waiting on disk.
+    /// No staged update was waiting on disk.
     None,
     /// The running app is already at or newer than the staged version; cleaned up.
     AlreadyInstalled,
@@ -72,6 +72,12 @@ pub(crate) enum PostponedOutcome {
     Rejected(String),
     /// The staged bundle was reverified offline and handed to the installer.
     Applied(String),
+    /// A postponed launch failed; the verified bundle was kept on disk with
+    /// `postponed = false` so it will not auto-loop and can be retried offline.
+    LaunchFailed { version: String, error: String },
+    /// A previously recovered bundle (with `postponed = false`) was loaded for
+    /// explicit offline retry without auto-launching.
+    Recovered(String),
 }
 
 /// An update that has finished downloading and signature verification, waiting
@@ -79,12 +85,19 @@ pub(crate) enum PostponedOutcome {
 pub(crate) enum ReadyUpdate {
     /// Already installed on disk (macOS/Linux); ready for `app.restart()`.
     Installed { version: String },
-    /// Verified bundle staged (Windows); `update.install(bytes)` runs only
-    /// when the user clicks Restart now, or on the next start if postponed.
+    /// Verified bundle staged in the current session (Windows);
+    /// `update.install(bytes)` runs on Restart now or on next start after Later.
     Staged {
         update: Update,
         bytes: Vec<u8>,
         manifest: StagedManifest,
+    },
+    /// Verified bundle recovered from disk after a failed postponed launch (or
+    /// previous session); ready for explicit offline Retry via `update_restart`.
+    Recovered {
+        manifest: StagedManifest,
+        bytes: Vec<u8>,
+        error: Option<String>,
     },
 }
 
@@ -98,8 +111,8 @@ pub(crate) struct UpdateState {
     pub(crate) ready: Option<ReadyUpdate>,
 }
 
-/// Update workflow state shared between `update_check`, `update_install`,
-/// `update_postpone`, and `update_restart`.
+/// Update workflow state shared between `update_version`, `update_check`,
+/// `update_install`, `update_postpone`, and `update_restart`.
 #[derive(Default)]
 pub(crate) struct Updates(pub(crate) Mutex<UpdateState>);
 
@@ -121,6 +134,24 @@ pub(crate) struct UpdateView {
     pub(crate) current: String,
     pub(crate) date: Option<String>,
     pub(crate) notes: String,
+}
+
+/// A staged update recovered on startup so the user can retry offline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReadyUpdateView {
+    pub(crate) version: String,
+    pub(crate) current: String,
+    pub(crate) error: Option<String>,
+}
+
+/// Initial status returned by `update_version`: always includes the running
+/// version, plus any staged update waiting for explicit offline retry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateStatusView {
+    pub(crate) current: String,
+    pub(crate) ready: Option<ReadyUpdateView>,
 }
 
 /// Answer to `update_check`: always carries the running app's version, plus the
@@ -260,36 +291,78 @@ pub(crate) fn verify_staged_bundle(
     Ok(())
 }
 
-fn parse_version_core(version: &str) -> Option<(u64, u64, u64, bool)> {
-    let trimmed = version.trim().trim_start_matches('v');
-    let (core, has_pre) = match trimmed.split_once('-') {
-        Some((c, _)) => (c, true),
-        None => (trimmed.split_once('+').map_or(trimmed, |(c, _)| c), false),
-    };
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    Some((major, minor, patch, !has_pre))
-}
-
-fn is_newer_version(candidate: &str, running: &str) -> bool {
-    match (parse_version_core(candidate), parse_version_core(running)) {
-        (Some(next), Some(curr)) => next > curr,
-        _ => candidate.trim() != running.trim(),
+/// Full SemVer 2.0.0 precedence comparison (matching `tauri-plugin-updater`),
+/// including numeric prerelease identifiers such as `0.15.0-1` < `0.15.0-2`.
+pub(crate) fn is_newer_version(candidate: &str, running: &str) -> bool {
+    let parse = |s: &str| semver::Version::parse(s.trim().trim_start_matches('v'));
+    match (parse(candidate), parse(running)) {
+        (Ok(next), Ok(curr)) => next > curr,
+        _ => false,
     }
 }
 
-/// Checks `staging_dir` for a postponed update on startup, reverifies its
-/// signature and version offline, cleans up the staging files, and hands the
-/// verified bytes to `apply_fn`.
+/// Builds the Windows installer executable and argument list for passive
+/// installation with automatic relaunch after completion, matching
+/// `tauri-plugin-updater`'s default passive mode for both NSIS and MSI.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn windows_installer_command(
+    manifest: &StagedManifest,
+    installer_path: &Path,
+) -> (String, Vec<String>) {
+    let path = installer_path.to_string_lossy().into_owned();
+    if manifest.download_url.to_ascii_lowercase().ends_with(".msi") {
+        (
+            "msiexec.exe".to_owned(),
+            vec![
+                "/i".to_owned(),
+                path,
+                "/passive".to_owned(),
+                "/promptrestart".to_owned(),
+                "AUTOLAUNCHAPP=True".to_owned(),
+            ],
+        )
+    } else {
+        (
+            path,
+            vec!["/P".to_owned(), "/UPDATE".to_owned(), "/R".to_owned()],
+        )
+    }
+}
+
+/// Checks `staging_dir` for a staged update on startup, reverifies its
+/// signature and version offline, and either launches it (when `postponed`) or
+/// loads it into `updates` for explicit offline retry (when a prior launch
+/// failed or was not marked postponed).
 pub(crate) fn apply_postponed_from_dir<F>(
     staging_dir: &Path,
     running_version: &str,
     pubkey_b64: &str,
+    updates: Option<&Updates>,
     apply_fn: F,
 ) -> PostponedOutcome
 where
+    F: FnOnce(&StagedManifest, &[u8]) -> Result<(), String>,
+{
+    apply_postponed_with_verifier(
+        staging_dir,
+        running_version,
+        updates,
+        |bytes, manifest| {
+            verify_staged_bundle(bytes, &manifest.signature, pubkey_b64, &manifest.version)
+        },
+        apply_fn,
+    )
+}
+
+pub(crate) fn apply_postponed_with_verifier<V, F>(
+    staging_dir: &Path,
+    running_version: &str,
+    updates: Option<&Updates>,
+    verify_fn: V,
+    apply_fn: F,
+) -> PostponedOutcome
+where
+    V: FnOnce(&[u8], &StagedManifest) -> Result<(), String>,
     F: FnOnce(&StagedManifest, &[u8]) -> Result<(), String>,
 {
     let manifest_path = staging_dir.join(STAGED_MANIFEST_FILE);
@@ -297,14 +370,10 @@ where
     let Ok(manifest_raw) = std::fs::read(&manifest_path) else {
         return PostponedOutcome::None;
     };
-    let Ok(manifest) = serde_json::from_slice::<StagedManifest>(&manifest_raw) else {
+    let Ok(mut manifest) = serde_json::from_slice::<StagedManifest>(&manifest_raw) else {
         clear_staged_files(staging_dir);
         return PostponedOutcome::Rejected("staged update manifest is corrupt".to_owned());
     };
-    if !manifest.postponed {
-        clear_staged_files(staging_dir);
-        return PostponedOutcome::None;
-    }
     if !is_newer_version(&manifest.version, running_version) {
         clear_staged_files(staging_dir);
         return PostponedOutcome::AlreadyInstalled;
@@ -313,42 +382,89 @@ where
         clear_staged_files(staging_dir);
         return PostponedOutcome::Rejected("staged update bundle is missing".to_owned());
     };
-    if let Err(reason) =
-        verify_staged_bundle(&bytes, &manifest.signature, pubkey_b64, &manifest.version)
-    {
-        tracing::warn!(%reason, version = %manifest.version, "refusing tampered postponed update");
+    if let Err(reason) = verify_fn(&bytes, &manifest) {
+        tracing::warn!(%reason, version = %manifest.version, "refusing tampered staged update");
         clear_staged_files(staging_dir);
         return PostponedOutcome::Rejected(reason);
     }
-    // Clear staged files before launching so a failed or interrupted installer
-    // never traps the user in a startup loop.
-    clear_staged_files(staging_dir);
+    if !manifest.postponed {
+        // Keep the verified package recoverable for explicit offline Restart/Later,
+        // without triggering an automatic launch.
+        let version = manifest.version.clone();
+        if let Some(store) = updates {
+            store
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ready = Some(ReadyUpdate::Recovered {
+                manifest,
+                bytes,
+                error: None,
+            });
+        }
+        return PostponedOutcome::Recovered(version);
+    }
+    // Disarm automatic startup launch BEFORE invoking the installer so a
+    // launch failure or crash never traps the app in an auto-launch loop,
+    // while keeping `staged.bin` on disk until launch succeeds.
+    manifest.postponed = false;
+    let _ = persist_manifest_only(staging_dir, &manifest);
+
     match apply_fn(&manifest, &bytes) {
-        Ok(()) => PostponedOutcome::Applied(manifest.version),
+        Ok(()) => {
+            clear_staged_files(staging_dir);
+            PostponedOutcome::Applied(manifest.version)
+        }
         Err(reason) => {
-            tracing::warn!(%reason, version = %manifest.version, "could not apply postponed update");
-            PostponedOutcome::Rejected(reason)
+            tracing::warn!(%reason, version = %manifest.version, "could not launch postponed update; keeping staged package for offline retry");
+            let version = manifest.version.clone();
+            if let Some(store) = updates {
+                store
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ready = Some(ReadyUpdate::Recovered {
+                    manifest,
+                    bytes,
+                    error: Some(reason.clone()),
+                });
+            }
+            PostponedOutcome::LaunchFailed {
+                version,
+                error: reason,
+            }
         }
     }
 }
 
-/// Applies a postponed Windows update at startup before opening the main window.
-pub(crate) fn apply_postponed_on_startup<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    staging_dir: &Path,
-) -> PostponedOutcome {
-    let Some(pubkey) = app
-        .config()
+fn configured_pubkey<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
+    app.config()
         .plugins
         .0
         .get("updater")
         .and_then(|v| v.get("pubkey"))
         .and_then(|v| v.as_str())
-    else {
+        .map(ToOwned::to_owned)
+}
+
+/// Applies a postponed Windows update at startup before opening the main window,
+/// or loads a recoverable verified bundle into `Updates` for offline retry.
+pub(crate) fn apply_postponed_on_startup<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    updates: &Updates,
+    staging_dir: &Path,
+) -> PostponedOutcome {
+    let Some(pubkey) = configured_pubkey(app) else {
         return PostponedOutcome::None;
     };
     let running = app.package_info().version.to_string();
-    apply_postponed_from_dir(staging_dir, &running, pubkey, launch_postponed_installer)
+    apply_postponed_from_dir(
+        staging_dir,
+        &running,
+        &pubkey,
+        Some(updates),
+        launch_postponed_installer,
+    )
 }
 
 #[cfg(windows)]
@@ -362,18 +478,12 @@ fn launch_postponed_installer(manifest: &StagedManifest, bytes: &[u8]) -> Result
     ));
     std::fs::write(&temp_path, bytes)
         .map_err(|e| format!("failed to write staged installer: {e}"))?;
-    let mut cmd = if is_msi {
-        let mut c = std::process::Command::new("msiexec.exe");
-        c.arg("/i").arg(&temp_path).arg("/passive");
-        c
-    } else {
-        let mut c = std::process::Command::new(&temp_path);
-        c.arg("/P").arg("/UPDATE");
-        c
-    };
-    cmd.spawn()
+    let (program, args) = windows_installer_command(manifest, &temp_path);
+    std::process::Command::new(&program)
+        .args(&args)
+        .spawn()
         .map_err(|e| format!("failed to launch staged installer: {e}"))?;
-    tracing::info!(version = %manifest.version, "launched postponed update installer; exiting");
+    tracing::info!(version = %manifest.version, "launched staged update installer; exiting");
     std::process::exit(0);
 }
 
@@ -384,11 +494,32 @@ fn launch_postponed_installer(_manifest: &StagedManifest, _bytes: &[u8]) -> Resu
     Ok(())
 }
 
-/// Returns the running application's version string.
+/// Returns the running application's version string and any staged update
+/// recovered on startup that can be retried offline.
 #[tauri::command]
 #[specta::specta]
-pub(crate) fn update_version<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> String {
-    shown(&app.package_info().version.to_string(), MAX_FIELD)
+pub(crate) fn update_version<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    updates: State<'_, Updates>,
+) -> UpdateStatusView {
+    let current = shown(&app.package_info().version.to_string(), MAX_FIELD);
+    let ready = {
+        let state = updates
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &state.ready {
+            Some(ReadyUpdate::Recovered {
+                manifest, error, ..
+            }) => Some(ReadyUpdateView {
+                version: shown(&manifest.version, MAX_FIELD),
+                current: current.clone(),
+                error: error.clone(),
+            }),
+            _ => None,
+        }
+    };
+    UpdateStatusView { current, ready }
 }
 
 /// Asks the release for a newer version. `update` is `None` when this one is
@@ -568,18 +699,105 @@ pub(crate) fn postpone_ready(updates: &Updates) -> Result<(), CommandError> {
             }
             Ok(())
         }
+        Some(ReadyUpdate::Recovered {
+            manifest, error, ..
+        }) => {
+            manifest.postponed = true;
+            *error = None;
+            if let Some(dir) = &staging_dir {
+                persist_manifest_only(dir, manifest)?;
+            }
+            Ok(())
+        }
     }
 }
 
-/// Restarts the app into the update prepared by [`update_install`].
-/// On Windows, launches the staged verified installer here rather than during
-/// download. Refuses to restart when no update is waiting in Ready to restart.
+/// Retries launching a recovered staged update offline, reverifying its
+/// signature and version first and keeping it recoverable if launch fails.
+pub(crate) fn retry_recovered_update<F>(
+    updates: &Updates,
+    pubkey_b64: &str,
+    apply_fn: F,
+) -> Result<(), CommandError>
+where
+    F: FnOnce(&StagedManifest, &[u8]) -> Result<(), String>,
+{
+    let (manifest, bytes, staging_dir) = {
+        let mut state = updates
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = state.staging_dir.clone();
+        match state.ready.take() {
+            Some(ReadyUpdate::Recovered {
+                manifest, bytes, ..
+            }) => (manifest, bytes, dir),
+            other => {
+                state.ready = other;
+                return Err(CommandError::new(
+                    ErrorCode::NotFound,
+                    "no recovered update is waiting to retry",
+                ));
+            }
+        }
+    };
+    if let Err(reason) =
+        verify_staged_bundle(&bytes, &manifest.signature, pubkey_b64, &manifest.version)
+    {
+        if let Some(dir) = &staging_dir {
+            clear_staged_files(dir);
+        }
+        return Err(CommandError::new(ErrorCode::ProtocolError, reason));
+    }
+    match apply_fn(&manifest, &bytes) {
+        Ok(()) => {
+            if let Some(dir) = &staging_dir {
+                clear_staged_files(dir);
+            }
+            Ok(())
+        }
+        Err(reason) => {
+            updates
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ready = Some(ReadyUpdate::Recovered {
+                manifest,
+                bytes,
+                error: Some(reason.clone()),
+            });
+            Err(CommandError::new(ErrorCode::LaunchFailed, reason))
+        }
+    }
+}
+
+/// Restarts the app into the update prepared by [`update_install`] (or a
+/// recovered staged update from a failed postponed launch). On Windows,
+/// launches the staged verified installer here rather than during download.
+/// Refuses to restart when no update is waiting in Ready to restart.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn update_restart<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     updates: State<'_, Updates>,
 ) -> Result<(), CommandError> {
+    let is_recovered = {
+        let state = updates
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(state.ready, Some(ReadyUpdate::Recovered { .. }))
+    };
+    if is_recovered {
+        let Some(pubkey) = configured_pubkey(&app) else {
+            return Err(CommandError::new(
+                ErrorCode::Internal,
+                "updater public key is missing",
+            ));
+        };
+        return retry_recovered_update(&updates, &pubkey, launch_postponed_installer);
+    }
+
     let (ready, staging_dir) = {
         let mut state = updates
             .0
@@ -593,19 +811,23 @@ pub(crate) async fn update_restart<R: tauri::Runtime>(
             "no update is ready to restart",
         ));
     };
-    if let Some(dir) = &staging_dir {
-        clear_staged_files(dir);
-    }
     match ready {
         ReadyUpdate::Installed { version } => {
+            if let Some(dir) = &staging_dir {
+                clear_staged_files(dir);
+            }
             tracing::info!(version = %version, "restarting into installed update");
             app.restart();
         }
         ReadyUpdate::Staged {
             update,
             bytes,
-            manifest,
+            mut manifest,
         } => {
+            if let Some(dir) = &staging_dir {
+                manifest.postponed = false;
+                let _ = persist_manifest_only(dir, &manifest);
+            }
             let version = update.version.clone();
             tracing::info!(version = %version, "installing staged update and restarting");
             let install_result = tauri::async_runtime::spawn_blocking(move || {
@@ -616,6 +838,9 @@ pub(crate) async fn update_restart<R: tauri::Runtime>(
             .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?;
             match install_result {
                 (_update, _bytes, Ok(())) => {
+                    if let Some(dir) = &staging_dir {
+                        clear_staged_files(dir);
+                    }
                     app.restart();
                 }
                 (update, bytes, Err(e)) => {
@@ -635,6 +860,7 @@ pub(crate) async fn update_restart<R: tauri::Runtime>(
                 }
             }
         }
+        ReadyUpdate::Recovered { .. } => unreachable!("handled above"),
     }
 }
 

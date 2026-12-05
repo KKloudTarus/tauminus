@@ -451,8 +451,11 @@ export const commands = {
 	cloudPreview: (ask: CloudAsk) => typedError<CloudPreview, CommandError>(__TAURI_INVOKE("cloud_preview", { ask })),
 	/**  Imports the listing preview `token` showed. */
 	cloudImport: (token: number) => typedError<CloudResult, CommandError>(__TAURI_INVOKE("cloud_import", { token })),
-	/**  Returns the running application's version string. */
-	updateVersion: () => __TAURI_INVOKE<string>("update_version"),
+	/**
+	 *  Returns the running application's version string and any staged update
+	 *  recovered on startup that can be retried offline.
+	 */
+	updateVersion: () => __TAURI_INVOKE<UpdateStatusView>("update_version"),
 	/**
 	 *  Asks the release for a newer version. `update` is `None` when this one is
 	 *  the newest; `current` is always the running app's version.
@@ -471,9 +474,10 @@ export const commands = {
 	 */
 	updatePostpone: () => typedError<null, CommandError>(__TAURI_INVOKE("update_postpone")),
 	/**
-	 *  Restarts the app into the update prepared by [`update_install`].
-	 *  On Windows, launches the staged verified installer here rather than during
-	 *  download. Refuses to restart when no update is waiting in Ready to restart.
+	 *  Restarts the app into the update prepared by [`update_install`] (or a
+	 *  recovered staged update from a failed postponed launch). On Windows,
+	 *  launches the staged verified installer here rather than during download.
+	 *  Refuses to restart when no update is waiting in Ready to restart.
 	 */
 	updateRestart: () => typedError<null, CommandError>(__TAURI_INVOKE("update_restart")),
 	/**  Connects to a saved host, with its settings and its groups' applied. */
@@ -2302,6 +2306,13 @@ export type ReadDone = {
 	complete: boolean,
 };
 
+/**  A staged update recovered on startup so the user can retry offline. */
+export type ReadyUpdateView = {
+	version: string,
+	current: string,
+	error: string | null,
+};
+
 export type RecordedSpec = "stored" | "sealed" | "dropped";
 
 /**  A recording, as the list shows it. */
@@ -2989,6 +3000,15 @@ export type UnavailableReasonSpec =
 export type UpdateCheckView = {
 	current: string,
 	update: UpdateView | null,
+};
+
+/**
+ *  Initial status returned by `update_version`: always includes the running
+ *  version, plus any staged update waiting for explicit offline retry.
+ */
+export type UpdateStatusView = {
+	current: string,
+	ready: ReadyUpdateView | null,
 };
 
 /**  A newer version, as the user sees it. */

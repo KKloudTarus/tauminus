@@ -5601,6 +5601,7 @@ dependencies = [
  "minisign-verify",
  "nix 0.28.0",
  "open",
+ "semver",
  "serde",
  "serde_json",
  "specta",
