@@ -7,8 +7,10 @@ import {
   type InspectorAction,
   type InspectorReadScope,
   type SearchPageView,
+  type SearchVersion,
 } from "./bindings.ts";
 export type { BranchSnapshot, InspectorReadScope } from "./bindings.ts";
+export type RangeVersion = Omit<SearchVersion, "encoding">;
 import {
   createByteCollector,
   rawWrite,
@@ -58,7 +60,7 @@ export interface InspectorClient {
     query: string,
     scope: InspectorReadScope,
     encoding: string,
-    version: { size: number; modified: number | null },
+    version: RangeVersion,
   ): Promise<SearchPageView>;
   /** Saves text in the scope the file was read in; refused once that scope changed. */
   write(

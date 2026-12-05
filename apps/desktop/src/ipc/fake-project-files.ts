@@ -209,6 +209,7 @@ export class FakeProjectFilesClient implements ProjectFilesClient {
         kind: "readOnlyRange",
         encoding: "utf-8",
         encodingProvisional: true,
+        bom: "none",
         entry,
         rangeSize: RANGE_BYTES,
       };
@@ -251,6 +252,7 @@ export class FakeProjectFilesClient implements ProjectFilesClient {
       entry,
       offset,
       length: slice.byteLength,
+      bom: "none",
       eof: offset + slice.byteLength >= node.bytes.byteLength,
       bytes: slice,
     };

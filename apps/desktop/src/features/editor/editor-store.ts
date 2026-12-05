@@ -10,7 +10,7 @@
 import type { EditorState, StateEffect, Text } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 
-import type { InspectorClient, InspectorReadScope } from "@/ipc/inspector.ts";
+import type { InspectorClient, InspectorReadScope, RangeVersion } from "@/ipc/inspector.ts";
 import type { FsEntryView, LineEndingSpec, MetadataReasonSpec } from "@/ipc/project-files.ts";
 
 // The editor chunk's shape; its code arrives with `import()` below.
@@ -45,7 +45,7 @@ export type DocBody =
       readonly readOnly?: string;
       readonly rangeSize?: number;
       readonly rangeOffset?: number;
-      readonly rangeModified?: number | null;
+      readonly rangeVersion?: RangeVersion;
       readonly encodingProvisional?: boolean;
       readonly displayedFrom?: number;
       readonly displayedTo?: number;
@@ -148,8 +148,7 @@ function scalarBoundary(bytes: Uint8Array, cut: number, encoding: string, base: 
 async function readWindow(
   request: OpenRequest,
   offset: number,
-  size: number,
-  modified: number | null,
+  version: RangeVersion,
   encoding: string,
 ) {
   const read = async (start: number, length: number) => {
@@ -161,22 +160,23 @@ async function readWindow(
       request.scope,
     );
     if (
-      range.entry.size !== size ||
-      range.entry.modified !== modified ||
+      range.entry.size !== version.size ||
+      range.entry.modified !== version.modified ||
+      range.bom !== version.bom ||
       range.offset !== start ||
       range.bytes.length !== length
     )
       throw new Error("The file changed. Reopen it to continue reading.");
     return range.bytes;
   };
-  const end = Math.min(size, offset + RANGE_BYTES);
+  const end = Math.min(version.size, offset + RANGE_BYTES);
   const main = await read(offset, end - offset);
   const wide = encoding.startsWith("utf-16");
   const utf8 = encoding === "utf-8";
   const left = wide || (utf8 && ((main[0] ?? 0) & 0xc0) === 0x80);
   const right = wide || (utf8 && (main.at(-1) ?? 0) >= 0x80);
   const base = left ? Math.max(0, offset - 4) : offset;
-  const stop = right ? Math.min(size, end + 4) : end;
+  const stop = right ? Math.min(version.size, end + 4) : end;
   if (base === offset && stop === end) return { bytes: main, base, offset, end };
   const bytes = new Uint8Array(stop - base);
   bytes.set(main, offset - base);
@@ -393,7 +393,8 @@ export class EditorStore {
         const size = file.entry.size;
         if (size === null) throw new Error("Unknown file size.");
         const encoding = file.encoding.toLowerCase();
-        const window = await readWindow(request, 0, size, file.entry.modified, encoding);
+        const version = { size, modified: file.entry.modified, bom: file.bom };
+        const window = await readWindow(request, 0, version, encoding);
         if (!current()) return;
         const range = decodeWindow(window, encoding, file.encodingProvisional);
         if (range.provisional) this.#provisionalWindows.set(projectId, window);
@@ -404,11 +405,11 @@ export class EditorStore {
           encoding: range.encoding,
           encodingProvisional: range.provisional,
           rangeSize: size,
-          rangeModified: file.entry.modified,
+          rangeVersion: version,
           displayedFrom: range.from,
           displayedTo: range.to,
           indent: detectIndent(text, language.id),
-          bom: false,
+          bom: file.bom !== "none",
           mixed: false,
         };
       } else {
@@ -562,12 +563,11 @@ export class EditorStore {
     const doc = this.#snapshot.docs.get(projectId);
     const source = this.#sources.get(projectId);
     const view = this.#views.get(projectId);
-    if (!doc || !source || !view || doc.body.kind !== "text" || !doc.body.rangeSize) return;
+    if (!doc || !source || !view || doc.body.kind !== "text" || !doc.body.rangeVersion) return;
     const window = await readWindow(
       source,
       offset,
-      doc.body.rangeSize,
-      doc.body.rangeModified ?? null,
+      doc.body.rangeVersion,
       doc.body.encoding ?? "utf-8",
     );
     const cm = await this.#editorChunk();
@@ -644,12 +644,15 @@ export class EditorStore {
   async searchRanges(projectId: string, query: string, signal: AbortSignal): Promise<number[]> {
     const doc = this.#snapshot.docs.get(projectId);
     const source = this.#sources.get(projectId);
-    if (!source || doc?.body.kind !== "text" || !doc.body.rangeSize) return [];
+    if (!source || doc?.body.kind !== "text" || !doc.body.rangeVersion) return [];
     if (!source.files.searchRange) throw new Error("File search is unavailable.");
+    const cm = await this.#editorChunk();
+    if (signal.aborted || this.#sources.get(projectId) !== source) return [];
+    const version = doc.body.rangeVersion;
     let hits: number[] = [];
     const fallbackHits: number[] = [];
     let encoding = doc.body.encodingProvisional ? "auto" : (doc.body.encoding ?? "utf-8");
-    for (let offset = 0; offset < doc.body.rangeSize && !signal.aborted; offset += RANGE_BYTES) {
+    for (let offset = 0; offset < version.size && !signal.aborted; offset += RANGE_BYTES) {
       // oxlint-disable-next-line no-await-in-loop -- one bounded range in flight; cancellation stops the scan
       const next = await source.files.searchRange(
         projectId,
@@ -658,7 +661,7 @@ export class EditorStore {
         query,
         source.scope,
         encoding,
-        { size: doc.body.rangeSize, modified: doc.body.rangeModified ?? null },
+        version,
       );
       if (signal.aborted || this.#sources.get(projectId) !== source) return [];
       hits.push(...next.matches.slice(0, 1000 - hits.length));
@@ -667,6 +670,9 @@ export class EditorStore {
         if (next.invalidUtf8) {
           encoding = "windows-1252";
           hits = fallbackHits;
+          const window = this.#provisionalWindows.get(projectId);
+          const current = this.#snapshot.docs.get(projectId);
+          if (window && current) this.#displayWindow(current, window, encoding, false, cm);
         }
       }
       // A later page can still invalidate provisional UTF-8 matches, including
@@ -674,20 +680,14 @@ export class EditorStore {
       if (encoding !== "auto" && hits.length === 1000) break;
     }
     if (signal.aborted || this.#sources.get(projectId) !== source) return [];
-    const cm = await this.#editorChunk();
-    if (signal.aborted || this.#sources.get(projectId) !== source) return [];
     const current = this.#snapshot.docs.get(projectId);
-    const window = this.#provisionalWindows.get(projectId);
-    if (current && window) {
-      if (encoding === "windows-1252") this.#displayWindow(current, window, encoding, false, cm);
-      else if (current.body.kind === "text") {
-        this.#provisionalWindows.delete(projectId);
-        this.#doc(
-          projectId,
-          { body: { ...current.body, encodingProvisional: false } },
-          current.generation,
-        );
-      }
+    if (encoding === "auto" && current?.body.kind === "text" && current.body.encodingProvisional) {
+      this.#provisionalWindows.delete(projectId);
+      this.#doc(
+        projectId,
+        { body: { ...current.body, encodingProvisional: false } },
+        current.generation,
+      );
     }
     return hits;
   }

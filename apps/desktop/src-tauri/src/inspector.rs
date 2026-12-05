@@ -366,6 +366,7 @@ pub(crate) async fn inspector_read_range<R: tauri::Runtime>(
 
 #[derive(Deserialize, Type)]
 pub(crate) struct SearchVersion {
+    bom: fs::RangeBom,
     encoding: String,
     size: u32,
     modified: Option<f64>,
@@ -415,6 +416,7 @@ pub(crate) async fn inspector_search_range<R: tauri::Runtime>(
                     .modified
                     .map(|value| fs::parse_u64(value, "modified"))
                     .transpose()?,
+                version.bom.into(),
             ),
         )
         .await

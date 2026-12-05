@@ -56,6 +56,7 @@ enum ModeOnRead {
 
 #[derive(Default)]
 struct FakeFsState {
+    handle_mtime: Option<u64>,
     opened_name: Option<String>,
     max_read_len: Option<usize>,
     read_requests: Arc<Mutex<Vec<(u64, u64)>>>,
@@ -121,7 +122,10 @@ struct FakeFs {
 
 impl FakeFs {
     fn new() -> (Arc<Self>, Arc<Mutex<FakeFsState>>) {
-        let state = Arc::new(Mutex::new(FakeFsState::default()));
+        let state = Arc::new(Mutex::new(FakeFsState {
+            handle_mtime: Some(1_700_000_000),
+            ..FakeFsState::default()
+        }));
         (
             Arc::new(Self {
                 state: Arc::clone(&state),
@@ -317,6 +321,7 @@ impl ProjectFs for FakeFs {
                 .push(format!("open_read:{path}"));
             let mut stat = self.stat(path).await?;
             let state = self.state.lock().unwrap();
+            stat.entry.modified = state.handle_mtime;
             if let Some(name) = &state.opened_name {
                 stat.entry.name.clone_from(name);
             }
@@ -1629,7 +1634,7 @@ async fn range_detects_late_windows1252_and_searches_byte_offsets() {
             u32::try_from(len - 1024 * 1024).unwrap(),
             "caf\u{e9}",
             None,
-            (len as u64, Some(1_700_000_000)),
+            (len as u64, Some(1_700_000_000), super::RangeBom::None),
         )
         .await
         .unwrap();
@@ -1656,11 +1661,86 @@ async fn range_search_refuses_stale_size_or_timestamp_including_missing_timestam
                 0,
                 "text",
                 Some(FileEncoding::Utf8),
-                expected,
+                (expected.0, expected.1, super::RangeBom::None),
             )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("Reopen"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn range_search_rejects_changed_bom_at_a_nonzero_offset_until_reopened() {
+    let (files, state) = disconnecting_project_files();
+    let path = "/srv/project/target.txt";
+    let size = usize::try_from(MAX_EDIT_BYTES + 1).unwrap();
+    state.lock().unwrap().entries.get_mut(path).unwrap().1 = vec![b'a'; size];
+    for mtime in [None, Some(1_700_000_000)] {
+        state.lock().unwrap().handle_mtime = mtime;
+        let mut previous = super::RangeBom::None;
+        let hit = 3 * 1024 * 1024;
+        let mut previous_encoding = None;
+        for (prefix, bom, encoded) in [
+            (
+                b"\xef\xbb\xbf".as_slice(),
+                super::RangeBom::Utf8,
+                b"Q!".as_slice(),
+            ),
+            (b"\xff\xfe", super::RangeBom::Utf16Le, b"Q\0!\0"),
+            (b"\xfe\xff", super::RangeBom::Utf16Be, b"\0Q\0!"),
+            (b"abc", super::RangeBom::None, b"Q!"),
+        ] {
+            {
+                let mut state = state.lock().unwrap();
+                let data = &mut state.entries.get_mut(path).unwrap().1;
+                data[..3].fill(b'a');
+                data[..prefix.len()].copy_from_slice(prefix);
+                data[hit..hit + 4].fill(b'a');
+                data[hit..hit + encoded.len()].copy_from_slice(encoded);
+            }
+            let offset = u32::try_from(hit).unwrap();
+            let version = (size as u64, mtime, previous);
+            assert!(
+                files
+                    .search_range(
+                        &scope(),
+                        "target.txt",
+                        offset,
+                        "Q!",
+                        previous_encoding,
+                        version
+                    )
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Reopen")
+            );
+            let ReadOutcome::ReadOnlyRange {
+                bom: opened,
+                encoding,
+                encoding_provisional,
+                ..
+            } = files.read(&scope(), "target.txt", None).await.unwrap()
+            else {
+                panic!("expected range")
+            };
+            assert_eq!(opened, bom);
+            let search_encoding = (!encoding_provisional).then_some(encoding);
+            let hits = files
+                .search_range(
+                    &scope(),
+                    "target.txt",
+                    offset,
+                    "Q!",
+                    search_encoding,
+                    (version.0, version.1, opened),
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits.matches, [offset]);
+            previous = bom;
+            previous_encoding = search_encoding;
+        }
     }
 }
 
@@ -1706,7 +1786,15 @@ async fn ranged_search_reports_utf16_byte_offsets_across_page_boundaries() {
                     } else {
                         FileEncoding::Utf16Be
                     }),
-                    (MAX_EDIT_BYTES + 2, Some(1_700_000_000))
+                    (
+                        MAX_EDIT_BYTES + 2,
+                        Some(1_700_000_000),
+                        if little {
+                            super::RangeBom::Utf16Le
+                        } else {
+                            super::RangeBom::Utf16Be
+                        }
+                    )
                 )
                 .await
                 .unwrap()
@@ -1725,7 +1813,15 @@ async fn ranged_search_reports_utf16_byte_offsets_across_page_boundaries() {
                     } else {
                         FileEncoding::Utf16Be
                     }),
-                    (MAX_EDIT_BYTES + 2, Some(1_700_000_000))
+                    (
+                        MAX_EDIT_BYTES + 2,
+                        Some(1_700_000_000),
+                        if little {
+                            super::RangeBom::Utf16Le
+                        } else {
+                            super::RangeBom::Utf16Be
+                        }
+                    )
                 )
                 .await
                 .unwrap()

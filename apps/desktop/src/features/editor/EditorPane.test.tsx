@@ -646,10 +646,13 @@ it.each(["utf-8", "utf-16le", "utf-16be", "windows-1252"] as const)(
         : [0xf0, 0x9f, 0x99, 0x82];
     const cut = pageSize - (wide ? 2 : 1);
     let modified = entry.modified;
+    const openedBom = wide ? (little ? "utf16Le" : "utf16Be") : "none";
+    let currentBom: "utf16Le" | "utf16Be" | "none" | "utf8" = openedBom;
     vi.mocked(f.client.read).mockResolvedValueOnce({
       kind: "readOnlyRange",
       encoding: wide ? encoding : "utf-8",
       encodingProvisional: !wide,
+      bom: openedBom,
       entry,
       rangeSize: pageSize,
     });
@@ -673,6 +676,7 @@ it.each(["utf-8", "utf-16le", "utf-16be", "windows-1252"] as const)(
       });
       return {
         entry: { ...entry, modified },
+        bom: currentBom,
         offset,
         length: bytes.length,
         eof: offset + bytes.length >= size,
@@ -732,10 +736,18 @@ it.each(["utf-8", "utf-16le", "utf-16be", "windows-1252"] as const)(
     expect(view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)).toBe(
       needle,
     );
+    modified = entry.modified;
+    currentBom = "utf8";
+    await page.getByRole("button", { name: "Previous range" }).click();
+    await expect.element(page.getByRole("alert")).toMatchTextContent("The file changed.");
+    expect(view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)).toBe(
+      needle,
+    );
     expect(searchRange.mock.calls).toHaveLength(50);
     expect(
       searchRange.mock.calls.every(
-        (call) => call[6].size === size && call[6].modified === entry.modified,
+        (call) =>
+          call[6].size === size && call[6].modified === entry.modified && call[6].bom === openedBom,
       ),
     ).toBe(true);
     searchRange
@@ -759,6 +771,7 @@ it("learns Windows-1252 from a later range and keeps it when paging back", async
     kind: "readOnlyRange",
     encoding: "utf-8",
     encodingProvisional: true,
+    bom: "none",
     entry,
     rangeSize: pageSize,
   });
@@ -766,7 +779,7 @@ it("learns Windows-1252 from a later range and keeps it when paging back", async
     const bytes = new Uint8Array(length).fill(10);
     if (offset === 0) bytes.set([0xc3, 0xa9]);
     if (offset === pageSize && length === pageSize) bytes.set([0xe9, 10], 10);
-    return { entry, offset, length, bytes, eof: offset + length >= entry.size };
+    return { entry, offset, length, bytes, eof: offset + length >= entry.size, bom: "none" };
   });
   await render(<Mounted f={f} />);
   f.store.open({ ...request, files: { ...f.client, readRange } });
@@ -778,6 +791,66 @@ it("learns Windows-1252 from a later range and keeps it when paging back", async
   expect(readRange.mock.calls.every((call) => call[2] + call[3] <= 2 * pageSize + 4)).toBe(true);
   await page.getByRole("button", { name: "Previous range" }).click();
   await expect.poll(() => view.state.doc.sliceString(0, 2)).toBe("\u00c3\u00a9");
+});
+
+it("keeps the detected encoding when a search is cancelled during navigation", async () => {
+  const f = await fixture();
+  const request = f.request("cancel.log");
+  const meta = await f.client.read("p", "notes.txt", request.scope);
+  const pageSize = 1024 * 1024;
+  const entry = { ...meta.entry, size: 50 * pageSize };
+  vi.mocked(f.client.read).mockResolvedValueOnce({
+    kind: "readOnlyRange",
+    entry,
+    rangeSize: pageSize,
+    encoding: "utf-8",
+    encodingProvisional: true,
+    bom: "none",
+  });
+  let resumePage!: () => void;
+  const pageReady = new Promise<void>((resolve) => {
+    resumePage = resolve;
+  });
+  const readRange = vi.fn<InspectorClient["readRange"]>(async (_id, _path, offset, length) => {
+    if (offset === pageSize) await pageReady;
+    const bytes = new Uint8Array(length).fill(0x61);
+    for (let i = 79; i < length; i += 80) bytes[i] = 10;
+    bytes.set([0xc3, 0xa9]);
+    return { entry, offset, length, bytes, eof: false, bom: "none" };
+  });
+  let resumeSearch!: () => void;
+  const searchReady = new Promise<void>((resolve) => {
+    resumeSearch = resolve;
+  });
+  const searchRange = vi.fn<NonNullable<InspectorClient["searchRange"]>>(
+    async (_id, _path, offset) => {
+      if (offset > 0) await searchReady;
+      return { matches: [], windows1252Matches: [7], invalidUtf8: offset === 0 };
+    },
+  );
+  await render(<Mounted f={f} />);
+  f.store.open({ ...request, files: { ...request.files, readRange, searchRange } });
+  const view = await viewOf("cancel.log");
+  expect(view.state.doc.sliceString(0, 1)).toBe("\u00e9");
+  await page.getByRole("button", { name: "Next range" }).click();
+  await page.getByLabelText("Search entire file").fill("term");
+  await page.getByRole("button", { name: "Find", exact: true }).click();
+  await expect
+    .poll(() => searchRange.mock.calls.map((call) => call[5]))
+    .toEqual(["auto", "windows-1252"]);
+  expect(view.state.doc.sliceString(0, 2)).toBe("\u00c3\u00a9");
+  await page.getByRole("button", { name: "Cancel search" }).click();
+  resumeSearch();
+  resumePage();
+  await expect
+    .poll(() => f.store.getSnapshot().docs.get("p")?.body)
+    .toMatchObject({
+      rangeOffset: pageSize,
+      encoding: "windows-1252",
+      encodingProvisional: false,
+    });
+  expect(view.state.doc.sliceString(0, 2)).toBe("\u00c3\u00a9");
+  expect(page.getByRole("combobox", { name: "Search matches" }).query()).toBeNull();
 });
 
 it("offers both file actions for a 200 MiB file and neither for a private key", async () => {

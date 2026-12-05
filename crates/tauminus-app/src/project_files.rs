@@ -160,6 +160,7 @@ pub enum ReadOutcome {
         range_size: u64,
         encoding: FileEncoding,
         encoding_provisional: bool,
+        bom: RangeBom,
     },
     /// Over 100 MiB, binary, private key, or non-regular file: metadata only.
     MetadataOnly {
@@ -171,6 +172,7 @@ pub enum ReadOutcome {
 /// Result of [`ProjectFiles::read_range`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeOutcome {
+    pub bom: RangeBom,
     pub entry: FsEntry,
     pub offset: u64,
     pub bytes: Vec<u8>,
@@ -483,6 +485,7 @@ impl ProjectFiles {
                 let (encoding, encoding_provisional) =
                     range_encoding(&prefix, prefix.len() as u64 == entry.size);
                 return Ok(ReadOutcome::ReadOnlyRange {
+                    bom: RangeBom::detect(&prefix),
                     encoding,
                     encoding_provisional,
                     entry,
@@ -552,7 +555,7 @@ impl ProjectFiles {
         offset: u32,
         query: &str,
         encoding: Option<FileEncoding>,
-        expected: (u64, Option<u64>),
+        expected: (u64, Option<u64>, RangeBom),
     ) -> Result<SearchPage, ProjectFilesError> {
         if query.is_empty() || query.len() > 1024 {
             return Err(
@@ -562,7 +565,7 @@ impl ProjectFiles {
         let range = self
             .read_range(scope, path, u64::from(offset), RANGE_BYTES)
             .await?;
-        if (range.entry.size, range.entry.modified) != expected {
+        if (range.entry.size, range.entry.modified, range.bom) != expected {
             return Err(
                 FsError::Io("The file changed. Reopen it to continue searching.".into()).into(),
             );
@@ -601,7 +604,7 @@ impl ProjectFiles {
                     overlap as u64,
                 )
                 .await?;
-            if tail.entry != range.entry {
+            if tail.entry != range.entry || tail.bom != range.bom {
                 return Err(FsError::Io(
                     "The file changed. Reopen it to continue searching.".into(),
                 )
@@ -620,7 +623,7 @@ impl ProjectFiles {
                 let head = self
                     .read_range(scope, path, u64::from(offset - left), u64::from(left))
                     .await?;
-                if head.entry != range.entry {
+                if head.entry != range.entry || head.bom != range.bom {
                     return Err(FsError::Io(
                         "The file changed. Reopen it to continue searching.".into(),
                     )
@@ -1304,6 +1307,25 @@ async fn classify_open_file(
 }
 
 // A late invalid UTF-8 byte determines the encoding of earlier ASCII pages too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeBom {
+    None,
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl RangeBom {
+    fn detect(bytes: &[u8]) -> Self {
+        match bytes {
+            [0xef, 0xbb, 0xbf, ..] => Self::Utf8,
+            [0xff, 0xfe, ..] => Self::Utf16Le,
+            [0xfe, 0xff, ..] => Self::Utf16Be,
+            _ => Self::None,
+        }
+    }
+}
+
 fn range_encoding(bytes: &[u8], eof: bool) -> (FileEncoding, bool) {
     if bytes.starts_with(&[0xff, 0xfe]) {
         return (FileEncoding::Utf16Le, false);
@@ -1360,6 +1382,10 @@ async fn range_open(
 ) -> Result<RangeOutcome, ProjectFilesError> {
     let (entry, content) = classify_open_file(handle, original, resolved).await?;
     let count = len.min(RANGE_BYTES).min(entry.size.saturating_sub(offset));
+    let bom = match &content {
+        OpenContent::Editable(data) | OpenContent::Range(data) => RangeBom::detect(data),
+        _ => RangeBom::None,
+    };
     let bytes = match content {
         OpenContent::Image(..) => return Err(ProjectFilesError::BinaryFile),
         OpenContent::Metadata(reason) => {
@@ -1411,6 +1437,7 @@ async fn range_open(
     let eof =
         offset.saturating_add(bytes.len() as u64) >= entry.size || (bytes.len() as u64) < count;
     Ok(RangeOutcome {
+        bom,
         entry,
         offset,
         bytes,

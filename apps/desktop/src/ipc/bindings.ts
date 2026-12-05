@@ -1251,6 +1251,7 @@ export type FsListingView = {
 };
 
 export type FsRangeView = {
+	bom: RangeBom,
 	entry: FsEntryView,
 	offset: number | null,
 	length: number | null,
@@ -1266,7 +1267,7 @@ export type FsReadView = { kind: "image"; entry: FsEntryView; mime: string; byte
  */
 byteLength: number | null } | 
 /**  Over 10 MiB and up to 100 MiB: fetch ranges via `fs_read_range`. */
-{ kind: "readOnlyRange"; entry: FsEntryView; rangeSize: number | null; encoding: string; encodingProvisional: boolean } | 
+{ kind: "readOnlyRange"; entry: FsEntryView; rangeSize: number | null; encoding: string; encodingProvisional: boolean; bom: RangeBom } | 
 /**  Over 100 MiB, binary, private key, or non-regular file: metadata only. */
 { kind: "metadataOnly"; entry: FsEntryView; reason: MetadataReasonSpec };
 
@@ -1891,6 +1892,8 @@ export type ProtocolSpec = "ssh" |
 /**  Signs in over SSH; the terminal runs over Mosh. */
 "mosh";
 
+export type RangeBom = "none" | "utf8" | "utf16Le" | "utf16Be";
+
 /**  How a playback read ended. */
 export type ReadDone = {
 	/**  The recording ended cleanly; `false`: it stops where a crash cut it. */
@@ -2006,6 +2009,7 @@ export type SearchPageView = {
 };
 
 export type SearchVersion = {
+	bom: RangeBom,
 	encoding: string,
 	size: number,
 	modified: number | null,

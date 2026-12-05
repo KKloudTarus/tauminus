@@ -899,6 +899,12 @@ function Preview({
           if (file.kind === "readOnlyRange") {
             const range = await tree.client.readRange(tree.project.id, path, 0, 1024 * 1024, scope);
             if (active && document) {
+              if (
+                range.bom !== file.bom ||
+                range.entry.size !== file.entry.size ||
+                range.entry.modified !== file.entry.modified
+              )
+                throw new Error("The file changed. Reopen it to continue reading.");
               // A range may end midway through a character. Only a malformed
               // sequence within the range confirms the BOM-less fallback.
               const decoder = new TextDecoder(file.encoding, { fatal: file.encodingProvisional });

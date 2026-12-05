@@ -32,6 +32,38 @@ const CHANNEL_CHUNK: usize = 64 * 1024;
 pub(crate) const FS_WRITE_META_HEADER: &str = "x-tauminus-fs-write";
 const MAX_WRITE_META_BYTES: usize = 16 * 1024;
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RangeBom {
+    None,
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl From<tauminus_app::project_files::RangeBom> for RangeBom {
+    fn from(value: tauminus_app::project_files::RangeBom) -> Self {
+        use tauminus_app::project_files::RangeBom as Bom;
+        match value {
+            Bom::None => Self::None,
+            Bom::Utf8 => Self::Utf8,
+            Bom::Utf16Le => Self::Utf16Le,
+            Bom::Utf16Be => Self::Utf16Be,
+        }
+    }
+}
+
+impl From<RangeBom> for tauminus_app::project_files::RangeBom {
+    fn from(value: RangeBom) -> Self {
+        match value {
+            RangeBom::None => Self::None,
+            RangeBom::Utf8 => Self::Utf8,
+            RangeBom::Utf16Le => Self::Utf16Le,
+            RangeBom::Utf16Be => Self::Utf16Be,
+        }
+    }
+}
+
 /// Strict file codec backed by `tauminus-charset`, keeping `encoding_rs`
 /// confined to that adapter crate (`deny.toml`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -214,6 +246,7 @@ pub(crate) enum FsReadView {
         range_size: f64,
         encoding: String,
         encoding_provisional: bool,
+        bom: RangeBom,
     },
     /// Over 100 MiB, binary, private key, or non-regular file: metadata only.
     MetadataOnly {
@@ -225,6 +258,7 @@ pub(crate) enum FsReadView {
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FsRangeView {
+    pub(crate) bom: RangeBom,
     pub(crate) entry: FsEntryView,
     pub(crate) offset: f64,
     pub(crate) length: f64,
@@ -367,7 +401,9 @@ pub(crate) async fn read_in_scope(
             range_size,
             encoding,
             encoding_provisional,
+            bom,
         } => Ok(FsReadView::ReadOnlyRange {
+            bom: bom.into(),
             encoding_provisional,
             encoding: encoding.label().to_owned(),
             entry: entry.into(),
@@ -415,6 +451,7 @@ pub(crate) async fn range_in_scope(
     let offset_u64 = parse_u64(offset, "offset")?;
     let len_u64 = parse_u64(length, "length")?;
     let RangeOutcome {
+        bom,
         entry,
         offset,
         bytes,
@@ -426,6 +463,7 @@ pub(crate) async fn range_in_scope(
     let length = bytes.len() as u64;
     stream_bytes(on_data, &bytes)?;
     Ok(FsRangeView {
+        bom: bom.into(),
         entry: entry.into(),
         offset: as_number(offset),
         length: as_number(length),
