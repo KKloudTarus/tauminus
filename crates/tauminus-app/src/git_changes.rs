@@ -2031,22 +2031,11 @@ impl<'a> GitHost<'a> {
         cancel: watch::Receiver<bool>,
     ) -> Result<(), GitError> {
         self.check_repo_write()?;
-        let mut status = self.status_for(&[], true).await?;
-        if status.truncated {
-            status = self.status_for(&[], false).await?;
-        }
-        // A truncated tracked scan could omit a rename partner. Refuse the write
-        // rather than split a rename across two independent index updates.
-        if status.truncated {
-            return Err(GitError::Unavailable(
-                "Git status exceeds the index selection limit".into(),
-            ));
-        }
+        let status = self.index_selection_status().await?;
         let staged = operation == IndexOp::Unstage;
         let selected: HashSet<&str> = paths.iter().map(String::as_str).collect();
         let mut unique = selected.clone();
-        let mut nested_rename = HashSet::new();
-        let mut nested_destinations = HashSet::new();
+        let mut unstage_paths = UnstagePaths::default();
         for entry in status
             .entries
             .iter()
@@ -2060,11 +2049,11 @@ impl<'a> GitHost<'a> {
                 }
                 validate_repo_path(self.repo().identity.toplevel.family(), source)?;
                 validate_repo_path(self.repo().identity.toplevel.family(), &entry.path)?;
-                if staged && is_nested_rename(source, &entry.path) {
-                    // Porcelain identified both endpoints as files, even though one
-                    // is a directory on the opposite side of this staged rename.
-                    nested_rename.extend([entry.path.as_str(), source]);
-                    nested_destinations.insert(entry.path.as_str());
+                if staged {
+                    unstage_paths.sources.insert(source);
+                    if is_nested_rename(source, &entry.path) {
+                        unstage_paths.index_only.insert(entry.path.as_str());
+                    }
                 }
                 unique.extend([entry.path.as_str(), source]);
             }
@@ -2083,10 +2072,15 @@ impl<'a> GitHost<'a> {
                 std::iter::once(entry.path.as_str()).chain(entry.orig_path.as_deref())
             })
             .collect();
+        if staged {
+            unstage_paths.include_selected_additions(&status.entries, &paths);
+        }
         let to_verify: Vec<_> = paths
             .iter()
             .copied()
-            .filter(|path| !nested_rename.contains(path))
+            .filter(|path| {
+                !unstage_paths.sources.contains(path) && !unstage_paths.index_only.contains(path)
+            })
             .collect();
         self.verify_paths(&to_verify, |path| {
             operation == IndexOp::Stage && !lossy_paths.contains(path)
@@ -2108,7 +2102,7 @@ impl<'a> GitHost<'a> {
                 dispatch = self
                     .unstage_dispatch(
                         &paths,
-                        &nested_destinations,
+                        &unstage_paths,
                         status.branch.oid.as_deref(),
                         &mut input,
                     )
@@ -2133,10 +2127,24 @@ impl<'a> GitHost<'a> {
         check_write(&out)
     }
 
+    async fn index_selection_status(&self) -> Result<GitStatus, GitError> {
+        let mut status = self.status_for(&[], true).await?;
+        if status.truncated {
+            status = self.status_for(&[], false).await?;
+        }
+        // A truncated tracked scan could omit a rename partner.
+        if status.truncated {
+            return Err(GitError::Unavailable(
+                "Git status exceeds the index selection limit".into(),
+            ));
+        }
+        Ok(status)
+    }
+
     async fn unstage_dispatch(
         &self,
         paths: &[&str],
-        nested_destinations: &HashSet<&str>,
+        unstage_paths: &UnstagePaths<'_>,
         status_head: Option<&str>,
         input: &mut Vec<u8>,
     ) -> Result<GitWriteDispatch, GitError> {
@@ -2146,7 +2154,7 @@ impl<'a> GitHost<'a> {
                 "Git HEAD changed while preparing to unstage; refresh and retry".into(),
             ));
         }
-        self.unstage_input(paths, nested_destinations, expected_head.as_deref(), input)
+        self.unstage_input(paths, unstage_paths, expected_head.as_deref(), input)
             .await?;
         let pins = self.head_pins(&target, expected_head.as_deref()).await?;
         let identity = &self.repo().identity;
@@ -2187,7 +2195,7 @@ impl<'a> GitHost<'a> {
     async fn unstage_input(
         &self,
         mut paths: &[&str],
-        nested_destinations: &HashSet<&str>,
+        unstage_paths: &UnstagePaths<'_>,
         head: Option<&str>,
         input: &mut Vec<u8>,
     ) -> Result<(), GitError> {
@@ -2198,17 +2206,16 @@ impl<'a> GitHost<'a> {
             paths = remaining;
             let mut entries = HashMap::new();
             if let Some(head) = head
-                && batch.iter().any(|p| !nested_destinations.contains(p))
+                && batch.iter().any(|p| unstage_paths.can_have_head_file(p))
             {
                 let mut args = vec!["ls-tree", "-z", head, "--"];
-                // HEAD contains the rename source. A nested destination is
-                // therefore absent as a file: querying it as a tree pathspec
-                // would also enumerate unrelated siblings.
+                // A rename source was a file in HEAD. Asking ls-tree for it
+                // alongside a descendant can suppress the source record.
                 args.extend(
                     batch
                         .iter()
                         .copied()
-                        .filter(|p| !nested_destinations.contains(p)),
+                        .filter(|p| unstage_paths.can_have_head_file(p)),
                 );
                 let out = check(self.runner.read(&args, SMALL_OUTPUT * 2).await?, false)?;
                 for record in nul_records(&out).ok_or(GitPathError)? {
@@ -2234,7 +2241,11 @@ impl<'a> GitHost<'a> {
                 }
             }
             for path in batch {
-                let mode_oid = entries.get(*path).unwrap_or(&zero);
+                let mode_oid = match entries.get(*path) {
+                    Some(record) => record,
+                    None if unstage_paths.sources.contains(path) => return Err(GitPathError.into()),
+                    None => &zero,
+                };
                 let records = if mode_oid == &zero {
                     &mut *input
                 } else {
@@ -3117,6 +3128,33 @@ fn comparison_tree_entry<'a>(
         "100644 blob "
     })?;
     valid_oid(oid, oid_len).then_some((executable, oid))
+}
+
+#[derive(Default)]
+struct UnstagePaths<'a> {
+    sources: HashSet<&'a str>,
+    index_only: HashSet<&'a str>,
+}
+
+impl<'a> UnstagePaths<'a> {
+    fn include_selected_additions(&mut self, entries: &'a [GitStatusEntry], paths: &[&str]) {
+        // HEAD may hold a directory here; unstage removes only the exact index file.
+        self.index_only.extend(entries.iter().filter_map(|entry| {
+            let path = entry.path.as_str();
+            (entry.staged
+                && entry.exact_path
+                && entry.state == GitFileState::Added
+                && paths.binary_search(&path).is_ok())
+            .then_some(path)
+        }));
+    }
+
+    fn can_have_head_file(&self, path: &str) -> bool {
+        !self.index_only.contains(path)
+            && !path
+                .match_indices('/')
+                .any(|(slash, _)| self.sources.contains(&path[..slash]))
+    }
 }
 
 fn is_nested_rename(source: &str, destination: &str) -> bool {

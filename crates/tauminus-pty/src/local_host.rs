@@ -5285,6 +5285,85 @@ exec git "$@"
     }
 
     #[tokio::test]
+    async fn unstage_rename_with_a_separate_child_at_its_source() {
+        assert_unstage_rename_with_replaced_source("target", "target/child").await;
+    }
+
+    #[tokio::test]
+    async fn unstage_rename_with_a_separate_parent_at_its_source() {
+        assert_unstage_rename_with_replaced_source("target/child", "target").await;
+    }
+
+    async fn assert_unstage_rename_with_replaced_source(source: &str, replacement: &str) {
+        let tag = format!("rename-source-{}", source.replace('/', "-"));
+        let repo = GitTestRepo::new(&tag).await;
+        let root = &repo.0;
+        if source == "target/child" {
+            std::fs::create_dir(root.join("target")).unwrap();
+            std::fs::write(root.join("target/sibling"), b"sibling bytes").unwrap();
+        }
+        std::fs::write(root.join(source), b"original blob").unwrap();
+        repo.git(&["add", "target"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(root.join("keep"), b"independent staged change").unwrap();
+        repo.git(&["add", "keep"]).await;
+        if source == "target/child" {
+            repo.git(&["rm", "--", "target/sibling"]).await;
+        }
+        let expected_tree = repo.git(&["write-tree"]).await;
+        std::fs::rename(root.join(source), root.join("moved")).unwrap();
+        if source == "target" {
+            std::fs::create_dir(root.join("target")).unwrap();
+        } else {
+            std::fs::remove_dir(root.join("target")).unwrap();
+        }
+        let git = tauminus_app::GitChanges::new(Arc::new(LocalHost::new()));
+        let id = tauminus_domain::ProjectId::home();
+        let scope = &repo.scope();
+        for together in [true, false] {
+            std::fs::write(root.join("moved"), b"original blob").unwrap();
+            std::fs::write(root.join(replacement), b"independently staged bytes").unwrap();
+            repo.git(&["add", "-A", "--", "target", "moved"]).await;
+            let staged = repo.git(&["diff", "--cached", "--name-status", "-M"]).await;
+            assert!(
+                String::from_utf8(staged)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == format!("R100\t{source}\tmoved"))
+            );
+            let before = repo.git(&["write-tree"]).await;
+            std::fs::write(root.join("moved"), b"newer destination").unwrap();
+            std::fs::write(root.join(replacement), b"newer replacement").unwrap();
+            assert!(git.unstage(&id, scope, &["moved".into()]).await.is_err());
+            assert_eq!(repo.git(&["write-tree"]).await, before);
+            assert_eq!(
+                repo.git(&["show", &format!(":{replacement}")]).await,
+                b"independently staged bytes"
+            );
+            if together {
+                git.unstage(&id, scope, &["moved".into(), replacement.into()])
+                    .await
+                    .unwrap();
+            } else {
+                git.unstage(&id, scope, &[replacement.into()])
+                    .await
+                    .unwrap();
+                git.unstage(&id, scope, &[source.into()]).await.unwrap();
+            }
+            assert_eq!(repo.git(&["write-tree"]).await, expected_tree);
+            assert_eq!(
+                std::fs::read(root.join("moved")).unwrap(),
+                b"newer destination"
+            );
+            assert_eq!(
+                std::fs::read(root.join(replacement)).unwrap(),
+                b"newer replacement"
+            );
+            assert!(!root.join(".git/index.lock").exists());
+        }
+    }
+
+    #[tokio::test]
     async fn unstage_nested_rename_from_parent_to_child() {
         assert_nested_rename_unstages("target", "target/child").await;
     }
