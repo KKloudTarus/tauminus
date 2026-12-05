@@ -70,33 +70,6 @@ function Switcher({ shell, tabId, bar }: { shell: AppShell; tabId: string; bar: 
           </button>
         )}
       </div>
-      {bar.split !== undefined && (
-        <output
-          data-testid="window-split-notice"
-          className="mb-1 flex shrink-0 items-center gap-2 rounded-[var(--tm-radius)] border border-line bg-surface-1 px-2 py-1 text-xs text-muted"
-        >
-          <span>Window {bar.split} now has several panes. Still showing the pane you were in.</span>
-          <button
-            type="button"
-            data-testid="open-full-tmux-view"
-            className="rounded border border-line px-2 py-0.5 text-foreground outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-focus-border"
-            onClick={() => {
-              shell.runtimeTabs.openFullView(tabId).catch((error: unknown) => {
-                console.warn("could not open the full tmux view", error);
-              });
-            }}
-          >
-            Open full tmux view
-          </button>
-          <button
-            type="button"
-            className="rounded px-2 py-0.5 outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-focus-border"
-            onClick={() => shell.runtimeTabs.dismissSplit(tabId)}
-          >
-            Dismiss
-          </button>
-        </output>
-      )}
       {listing && bar.more > 0 && (
         <WindowList
           shell={shell}
@@ -273,5 +246,43 @@ function WindowList({
         </button>
       )}
     </div>
+  );
+}
+
+/**
+ * The notice of a window another client split, on the tab whether or not it
+ * has a window bar (ADR 0044): the pane the tab shows stays, and the person
+ * opens tmux's own view to see the others.
+ */
+export function SplitBanner({ shell, tabId }: { shell: AppShell; tabId: string }) {
+  const splits = useSyncExternalStore(shell.runtimeTabs.subscribe, shell.runtimeTabs.getSplits);
+  const window = splits.get(tabId);
+  if (window === undefined) return null;
+  return (
+    <output
+      data-testid="window-split-notice"
+      className="mb-1 flex shrink-0 items-center gap-2 rounded-[var(--tm-radius)] border border-line bg-surface-1 px-2 py-1 text-xs text-muted"
+    >
+      <span>Window {window} now has several panes. Still showing the pane you were in.</span>
+      <button
+        type="button"
+        data-testid="open-full-tmux-view"
+        className="rounded border border-line px-2 py-0.5 text-foreground outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-focus-border"
+        onClick={() => {
+          shell.runtimeTabs.openFullView(tabId).catch((error: unknown) => {
+            console.warn("could not open the full tmux view", error);
+          });
+        }}
+      >
+        Open full tmux view
+      </button>
+      <button
+        type="button"
+        className="rounded px-2 py-0.5 outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-focus-border"
+        onClick={() => shell.runtimeTabs.dismissSplit(tabId)}
+      >
+        Dismiss
+      </button>
+    </output>
   );
 }

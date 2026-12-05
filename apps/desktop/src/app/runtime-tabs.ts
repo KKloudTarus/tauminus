@@ -51,11 +51,6 @@ export interface RuntimeBar {
    * the key it was offered under.
    */
   readonly client: string;
-  /**
-   * A window another client split: it holds several panes, and the tab still
-   * shows the one it had. The notice offers Open full tmux view.
-   */
-  readonly split: number | undefined;
 }
 
 export type RuntimeBars = ReadonlyMap<string, RuntimeBar>;
@@ -166,6 +161,7 @@ export class RuntimeTabs {
   readonly #byKey = new Map<string, Record>();
   readonly #listeners = new Set<() => void>();
   #bars: RuntimeBars = new Map();
+  #splits: ReadonlyMap<string, number> = new Map();
   #reconciling = false;
   /** The record whose pane is being replaced by one that attaches its key. */
   #adopting: Record | undefined;
@@ -190,6 +186,12 @@ export class RuntimeTabs {
   };
 
   readonly getBars = (): RuntimeBars => this.#bars;
+
+  /**
+   * The window another client split, by tab: the notice and its action live
+   * on the tab, with or without a window bar. For `useSyncExternalStore`.
+   */
+  readonly getSplits = (): ReadonlyMap<string, number> => this.#splits;
 
   /** Whether a pane of `record` holds a client, or is getting one. O(P). */
   #holdsClient(record: Record): boolean {
@@ -971,9 +973,21 @@ export class RuntimeTabs {
         active: record.active,
         more: Math.max(0, record.total - record.windows.length),
         client: clientKey(record),
-        split: record.split,
       });
     }
+    const splits = new Map<string, number>();
+    for (const record of this.#byKey.values()) {
+      if (record.ended || record.split === undefined || record.control === undefined) continue;
+      const panes = new Set([record.primary, ...record.shown.values()]);
+      const tab = workspace
+        .getSnapshot()
+        .tabs.find((t) => paneIds(t.root).some((pane) => panes.has(pane)));
+      if (tab) splits.set(tab.id, record.split);
+    }
+    const splitsSame =
+      this.#splits.size === splits.size &&
+      [...splits].every(([id, window]) => this.#splits.get(id) === window);
+    if (!splitsSame) this.#splits = splits;
     const before = this.#bars;
     const same =
       before.size === next.size &&
@@ -984,7 +998,6 @@ export class RuntimeTabs {
           old.active === bar.active &&
           old.more === bar.more &&
           old.client === bar.client &&
-          old.split === bar.split &&
           old.label === bar.label &&
           old.windows.length === bar.windows.length &&
           old.windows.every(
@@ -992,8 +1005,8 @@ export class RuntimeTabs {
           )
         );
       });
-    if (same) return;
-    this.#bars = next;
+    if (same && splitsSame) return;
+    this.#bars = same ? this.#bars : next;
     for (const listener of this.#listeners) listener();
   }
 }

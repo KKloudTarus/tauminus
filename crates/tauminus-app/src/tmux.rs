@@ -346,9 +346,13 @@ enum Pending {
     /// A reply to guarded keys: empty when they were sent, the refusal when
     /// the pane was not in the window.
     Keys(PaneId, u64, WindowId),
-    /// The panes of a window listed to tell a split from a replaced pane; the
-    /// listing of windows that raised the question comes with it.
-    Panes(WindowInfo),
+    /// The panes of a window listed to tell a split from a replaced pane. The
+    /// listing of windows that raised the question comes with it; a layout
+    /// change raises it with none.
+    Panes {
+        window: WindowId,
+        listed: Option<WindowInfo>,
+    },
     /// The cursor of a capture: the pane and the generation of the attach
     /// that asked. The reply is applied only while that is still the pane's.
     Cursor(PaneId, u64),
@@ -1874,8 +1878,8 @@ impl Reader {
                         let _ = tx.send(Reply { ok, lines });
                     }
                     // Before start's own listing, a window tmux announced is in it.
-                    Some(Pending::Panes(info)) if ok => {
-                        self.panes_listed(&control, &info, &lines);
+                    Some(Pending::Panes { window, listed }) if ok => {
+                        self.panes_listed(&control, window, listed.as_ref(), &lines);
                     }
                     Some(Pending::Windows { .. })
                         if ok && control.started.load(Ordering::Relaxed) =>
@@ -1895,7 +1899,8 @@ impl Reader {
                             ));
                         }
                     }
-                    Some(Pending::Ignore | Pending::Windows { .. } | Pending::Panes(_)) | None => {}
+                    Some(Pending::Ignore | Pending::Windows { .. } | Pending::Panes { .. })
+                    | None => {}
                 }
                 if relist {
                     self.list_windows(false);
@@ -1930,10 +1935,7 @@ impl Reader {
                 }
             }
             ControlEvent::LayoutChange { window, layout } => {
-                let shown = lock(&control.windows).get(&window).copied();
-                if shown.is_some_and(|pane| !layout_panes(&layout).contains(&pane)) {
-                    self.list_windows(true);
-                }
+                self.layout_changed(&control, window, &layout);
             }
             ControlEvent::WindowClose { window } => {
                 if let Some(pane) = lock(&control.windows).remove(&window)
@@ -1985,6 +1987,30 @@ impl Reader {
         }
         for line in TmuxCommand::ListWindows.encode() {
             self.line(line, Pending::Windows { targeted });
+        }
+    }
+
+    /// A window's layout changed. Without the pane the view shows, the window
+    /// is listed again. With it and others, another client split the window:
+    /// tmux is asked for the panes at once, with no listing of windows to
+    /// wait for, and the answer tells the view once.
+    fn layout_changed(&mut self, control: &Control, window: WindowId, layout: &str) {
+        let Some(pane) = lock(&control.windows).get(&window).copied() else {
+            return;
+        };
+        let in_layout = layout_panes(layout);
+        if !in_layout.contains(&pane) {
+            self.list_windows(true);
+        } else if in_layout.len() > 1 && !lock(&control.split).contains(&window) {
+            for line in (TmuxCommand::ListPanes { window }).encode() {
+                self.line(
+                    line,
+                    Pending::Panes {
+                        window,
+                        listed: None,
+                    },
+                );
+            }
         }
     }
 
@@ -2053,7 +2079,7 @@ impl Reader {
             Pending::Ignore
             | Pending::Reply(_)
             | Pending::Windows { .. }
-            | Pending::Panes(_)
+            | Pending::Panes { .. }
             | Pending::Ack(..) => {}
         }
     }
@@ -2099,7 +2125,13 @@ impl Reader {
             })
             .encode()
             {
-                self.line(line, Pending::Panes(info.clone()));
+                self.line(
+                    line,
+                    Pending::Panes {
+                        window: info.window,
+                        listed: Some(info.clone()),
+                    },
+                );
             }
         }
     }
@@ -2108,29 +2140,40 @@ impl Reader {
     /// is one of them, another client split the window, and the view is told
     /// once and keeps the pane it has. When it is not, that pane was replaced,
     /// as for a window with one pane.
-    fn panes_listed(&mut self, control: &Control, info: &WindowInfo, lines: &[String]) {
+    fn panes_listed(
+        &mut self,
+        control: &Control,
+        window: WindowId,
+        listed: Option<&WindowInfo>,
+        lines: &[String],
+    ) {
         let panes: Vec<PaneId> = lines
             .iter()
             .filter_map(|l| l.strip_prefix('%')?.parse().ok().map(PaneId))
             .collect();
-        let shown = lock(&control.windows).get(&info.window).copied();
+        let shown = lock(&control.windows).get(&window).copied();
         match shown {
             Some(shown) if panes.contains(&shown) => {
-                if lock(&control.split).insert(info.window) {
+                if lock(&control.split).insert(window) {
                     let _ = self.topology.send(TopologyEvent::WindowSplit {
-                        window: info.window,
+                        window,
                         panes,
                         shown,
                     });
                 }
             }
-            Some(_) => {
-                let mut replaced = info.clone();
-                replaced.panes = 1;
-                for window in control.follow_windows(&[replaced], false).told {
-                    let _ = self.topology.send(TopologyEvent::Window(window));
+            // Asked for by a layout change alone, the window may have changed
+            // since: the listing that follows says.
+            Some(_) => match listed {
+                None => self.list_windows(true),
+                Some(info) => {
+                    let mut replaced = info.clone();
+                    replaced.panes = 1;
+                    for window in control.follow_windows(&[replaced], false).told {
+                        let _ = self.topology.send(TopologyEvent::Window(window));
+                    }
                 }
-            }
+            },
             // The window closed meanwhile.
             None => {}
         }

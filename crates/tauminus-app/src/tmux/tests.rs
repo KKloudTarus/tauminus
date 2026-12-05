@@ -5122,3 +5122,32 @@ async fn a_split_window_whose_old_pane_moved_to_a_new_window_ends_that_showing_f
             .all(|(_, w)| w == "@3" || w == "@1")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_split_is_told_from_its_layout_change_alone() {
+    let world = windows_world(2);
+    let control = world.open().await.unwrap().control;
+    let shown = visible(&world, control, 2).await;
+    set_host_panes(&world, 1, &[1, 5], 5);
+    // Only the layout notification comes: no window is added, nothing relists.
+    let layout = b"%layout-change @1 b25f,100x30,0,0{50x30,0,0,1,49x30,51,0,5} b25f,100x30,0,0{50x30,0,0,1,49x30,51,0,5} *\n";
+    world.tmux.emit(layout).await;
+    until("the split is told", || !splits_told(&world, 1).is_empty()).await;
+    // The same layout again (a resize) tells nothing more.
+    world.tmux.emit(layout).await;
+    let _ = world.tmuxes.resolve_window(control, WindowId(2)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        splits_told(&world, 1),
+        vec![(vec![PaneId(1), PaneId(5)], PaneId(1))]
+    );
+    assert!(lock(&shown[0].1.exits).is_empty());
+    assert_eq!(told_times(&world, 1, 5), 0);
+    // A window whose layout holds one pane tells nothing.
+    world
+        .tmux
+        .emit(b"%layout-change @2 b25f,100x30,0,0,2 b25f,100x30,0,0,2 *\n")
+        .await;
+    let _ = world.tmuxes.resolve_window(control, WindowId(2)).await;
+    assert_eq!(splits_told(&world, 2), vec![]);
+}

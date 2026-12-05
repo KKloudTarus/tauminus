@@ -2026,7 +2026,7 @@ describe("a window another client split", () => {
     await waitFor(() => expect(focused().getStatus().kind).toBe("running"));
     const before = shows().length;
     fakeRuntimeControls.splitWindow(control, 0, 77);
-    await waitFor(() => expect(bar()?.split).toBe(0));
+    await waitFor(() => expect(app.runtimeTabs.getSplits().get(tabId)).toBe(0));
     await waitFor(() => expect(notice()?.textContent).toContain("Window 0 now has several panes"));
     // The focused terminal is the pane it was: nothing was replaced or shown.
     expect(shows().slice(before)).toEqual([]);
@@ -2050,6 +2050,40 @@ describe("a window another client split", () => {
     // The session attaches again and tmux draws its own layout in one terminal.
     await waitFor(() => expect(app.runtimeTabs.focused()).toEqual({ kind: "pty" }), PATIENT);
     expect(bar()).toBeUndefined();
+    expect(notice()).toBeNull();
+  });
+});
+
+/** A session of `count` windows, as panes of the tab: windows past it close on the host. */
+async function fewWindows(count: number) {
+  const made = await attachedWith(6);
+  for (let window = 5; window >= count; window -= 1) {
+    fakeRuntimeControls.remoteClose(made.control, window);
+  }
+  await waitFor(() => expect(made.bar()).toBeUndefined());
+  return made;
+}
+
+describe("a window another client split, in a tab with no window bar", () => {
+  it.each([1, 3])("shows the notice and the action on the tab of %i windows", async (count) => {
+    const { app, tabId, control } = await fewWindows(count);
+    expect(document.querySelector("[data-testid=window-bar]")).toBeNull();
+    fakeRuntimeControls.splitWindow(control, 0, 77);
+    await waitFor(() => expect(notice()?.textContent).toContain("Window 0 now has several panes"));
+    expect(app.runtimeTabs.getSplits().get(tabId)).toBe(0);
+    expect(document.querySelectorAll("[data-testid=window-split-notice]")).toHaveLength(1);
+    // Dismiss works there too.
+    [...document.querySelectorAll("button")].find((b) => b.textContent === "Dismiss")!.click();
+    await waitFor(() => expect(notice()).toBeNull());
+  });
+
+  it("opens tmux's own view from the banner of a one-window tab", async () => {
+    const { app, control } = await fewWindows(1);
+    fakeRuntimeControls.splitWindow(control, 0, 77);
+    await waitFor(() => expect(fullView()).not.toBeNull());
+    fullView()!.click();
+    await waitFor(() => expect(fakeRuntimeControls.commands()).toContain(`detach ${control}`));
+    await waitFor(() => expect(app.runtimeTabs.focused()).toEqual({ kind: "pty" }), PATIENT);
     expect(notice()).toBeNull();
   });
 });

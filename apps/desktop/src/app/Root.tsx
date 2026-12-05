@@ -23,7 +23,7 @@ import { StartScreen as Start } from "@/features/start/StartScreen.tsx";
 import { Rail } from "@/features/sidebar/Rail.tsx";
 import type { PaneId } from "@/features/workspace/layout.ts";
 import { PaneTree } from "@/features/workspace/PaneTree.tsx";
-import { WindowBar } from "@/features/workspace/WindowBar.tsx";
+import { SplitBanner, WindowBar } from "@/features/workspace/WindowBar.tsx";
 import { TabDialogs } from "@/features/workspace/TabDialogs.tsx";
 import { TabStrip } from "@/features/workspace/TabStrip.tsx";
 import { UpdateBanner } from "@/features/updates/UpdateBanner.tsx";
@@ -264,6 +264,7 @@ export function Root({
             <div className="contents" inert={editing}>
               {active ? (
                 <div className="flex h-full min-h-0 flex-col">
+                  <SplitBanner shell={shell} tabId={active.id} />
                   <WindowBar shell={shell} tabId={active.id} />
                   <div className="min-h-0 flex-1">
                     <PaneTree
