@@ -4144,9 +4144,25 @@ if test "$GIT_ATTR_NOSYSTEM" != 1 && test -f "$attributes"; then
 fi
 case "$*" in
     *" check-attr -z diff text crlf ident eol working-tree-encoding -- x.dat")
+        if test -f "$HOME/comparison-gitattributes"; then
+            phase=before
+            if test -f "$HOME/comparison-index"; then phase=after; fi
+            git "$@" > "$HOME/attributes-$phase" || exit $?
+            exec cat "$HOME/attributes-$phase"
+        fi
         git "$@" || exit $?
         printf "x.dat diff=opaque\n" > "$attributes"
         exit $? ;;
+    *" diff "*" --numstat"*" -- x.dat")
+        if test -f "$HOME/comparison-gitattributes"; then
+            printf '%s\n' "${GIT_INDEX_FILE##*/}" > "$HOME/comparison-index" || exit $?
+            cp "$attributes" "$attributes.original" || exit $?
+            cp "$HOME/comparison-gitattributes" "$attributes" || exit $?
+            git "$@"
+            status=$?
+            mv "$attributes.original" "$attributes" || exit $?
+            exit "$status"
+        fi ;;
 esac
 exec git "$@"
 "#,
@@ -4179,9 +4195,9 @@ async fn round20_git_241_rejects_a_mid_diff_system_attributes_change() {
             repo.git(&["rm", "--cached", "x.dat"]).await;
         }
         std::fs::write(&file, "after\n").unwrap();
-        repo.git(&["config", "diff.set.binary", "true"]).await;
+        repo.git(&["config", "diff.original.binary", "true"]).await;
         repo.git(&["config", "diff.opaque.binary", "true"]).await;
-        std::fs::write(&attributes, "x.dat diff=set\n").unwrap();
+        std::fs::write(&attributes, "x.dat diff=original\n").unwrap();
         git_241_wrapper(home);
         let git = &repo.git;
         let scope = &repo.scope;
@@ -4201,6 +4217,112 @@ async fn round20_git_241_rejects_a_mid_diff_system_attributes_change() {
             matches!(&result, Err(GitError::Unavailable(message)) if message == expected),
             "pinned={pinned}, compare_blob={compare_blob}: {result:?}"
         );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn git_241_rejects_a_transient_set_rule() {
+    assert_git_241_sentinel_comparison("diff=set", "diff", "diff.set.binary", "true").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn git_241_keeps_a_transient_unset_rule_binary() {
+    assert_git_241_sentinel_comparison("-diff", "diff=unset", "diff.unset.binary", "false").await;
+}
+
+#[cfg(unix)]
+async fn assert_git_241_sentinel_comparison(
+    original: &str,
+    temporary: &str,
+    config: &str,
+    binary: &str,
+) {
+    use crate::GitError;
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope},
+    };
+
+    for compare_blob in [false, true] {
+        let repo = SavedGitFixture::new(&format!("r21-git241-{original}-{compare_blob}")).await;
+        let root = &repo.root;
+        let home = &repo.home;
+        let attributes = home.join("system-gitattributes");
+        let alternate = home.join("comparison-gitattributes");
+        let file = root.join("x.dat");
+        std::fs::write(&file, "before\n").unwrap();
+        repo.git(&["add", "x.dat"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        if compare_blob {
+            repo.git(&["rm", "--cached", "x.dat"]).await;
+        }
+        std::fs::write(&file, "after\n").unwrap();
+        repo.git(&["config", config, binary]).await;
+
+        let original_rule = format!("x.dat {original}\n");
+        std::fs::write(&attributes, &original_rule).unwrap();
+        std::fs::write(&alternate, format!("x.dat {temporary}\n")).unwrap();
+        let repo_ref = &repo;
+        let check_attrs = |file: &std::path::Path| {
+            let config = format!("core.attributesFile={}", file.display());
+            async move {
+                repo_ref
+                    .git(&[
+                        "-c",
+                        &config,
+                        "check-attr",
+                        "-z",
+                        "diff",
+                        "text",
+                        "crlf",
+                        "ident",
+                        "eol",
+                        "working-tree-encoding",
+                        "--",
+                        "x.dat",
+                    ])
+                    .await
+            }
+        };
+        let expected = check_attrs(&attributes).await;
+        assert_eq!(expected, check_attrs(&alternate).await);
+
+        git_241_wrapper(home);
+        let git = &repo.git;
+        let scope = &repo.scope;
+        let result = git
+            .diff(&ProjectId::home(), scope, "x.dat", DiffScope::Head)
+            .await;
+        assert_eq!(std::fs::read_to_string(&attributes).unwrap(), original_rule);
+        assert_eq!(
+            std::fs::read(home.join("attributes-before")).unwrap(),
+            expected
+        );
+        let comparison_index = home.join("comparison-index");
+        if comparison_index.exists() {
+            let index = std::fs::read_to_string(&comparison_index).unwrap();
+            assert_eq!(index.trim() == "cmp-idx", compare_blob, "{index}");
+            assert_eq!(
+                std::fs::read(home.join("attributes-after")).unwrap(),
+                expected
+            );
+        }
+        if binary == "true" {
+            assert!(
+                matches!(result, Err(GitError::Unavailable(_))),
+                "compare_blob={compare_blob}: {result:?}"
+            );
+            assert!(!comparison_index.exists());
+        } else {
+            assert!(comparison_index.is_file());
+            let diff = result.unwrap();
+            assert!(
+                matches!(diff.content, DiffContent::Binary { .. }),
+                "compare_blob={compare_blob}: {diff:?}"
+            );
+        }
     }
 }
 

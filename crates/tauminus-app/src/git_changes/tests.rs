@@ -1162,15 +1162,77 @@ async fn round17_git_241_keeps_system_attributes_enabled_for_status_and_diff() {
 }
 
 #[tokio::test]
+async fn git_241_rejects_ambiguous_binary_sentinel_drivers_before_diff() {
+    for driver in ["set", "unspecified"] {
+        let (exec, git, id, scope) = setup([
+            ("attributes-system", output(129, b"", b"usage: git var")),
+            ("status", ok(b"")),
+            ("status", ok(b"")),
+            ("check-attr", diff_attributes("x.dat", driver)),
+            (
+                "config",
+                ok(format!("diff.{driver}.binary\ntrue\0").as_bytes()),
+            ),
+            ("diff", ok(b"")),
+            ("check-attr", diff_attributes("x.dat", driver)),
+        ]);
+        *exec.git_version.lock().unwrap() = Ok(ok(b"git version 2.41.0\n"));
+        let result = git.diff(&id, &scope, "x.dat", DiffScope::Head).await;
+        assert!(
+            matches!(result, Err(GitError::Unavailable(_))),
+            "{driver}: {result:?}"
+        );
+        assert!(
+            exec.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| command(call).1 != "diff")
+        );
+    }
+}
+
+#[tokio::test]
+async fn git_241_classifies_unset_as_binary_even_when_git_returns_text() {
+    let (exec, git, id, scope) = setup([
+        ("attributes-system", output(129, b"", b"usage: git var")),
+        ("status", ok(b"")),
+        ("status", ok(b"")),
+        ("check-attr", diff_attributes("x.dat", "unset")),
+        ("config", ok(b"diff.unset.binary\nfalse\0")),
+        ("diff", ok(b"1\t1\tx.dat\n\ndiff --git a/x.dat b/x.dat\n--- a/x.dat\n+++ b/x.dat\n@@ -1 +1 @@\n-before\n+after\n")),
+        ("check-attr", diff_attributes("x.dat", "unset")),
+    ]);
+    *exec.git_version.lock().unwrap() = Ok(ok(b"git version 2.41.0\n"));
+    let diff = git
+        .diff(&id, &scope, "x.dat", DiffScope::Head)
+        .await
+        .unwrap();
+    assert!(
+        matches!(diff.content, DiffContent::Binary { .. }),
+        "{diff:?}"
+    );
+    assert!(exec.replies.lock().unwrap().is_empty());
+    let calls = exec.calls.lock().unwrap();
+    let request = calls.iter().find(|call| command(call).1 == "diff").unwrap();
+    assert!(
+        request
+            .argv
+            .iter()
+            .any(|arg| arg == "diff.unset.binary=false")
+    );
+}
+
+#[tokio::test]
 async fn git_241_rejects_a_system_driver_change_during_diff() {
     let (exec, git, id, scope) = setup([
         ("attributes-system", output(129, b"", b"usage: git var")),
         ("status", ok(b"")),
         ("status", ok(b"")),
-        ("check-attr", diff_attributes("x.dat", "set")),
+        ("check-attr", diff_attributes("x.dat", "original")),
         (
             "config",
-            ok(b"diff.set.binary\ntrue\0diff.opaque.binary\nfalse\0diff.opaque.binary\ntrue\0diff.text.binary\nfalse\0"),
+            ok(b"diff.original.binary\ntrue\0diff.opaque.binary\nfalse\0diff.opaque.binary\ntrue\0diff.text.binary\nfalse\0"),
         ),
         ("diff", ok(b"")),
         ("check-attr", diff_attributes("x.dat", "opaque")),
@@ -1187,7 +1249,7 @@ async fn git_241_rejects_a_system_driver_change_during_diff() {
         .find(|request| command(request).1 == "diff")
         .unwrap();
     for setting in [
-        "diff.set.binary=true",
+        "diff.original.binary=true",
         "diff.opaque.binary=true",
         "diff.text.binary=false",
     ] {

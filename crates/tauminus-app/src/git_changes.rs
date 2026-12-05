@@ -1928,11 +1928,17 @@ impl<'a> GitHost<'a> {
         unset_paths: &[&str],
     ) -> Result<(), GitError> {
         let external = &self.repo().external_attributes;
-        let (unspecified, set, unset) = if result.pre_system_attrs.is_some() {
+        let legacy_system = result.pre_system_attrs.is_some();
+        let (unspecified, set, unset) = if legacy_system {
             sentinel_driver_values(&result.binary_drivers)
         } else {
             self.runner.sentinel_binary_config().await?
         };
+        // On Git 2.41 an unknown system file can change between lookups.
+        // Bare attributes and equally named drivers can yield identical output.
+        if legacy_system && ((saw_unspecified && unspecified) || (saw_set && set)) {
+            return Err(invalid_attributes());
+        }
         let mut external_rules = Vec::new();
         for (active, rule, key) in [
             (
@@ -1953,6 +1959,9 @@ impl<'a> GitHost<'a> {
                 result
                     .binary_drivers
                     .insert("diff.unset.binary".to_owned(), true);
+            } else if legacy_system {
+                // Preserve the binary interpretation of a possible -diff rule.
+                result.binary = true;
             } else if external.system_bytes.is_some()
                 && self.has_external_diff_unset(unset_paths).await?
             {
