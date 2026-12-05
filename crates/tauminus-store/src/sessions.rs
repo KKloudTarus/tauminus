@@ -64,6 +64,9 @@ struct Runtime {
     kind: String,
     state: String,
     version: Option<String>,
+    /// When this runtime was last read. Absent in rows written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_ms: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,6 +148,7 @@ fn encode(sessions: &HostSessions) -> Result<String, StateError> {
                 kind: kind_code(r.kind).to_owned(),
                 state: r.state.code().to_owned(),
                 version: r.version.clone(),
+                observed_ms: r.observed_ms,
             })
             .collect(),
         sessions: sessions.sessions.iter().map(session).collect(),
@@ -232,6 +236,7 @@ fn decode(host: &HostRef, payload: &str) -> Result<HostSessions, StateError> {
             kind,
             state,
             version: r.version,
+            observed_ms: r.observed_ms,
         });
     }
     let mut seen = HashSet::new();

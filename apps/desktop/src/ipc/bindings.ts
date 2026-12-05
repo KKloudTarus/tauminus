@@ -27,8 +27,8 @@ export const commands = {
 	localShells: () => typedError<LocalShellView[], CommandError>(__TAURI_INVOKE("local_shells")),
 	preflightRun: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("preflight_run", { hostId })),
 	inventoryGet: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("inventory_get", { hostId })),
-	inventoryScan: (hostId: string) => typedError<SessionInventoryView, CommandError>(__TAURI_INVOKE("inventory_scan", { hostId })),
-	inventorySessionsGet: (hostId: string) => typedError<SessionInventoryView, CommandError>(__TAURI_INVOKE("inventory_sessions_get", { hostId })),
+	inventoryScan: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_scan", { hostId })),
+	inventorySessionsGet: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_sessions_get", { hostId })),
 	hostDefaultShellSet: (hostId: string | null, path: string) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("host_default_shell_set", { hostId, path })),
 	/**  Reads the host and offers one plan. Nothing on the host changes. */
 	runtimeInstallPlan: (hostId: string | null, runtime: string) => typedError<PlanReply, CommandError>(__TAURI_INVOKE("runtime_install_plan", { hostId, runtime })),
@@ -2384,7 +2384,9 @@ export type RuntimeCreateRequest = {
 	token: string | null,
 };
 
-export type RuntimeView = {
+export type RuntimeView = RuntimeView_Serialize | RuntimeView_Deserialize;
+
+export type RuntimeView_Deserialize = {
 	/**  `tmux` or `herdr`. */
 	kind: string,
 	/**  `running`, `notRunning`, `absent`, `needsUpdate` or `unconfirmed`. */
@@ -2395,6 +2397,31 @@ export type RuntimeView = {
 	 *  those two states only.
 	 */
 	reason: string | null,
+	/**
+	 *  When this runtime was last read, failed reads included. Quit orders a
+	 *  Herdr read against the connection snapshot by it, apart from the exec
+	 *  scan time.
+	 */
+	observedMs?: number | null,
+};
+
+export type RuntimeView_Serialize = {
+	/**  `tmux` or `herdr`. */
+	kind: string,
+	/**  `running`, `notRunning`, `absent`, `needsUpdate` or `unconfirmed`. */
+	state: string,
+	version: string | null,
+	/**
+	 *  Why the runtime needs an update, or why it is unconfirmed; set with
+	 *  those two states only.
+	 */
+	reason: string | null,
+	/**
+	 *  When this runtime was last read, failed reads included. Quit orders a
+	 *  Herdr read against the connection snapshot by it, apart from the exec
+	 *  scan time.
+	 */
+	observedMs?: number | null,
 };
 
 /**
@@ -2517,12 +2544,37 @@ export type SessionExit = {
  */
 export type SessionHandle = number;
 
-export type SessionInventoryView = {
+export type SessionInventoryView = SessionInventoryView_Serialize | SessionInventoryView_Deserialize;
+
+export type SessionInventoryView_Deserialize = {
 	/**  A scan of this host is running now. */
 	scanning: boolean,
 	/**  When the last good scan ended. */
 	scannedMs: number | null,
-	runtimes: RuntimeView[],
+	runtimes: RuntimeView_Deserialize[],
+	sessions: SessionView[],
+	/**  Lines of the last scan that could not be read and were left out. */
+	skipped: number,
+	/**  Sessions that no project takes; `None` when projects could not be read. */
+	unassigned: number | null,
+	/**  Sessions the last scan listed for the first time. */
+	new: number,
+	/**  Why the last scan failed. The sessions above are from the scan before. */
+	failure: FailureView | null,
+	/**
+	 *  The live Herdr spaces whose shared folder no project holds, in the
+	 *  order their first session is listed. Each shows as a project of the
+	 *  host with origin Herdr; none is stored (spec 5-R4, 5-R5).
+	 */
+	spaces: SpaceView[],
+};
+
+export type SessionInventoryView_Serialize = {
+	/**  A scan of this host is running now. */
+	scanning: boolean,
+	/**  When the last good scan ended. */
+	scannedMs: number | null,
+	runtimes: RuntimeView_Serialize[],
 	sessions: SessionView[],
 	/**  Lines of the last scan that could not be read and were left out. */
 	skipped: number,

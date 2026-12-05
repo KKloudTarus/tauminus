@@ -53,6 +53,7 @@ fn row(sessions: Vec<SessionRecord>) -> HostSessions {
             kind: RuntimeKind::Tmux,
             state: RuntimeState::Running,
             version: Some("3.4".to_owned()),
+            observed_ms: None,
         }],
         sessions,
         skipped: 3,
@@ -106,12 +107,13 @@ async fn a_herdr_terminal_keeps_its_space_and_unread_metadata_and_old_rows_still
         kind: RuntimeKind::Herdr,
         state: RuntimeState::NeedsUpdate,
         version: Some("0.1.20".into()),
+        observed_ms: Some(77),
     });
     sessions.put(&saved(), &value, 78).await.unwrap();
     assert_eq!(sessions.get(&saved()).await.unwrap(), value);
 
     // A row written before these fields existed reads with none of them.
-    let old = r#"{"version":1,"binding":null,"scanned_ms":null,"runtimes":[],"sessions":[{"instance":"herdr:core","id":"t1","name":"t1","os":"posix","witness":1,"attached":0,"windows":[],"panes":[]}],"skipped":0,"failure":null}"#;
+    let old = r#"{"version":1,"binding":null,"scanned_ms":null,"runtimes":[{"kind":"tmux","state":"running","version":"3.4"}],"sessions":[{"instance":"herdr:core","id":"t1","name":"t1","os":"posix","witness":1,"attached":0,"windows":[],"panes":[]}],"skipped":0,"failure":null}"#;
     state
         .put_inventory(
             key(&saved()),
@@ -125,6 +127,7 @@ async fn a_herdr_terminal_keeps_its_space_and_unread_metadata_and_old_rows_still
     let read = sessions.get(&saved()).await.unwrap();
     assert_eq!(read.sessions[0].space, None);
     assert!(!read.sessions[0].metadata_unavailable);
+    assert_eq!(read.runtimes[0].observed_ms, None);
 }
 
 #[tokio::test]

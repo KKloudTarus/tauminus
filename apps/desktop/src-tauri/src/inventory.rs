@@ -108,6 +108,12 @@ struct RuntimeView {
     /// Why the runtime needs an update, or why it is unconfirmed; set with
     /// those two states only.
     reason: Option<String>,
+    /// When this runtime was last read, failed reads included. Quit orders a
+    /// Herdr read against the connection snapshot by it, apart from the exec
+    /// scan time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    observed_ms: Option<f64>,
 }
 
 #[derive(Serialize, Type)]
@@ -286,6 +292,7 @@ fn view(snapshot: Snapshot, new: u32) -> SessionInventoryView {
                     }
                     _ => None,
                 },
+                observed_ms: r.observed_ms.map(timestamp),
             })
             .collect(),
         sessions: sessions

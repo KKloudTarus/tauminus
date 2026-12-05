@@ -49,6 +49,7 @@ fn facts(sessions: Vec<SessionRecord>) -> ScanFacts {
             kind: RuntimeKind::Tmux,
             state: RuntimeState::Running,
             version: Some("3.4".to_owned()),
+            observed_ms: None,
         }],
         sessions,
         skipped: 0,
@@ -138,6 +139,7 @@ fn a_runtime_read_replaces_its_own_sessions_and_fact_and_nothing_else() {
         kind: RuntimeKind::Herdr,
         state,
         version: None,
+        observed_ms: None,
     };
     let mut inventory = HostSessions::default();
     inventory.apply_success(facts(vec![record(1, "$0", "a", "/srv")]), 1);
@@ -151,6 +153,7 @@ fn a_runtime_read_replaces_its_own_sessions_and_fact_and_nothing_else() {
                 herdr("t2"),
                 record(1, "$9", "stray", "/")
             ]),
+            5,
         ),
         2
     );
@@ -159,9 +162,12 @@ fn a_runtime_read_replaces_its_own_sessions_and_fact_and_nothing_else() {
     assert_eq!(inventory.scanned_ms, before.scanned_ms);
     assert_eq!(inventory.failure, before.failure);
     assert_eq!(inventory.runtimes.len(), 2);
+    // The Herdr fact carries its own read time, newer than the failed exec scan.
+    assert_eq!(inventory.runtimes[0].observed_ms, Some(1));
+    assert_eq!(inventory.runtimes[1].observed_ms, Some(5));
 
     assert_eq!(
-        inventory.apply_runtime(fact(RuntimeState::NeedsUpdate), None),
+        inventory.apply_runtime(fact(RuntimeState::NeedsUpdate), None, 6),
         0
     );
     assert_eq!(names(&inventory).len(), 3);
@@ -179,7 +185,7 @@ fn a_runtime_read_replaces_its_own_sessions_and_fact_and_nothing_else() {
     );
 
     assert_eq!(
-        inventory.apply_runtime(fact(RuntimeState::Running), Some(vec![herdr("t2")])),
+        inventory.apply_runtime(fact(RuntimeState::Running), Some(vec![herdr("t2")]), 7),
         0
     );
     assert_eq!(names(&inventory), [("t2", "t2")]);

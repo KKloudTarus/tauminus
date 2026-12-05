@@ -107,28 +107,52 @@ function activeTransferCount(transfers: readonly TransferView[]): number {
   return count;
 }
 
-function hasSettledCleanInventory(inventory: HostInventory | undefined): boolean {
-  return Boolean(
-    inventory &&
-    !inventory.scanning &&
-    !inventory.error &&
-    inventory.view &&
-    !inventory.view.failure,
+/** Whether the exec scan reads tmux running, or holding sessions it listed. */
+function inventoryHasTmux(view: NonNullable<HostInventory["view"]>): boolean {
+  const hasSessions = view.sessions.some((s) => s.runtime === "tmux");
+  return view.runtimes.some(
+    (r) =>
+      r.kind === "tmux" &&
+      (r.state === "running" || (r.state !== "absent" && r.state !== "unconfirmed" && hasSessions)),
   );
 }
 
-function inventoryHasRunning(
-  view: NonNullable<HostInventory["view"]>,
-  kind: PersistentRuntime,
-): boolean {
-  // Only sessions of this runtime say it holds any, and a runtime whose last
-  // read failed (`unconfirmed`) is never confirmed running, whatever it held.
-  const hasSessions = view.sessions.some((s) => s.runtime === kind);
-  return view.runtimes.some(
-    (r) =>
-      r.kind === kind &&
-      (r.state === "running" || (r.state !== "absent" && r.state !== "unconfirmed" && hasSessions)),
-  );
+type ConnectedLink = Extract<LinkView, { kind: "connected" }>;
+
+/** What the newest observation says of a host's Herdr core. */
+type HerdrObservation = "running" | "absent" | "unknown";
+
+/**
+ * The newest Herdr observation for a connected host, ordered by time between
+ * the inventory's Herdr fact and the connection's `HostSnapshot`.
+ *
+ * The Herdr fact carries its own read time (`observedMs`), failed reads
+ * included, because the exec scan beside it may fail and leave `scannedMs`
+ * old. A fact without one (written before it) is dated by its scan.
+ * - A fact at or after the snapshot decides: only a `running` read with no
+ *   later failed attempt is running, an `absent` read is absent, and anything
+ *   else (`unconfirmed`, or `needsUpdate`, whose core was not asked for its
+ *   terminals and whose rows are from an earlier read) is unknown.
+ * - Otherwise the snapshot decides: Herdr listed is running, a core that needs
+ *   an update is unknown, and with neither the older fact is last-known only.
+ */
+function observedHerdr(
+  link: ConnectedLink,
+  inventory: HostInventory | undefined,
+): HerdrObservation {
+  const view = inventory?.view;
+  const fact = view?.runtimes.find((r) => r.kind === "herdr");
+  const factMs = fact?.observedMs ?? view?.scannedMs ?? null;
+  if (fact && view && factMs != null && (link.observedMs == null || factMs >= link.observedMs)) {
+    if (fact.state === "absent") return "absent";
+    if (fact.state !== "running") return "unknown";
+    const failedMs = view.failure?.atMs;
+    const laterFailure = inventory?.error !== undefined || (failedMs != null && failedMs > factMs);
+    return laterFailure ? "unknown" : "running";
+  }
+  if ((link.runtimes ?? []).includes("herdr")) return "running";
+  if (link.herdrNeedsUpdate) return "unknown";
+  return fact === undefined || fact.state === "absent" ? "absent" : "unknown";
 }
 
 /**
@@ -138,7 +162,7 @@ function inventoryHasRunning(
  * positive connection snapshot.
  */
 function inventoryIsNewerOrEqual(
-  link: Extract<LinkView, { kind: "connected" }>,
+  link: ConnectedLink,
   view: NonNullable<HostInventory["view"]>,
 ): boolean {
   if (view.scannedMs == null) return false;
@@ -149,14 +173,9 @@ function inventoryIsNewerOrEqual(
 /**
  * Affirmative current runtime evidence for a connected host, evaluated per
  * runtime and ordered by observation time:
- * - **Herdr:** the newer of a successful `inventory.view` and the connection's
- *   `HostSnapshot` (`link.runtimes`) decides.
- *   - A scan at or after the connection snapshot is the only authority: Herdr is
- *     confirmed only while that scan is settled, clean and reads it running. A
- *     failed (`unconfirmed`) or `absent` read there is never overruled by the
- *     older snapshot, so its rows stay last-known.
- *   - Otherwise the connection snapshot, or a settled clean scan reading Herdr
- *     running, confirms it.
+ * - **Herdr:** confirmed only when its newest observation reads it running
+ *   ([`observedHerdr`]). An absent or unknown newest read is never overruled by
+ *   an older one, and rows kept from an earlier read stay last-known.
  * - **tmux:** ordered by timestamp between a successful `inventory.view`
  *   (`scannedMs != null`) and `link.observedMs`.
  *   - A newer successful scan confirming no tmux server overrides an older
@@ -170,24 +189,16 @@ function confirmedRunningRuntime(
 ): PersistentRuntime | undefined {
   if (link?.kind !== "connected") return undefined;
 
-  const linkRuntimes = link.runtimes ?? [];
-  const settledClean = hasSettledCleanInventory(inventory);
-  const cleanView = settledClean ? inventory?.view : undefined;
-
-  // Herdr: the newer observation decides. A scan at or after the connection
-  // snapshot that read Herdr failed or absent outranks the snapshot's "herdr".
-  const herdrRunning = cleanView !== undefined && inventoryHasRunning(cleanView, "herdr");
-  const view = inventory?.view;
-  const scanIsNewer = view !== undefined && inventoryIsNewerOrEqual(link, view);
-  if (herdrRunning || (!scanIsNewer && linkRuntimes.includes("herdr"))) return "herdr";
+  if (observedHerdr(link, inventory) === "running") return "herdr";
 
   // tmux: while a rescan is running, wait for it rather than claiming confirmed.
   if (inventory?.scanning) return undefined;
 
   // If a successful inventory scan exists at or after the connection snapshot,
   // it is the freshest authority for tmux.
-  if (view && scanIsNewer) {
-    if (!inventoryHasRunning(view, "tmux")) {
+  const view = inventory?.view;
+  if (view && inventoryIsNewerOrEqual(link, view)) {
+    if (!inventoryHasTmux(view)) {
       // Confirmed stopped at or after connect; never revive the older connection snapshot.
       return undefined;
     }
@@ -200,7 +211,7 @@ function confirmedRunningRuntime(
 
   // No successful inventory scan is newer than the connection snapshot (including
   // when the first scan failed with `scannedMs: null`): trust the current connection.
-  if (linkRuntimes.includes("tmux")) return "tmux";
+  if ((link.runtimes ?? []).includes("tmux")) return "tmux";
   return undefined;
 }
 
@@ -216,10 +227,14 @@ function knownPersistentRuntime(
   const runtimes = inventory?.view?.runtimes ?? [];
   const sessions = inventory?.view?.sessions ?? [];
   const hasKnown = (kind: PersistentRuntime) => sessions.some((s) => s.runtime === kind);
-  // An unconfirmed runtime that held sessions may still hold them: its state is unknown.
+  // An unconfirmed runtime that held sessions may still hold them, and a core
+  // that needs an update runs terminals it was not asked for: their state is unknown.
   const herdr = runtimes.find(
     (r) =>
-      r.kind === "herdr" && (r.state === "running" || (r.state !== "absent" && hasKnown("herdr"))),
+      r.kind === "herdr" &&
+      (r.state === "running" ||
+        r.state === "needsUpdate" ||
+        (r.state !== "absent" && hasKnown("herdr"))),
   );
   if (herdr) return "herdr";
   const tmux = runtimes.find(
@@ -241,13 +256,14 @@ function confirmedNoRunningServer(
   if (inventory?.scanning) return false;
   const view = inventory?.view;
   if (!view || view.sessions.length > 0) return false;
+  // Herdr is ruled out only by its own newest observation, which may be newer
+  // than the exec scan's.
+  if (observedHerdr(link, inventory) !== "absent") return false;
   // Even if a later scan failed (attaching `view.failure`), a prior good scan
   // at or after `link.observedMs` that confirmed no server is still newer than
-  // the initial connection snapshot, including a snapshot that listed Herdr.
+  // the initial connection snapshot.
   if (!inventoryIsNewerOrEqual(link, view)) return false;
-  return !view.runtimes.some(
-    (r) => (r.kind === "tmux" || r.kind === "herdr") && r.state === "running",
-  );
+  return !view.runtimes.some((r) => r.kind === "tmux" && r.state === "running");
 }
 
 /** Computes the Quit impact lists from current workspace, hosts, forwards, and transfers. */

@@ -170,6 +170,11 @@ pub struct RuntimeFact {
     pub state: RuntimeState,
     /// A version token such as `3.4`, after the shape filter of the adapter.
     pub version: Option<String>,
+    /// When this runtime was last read, failed reads included: the time of
+    /// this fact, which may be newer than the exec scan's when the exec scan
+    /// failed beside a Herdr read. `None` until a scan records it, and in
+    /// rows written before it.
+    pub observed_ms: Option<i64>,
 }
 
 /// One pane, with the directory it started in and the one it is in now.
@@ -254,6 +259,10 @@ impl HostSessions {
             .runtimes
             .into_iter()
             .filter(|r| exec(r.kind))
+            .map(|r| RuntimeFact {
+                observed_ms: Some(now_ms),
+                ..r
+            })
             .collect();
         runtimes.extend(self.runtimes.drain(..).filter(|r| !exec(r.kind)));
         self.runtimes = runtimes;
@@ -268,12 +277,18 @@ impl HostSessions {
     /// kind's sessions as [`Self::apply_success`] does (invariant 1). `None`
     /// keeps the sessions: a core that needs an update is not asked for its
     /// terminals, and they are not gone. The scan time, skipped count and
-    /// failure of the exec scan are left alone. Returns how many keys are new.
+    /// failure of the exec scan are left alone; the fact is dated `now_ms`.
+    /// Returns how many keys are new.
     pub fn apply_runtime(
         &mut self,
         fact: RuntimeFact,
         sessions: Option<Vec<SessionRecord>>,
+        now_ms: i64,
     ) -> u32 {
+        let fact = RuntimeFact {
+            observed_ms: Some(now_ms),
+            ..fact
+        };
         let kind = fact.kind;
         let new = sessions.map_or(0, |sessions| self.replace(|k| k == kind, sessions));
         match self.runtimes.iter_mut().find(|r| r.kind == kind) {
@@ -286,14 +301,18 @@ impl HostSessions {
     /// Records that one runtime's own read failed: its sessions stay as the
     /// last read left them, and its fact says it is unconfirmed, with the last
     /// version read, so nothing reads it as running any more. The exec scan's
-    /// time and failure are left alone. O(R).
-    pub fn apply_runtime_failure(&mut self, kind: RuntimeKind) {
+    /// time and failure are left alone; the fact is dated `now_ms`. O(R).
+    pub fn apply_runtime_failure(&mut self, kind: RuntimeKind, now_ms: i64) {
         match self.runtimes.iter_mut().find(|r| r.kind == kind) {
-            Some(slot) => slot.state = RuntimeState::Unconfirmed,
+            Some(slot) => {
+                slot.state = RuntimeState::Unconfirmed;
+                slot.observed_ms = Some(now_ms);
+            }
             None => self.runtimes.push(RuntimeFact {
                 kind,
                 state: RuntimeState::Unconfirmed,
                 version: None,
+                observed_ms: Some(now_ms),
             }),
         }
     }

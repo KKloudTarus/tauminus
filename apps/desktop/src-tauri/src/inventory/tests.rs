@@ -63,6 +63,7 @@ fn facts() -> HostSessions {
                 kind: RuntimeKind::Tmux,
                 state: RuntimeState::NotRunning,
                 version: Some("3.4".into()),
+                observed_ms: None,
             }],
             sessions: vec![record("$0", "build")],
             skipped: 4,
@@ -89,7 +90,13 @@ fn the_view_carries_the_inventory_as_the_ui_reads_it() {
         json!({
             "scanning": true,
             "scannedMs": 1000.0,
-            "runtimes": [{"kind": "tmux", "state": "notRunning", "version": "3.4", "reason": null}],
+            "runtimes": [{
+                "kind": "tmux",
+                "state": "notRunning",
+                "version": "3.4",
+                "reason": null,
+                "observedMs": 1000.0
+            }],
             "sessions": [{
                 "runtime": "tmux",
                 "instance": "tmux:10:20",
@@ -137,12 +144,14 @@ fn herdr_spaces_reach_the_ui_as_projects_of_the_host_with_the_runtime_state() {
             kind: RuntimeKind::Herdr,
             state: RuntimeState::NeedsUpdate,
             version: Some("0.1.20".into()),
+            observed_ms: None,
         },
         Some(vec![
             herdr("t1", Some("s1"), false),
             herdr("t2", Some("s1"), false),
             herdr("t3", None, true),
         ]),
+        1,
     );
     let space = || Placement::Space {
         space: "s1".into(),
@@ -174,6 +183,7 @@ fn herdr_spaces_reach_the_ui_as_projects_of_the_host_with_the_runtime_state() {
             "state": "needsUpdate",
             "version": "0.1.20",
             "reason": HERDR_RANGE,
+            "observedMs": 1.0,
         })
     );
     assert_eq!(
@@ -367,10 +377,12 @@ fn a_runtime_whose_last_read_failed_reaches_the_ui_as_unconfirmed_with_why() {
             kind: RuntimeKind::Herdr,
             state: RuntimeState::Running,
             version: Some("0.1.22".into()),
+            observed_ms: None,
         },
         Some(vec![]),
+        1,
     );
-    sessions.apply_runtime_failure(RuntimeKind::Herdr);
+    sessions.apply_runtime_failure(RuntimeKind::Herdr, 2);
     let json = serde_json::to_value(view(
         Snapshot {
             scanning: false,
@@ -388,6 +400,8 @@ fn a_runtime_whose_last_read_failed_reaches_the_ui_as_unconfirmed_with_why() {
             "state": "unconfirmed",
             "version": "0.1.22",
             "reason": UNCONFIRMED,
+            // The failed read is dated apart from the exec scan.
+            "observedMs": 2.0,
         })
     );
     // The tmux runtime beside it says nothing of the kind.

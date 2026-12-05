@@ -354,7 +354,7 @@ impl Inventory {
         };
         match herdr {
             HerdrRead::NotRead => {}
-            HerdrRead::Failed => next.apply_runtime_failure(RuntimeKind::Herdr),
+            HerdrRead::Failed => next.apply_runtime_failure(RuntimeKind::Herdr, now_ms),
             HerdrRead::Read(scan) => {
                 let (fact, sessions) = herdr::read(scan);
                 let sessions = sessions.map(|sessions| {
@@ -363,7 +363,7 @@ impl Inventory {
                         .filter(|record| &record.session.key.host == host)
                         .collect()
                 });
-                new = new.saturating_add(next.apply_runtime(fact, sessions));
+                new = new.saturating_add(next.apply_runtime(fact, sessions, now_ms));
             }
         }
         match self.store.put(host, &next, now_ms).await {

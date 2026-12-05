@@ -54,19 +54,24 @@ function impact(
   {
     link = { kind: "connected", observedMs: 1 },
     sessions = [terminal("t1"), terminal("t2")],
-  }: { link?: LinkView; sessions?: SessionInventoryView["sessions"] } = {},
+    failure = null,
+  }: {
+    link?: LinkView;
+    sessions?: SessionInventoryView["sessions"];
+    failure?: SessionInventoryView["failure"];
+  } = {},
 ) {
   const view: SessionInventoryView = {
     scanning: false,
     scannedMs: SCANNED_MS,
-    // The tmux scan beside it succeeded: the inventory has no failure.
+    // By default the tmux scan beside it succeeded: the inventory has no failure.
     runtimes: [{ kind: "tmux", state: "notRunning", version: "3.4", reason: null }, herdr],
     sessions,
     skipped: 0,
     unassigned: sessions.length,
     new: 0,
     spaces: [],
-    failure: null,
+    failure,
   };
   const inventory: HostInventory = { scanning: false, view, error: undefined, seen: new Set() };
   return computeQuitImpact({
@@ -129,5 +134,82 @@ describe("a Herdr read newer than the connection snapshot", () => {
     const later: LinkView = { ...connectedWithHerdr, observedMs: SCANNED_MS + 1 };
     const failed = impact(unconfirmed, { link: later });
     expect(failed.keeping).toEqual([{ hostId: "gpu", hostName: "gpu", runtime: "herdr" }]);
+  });
+});
+
+describe("a Herdr core replaced by one that needs an update", () => {
+  const needsUpdate: HerdrFact = {
+    kind: "herdr",
+    state: "needsUpdate",
+    version: "0.1.20",
+    reason: "Tauminus supports Herdr core protocol generation 1, version 0.1.22 or later",
+  };
+
+  it("does not vouch for the rows of the earlier read; their state is unknown", () => {
+    const replaced = impact(needsUpdate);
+    expect(replaced.keeping).toEqual([]);
+    expect(replaced.unknown).toEqual(unknownHerdr);
+  });
+
+  it("outranks an older snapshot that listed Herdr", () => {
+    const replaced = impact(needsUpdate, {
+      link: { kind: "connected", runtimes: ["herdr"], observedMs: SCANNED_MS - 1 },
+    });
+    expect(replaced.keeping).toEqual([]);
+    expect(replaced.unknown).toEqual(unknownHerdr);
+  });
+
+  it("runs terminals it was not asked for, so even with no rows their state is unknown", () => {
+    const replaced = impact(needsUpdate, { sessions: [] });
+    expect(replaced.keeping).toEqual([]);
+    expect(replaced.unknown).toEqual(unknownHerdr);
+  });
+});
+
+describe("a Herdr read beside a failed tmux read", () => {
+  // The tmux side failed after the connection snapshot, so the last good exec
+  // scan (`scannedMs`) is older than the snapshot; the Herdr read of the same
+  // rescan is dated on its own fact.
+  const rescanMs = SCANNED_MS + 10;
+  const tmuxFailed = { message: "The scan timed out", atMs: rescanMs };
+  const connectedWithHerdr: LinkView = {
+    kind: "connected",
+    runtimes: ["herdr"],
+    observedMs: SCANNED_MS + 5,
+  };
+
+  it("that failed outranks the older snapshot; the rows stay last-known", () => {
+    const failed = impact(
+      { ...unconfirmed, observedMs: rescanMs },
+      { link: connectedWithHerdr, failure: tmuxFailed },
+    );
+    expect(failed.keeping).toEqual([]);
+    expect(failed.unknown).toEqual(unknownHerdr);
+  });
+
+  it("that found no core outranks the older snapshot; nothing is kept", () => {
+    const absent = impact(
+      { kind: "herdr", state: "absent", version: null, reason: null, observedMs: rescanMs },
+      { link: connectedWithHerdr, sessions: [], failure: tmuxFailed },
+    );
+    expect(absent.keeping).toEqual([]);
+    expect(absent.unknown).toEqual([]);
+  });
+
+  it("that read the core running still keeps its sessions", () => {
+    const running = impact(
+      { kind: "herdr", state: "running", version: "0.1.22", reason: null, observedMs: rescanMs },
+      { link: connectedWithHerdr, failure: tmuxFailed },
+    );
+    expect(running.keeping).toEqual([{ hostId: "gpu", hostName: "gpu", runtime: "herdr" }]);
+  });
+
+  it("that read the core running before a later failed attempt is unknown", () => {
+    const stale = impact(
+      { kind: "herdr", state: "running", version: "0.1.22", reason: null, observedMs: rescanMs },
+      { link: connectedWithHerdr, failure: { ...tmuxFailed, atMs: rescanMs + 1 } },
+    );
+    expect(stale.keeping).toEqual([]);
+    expect(stale.unknown).toEqual(unknownHerdr);
   });
 });

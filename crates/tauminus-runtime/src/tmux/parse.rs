@@ -82,6 +82,7 @@ pub(super) fn parse(
         kind: RuntimeKind::Tmux,
         state,
         version: version.clone(),
+        observed_ms: None,
     };
     let status = output.code.ok_or(Reason::RuntimeFailed)?;
     match (status, scan.trailer.as_ref()) {
@@ -97,6 +98,7 @@ pub(super) fn parse(
                 kind: RuntimeKind::Tmux,
                 state: RuntimeState::Absent,
                 version: None,
+                observed_ms: None,
             }],
             sessions: Vec::new(),
             skipped: scan.skipped,
