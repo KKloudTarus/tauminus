@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_agents::{Capabilities, Support, matrix};
+use tauminus_app::HostBook;
 use tauminus_app::agents::{
     AgentChange, AgentError, AgentRow, AgentSessions, ListEvent, StartRequest,
 };
@@ -253,6 +254,71 @@ fn found_agent(
                 "this host cannot be checked for agents".into()
             })))
         }
+    }
+}
+
+/// Whether a saved host's prod guard is on.
+pub(crate) trait HostGuards: Send + Sync + 'static {
+    /// `Err` when the host cannot be looked up.
+    fn guarded<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<bool, String>>;
+}
+
+impl HostGuards for HostBook {
+    fn guarded<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            self.reading()
+                .await
+                .guarded(host)
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+/// Starts nothing on a guarded host (ADR 0006, ADR 0038): an agent with no
+/// pre-tool check does not run where the prod guard is on, and the guard
+/// broker that would check its tool calls does not exist yet. A host whose
+/// guard state cannot be read counts as guarded. Every start goes through
+/// here, a resume included, since both are [`AgentRuntime::start`]; a cancel
+/// stops a turn the user already runs and passes.
+///
+/// Remove this wrapper when the guard check is part of the launch plan
+/// (M6-06 for Claude Code, M6-07 for Codex and the others): then the plan
+/// decides per agent, and a custom command stays refused on a guarded host.
+pub(crate) struct GuardedHostGate {
+    inner: Arc<dyn AgentRuntime>,
+    guards: Arc<dyn HostGuards>,
+}
+
+impl GuardedHostGate {
+    pub(crate) fn new(inner: Arc<dyn AgentRuntime>, guards: Arc<dyn HostGuards>) -> Self {
+        Self { inner, guards }
+    }
+}
+
+impl AgentRuntime for GuardedHostGate {
+    fn start<'a>(
+        &'a self,
+        start: &'a AgentStart,
+    ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>> {
+        Box::pin(async move {
+            // This computer has no prod guard.
+            if let HostRef::Saved(id) = &start.host
+                && self.guards.guarded(id).await.unwrap_or(true)
+            {
+                return Err(AgentRuntimeError::Unavailable(
+                    "agents wait for the guard on guarded hosts".into(),
+                ));
+            }
+            self.inner.start(start).await
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        cli: Option<AgentCli>,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        self.inner.cancel(key, cli)
     }
 }
 

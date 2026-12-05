@@ -240,7 +240,7 @@ mod runtime {
     };
     use tauminus_app::{SessionConfig, SessionManager};
     use tauminus_domain::preflight::{CheckStatus, Discovery, HostInventory, ProbeResult, SignIn};
-    use tauminus_domain::{SessionId, SessionKey};
+    use tauminus_domain::{Host, HostName, Label, SessionId, SessionKey, Tag};
     use tauri::ipc::{CallbackFn, InvokeResponseBody};
     use tauri::test::mock_builder;
 
@@ -320,6 +320,30 @@ mod runtime {
         }
     }
 
+    /// The saved hosts of the tests: `web` is open, `prod` carries the prod
+    /// tag and so is guarded.
+    fn seed_hosts(config: &std::path::Path) {
+        use tauminus_app::ports::HostStore;
+        let mut hosts = tauminus_domain::Inventory::default();
+        for (id, prod) in [("web", false), ("prod", true)] {
+            let mut host = Host::new(
+                HostId::parse(id).unwrap(),
+                Label::parse(id).unwrap(),
+                HostName::parse("test.invalid").unwrap(),
+            );
+            if prod {
+                host.set_tags(vec![Tag::parse("prod").unwrap()]).unwrap();
+            }
+            hosts.put_host(host).unwrap();
+        }
+        std::fs::create_dir_all(config).unwrap();
+        let store = tauminus_store::JsonHostStore::new(config.join("hosts.json"));
+        tauri::async_runtime::block_on(async {
+            let (_, version) = store.load().await.unwrap();
+            store.save(&hosts, version).await.unwrap();
+        });
+    }
+
     type Events = Arc<Mutex<Vec<Value>>>;
 
     fn app(
@@ -345,7 +369,7 @@ mod runtime {
                     .push(serde_json::from_str(text).unwrap());
                 true
             });
-        let (app, scratch) = app_with_builder(name, |_| {}, builder);
+        let (app, scratch) = app_with_builder(name, seed_hosts, builder);
         (app, scratch, tmux, events)
     }
 
@@ -441,13 +465,90 @@ mod runtime {
     fn the_app_plans_from_the_host_check_so_an_unchecked_host_starts_nothing() {
         // The app as it installs itself, with no fake: the runtime reads the
         // host check's inventory, which this host has none of.
-        let (app, _scratch) = crate::ipc_tests::app("agent-unchecked-host");
+        let (app, _scratch) = app_with_builder("agent-unchecked-host", seed_hosts, mock_builder());
         let error = call(&app, "agent_start", start_request("codex", "web-app")).unwrap_err();
         assert_eq!(error["code"], "unsupported");
         let message = error["message"].as_str().unwrap();
         assert!(message.contains("not been checked"), "{message}");
         let list = tauri::Manager::state::<AgentsState>(&app);
         assert_eq!(list.sessions.rows(), []);
+    }
+
+    #[test]
+    fn a_guarded_host_or_one_that_cannot_be_read_starts_nothing_and_sends_nothing() {
+        let (app, _scratch, tmux, events) = app("agent-guarded-host");
+        let on = |host: &str, cli: &str| {
+            let mut request = start_request(cli, "web-app");
+            request["request"]["hostId"] = json!(host);
+            if cli == "custom" {
+                request["request"]["executable"] = json!("/opt/agent/run");
+            }
+            call(&app, "agent_start", request)
+        };
+        // The guarded host, every agent, the custom command included, and a
+        // host the book does not hold: refused with a reason and a code.
+        for (host, cli) in [
+            ("prod", "claude-code"),
+            ("prod", "codex"),
+            ("prod", "custom"),
+            ("nowhere", "claude-code"),
+        ] {
+            let error = on(host, cli).unwrap_err();
+            assert_eq!(error["code"], "unsupported", "{host} {cli}");
+            assert_eq!(
+                error["message"],
+                "agent sessions cannot be started here: agents wait for the guard on guarded hosts"
+            );
+        }
+        assert!(tmux.starts.lock().unwrap().is_empty());
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        assert_eq!(seen[0]["rows"], json!([]));
+
+        // The unguarded host still starts.
+        let key = on("web", "claude-code").unwrap();
+        assert_eq!(key["hostId"], "web");
+        assert_eq!(tmux.starts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_resume_on_a_guarded_host_is_refused_like_a_start() {
+        struct Guarded;
+        impl HostGuards for Guarded {
+            fn guarded<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<bool, String>> {
+                Box::pin(async { Ok(true) })
+            }
+        }
+        let tmux = Arc::new(Tmux::default());
+        let inner: Arc<dyn AgentRuntime> = Arc::new(tauminus_agents::TmuxAgentRuntime::new(
+            Arc::new(Inventory),
+            Arc::clone(&tmux) as Arc<dyn AgentTmux>,
+        ));
+        let sessions = AgentSessions::new(
+            Arc::new(GuardedHostGate::new(Arc::clone(&inner), Arc::new(Guarded))),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1_700_000_000_000),
+        );
+        // A record found on the host with a conversation to resume.
+        let host = HostRef::Saved(HostId::parse("prod").unwrap());
+        let key = SessionKey::new(
+            host,
+            RuntimeInstance::tmux(1, 1_700_000_000),
+            RuntimeId::parse("$9").unwrap(),
+        );
+        sessions
+            .discovered(key.clone(), None, Some(AgentCli::ClaudeCode), None)
+            .unwrap();
+        sessions
+            .set_conversation(&key, tauminus_domain::AgentRef::parse("abc").unwrap())
+            .unwrap();
+        let error = sessions.resume(&key).await.unwrap_err();
+        assert!(matches!(
+            error,
+            AgentError::Runtime(AgentRuntimeError::Unavailable(_))
+        ));
+        assert!(tmux.starts.lock().unwrap().is_empty());
+        assert_eq!(sessions.rows().len(), 1);
     }
 
     #[test]

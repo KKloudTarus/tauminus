@@ -696,6 +696,14 @@ fn manage_agents<R: tauri::Runtime>(
         )) as Arc<dyn tauminus_app::ports::AgentRuntime>,
         _ => runtime,
     };
+    // A guarded host, or one whose guard state cannot be read, starts nothing.
+    let runtime: Arc<dyn tauminus_app::ports::AgentRuntime> = match &*app.state::<hosts::Hosts>() {
+        hosts::Hosts::Ready(book) => Arc::new(agents::GuardedHostGate::new(
+            runtime,
+            Arc::clone(book) as Arc<dyn agents::HostGuards>,
+        )),
+        hosts::Hosts::Unavailable(_) => runtime,
+    };
     app.manage(agents::AgentsState::new(Arc::new(
         tauminus_app::agents::AgentSessions::new(runtime, Arc::clone(sessions), agents::now),
     )));
