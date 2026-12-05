@@ -17,7 +17,6 @@ const NUMSTAT: &[&str] = &[
     "--no-color",
     "--no-relative",
     "--ignore-submodules=dirty",
-    "-M",
 ];
 
 impl GitHost<'_> {
@@ -135,11 +134,52 @@ impl GitHost<'_> {
         Ok(values)
     }
 
+    // Status-specific rename settings override their diff counterparts. Read
+    // them from the same isolated Git configuration used by porcelain status.
+    async fn status_rename_config(&self) -> Result<Vec<String>, GitError> {
+        let out = self
+            .runner
+            .read(
+                &[
+                    "config",
+                    "--null",
+                    "--get-regexp",
+                    r"^status\.(renames|renamelimit)$",
+                ],
+                SMALL_OUTPUT,
+            )
+            .await?;
+        if out.code == Some(1) && out.stdout.is_empty() && out.stderr.is_empty() && !out.truncated {
+            return Ok(Vec::new());
+        }
+        if out.code != Some(0) || !out.stderr.is_empty() {
+            return Err(invalid_attributes());
+        }
+        let mut overrides = Vec::new();
+        for record in nul_records(&out).ok_or_else(invalid_attributes)? {
+            let record = std::str::from_utf8(record).map_err(|_| invalid_attributes())?;
+            let (key, value) = record
+                .split_once('\n')
+                .map_or((record, None), |(k, v)| (k, Some(v)));
+            let key = match key {
+                "status.renames" => "diff.renames",
+                "status.renamelimit" => "diff.renameLimit",
+                _ => return Err(invalid_attributes()),
+            };
+            overrides.extend([
+                "-c".to_owned(),
+                value.map_or_else(|| key.to_owned(), |v| format!("{key}={v}")),
+            ]);
+        }
+        Ok(overrides)
+    }
+
     async fn read_counts(
         &self,
         status: &mut GitStatus,
         policy: &DiffAttributePolicy,
     ) -> Result<(), GitError> {
+        let mut rename_config = None;
         for staged in [true, false] {
             let mut indices = HashMap::new();
             for (i, e) in status.entries.iter().enumerate() {
@@ -163,6 +203,11 @@ impl GitHost<'_> {
             }
             args.push("--");
             let mut request = self.diff_request(&args, policy);
+            let overrides = match &rename_config {
+                Some(config) => config,
+                None => rename_config.insert(self.status_rename_config().await?),
+            };
+            request.argv.splice(1..1, overrides.iter().cloned());
             request.max_output = MAX_STATUS_BYTES;
             let out = self.runner.read_request(request).await?;
             if out.code != Some(0) || !out.stderr.is_empty() || out.truncated {
@@ -198,12 +243,13 @@ impl GitHost<'_> {
         while !remaining.is_empty() {
             let (batch, rest) = next_batch(remaining);
             remaining = rest;
-            if self.uses_active_clean_filter(batch).await? {
+            let filtered = self.active_clean_filter_batch(batch).await?;
+            if filtered.len() == batch.len() {
                 continue;
             }
             let mut args = NUMSTAT.to_vec();
             args.extend(["--no-renames", "--ita-invisible-in-index", "--"]);
-            args.extend_from_slice(batch);
+            args.extend(batch.iter().copied().filter(|p| !filtered.contains(p)));
             let mut request = self.diff_request(&args, policy);
             request.max_output = MAX_STATUS_BYTES;
             request

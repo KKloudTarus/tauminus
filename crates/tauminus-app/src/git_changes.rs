@@ -1504,47 +1504,59 @@ impl<'a> GitHost<'a> {
     }
 
     async fn uses_active_clean_filter(&self, mut paths: &[&str]) -> Result<bool, GitError> {
-        let active = &self.repo().active_clean_filters;
-        if active.is_empty() || paths.is_empty() {
+        if self.repo().active_clean_filters.is_empty() {
             return Ok(false);
         }
         while !paths.is_empty() {
             let (batch, remaining) = next_batch(paths);
             paths = remaining;
-            let mut input = Vec::new();
-            for path in batch {
-                input.extend_from_slice(path.as_bytes());
-                input.push(0);
-            }
-            let out = self
-                .runner
-                .read_attribute_policy_input(
-                    &["check-attr", "-z", "--stdin", "filter"],
-                    MAX_PINNED_FILE_BYTES,
-                    Some(input),
-                )
-                .await?;
-            if out.code != Some(0) || !out.stderr.is_empty() {
-                return Err(invalid_attributes());
-            }
-            let mut fields = nul_records(&out).ok_or_else(invalid_attributes)?;
-            let mut filtered = false;
-            for path in batch {
-                if fields.next() != Some(path.as_bytes()) || fields.next() != Some(b"filter") {
-                    return Err(invalid_attributes());
-                }
-                let value = std::str::from_utf8(fields.next().ok_or_else(invalid_attributes)?)
-                    .map_err(|_| invalid_attributes())?;
-                filtered |= active.contains(value);
-            }
-            if fields.next().is_some() {
-                return Err(invalid_attributes());
-            }
-            if filtered {
+            if !self.active_clean_filter_batch(batch).await?.is_empty() {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    async fn active_clean_filter_batch<'p>(
+        &self,
+        batch: &[&'p str],
+    ) -> Result<BTreeSet<&'p str>, GitError> {
+        let active = &self.repo().active_clean_filters;
+        if active.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut input = Vec::new();
+        for path in batch {
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+        }
+        let out = self
+            .runner
+            .read_attribute_policy_input(
+                &["check-attr", "-z", "--stdin", "filter"],
+                MAX_PINNED_FILE_BYTES,
+                Some(input),
+            )
+            .await?;
+        if out.code != Some(0) || !out.stderr.is_empty() {
+            return Err(invalid_attributes());
+        }
+        let mut fields = nul_records(&out).ok_or_else(invalid_attributes)?;
+        let mut filtered = BTreeSet::new();
+        for path in batch {
+            if fields.next() != Some(path.as_bytes()) || fields.next() != Some(b"filter") {
+                return Err(invalid_attributes());
+            }
+            let value = std::str::from_utf8(fields.next().ok_or_else(invalid_attributes)?)
+                .map_err(|_| invalid_attributes())?;
+            if active.contains(value) {
+                filtered.insert(*path);
+            }
+        }
+        if fields.next().is_some() {
+            return Err(invalid_attributes());
+        }
+        Ok(filtered)
     }
 
     async fn diff(&self, path: &str, scope: DiffScope) -> Result<FileDiff, GitError> {
