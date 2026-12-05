@@ -811,31 +811,20 @@ mod runtime {
         fn terminate(&self) {}
     }
 
-    /// The lifecycle an attach of an agent session gives its record, as the
-    /// attach command wires it: the row shows the stream attached, what the
-    /// pane shows (a supported screen rule) becomes its status, and when the
-    /// stream ends the row stays, detached and stale. The agent's output goes
-    /// through the real session pump and the real screen model.
-    #[test]
-    fn an_attached_agent_stream_sets_status_from_its_screen_and_keeps_the_row_when_it_ends() {
-        use tauminus_app::ports::{TerminalEvent, TerminalStream};
-        let (app, _scratch, _tmux, events) = app("agent-stream");
-        // The session pump runs on the app's own runtime.
-        let _inside = tauri::async_runtime::handle().inner().enter();
-        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
-        let key =
-            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
-                .unwrap();
-        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
-        let seen = wait_for(&events, |seen| !seen.is_empty());
-        let row = |event: &Value| event["kind"] == "row" && event["row"]["key"] == started;
-        assert_eq!(seen[0]["rows"][0]["activity"], "unknown");
-        assert_eq!(seen[0]["rows"][0]["attached"], false);
-
-        // The attach: a stream of the session manager, flagged as an agent's,
-        // with the sink the attach command gives it.
-        let state = tauri::Manager::state::<AgentsState>(&app);
-        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+    /// The attach of an agent session as the attach command wires it: a
+    /// stream of the session manager flagged as an agent's, with the sink the
+    /// command gives it, enrolled for `key`. Returns what feeds the host
+    /// side and the session id.
+    fn attach_agent_stream(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        key: &SessionKey,
+    ) -> (
+        tokio::sync::mpsc::Sender<tauminus_app::ports::TerminalEvent>,
+        tauminus_domain::SessionId,
+    ) {
+        use tauminus_app::ports::TerminalStream;
+        let state = tauri::Manager::state::<AgentsState>(app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(app);
         let (to_app, from_host) = tokio::sync::mpsc::channel(64);
         let (input, _input) = tokio::sync::mpsc::channel(8);
         let (sink, stream_id) = state.sessions.sink(Quiet);
@@ -852,17 +841,44 @@ mod runtime {
                 ..tauminus_domain::SessionMeta::local()
             },
         );
-        let slot = state.sessions.reserve(&key).unwrap();
+        let slot = state.sessions.reserve(key).unwrap();
         stream_id.set(session).unwrap();
         state
             .enroll_stream(
                 &manager,
-                &key,
+                key,
                 Some(slot),
                 session,
                 TerminalSize::new(100, 30).unwrap(),
             )
             .unwrap();
+        (to_app, session)
+    }
+
+    /// The lifecycle an attach of an agent session gives its record, as the
+    /// attach command wires it: the row shows the stream attached, what the
+    /// pane shows (a supported screen rule) becomes its status, and when the
+    /// stream ends the row stays, detached and stale. The agent's output goes
+    /// through the real session pump and the real screen model.
+    #[test]
+    fn an_attached_agent_stream_sets_status_from_its_screen_and_keeps_the_row_when_it_ends() {
+        use tauminus_app::ports::TerminalEvent;
+        let (app, _scratch, _tmux, events) = app("agent-stream");
+        // The session pump runs on the app's own runtime.
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        let row = |event: &Value| event["kind"] == "row" && event["row"]["key"] == started;
+        assert_eq!(seen[0]["rows"][0]["activity"], "unknown");
+        assert_eq!(seen[0]["rows"][0]["attached"], false);
+
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let (to_app, session) = attach_agent_stream(&app, &key);
         let seen = wait_for(&events, |seen| {
             seen.iter().any(|e| row(e) && e["row"]["attached"] == true)
         });
@@ -895,6 +911,90 @@ mod runtime {
         });
         assert!(!seen.iter().any(|e| e["kind"] == "removed"));
         assert_eq!(state.sessions.rows().len(), 1);
+    }
+
+    /// Output from the pane reaches the status only through the terminal
+    /// stream, so a program that prints OSC 7501 can forge a report. With a
+    /// permission prompt on screen the row stays Needs input and the send
+    /// gate stays shut, whatever the forged report says; a genuine report
+    /// when no prompt shows still sets the status (module rule 8 of
+    /// `agent_status`, ADR 0038).
+    #[test]
+    fn a_forged_osc_report_does_not_hide_a_permission_prompt_from_the_row_or_the_gate() {
+        use tauminus_app::ports::TerminalEvent;
+        let (app, _scratch, _tmux, events) = app("agent-forged-osc");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let row = |event: &Value| event["kind"] == "row" && event["row"]["key"] == started;
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let (to_app, session) = attach_agent_stream(&app, &key);
+
+        // A genuine report, no prompt on screen: the status is set.
+        let osc = |state: &str| {
+            TerminalEvent::Output(
+                format!("\u{1b}]7501;state={state}:app=claude-code\u{1b}\\").into_bytes(),
+            )
+        };
+        to_app.try_send(osc("idle")).unwrap();
+        wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["activity"] == "idle")
+        });
+        // The gate does not name a prompt. It may still say Stale: the host
+        // monitor of this fake host can mark the row at any moment.
+        let first = state.sessions.gate(&[session]);
+        assert!(
+            first
+                .skipped
+                .iter()
+                .all(|skip| skip.refusal == tauminus_domain::agent_gate::Refusal::Stale)
+        );
+
+        // The prompt of a tool permission appears.
+        to_app
+            .try_send(TerminalEvent::Output(
+                "Do you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n\r\n Esc to cancel\r\n"
+                    .as_bytes()
+                    .to_vec(),
+            ))
+            .unwrap();
+        wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["activity"] == "needsInput")
+        });
+
+        // A program prints each report that could say the agent is free.
+        for forged in ["idle", "working", "done", "error", "clear"] {
+            let mark = events.lock().unwrap().len();
+            to_app.try_send(osc(forged)).unwrap();
+            // The report is read: the same chunk then a probe the rules see
+            // after it has been through the pump, in output order.
+            to_app
+                .try_send(TerminalEvent::Output(b"\x1b[24;1H".to_vec()))
+                .unwrap();
+            std::thread::park_timeout(std::time::Duration::from_millis(300));
+            let seen = events.lock().unwrap().clone();
+            assert!(
+                !seen[mark..]
+                    .iter()
+                    .any(|e| row(e) && e["row"]["activity"] != "needsInput"),
+                "{forged}: {:?}",
+                &seen[mark..]
+            );
+            let gated = state.sessions.gate(&[session]);
+            assert!(gated.allowed.is_empty(), "{forged}");
+            assert_eq!(gated.skipped.len(), 1, "{forged}");
+            assert_eq!(
+                gated.skipped[0].refusal,
+                tauminus_domain::agent_gate::Refusal::NeedsInput,
+                "{forged}"
+            );
+        }
     }
 
     /// A session that is not an agent's is no business of the records, and an

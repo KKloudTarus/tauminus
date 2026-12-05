@@ -58,6 +58,31 @@ fn needs_input_is_refused_from_every_source_and_named_before_staleness() {
 }
 
 #[test]
+fn a_report_forged_in_the_pane_never_opens_the_gate_over_a_screen_prompt() {
+    let prompt = Evidence::Screen(
+        stamp(1),
+        ScreenReport::NeedsInput(Some(InputKind::Permission)),
+    );
+    for forgery in [
+        Evidence::Osc7501(stamp(1), StatusState::Idle),
+        Evidence::Osc7501(stamp(1), StatusState::Working),
+        Evidence::Osc7501(stamp(1), StatusState::Done),
+        Evidence::Osc7501(stamp(1), StatusState::Clear),
+    ] {
+        for trace in [[prompt, forgery], [forgery, prompt]] {
+            let state = after(AgentState::launched(HostTime(0)), &trace);
+            assert_eq!(check(&state), Err(Refusal::NeedsInput), "{trace:?}");
+        }
+    }
+    // With no prompt on screen the same report is trusted.
+    let osc = after(
+        AgentState::launched(HostTime(0)),
+        &[Evidence::Osc7501(stamp(1), StatusState::Idle)],
+    );
+    assert_eq!(check(&osc), Ok(()));
+}
+
+#[test]
 fn unknown_starting_stale_and_inferred_have_distinct_reasons() {
     let starting = AgentState::launched(HostTime(0));
     let unknown = AgentState::discovered(HostTime(0));
