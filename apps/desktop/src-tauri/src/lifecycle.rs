@@ -31,20 +31,20 @@ pub(crate) const TRAY_ID: &str = "main-tray";
 pub(crate) const TRAY_MENU_SHOW: &str = "tray.show";
 /// Tray menu item that opens the Quit confirmation dialog.
 pub(crate) const TRAY_MENU_QUIT: &str = "tray.quit";
-/// Maximum wait for an individual Linux tray probe step (D-Bus, `KScreen`, or X11)
-/// and for a Close-triggered tray check before falling back to minimize.
+/// Maximum wait for an individual Linux tray probe step (D-Bus, `KScreen`, or X11).
 #[cfg_attr(
     not(any(target_os = "linux", test)),
     allow(dead_code, reason = "Linux tray probe step timeout")
 )]
 pub(crate) const TRAY_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-/// Overall deadline for the background Linux tray monitor, large enough to cover
-/// sequential D-Bus + `KScreen` phases without discarding a slower working tray.
+/// Overall deadline for a full Linux tray probe (used by both the background
+/// monitor and tray-directed Close/Minimize actions), large enough to cover
+/// sequential D-Bus + `KScreen` phases while keeping stalled probes bounded.
 #[cfg_attr(
     not(any(target_os = "linux", test)),
-    allow(dead_code, reason = "Linux background tray monitor timeout")
+    allow(dead_code, reason = "Linux full tray probe timeout")
 )]
-pub(crate) const TRAY_MONITOR_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const TRAY_FULL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Chosen `workspace.closeButton` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1216,7 +1216,7 @@ fn spawn_linux_tray_monitor<R: Runtime>(app: AppHandle<R>) {
             let host_available = lifecycle
                 .run_shared_probe(
                     move || probe_tray_host_async(xembed_guard),
-                    TRAY_MONITOR_TIMEOUT,
+                    TRAY_FULL_PROBE_TIMEOUT,
                 )
                 .await;
             let app_main = app.clone();
@@ -1308,7 +1308,7 @@ fn hide_to_tray_or_minimize<R: Runtime>(app: &AppHandle<R>, window: &WebviewWind
             let available = lifecycle
                 .run_shared_probe(
                     move || probe_tray_host_async(xembed_guard),
-                    TRAY_PROBE_TIMEOUT,
+                    TRAY_FULL_PROBE_TIMEOUT,
                 )
                 .await;
             let app_main = app.clone();
@@ -2153,8 +2153,13 @@ plugin=org.kde.plasma.digitalclock
         }
 
         // Two sequential successful phases (e.g. D-Bus 100ms + KScreen 450ms = 550ms > 500ms)
-        // complete within TRAY_MONITOR_TIMEOUT instead of timing out at 500ms.
-        assert!(TRAY_MONITOR_TIMEOUT > TRAY_PROBE_TIMEOUT * 2);
+        // complete within TRAY_FULL_PROBE_TIMEOUT for BOTH the monitor and a Close-to-tray
+        // transition instead of timing out and minimizing at 500ms.
+        assert!(TRAY_FULL_PROBE_TIMEOUT > TRAY_PROBE_TIMEOUT * 2);
+        assert!(!state.set_tray_status(true, false));
+        let close_token = state
+            .begin_hide_probe()
+            .expect("close hide probe should start");
         let multi_phase = state
             .run_shared_probe(
                 || async {
@@ -2162,10 +2167,14 @@ plugin=org.kde.plasma.digitalclock
                     tokio::time::sleep(Duration::from_millis(450)).await;
                     true
                 },
-                TRAY_MONITOR_TIMEOUT,
+                TRAY_FULL_PROBE_TIMEOUT,
             )
             .await;
         assert!(multi_phase);
+        assert_eq!(
+            state.finish_hide_probe(close_token, multi_phase, |_| {}),
+            HideOutcome::HideToTray
+        );
 
         // Repeated monitor polls with an inner blocking X11 worker that outlives the inner timeout:
         // the outer shared-probe slot finishes and releases, yet the inner SingleFlightBlockingProbe
@@ -2194,7 +2203,7 @@ plugin=org.kde.plasma.digitalclock
                         .await;
                     matches!(res, XEmbedTray::Standalone)
                 },
-                TRAY_MONITOR_TIMEOUT,
+                TRAY_FULL_PROBE_TIMEOUT,
             )
             .await;
         assert!(!first_x11);
@@ -2219,7 +2228,7 @@ plugin=org.kde.plasma.digitalclock
                             .await;
                         matches!(res, XEmbedTray::Standalone)
                     },
-                    TRAY_MONITOR_TIMEOUT,
+                    TRAY_FULL_PROBE_TIMEOUT,
                 )
                 .await;
             assert!(!tick);
@@ -2244,7 +2253,7 @@ plugin=org.kde.plasma.digitalclock
                             .await;
                         matches!(out, XEmbedTray::Standalone)
                     },
-                    TRAY_MONITOR_TIMEOUT,
+                    TRAY_FULL_PROBE_TIMEOUT,
                 )
                 .await;
             if res {
