@@ -27,19 +27,19 @@ function memory(): Storage {
 function client(
   found: UpdateView | null | Error,
   events: string[] = [],
-  installError?: Error,
+  current = "0.5.0",
 ): { updates: UpdatesClient; checks: () => number } {
   let checks = 0;
   const updates: UpdatesClient = {
+    version: async () => current,
     check: async () => {
       checks += 1;
       if (found instanceof Error) throw found;
-      return found;
+      return { current, update: found };
     },
     install: async (progress) => {
       events.push("install");
       progress(50);
-      if (installError) throw installError;
       progress(100);
     },
     restart: async () => {
@@ -79,6 +79,17 @@ describe("UpdatesStore", () => {
     now -= DAY;
     await new UpdatesStore(updates, storage, () => now).startup();
     expect(checks()).toBe(2);
+  });
+
+  it("loads the running app version and reports it on an up-to-date check", async () => {
+    const store = new UpdatesStore(client(null, [], "1.4.2").updates, memory());
+    expect(store.getSnapshot().current).toBeUndefined();
+    await store.loadVersion();
+    expect(store.getSnapshot().current).toBe("1.4.2");
+
+    await store.check(true);
+    expect(store.getSnapshot().phase).toBe("up-to-date");
+    expect(store.getSnapshot().current).toBe("1.4.2");
   });
 
   it("distinguishes Offline from Failed on check", async () => {
@@ -133,7 +144,8 @@ describe("UpdatesStore", () => {
     let shouldFail = true;
     const store = new UpdatesStore(
       {
-        check: async () => NEW,
+        version: async () => "0.5.0",
+        check: async () => ({ current: "0.5.0", update: NEW }),
         install: async (progress) => {
           events.push("install");
           progress(40);
@@ -170,7 +182,8 @@ describe("UpdatesStore", () => {
     let finish: (() => void) | undefined;
     const store = new UpdatesStore(
       {
-        check: async () => NEW,
+        version: async () => "0.5.0",
+        check: async () => ({ current: "0.5.0", update: NEW }),
         install: (progress) =>
           new Promise<void>((resolve) => {
             step = progress;

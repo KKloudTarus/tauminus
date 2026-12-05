@@ -511,6 +511,7 @@ export class AppShell {
       void this.migration?.load();
     });
     this.updates = options.updates ? new UpdatesStore(options.updates, options.storage) : undefined;
+    void this.updates?.loadVersion();
     this.serial = options.serial;
     this.recordings = options.recordings;
     this.zmodem = options.zmodem ? new ZmodemHub(options.zmodem) : undefined;

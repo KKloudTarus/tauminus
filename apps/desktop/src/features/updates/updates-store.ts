@@ -22,8 +22,8 @@ export type UpdatePhase =
 
 export interface UpdatesState {
   readonly phase: UpdatePhase;
-  /** Installed version of Tauminus on this device. */
-  readonly current: string;
+  /** Installed version of Tauminus on this device, once loaded from the running app. */
+  readonly current?: string | undefined;
   readonly update?: UpdateView | undefined;
   readonly error?: string | undefined;
   /** How much of the download has arrived (0..100), while downloading. */
@@ -42,7 +42,7 @@ export interface UpdatesState {
  * Two-step app updates, outside React (spec 22.3, ADR 0033).
  *
  * A check at start runs at most once a day while `auto` is on. Downloading
- * installs the verified bundle and stops at `ready` without restarting;
+ * verifies and prepares the bundle and stops at `ready` without restarting;
  * `restart()` restarts only after the user confirms the restart impact list.
  */
 export class UpdatesStore {
@@ -50,13 +50,14 @@ export class UpdatesStore {
   readonly #storage: Storage | undefined;
   readonly #now: () => number;
   readonly #listeners = new Set<() => void>();
+  #versionLoading: Promise<void> | undefined;
   #state: UpdatesState;
 
   constructor(
     client: UpdatesClient,
     storage: Storage | undefined,
     now: () => number = Date.now,
-    currentVersion = "0.0.0",
+    currentVersion?: string,
   ) {
     this.#client = client;
     this.#storage = storage;
@@ -78,8 +79,32 @@ export class UpdatesStore {
 
   getSnapshot = (): UpdatesState => this.#state;
 
+  /** Loads the running application's installed version from the backend once. */
+  async loadVersion(): Promise<void> {
+    if (this.#state.current) return;
+    if (this.#versionLoading) {
+      await this.#versionLoading;
+      return;
+    }
+    this.#versionLoading = this.#client
+      .version()
+      .then((version) => {
+        if (version && !this.#state.current) {
+          this.#set({ ...this.#state, current: version });
+        }
+      })
+      .catch(() => {
+        // Keep undefined until a later check or retry supplies the version.
+      })
+      .finally(() => {
+        this.#versionLoading = undefined;
+      });
+    await this.#versionLoading;
+  }
+
   /** Looks once at start, when on and the last look is a day old. */
   async startup(): Promise<void> {
+    void this.loadVersion();
     if (!this.#state.auto) return;
     const last = Number(read(this.#storage, LAST_KEY) ?? 0);
     const now = this.#now();
@@ -104,14 +129,15 @@ export class UpdatesStore {
       failed: undefined,
     });
     try {
-      const update = await this.#client.check();
+      const result = await this.#client.check();
+      const current = result.current || result.update?.current || this.#state.current;
       write(this.#storage, LAST_KEY, String(this.#now()));
-      if (update) {
+      if (result.update) {
         this.#set({
           ...this.#state,
           phase: "available",
-          current: update.current || this.#state.current,
-          update,
+          current,
+          update: result.update,
           progress: 0,
           postponed: false,
         });
@@ -119,6 +145,7 @@ export class UpdatesStore {
         this.#set({
           ...this.#state,
           phase: "up-to-date",
+          current,
           update: undefined,
           progress: 0,
           postponed: false,

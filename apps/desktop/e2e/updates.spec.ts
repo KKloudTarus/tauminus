@@ -50,7 +50,7 @@ test("downloads in Settings, stops at Ready to restart, supports Later and Resta
   const impact = section.getByRole("group", { name: "Restart impact" });
   await expect(impact).toBeVisible();
   await expect(impact).toContainText(
-    "tmux and Herdr sessions keep running on their hosts; everything listed above does not.",
+    "Everything listed above stops on this computer; tmux and Herdr sessions on remote hosts are not stopped by this restart.",
   );
   await impact.getByRole("button", { name: "Restart now" }).click();
   expect(await page.evaluate(() => window.localStorage.getItem("tauminus.e2e.restarted"))).toBe(
@@ -61,6 +61,7 @@ test("downloads in Settings, stops at Ready to restart, supports Later and Resta
 test("says nothing at start without a new version, and opens Settings when asked", async ({
   page,
 }) => {
+  await page.addInitScript(() => window.localStorage.setItem("tauminus.e2e.version", "1.4.0"));
   await page.goto("/");
   await expect(frame(page).tabs.first()).toBeVisible();
   await expect(page.getByTestId("update-status-mark")).toHaveCount(0);
@@ -73,6 +74,7 @@ test("says nothing at start without a new version, and opens Settings when asked
   const dialog = page.getByRole("dialog", { name: "Settings" });
   const section = dialog.getByRole("region", { name: "Application update" });
   await expect(section).toContainText("Up to date.");
+  await expect(section).toContainText("Tauminus 1.4.0");
   await dialog.getByRole("button", { name: "Close" }).click();
 
   await page.keyboard.press("Control+Shift+P");
