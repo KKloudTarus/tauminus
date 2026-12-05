@@ -51,6 +51,11 @@ export interface RuntimeBar {
    * the key it was offered under.
    */
   readonly client: string;
+  /**
+   * A window another client split: it holds several panes, and the tab still
+   * shows the one it had. The notice offers Open full tmux view.
+   */
+  readonly split: number | undefined;
 }
 
 export type RuntimeBars = ReadonlyMap<string, RuntimeBar>;
@@ -86,6 +91,10 @@ interface Record {
    */
   selection: number;
   ended: boolean;
+  /** The window another client split, until the person acts on it or it closes. */
+  split?: number | undefined;
+  /** What waits for the control client to end: the full tmux view attaches after it. */
+  endWaiters?: (() => void)[];
   /** The pane that is attaching the key again after its link returned. */
   reattaching?: PaneId | undefined;
   /**
@@ -373,6 +382,13 @@ export class RuntimeTabs {
         record.windows.push(view);
       }
       this.#reconcile(record);
+    } else if (event.kind === "windowSplit") {
+      // The pane the tab shows is still in the window and stays attached: only
+      // the person moves to tmux's own view of all its panes.
+      record.split = event.window;
+      this.#host.notify(
+        `${record.label}: window ${event.window} now has several panes. Still showing the pane you were in. Open full tmux view shows all of them.`,
+      );
     } else if (event.kind === "total") {
       const hadMore = record.total > record.windows.length;
       record.total = Math.max(event.total, record.windows.length);
@@ -391,6 +407,7 @@ export class RuntimeTabs {
       }
       const pane = record.shown.get(event.window);
       record.shown.delete(event.window);
+      if (record.split === event.window) record.split = undefined;
       if (record.active === event.window) record.active = record.windows[0]?.window;
       // Other panes first, so that closing the one that went does not close the tab.
       this.#reconcile(record, pane);
@@ -399,6 +416,7 @@ export class RuntimeTabs {
       // the link returns (`reattach`).
       record.ended = !event.lost;
       record.control = undefined;
+      for (const wake of record.endWaiters?.splice(0) ?? []) wake();
       if (event.lost) {
         this.#host.notify(`${record.label}: tmux connection lost`);
       } else if (record.detached === true) {
@@ -596,6 +614,41 @@ export class RuntimeTabs {
     record.detached = true;
     this.onKeptChange?.();
     return client.detach(record.control);
+  }
+
+  /** The person dismissed the notice of a split window. */
+  dismissSplit(tabId: string): void {
+    const record = this.#recordOfTab(tabId);
+    if (!record || record.split === undefined) return;
+    record.split = undefined;
+    this.#publish();
+  }
+
+  /**
+   * Open full tmux view: the control client detaches and the session attaches
+   * again, which picks tmux's own client in a PTY for a session with a split
+   * window (ADR 0044, path B). It waits for the client to end first, so the
+   * end it causes is not taken for one that needs a new attach. `false` when
+   * the tab has no control client to detach. O(P).
+   */
+  async openFullView(tabId: string): Promise<boolean> {
+    const record = this.#recordOfTab(tabId);
+    const pane =
+      record &&
+      [record.primary, ...record.shown.values()].find((p) => this.#host.workspace.terminal(p));
+    if (!record || pane === undefined || record.control === undefined) return false;
+    record.split = undefined;
+    const ended = new Promise<void>((resolve) => {
+      (record.endWaiters ??= []).push(resolve);
+    });
+    const done = this.detach(pane);
+    if (!done) return false;
+    await done;
+    // The client's end is announced a round trip later; a host that never
+    // answers does not hold the person back for more than a moment.
+    await Promise.race([ended, new Promise<void>((resolve) => setTimeout(resolve, 3000))]);
+    this.attachAgain(pane);
+    return true;
   }
 
   /**
@@ -918,6 +971,7 @@ export class RuntimeTabs {
         active: record.active,
         more: Math.max(0, record.total - record.windows.length),
         client: clientKey(record),
+        split: record.split,
       });
     }
     const before = this.#bars;
@@ -930,6 +984,7 @@ export class RuntimeTabs {
           old.active === bar.active &&
           old.more === bar.more &&
           old.client === bar.client &&
+          old.split === bar.split &&
           old.label === bar.label &&
           old.windows.length === bar.windows.length &&
           old.windows.every(

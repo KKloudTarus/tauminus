@@ -184,6 +184,13 @@ pub enum TopologyEvent {
     Total {
         total: usize,
     },
+    /// Another client split `window`: it holds more panes now, and the pane
+    /// the view shows (`shown`) is still one of them and stays attached.
+    WindowSplit {
+        window: WindowId,
+        panes: Vec<PaneId>,
+        shown: PaneId,
+    },
     /// The client ended: detached, the session gone, or the link lost.
     Ended {
         reason: Option<String>,
@@ -339,6 +346,9 @@ enum Pending {
     /// A reply to guarded keys: empty when they were sent, the refusal when
     /// the pane was not in the window.
     Keys(PaneId, u64, WindowId),
+    /// The panes of a window listed to tell a split from a replaced pane; the
+    /// listing of windows that raised the question comes with it.
+    Panes(WindowInfo),
     /// The cursor of a capture: the pane and the generation of the attach
     /// that asked. The reply is applied only while that is still the pane's.
     Cursor(PaneId, u64),
@@ -422,6 +432,9 @@ struct Control {
     /// Windows beyond the first [`MAX_WINDOWS`] that a page made trackable,
     /// oldest first, at most [`EXTRA_TRACKED`].
     extras: StdMutex<VecDeque<WindowId>>,
+    /// Windows the view was told are split, so it is told once until the
+    /// window holds one pane again.
+    split: StdMutex<HashSet<WindowId>>,
     /// A test acts between the check and the pin of [`Control::track`].
     #[cfg(test)]
     track_hook: StdMutex<Option<TrackHook>>,
@@ -455,6 +468,7 @@ impl Control {
             attach_seq: Arc::default(),
             total: AtomicUsize::new(0),
             extras: StdMutex::default(),
+            split: StdMutex::default(),
             dropped: StdMutex::default(),
             track_hook: StdMutex::default(),
             follow_hook: StdMutex::default(),
@@ -656,6 +670,7 @@ impl TmuxSessions {
             attach_seq: Arc::default(),
             total: AtomicUsize::new(0),
             extras: StdMutex::default(),
+            split: StdMutex::default(),
             dropped: StdMutex::default(),
             #[cfg(test)]
             track_hook: StdMutex::default(),
@@ -1175,6 +1190,14 @@ impl TmuxSessions {
     }
 }
 
+/// What following a listing of windows decided.
+struct Followed {
+    /// The windows to tell the view, each once.
+    told: Vec<TabWindow>,
+    /// Tracked windows that hold several panes: each is asked which panes.
+    splits: Vec<WindowInfo>,
+}
+
 impl Control {
     /// Ends every pane's showing: its session ends and gives its slot back,
     /// and whoever waits for its first capture is released. Under the tracking
@@ -1468,18 +1491,27 @@ impl Control {
     /// (refused), whether or not its new pane is held by a session that is
     /// about to end, and a window new to the
     /// tracking unless an attach holds its pane already. O(n) for n listed.
-    fn follow_windows(&self, infos: &[WindowInfo], complete: bool) -> Vec<TabWindow> {
+    fn follow_windows(&self, infos: &[WindowInfo], complete: bool) -> Followed {
         let _tracking = lock(&self.extras);
         let mut changed: Vec<(&WindowInfo, PaneId)> = Vec::new();
         let mut fresh: Vec<&WindowInfo> = Vec::new();
+        let mut splits: Vec<WindowInfo> = Vec::new();
         for info in infos {
             let known = lock(&self.windows).get(&info.window).copied();
             #[cfg(test)]
             if let Some(hook) = lock(&self.follow_hook).clone() {
                 hook(self, info.window);
             }
+            if info.panes <= 1 {
+                // A window that holds one pane again can be told split again.
+                lock(&self.split).remove(&info.window);
+            }
             match known {
                 None => fresh.push(info),
+                // A tracked window with several panes is no replacement of its
+                // pane: another client split it. Whether the pane the view
+                // shows is still in it is asked of tmux.
+                Some(_) if info.panes > 1 => splits.push(info.clone()),
                 Some(pane) if pane != info.pane || self.is_ended(pane) => {
                     changed.push((info, pane));
                 }
@@ -1535,7 +1567,7 @@ impl Control {
             // retired.
             told.push(window);
         }
-        told
+        Followed { told, splits }
     }
 
     /// Ends the entry of the window that holds `info`'s pane while it is not
@@ -1559,7 +1591,9 @@ impl Control {
     /// [`Control::follow_windows`] for one window.
     #[cfg(test)]
     fn follow_window(&self, info: &WindowInfo) -> Option<TabWindow> {
-        self.follow_windows(std::slice::from_ref(info), false).pop()
+        self.follow_windows(std::slice::from_ref(info), false)
+            .told
+            .pop()
     }
 
     /// What to do once no pane is shown. With no window left in tmux there
@@ -1795,6 +1829,9 @@ impl Reader {
                         let _ = tx.send(Reply { ok, lines });
                     }
                     // Before start's own listing, a window tmux announced is in it.
+                    Some(Pending::Panes(info)) if ok => {
+                        self.panes_listed(&control, &info, &lines);
+                    }
                     Some(Pending::Windows { .. })
                         if ok && control.started.load(Ordering::Relaxed) =>
                     {
@@ -1813,7 +1850,7 @@ impl Reader {
                             ));
                         }
                     }
-                    Some(Pending::Ignore | Pending::Windows { .. }) | None => {}
+                    Some(Pending::Ignore | Pending::Windows { .. } | Pending::Panes(_)) | None => {}
                 }
                 if relist {
                     self.list_windows(false);
@@ -1859,6 +1896,7 @@ impl Reader {
                 {
                     shared.end(TerminalEvent::Exited { code: None });
                 }
+                lock(&control.split).remove(&window);
                 let _ = self.topology.send(TopologyEvent::Closed { window });
                 let total = control
                     .total
@@ -1967,7 +2005,11 @@ impl Reader {
                     control.apply_screen(pane, generation, ok, lines);
                 }
             }
-            Pending::Ignore | Pending::Reply(_) | Pending::Windows { .. } | Pending::Ack(..) => {}
+            Pending::Ignore
+            | Pending::Reply(_)
+            | Pending::Windows { .. }
+            | Pending::Panes(_)
+            | Pending::Ack(..) => {}
         }
     }
 
@@ -2002,8 +2044,50 @@ impl Reader {
             let _ = self.topology.send(TopologyEvent::Total { total });
         }
         let infos: Vec<WindowInfo> = lines.iter().filter_map(|l| WindowInfo::parse(l)).collect();
-        for window in control.follow_windows(&infos, true) {
+        let followed = control.follow_windows(&infos, true);
+        for window in followed.told {
             let _ = self.topology.send(TopologyEvent::Window(window));
+        }
+        for info in followed.splits {
+            for line in (TmuxCommand::ListPanes {
+                window: info.window,
+            })
+            .encode()
+            {
+                self.line(line, Pending::Panes(info.clone()));
+            }
+        }
+    }
+
+    /// The panes of a window that holds several: when the pane the view shows
+    /// is one of them, another client split the window, and the view is told
+    /// once and keeps the pane it has. When it is not, that pane was replaced,
+    /// as for a window with one pane.
+    fn panes_listed(&mut self, control: &Control, info: &WindowInfo, lines: &[String]) {
+        let panes: Vec<PaneId> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix('%')?.parse().ok().map(PaneId))
+            .collect();
+        let shown = lock(&control.windows).get(&info.window).copied();
+        match shown {
+            Some(shown) if panes.contains(&shown) => {
+                if lock(&control.split).insert(info.window) {
+                    let _ = self.topology.send(TopologyEvent::WindowSplit {
+                        window: info.window,
+                        panes,
+                        shown,
+                    });
+                }
+            }
+            Some(_) => {
+                let mut replaced = info.clone();
+                replaced.panes = 1;
+                for window in control.follow_windows(&[replaced], false).told {
+                    let _ = self.topology.send(TopologyEvent::Window(window));
+                }
+            }
+            // The window closed meanwhile.
+            None => {}
         }
     }
 

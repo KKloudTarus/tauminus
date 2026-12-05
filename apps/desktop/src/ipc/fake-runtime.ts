@@ -269,6 +269,22 @@ export const fakeRuntimeControls = {
     if (session) session.windows = session.windows.filter((w) => w.index !== window);
   },
   /**
+   * Another tmux client splits a window: it holds a second pane, which is the
+   * active one, and the pane the view shows stays in it. The backend tells the
+   * view once and keeps the pane attached, as the fake does.
+   */
+  splitWindow(control: number, window: number, newPane: number) {
+    const client = controls.get(control);
+    if (!client?.alive) return;
+    const found = host(client.host)
+      .sessions.find((s) => s.id === client.session)
+      ?.windows.find((w) => w.index === window);
+    if (!found) return;
+    const shown = paneOf(found);
+    found.panes = 2;
+    client.topology?.({ kind: "windowSplit", window, panes: [shown, newPane], shown });
+  },
+  /**
    * Another tmux client replaces the pane of a window and keeps the window. The
    * view is told only when `announce` is set, as for a window the backend does
    * not track: otherwise it holds the pane it had.

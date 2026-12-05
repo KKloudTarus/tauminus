@@ -441,3 +441,14 @@ fn a_refusal_names_the_attach_and_the_binding_and_nothing_else_parses() {
         assert_eq!(GuardRefusal::parse(line), None, "{line:?}");
     }
 }
+
+#[test]
+fn the_panes_of_a_window_are_listed_by_id() {
+    assert_eq!(
+        Command::ListPanes {
+            window: WindowId(4)
+        }
+        .encode(),
+        vec!["list-panes -t @4 -F '#{pane_id}'\n".to_owned()]
+    );
+}

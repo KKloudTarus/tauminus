@@ -186,6 +186,13 @@ pub(crate) enum TopologyView {
     Total {
         total: u32,
     },
+    /// Another client split a window: it holds more panes, and `shown` is the
+    /// one the view has, which stays attached.
+    WindowSplit {
+        window: u32,
+        panes: Vec<u32>,
+        shown: u32,
+    },
     /// Detached, the session gone, or the link lost.
     Ended {
         reason: Option<String>,
@@ -206,6 +213,15 @@ impl TopologySink for ChannelTopology {
             TopologyEvent::Closed { window } => TopologyView::Closed { window: window.0 },
             TopologyEvent::Total { total } => TopologyView::Total {
                 total: u32::try_from(total).unwrap_or(u32::MAX),
+            },
+            TopologyEvent::WindowSplit {
+                window,
+                panes,
+                shown,
+            } => TopologyView::WindowSplit {
+                window: window.0,
+                panes: panes.into_iter().map(|p| p.0).collect(),
+                shown: shown.0,
             },
             TopologyEvent::Ended { reason, lost } => TopologyView::Ended { reason, lost },
         };

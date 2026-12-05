@@ -2014,3 +2014,42 @@ describe("the order of selections and answers", () => {
     expect(ran).toBeGreaterThan(10);
   });
 });
+
+const notice = () => document.querySelector("[data-testid=window-split-notice]");
+const fullView = () =>
+  document.querySelector<HTMLButtonElement>("[data-testid=open-full-tmux-view]");
+
+describe("a window another client split", () => {
+  it("keeps its pane attached, tells the person once and offers the full view", async () => {
+    const { app, tabId, bar, control } = await attachedWith(8);
+    const focused = () => app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    await waitFor(() => expect(focused().getStatus().kind).toBe("running"));
+    const before = shows().length;
+    fakeRuntimeControls.splitWindow(control, 0, 77);
+    await waitFor(() => expect(bar()?.split).toBe(0));
+    await waitFor(() => expect(notice()?.textContent).toContain("Window 0 now has several panes"));
+    // The focused terminal is the pane it was: nothing was replaced or shown.
+    expect(shows().slice(before)).toEqual([]);
+    expect(bar()?.active).toBe(0);
+    focused().type("echo still-here\r");
+    await waitFor(() => expect(screen(focused())).toContain("still-here"));
+    // Dismissed, it goes.
+    document.querySelectorAll("button").forEach((b) => {
+      if (b.textContent === "Dismiss") b.click();
+    });
+    await waitFor(() => expect(notice()).toBeNull());
+    void tabId;
+  });
+
+  it("opens tmux's own view through the PTY path from the notice", async () => {
+    const { app, bar, control } = await attachedWith(8);
+    fakeRuntimeControls.splitWindow(control, 0, 77);
+    await waitFor(() => expect(fullView()).not.toBeNull());
+    fullView()!.click();
+    await waitFor(() => expect(fakeRuntimeControls.commands()).toContain(`detach ${control}`));
+    // The session attaches again and tmux draws its own layout in one terminal.
+    await waitFor(() => expect(app.runtimeTabs.focused()).toEqual({ kind: "pty" }), PATIENT);
+    expect(bar()).toBeUndefined();
+    expect(notice()).toBeNull();
+  });
+});

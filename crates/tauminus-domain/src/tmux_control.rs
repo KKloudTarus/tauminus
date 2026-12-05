@@ -449,6 +449,10 @@ pub enum Command {
     ListWindow {
         window: WindowId,
     },
+    /// The id of each pane of `window`, one per line.
+    ListPanes {
+        window: WindowId,
+    },
     /// The pane's screen and up to `history` lines above it, with colours.
     Capture {
         pane: PaneId,
@@ -559,6 +563,9 @@ impl Command {
             Self::ListWindow { window } => vec![format!(
                 "list-windows -f '#{{==:#{{window_id}},{window}}}' -F '#{{window_id}} #{{pane_id}} #{{window_panes}} #{{window_name}}'\n"
             )],
+            Self::ListPanes { window } => {
+                vec![format!("list-panes -t {window} -F '#{{pane_id}}'\n")]
+            }
             // Rows as they are, not joined: the screen is drawn again row
             // by row, and the cursor lands where it was.
             Self::Capture { pane, history } => {

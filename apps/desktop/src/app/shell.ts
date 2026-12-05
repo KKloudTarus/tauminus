@@ -1033,6 +1033,15 @@ export class AppShell {
     done?.catch((error: unknown) => this.hosts.notify(`tmux: ${messageOf(error)}`));
   }
 
+  /** Open full tmux view for the focused control-mode tab: tmux's own client in a PTY. */
+  openFullTmuxView(): void {
+    const tab = this.workspace.activeTab;
+    if (!tab) return;
+    this.runtimeTabs
+      .openFullView(tab.id)
+      .catch((error: unknown) => this.hosts.notify(`tmux: ${messageOf(error)}`));
+  }
+
   /** The focused tab is a detached session: it can attach again. */
   focusedDetached(): boolean {
     const focused = this.workspace.activeTab?.focused;

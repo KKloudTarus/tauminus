@@ -2456,14 +2456,19 @@ export type TargetKind = "folder" | "git" | "s3";
 /**  What changes in a session attached through control mode. */
 export type TopologyView = {
 	kind: "window",
-} & TabWindowView | ({ kind: "renamed"; window: number; name: string }) & { lost?: never; reason?: never; total?: never } | ({ kind: "closed"; window: number }) & { lost?: never; name?: never; reason?: never; total?: never } | 
+} & TabWindowView | ({ kind: "renamed"; window: number; name: string }) & { lost?: never; panes?: never; reason?: never; shown?: never; total?: never } | ({ kind: "closed"; window: number }) & { lost?: never; name?: never; panes?: never; reason?: never; shown?: never; total?: never } | 
 /**
  *  How many windows the session has: more than the bar lists when it is
  *  past 256, the rest found through `runtime_windows`.
  */
-({ kind: "total"; total: number }) & { lost?: never; name?: never; reason?: never; window?: never } | 
+({ kind: "total"; total: number }) & { lost?: never; name?: never; panes?: never; reason?: never; shown?: never; window?: never } | 
+/**
+ *  Another client split a window: it holds more panes, and `shown` is the
+ *  one the view has, which stays attached.
+ */
+({ kind: "windowSplit"; window: number; panes: number[]; shown: number }) & { lost?: never; name?: never; reason?: never; total?: never } | 
 /**  Detached, the session gone, or the link lost. */
-({ kind: "ended"; reason: string | null; lost: boolean }) & { name?: never; total?: never; window?: never };
+({ kind: "ended"; reason: string | null; lost: boolean }) & { name?: never; panes?: never; shown?: never; total?: never; window?: never };
 
 /**  Which protocol an offer came in. */
 export type TransferProtocolView = "zmodem" | 

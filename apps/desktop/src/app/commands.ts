@@ -419,6 +419,14 @@ export function registerCommands(shell: AppShell): void {
     () => (shell.focusedDetached() ? "This tab is detached already" : noRuntime()),
   );
   add(
+    "tmux.fullView",
+    "Open full tmux view, with all the panes of a split window",
+    "Terminal & agents",
+    ["split", "panes"],
+    () => shell.openFullTmuxView(),
+    noControl,
+  );
+  add(
     "tmux.attachAgain",
     "Attach this tmux session again",
     "Terminal & agents",

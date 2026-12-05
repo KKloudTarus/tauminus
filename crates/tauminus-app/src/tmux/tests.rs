@@ -19,6 +19,18 @@ use crate::ports::{
 };
 use crate::{Connections, SessionConfig};
 
+/// The window the host has `pane` in: a split window holds all its panes.
+fn window_of_pane(state: &State, pane: u32) -> String {
+    if let Some((window, _)) = state.split.iter().find(|(_, panes)| panes.contains(&pane)) {
+        return format!("@{window}");
+    }
+    state
+        .windows
+        .iter()
+        .find(|w| w.split(' ').nth(1) == Some(&format!("%{pane}")))
+        .map_or_else(String::new, |w| w.split(' ').next().unwrap().to_owned())
+}
+
 /// Notes a capture or a key as run, with the window the host has its pane in.
 fn note_executed(state: &mut State, command: &str, intended: &str) {
     let kind = if command.starts_with("capture-pane") {
@@ -34,11 +46,7 @@ fn note_executed(state: &mut State, command: &str, intended: &str) {
         .and_then(|r| r.split(' ').next())
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
-    let window = state
-        .windows
-        .iter()
-        .find(|w| w.split(' ').nth(1) == Some(&format!("%{target}")))
-        .map_or_else(String::new, |w| w.split(' ').next().unwrap().to_owned());
+    let window = window_of_pane(state, target);
     state
         .executed
         .push((kind, target, window, intended.to_owned()));
@@ -75,6 +83,8 @@ pub(super) struct State {
     pub(super) release: Arc<Notify>,
     /// Each capture and each key tmux executed: the command, the pane, and the
     /// window the host had the pane in at that moment.
+    /// The panes of a window that holds several, by window number.
+    pub(super) split: HashMap<u32, Vec<u32>>,
     /// The window a guard named, empty for a command that had none.
     pub(super) executed: Vec<(&'static str, u32, String, String)>,
 }
@@ -195,11 +205,7 @@ impl FakeTmux {
             .to_owned();
         let quoted: Vec<&str> = line.split('"').collect();
         let (then, otherwise) = (quoted[1], quoted[3]);
-        let holds = state
-            .windows
-            .iter()
-            .find(|w| w.split(' ').nth(1) == Some(&format!("%{pane}")))
-            .is_some_and(|w| w.starts_with(&format!("@{window} ")));
+        let holds = window_of_pane(&state, pane) == format!("@{window}");
         let mut out = vec![GUARD_HEAD.to_owned()];
         out.extend(
             if holds { then } else { otherwise }
@@ -252,6 +258,22 @@ impl FakeTmux {
                 .filter(|w| only.as_ref().is_none_or(|prefix| w.starts_with(prefix)))
                 .cloned()
                 .collect();
+            return (listed, true, String::new());
+        }
+        if let Some(window) = line
+            .strip_prefix("list-panes -t @")
+            .and_then(|r| r.split(' ').next())
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            let panes = state.split.get(&window).cloned().unwrap_or_else(|| {
+                state
+                    .windows
+                    .iter()
+                    .filter(|w| w.starts_with(&format!("@{window} ")))
+                    .filter_map(|w| w.split(' ').nth(1)?.trim_start_matches('%').parse().ok())
+                    .collect()
+            });
+            let listed: Vec<String> = panes.iter().map(|p| format!("%{p}")).collect();
             return (listed, true, String::new());
         }
         if line.starts_with("capture-pane") {
@@ -4834,4 +4856,110 @@ async fn every_ordering_of_create_swap_close_and_listings_tracks_and_publishes_e
         }
         frontier = next;
     }
+}
+
+/// Another client gives window `window` these panes, `active` the pane the
+/// host lists for it. A single pane is a window that is not split.
+fn set_host_panes(world: &World, window: u32, panes: &[u32], active: u32) {
+    let mut state = world.tmux.state();
+    let at = state
+        .windows
+        .iter()
+        .position(|w| w.starts_with(&format!("@{window} ")))
+        .unwrap();
+    let mut parts: Vec<String> = state.windows[at].split(' ').map(str::to_owned).collect();
+    parts[1] = format!("%{active}");
+    parts[2] = panes.len().to_string();
+    state.windows[at] = parts.join(" ");
+    if panes.len() > 1 {
+        state.split.insert(window, panes.to_vec());
+    } else {
+        state.split.remove(&window);
+    }
+}
+
+fn splits_told(world: &World, window: u32) -> Vec<(Vec<PaneId>, PaneId)> {
+    world
+        .topology
+        .events()
+        .iter()
+        .filter_map(|e| match e {
+            TopologyEvent::WindowSplit {
+                window: w,
+                panes,
+                shown,
+            } if *w == WindowId(window) => Some((panes.clone(), *shown)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_split_window_keeps_its_pane_and_is_told_once_whatever_relists_it() {
+    let world = windows_world(2);
+    let control = world.open().await.unwrap().control;
+    let shown = visible(&world, control, 2).await;
+    // Another client splits window 1: pane 5 is new and active, pane 1 stays.
+    set_host_panes(&world, 1, &[1, 5], 5);
+    world.tmux.emit(b"%window-add @2\n").await;
+    until("the split is told", || !splits_told(&world, 1).is_empty()).await;
+    // A second listing, and a layout notification that still holds pane 1.
+    world.tmux.emit(b"%window-add @2\n").await;
+    world
+        .tmux
+        .emit(b"%layout-change @1 b25f,100x30,0,0{50x30,0,0,1,49x30,51,0,5} b25f,100x30,0,0,1 *\n")
+        .await;
+    let _ = world.tmuxes.resolve_window(control, WindowId(2)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        splits_told(&world, 1),
+        vec![(vec![PaneId(1), PaneId(5)], PaneId(1))]
+    );
+    // The pane the view had stays attached and gets the keys; nothing was
+    // replaced.
+    assert!(lock(&shown[0].1.exits).is_empty());
+    assert_eq!(told_times(&world, 1, 5), 0);
+    world
+        .sessions
+        .write(shown[0].0, "still1".into())
+        .await
+        .unwrap();
+    until("the keys reach pane 1", || {
+        world
+            .tmux
+            .state()
+            .keys
+            .get(&1)
+            .is_some_and(|k| k.ends_with(b"still1"))
+    })
+    .await;
+    assert!(!world.tmux.state().keys.contains_key(&5));
+    // The window holds one pane again, and a later split is told again.
+    set_host_panes(&world, 1, &[1], 1);
+    world.tmux.emit(b"%window-add @2\n").await;
+    let _ = world.tmuxes.resolve_window(control, WindowId(2)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    set_host_panes(&world, 1, &[1, 6], 6);
+    world.tmux.emit(b"%window-add @2\n").await;
+    until("the second split is told", || {
+        splits_told(&world, 1).len() == 2
+    })
+    .await;
+    assert!(lock(&shown[0].1.exits).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_whose_pane_is_gone_from_a_split_is_replaced_as_before() {
+    let world = windows_world(2);
+    let control = world.open().await.unwrap().control;
+    let shown = visible(&world, control, 2).await;
+    // Pane 1 is gone from window 1, which holds panes 6 and 7 now.
+    set_host_panes(&world, 1, &[6, 7], 6);
+    world.tmux.emit(b"%window-add @2\n").await;
+    until("window 1 is told pane 6", || told_times(&world, 1, 6) == 1).await;
+    until("the old session ends", || {
+        !lock(&shown[0].1.exits).is_empty()
+    })
+    .await;
+    assert_eq!(splits_told(&world, 1), vec![]);
 }

@@ -64,6 +64,7 @@ export type Action =
   | "tmux.newWindow"
   | "tmux.detach"
   | "tmux.attachAgain"
+  | "tmux.fullView"
   | "updates.check"
   | "updates.auto";
 
@@ -115,6 +116,7 @@ export const ACTIONS: readonly Action[] = [
   "tmux.newWindow",
   "tmux.detach",
   "tmux.attachAgain",
+  "tmux.fullView",
   "updates.check",
   "updates.auto",
 ];
@@ -173,6 +175,7 @@ const OTHER: Bindings = {
   "tmux.newWindow": [],
   "tmux.detach": [],
   "tmux.attachAgain": [],
+  "tmux.fullView": [],
   "updates.check": [],
   "updates.auto": [],
 };
@@ -227,6 +230,7 @@ const MAC: Bindings = {
   "tmux.newWindow": [],
   "tmux.detach": [],
   "tmux.attachAgain": [],
+  "tmux.fullView": [],
   "updates.check": [],
   "updates.auto": [],
 };
