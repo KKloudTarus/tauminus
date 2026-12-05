@@ -3550,7 +3550,7 @@ mod tests {
         let launch = Launch {
             agent: "fedcba9876543210fedcba9876543210",
             argv: &inside,
-            tmux: &tmux_path(),
+            tmux: "/usr/bin/tmux",
         };
         let args = new_session_args(
             &name,

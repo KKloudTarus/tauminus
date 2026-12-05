@@ -3033,6 +3033,7 @@ async fn a_lost_link_ends_every_pane_as_lost() {
 /// `cargo test -p tauminus-app -- --ignored real_tmux`. The connection runs
 /// the exact command strings the app sends, through `sh -c`, with
 /// `TMUX_TMPDIR` set, so what runs is what a host would run.
+#[cfg(unix)]
 mod real {
     use std::process::Stdio;
 
