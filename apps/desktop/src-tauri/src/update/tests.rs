@@ -64,9 +64,10 @@ mod signed {
     use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
 
     use super::super::{
-        CommandError, ErrorCode, PostponedOutcome, ReadyUpdate, Updates, WATCH,
-        apply_postponed_from_dir, download, install_with_options, postpone_ready, update_check,
-        update_install, update_restart, update_version,
+        CommandError, ErrorCode, PostponedOutcome, ReadyUpdate, StagedManifest, Updates, WATCH,
+        apply_postponed_from_dir, apply_postponed_with_verifier, download, install_with_options,
+        is_newer_version, postpone_ready, retry_recovered_update, update_check, update_install,
+        update_restart, update_version, windows_installer_command,
     };
 
     /// A bundle and its signatures, made with the test key in
@@ -383,24 +384,217 @@ mod signed {
 
         // Session 2: offline relaunch (zero network calls) reverifies and applies the bundle.
         let mut applied_bytes: Option<Vec<u8>> = None;
-        let outcome =
-            apply_postponed_from_dir(&staging_dir, "0.14.0", pubkey.trim(), |manifest, bytes| {
+        let outcome = apply_postponed_from_dir(
+            &staging_dir,
+            "0.14.0",
+            pubkey.trim(),
+            None,
+            |manifest, bytes| {
                 assert_eq!(manifest.version, "99.0.0");
-                assert!(manifest.postponed);
+                assert!(!manifest.postponed);
                 applied_bytes = Some(bytes.to_vec());
                 Ok(())
-            });
+            },
+        );
         assert_eq!(outcome, PostponedOutcome::Applied("99.0.0".to_owned()));
         assert_eq!(applied_bytes.as_deref(), Some(bundle.as_slice()));
         assert!(!staging_dir.join("staged.json").exists());
         assert!(!staging_dir.join("staged.bin").exists());
 
         // Subsequent launch finds nothing left to apply.
-        let again = apply_postponed_from_dir(&staging_dir, "99.0.0", pubkey.trim(), |_, _| {
-            panic!("must not reapply after cleanup")
-        });
+        let again =
+            apply_postponed_from_dir(&staging_dir, "99.0.0", pubkey.trim(), None, |_, _| {
+                panic!("must not reapply after cleanup")
+            });
         assert_eq!(again, PostponedOutcome::None);
         let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
+    #[test]
+    fn semver_precedence_and_numeric_prerelease_offline_relaunch() {
+        assert!(is_newer_version("0.15.0-2", "0.15.0-1"));
+        assert!(is_newer_version("0.15.0-10", "0.15.0-2"));
+        assert!(is_newer_version("0.15.0", "0.15.0-2"));
+        assert!(!is_newer_version("0.15.0-1", "0.15.0-2"));
+        assert!(!is_newer_version("0.15.0-2", "0.15.0-2"));
+
+        // Offline relaunch from 0.15.0-1 to 0.15.0-2 must apply, not discard.
+        let staging_dir = std::env::temp_dir().join(format!(
+            "tauminus-update-pre-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let manifest = StagedManifest {
+            version: "0.15.0-2".to_owned(),
+            current_version: "0.15.0-1".to_owned(),
+            target: "windows-x86_64".to_owned(),
+            signature: "test-sig".to_owned(),
+            download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v0.15.0-2/tauminus_0.15.0-2_x64-setup.exe".to_owned(),
+            postponed: true,
+        };
+        std::fs::write(
+            staging_dir.join("staged.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(staging_dir.join("staged.bin"), b"verified-installer").unwrap();
+
+        let mut applied_version: Option<String> = None;
+        let outcome = apply_postponed_with_verifier(
+            &staging_dir,
+            "0.15.0-1",
+            None,
+            |_, _| Ok(()),
+            |m, bytes| {
+                assert_eq!(bytes, b"verified-installer");
+                applied_version = Some(m.version.clone());
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, PostponedOutcome::Applied("0.15.0-2".to_owned()));
+        assert_eq!(applied_version.as_deref(), Some("0.15.0-2"));
+        assert!(!staging_dir.join("staged.json").exists());
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_postponed_launch_keeps_recoverable_bundle_without_looping_and_allows_offline_retry()
+     {
+        let bundle = fixture("bundle");
+        let pubkey = text("signer.key.pub");
+        let staging_dir = std::env::temp_dir().join(format!(
+            "tauminus-update-recover-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+
+        // Session 1: download, stage, and choose Later.
+        {
+            let mut settings = app_settings();
+            settings["endpoints"] = json!([serve(bundle.clone(), &text("bundle-99.0.0.sig"))]);
+            settings["pubkey"] = json!(pubkey.trim());
+            let mut context = mock_context(noop_assets());
+            context
+                .config_mut()
+                .plugins
+                .0
+                .insert("updater".into(), settings);
+            let app = mock_builder()
+                .plugin(
+                    tauri_plugin_updater::Builder::new()
+                        .target("tauminus-test")
+                        .build(),
+                )
+                .build(context)
+                .unwrap();
+            let updates = Updates::default();
+            updates.set_staging_dir(staging_dir.clone());
+            app.manage(updates);
+
+            let _ = update_check::<MockRuntime>(app.handle().clone(), app.state())
+                .await
+                .unwrap();
+            install_with_options(
+                &app.state::<Updates>(),
+                Channel::new(|_| Ok(())),
+                Duration::from_secs(5),
+                Duration::from_millis(50),
+                true,
+            )
+            .await
+            .unwrap();
+            postpone_ready(&app.state::<Updates>()).unwrap();
+        }
+
+        // Session 2: offline relaunch fails to spawn the installer.
+        let updates = Updates::default();
+        updates.set_staging_dir(staging_dir.clone());
+        let outcome = apply_postponed_from_dir(
+            &staging_dir,
+            "0.14.0",
+            pubkey.trim(),
+            Some(&updates),
+            |_, _| Err("temp dir unavailable".to_owned()),
+        );
+        assert_eq!(
+            outcome,
+            PostponedOutcome::LaunchFailed {
+                version: "99.0.0".to_owned(),
+                error: "temp dir unavailable".to_owned(),
+            }
+        );
+        // Staged files remain on disk, with postponed disarmed so it will not auto-loop.
+        assert!(staging_dir.join("staged.bin").exists());
+        let saved: StagedManifest =
+            serde_json::from_slice(&std::fs::read(staging_dir.join("staged.json")).unwrap())
+                .unwrap();
+        assert!(!saved.postponed);
+
+        // Session 3 (another restart): does NOT auto-launch, but recovers for explicit retry.
+        let updates_next = Updates::default();
+        updates_next.set_staging_dir(staging_dir.clone());
+        let recovered = apply_postponed_from_dir(
+            &staging_dir,
+            "0.14.0",
+            pubkey.trim(),
+            Some(&updates_next),
+            |_, _| panic!("must not auto-launch after a failed launch"),
+        );
+        assert_eq!(recovered, PostponedOutcome::Recovered("99.0.0".to_owned()));
+
+        // Explicit offline Retry succeeds and cleans up the staged files.
+        let mut retried_bytes: Option<Vec<u8>> = None;
+        retry_recovered_update(&updates_next, pubkey.trim(), |manifest, bytes| {
+            assert_eq!(manifest.version, "99.0.0");
+            retried_bytes = Some(bytes.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(retried_bytes.as_deref(), Some(bundle.as_slice()));
+        assert!(!staging_dir.join("staged.json").exists());
+        assert!(!staging_dir.join("staged.bin").exists());
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
+    #[test]
+    fn windows_installer_command_preserves_relaunch_for_nsis_and_msi() {
+        let nsis_manifest = StagedManifest {
+            version: "0.15.0".to_owned(),
+            current_version: "0.14.0".to_owned(),
+            target: "windows-x86_64".to_owned(),
+            signature: String::new(),
+            download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v0.15.0/Tauminus_0.15.0_x64-setup.exe".to_owned(),
+            postponed: true,
+        };
+        let (nsis_prog, nsis_args) = windows_installer_command(
+            &nsis_manifest,
+            std::path::Path::new("C:\\Temp\\tauminus.exe"),
+        );
+        assert_eq!(nsis_prog, "C:\\Temp\\tauminus.exe");
+        assert_eq!(nsis_args, vec!["/P", "/UPDATE", "/R"]);
+
+        let msi_manifest = StagedManifest {
+            download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v0.15.0/Tauminus_0.15.0_x64_en-US.msi".to_owned(),
+            ..nsis_manifest
+        };
+        let (msi_prog, msi_args) = windows_installer_command(
+            &msi_manifest,
+            std::path::Path::new("C:\\Temp\\tauminus.msi"),
+        );
+        assert_eq!(msi_prog, "msiexec.exe");
+        assert_eq!(
+            msi_args,
+            vec![
+                "/i",
+                "C:\\Temp\\tauminus.msi",
+                "/passive",
+                "/promptrestart",
+                "AUTOLAUNCHAPP=True",
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -456,9 +650,10 @@ mod signed {
         tampered[0] ^= 1;
         std::fs::write(staging_dir.join("staged.bin"), &tampered).unwrap();
 
-        let outcome = apply_postponed_from_dir(&staging_dir, "0.14.0", pubkey.trim(), |_, _| {
-            panic!("tampered staged bundle must never run")
-        });
+        let outcome =
+            apply_postponed_from_dir(&staging_dir, "0.14.0", pubkey.trim(), None, |_, _| {
+                panic!("tampered staged bundle must never run")
+            });
         match outcome {
             PostponedOutcome::Rejected(reason) => {
                 assert!(reason.contains("signature verification failed"), "{reason}");
@@ -588,9 +783,9 @@ mod signed {
         let context = mock_context(noop_assets());
         let expected = context.package_info().version.to_string();
         let app = mock_builder().build(context).unwrap();
-        assert_eq!(
-            update_version::<MockRuntime>(app.handle().clone()),
-            expected
-        );
+        app.manage(Updates::default());
+        let status = update_version::<MockRuntime>(app.handle().clone(), app.state());
+        assert_eq!(status.current, expected);
+        assert!(status.ready.is_none());
     }
 }

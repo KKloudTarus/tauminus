@@ -31,7 +31,7 @@ function client(
 ): { updates: UpdatesClient; checks: () => number } {
   let checks = 0;
   const updates: UpdatesClient = {
-    version: async () => current,
+    version: async () => ({ current, ready: null }),
     check: async () => {
       checks += 1;
       if (found instanceof Error) throw found;
@@ -95,6 +95,35 @@ describe("UpdatesStore", () => {
     expect(store.getSnapshot().current).toBe("1.4.2");
   });
 
+  it("surfaces a recovered staged update with error from startup so the user can retry offline", async () => {
+    const events: string[] = [];
+    const store = new UpdatesStore(
+      {
+        version: async () => ({
+          current: "0.14.0",
+          ready: { version: "0.15.0", current: "0.14.0", error: "temp dir unavailable" },
+        }),
+        check: async () => ({ current: "0.14.0", update: null }),
+        install: async () => {},
+        postpone: async () => {
+          events.push("postpone");
+        },
+        restart: async () => {
+          events.push("restart");
+        },
+      },
+      memory(),
+    );
+
+    await store.loadVersion();
+    expect(store.getSnapshot().phase).toBe("ready");
+    expect(store.getSnapshot().update?.version).toBe("0.15.0");
+    expect(store.getSnapshot().error).toBe("temp dir unavailable");
+
+    await store.restart();
+    expect(events).toEqual(["restart"]);
+  });
+
   it("distinguishes Offline from Failed on check", async () => {
     const offline = new UpdatesStore(
       client(new SessionCommandError({ code: "connect_failed", message: "no route" })).updates,
@@ -147,7 +176,7 @@ describe("UpdatesStore", () => {
     let shouldFail = true;
     const store = new UpdatesStore(
       {
-        version: async () => "0.5.0",
+        version: async () => ({ current: "0.5.0", ready: null }),
         check: async () => ({ current: "0.5.0", update: NEW }),
         install: async (progress) => {
           events.push("install");
@@ -188,7 +217,7 @@ describe("UpdatesStore", () => {
     let finish: (() => void) | undefined;
     const store = new UpdatesStore(
       {
-        version: async () => "0.5.0",
+        version: async () => ({ current: "0.5.0", ready: null }),
         check: async () => ({ current: "0.5.0", update: NEW }),
         install: (progress) =>
           new Promise<void>((resolve) => {

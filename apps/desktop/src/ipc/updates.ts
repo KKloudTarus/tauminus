@@ -3,15 +3,21 @@
 
 import { Channel } from "@tauri-apps/api/core";
 
-import { type UpdateCheckView, type UpdateView, commands } from "./bindings.ts";
+import {
+  type ReadyUpdateView,
+  type UpdateCheckView,
+  type UpdateStatusView,
+  type UpdateView,
+  commands,
+} from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 
-export type { UpdateCheckView, UpdateView };
+export type { ReadyUpdateView, UpdateCheckView, UpdateStatusView, UpdateView };
 
 /** New versions from the project's releases, signed with its key (ADR 0033). */
 export interface UpdatesClient {
-  /** The running application's installed version. */
-  version(): Promise<string>;
+  /** The running application's installed version and any recovered staged update. */
+  version(): Promise<UpdateStatusView>;
   /** Always reports the running version, plus a newer release when one exists. */
   check(): Promise<UpdateCheckView>;
   /**

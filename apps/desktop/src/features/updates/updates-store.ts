@@ -79,7 +79,7 @@ export class UpdatesStore {
 
   getSnapshot = (): UpdatesState => this.#state;
 
-  /** Loads the running application's installed version from the backend once. */
+  /** Loads the running application's installed version and any recovered staged update once. */
   async loadVersion(): Promise<void> {
     if (this.#state.current) return;
     if (this.#versionLoading) {
@@ -88,9 +88,25 @@ export class UpdatesStore {
     }
     this.#versionLoading = this.#client
       .version()
-      .then((version) => {
-        if (version && !this.#state.current) {
-          this.#set({ ...this.#state, current: version });
+      .then((status) => {
+        const current = status.current || this.#state.current;
+        if (status.ready && this.#state.phase === "idle") {
+          this.#set({
+            ...this.#state,
+            phase: "ready",
+            current,
+            update: {
+              version: status.ready.version,
+              current: status.ready.current,
+              date: null,
+              notes: "",
+            },
+            progress: 100,
+            postponed: false,
+            error: status.ready.error ?? undefined,
+          });
+        } else if (current && !this.#state.current) {
+          this.#set({ ...this.#state, current });
         }
       })
       .catch(() => {
