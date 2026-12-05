@@ -59,3 +59,1494 @@ fn the_matrix_follows_the_host_family_it_is_asked_for() {
     let family: HostFamilyView = serde_json::from_str("\"windows\"").unwrap();
     assert_eq!(family, HostFamilyView::Windows);
 }
+
+mod sessions {
+    use std::sync::Arc;
+
+    use tauminus_app::agents::{AgentSessions, MAX_ATTACHED, Tracking};
+    use tauminus_app::{SessionConfig, SessionManager};
+    use tauminus_domain::agent_launch::LaunchToken;
+    use tauminus_domain::agent_status::{Evidence, HookReport, HostTime, InputKind, Stamp};
+
+    use super::super::*;
+
+    fn agents() -> AgentSessions {
+        AgentSessions::new(
+            Arc::new(Offline("hosts are not readable".into())),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1_700_000_000_000),
+        )
+    }
+
+    fn key(host: Option<&str>, id: &str) -> AgentKeyView {
+        AgentKeyView {
+            host_id: host.map(str::to_owned),
+            instance: "tmux:4242:1700000000".into(),
+            runtime_id: id.into(),
+        }
+    }
+
+    #[test]
+    fn a_key_goes_over_ipc_and_back_whole_and_a_bad_one_is_refused() {
+        for view in [key(Some("web"), "$1"), key(None, "$2")] {
+            let session = SessionKey::try_from(view.clone()).unwrap();
+            assert_eq!(AgentKeyView::from(&session), view);
+        }
+        for bad in [
+            AgentKeyView {
+                instance: "screen:1".into(),
+                ..key(None, "$1")
+            },
+            key(None, "has space"),
+            key(Some(""), "$1"),
+        ] {
+            assert_eq!(
+                SessionKey::try_from(bad).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_serialises_with_its_status_its_staleness_and_what_is_tracked() {
+        let agents = agents();
+        let session = SessionKey::try_from(key(Some("web"), "$1")).unwrap();
+        let web = session.host.clone();
+        agents.set_tracking(
+            &web,
+            Tracking {
+                hooks: true,
+                screens: false,
+            },
+        );
+        agents
+            .discovered(
+                session.clone(),
+                Some(LaunchToken::from_bytes([1; 16])),
+                Some(AgentCli::ClaudeCode),
+                None,
+            )
+            .unwrap();
+        agents.journal(
+            &web,
+            tauminus_app::ports::JournalItem::Evidence {
+                agent: LaunchToken::from_bytes([1; 16]),
+                evidence: Evidence::Hook(
+                    Stamp {
+                        seq: 1,
+                        at: HostTime(1_700_000_000_500),
+                    },
+                    HookReport::NeedsInput(Some(InputKind::Permission)),
+                ),
+                position: tauminus_domain::agent_journal::Position {
+                    generation: 1,
+                    offset: 1,
+                },
+            },
+        );
+        agents.link_lost(&web);
+
+        let json =
+            serde_json::to_value(AgentListEventView::from(ListEvent::Rows(agents.rows()))).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "rows",
+                "rows": [{
+                    "key": { "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$1" },
+                    "cli": "claude-code",
+                    "projectId": null,
+                    "activity": "needsInput",
+                    "inputKind": "permission",
+                    "result": null,
+                    "source": "hook",
+                    "stale": true,
+                    "changedMs": 1_700_000_000_500.0,
+                    "attached": false,
+                    "unseen": false,
+                    "conversation": null,
+                    "tracked": "Hook events report status; the pane is not attached, so its screen is not read, and process exits are not read",
+                }]
+            })
+        );
+    }
+
+    #[test]
+    fn each_failure_has_its_own_code() {
+        let cases = [
+            (AgentError::Cap, ErrorCode::LimitReached),
+            (AgentError::NotFound, ErrorCode::NotFound),
+            (AgentError::NoConversation, ErrorCode::NotAllowed),
+            (
+                AgentError::Runtime(AgentRuntimeError::Unavailable("no host".into())),
+                ErrorCode::Unsupported,
+            ),
+            (
+                AgentError::Runtime(AgentRuntimeError::MayExist("sent".into())),
+                ErrorCode::Unconfirmed,
+            ),
+            (
+                AgentError::Runtime(AgentRuntimeError::Failed("no tmux".into())),
+                ErrorCode::LaunchFailed,
+            ),
+        ];
+        for (error, code) in cases {
+            assert_eq!(CommandError::from(error).code, code);
+        }
+        assert!(
+            CommandError::from(AgentError::Cap)
+                .message
+                .contains(&MAX_ATTACHED.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_build_without_readable_hosts_starts_nothing_and_says_why() {
+        let error = agents()
+            .start(
+                AgentStartView {
+                    host_id: Some("web".into()),
+                    cli: "codex".into(),
+                    args: vec![],
+                    project_id: None,
+                    folder: None,
+                    executable: None,
+                }
+                .try_into()
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        let error = CommandError::from(error);
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert!(error.message.contains("hosts are not readable"));
+        let unknown = AgentStartView {
+            host_id: None,
+            cli: "aider".into(),
+            args: vec![],
+            project_id: None,
+            folder: None,
+            executable: None,
+        };
+        assert_eq!(
+            StartRequest::try_from(unknown).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
+}
+
+/// A start through the commands, with the real use case and the real
+/// runtime, over a fake of the host's tmux and of its inventory.
+mod runtime {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use serde_json::{Value, json};
+    use tauminus_app::agents::MAX_ATTACHED;
+    use tauminus_app::ports::Reconciled;
+    use tauminus_app::ports::{
+        AgentInventory, AgentTmux, AgentTmuxCreated, AgentTmuxStart, CancelKey, FoundAgent,
+        InventoryError,
+    };
+    use tauminus_app::{SessionConfig, SessionManager};
+    use tauminus_domain::agent_launch::LaunchToken;
+    use tauminus_domain::preflight::{CheckStatus, Discovery, HostInventory, ProbeResult, SignIn};
+    use tauminus_domain::{Host, HostName, Label, PaneId, SessionId, SessionKey, Tag};
+    use tauri::ipc::{CallbackFn, InvokeResponseBody};
+    use tauri::test::mock_builder;
+
+    use super::super::*;
+    use crate::ipc_tests::{app_with_builder, call};
+    /// The pane an agent was launched in, with a pid that follows its id.
+    fn launch_pane(id: u32) -> LaunchPane {
+        LaunchPane {
+            id: PaneId(id),
+            pid: 5000 + id,
+        }
+    }
+
+    /// The agents a host has: Claude Code, Codex and a custom command's
+    /// absent from the check.
+    struct Inventory;
+
+    impl AgentInventory for Inventory {
+        fn find<'a>(
+            &'a self,
+            _host: &'a HostRef,
+            cli: AgentCli,
+        ) -> BoxFuture<'a, Result<Option<FoundAgent>, InventoryError>> {
+            let path = match cli {
+                AgentCli::ClaudeCode => Some("/usr/bin/claude"),
+                AgentCli::Codex => Some("/usr/bin/codex"),
+                _ => None,
+            };
+            Box::pin(async move {
+                Ok(path.map(|path| FoundAgent {
+                    executable: path.into(),
+                    version: None,
+                }))
+            })
+        }
+
+        fn refresh<'a>(
+            &'a self,
+            host: &'a HostRef,
+            cli: AgentCli,
+        ) -> BoxFuture<'a, Result<Option<FoundAgent>, InventoryError>> {
+            self.find(host, cli)
+        }
+    }
+
+    /// The tmux of a host that gives each session the next id.
+    #[derive(Default)]
+    struct Tmux {
+        next: AtomicU8,
+        starts: Mutex<Vec<(HostRef, AgentTmuxStart)>>,
+        keys: Mutex<Vec<(SessionKey, Option<LaunchPane>, CancelKey)>>,
+        /// The session is made and the reply is lost.
+        lose_replies: std::sync::atomic::AtomicBool,
+        /// The reply of a start does not name the pane.
+        no_pane: std::sync::atomic::AtomicBool,
+        /// The pane that carries the launch tag, as the host reads it: `None`
+        /// when the agent's pane ended and only a shell is left.
+        tagged: Mutex<Option<LaunchPane>>,
+        /// The launch keys the host was asked a pane or a key for.
+        asked: Mutex<Vec<LaunchToken>>,
+    }
+
+    impl AgentTmux for Tmux {
+        fn start<'a>(
+            &'a self,
+            host: &'a HostRef,
+            start: &'a AgentTmuxStart,
+        ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>> {
+            self.starts
+                .lock()
+                .unwrap()
+                .push((host.clone(), start.clone()));
+            let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+            let lost = self.lose_replies.load(Ordering::Relaxed);
+            Box::pin(async move {
+                if lost {
+                    return Err(AgentRuntimeError::MayExist("the reply was lost".into()));
+                }
+                Ok(AgentTmuxCreated {
+                    key: SessionKey::new(
+                        host.clone(),
+                        RuntimeInstance::tmux(4242, 1_700_000_000),
+                        RuntimeId::parse(&format!("${id}")).unwrap(),
+                    ),
+                    witness: 1_700_000_100,
+                    // Each session has a pane of its own: `%10`, `%20`, ...
+                    pane: (!self.no_pane.load(Ordering::Relaxed))
+                        .then_some(launch_pane(u32::from(id) * 10)),
+                })
+            })
+        }
+
+        fn send_key<'a>(
+            &'a self,
+            session: &'a SessionKey,
+            pane: Option<LaunchPane>,
+            key: CancelKey,
+            launch: &'a LaunchToken,
+        ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+            // As the host does: no pane, no key.
+            if pane.is_none() {
+                return Box::pin(async {
+                    Err(AgentRuntimeError::Unavailable(
+                        "the pane of this agent is not known, so no key is sent".into(),
+                    ))
+                });
+            }
+            self.asked.lock().unwrap().push(launch.clone());
+            self.keys.lock().unwrap().push((session.clone(), pane, key));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn find<'a>(
+            &'a self,
+            _host: &'a HostRef,
+            _session: &'a LaunchToken,
+            _agent: &'a LaunchToken,
+        ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
+            // The host cannot be asked: what a lost reply leaves in doubt.
+            Box::pin(async { Err(AgentRuntimeError::Unavailable("not connected".into())) })
+        }
+
+        fn pane_of<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+            launch: &'a LaunchToken,
+        ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
+            self.asked.lock().unwrap().push(launch.clone());
+            let tagged = *self.tagged.lock().unwrap();
+            Box::pin(async move { Ok(tagged) })
+        }
+    }
+
+    /// The saved hosts of the tests: `web` is open, `prod` carries the prod
+    /// tag and so is guarded.
+    fn seed_hosts(config: &std::path::Path) {
+        use tauminus_app::ports::HostStore;
+        let mut hosts = tauminus_domain::Inventory::default();
+        for (id, prod) in [("web", false), ("prod", true)] {
+            let mut host = Host::new(
+                HostId::parse(id).unwrap(),
+                Label::parse(id).unwrap(),
+                HostName::parse("test.invalid").unwrap(),
+            );
+            if prod {
+                host.set_tags(vec![Tag::parse("prod").unwrap()]).unwrap();
+            }
+            hosts.put_host(host).unwrap();
+        }
+        std::fs::create_dir_all(config).unwrap();
+        let store = tauminus_store::JsonHostStore::new(config.join("hosts.json"));
+        tauri::async_runtime::block_on(async {
+            let (_, version) = store.load().await.unwrap();
+            store.save(&hosts, version).await.unwrap();
+        });
+    }
+
+    type Events = Arc<Mutex<Vec<Value>>>;
+
+    fn app(
+        name: &str,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        crate::ipc_tests::Scratch,
+        Arc<Tmux>,
+        Events,
+    ) {
+        let tmux = Arc::new(Tmux::default());
+        let events: Events = Arc::default();
+        let seen = Arc::clone(&events);
+        let builder = mock_builder()
+            .manage(Arc::clone(&tmux) as Arc<dyn AgentTmux>)
+            .manage(Arc::new(Inventory) as Arc<dyn AgentInventory>)
+            .channel_interceptor(move |_, CallbackFn(_), _, body| {
+                let InvokeResponseBody::Json(text) = body else {
+                    panic!("the list sends JSON");
+                };
+                seen.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(text).unwrap());
+                true
+            });
+        let (app, scratch) = app_with_builder(name, seed_hosts, builder);
+        (app, scratch, tmux, events)
+    }
+
+    fn start_request(cli: &str, project: &str) -> Value {
+        json!({ "request": {
+            "hostId": "web",
+            "cli": cli,
+            "args": [],
+            "projectId": project,
+            "folder": "/srv/web",
+            "executable": null,
+        } })
+    }
+
+    /// Waits for the list stream to have sent what `done` wants.
+    fn wait_for(events: &Events, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        for _ in 0..200 {
+            let seen = events.lock().unwrap().clone();
+            if done(&seen) {
+                return seen;
+            }
+            // `sleep` is not allowed here; a park with a timeout waits the same.
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        panic!("the list did not send it: {:?}", events.lock().unwrap());
+    }
+
+    #[test]
+    fn a_valid_start_succeeds_and_the_session_appears_in_the_list_with_its_key() {
+        let (app, _scratch, tmux, events) = app("agent-start-list");
+
+        let first = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        // A second start of the same agent in the same project is another
+        // session with its own key, and nothing merges them.
+        let second = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first["hostId"], "web");
+        assert_eq!(first["instance"], "tmux:4242:1700000000");
+        assert_eq!(first["runtimeId"], "$1");
+        assert_eq!(second["runtimeId"], "$2");
+
+        // The host's records follow its link from the first start on.
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        assert!(
+            state
+                .watching
+                .lock()
+                .unwrap()
+                .contains_key(&HostId::parse("web").unwrap())
+        );
+
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        assert_eq!(seen[0]["kind"], "rows");
+        let rows = seen[0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for key in [&first, &second] {
+            let listed = rows.iter().find(|row| &row["key"] == key).unwrap();
+            assert_eq!(listed["cli"], "claude-code");
+            assert_eq!(listed["projectId"], "web-app");
+            assert_eq!(listed["attached"], false);
+        }
+
+        // A start after the subscription arrives as one change.
+        let third = call(&app, "agent_start", start_request("codex", "web-app")).unwrap();
+        // (The host cannot be reached here, so its link reports loss and rows
+        // of the host also change to stale; the new one is among the changes.)
+        let seen = wait_for(&events, |seen| {
+            seen.iter()
+                .any(|event| event["kind"] == "row" && event["row"]["key"] == third)
+        });
+        let changed = seen
+            .iter()
+            .find(|event| event["kind"] == "row" && event["row"]["key"] == third)
+            .unwrap();
+        assert_eq!(changed["row"]["cli"], "codex");
+
+        // The host saw the plan as words, with the two launch tokens, and
+        // each session its own.
+        let starts = tmux.starts.lock().unwrap();
+        assert_eq!(starts.len(), 3);
+        // The real UUID the launch chose is the row's conversation.
+        assert_eq!(
+            starts[0].1.argv[..4],
+            [
+                "/usr/bin/claude",
+                "--permission-mode",
+                "default",
+                "--session-id"
+            ]
+        );
+        assert_eq!(starts[0].1.argv.len(), 5);
+        assert_ne!(starts[0].1.argv[4], starts[1].1.argv[4]);
+        assert_ne!(starts[0].1.session, starts[1].1.session);
+        assert_ne!(starts[0].1.agent, starts[1].1.agent);
+        assert_eq!(starts[0].1.folder.as_deref(), Some("/srv/web"));
+    }
+
+    #[test]
+    fn a_start_the_runtime_cannot_make_has_a_code_and_leaves_no_record() {
+        let (app, _scratch, tmux, events) = app("agent-start-refused");
+        // An agent the host check did not find.
+        let absent = call(&app, "agent_start", start_request("gemini-cli", "web-app")).unwrap_err();
+        assert_eq!(absent["code"], "unsupported");
+        // An argument that turns approvals off.
+        let mut flag = start_request("claude-code", "web-app");
+        flag["request"]["args"] = json!(["--dangerously-skip-permissions"]);
+        let refused = call(&app, "agent_start", flag).unwrap_err();
+        assert_eq!(refused["code"], "launch_failed");
+        assert!(tmux.starts.lock().unwrap().is_empty());
+
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        assert_eq!(seen[0]["rows"], json!([]));
+    }
+
+    #[test]
+    fn the_app_plans_from_the_host_check_so_an_unchecked_host_starts_nothing() {
+        // The app as it installs itself, with no fake: the runtime reads the
+        // host check's inventory, which this host has none of.
+        let (app, _scratch) = app_with_builder("agent-unchecked-host", seed_hosts, mock_builder());
+        let error = call(&app, "agent_start", start_request("codex", "web-app")).unwrap_err();
+        assert_eq!(error["code"], "unsupported");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("not been checked"), "{message}");
+        let list = tauri::Manager::state::<AgentsState>(&app);
+        assert_eq!(list.sessions.rows(), []);
+    }
+
+    /// The saved hosts' own decision, as the start uses it: the guard is read
+    /// for each start, and an edit of the hosts after it, a guard turned on
+    /// among them, makes that decision stale before the start is sent.
+    #[test]
+    fn the_saved_hosts_decide_at_each_start_and_a_guard_edit_makes_a_decision_stale() {
+        use tauminus_app::ports::AgentAdmission as _;
+        let (app, _scratch, _tmux, _events) = app("agent-admission");
+        let hosts = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+        let book = hosts.book().unwrap();
+        let web = HostId::parse("web").unwrap();
+        tauri::async_runtime::block_on(async {
+            let fence = book
+                .admit(&web)
+                .await
+                .expect("an unguarded host takes agents");
+            // Nothing changed: the decision holds.
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), fence.stale())
+                    .await
+                    .is_err()
+            );
+
+            // The user turns the guard on while a start is under way.
+            let fence = book.admit(&web).await.unwrap();
+            book.edit(|inventory| {
+                let mut host = inventory.host(&web).unwrap().clone();
+                host.set_tags(vec![Tag::parse("prod").unwrap()]).unwrap();
+                inventory.put_host(host)
+            })
+            .await
+            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), fence.stale())
+                .await
+                .expect("the guard edit makes the decision stale");
+            // The next decision refuses, with the reason.
+            let refused = book.admit(&web).await.unwrap_err();
+            assert_eq!(
+                refused,
+                AgentRuntimeError::Unavailable("agents wait for the guard on guarded hosts".into())
+            );
+            // A host the list does not hold is refused too.
+            assert!(
+                book.admit(&HostId::parse("nowhere").unwrap())
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn a_guarded_host_or_one_that_cannot_be_read_starts_nothing_and_sends_nothing() {
+        let (app, _scratch, tmux, events) = app("agent-guarded-host");
+        let on = |host: &str, cli: &str| {
+            let mut request = start_request(cli, "web-app");
+            request["request"]["hostId"] = json!(host);
+            if cli == "custom" {
+                request["request"]["executable"] = json!("/opt/agent/run");
+            }
+            call(&app, "agent_start", request)
+        };
+        // The guarded host, every agent, the custom command included, and a
+        // host the book does not hold: refused with a reason and a code.
+        for (host, cli) in [
+            ("prod", "claude-code"),
+            ("prod", "codex"),
+            ("prod", "custom"),
+            ("nowhere", "claude-code"),
+        ] {
+            let error = on(host, cli).unwrap_err();
+            assert_eq!(error["code"], "unsupported", "{host} {cli}");
+            assert_eq!(
+                error["message"],
+                "agent sessions cannot be started here: agents wait for the guard on guarded hosts"
+            );
+        }
+        assert!(tmux.starts.lock().unwrap().is_empty());
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        assert_eq!(seen[0]["rows"], json!([]));
+
+        // The unguarded host still starts.
+        let key = on("web", "claude-code").unwrap();
+        assert_eq!(key["hostId"], "web");
+        assert_eq!(tmux.starts.lock().unwrap().len(), 1);
+        // A refused start put no host on watch: only the one that started.
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let watching = state.watching.lock().unwrap();
+        assert!(watching.contains_key(&HostId::parse("web").unwrap()));
+        assert!(!watching.contains_key(&HostId::parse("prod").unwrap()));
+    }
+
+    /// Through the production wrapper: 16 unconfirmed starts on a host fill
+    /// that host's own share and no other's, and when the host is removed
+    /// (the link watcher tells the use case, which tells the wrapper, which
+    /// tells the runtime) its share is free again.
+    #[tokio::test]
+    async fn the_unconfirmed_starts_of_a_removed_host_are_forgotten_through_the_wrapper() {
+        struct Open;
+        impl HostGuards for Open {
+            fn guarded<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<bool, String>> {
+                Box::pin(async { Ok(false) })
+            }
+        }
+        let tmux = Arc::new(Tmux::default());
+        let runtime: Arc<dyn AgentRuntime> = Arc::new(tauminus_agents::TmuxAgentRuntime::new(
+            Arc::new(Inventory),
+            Arc::clone(&tmux) as Arc<dyn AgentTmux>,
+        ));
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(GuardedHostGate::new(runtime, Arc::new(Open))),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1_700_000_000_000),
+        ));
+        let request = |host: &str, n: usize| StartRequest {
+            host: HostRef::Saved(HostId::parse(host).unwrap()),
+            cli: AgentCli::Codex,
+            args: vec![format!("--n{n}")],
+            project: None,
+            folder: None,
+            executable: None,
+        };
+        tmux.lose_replies.store(true, Ordering::Relaxed);
+        for n in 0..16 {
+            let lost = sessions.start(request("web", n)).await;
+            assert!(matches!(
+                lost,
+                Err(AgentError::Runtime(AgentRuntimeError::MayExist(_)))
+            ));
+        }
+        // The host's share is full, another host's is not.
+        tmux.lose_replies.store(false, Ordering::Relaxed);
+        assert!(sessions.start(request("web", 99)).await.is_err());
+        sessions.start(request("db", 0)).await.unwrap();
+
+        // The host is removed: its link's status channel closes.
+        let (gone, status) =
+            tokio::sync::watch::channel(tauminus_app::host_links::LinkStatus::Idle);
+        let watch = sessions.watch_link(HostId::parse("web").unwrap(), status);
+        drop(gone);
+        tokio::time::timeout(std::time::Duration::from_secs(1), watch)
+            .await
+            .unwrap()
+            .unwrap();
+        sessions.start(request("web", 100)).await.unwrap();
+    }
+
+    /// Every method of the runtime reaches the runtime behind the wrapper the
+    /// app installs: the guard decides a start and nothing else, so a cancel,
+    /// a pane lookup, a reconcile and a host's removal all pass,
+    /// guarded host or not. The trait has no default bodies, so a method added
+    /// to it does not compile until the wrapper forwards it, and this test is
+    /// where it is shown to.
+    #[tokio::test]
+    async fn the_wrapper_forwards_every_method_of_the_runtime() {
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<&'static str>>);
+        impl AgentRuntime for Recorder {
+            fn start<'a>(
+                &'a self,
+                _: &'a AgentStart,
+            ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>> {
+                self.0.lock().unwrap().push("start");
+                Box::pin(async { Err(AgentRuntimeError::Failed("recorded".into())) })
+            }
+            fn cancel<'a>(
+                &'a self,
+                _: &'a SessionKey,
+                _: Option<AgentCli>,
+                _: Option<LaunchPane>,
+                launch: Option<&'a LaunchToken>,
+            ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+                self.0.lock().unwrap().push(if launch.is_some() {
+                    "cancel+launch"
+                } else {
+                    "cancel"
+                });
+                Box::pin(async { Ok(()) })
+            }
+            fn reconcile_one<'a>(
+                &'a self,
+                _: &'a HostRef,
+            ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>> {
+                self.0.lock().unwrap().push("reconcile_one");
+                Box::pin(async { Ok(None) })
+            }
+            fn host_removed(&self, _: &HostRef) {
+                self.0.lock().unwrap().push("host_removed");
+            }
+            fn locate_pane<'a>(
+                &'a self,
+                _: &'a SessionKey,
+                launch: Option<&'a LaunchToken>,
+            ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
+                self.0.lock().unwrap().push(if launch.is_some() {
+                    "locate_pane+launch"
+                } else {
+                    "locate_pane"
+                });
+                Box::pin(async { Ok(Some(launch_pane(5))) })
+            }
+        }
+        struct Gate(bool);
+        impl HostGuards for Gate {
+            fn guarded<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<bool, String>> {
+                let guarded = self.0;
+                Box::pin(async move { Ok(guarded) })
+            }
+        }
+        for guarded in [false, true] {
+            let inner = Arc::new(Recorder::default());
+            let wrapper = GuardedHostGate::new(
+                Arc::clone(&inner) as Arc<dyn AgentRuntime>,
+                Arc::new(Gate(guarded)),
+            );
+            let host = HostRef::Saved(HostId::parse("web").unwrap());
+            let key = SessionKey::new(
+                host.clone(),
+                RuntimeInstance::tmux(1, 1_700_000_000),
+                RuntimeId::parse("$1").unwrap(),
+            );
+            let launch = LaunchToken::from_bytes([3; 16]);
+            let start = AgentStart {
+                host: host.clone(),
+                cli: AgentCli::Codex,
+                args: Vec::new(),
+                folder: None,
+                executable: None,
+                resume: None,
+                project: None,
+            };
+            let _ = wrapper.start(&start).await;
+            wrapper
+                .cancel(&key, None, None, Some(&launch))
+                .await
+                .unwrap();
+            assert_eq!(wrapper.reconcile_one(&host).await, Ok(None));
+            assert_eq!(
+                wrapper.locate_pane(&key, Some(&launch)).await,
+                Ok(Some(launch_pane(5)))
+            );
+            wrapper.host_removed(&host);
+            let seen = inner.0.lock().unwrap().clone();
+            // A guarded host's start stops at the wrapper, and nothing else does.
+            let mut expected = vec![
+                "cancel+launch",
+                "reconcile_one",
+                "locate_pane+launch",
+                "host_removed",
+            ];
+            if !guarded {
+                expected.insert(0, "start");
+            }
+            assert_eq!(seen, expected, "guarded: {guarded}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_on_a_guarded_host_is_refused_like_a_start() {
+        struct Guarded;
+        impl HostGuards for Guarded {
+            fn guarded<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<bool, String>> {
+                Box::pin(async { Ok(true) })
+            }
+        }
+        let tmux = Arc::new(Tmux::default());
+        let inner: Arc<dyn AgentRuntime> = Arc::new(tauminus_agents::TmuxAgentRuntime::new(
+            Arc::new(Inventory),
+            Arc::clone(&tmux) as Arc<dyn AgentTmux>,
+        ));
+        let sessions = AgentSessions::new(
+            Arc::new(GuardedHostGate::new(Arc::clone(&inner), Arc::new(Guarded))),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1_700_000_000_000),
+        );
+        // A record found on the host with a conversation to resume.
+        let host = HostRef::Saved(HostId::parse("prod").unwrap());
+        let key = SessionKey::new(
+            host,
+            RuntimeInstance::tmux(1, 1_700_000_000),
+            RuntimeId::parse("$9").unwrap(),
+        );
+        sessions
+            .discovered(key.clone(), None, Some(AgentCli::ClaudeCode), None)
+            .unwrap();
+        sessions
+            .set_conversation(&key, tauminus_domain::AgentRef::parse("abc").unwrap())
+            .unwrap();
+        let error = sessions.resume(&key).await.unwrap_err();
+        assert!(matches!(
+            error,
+            AgentError::Runtime(AgentRuntimeError::Unavailable(_))
+        ));
+        assert!(tmux.starts.lock().unwrap().is_empty());
+        assert_eq!(sessions.rows().len(), 1);
+    }
+
+    /// The request `runtime_attach` makes for a key a start gave: flagged as
+    /// an agent's, by the backend's records and not by anything the view sent.
+    #[test]
+    fn the_attach_of_a_started_session_is_flagged_as_an_agent_s() {
+        let (app, _scratch, _tmux, _events) = app("agent-attach-flag");
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        let size = TerminalSize::new(80, 24).unwrap();
+
+        let request =
+            crate::runtime_sessions::attach_request(&state.sessions, key.clone(), None, size);
+        assert!(request.agent);
+        assert_eq!(request.key, key);
+        // A key the backend holds no record of is a plain session's here:
+        // after a restart the marker the session carries decides on the host.
+        let other = SessionKey::new(
+            key.host.clone(),
+            key.instance.clone(),
+            RuntimeId::parse("$77").unwrap(),
+        );
+        let request = crate::runtime_sessions::attach_request(&state.sessions, other, None, size);
+        assert!(!request.agent);
+    }
+
+    /// A resume through the commands: the Claude Code record has its
+    /// conversation from the start, the resume launches the CLI's resume
+    /// words with that exact id, and the first row stays as it was.
+    #[test]
+    fn a_started_claude_code_agent_can_be_resumed_and_its_record_is_retained() {
+        let (app, _scratch, tmux, events) = app("agent-resume");
+        let first = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let conversation = {
+            let starts = tmux.starts.lock().unwrap();
+            let argv = &starts[0].1.argv;
+            let at = argv.iter().position(|w| w == "--session-id").unwrap();
+            argv[at + 1].clone()
+        };
+        assert!(tauminus_agents::is_conversation_uuid(&conversation));
+
+        let second = call(&app, "agent_resume", json!({ "key": first })).unwrap();
+        assert_ne!(second, first);
+        {
+            let starts = tmux.starts.lock().unwrap();
+            let argv = &starts[1].1.argv;
+            assert_eq!(argv[argv.len() - 2..], ["--resume", conversation.as_str()]);
+            assert!(!argv.iter().any(|w| w == "--session-id"));
+        }
+
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        let rows = seen[0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "the first row is retained, not replaced");
+        for key in [&first, &second] {
+            let row = rows.iter().find(|row| &row["key"] == key).unwrap();
+            assert_eq!(row["conversation"], conversation);
+            assert_eq!(row["cli"], "claude-code");
+        }
+    }
+
+    /// Codex gives no reference at launch, and nothing verified captures one,
+    /// so its resume is refused with a reason and starts nothing.
+    #[test]
+    fn a_codex_agent_has_no_reference_to_resume_and_says_so() {
+        let (app, _scratch, tmux, _events) = app("agent-resume-codex");
+        let codex = call(&app, "agent_start", start_request("codex", "web-app")).unwrap();
+        let error = call(&app, "agent_resume", json!({ "key": codex })).unwrap_err();
+        assert_eq!(error["code"], "not_allowed");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("no conversation"),
+            "{error}"
+        );
+        assert_eq!(tmux.starts.lock().unwrap().len(), 1);
+    }
+
+    struct Quiet;
+
+    impl tauminus_app::ports::OutputSink for Quiet {
+        fn send_output(&self, _batch: Vec<u8>) -> Result<(), tauminus_app::ports::SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _code: Option<u32>) {}
+    }
+
+    struct Nothing;
+
+    impl tauminus_app::ports::Terminator for Nothing {
+        fn terminate(&self) {}
+    }
+
+    /// The test host has no real link, so the host monitor reports it
+    /// unreachable a moment after a start and stales its rows, and a report
+    /// from a stream is dropped while the link is down. These tests are about
+    /// what a stream's reports do with the link up: wait for that one loss to
+    /// be processed, then say the link is back.
+    fn link_is_up(app: &tauri::App<tauri::test::MockRuntime>) {
+        let state = tauri::Manager::state::<AgentsState>(app);
+        for _ in 0..200 {
+            if state.sessions.rows().iter().any(|row| row.state.is_stale()) {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        state
+            .sessions
+            .link_regained(&HostRef::Saved(HostId::parse("web").unwrap()));
+    }
+
+    /// The first half of the attach of an agent session, as the attach
+    /// command wires it: a stream of the session manager flagged as an agent's
+    /// with the sink the command gives it, running, not yet enrolled. Returns
+    /// what feeds the host side, the session id and the sink's handle.
+    fn begin_agent_stream<S: tauminus_app::ports::OutputSink>(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        inner: S,
+    ) -> (
+        tokio::sync::mpsc::Sender<tauminus_app::ports::TerminalEvent>,
+        tauminus_domain::SessionId,
+        Arc<tauminus_app::agents::StreamHandle>,
+    ) {
+        use tauminus_app::ports::TerminalStream;
+        let state = tauri::Manager::state::<AgentsState>(app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(app);
+        let (to_app, from_host) = tokio::sync::mpsc::channel(64);
+        let (input, _input) = tokio::sync::mpsc::channel(8);
+        let (sink, stream_id) = state.sessions.sink(inner);
+        let session = manager.attach(
+            manager.reserve().unwrap(),
+            TerminalStream {
+                input,
+                events: from_host,
+                terminator: Box::new(Nothing),
+            },
+            sink,
+            tauminus_domain::SessionMeta {
+                agent: true,
+                ..tauminus_domain::SessionMeta::local()
+            },
+        );
+        stream_id.set(session).unwrap();
+        (to_app, session, stream_id)
+    }
+
+    /// The second half: reserves the stream of `key` and enrolls it.
+    fn enroll_agent_stream(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        key: &SessionKey,
+        session: tauminus_domain::SessionId,
+        stream_id: &tauminus_app::agents::StreamHandle,
+    ) {
+        let state = tauri::Manager::state::<AgentsState>(app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(app);
+        let slot = state.sessions.reserve(key).unwrap();
+        state
+            .enroll_stream(
+                &manager,
+                key,
+                Some(slot),
+                session,
+                stream_id,
+                TerminalSize::new(100, 30).unwrap(),
+            )
+            .unwrap();
+    }
+
+    /// The attach of an agent session, both halves.
+    fn attach_agent_stream(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        key: &SessionKey,
+    ) -> (
+        tokio::sync::mpsc::Sender<tauminus_app::ports::TerminalEvent>,
+        tauminus_domain::SessionId,
+    ) {
+        let (to_app, session, stream_id) = begin_agent_stream(app, Quiet);
+        enroll_agent_stream(app, key, session, &stream_id);
+        (to_app, session)
+    }
+
+    /// The lifecycle an attach of an agent session gives its record, as the
+    /// attach command wires it: the row shows the stream attached, what the
+    /// pane shows (a supported screen rule) becomes its status, and when the
+    /// stream ends the row stays, detached and stale. The agent's output goes
+    /// through the real session pump and the real screen model.
+    #[test]
+    fn an_attached_agent_stream_sets_status_from_its_screen_and_keeps_the_row_when_it_ends() {
+        use tauminus_app::ports::TerminalEvent;
+        let (app, _scratch, _tmux, events) = app("agent-stream");
+        // The session pump runs on the app's own runtime.
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        let row = |event: &Value| event["kind"] == "row" && event["row"]["key"] == started;
+        assert_eq!(seen[0]["rows"][0]["activity"], "unknown");
+        assert_eq!(seen[0]["rows"][0]["attached"], false);
+
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let (to_app, session) = attach_agent_stream(&app, &key);
+        let seen = wait_for(&events, |seen| {
+            seen.iter().any(|e| row(e) && e["row"]["attached"] == true)
+        });
+        assert!(seen.iter().any(|e| row(e) && e["row"]["attached"] == true));
+
+        // The pane shows what a screen rule of the agent matches: working.
+        to_app
+            .try_send(TerminalEvent::Output(
+                "\u{2733} Thinking\u{2026} (esc to interrupt)\r\n"
+                    .as_bytes()
+                    .to_vec(),
+            ))
+            .unwrap();
+        let seen = wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["activity"] == "working")
+        });
+        let working = seen
+            .iter()
+            .rfind(|e| row(e) && e["row"]["activity"] == "working")
+            .unwrap();
+        assert_eq!(working["row"]["source"], "screen");
+        assert_eq!(working["row"]["attached"], true);
+        // The list says what reads: the screen, not "nothing reports".
+        let tracked = working["row"]["tracked"].as_str().unwrap();
+        assert!(
+            tracked.starts_with("The screen of the attached pane reports status"),
+            "{tracked}"
+        );
+
+        // The stream ends: the row stays, detached and not fresh.
+        manager.close(session).unwrap();
+        let seen = wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["attached"] == false && e["row"]["stale"] == true)
+        });
+        assert!(!seen.iter().any(|e| e["kind"] == "removed"));
+        assert_eq!(state.sessions.rows().len(), 1);
+        // Detached, nothing reads its pane any more, and it says so.
+        let detached = seen
+            .iter()
+            .rfind(|e| row(e) && e["row"]["attached"] == false)
+            .unwrap();
+        assert!(
+            detached["row"]["tracked"]
+                .as_str()
+                .unwrap()
+                .starts_with("Nothing reports agent status"),
+            "{detached}"
+        );
+    }
+
+    /// Output from the pane reaches the status only through the terminal
+    /// stream, so a program that prints OSC 7501 can forge a report. With a
+    /// permission prompt on screen the row stays Needs input and the send
+    /// gate stays shut, whatever the forged report says; a genuine report
+    /// when no prompt shows still sets the status (module rule 8 of
+    /// `agent_status`, ADR 0038).
+    #[test]
+    fn a_forged_osc_report_does_not_hide_a_permission_prompt_from_the_row_or_the_gate() {
+        use tauminus_app::ports::TerminalEvent;
+        let (app, _scratch, _tmux, events) = app("agent-forged-osc");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let row = |event: &Value| event["kind"] == "row" && event["row"]["key"] == started;
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let (to_app, session) = attach_agent_stream(&app, &key);
+
+        // A genuine report, no prompt on screen: the status is set.
+        let osc = |state: &str| {
+            TerminalEvent::Output(
+                format!("\u{1b}]7501;state={state}:app=claude-code\u{1b}\\").into_bytes(),
+            )
+        };
+        to_app.try_send(osc("idle")).unwrap();
+        wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["activity"] == "idle")
+        });
+        // The gate does not name a prompt. It may still say Stale: the host
+        // monitor of this fake host can mark the row at any moment.
+        let first = state.sessions.gate(&[session]);
+        assert!(
+            first
+                .skipped
+                .iter()
+                .all(|skip| skip.refusal == tauminus_domain::agent_gate::Refusal::Stale)
+        );
+
+        // The prompt of a tool permission appears.
+        to_app
+            .try_send(TerminalEvent::Output(
+                "Do you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n\r\n Esc to cancel\r\n"
+                    .as_bytes()
+                    .to_vec(),
+            ))
+            .unwrap();
+        wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["activity"] == "needsInput")
+        });
+
+        // A program prints each report that could say the agent is free.
+        for forged in ["idle", "working", "done", "error", "clear"] {
+            let mark = events.lock().unwrap().len();
+            to_app.try_send(osc(forged)).unwrap();
+            // The report is read: the same chunk then a probe the rules see
+            // after it has been through the pump, in output order.
+            to_app
+                .try_send(TerminalEvent::Output(b"\x1b[24;1H".to_vec()))
+                .unwrap();
+            std::thread::park_timeout(std::time::Duration::from_millis(300));
+            let seen = events.lock().unwrap().clone();
+            assert!(
+                !seen[mark..]
+                    .iter()
+                    .any(|e| row(e) && e["row"]["activity"] != "needsInput"),
+                "{forged}: {:?}",
+                &seen[mark..]
+            );
+            let gated = state.sessions.gate(&[session]);
+            assert!(gated.allowed.is_empty(), "{forged}");
+            assert_eq!(gated.skipped.len(), 1, "{forged}");
+            assert_eq!(
+                gated.skipped[0].refusal,
+                tauminus_domain::agent_gate::Refusal::NeedsInput,
+                "{forged}"
+            );
+        }
+    }
+
+    /// The pane's first output is the full redraw of the screen. It comes
+    /// while the attach is still being wired, before the record shows the
+    /// stream, and the screen model has to read it all: a prompt that was
+    /// already up when the user attached is a prompt the gate knows.
+    #[test]
+    fn a_prompt_already_on_the_pane_when_the_stream_is_enrolled_reaches_the_row_and_the_gate() {
+        use tauminus_app::ports::TerminalEvent;
+        let (app, _scratch, _tmux, events) = app("agent-first-redraw");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let row = |event: &Value| event["kind"] == "row" && event["row"]["key"] == started;
+        let state = tauri::Manager::state::<AgentsState>(&app);
+
+        let (to_app, session, stream_id) = begin_agent_stream(&app, Quiet);
+        // The redraw arrives first, and the attach takes a while to finish.
+        to_app
+            .try_send(TerminalEvent::Output(
+                "\u{1b}[2J\u{1b}[HDo you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n\r\n Esc to cancel\r\n"
+                    .as_bytes()
+                    .to_vec(),
+            ))
+            .unwrap();
+        std::thread::park_timeout(std::time::Duration::from_millis(200));
+        enroll_agent_stream(&app, &key, session, &stream_id);
+        wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["activity"] == "needsInput")
+        });
+        let gated = state.sessions.gate(&[session]);
+        assert_eq!(gated.skipped.len(), 1);
+        assert_eq!(
+            gated.skipped[0].refusal,
+            tauminus_domain::agent_gate::Refusal::NeedsInput
+        );
+    }
+
+    /// A view that closed ends the session without a word to the sink: the
+    /// row detaches through the refused output, with the real pump.
+    #[test]
+    fn a_view_that_refuses_output_detaches_the_row_through_the_real_pump() {
+        use tauminus_app::ports::TerminalEvent;
+        struct Refuses;
+        impl tauminus_app::ports::OutputSink for Refuses {
+            fn send_output(&self, _batch: Vec<u8>) -> Result<(), tauminus_app::ports::SinkClosed> {
+                Err(tauminus_app::ports::SinkClosed)
+            }
+            fn send_exit(&self, _code: Option<u32>) {}
+        }
+        let (app, _scratch, _tmux, events) = app("agent-refused-output");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let row = |event: &Value| event["kind"] == "row" && event["row"]["key"] == started;
+        let (to_app, session, stream_id) = begin_agent_stream(&app, Refuses);
+        enroll_agent_stream(&app, &key, session, &stream_id);
+        wait_for(&events, |seen| {
+            seen.iter().any(|e| row(e) && e["row"]["attached"] == true)
+        });
+        to_app
+            .try_send(TerminalEvent::Output(b"hello\r\n".to_vec()))
+            .unwrap();
+        wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["attached"] == false && e["row"]["stale"] == true)
+        });
+    }
+
+    /// A session that is not an agent's is no business of the records, and an
+    /// agent session found by its marker without a record gets one.
+    #[test]
+    fn a_plain_stream_joins_nothing_and_a_marked_one_without_a_record_gets_a_row() {
+        use tauminus_app::ports::TerminalStream;
+        let (app, _scratch, _tmux, _events) = app("agent-stream-marked");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let size = TerminalSize::new(100, 30).unwrap();
+        let open = |agent: bool| {
+            let (to_app, from_host) = tokio::sync::mpsc::channel(8);
+            let (input, drain) = tokio::sync::mpsc::channel(8);
+            std::mem::forget((to_app, drain));
+            manager.attach(
+                manager.reserve().unwrap(),
+                TerminalStream {
+                    input,
+                    events: from_host,
+                    terminator: Box::new(Nothing),
+                },
+                Quiet,
+                tauminus_domain::SessionMeta {
+                    agent,
+                    ..tauminus_domain::SessionMeta::local()
+                },
+            )
+        };
+        let key = SessionKey::new(
+            HostRef::Saved(HostId::parse("web").unwrap()),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$9").unwrap(),
+        );
+        state
+            .enroll_stream(
+                &manager,
+                &key,
+                None,
+                open(false),
+                &tauminus_app::agents::StreamHandle::default(),
+                size,
+            )
+            .unwrap();
+        assert_eq!(state.sessions.rows(), []);
+        state
+            .enroll_stream(
+                &manager,
+                &key,
+                None,
+                open(true),
+                &tauminus_app::agents::StreamHandle::default(),
+                size,
+            )
+            .unwrap();
+        let rows = state.sessions.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, key);
+        assert!(rows[0].attached.is_some());
+    }
+
+    #[test]
+    fn a_cancel_by_key_sends_the_agents_cancel_key_to_that_session_s_pane_only() {
+        let (app, _scratch, tmux, events) = app("agent-cancel");
+        let claude = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let codex = call(&app, "agent_start", start_request("codex", "web-app")).unwrap();
+        let unknown =
+            json!({ "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$42" });
+
+        call(&app, "agent_cancel", json!({ "key": claude })).unwrap();
+        call(&app, "agent_cancel", json!({ "key": codex })).unwrap();
+        let gone = call(&app, "agent_cancel", json!({ "key": unknown })).unwrap_err();
+        assert_eq!(gone["code"], "not_found");
+        {
+            // Exactly the key, to exactly the pane each agent was started in.
+            let keys = tmux.keys.lock().unwrap();
+            let sent: Vec<_> = keys
+                .iter()
+                .map(|(session, pane, key)| (session.runtime_id.as_str().to_owned(), *pane, *key))
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    ("$1".to_owned(), Some(launch_pane(10)), CancelKey::Escape),
+                    ("$2".to_owned(), Some(launch_pane(20)), CancelKey::Escape),
+                ]
+            );
+        }
+        // A cancel is a key and not an end: the runtime cannot end a session, and both rows
+        // are still listed.
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        let rows = seen[0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for key in [&claude, &codex] {
+            assert!(rows.iter().any(|row| &row["key"] == key));
+        }
+    }
+
+    /// A start whose reply named no pane leaves it unknown. Cancel through the
+    /// desktop command asks the host through the wrapper the app installs, for
+    /// the pane that carries this agent's launch key, and sends Escape to that
+    /// pane and no other. When the agent's pane has ended and only a shell is
+    /// left, no pane carries the key and nothing is sent.
+    #[test]
+    fn a_cancel_recovers_the_pane_through_the_installed_wrapper_and_sends_to_the_tagged_pane_only()
+    {
+        let (app, _scratch, tmux, _events) = app("agent-cancel-recover");
+        tmux.no_pane.store(true, Ordering::Relaxed);
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let launch = tmux.starts.lock().unwrap()[0].1.agent.clone();
+        *tmux.tagged.lock().unwrap() = Some(launch_pane(33));
+
+        call(&app, "agent_cancel", json!({ "key": started })).unwrap();
+        {
+            let keys = tmux.keys.lock().unwrap();
+            let sent: Vec<_> = keys
+                .iter()
+                .map(|(session, pane, key)| (session.runtime_id.as_str().to_owned(), *pane, *key))
+                .collect();
+            assert_eq!(
+                sent,
+                [("$1".to_owned(), Some(launch_pane(33)), CancelKey::Escape)]
+            );
+        }
+        // The host was asked for this agent's launch key twice: for the pane,
+        // and with the key.
+        assert_eq!(*tmux.asked.lock().unwrap(), [launch.clone(), launch]);
+
+        // The agent's pane ended: a shell is left, and nothing carries the key.
+        *tmux.tagged.lock().unwrap() = None;
+        let refused = call(&app, "agent_cancel", json!({ "key": started })).unwrap_err();
+        assert_eq!(refused["code"], "unsupported");
+        assert_eq!(tmux.keys.lock().unwrap().len(), 1, "nothing more was sent");
+    }
+
+    #[test]
+    fn a_cancel_of_an_agent_with_no_known_cancel_key_says_why_and_sends_nothing() {
+        let (app, _scratch, tmux, _events) = app("agent-cancel-custom");
+        let mut request = start_request("custom", "web-app");
+        request["request"]["executable"] = json!("/opt/agent/run");
+        let custom = call(&app, "agent_start", request).unwrap();
+        let error = call(&app, "agent_cancel", json!({ "key": custom })).unwrap_err();
+        assert_eq!(error["code"], "unsupported");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("no known cancel key"),
+            "{error}"
+        );
+        assert_eq!(*tmux.keys.lock().unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn a_started_session_is_detached_gated_and_counted_in_the_stream_cap() {
+        let tmux = Arc::new(Tmux::default());
+        let runtime = tauminus_agents::TmuxAgentRuntime::new(
+            Arc::new(Inventory),
+            Arc::clone(&tmux) as Arc<dyn AgentTmux>,
+        );
+        let sessions = AgentSessions::new(
+            Arc::new(runtime),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1_700_000_000_000),
+        );
+        let request = |n: u8| StartRequest {
+            host: HostRef::Saved(HostId::parse("web").unwrap()),
+            cli: AgentCli::Codex,
+            args: vec![format!("--{n}")],
+            project: None,
+            folder: None,
+            executable: None,
+        };
+        let mut keys = Vec::new();
+        for n in 0..=MAX_ATTACHED {
+            keys.push(
+                sessions
+                    .start(request(u8::try_from(n).unwrap()))
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Started sessions are detached records, however many.
+        assert_eq!(sessions.rows().len(), MAX_ATTACHED + 1);
+        assert!(sessions.rows().iter().all(|row| row.attached.is_none()));
+        assert!(keys.iter().all(|key| sessions.is_agent(key)));
+
+        // A stream showing one is refused the send: no status source reports
+        // on this host, so its status is Unknown.
+        let slot = sessions.reserve(&keys[0]).unwrap();
+        sessions.attach(slot, SessionId::new(1)).unwrap();
+        let gated = sessions.gate(&[SessionId::new(1)]);
+        assert_eq!(gated.allowed, []);
+        assert_eq!(gated.skipped.len(), 1);
+        assert_eq!(gated.skipped[0].key.as_ref(), Some(&keys[0]));
+
+        // The 64 streams are taken, and the 65th session cannot attach.
+        for (n, key) in keys.iter().enumerate().take(MAX_ATTACHED).skip(1) {
+            let slot = sessions.reserve(key).unwrap();
+            sessions.attach(slot, SessionId::new(n as u64 + 1)).unwrap();
+        }
+        assert!(matches!(
+            sessions.reserve(&keys[MAX_ATTACHED]),
+            Err(AgentError::Cap)
+        ));
+    }
+
+    #[test]
+    fn what_the_host_check_found_is_what_the_launcher_plans_from() {
+        fn inventory(
+            status: CheckStatus,
+            path: Option<&str>,
+            reason: Option<&str>,
+        ) -> HostInventory {
+            HostInventory {
+                probes: vec![ProbeResult {
+                    group: "claude".into(),
+                    status,
+                    reason: reason.map(str::to_owned),
+                    checked_ms: 1,
+                    observed_ms: Some(1),
+                    data: path
+                        .map(|path| Discovery {
+                            name: "claude".into(),
+                            path: path.into(),
+                            version: Some("1.0.30".into()),
+                            signed_in: SignIn::Unknown,
+                            login: false,
+                            args: Vec::new(),
+                            observed_ms: Some(1),
+                        })
+                        .into_iter()
+                        .collect(),
+                }],
+                ..HostInventory::default()
+            }
+        }
+        let found = |inventory: &HostInventory| found_agent(inventory, AgentCli::ClaudeCode);
+        assert_eq!(
+            found(&inventory(
+                CheckStatus::Found,
+                Some("/usr/bin/claude"),
+                None
+            )),
+            Ok(Some(FoundAgent {
+                executable: "/usr/bin/claude".into(),
+                version: Some("1.0.30".into()),
+            }))
+        );
+        assert_eq!(
+            found(&inventory(CheckStatus::NotFound, None, None)),
+            Ok(None)
+        );
+        // A check that failed keeps what it knew; with nothing it says why.
+        assert!(matches!(
+            found(&inventory(CheckStatus::Failed, Some("/old/claude"), Some("timeout"))),
+            Ok(Some(agent)) if agent.executable == "/old/claude"
+        ));
+        assert_eq!(
+            found(&inventory(CheckStatus::Failed, None, Some("timeout"))),
+            Err(InventoryError("timeout".into()))
+        );
+        assert!(found(&inventory(CheckStatus::Unsupported, None, None)).is_err());
+        // A host never checked, and a custom command, are not "not installed".
+        assert!(found(&HostInventory::default()).is_err());
+        assert!(found_agent(&HostInventory::default(), AgentCli::Custom).is_err());
+    }
+}

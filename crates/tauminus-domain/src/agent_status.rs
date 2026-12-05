@@ -57,6 +57,19 @@
 //!    hook, OSC 7501 or screen report holds the status. Weak and process
 //!    reports never end it.
 //!
+//! 8. A permission prompt the screen shows cannot be hidden from the terminal
+//!    stream. OSC 7501 reaches the app through the pane's own output, so any
+//!    program that can print to the pane, a file shown with `cat` for one,
+//!    can forge a report, and an OSC `idle` outranks the screen rules (rule
+//!    2) and would let the send gate pass over a real prompt (ADR 0038, spec
+//!    9.1-R9: no automatic input answers a permission request). While the
+//!    last accepted screen report is Needs input, the status shown and given
+//!    to the gate is Needs input whatever OSC 7501 or a bell says: a forged
+//!    report adds noise and unlocks nothing. The OSC holder's own status is
+//!    kept underneath and shows again when the screen stops showing the
+//!    prompt. A live hook is not stream evidence (the host's journal carries
+//!    it), so it keeps its precedence and the rule does not apply to it.
+//!
 //! One [`AgentState`] follows one agent launch (one `TAUMINUS_AGENT` key,
 //! ADR 0037). A new launch starts a new state.
 //!
@@ -426,6 +439,10 @@ impl Ended {
     }
 }
 
+/// The prompt the screen shows, with its kind when the rule gave one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ScreenPrompt(Option<InputKind>);
+
 /// The status of one agent launch, with when it last changed, when its
 /// source last confirmed it, and which source that was (spec 2.3-R8).
 ///
@@ -445,6 +462,9 @@ pub struct AgentState {
     last_seq: [Option<u64>; Source::ALL.len()],
     ended: Option<Ended>,
     outranked: Option<Evidence>,
+    /// The last accepted screen report was Needs input, with its kind. See
+    /// module rule 8.
+    screen_danger: Option<ScreenPrompt>,
 }
 
 impl AgentState {
@@ -475,17 +495,35 @@ impl AgentState {
             last_seq: [None; Source::ALL.len()],
             ended: None,
             outranked: None,
+            screen_danger: None,
         }
     }
 
+    /// Whether the screen's Needs input overrides the status the holder
+    /// gave (module rule 8): the screen shows a prompt now, no hook holds,
+    /// the run has not ended and the holder's own status is not Needs input.
+    const fn screen_danger_overrides(&self) -> bool {
+        self.screen_danger.is_some()
+            && self.live & Source::Hook.bit() == 0
+            && self.ended.is_none()
+            && !matches!(self.view.activity, Activity::NeedsInput)
+    }
+
     pub const fn activity(&self) -> Activity {
-        self.view.activity
+        if self.screen_danger_overrides() {
+            Activity::NeedsInput
+        } else {
+            self.view.activity
+        }
     }
 
     /// The Needs input kind, `None` when no source gave one or the activity
     /// is not Needs input.
     pub const fn input_kind(&self) -> Option<InputKind> {
-        self.view.kind
+        match self.screen_danger {
+            Some(ScreenPrompt(kind)) if self.screen_danger_overrides() => kind,
+            _ => self.view.kind,
+        }
     }
 
     /// How the last turn ended; `None` is not known.
@@ -613,6 +651,12 @@ impl AgentState {
             return;
         }
 
+        if source == Source::Screen {
+            self.screen_danger = match step {
+                Step::NeedsInput(kind) => Some(ScreenPrompt(kind)),
+                _ => None,
+            };
+        }
         let holder = self.holder();
         let holds = match step {
             // A withdrawn record says nothing about a status the source did
@@ -708,6 +752,7 @@ impl AgentState {
                 self.ended = Some(ended);
                 self.live = 0;
                 self.outranked = None;
+                self.screen_danger = None;
                 let view = View {
                     activity: Activity::Unknown,
                     kind: None,

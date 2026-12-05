@@ -52,6 +52,9 @@ pub struct SessionMeta {
     /// whose client draws a screen, nor tmux tabs, Telnet, or a host whose
     /// character set is decoded on the way.
     pub transfers: bool,
+    /// The session runs an agent CLI: no password fill, no agent forwarding
+    /// and no vault secret go to it (spec 27-R8, ADR 0038).
+    pub agent: bool,
 }
 
 /// A saved host as a session opened from it logged in: its id, the vault
@@ -70,6 +73,7 @@ impl SessionMeta {
             kind: SessionKind::Local,
             host: None,
             transfers: false,
+            agent: false,
         }
     }
 
@@ -79,6 +83,7 @@ impl SessionMeta {
             kind,
             host: None,
             transfers: false,
+            agent: false,
         }
     }
 }

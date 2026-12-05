@@ -671,6 +671,134 @@ fn a_bell_does_not_beat_a_screen_rule_that_reported() {
     assert_eq!(running.source(), Some(Source::Weak));
 }
 
+/// Every report a program in the pane can forge through the terminal stream
+/// (OSC 7501 states and a bell), as the module's rule 8 lists them.
+fn forged(seq: u64) -> Vec<Evidence> {
+    vec![
+        osc(seq, StatusState::Idle),
+        osc(seq, StatusState::Working),
+        osc(seq, StatusState::Done),
+        osc(seq, StatusState::Error),
+        osc(seq, StatusState::Clear),
+        osc(seq, StatusState::Blocked(None)),
+        weak(seq),
+    ]
+}
+
+#[test]
+fn a_prompt_the_screen_shows_stays_needs_input_whatever_the_stream_reports() {
+    let prompt = ScreenReport::NeedsInput(Some(InputKind::Permission));
+    for forgery in forged(1) {
+        // The prompt is on screen first, the forged report comes after.
+        let after_prompt = run(start(), &[screen(1, prompt), forgery]);
+        assert_eq!(after_prompt.activity(), Activity::NeedsInput, "{forgery:?}");
+        assert_eq!(
+            after_prompt.input_kind(),
+            Some(InputKind::Permission),
+            "{forgery:?}"
+        );
+        // The forged report is already in when the prompt appears.
+        let before_prompt = run(start(), &[forgery, screen(1, prompt)]);
+        assert_eq!(
+            before_prompt.activity(),
+            Activity::NeedsInput,
+            "{forgery:?}"
+        );
+        assert_eq!(
+            before_prompt.input_kind(),
+            Some(InputKind::Permission),
+            "{forgery:?}"
+        );
+        // The same holds with the agent on a turn in progress.
+        let turn = run(
+            start(),
+            &[osc(1, StatusState::Working), screen(1, prompt), forgery],
+        );
+        assert_eq!(turn.activity(), Activity::NeedsInput, "{forgery:?}");
+    }
+}
+
+#[test]
+fn the_override_ends_when_the_screen_stops_showing_the_prompt() {
+    let prompt = ScreenReport::NeedsInput(Some(InputKind::Permission));
+    for leaves in [
+        ScreenReport::Idle,
+        ScreenReport::Working,
+        ScreenReport::TurnEnded,
+    ] {
+        let state = run(
+            start(),
+            &[
+                screen(1, prompt),
+                osc(1, StatusState::Idle),
+                screen(2, leaves),
+            ],
+        );
+        // The OSC holder's own status shows again.
+        assert_eq!(state.activity(), Activity::Idle, "{leaves:?}");
+        assert_eq!(state.input_kind(), None, "{leaves:?}");
+    }
+    // A stale report of the prompt (older sequence) does not bring it back.
+    let gone = run(
+        start(),
+        &[
+            screen(2, prompt),
+            osc(1, StatusState::Idle),
+            screen(3, ScreenReport::Idle),
+            screen(2, prompt),
+        ],
+    );
+    assert_eq!(gone.activity(), Activity::Idle);
+    // The process exit ends it too.
+    let exited = run(
+        start(),
+        &[
+            screen(1, prompt),
+            osc(1, StatusState::Idle),
+            process(1, CLEAN),
+        ],
+    );
+    assert_ne!(exited.activity(), Activity::NeedsInput);
+}
+
+#[test]
+fn an_osc_report_with_no_prompt_on_screen_still_sets_the_status() {
+    for (state, expected) in [
+        (StatusState::Idle, Activity::Idle),
+        (StatusState::Working, Activity::Working),
+        (
+            StatusState::Blocked(Some(InputKind::Permission)),
+            Activity::NeedsInput,
+        ),
+    ] {
+        let seen = run(start(), &[osc(1, state)]);
+        assert_eq!(seen.activity(), expected, "{state:?}");
+        // A screen that showed no prompt, or one that left, changes nothing.
+        let quiet = run(start(), &[screen(1, ScreenReport::Working), osc(1, state)]);
+        assert_eq!(quiet.activity(), expected, "{state:?}");
+        let left = run(
+            start(),
+            &[
+                screen(1, ScreenReport::NeedsInput(None)),
+                screen(2, ScreenReport::Idle),
+                osc(1, state),
+            ],
+        );
+        assert_eq!(left.activity(), expected, "{state:?}");
+    }
+}
+
+#[test]
+fn a_live_hook_keeps_its_precedence_over_the_screen_prompt() {
+    let prompt = ScreenReport::NeedsInput(Some(InputKind::Permission));
+    // The hook says Working while the screen shows a prompt: the hook is not
+    // stream evidence, so it holds (rule 2).
+    let state = run(start(), &[hook(1, HookReport::Working), screen(1, prompt)]);
+    assert_eq!(state.activity(), Activity::Working);
+    let after_forgery = apply(state, osc(1, StatusState::Idle));
+    assert_eq!(after_forgery.activity(), Activity::Working);
+}
+
 #[test]
 fn a_lower_source_gives_the_kind_the_holder_did_not() {
     let needs = run(

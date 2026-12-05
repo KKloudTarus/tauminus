@@ -47,6 +47,19 @@ pub struct PaneId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WindowId(pub u32);
 
+/// The pane an agent was launched in, bound by the pane's id and the pid of
+/// the process in it (`#{pane_pid}`). A key goes to the pane only while both
+/// still hold: `respawn-pane -k` keeps the id and gives the pane a new
+/// process, which no longer matches. Neither is a secret, so the binding
+/// holds against a pane that is replaced or reused, and not against code
+/// that runs as the same user in the session and can read the process table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LaunchPane {
+    pub id: PaneId,
+    /// `#{pane_pid}` when the pane was bound.
+    pub pid: u32,
+}
+
 impl std::fmt::Display for PaneId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "%{}", self.0)

@@ -1,0 +1,1319 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The agent sessions on every host and the send gate (spec 9.1, 9.2,
+//! ADR 0037, ADR 0038).
+//!
+//! [`AgentSessions`] keeps one record per [`SessionKey`]: two sessions of one
+//! agent in one project are two keys, so two records, and nothing merges
+//! them (9.1-R3). A record holds the applied [`AgentState`], the launch key
+//! the journal names it by, and the agent CLI's conversation reference
+//! beside it, which is never used to find a record (1-R15).
+//!
+//! # Evidence
+//!
+//! Three sources feed the same record: the host's hook journal
+//! ([`AgentSessions::journal`], by launch key), the stream tap of an attached
+//! pane ([`AgentSessions::pane`], by stream) and the process check
+//! ([`AgentSessions::process`], by session key). Each goes through
+//! [`AgentState::apply`], which ranks them. In this build the screen is the
+//! one that runs: no journal reader and no process check is started (see
+//! [`AgentSessions::follow_journal`]), and a row says so by what it tracks.
+//!
+//! Evidence that arrives while the host's link is down is dropped, and this
+//! use case does not keep it or replay it: a reader of the journal or a
+//! process check that is connected later has to replay what it missed after
+//! the link is back (the journal's own position gives the place), or the
+//! record stays stale until fresh evidence comes.
+//!
+//! What the agent's own channels say is advisory. A journal line is
+//! authenticated only by the launch key, which sits in the agent's
+//! environment and in the session's, so any program that runs as the same
+//! user can write a line for it. OSC 7501 reaches the app through the pane's
+//! tty, where anything that prints to the pane can write it. Such status
+//! shows a row and may let the user decide, and it must not by itself unlock
+//! an unattended send once [`AgentSessions::gate`] has a production caller
+//! (ADR 0038). [`agent_gate::check`] passes Hook and OSC 7501 status today;
+//! before a send path calls the gate unattended it has to ask for more: a
+//! source a program in the pane cannot forge, or the user's confirmation.
+//!
+//! # Nothing disappears
+//!
+//! A lost link marks every record of the host stale, and a detached session
+//! marks its record stale; neither removes one (9.2-R13). Only
+//! [`AgentSessions::remove`], when the runtime confirmed the session is
+//! gone, removes a record. A host where nothing reports status lists its
+//! sessions as Unknown and says what is tracked there (9.2-R12).
+//!
+//! # The send gate
+//!
+//! [`AgentSessions::gate`] is the one check every automatic sender makes
+//! right before it sends (snippets, startup snippets, broadcast, trigger
+//! send, completion and suggestion accept, a prompt from another device). It
+//! reads each target's status under the lock at that moment and refuses what
+//! [`agent_gate::check`] refuses, with the reason, in the skipped list. The
+//! user can confirm one session ([`AgentSessions::confirm`]): the next send
+//! to it passes once, whatever its status (9.1-R9).
+//!
+//! # Streams
+//!
+//! At most [`MAX_ATTACHED`] sessions are attached at once (plan D52): an
+//! attach past it is refused with [`AgentError::Cap`] before any stream
+//! opens. Detached records are not capped.
+//!
+//! A stream joins the record through [`AgentSessions::stream_started`]: the
+//! row shows it attached and the pane's screen model feeds its status. The
+//! end of the stream, through [`AgentSessions::sink`], leaves the row
+//! detached and stale.
+//!
+//! The invariant of streams: whatever a stream does to its record (end,
+//! exit, lost, a screen report, a gap) is checked and applied in one step
+//! under the book's lock, and it changes the record only while that stream is
+//! the one the record shows (and, for a report, while the host's link is
+//! up). A stream replaced by a later attach, or detached, has no say: its
+//! late end cannot detach its replacement and its late report cannot clear
+//! the staleness a detach or a link loss set.
+//!
+//! # Cost
+//!
+//! Records are in maps keyed by session key, launch key and stream id, so
+//! each update, gate check and attach is O(1) besides the key's own size.
+//! A lost link is O(R) over the records. The list streams as changes: a
+//! subscriber gets every row once, then one change per update.
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tauminus_domain::agent_gate::{self, Refusal};
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
+use tauminus_domain::agent_status::{AgentState, Evidence, HostTime, Source};
+use tauminus_domain::{
+    AgentRef, HostId, HostRef, LaunchPane, ProjectId, SessionId, SessionKey, TerminalSize,
+};
+use thiserror::Error;
+use tokio::sync::{broadcast, watch};
+
+use crate::host_links::LinkStatus;
+use crate::ports::{
+    AgentRuntime, AgentRuntimeError, AgentStart, JournalItem, OutputSink, PaneSignal, ScreenModel,
+    SinkClosed,
+};
+use crate::session::{SessionManager, TapKind};
+
+/// Agent sessions attached at once (plan D52: 52 MiB in the worst case).
+pub const MAX_ATTACHED: usize = 64;
+
+/// Changes a subscriber may fall behind by before it gets every row again.
+const CHANGES: usize = 1024;
+
+#[derive(Debug, Error)]
+pub enum AgentError {
+    #[error("at most {MAX_ATTACHED} agent sessions can be attached at once: detach one first")]
+    Cap,
+    #[error("no agent session has this key")]
+    NotFound,
+    #[error("a record for this session exists already")]
+    Duplicate,
+    #[error("this session has no conversation to resume")]
+    NoConversation,
+    #[error(transparent)]
+    Runtime(#[from] AgentRuntimeError),
+}
+
+/// What reports agent status for a session, as the list says it (9.2-R12).
+/// Only a source that reads now is tracked: the screen of an attached pane,
+/// and the host's hook journal where a reader of it runs. The process check
+/// has no reader in this build, so it is never tracked, and neither are hooks
+/// on a host with no journal reader. A session nothing reports on is listed
+/// as Unknown, or as the last report it had, stale.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Tracking {
+    /// The host's hook journal is read.
+    pub hooks: bool,
+    /// The session's pane is attached and has a screen model.
+    pub screens: bool,
+}
+
+impl Tracking {
+    /// Whether anything on the host reports more than a process.
+    pub const fn reports_status(self) -> bool {
+        self.hooks || self.screens
+    }
+
+    /// What is tracked, and what is not, as the list says it.
+    pub const fn describe(self) -> &'static str {
+        match (self.hooks, self.screens) {
+            (true, true) => {
+                "Hook events and the screen of the attached pane report status; process exits are not read"
+            }
+            (true, false) => {
+                "Hook events report status; the pane is not attached, so its screen is not read, and process exits are not read"
+            }
+            (false, true) => {
+                "The screen of the attached pane reports status; hook events and process exits are not read on this host"
+            }
+            (false, false) => {
+                "Nothing reports agent status for this session: hook events and process exits are not read on this host and its pane is not attached"
+            }
+        }
+    }
+}
+
+/// One agent session as the list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRow {
+    pub key: SessionKey,
+    /// `None` for a session found without a launch of Tauminus.
+    pub cli: Option<AgentCli>,
+    pub project: Option<ProjectId>,
+    pub state: AgentState,
+    /// The stream that shows the session now, `None` while detached.
+    pub attached: Option<SessionId>,
+    /// The result is Completed or Failed and this device has not shown it.
+    pub unseen: bool,
+    /// Stored beside the record to resume it, never its identity (1-R15).
+    pub conversation: Option<AgentRef>,
+    pub tracking: Tracking,
+}
+
+/// A change to the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentChange {
+    /// The row is new or changed.
+    Row(Box<AgentRow>),
+    /// The runtime confirmed the session is gone.
+    Removed(SessionKey),
+}
+
+/// What a subscriber reads next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListEvent {
+    /// Every row: first, and again after the subscriber fell behind.
+    Rows(Vec<AgentRow>),
+    Change(AgentChange),
+}
+
+/// The targets an automatic send may go to, and the rest with the reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Gated {
+    pub allowed: Vec<SessionId>,
+    pub skipped: Vec<GateSkip>,
+}
+
+/// A target the gate refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateSkip {
+    pub id: SessionId,
+    /// The record's key; `None` for an agent pane with no record, whose
+    /// status nothing reports.
+    pub key: Option<SessionKey>,
+    pub refusal: Refusal,
+}
+
+/// What to start: an agent CLI on a host, for a project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartRequest {
+    pub host: HostRef,
+    pub cli: AgentCli,
+    pub args: Vec<String>,
+    pub project: Option<ProjectId>,
+    pub folder: Option<String>,
+    pub executable: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Record {
+    agent: Option<LaunchToken>,
+    /// The pane the agent runs in and the pid of its process, where a cancel
+    /// goes.
+    pane: Option<LaunchPane>,
+    cli: Option<AgentCli>,
+    project: Option<ProjectId>,
+    folder: Option<String>,
+    state: AgentState,
+    attached: Option<SessionId>,
+    seen_serial: u64,
+    conversation: Option<AgentRef>,
+}
+
+#[derive(Debug, Default)]
+struct Book {
+    records: HashMap<SessionKey, Record>,
+    by_agent: HashMap<LaunchToken, SessionKey>,
+    by_stream: HashMap<SessionId, SessionKey>,
+    tracking: HashMap<HostRef, Tracking>,
+    /// The hosts whose link is down now. A row made while its host is here is
+    /// stale from the start, and `watch_link` is what keeps this set: it is
+    /// read in the same step as the insert, so a loss that is processed
+    /// between a session being made and its row being made cannot leave the
+    /// row fresh.
+    lost: HashSet<HostRef>,
+    /// Sessions the user confirmed for one send.
+    confirmed: HashSet<SessionKey>,
+    /// Streams attached, and attaches under way.
+    attached: usize,
+    reserved: usize,
+    /// The journal follower now feeding each host, by its number. Only the
+    /// follower that is current ends the tracking of hooks when it stops, so
+    /// an older one that stops after a newer one began leaves it alone.
+    journals: HashMap<HostRef, u64>,
+    followers: u64,
+}
+
+impl Book {
+    /// The stream `session` ends, if it is the one its record shows now: the
+    /// record is detached and stale, in this one step, and its key is
+    /// returned. A stream the record no longer shows (replaced by a later
+    /// attach, or detached already) changes nothing.
+    fn detach_current(&mut self, session: SessionId) -> Option<SessionKey> {
+        let key = self.by_stream.get(&session)?.clone();
+        let record = self.records.get_mut(&key)?;
+        if record.attached != Some(session) {
+            return None;
+        }
+        record.attached = None;
+        record.state = record.state.mark_stale();
+        self.by_stream.remove(&session);
+        self.attached -= 1;
+        Some(key)
+    }
+
+    /// The key a report from stream `session` may change: the record shows
+    /// that stream now. `None` for an older stream, one detached, or an
+    /// unknown one.
+    fn current_stream_key(&self, session: SessionId) -> Option<SessionKey> {
+        let key = self.by_stream.get(&session)?;
+        (self.records.get(key)?.attached == Some(session)).then(|| key.clone())
+    }
+
+    fn tracking(&self, host: &HostRef) -> Tracking {
+        self.tracking.get(host).copied().unwrap_or_default()
+    }
+
+    fn row(&self, key: &SessionKey, record: &Record) -> AgentRow {
+        AgentRow {
+            key: key.clone(),
+            cli: record.cli,
+            project: record.project.clone(),
+            state: record.state,
+            attached: record.attached,
+            unseen: record.state.is_unseen(record.seen_serial),
+            conversation: record.conversation.clone(),
+            tracking: self.tracking_of(key, record),
+        }
+    }
+
+    /// The sources reading for this record now: what the host has (its hook
+    /// journal) and the screen of its pane while a stream is attached.
+    fn tracking_of(&self, key: &SessionKey, record: &Record) -> Tracking {
+        let host = self.tracking(&key.host);
+        Tracking {
+            hooks: host.hooks,
+            screens: host.screens || record.attached.is_some(),
+        }
+    }
+
+    fn rows(&self) -> Vec<AgentRow> {
+        self.records
+            .iter()
+            .map(|(key, record)| self.row(key, record))
+            .collect()
+    }
+}
+
+/// The agent sessions on every host and the send gate. See the module.
+pub struct AgentSessions {
+    book: Arc<Mutex<Book>>,
+    changes: broadcast::Sender<AgentChange>,
+    runtime: Arc<dyn AgentRuntime>,
+    sessions: Arc<SessionManager>,
+    clock: Arc<dyn Fn() -> HostTime + Send + Sync>,
+}
+
+impl std::fmt::Debug for AgentSessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSessions").finish_non_exhaustive()
+    }
+}
+
+impl AgentSessions {
+    /// `clock` gives the host time a record starts at; it never decides a
+    /// status.
+    pub fn new(
+        runtime: Arc<dyn AgentRuntime>,
+        sessions: Arc<SessionManager>,
+        clock: impl Fn() -> HostTime + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            book: Arc::default(),
+            changes: broadcast::channel(CHANGES).0,
+            runtime,
+            sessions,
+            clock: Arc::new(clock),
+        }
+    }
+
+    fn book(&self) -> std::sync::MutexGuard<'_, Book> {
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sends the row of `key` to subscribers, if it has a record. Called
+    /// with the book locked, so changes go out in the order they happened.
+    fn publish(&self, book: &Book, key: &SessionKey) {
+        if let Some(record) = book.records.get(key) {
+            let _ = self
+                .changes
+                .send(AgentChange::Row(Box::new(book.row(key, record))));
+        }
+    }
+
+    /// Changes `key`'s record with `change` and publishes it.
+    fn update(&self, key: &SessionKey, change: impl FnOnce(&mut Record)) -> Result<(), AgentError> {
+        let mut book = self.book();
+        let record = book.records.get_mut(key).ok_or(AgentError::NotFound)?;
+        change(record);
+        self.publish(&book, key);
+        Ok(())
+    }
+
+    /// Starts an agent in a new runtime session and records it. Without a
+    /// status source on the host the record starts Unknown, not Starting:
+    /// nothing will confirm its readiness.
+    ///
+    /// # Errors
+    /// The runtime's, and [`AgentError::Duplicate`] when the runtime gives a
+    /// key that has a record already (that record is left alone). A launch
+    /// key that a record has already is no error: the session is listed
+    /// without it, and nothing is ended.
+    pub async fn start(&self, request: StartRequest) -> Result<SessionKey, AgentError> {
+        let start = AgentStart {
+            host: request.host.clone(),
+            cli: request.cli,
+            args: request.args,
+            folder: request.folder.clone(),
+            executable: request.executable,
+            resume: None,
+            project: request.project.clone(),
+        };
+        let started = self.run_start(&start).await?;
+        self.record_started(
+            started.key,
+            Record {
+                agent: Some(started.agent),
+                pane: started.pane,
+                cli: Some(request.cli),
+                project: request.project,
+                folder: request.folder,
+                state: AgentState::launched(HostTime::default()),
+                attached: None,
+                seen_serial: 0,
+                conversation: started.conversation,
+            },
+        )
+    }
+
+    /// Asks the runtime to start. A host with as many unconfirmed starts as
+    /// the runtime keeps answers [`AgentRuntimeError::Full`]; the runtime is
+    /// then asked to settle them, one by one, and each session it finds is
+    /// listed as a row (it is never ended: the user may have attached it),
+    /// before the start is tried once more. A host that is still full refuses
+    /// the start, with the runtime's words.
+    async fn run_start(
+        &self,
+        start: &AgentStart,
+    ) -> Result<crate::ports::AgentStarted, AgentRuntimeError> {
+        match self.runtime.start(start).await {
+            Err(AgentRuntimeError::Full(_)) => {
+                while let Ok(Some(found)) = self.runtime.reconcile_one(&start.host).await {
+                    // A row the session has already (the user attached it)
+                    // is filled by the same rule as a retry's adoption.
+                    let _ = self.insert(
+                        found.started.key.clone(),
+                        Record {
+                            agent: Some(found.started.agent),
+                            pane: found.started.pane,
+                            cli: Some(found.cli),
+                            project: found.project,
+                            folder: found.folder,
+                            state: AgentState::launched(HostTime::default()),
+                            attached: None,
+                            seen_serial: 0,
+                            conversation: found.started.conversation,
+                        },
+                        true,
+                    );
+                }
+                self.runtime.start(start).await
+            }
+            other => other,
+        }
+    }
+
+    /// Records a session the runtime just started. A bare record the session
+    /// has already is filled (see `insert`). A launch key that is known
+    /// already is not a reason to end the session: nothing here proves it
+    /// unused, since the user may have found it among the host's sessions and
+    /// attached it. It is listed without the launch key, so the one that is
+    /// known keeps its own, and nothing is ended.
+    fn record_started(&self, key: SessionKey, record: Record) -> Result<SessionKey, AgentError> {
+        self.insert(key, record, true)
+    }
+
+    /// Starts the conversation of `key` again in a new session, with the
+    /// same agent, project and folder. The old record stays.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`], [`AgentError::NoConversation`] when the
+    /// record has no conversation reference or no known agent, and the
+    /// errors of [`Self::start`].
+    pub async fn resume(&self, key: &SessionKey) -> Result<SessionKey, AgentError> {
+        let (start, project) = {
+            let book = self.book();
+            let record = book.records.get(key).ok_or(AgentError::NotFound)?;
+            let (Some(cli), Some(conversation)) = (record.cli, record.conversation.clone()) else {
+                return Err(AgentError::NoConversation);
+            };
+            let start = AgentStart {
+                host: key.host.clone(),
+                cli,
+                args: Vec::new(),
+                folder: record.folder.clone(),
+                executable: None,
+                resume: Some(conversation.clone()),
+                project: record.project.clone(),
+            };
+            (start, record.project.clone())
+        };
+        let started = self.run_start(&start).await?;
+        self.record_started(
+            started.key,
+            Record {
+                agent: Some(started.agent),
+                pane: started.pane,
+                cli: Some(start.cli),
+                project,
+                folder: start.folder,
+                state: AgentState::launched(HostTime::default()),
+                attached: None,
+                seen_serial: 0,
+                conversation: started.conversation.or(start.resume),
+            },
+        )
+    }
+
+    /// Records a session found running, such as by an inventory scan,
+    /// with no evidence yet: Unknown.
+    ///
+    /// # Errors
+    /// [`AgentError::Duplicate`] when `key` has a record.
+    pub fn discovered(
+        &self,
+        key: SessionKey,
+        agent: Option<LaunchToken>,
+        cli: Option<AgentCli>,
+        project: Option<ProjectId>,
+    ) -> Result<(), AgentError> {
+        self.insert(
+            key,
+            Record {
+                agent,
+                pane: None,
+                cli,
+                project,
+                folder: None,
+                state: AgentState::discovered(HostTime::default()),
+                attached: None,
+                seen_serial: 0,
+                conversation: None,
+            },
+            false,
+        )
+        .map(drop)
+    }
+
+    /// Records `key`. `launched`: Tauminus asked for the launch, so it is
+    /// Starting where something will confirm its readiness.
+    fn insert(
+        &self,
+        key: SessionKey,
+        mut record: Record,
+        launched: bool,
+    ) -> Result<SessionKey, AgentError> {
+        let mut book = self.book();
+        let mut launch_known = record
+            .agent
+            .as_ref()
+            .is_some_and(|agent| book.by_agent.contains_key(agent));
+        // A launch key that is known belongs to the record that has it. A
+        // session a start made with the same key is still the host's, and
+        // listed: without the key, so the hook lines of the first launch
+        // stay with the first.
+        if launched && launch_known {
+            record.agent = None;
+            launch_known = false;
+        }
+        // A start that adopts a session whose key already has a bare row, one
+        // `enroll_stream` made when the stream of a marked session was
+        // attached before the start's answer came, fills the row: the launch
+        // key, the agent, the pane, the project, the folder and the
+        // conversation it lacks. One row stays, and the retry is not refused
+        // for good. A row that has a launch key of its own is another
+        // launch's and a launch key that is known is a duplicate, as before.
+        if launched
+            && !launch_known
+            && book
+                .records
+                .get(&key)
+                .is_some_and(|existing| existing.agent.is_none())
+        {
+            if let Some(agent) = &record.agent {
+                book.by_agent.insert(agent.clone(), key.clone());
+            }
+            if let Some(existing) = book.records.get_mut(&key) {
+                existing.agent = record.agent;
+                existing.pane = existing.pane.or(record.pane);
+                existing.cli = existing.cli.or(record.cli);
+                existing.project = existing.project.take().or(record.project);
+                existing.folder = existing.folder.take().or(record.folder);
+                existing.conversation = existing.conversation.take().or(record.conversation);
+            }
+            self.publish(&book, &key);
+            return Ok(key);
+        }
+        if book.records.contains_key(&key) || launch_known {
+            return Err(AgentError::Duplicate);
+        }
+        let at = (self.clock)();
+        record.state = if launched && book.tracking(&key.host).reports_status() {
+            AgentState::launched(at)
+        } else {
+            AgentState::discovered(at)
+        };
+        // The invariant of staleness: a row is stale if its host's link was
+        // down when the row was made or has been down since, and it stays so
+        // until evidence says otherwise. The link is read here, under the
+        // lock of the insert.
+        if book.lost.contains(&key.host) {
+            record.state = record.state.mark_stale();
+        }
+        if let Some(agent) = &record.agent {
+            book.by_agent.insert(agent.clone(), key.clone());
+        }
+        book.records.insert(key.clone(), record);
+        self.publish(&book, &key);
+        Ok(key)
+    }
+
+    /// The runtime confirmed the session is gone: its record goes.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`].
+    pub fn remove(&self, key: &SessionKey) -> Result<(), AgentError> {
+        let mut book = self.book();
+        let record = book.records.remove(key).ok_or(AgentError::NotFound)?;
+        if let Some(agent) = &record.agent {
+            book.by_agent.remove(agent);
+        }
+        if let Some(id) = record.attached {
+            book.by_stream.remove(&id);
+            book.attached -= 1;
+        }
+        book.confirmed.remove(key);
+        let _ = self.changes.send(AgentChange::Removed(key.clone()));
+        Ok(())
+    }
+
+    /// Stores the agent CLI's conversation reference beside the record.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`].
+    pub fn set_conversation(
+        &self,
+        key: &SessionKey,
+        conversation: AgentRef,
+    ) -> Result<(), AgentError> {
+        self.update(key, |record| record.conversation = Some(conversation))
+    }
+
+    /// What reports status on `host` now. Records keep their state: a
+    /// status changes only by evidence.
+    pub fn set_tracking(&self, host: &HostRef, tracking: Tracking) {
+        let mut book = self.book();
+        if book.tracking(host) == tracking {
+            return;
+        }
+        book.tracking.insert(host.clone(), tracking);
+        let keys: Vec<SessionKey> = book
+            .records
+            .keys()
+            .filter(|key| &key.host == host)
+            .cloned()
+            .collect();
+        for key in &keys {
+            self.publish(&book, key);
+        }
+    }
+
+    /// Applies what the journal reader of `host` passes on. An item for a
+    /// launch with no record, or a record on another host, changes nothing.
+    /// An evidence item that comes while the host's link is down is dropped
+    /// and is not replayed here: the reader replays after the reconnect. Hook
+    /// status is advisory, since the launch key that authenticates a line is in
+    /// the agent's environment (see the module's Evidence section).
+    ///
+    /// The launch key is the record's generation: it names one launch, so a
+    /// hook line reaches the record of that launch, attached or not, and no
+    /// other. The record is found and changed in one step under the lock, and
+    /// a hook report is dropped while the host's link is down, as a stream's
+    /// is, so it cannot clear the staleness the loss set. A gap or a restart
+    /// only marks records stale and is taken whatever the link.
+    pub fn journal(&self, host: &HostRef, item: JournalItem) {
+        let mut book = self.book();
+        match item {
+            JournalItem::Evidence {
+                agent, evidence, ..
+            } => {
+                if book.lost.contains(host) {
+                    return;
+                }
+                let Some(key) = book
+                    .by_agent
+                    .get(&agent)
+                    .filter(|key| &key.host == host)
+                    .cloned()
+                else {
+                    return;
+                };
+                if let Some(record) = book.records.get_mut(&key) {
+                    record.state = record.state.apply(evidence);
+                }
+                self.publish(&book, &key);
+            }
+            JournalItem::Gap { agent, .. } => {
+                let Some(key) = book
+                    .by_agent
+                    .get(&agent)
+                    .filter(|key| &key.host == host)
+                    .cloned()
+                else {
+                    return;
+                };
+                if let Some(record) = book.records.get_mut(&key) {
+                    record.state = record.state.mark_gap(Source::Hook);
+                }
+                self.publish(&book, &key);
+            }
+            // Every session of the host may have missed events.
+            JournalItem::Restarted => {
+                self.mark_host(&mut book, host, |state| state.mark_gap(Source::Hook));
+            }
+            JournalItem::CaughtUp { .. } => {}
+        }
+    }
+
+    /// Feeds the items of the journal reader of `host`, as they come, to
+    /// [`Self::journal`], and says on the host's rows that hook events are
+    /// tracked for as long as items can come. When the reader ends, hooks are
+    /// no longer tracked and every record of the host may have missed events:
+    /// it is marked stale by a gap, which the next hook line of its launch
+    /// ends. The task holds the use case weakly.
+    ///
+    /// Nothing in this build starts a journal reader: the launch plans no hook
+    /// (no helper path is known on a host) and no event source reads the
+    /// journal over a channel. This is where one is connected.
+    pub fn follow_journal(
+        self: &Arc<Self>,
+        host: HostRef,
+        mut items: tokio::sync::mpsc::Receiver<JournalItem>,
+    ) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        let follower = {
+            let mut book = self.book();
+            book.followers += 1;
+            let follower = book.followers;
+            book.journals.insert(host.clone(), follower);
+            self.set_hooks(&mut book, &host, true);
+            follower
+        };
+        tokio::spawn(async move {
+            while let Some(item) = items.recv().await {
+                let Some(sessions) = weak.upgrade() else {
+                    return;
+                };
+                sessions.journal(&host, item);
+            }
+            if let Some(sessions) = weak.upgrade() {
+                sessions.journal_ended(&host, follower);
+            }
+        })
+    }
+
+    /// The follower `follower` of `host` ended. If it is still the current
+    /// one, hooks are no longer tracked and every record of the host may have
+    /// missed events: a gap marks it stale until the next line of its launch.
+    /// All in one step under the lock.
+    fn journal_ended(&self, host: &HostRef, follower: u64) {
+        let mut book = self.book();
+        if book.journals.get(host) != Some(&follower) {
+            return;
+        }
+        book.journals.remove(host);
+        self.mark_host(&mut book, host, |state| state.mark_gap(Source::Hook));
+        self.set_hooks(&mut book, host, false);
+    }
+
+    /// Says on the rows of `host` whether hooks are tracked, in the step that
+    /// reads and writes the host's tracking.
+    fn set_hooks(&self, book: &mut Book, host: &HostRef, hooks: bool) {
+        let current = book.tracking(host);
+        let tracking = Tracking { hooks, ..current };
+        if current == tracking {
+            return;
+        }
+        book.tracking.insert(host.clone(), tracking);
+        let keys: Vec<SessionKey> = book
+            .records
+            .keys()
+            .filter(|key| &key.host == host)
+            .cloned()
+            .collect();
+        for key in &keys {
+            self.publish(book, key);
+        }
+    }
+
+    /// Applies what the process check reports of the session `key`, the one
+    /// source of evidence by session key. Only a process report is taken: a
+    /// stream's reports come through [`Self::pane`], which knows their stream,
+    /// and a hook's through [`Self::journal`], which knows their launch. The
+    /// record is found and changed in one step, and a report is dropped while
+    /// the host's link is down, and is not replayed here: a process check
+    /// reports again after the reconnect. No process check runs in this build,
+    /// so nothing calls this yet.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`].
+    pub fn process(
+        &self,
+        key: &SessionKey,
+        stamp: tauminus_domain::agent_status::Stamp,
+        report: tauminus_domain::agent_status::ProcessReport,
+    ) -> Result<(), AgentError> {
+        let mut book = self.book();
+        if !book.records.contains_key(key) {
+            return Err(AgentError::NotFound);
+        }
+        if book.lost.contains(&key.host) {
+            return Ok(());
+        }
+        if let Some(record) = book.records.get_mut(key) {
+            record.state = record.state.apply(Evidence::Process(stamp, report));
+        }
+        self.publish(&book, key);
+        Ok(())
+    }
+
+    /// Applies what the screen model of the pane that stream `session` shows
+    /// reports.
+    ///
+    /// The invariant: a report from a stream changes its record only while
+    /// that stream is the one the record shows and the host's link is up, and
+    /// the check and the change are one step under the book's lock. A report
+    /// that was queued before its stream was replaced or detached, or before
+    /// the link was lost, is dropped: it cannot clear the staleness the
+    /// detach or the loss set, and an old stream cannot speak for a new one.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`] when the stream is not the record's current
+    /// one: the caller's reader ends.
+    pub fn pane(&self, session: SessionId, signal: &PaneSignal) -> Result<(), AgentError> {
+        let mut book = self.book();
+        let key = book
+            .current_stream_key(session)
+            .ok_or(AgentError::NotFound)?;
+        if book.lost.contains(&key.host) {
+            return Ok(());
+        }
+        if let Some(record) = book.records.get_mut(&key) {
+            record.state = match signal {
+                PaneSignal::Evidence { evidence, .. } => record.state.apply(*evidence),
+                PaneSignal::Gap => record.state.mark_gap(Source::Screen),
+            };
+        }
+        self.publish(&book, &key);
+        Ok(())
+    }
+
+    /// The link to `host` was lost: every record there is stale, and none
+    /// is removed, finished or cancelled (9.2-R13).
+    pub fn link_lost(&self, host: &HostRef) {
+        let mut book = self.book();
+        book.lost.insert(host.clone());
+        self.mark_host(&mut book, host, AgentState::mark_stale);
+    }
+
+    /// The link to `host` is usable again. The records stay stale: staleness
+    /// ends by evidence, not by a connection. A row made from now on is fresh.
+    pub fn link_regained(&self, host: &HostRef) {
+        self.book().lost.remove(host);
+    }
+
+    fn mark_host(&self, book: &mut Book, host: &HostRef, mark: impl Fn(AgentState) -> AgentState) {
+        let mut keys = Vec::new();
+        for (key, record) in &mut book.records {
+            if &key.host == host {
+                record.state = mark(record.state);
+                keys.push(key.clone());
+            }
+        }
+        for key in &keys {
+            self.publish(book, key);
+        }
+    }
+
+    /// Reserves one of the [`MAX_ATTACHED`] streams for attaching `key`,
+    /// before the stream opens.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`], and [`AgentError::Cap`] when every stream
+    /// is attached or reserved and `key` holds none.
+    pub fn reserve(&self, key: &SessionKey) -> Result<AttachSlot, AgentError> {
+        let mut book = self.book();
+        let record = book.records.get(key).ok_or(AgentError::NotFound)?;
+        let held = record.attached.is_some();
+        if !held {
+            if book.attached + book.reserved >= MAX_ATTACHED {
+                return Err(AgentError::Cap);
+            }
+            book.reserved += 1;
+        }
+        Ok(AttachSlot {
+            book: Arc::clone(&self.book),
+            key: key.clone(),
+            counted: !held,
+        })
+    }
+
+    /// The stream `id` shows `key` now, in the slot reserved for it. A
+    /// stream it had before is replaced and closed.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`] when the record went meanwhile, and
+    /// [`AgentError::Cap`] when the slot was the stream `key` held, `key`
+    /// detached meanwhile and every stream is taken now.
+    pub fn attach(&self, slot: AttachSlot, id: SessionId) -> Result<(), AgentError> {
+        let mut book = self.book();
+        let mut slot = slot;
+        let reserved = slot.counted;
+        if slot.counted {
+            book.reserved -= 1;
+            slot.counted = false;
+        }
+        let key = slot.key.clone();
+        let held = book
+            .records
+            .get(&key)
+            .ok_or(AgentError::NotFound)?
+            .attached
+            .is_some();
+        if !reserved && !held && book.attached + book.reserved >= MAX_ATTACHED {
+            return Err(AgentError::Cap);
+        }
+        let record = book.records.get_mut(&key).ok_or(AgentError::NotFound)?;
+        let before = record.attached.replace(id);
+        if let Some(before) = before {
+            book.by_stream.remove(&before);
+        } else {
+            book.attached += 1;
+        }
+        book.by_stream.insert(id, key.clone());
+        self.publish(&book, &key);
+        drop(book);
+        // The record shows one stream, so the one it showed before is ended:
+        // left open it would keep a real stream the cap does not count, and
+        // a second attach of the same session could open as many as it liked.
+        // Its own end then reaches `stream_ended`, which ignores a stream
+        // that is not the current one.
+        if let Some(before) = before.filter(|&before| before != id) {
+            let _ = self.sessions.close(before);
+        }
+        Ok(())
+    }
+
+    /// The stream of `key` ended or was detached: the record stays, stale,
+    /// since its pane no longer reports (9.2-R13).
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`].
+    pub fn detach(&self, key: &SessionKey) -> Result<(), AgentError> {
+        let mut book = self.book();
+        let session = book.records.get(key).ok_or(AgentError::NotFound)?.attached;
+        if let Some(session) = session {
+            book.detach_current(session);
+            self.publish(&book, key);
+        }
+        Ok(())
+    }
+
+    /// The user confirmed `key` for one automatic send, whatever its
+    /// status: the next send to it passes once.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`].
+    pub fn confirm(&self, key: &SessionKey) -> Result<(), AgentError> {
+        let mut book = self.book();
+        if !book.records.contains_key(key) {
+            return Err(AgentError::NotFound);
+        }
+        book.confirmed.insert(key.clone());
+        Ok(())
+    }
+
+    /// Checks each target of an automatic send now, right before sending.
+    /// A stream that shows no agent passes. An agent's passes when its
+    /// status allows input or the user confirmed it; the next send uses a
+    /// confirmation up either way. An agent pane with no record is refused as
+    /// Unknown.
+    pub fn gate(&self, targets: &[SessionId]) -> Gated {
+        let mut book = self.book();
+        let mut gated = Gated::default();
+        for &id in targets {
+            let Some(key) = book.by_stream.get(&id).cloned() else {
+                let agent = self.sessions.meta(id).is_ok_and(|meta| meta.agent);
+                if agent {
+                    gated.skipped.push(GateSkip {
+                        id,
+                        key: None,
+                        refusal: Refusal::Unknown,
+                    });
+                } else {
+                    gated.allowed.push(id);
+                }
+                continue;
+            };
+            let checked = book
+                .records
+                .get(&key)
+                .map_or(Err(Refusal::Unknown), |record| {
+                    agent_gate::check(&record.state)
+                });
+            // A confirmation is for the next send, whatever the status then.
+            let confirmed = book.confirmed.remove(&key);
+            match checked {
+                Ok(()) => gated.allowed.push(id),
+                Err(_) if confirmed => gated.allowed.push(id),
+                Err(refusal) => gated.skipped.push(GateSkip {
+                    id,
+                    key: Some(key),
+                    refusal,
+                }),
+            }
+        }
+        gated
+    }
+
+    /// Sends the agent's cancel key to `key`: the user asked to stop.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`] and the runtime's.
+    pub async fn cancel(&self, key: &SessionKey) -> Result<(), AgentError> {
+        let (cli, mut pane, launch) = {
+            let book = self.book();
+            let record = book.records.get(key).ok_or(AgentError::NotFound)?;
+            (record.cli, record.pane, record.agent.clone())
+        };
+        // A start that could not say which pane is the agent's left it
+        // unknown. The host is asked now, after the key is verified, for the
+        // pane that carries the launch key the start tagged its pane with,
+        // and the pid of its process. A record with no launch key has no pane
+        // asked. A cancel is never sent to "the active pane" or to "the only
+        // pane": the answer serves this cancel and is not kept, and the key
+        // goes through the host's check of the server, the pane's id and pid
+        // and the tag. The tag only guards against mistakes: code running as
+        // the same user in the session can read the launch key and set it.
+        if pane.is_none()
+            && launch.is_some()
+            && let Ok(Some(found)) = self.runtime.locate_pane(key, launch.as_ref()).await
+        {
+            pane = Some(found);
+        }
+        Ok(self.runtime.cancel(key, cli, pane, launch.as_ref()).await?)
+    }
+
+    /// This device showed `key`'s result to the user.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`].
+    pub fn seen(&self, key: &SessionKey) -> Result<(), AgentError> {
+        self.update(key, |record| {
+            record.seen_serial = record.state.result_serial();
+        })
+    }
+
+    /// Whether `key` is an agent session: it has a record. What attaches such
+    /// a session flags it, so no password or agent forwarding goes to it.
+    pub fn is_agent(&self, key: &SessionKey) -> bool {
+        self.book().records.contains_key(key)
+    }
+
+    /// Follows the link to `host`: every time it stops being usable the
+    /// host's records go stale (9.2-R13), once per loss and never removed, and
+    /// when the link's owner drops the host, the runtime forgets what it kept
+    /// of unconfirmed starts there. The task holds the use case weakly and
+    /// ends with the link's status channel.
+    pub fn watch_link(
+        self: &Arc<Self>,
+        host: HostId,
+        mut status: watch::Receiver<LinkStatus>,
+    ) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut was_lost = false;
+            loop {
+                let lost = status.borrow_and_update().is_lost();
+                let Some(sessions) = weak.upgrade() else {
+                    return;
+                };
+                if lost && !was_lost {
+                    sessions.link_lost(&HostRef::Saved(host.clone()));
+                } else if !lost && was_lost {
+                    sessions.link_regained(&HostRef::Saved(host.clone()));
+                }
+                was_lost = lost;
+                drop(sessions);
+                if status.changed().await.is_err() {
+                    if let Some(sessions) = weak.upgrade() {
+                        let host = HostRef::Saved(host.clone());
+                        sessions.link_regained(&host);
+                        sessions.runtime.host_removed(&host);
+                    }
+                    return;
+                }
+            }
+        })
+    }
+
+    /// A stream of an agent session is attached: the record shows it
+    /// attached, and the pane's screen model starts reporting on it. `slot`
+    /// was reserved before the stream opened, so the cap held before any
+    /// stream opened; `session` is the stream. The screen model's signals
+    /// feed [`Self::pane`] until the stream ends. A pane's status comes from
+    /// its screen; the host's hook journal and the process check are other
+    /// sources, which have no production reader yet and so are not fed here.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`] when the record went or the session ended
+    /// meanwhile, and [`AgentError::Cap`]; nothing stays attached then.
+    pub fn stream_started(
+        self: &Arc<Self>,
+        slot: AttachSlot,
+        session: SessionId,
+        stream: &StreamHandle,
+        screens: &dyn ScreenModel,
+        size: TerminalSize,
+    ) -> Result<(), AgentError> {
+        let key = slot.key.clone();
+        self.attach(slot, session)?;
+        // A stream that ended before it was registered had no record to
+        // detach: the flag is set before the end looks for the record and
+        // read after the stream was registered, so one of the two sees the
+        // other.
+        if stream.has_ended() {
+            self.stream_ended(session);
+            return Err(AgentError::NotFound);
+        }
+        let agent = self
+            .book()
+            .records
+            .get(&key)
+            .and_then(|record| record.cli)
+            .map_or("unknown", AgentCli::id);
+        let (signals, mut heard) = tokio::sync::mpsc::channel(64);
+        let tap = screens.watch(&key.host, agent, size, signals);
+        if self
+            .sessions
+            .set_tap(session, TapKind::Agent, Some(tap))
+            .is_err()
+        {
+            self.stream_ended(session);
+            return Err(AgentError::NotFound);
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(signal) = heard.recv().await {
+                let Some(sessions) = weak.upgrade() else {
+                    return;
+                };
+                if sessions.pane(session, &signal).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// The stream `session` ended or the connection of it was lost: its
+    /// record stays, detached and stale, since its pane no longer reports
+    /// (9.2-R13). A stream that is not the record's current one, replaced by
+    /// a later attach, changes nothing.
+    pub fn stream_ended(&self, session: SessionId) {
+        let mut book = self.book();
+        if let Some(key) = book.detach_current(session) {
+            self.publish(&book, &key);
+        }
+    }
+
+    /// `inner` as the sink of a stream the lifecycle follows: the output and
+    /// the end pass through, and the end detaches the record. The handle is
+    /// where the stream's id goes once the session is attached.
+    pub fn sink<S: OutputSink>(self: &Arc<Self>, inner: S) -> (StreamSink<S>, Arc<StreamHandle>) {
+        let handle = Arc::new(StreamHandle::default());
+        (
+            StreamSink {
+                inner,
+                sessions: Arc::downgrade(self),
+                handle: Arc::clone(&handle),
+            },
+            handle,
+        )
+    }
+
+    /// Every row now.
+    pub fn rows(&self) -> Vec<AgentRow> {
+        self.book().rows()
+    }
+
+    /// Streams the list: every row first, then each change.
+    pub fn subscribe(&self) -> AgentList {
+        let book = self.book();
+        AgentList {
+            first: Some(book.rows()),
+            changes: self.changes.subscribe(),
+            book: Arc::clone(&self.book),
+        }
+    }
+}
+
+/// A stream's sink that tells the use case when the stream ends. See
+/// [`AgentSessions::sink`].
+#[derive(Debug)]
+pub struct StreamSink<S> {
+    inner: S,
+    sessions: std::sync::Weak<AgentSessions>,
+    handle: Arc<StreamHandle>,
+}
+
+/// What a [`StreamSink`] shares with the code that attaches its stream: the
+/// stream's id once the session exists, and whether the stream ended already.
+/// The end can come before the id is known, or before the record shows the
+/// stream; the flag keeps it, and [`AgentSessions::stream_started`] reads it
+/// after registering the stream.
+#[derive(Debug, Default)]
+pub struct StreamHandle {
+    session: std::sync::OnceLock<SessionId>,
+    ended: std::sync::atomic::AtomicBool,
+}
+
+impl StreamHandle {
+    /// Records the id of the stream's session, once.
+    ///
+    /// # Errors
+    /// The id given, when one was set already.
+    pub fn set(&self, session: SessionId) -> Result<(), SessionId> {
+        self.session.set(session)
+    }
+
+    /// Whether the stream ended already.
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl<S> StreamSink<S> {
+    fn ended(&self) {
+        // The flag first: a stream that is registered after this point reads
+        // it, and one registered before is found below.
+        self.handle
+            .ended
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let (Some(sessions), Some(session)) =
+            (self.sessions.upgrade(), self.handle.session.get())
+        {
+            sessions.stream_ended(*session);
+        }
+    }
+}
+
+impl<S: OutputSink> OutputSink for StreamSink<S> {
+    fn send_output(&self, batch: Vec<u8>) -> Result<(), SinkClosed> {
+        let sent = self.inner.send_output(batch);
+        if sent.is_err() {
+            // The view closed: the session ends its stream without a word to
+            // the sink (`Pump::deliver`), so this is the only place the end
+            // is certain.
+            self.ended();
+        }
+        sent
+    }
+
+    fn send_exit(&self, code: Option<u32>) {
+        self.inner.send_exit(code);
+        self.ended();
+    }
+
+    fn send_lost(&self) {
+        self.inner.send_lost();
+        self.ended();
+    }
+}
+
+/// One of the [`MAX_ATTACHED`] streams, reserved for one attach. Dropped
+/// before [`AgentSessions::attach`], it frees the stream.
+#[derive(Debug)]
+pub struct AttachSlot {
+    book: Arc<Mutex<Book>>,
+    key: SessionKey,
+    counted: bool,
+}
+
+impl Drop for AttachSlot {
+    fn drop(&mut self) {
+        if self.counted {
+            self.book
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reserved -= 1;
+        }
+    }
+}
+
+/// A subscription to the list.
+#[derive(Debug)]
+pub struct AgentList {
+    first: Option<Vec<AgentRow>>,
+    changes: broadcast::Receiver<AgentChange>,
+    book: Arc<Mutex<Book>>,
+}
+
+impl AgentList {
+    /// The next event; `None` once the use case is gone. A subscriber that
+    /// fell more than [`CHANGES`] behind gets every row again.
+    pub async fn next(&mut self) -> Option<ListEvent> {
+        if let Some(rows) = self.first.take() {
+            return Some(ListEvent::Rows(rows));
+        }
+        match self.changes.recv().await {
+            Ok(change) => Some(ListEvent::Change(change)),
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+                // Changes queued before this read are in the rows.
+                self.changes = self.changes.resubscribe();
+                Some(ListEvent::Rows(book.rows()))
+            }
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+}

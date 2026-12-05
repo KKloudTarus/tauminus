@@ -32,6 +32,12 @@ pub struct AttachRequest {
     /// this run created.
     pub witness: Option<u64>,
     pub size: TerminalSize,
+    /// The session runs an agent: tmux's own client on a PTY carries it, never
+    /// control mode, with agent forwarding off whatever the host's setting and
+    /// the session flagged, so no password is filled into it (spec 27-R8,
+    /// ADR 0038). The backend decides this from its records of agent
+    /// sessions, never from the view.
+    pub agent: bool,
 }
 
 /// How an attached session reaches the view.
@@ -257,10 +263,19 @@ impl TmuxSessions {
             let identity = match found {
                 Some(identity) => identity,
                 None => match access
-                    .create_tmux_session(&login.host, &connection, name, folder, token, &sent)
+                    .create_tmux_session(
+                        &login.host,
+                        &connection,
+                        name,
+                        folder,
+                        token,
+                        None,
+                        &sent,
+                        None,
+                    )
                     .await
                 {
-                    Ok(identity) => identity,
+                    Ok((identity, _)) => identity,
                     // The reply was lost or cannot be read: the session may
                     // exist. Ask again; what cannot be settled stays the error.
                     Err(
@@ -289,6 +304,7 @@ impl TmuxSessions {
                 key: identity.key,
                 witness: Some(identity.created_seconds),
                 size,
+                agent: false,
             };
             let attached = self
                 .attach_on(&connection, login, request, topology, sink, access)
@@ -299,7 +315,7 @@ impl TmuxSessions {
             });
             Ok(attached)
         };
-        let result = interruptible(&sent, revoked, login, create).await;
+        let result = interruptible(&sent, revoked, login.sign_in_changed(), create).await;
         match (result, lock(made).clone()) {
             (Err(cause), Some(identity)) => Err(TmuxError::Created {
                 key: identity.key,
@@ -404,7 +420,7 @@ impl TmuxSessions {
         interruptible(
             &sent,
             revoked,
-            login,
+            login.sign_in_changed(),
             access.run_guarded_tmux(&login.host, &connection, &identity, &action, &sent),
         )
         .await
@@ -423,6 +439,20 @@ impl TmuxSessions {
             .probe_tmux_session(&login.host, connection, &request.key, request.witness)
             .await?;
         let (key, created) = (request.key.clone(), probe.created);
+        // A session that carries the agent marker is an agent's, whether or
+        // not this run started it: the backend's records are in memory and a
+        // restart empties them.
+        let identity = TmuxSessionIdentity {
+            key: request.key.clone(),
+            created_seconds: probe.created,
+        };
+        let marked = access
+            .agent_marked(&login.host, connection, &identity)
+            .await?;
+        let request = AttachRequest {
+            agent: request.agent || marked,
+            ..request
+        };
         match self
             .attach_probed(connection, login, request, probe, topology, sink)
             .await
@@ -476,15 +506,24 @@ impl TmuxSessions {
             witness: probe.created,
             how,
         };
-        if choose_path(probe.version, utf8, &probe.window_panes) == AttachPath::Control {
-            let command = verified_tmux_attach(&identity, Attach::Control).ok_or_else(|| {
+        // An agent session is one terminal: tmux's own client carries it.
+        if !request.agent
+            && choose_path(probe.version, utf8, &probe.window_panes) == AttachPath::Control
+        {
+            let command = verified_tmux_attach(
+                &identity,
+                Attach::Control {
+                    agent: request.agent,
+                },
+            )
+            .ok_or_else(|| {
                 TmuxError::CheckFailed("The session identity is not a tmux one.".into())
             })?;
             let stream = tokio::time::timeout(ANSWER, connection.open_control(&command))
                 .await
                 .map_err(|_| TmuxError::CheckFailed("The host did not answer.".into()))??;
             match self
-                .open_client(login, request.size, topology, stream, true)
+                .open_client(login, request.size, topology, stream, true, request.agent)
                 .await
             {
                 Ok(opened) => return Ok(attached(AttachedHow::Control(opened))),
@@ -501,11 +540,16 @@ impl TmuxSessions {
             Attach::Pty {
                 utf8,
                 nonce: &nonce,
+                agent: request.agent,
             },
         )
         .ok_or_else(|| TmuxError::CheckFailed("The session identity is not a tmux one.".into()))?;
         let slot = self.sessions.reserve()?;
-        let mut options = login.target.session.clone();
+        let mut options = if request.agent {
+            crate::ssh::agent_options(&login.target.session)
+        } else {
+            login.target.session.clone()
+        };
         options.command = Some(command);
         let stream = tokio::time::timeout(ANSWER, connection.open_shell(request.size, &options))
             .await
@@ -524,6 +568,7 @@ impl TmuxSessions {
                 kind: SessionKind::Ssh,
                 host: Some(login.saved()),
                 transfers: false,
+                agent: request.agent,
             },
         );
         Ok(attached(AttachedHow::Pty(session)))
@@ -537,10 +582,10 @@ impl TmuxSessions {
 /// `LoginChanged`, which say that nothing happened. Before the dispatch they
 /// are what they say. The cell is shared, so the branch that wins cannot
 /// forget what the operation did. ADR 0044, "Interrupted End".
-async fn interruptible<T>(
+pub(crate) async fn interruptible<T>(
     sent: &AtomicBool,
     revoked: impl Future<Output = ()>,
-    login: &Login,
+    sign_in_changed: impl Future<Output = ()>,
     operation: impl Future<Output = Result<T, TmuxError>>,
 ) -> Result<T, TmuxError> {
     let interrupted = |cause: ConnectError| {
@@ -553,7 +598,7 @@ async fn interruptible<T>(
     tokio::select! {
         biased;
         () = revoked => Err(interrupted(ConnectError::HostDisabled)),
-        () = login.sign_in_changed() => Err(interrupted(ConnectError::LoginChanged)),
+        () = sign_in_changed => Err(interrupted(ConnectError::LoginChanged)),
         result = operation => result,
     }
 }

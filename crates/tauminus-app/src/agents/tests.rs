@@ -1,0 +1,1780 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use tauminus_domain::agent_journal::Position;
+use tauminus_domain::agent_status::{Activity, HookReport, InputKind, Stamp};
+use tauminus_domain::{
+    HostId, LaunchPane, PaneId, RuntimeId, RuntimeInstance, SessionKind, SessionMeta,
+};
+use tokio::sync::mpsc;
+
+use super::*;
+use crate::SessionConfig;
+use crate::ports::{BoxFuture, OutputSink, SinkClosed, TerminalStream, Terminator};
+
+/// The pane an agent was launched in, with a pid that follows its id.
+fn launch_pane(id: u32) -> LaunchPane {
+    LaunchPane {
+        id: PaneId(id),
+        pid: 5000 + id,
+    }
+}
+
+/// A cancel as the runtime got it: the key, the agent and the pane.
+type Cancel = (SessionKey, Option<AgentCli>, Option<LaunchPane>);
+
+/// Starts sessions `$1`, `$2`, … on the host asked, with launch keys that
+/// count up too, and records every start and cancel.
+
+#[derive(Default)]
+struct FakeRuntime {
+    next: AtomicU8,
+    starts: Mutex<Vec<AgentStart>>,
+    cancels: Mutex<Vec<Cancel>>,
+    /// Every start answers with this launch key, whatever the count.
+    same_agent: Mutex<Option<LaunchToken>>,
+    /// The starts could not say which pane the agent runs in.
+    no_pane: std::sync::atomic::AtomicBool,
+    /// Every time the runtime was asked for a pane.
+    located: Mutex<Vec<SessionKey>>,
+    /// The launch key each of those asks, and each cancel carried.
+    located_for: Mutex<Vec<Option<LaunchToken>>>,
+    launches: Mutex<Vec<Option<LaunchToken>>>,
+    /// The next starts answer that the host is full, until reconciled.
+    full: std::sync::atomic::AtomicBool,
+    /// What reconciling finds, one session at a time.
+    reconciled: Mutex<Vec<crate::ports::Reconciled>>,
+    /// Every time a reconcile was asked, and the hosts removed.
+    reconciles: Mutex<usize>,
+    removed: Mutex<Vec<HostRef>>,
+}
+
+impl AgentRuntime for FakeRuntime {
+    fn start<'a>(
+        &'a self,
+        start: &'a AgentStart,
+    ) -> BoxFuture<'a, Result<crate::ports::AgentStarted, AgentRuntimeError>> {
+        Box::pin(async move {
+            if self.full.load(Ordering::Relaxed) {
+                self.starts.lock().unwrap().push(start.clone());
+                return Err(AgentRuntimeError::Full(
+                    "web has 16 unconfirmed starts".into(),
+                ));
+            }
+            let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+            self.starts.lock().unwrap().push(start.clone());
+            let agent = self.same_agent.lock().unwrap().clone();
+            Ok(crate::ports::AgentStarted {
+                key: key_on(&start.host, n),
+                agent: agent.unwrap_or_else(|| token(n)),
+                // As the real runtime: Claude Code's new conversation gets an id.
+                conversation: (start.cli == AgentCli::ClaudeCode && start.resume.is_none()).then(
+                    || AgentRef::parse(&format!("00000000-0000-4000-8000-{n:012x}")).unwrap(),
+                ),
+                pane: (!self.no_pane.load(Ordering::Relaxed))
+                    .then_some(launch_pane(u32::from(n) * 10)),
+            })
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        cli: Option<AgentCli>,
+        pane: Option<LaunchPane>,
+        launch: Option<&'a LaunchToken>,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        self.launches.lock().unwrap().push(launch.cloned());
+        self.cancels.lock().unwrap().push((key.clone(), cli, pane));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn locate_pane<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        launch: Option<&'a LaunchToken>,
+    ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
+        self.located.lock().unwrap().push(key.clone());
+        self.located_for.lock().unwrap().push(launch.cloned());
+        Box::pin(async { Ok(Some(launch_pane(77))) })
+    }
+
+    fn reconcile_one<'a>(
+        &'a self,
+        _host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Option<crate::ports::Reconciled>, AgentRuntimeError>> {
+        *self.reconciles.lock().unwrap() += 1;
+        let found = {
+            let mut found = self.reconciled.lock().unwrap();
+            (!found.is_empty()).then(|| found.remove(0))
+        };
+        if found.is_some() {
+            // What was found frees a place: the host is no longer full.
+            self.full.store(false, Ordering::Relaxed);
+        }
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn host_removed(&self, host: &HostRef) {
+        self.removed.lock().unwrap().push(host.clone());
+    }
+}
+
+fn host(name: &str) -> HostRef {
+    HostRef::Saved(HostId::parse(name).unwrap())
+}
+
+fn key_on(host: &HostRef, n: u8) -> SessionKey {
+    SessionKey::new(
+        host.clone(),
+        RuntimeInstance::tmux(4242, 1_700_000_000),
+        RuntimeId::parse(&format!("${n}")).unwrap(),
+    )
+}
+
+fn token(n: u8) -> LaunchToken {
+    LaunchToken::from_bytes([n; 16])
+}
+
+fn project() -> ProjectId {
+    ProjectId::parse("web").unwrap()
+}
+
+fn request(on: &HostRef) -> StartRequest {
+    StartRequest {
+        host: on.clone(),
+        cli: AgentCli::ClaudeCode,
+        args: Vec::new(),
+        project: Some(project()),
+        folder: Some("/srv/web".into()),
+        executable: None,
+    }
+}
+
+const HOOKS: Tracking = Tracking {
+    hooks: true,
+    screens: false,
+};
+
+struct World {
+    agents: Arc<AgentSessions>,
+    runtime: Arc<FakeRuntime>,
+    sessions: Arc<SessionManager>,
+}
+
+fn world() -> World {
+    let runtime = Arc::new(FakeRuntime::default());
+    let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+    let agents = Arc::new(AgentSessions::new(
+        Arc::clone(&runtime) as Arc<dyn AgentRuntime>,
+        Arc::clone(&sessions),
+        || HostTime(7),
+    ));
+    World {
+        agents,
+        runtime,
+        sessions,
+    }
+}
+
+/// A hook line of launch `n` with sequence number `seq`.
+fn hook(n: u8, seq: u64, report: HookReport) -> JournalItem {
+    JournalItem::Evidence {
+        agent: token(n),
+        evidence: Evidence::Hook(
+            Stamp {
+                seq,
+                at: HostTime(seq),
+            },
+            report,
+        ),
+        position: Position {
+            generation: 1,
+            offset: seq * 100,
+        },
+    }
+}
+
+fn row(agents: &AgentSessions, key: &SessionKey) -> AgentRow {
+    agents
+        .rows()
+        .into_iter()
+        .find(|row| &row.key == key)
+        .unwrap()
+}
+
+/// Attaches `key` to the made-up stream `id`.
+fn attach(agents: &AgentSessions, key: &SessionKey, id: u64) {
+    let slot = agents.reserve(key).unwrap();
+    agents.attach(slot, SessionId::new(id)).unwrap();
+}
+
+/// A started agent on a host whose hooks report, attached to stream `id`
+/// and idle by its hook.
+async fn idle_agent(world: &World, on: &HostRef, id: u64) -> SessionKey {
+    world.agents.set_tracking(on, HOOKS);
+    let key = world.agents.start(request(on)).await.unwrap();
+    let n = world.runtime.next.load(Ordering::Relaxed);
+    world.agents.journal(on, hook(n, 1, HookReport::Idle));
+    attach(&world.agents, &key, id);
+    key
+}
+
+#[tokio::test]
+async fn two_sessions_of_one_agent_in_one_project_are_two_records_and_never_merge() {
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    let first = world.agents.start(request(&web)).await.unwrap();
+    let second = world.agents.start(request(&web)).await.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(world.agents.rows().len(), 2);
+
+    // Evidence of one launch changes its own record only.
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    assert_eq!(
+        row(&world.agents, &first).state.activity(),
+        Activity::Working
+    );
+    assert_eq!(
+        row(&world.agents, &second).state.activity(),
+        Activity::Starting
+    );
+
+    // One conversation reference on both is no reason to merge them.
+    let conversation = AgentRef::parse("c0ffee").unwrap();
+    world
+        .agents
+        .set_conversation(&first, conversation.clone())
+        .unwrap();
+    world
+        .agents
+        .set_conversation(&second, conversation)
+        .unwrap();
+    assert_eq!(world.agents.rows().len(), 2);
+
+    // A key the runtime gives twice does not replace the record.
+    assert!(matches!(
+        world.agents.discovered(first.clone(), None, None, None),
+        Err(AgentError::Duplicate)
+    ));
+    assert_eq!(
+        row(&world.agents, &first).state.activity(),
+        Activity::Working
+    );
+}
+
+/// A host the runtime says is full is reconciled before the start is tried
+/// once more: a session found is a row, none is ended, and a host that is
+/// still full refuses with the runtime's words.
+#[tokio::test]
+async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
+    let world = world();
+    let web = host("web");
+    world.runtime.full.store(true, Ordering::Relaxed);
+    let found = key_on(&web, 50);
+    world
+        .runtime
+        .reconciled
+        .lock()
+        .unwrap()
+        .push(crate::ports::Reconciled {
+            cli: AgentCli::Codex,
+            folder: Some("/srv/db".into()),
+            project: Some(project()),
+            started: crate::ports::AgentStarted {
+                key: found.clone(),
+                agent: token(50),
+                conversation: None,
+                pane: Some(launch_pane(5)),
+            },
+        });
+    let started = world.agents.start(request(&web)).await.unwrap();
+    assert_eq!(world.agents.rows().len(), 2);
+    assert_eq!(row(&world.agents, &found).cli, Some(AgentCli::Codex));
+    assert_eq!(row(&world.agents, &found).project, Some(project()));
+    assert!(world.agents.rows().iter().any(|r| r.key == started));
+    // The found session's hook line reaches it: its launch key is recorded.
+    world.agents.journal(&web, hook(50, 1, HookReport::Working));
+    assert_eq!(
+        row(&world.agents, &found).state.activity(),
+        Activity::Working
+    );
+
+    // Still full, nothing to reconcile: refused with the runtime's words.
+    world.runtime.full.store(true, Ordering::Relaxed);
+    let refused = world.agents.start(request(&web)).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(AgentError::Runtime(AgentRuntimeError::Full(_)))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(world.agents.rows().len(), 2);
+}
+
+/// A session whose stream was attached before the start's answer came has a
+/// bare row. The retry that adopts the session fills it instead of failing
+/// for good with a duplicate.
+#[tokio::test]
+async fn adopting_a_session_that_has_a_bare_row_fills_it_and_keeps_one_row() {
+    let world = world();
+    let web = host("web");
+    let key = key_on(&web, 1);
+    world
+        .agents
+        .discovered(key.clone(), None, None, None)
+        .unwrap();
+    assert_eq!(row(&world.agents, &key).cli, None);
+
+    let adopted = world.agents.start(request(&web)).await.unwrap();
+    assert_eq!(adopted, key);
+    assert_eq!(world.agents.rows().len(), 1);
+    let shown = row(&world.agents, &key);
+    assert_eq!(shown.cli, Some(AgentCli::ClaudeCode));
+    assert_eq!(shown.project, Some(project()));
+    assert!(shown.conversation.is_some());
+    // The launch key is the row's: the agent's hook reaches it.
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+    // The pane is known, so a cancel goes to it and asks nobody.
+    world.agents.cancel(&key).await.unwrap();
+    assert_eq!(
+        world.runtime.cancels.lock().unwrap()[0],
+        (
+            key.clone(),
+            Some(AgentCli::ClaudeCode),
+            Some(launch_pane(10))
+        )
+    );
+    assert!(world.runtime.located.lock().unwrap().is_empty());
+    // And the conversation can be resumed.
+    world.agents.resume(&key).await.unwrap();
+}
+
+/// A row that has a launch key of its own is another launch's: the start
+/// that meets it is a duplicate and the row is left as it was.
+#[tokio::test]
+async fn a_row_with_another_launch_key_is_not_filled_by_a_start() {
+    let world = world();
+    let web = host("web");
+    let key = key_on(&web, 1);
+    world
+        .agents
+        .discovered(key.clone(), Some(token(99)), None, None)
+        .unwrap();
+    let refused = world.agents.start(request(&web)).await;
+    assert!(matches!(refused, Err(AgentError::Duplicate)), "{refused:?}");
+    assert_eq!(world.agents.rows().len(), 1);
+    assert_eq!(row(&world.agents, &key).cli, None);
+    // The session the row names is not the runtime's to end.
+}
+
+#[tokio::test]
+async fn a_lost_link_marks_the_host_s_records_stale_and_removes_none() {
+    let world = world();
+    let (web, db) = (host("web"), host("db"));
+    let on_web = idle_agent(&world, &web, 1).await;
+    let other_on_web = world.agents.start(request(&web)).await.unwrap();
+    let on_db = idle_agent(&world, &db, 2).await;
+
+    world.agents.link_lost(&web);
+
+    assert_eq!(world.agents.rows().len(), 3);
+    for key in [&on_web, &other_on_web] {
+        let row = row(&world.agents, key);
+        assert!(row.state.is_stale(), "{key:?}");
+        // Neither finished nor cancelled: only marked.
+        assert_eq!(row.state.result(), None);
+    }
+    assert!(!row(&world.agents, &on_db).state.is_stale());
+    assert_eq!(row(&world.agents, &on_web).state.activity(), Activity::Idle);
+
+    // A detached session stays as well, stale.
+    world.agents.detach(&on_db).unwrap();
+    let detached = row(&world.agents, &on_db);
+    assert!(detached.state.is_stale());
+    assert_eq!(detached.attached, None);
+    assert_eq!(world.agents.rows().len(), 3);
+
+    // A hook line that comes while the link is down is dropped: it cannot
+    // clear the staleness the loss set.
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    assert!(row(&world.agents, &on_web).state.is_stale());
+    assert_eq!(row(&world.agents, &on_web).state.activity(), Activity::Idle);
+    // The link is back: the next hook line of the session makes it fresh.
+    world.agents.link_regained(&web);
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    assert!(!row(&world.agents, &on_web).state.is_stale());
+    assert_eq!(
+        row(&world.agents, &on_web).state.activity(),
+        Activity::Working
+    );
+}
+
+/// What is tracked is what reads now. The screen is tracked while the pane is
+/// attached and only then; hooks and the process check are not read in this
+/// build, and the row says so rather than "nothing reports" once the screen
+/// has.
+#[tokio::test]
+async fn a_row_tracks_the_screen_while_its_pane_is_attached_and_names_what_is_not_read() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let detached = row(&world.agents, &key).tracking;
+    assert!(!detached.reports_status());
+    assert!(
+        detached
+            .describe()
+            .starts_with("Nothing reports agent status")
+    );
+    assert!(detached.describe().contains("process exits are not read"));
+
+    attach(&world.agents, &key, 7);
+    let attached = row(&world.agents, &key).tracking;
+    assert!(attached.reports_status());
+    assert!(
+        attached
+            .describe()
+            .starts_with("The screen of the attached pane reports status")
+    );
+    assert!(
+        attached
+            .describe()
+            .contains("hook events and process exits are not read")
+    );
+    assert!(!attached.hooks);
+
+    // Detached again: nothing reads it, whatever it showed before.
+    world.agents.detach(&key).unwrap();
+    assert!(!row(&world.agents, &key).tracking.reports_status());
+}
+
+/// A detached agent's own sources still reach its row: its hook line by its
+/// launch key and its process exit by its session key, by the same single-step
+/// rules as a stream's report, and neither while the link is down.
+#[tokio::test]
+async fn a_detached_agent_s_hook_report_and_process_exit_update_its_row() {
+    use tauminus_domain::agent_status::{ExitCause, ProcessReport};
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    assert_eq!(row(&world.agents, &key).attached, None);
+
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+
+    // The link goes: a hook line and an exit that come are dropped.
+    world.agents.link_lost(&web);
+    world.agents.journal(&web, hook(1, 2, HookReport::Idle));
+    world
+        .agents
+        .process(
+            &key,
+            Stamp {
+                seq: 1,
+                at: HostTime(50),
+            },
+            ProcessReport::Exited(ExitCause::Exited { code: 1 }),
+        )
+        .unwrap();
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+    assert!(row(&world.agents, &key).state.is_stale());
+
+    // The link is back: the exit ends the run, and its turn is Interrupted.
+    world.agents.link_regained(&web);
+    world
+        .agents
+        .process(
+            &key,
+            Stamp {
+                seq: 2,
+                at: HostTime(60),
+            },
+            ProcessReport::Exited(ExitCause::Exited { code: 1 }),
+        )
+        .unwrap();
+    let ended = row(&world.agents, &key).state;
+    assert!(ended.has_exited());
+    assert_eq!(ended.activity(), Activity::Unknown);
+    assert!(matches!(
+        world.agents.process(
+            &key_on(&web, 77),
+            Stamp {
+                seq: 1,
+                at: HostTime(1)
+            },
+            ProcessReport::Running
+        ),
+        Err(AgentError::NotFound)
+    ));
+}
+
+/// The journal reader's channel feeds the rows for as long as it is open: the
+/// host says hooks are tracked then, and when it ends hooks are not tracked
+/// and every row of the host is stale by a gap that the next line of its
+/// launch ends.
+#[tokio::test]
+async fn a_followed_journal_feeds_the_rows_and_says_when_it_stops() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    assert!(!row(&world.agents, &key).tracking.hooks);
+
+    let (items, feed) = mpsc::channel(8);
+    let follower = world.agents.follow_journal(web.clone(), feed);
+    assert!(row(&world.agents, &key).tracking.hooks);
+    items.send(hook(1, 1, HookReport::Working)).await.unwrap();
+    for _ in 0..400 {
+        if row(&world.agents, &key).state.activity() == Activity::Working {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+
+    drop(items);
+    follower.await.unwrap();
+    let after = row(&world.agents, &key);
+    assert!(!after.tracking.hooks);
+    assert!(after.state.is_stale(), "events may have been missed");
+    assert_eq!(after.state.activity(), Activity::Working);
+}
+
+/// A reader that is replaced (the connection came back and a new one read
+/// the journal) is the current one; the old one stopping afterwards ends
+/// nothing that is the new one's: hooks stay tracked and no gap is marked.
+#[tokio::test]
+async fn an_older_journal_follower_stopping_after_a_newer_one_began_changes_nothing() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let (old_items, old_feed) = mpsc::channel(8);
+    let old = world.agents.follow_journal(web.clone(), old_feed);
+    let (new_items, new_feed) = mpsc::channel(8);
+    let new = world.agents.follow_journal(web.clone(), new_feed);
+    new_items
+        .send(hook(1, 1, HookReport::Working))
+        .await
+        .unwrap();
+    for _ in 0..400 {
+        if row(&world.agents, &key).state.activity() == Activity::Working {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    drop(old_items);
+    old.await.unwrap();
+    let after = row(&world.agents, &key);
+    assert!(after.tracking.hooks, "the new follower still reads");
+    assert!(!after.state.is_stale(), "no gap was marked");
+
+    drop(new_items);
+    new.await.unwrap();
+    assert!(!row(&world.agents, &key).tracking.hooks);
+}
+
+#[tokio::test]
+async fn a_host_without_any_status_source_lists_its_sessions_as_unknown_and_says_what_is_tracked() {
+    let world = world();
+    let bare = host("bare");
+    let started = world.agents.start(request(&bare)).await.unwrap();
+    let found = key_on(&bare, 9);
+    world
+        .agents
+        .discovered(found.clone(), None, Some(AgentCli::Codex), None)
+        .unwrap();
+    for key in [&started, &found] {
+        let row = row(&world.agents, key);
+        assert_eq!(row.state.activity(), Activity::Unknown);
+        assert!(!row.tracking.reports_status());
+        assert!(
+            row.tracking
+                .describe()
+                .starts_with("Nothing reports agent status")
+        );
+    }
+
+    // Where hooks report, a launch is Starting until they confirm it.
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    let launched = world.agents.start(request(&web)).await.unwrap();
+    let row = row(&world.agents, &launched);
+    assert_eq!(row.state.activity(), Activity::Starting);
+    assert_eq!(
+        row.tracking.describe(),
+        "Hook events report status; the pane is not attached, so its screen is not read, and process exits are not read"
+    );
+    // Every tracking says something different.
+    let all = [
+        Tracking::default(),
+        HOOKS,
+        Tracking {
+            hooks: false,
+            screens: true,
+        },
+        Tracking {
+            hooks: true,
+            screens: true,
+        },
+    ]
+    .map(Tracking::describe);
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_gate_refuses_a_needs_input_target_and_returns_it_in_the_skipped_list() {
+    let world = world();
+    let web = host("web");
+    let idle = idle_agent(&world, &web, 1).await;
+    let waiting = idle_agent(&world, &web, 2).await;
+    world.agents.journal(
+        &web,
+        hook(2, 2, HookReport::NeedsInput(Some(InputKind::Permission))),
+    );
+    // A stream that shows no agent is no business of the gate.
+    let plain = SessionId::new(99);
+
+    let gated = world
+        .agents
+        .gate(&[SessionId::new(1), SessionId::new(2), plain]);
+
+    assert_eq!(gated.allowed, [SessionId::new(1), plain]);
+    assert_eq!(
+        gated.skipped,
+        [GateSkip {
+            id: SessionId::new(2),
+            key: Some(waiting),
+            refusal: Refusal::NeedsInput,
+        }]
+    );
+    assert_eq!(row(&world.agents, &idle).state.activity(), Activity::Idle);
+}
+
+#[tokio::test]
+async fn the_gate_refuses_unknown_and_stale_targets_with_distinct_reasons() {
+    let world = world();
+    let (web, bare) = (host("web"), host("bare"));
+    let _fresh = idle_agent(&world, &web, 1).await;
+    let stale = idle_agent(&world, &web, 2).await;
+    world.agents.journal(
+        &web,
+        JournalItem::Gap {
+            agent: token(2),
+            last: 1,
+            next: 3,
+        },
+    );
+    let unknown = world.agents.start(request(&bare)).await.unwrap();
+    attach(&world.agents, &unknown, 3);
+
+    let gated = world
+        .agents
+        .gate(&[SessionId::new(1), SessionId::new(2), SessionId::new(3)]);
+
+    assert_eq!(gated.allowed, [SessionId::new(1)]);
+    let reasons: Vec<_> = gated
+        .skipped
+        .iter()
+        .map(|skip| (skip.key.clone().unwrap(), skip.refusal))
+        .collect();
+    assert_eq!(
+        reasons,
+        [(stale, Refusal::Stale), (unknown, Refusal::Unknown)]
+    );
+    assert_ne!(Refusal::Stale.reason(), Refusal::Unknown.reason());
+
+    // A lost link refuses the fresh one too, as stale.
+    world.agents.link_lost(&web);
+    let gated = world.agents.gate(&[SessionId::new(1)]);
+    assert_eq!(gated.skipped[0].refusal, Refusal::Stale);
+}
+
+#[tokio::test]
+async fn an_agent_pane_with_no_record_is_refused_as_unknown() {
+    struct Quiet;
+    impl OutputSink for Quiet {
+        fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _code: Option<u32>) {}
+    }
+    struct Nothing;
+    impl Terminator for Nothing {
+        fn terminate(&self) {}
+    }
+    let world = world();
+    let open = |agent| {
+        let (input, _drain) = mpsc::channel(8);
+        let (_keep, events) = mpsc::channel(8);
+        let stream = TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Nothing),
+        };
+        let meta = SessionMeta {
+            agent,
+            ..SessionMeta::of(SessionKind::Ssh)
+        };
+        world
+            .sessions
+            .attach(world.sessions.reserve().unwrap(), stream, Quiet, meta)
+    };
+    let agent_pane = open(true);
+    let plain = open(false);
+
+    let gated = world.agents.gate(&[agent_pane, plain]);
+
+    assert_eq!(gated.allowed, [plain]);
+    assert_eq!(
+        gated.skipped,
+        [GateSkip {
+            id: agent_pane,
+            key: None,
+            refusal: Refusal::Unknown,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_confirmation_allows_exactly_one_send_to_that_session() {
+    let world = world();
+    let web = host("web");
+    let waiting = idle_agent(&world, &web, 1).await;
+    let other = idle_agent(&world, &web, 2).await;
+    for n in [1, 2] {
+        world
+            .agents
+            .journal(&web, hook(n, 2, HookReport::NeedsInput(None)));
+    }
+    let both = [SessionId::new(1), SessionId::new(2)];
+
+    world.agents.confirm(&waiting).unwrap();
+    let first = world.agents.gate(&both);
+    let second = world.agents.gate(&both);
+
+    assert_eq!(first.allowed, [SessionId::new(1)]);
+    assert_eq!(first.skipped.len(), 1);
+    assert_eq!(first.skipped[0].key, Some(other));
+    assert_eq!(second.allowed, Vec::<SessionId>::new());
+    assert_eq!(second.skipped.len(), 2);
+
+    // A confirmation is for the next send, also when that one needed none.
+    world.agents.journal(&web, hook(1, 3, HookReport::Working));
+    world.agents.confirm(&waiting).unwrap();
+    assert_eq!(world.agents.gate(&both[..1]).allowed, both[..1]);
+    world
+        .agents
+        .journal(&web, hook(1, 4, HookReport::NeedsInput(None)));
+    assert_eq!(
+        world.agents.gate(&both[..1]).allowed,
+        Vec::<SessionId>::new()
+    );
+}
+
+#[tokio::test]
+async fn the_65th_attached_stream_is_refused_with_the_cap_while_detached_records_are_unlimited() {
+    let world = world();
+    let web = host("web");
+    let keys: Vec<SessionKey> = (1..=100)
+        .map(|n| {
+            let key = key_on(&web, n);
+            world
+                .agents
+                .discovered(key.clone(), Some(token(n)), Some(AgentCli::Codex), None)
+                .unwrap();
+            key
+        })
+        .collect();
+    assert_eq!(world.agents.rows().len(), 100);
+
+    for (id, key) in (1..).zip(&keys[..MAX_ATTACHED]) {
+        attach(&world.agents, key, id);
+    }
+    let refused = world.agents.reserve(&keys[MAX_ATTACHED]).unwrap_err();
+    assert!(matches!(refused, AgentError::Cap));
+    assert!(refused.to_string().contains("at most 64"));
+    // An attached session attaches again in its own slot.
+    attach(&world.agents, &keys[0], 500);
+
+    // A reservation counts until it is used or dropped.
+    world.agents.detach(&keys[1]).unwrap();
+    let slot = world.agents.reserve(&keys[MAX_ATTACHED]).unwrap();
+    assert!(matches!(
+        world.agents.reserve(&keys[MAX_ATTACHED + 1]),
+        Err(AgentError::Cap)
+    ));
+    drop(slot);
+    attach(&world.agents, &keys[MAX_ATTACHED + 1], 501);
+    assert_eq!(world.agents.rows().len(), 100);
+
+    // The slot of a held stream does not outlive a detach while every
+    // stream is taken.
+    let held = world.agents.reserve(&keys[0]).unwrap();
+    world.agents.detach(&keys[0]).unwrap();
+    attach(&world.agents, &keys[MAX_ATTACHED + 2], 502);
+    assert!(matches!(
+        world.agents.attach(held, SessionId::new(503)),
+        Err(AgentError::Cap)
+    ));
+}
+
+#[tokio::test]
+async fn the_list_streams_every_row_then_one_change_per_update() {
+    let world = world();
+    let web = host("web");
+    let first = idle_agent(&world, &web, 1).await;
+    let mut list = world.agents.subscribe();
+    let Some(ListEvent::Rows(rows)) = list.next().await else {
+        panic!("rows first");
+    };
+    assert_eq!(rows.len(), 1);
+
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    let Some(ListEvent::Change(AgentChange::Row(row))) = list.next().await else {
+        panic!("a change");
+    };
+    assert_eq!(row.key, first);
+    assert_eq!(row.state.activity(), Activity::Working);
+
+    world.agents.remove(&first).unwrap();
+    assert_eq!(
+        list.next().await,
+        Some(ListEvent::Change(AgentChange::Removed(first)))
+    );
+
+    // A subscriber far behind gets every row again.
+    let second = world.agents.start(request(&web)).await.unwrap();
+    for _ in 0..=CHANGES {
+        world.agents.seen(&second).unwrap();
+    }
+    let Some(ListEvent::Rows(rows)) = list.next().await else {
+        panic!("rows again");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, second);
+}
+
+#[tokio::test]
+async fn a_finished_turn_is_unseen_until_this_device_shows_it() {
+    let world = world();
+    let web = host("web");
+    let key = idle_agent(&world, &web, 1).await;
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    world.agents.journal(
+        &web,
+        hook(
+            1,
+            3,
+            HookReport::TurnEnded(tauminus_domain::agent_status::Outcome::Completed),
+        ),
+    );
+    assert!(row(&world.agents, &key).unseen);
+    world.agents.seen(&key).unwrap();
+    assert!(!row(&world.agents, &key).unseen);
+}
+
+#[tokio::test]
+async fn journal_items_reach_only_the_launch_they_name_on_its_own_host() {
+    let world = world();
+    let (web, db) = (host("web"), host("db"));
+    let on_web = idle_agent(&world, &web, 1).await;
+    let on_db = idle_agent(&world, &db, 2).await;
+
+    // A launch of another host, and one with no record, change nothing.
+    world.agents.journal(&db, hook(1, 2, HookReport::Working));
+    world.agents.journal(&web, hook(9, 2, HookReport::Working));
+    assert_eq!(row(&world.agents, &on_web).state.activity(), Activity::Idle);
+
+    // A restart makes every session of that host stale, none elsewhere.
+    world.agents.journal(&web, JournalItem::Restarted);
+    assert!(row(&world.agents, &on_web).state.is_stale());
+    assert!(!row(&world.agents, &on_db).state.is_stale());
+
+    // The screen of a pane feeds the same record; a gap there is stale.
+    world
+        .agents
+        .pane(SessionId::new(2), &PaneSignal::Gap)
+        .unwrap();
+    assert!(row(&world.agents, &on_db).state.is_stale());
+}
+
+#[tokio::test]
+async fn resume_starts_the_conversation_in_a_new_session_and_keeps_the_old_record() {
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    // The runtime gave the new Claude Code conversation its id at the start,
+    // so the record can name it: no evidence is needed first.
+    let old = world.agents.start(request(&web)).await.unwrap();
+    let conversation = AgentRef::parse("00000000-0000-4000-8000-000000000001").unwrap();
+    assert_eq!(
+        row(&world.agents, &old).conversation,
+        Some(conversation.clone())
+    );
+
+    let new = world.agents.resume(&old).await.unwrap();
+
+    // A resume is another session with its own key and row, and the first
+    // row stays as it was, with its conversation.
+    assert_ne!(new, old);
+    assert_eq!(world.agents.rows().len(), 2);
+    assert_eq!(
+        row(&world.agents, &old).conversation,
+        Some(conversation.clone())
+    );
+    let starts = world.runtime.starts.lock().unwrap().clone();
+    assert_eq!(starts[1].resume, Some(conversation.clone()));
+    assert_eq!(starts[1].folder.as_deref(), Some("/srv/web"));
+    let row = row(&world.agents, &new);
+    assert_eq!(row.conversation, Some(conversation));
+    assert_eq!(row.project, Some(project()));
+}
+
+#[tokio::test]
+async fn an_agent_whose_reference_is_not_known_at_launch_cannot_resume_until_one_is_stored() {
+    let world = world();
+    let web = host("web");
+    // Codex gives no id at launch: the record has none, and a resume says so.
+    let mut codex = request(&web);
+    codex.cli = AgentCli::Codex;
+    let old = world.agents.start(codex).await.unwrap();
+    assert_eq!(row(&world.agents, &old).conversation, None);
+    assert!(matches!(
+        world.agents.resume(&old).await,
+        Err(AgentError::NoConversation)
+    ));
+    assert_eq!(world.agents.rows().len(), 1);
+    assert_eq!(world.runtime.starts.lock().unwrap().len(), 1);
+    // A reference that evidence stores later makes it resumable.
+    let conversation = AgentRef::parse("c0ffee").unwrap();
+    world
+        .agents
+        .set_conversation(&old, conversation.clone())
+        .unwrap();
+    let new = world.agents.resume(&old).await.unwrap();
+    assert_eq!(row(&world.agents, &new).conversation, Some(conversation));
+}
+
+#[tokio::test]
+async fn cancel_goes_to_the_runtime_for_a_known_session_only() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    world.agents.cancel(&key).await.unwrap();
+    assert!(matches!(
+        world.agents.cancel(&key_on(&web, 42)).await,
+        Err(AgentError::NotFound)
+    ));
+    // A session found without a launch of ours has no known agent.
+    let found = key_on(&web, 50);
+    world
+        .agents
+        .discovered(found.clone(), None, None, None)
+        .unwrap();
+    world.agents.cancel(&found).await.unwrap();
+    assert!(world.runtime.located.lock().unwrap().is_empty());
+    assert_eq!(
+        *world.runtime.launches.lock().unwrap(),
+        [Some(token(1)), None],
+        "the launch key goes with each cancel"
+    );
+    assert_eq!(
+        *world.runtime.cancels.lock().unwrap(),
+        [
+            (key, Some(AgentCli::ClaudeCode), Some(launch_pane(10))),
+            // A session found without a launch has no launch key, so no pane
+            // can be proven the agent's: none is asked for and none is sent to.
+            (found, None, None)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_key_with_a_record_is_an_agent_session_and_one_without_is_not() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    assert!(world.agents.is_agent(&key));
+    assert!(!world.agents.is_agent(&key_on(&web, 42)));
+    world.agents.remove(&key).unwrap();
+    assert!(!world.agents.is_agent(&key));
+}
+
+/// A launch key that a record has already is no reason to end the session a
+/// start made: nothing proves it unused, since the user may have attached it.
+/// It is listed without the key, so the hook lines of the first launch stay
+/// with the first. A session key that has a record is that same session.
+#[tokio::test]
+async fn a_launch_key_that_is_known_lists_the_new_session_without_it_and_ends_nothing() {
+    let world = world();
+    let web = host("web");
+    let first = world.agents.start(request(&web)).await.unwrap();
+
+    *world.runtime.same_agent.lock().unwrap() = Some(token(1));
+    let second = world.agents.start(request(&web)).await.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(world.agents.rows().len(), 2);
+    // The hook line of the key reaches the first launch and not the second.
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    assert_eq!(
+        row(&world.agents, &first).state.activity(),
+        Activity::Working
+    );
+    assert_ne!(
+        row(&world.agents, &second).state.activity(),
+        Activity::Working
+    );
+
+    // The runtime answers with a key that has a record: that is the same
+    // session, which stays, and the start is a duplicate.
+    let runtime = Arc::new(FakeRuntimeAnswer {
+        key: Some(first.clone()),
+        ..FakeRuntimeAnswer::default()
+    });
+    let agents = AgentSessions::new(
+        Arc::clone(&runtime) as Arc<dyn AgentRuntime>,
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        || HostTime(1),
+    );
+    agents.start(request(&web)).await.unwrap();
+    let duplicate = agents.start(request(&web)).await;
+    assert!(matches!(duplicate, Err(AgentError::Duplicate)));
+    assert_eq!(agents.rows().len(), 1);
+}
+
+/// A runtime that always answers with one session key and a fresh launch key.
+#[derive(Default)]
+struct FakeRuntimeAnswer {
+    key: Option<SessionKey>,
+    next: AtomicU8,
+}
+
+impl AgentRuntime for FakeRuntimeAnswer {
+    fn start<'a>(
+        &'a self,
+        _start: &'a AgentStart,
+    ) -> BoxFuture<'a, Result<crate::ports::AgentStarted, AgentRuntimeError>> {
+        let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let key = self.key.clone().unwrap();
+        Box::pin(async move {
+            Ok(crate::ports::AgentStarted {
+                key,
+                agent: token(n),
+                conversation: None,
+                pane: None,
+            })
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _cli: Option<AgentCli>,
+        _pane: Option<LaunchPane>,
+        _launch: Option<&'a LaunchToken>,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn locate_pane<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _launch: Option<&'a LaunchToken>,
+    ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn reconcile_one<'a>(
+        &'a self,
+        _host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Option<crate::ports::Reconciled>, AgentRuntimeError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn host_removed(&self, _host: &HostRef) {}
+}
+
+/// A start that could not say the agent's pane leaves it unknown; each cancel
+/// asks the host for it and sends to that pane. The answer is the session's
+/// only pane, which nothing says is the agent's, so it is not kept.
+#[tokio::test]
+async fn a_cancel_finds_the_pane_a_start_could_not_say_and_does_not_keep_it() {
+    let world = world();
+    let web = host("web");
+    world.runtime.no_pane.store(true, Ordering::Relaxed);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    assert_eq!(world.runtime.located.lock().unwrap().len(), 0);
+
+    world.agents.cancel(&key).await.unwrap();
+    world.agents.cancel(&key).await.unwrap();
+
+    // Asked each time, with the launch key the pane must carry, and both
+    // cancels went to the pane that was found.
+    assert_eq!(
+        *world.runtime.located.lock().unwrap(),
+        [key.clone(), key.clone()]
+    );
+    assert_eq!(
+        *world.runtime.located_for.lock().unwrap(),
+        [Some(token(1)), Some(token(1))]
+    );
+    let cancels = world.runtime.cancels.lock().unwrap();
+    assert_eq!(cancels.len(), 2);
+    assert!(
+        cancels
+            .iter()
+            .all(|(_, _, pane)| *pane == Some(launch_pane(77)))
+    );
+}
+
+/// A pane the start named is used as it is, and not asked for again.
+#[tokio::test]
+async fn a_cancel_of_a_known_pane_asks_the_host_nothing() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    world.agents.cancel(&key).await.unwrap();
+    assert_eq!(*world.runtime.located.lock().unwrap(), []);
+}
+
+// The staleness of a row. The invariant: a row is stale if its host's link
+// was down when the row was made or has been down since, and it stays so
+// until evidence says otherwise; a row made while the link is up and never
+// followed by a loss is fresh. These tests run every ordering of a row being
+// made, a loss and a regain, up to six events.
+
+#[derive(Clone, Copy, Debug)]
+enum LinkEvent {
+    /// A session is started and its row made.
+    Row,
+    Lost,
+    Regained,
+}
+
+#[tokio::test]
+async fn every_ordering_of_rows_losses_and_regains_leaves_each_row_as_stale_as_its_history() {
+    const EVENTS: [LinkEvent; 3] = [LinkEvent::Row, LinkEvent::Lost, LinkEvent::Regained];
+    let mut sequences: Vec<Vec<LinkEvent>> = vec![Vec::new()];
+    let mut layer: Vec<Vec<LinkEvent>> = vec![Vec::new()];
+    for _ in 0..6 {
+        let mut next = Vec::new();
+        for sequence in &layer {
+            for event in EVENTS {
+                let mut longer = sequence.clone();
+                longer.push(event);
+                next.push(longer);
+            }
+        }
+        sequences.extend(next.iter().cloned());
+        layer = next;
+    }
+    assert_eq!(sequences.len(), 1 + 3 + 9 + 27 + 81 + 243 + 729);
+    let web = host("web");
+    for sequence in sequences {
+        let world = world();
+        let mut down = false;
+        // For each row, whether it should be stale.
+        let mut expected: Vec<(SessionKey, bool)> = Vec::new();
+        for (at, event) in sequence.iter().enumerate() {
+            match event {
+                LinkEvent::Row => {
+                    let key = world.agents.start(request(&web)).await.unwrap();
+                    expected.push((key, down));
+                }
+                LinkEvent::Lost => {
+                    world.agents.link_lost(&web);
+                    down = true;
+                    for (_, stale) in &mut expected {
+                        *stale = true;
+                    }
+                }
+                LinkEvent::Regained => {
+                    world.agents.link_regained(&web);
+                    down = false;
+                }
+            }
+            for (key, stale) in &expected {
+                assert_eq!(
+                    row(&world.agents, key).state.is_stale(),
+                    *stale,
+                    "{sequence:?} at {at}"
+                );
+            }
+            assert_eq!(world.agents.rows().len(), expected.len());
+        }
+    }
+}
+
+mod streams {
+    use std::sync::Mutex;
+
+    use tauminus_domain::TerminalSize;
+    use tauminus_domain::agent_status::{ScreenReport, Stamp};
+
+    use super::*;
+    use crate::ports::{OutputTap, PaneSignal, ScreenModel};
+
+    struct Quiet;
+
+    impl OutputSink for Quiet {
+        fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _code: Option<u32>) {}
+    }
+
+    impl Terminator for Quiet {
+        fn terminate(&self) {}
+    }
+
+    /// A screen model that keeps what it was asked and the way to its signals.
+    #[derive(Default)]
+    struct Screens {
+        watched: Mutex<Vec<(HostRef, String)>>,
+        signals: Mutex<Vec<mpsc::Sender<PaneSignal>>>,
+    }
+
+    struct NoTap;
+
+    impl OutputTap for NoTap {
+        fn output(&self, _: &[u8]) {}
+        fn resize(&self, _: TerminalSize) {}
+        fn end(&self) {}
+    }
+
+    impl ScreenModel for Screens {
+        fn watch(
+            &self,
+            host: &HostRef,
+            agent: &str,
+            _size: TerminalSize,
+            signals: mpsc::Sender<PaneSignal>,
+        ) -> Arc<dyn OutputTap> {
+            self.watched
+                .lock()
+                .unwrap()
+                .push((host.clone(), agent.to_owned()));
+            self.signals.lock().unwrap().push(signals);
+            Arc::new(NoTap)
+        }
+    }
+
+    fn size() -> TerminalSize {
+        TerminalSize::new(100, 30).unwrap()
+    }
+
+    /// A made-up session of the manager, flagged as an agent's.
+    fn open(world: &World) -> SessionId {
+        let (events_tx, events) = mpsc::channel(8);
+        let (input, input_rx) = mpsc::channel(8);
+        let stream = TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Quiet),
+        };
+        let meta = SessionMeta {
+            agent: true,
+            ..SessionMeta::local()
+        };
+        // The stream stays open for the whole test: its ends are not dropped.
+        std::mem::forget(events_tx);
+        std::mem::forget(input_rx);
+        world
+            .sessions
+            .attach(world.sessions.reserve().unwrap(), stream, Quiet, meta)
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("{what}");
+    }
+
+    #[tokio::test]
+    async fn an_attached_agent_shows_attached_and_its_screen_sets_its_status() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        assert_eq!(row(&world.agents, &key).attached, None);
+        assert_eq!(row(&world.agents, &key).state.activity(), Activity::Unknown);
+
+        let session = open(&world);
+        let slot = world.agents.reserve(&key).unwrap();
+        world
+            .agents
+            .stream_started(slot, session, &StreamHandle::default(), &screens, size())
+            .unwrap();
+        // The row is attached, and the model watches the pane of that agent on
+        // that host.
+        assert_eq!(row(&world.agents, &key).attached, Some(session));
+        assert_eq!(
+            *screens.watched.lock().unwrap(),
+            [(web.clone(), "claude-code".to_owned())]
+        );
+
+        // What the screen shows reaches the row: the status is not Unknown.
+        let signals = screens.signals.lock().unwrap()[0].clone();
+        signals
+            .send(PaneSignal::Evidence {
+                evidence: Evidence::Screen(
+                    Stamp {
+                        seq: 1,
+                        at: HostTime(100),
+                    },
+                    ScreenReport::Working,
+                ),
+                rule: None,
+            })
+            .await
+            .unwrap();
+        until("the status", || {
+            row(&world.agents, &key).state.activity() == Activity::Working
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_stream_keeps_the_row_detached_and_stale() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let session = open(&world);
+        let (sink, id) = world.agents.sink(Quiet);
+        let slot = world.agents.reserve(&key).unwrap();
+        id.set(session).unwrap();
+        world
+            .agents
+            .stream_started(slot, session, &id, &screens, size())
+            .unwrap();
+        assert!(!row(&world.agents, &key).state.is_stale());
+
+        sink.send_exit(Some(0));
+
+        let ended = row(&world.agents, &key);
+        assert_eq!(ended.attached, None);
+        assert!(ended.state.is_stale());
+        assert_eq!(world.agents.rows().len(), 1, "the row is retained");
+        // The cap's count went with it: the stream can be attached again.
+        let again = open(&world);
+        let slot = world.agents.reserve(&key).unwrap();
+        world
+            .agents
+            .stream_started(slot, again, &StreamHandle::default(), &screens, size())
+            .unwrap();
+        // The old stream's late end does not detach the new one.
+        sink.send_lost();
+        assert_eq!(row(&world.agents, &key).attached, Some(again));
+    }
+
+    /// The end of a stream that is not the record's current one changes
+    /// nothing, and one that is detaches it, whichever way it ends.
+    #[tokio::test]
+    async fn only_the_current_stream_s_end_detaches_the_row() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let (first, second) = (open(&world), open(&world));
+        for session in [first, second] {
+            let slot = world.agents.reserve(&key).unwrap();
+            world
+                .agents
+                .stream_started(slot, session, &StreamHandle::default(), &screens, size())
+                .unwrap();
+        }
+        world.agents.stream_ended(first);
+        assert_eq!(row(&world.agents, &key).attached, Some(second));
+        world.agents.stream_ended(second);
+        assert_eq!(row(&world.agents, &key).attached, None);
+        world.agents.stream_ended(SessionId::new(999));
+    }
+
+    /// A sink whose view is gone: every output is refused.
+    struct Closed;
+
+    impl OutputSink for Closed {
+        fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+            Err(SinkClosed)
+        }
+        fn send_exit(&self, _code: Option<u32>) {}
+    }
+
+    /// Attaches a stream to `key` through a sink, as the attach command does.
+    fn attach_through<S: OutputSink>(
+        world: &World,
+        key: &SessionKey,
+        screens: &Screens,
+        inner: S,
+    ) -> (SessionId, StreamSink<S>) {
+        let session = open(world);
+        let (sink, id) = world.agents.sink(inner);
+        let slot = world.agents.reserve(key).unwrap();
+        id.set(session).unwrap();
+        world
+            .agents
+            .stream_started(slot, session, &id, screens, size())
+            .unwrap();
+        (session, sink)
+    }
+
+    /// The stream can end before the record shows it: after the session was
+    /// made and before its id is known, or after the id and before the
+    /// attach registered it. Either way the row is not left attached to a
+    /// stream that is gone, and its slot is free.
+    #[tokio::test]
+    async fn a_stream_that_ends_before_it_is_registered_does_not_leave_the_row_attached() {
+        for id_first in [false, true] {
+            let world = world();
+            let web = host("web");
+            let screens = Screens::default();
+            let key = world.agents.start(request(&web)).await.unwrap();
+            let session = open(&world);
+            let (sink, id) = world.agents.sink(Quiet);
+            let slot = world.agents.reserve(&key).unwrap();
+            if id_first {
+                id.set(session).unwrap();
+            }
+            sink.send_exit(Some(0));
+            if !id_first {
+                id.set(session).unwrap();
+            }
+            let started = world
+                .agents
+                .stream_started(slot, session, &id, &screens, size());
+            assert!(
+                matches!(started, Err(AgentError::NotFound)),
+                "{id_first}: {started:?}"
+            );
+            let shown = row(&world.agents, &key);
+            assert_eq!(shown.attached, None, "{id_first}");
+            assert!(shown.state.is_stale(), "{id_first}");
+            // The cap's count did not keep it: the whole cap can be attached.
+            assert!(screens.watched.lock().unwrap().is_empty());
+            let (again, _sink) = attach_through(&world, &key, &screens, Quiet);
+            assert_eq!(row(&world.agents, &key).attached, Some(again));
+        }
+    }
+
+    /// `Pump::deliver` ends a session whose view refuses output without any
+    /// word to the sink, so a refused output is the end.
+    #[tokio::test]
+    async fn an_output_the_view_refuses_detaches_the_row() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let (session, sink) = attach_through(&world, &key, &screens, Closed);
+        assert_eq!(row(&world.agents, &key).attached, Some(session));
+        assert!(sink.send_output(vec![b'x']).is_err());
+        let shown = row(&world.agents, &key);
+        assert_eq!(shown.attached, None);
+        assert!(shown.state.is_stale());
+    }
+
+    /// A lost connection ends the current stream the same way.
+    #[tokio::test]
+    async fn a_lost_stream_detaches_the_row_and_marks_it_stale() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let (session, sink) = attach_through(&world, &key, &screens, Quiet);
+        assert_eq!(row(&world.agents, &key).attached, Some(session));
+        sink.send_lost();
+        let shown = row(&world.agents, &key);
+        assert_eq!(shown.attached, None);
+        assert!(shown.state.is_stale());
+    }
+
+    /// The record shows one stream. Attaching the same session again ends
+    /// the one before it, so a client that attaches over and over keeps one
+    /// real stream and not as many as it likes.
+    #[tokio::test]
+    async fn attaching_the_same_key_again_closes_the_stream_before_it() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let (first, first_sink) = attach_through(&world, &key, &screens, Quiet);
+        assert!(world.sessions.meta(first).is_ok());
+        let mut last = first;
+        for _ in 0..10 {
+            let (next, _sink) = attach_through(&world, &key, &screens, Quiet);
+            assert!(
+                world.sessions.meta(last).is_err(),
+                "the one before is closed"
+            );
+            last = next;
+        }
+        assert_eq!(world.sessions.open_count(), 1);
+        assert_eq!(row(&world.agents, &key).attached, Some(last));
+        // The first stream's late end does not detach the current one.
+        first_sink.send_lost();
+        assert_eq!(row(&world.agents, &key).attached, Some(last));
+        // One stream is counted, so every other key can still attach.
+        let mut others = Vec::new();
+        for _ in 0..(MAX_ATTACHED - 1) {
+            others.push(world.agents.start(request(&web)).await.unwrap());
+        }
+        for other in &others {
+            assert!(world.agents.reserve(other).is_ok());
+        }
+    }
+
+    /// Attaching the stream the record already shows closes nothing.
+    #[tokio::test]
+    async fn attaching_the_stream_the_row_already_shows_does_not_close_it() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let (session, _sink) = attach_through(&world, &key, &screens, Quiet);
+        let slot = world.agents.reserve(&key).unwrap();
+        world
+            .agents
+            .stream_started(slot, session, &StreamHandle::default(), &screens, size())
+            .unwrap();
+        assert!(world.sessions.meta(session).is_ok());
+        assert_eq!(row(&world.agents, &key).attached, Some(session));
+    }
+
+    /// One thing that can happen to a record's streams and its host's link.
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        Attach(usize),
+        End(usize),
+        Report(usize),
+        Gap(usize),
+        Lost,
+        Regained,
+    }
+
+    /// The streams a record can have, by the id each is attached as.
+    const A: usize = 0;
+    const B: usize = 1;
+    const IDS: [u64; 2] = [10, 11];
+
+    /// What the record must show after each step, from the steps alone:
+    ///
+    /// - it shows the stream last attached, until that one ends;
+    /// - a stream's end detaches and stales the record only when that stream
+    ///   is the one shown, so an old stream's end after a replacement or a
+    ///   second end changes nothing;
+    /// - a link loss stales it;
+    /// - stale ends only by a report of the stream shown while the link is
+    ///   up, and a report of any other stream, or while the link is down,
+    ///   changes nothing at all.
+    #[derive(Debug, Default)]
+    struct Model {
+        shown: Option<usize>,
+        registered: [bool; 2],
+        stale: bool,
+        lost: bool,
+    }
+
+    impl Model {
+        /// Whether `step` can be taken now: a stream is attached once.
+        fn allows(&self, step: Step) -> bool {
+            !matches!(step, Step::Attach(n) if self.registered[n])
+        }
+
+        fn take(&mut self, step: Step) {
+            match step {
+                Step::Attach(n) => {
+                    self.registered[n] = true;
+                    self.shown = Some(n);
+                }
+                Step::End(n) => {
+                    if self.shown == Some(n) {
+                        self.shown = None;
+                        self.stale = true;
+                    }
+                }
+                Step::Report(n) => {
+                    if self.shown == Some(n) && !self.lost {
+                        self.stale = false;
+                    }
+                }
+                Step::Gap(n) => {
+                    if self.shown == Some(n) && !self.lost {
+                        self.stale = true;
+                    }
+                }
+                Step::Lost => {
+                    self.lost = true;
+                    self.stale = true;
+                }
+                Step::Regained => self.lost = false,
+            }
+        }
+    }
+
+    fn screen(seq: &mut u64) -> PaneSignal {
+        *seq += 1;
+        PaneSignal::Evidence {
+            evidence: Evidence::Screen(
+                Stamp {
+                    seq: *seq,
+                    at: HostTime(*seq),
+                },
+                ScreenReport::Working,
+            ),
+            rule: None,
+        }
+    }
+
+    /// Runs `steps` against the real use case and the model, and compares
+    /// them after each.
+    async fn check_order(steps: &[Step]) {
+        let world = world();
+        let web = host("web");
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let mut model = Model::default();
+        let mut seq = 0;
+        for &step in steps {
+            if !model.allows(step) {
+                continue;
+            }
+            match step {
+                Step::Attach(n) => {
+                    let slot = world.agents.reserve(&key).unwrap();
+                    world.agents.attach(slot, SessionId::new(IDS[n])).unwrap();
+                }
+                Step::End(n) => world.agents.stream_ended(SessionId::new(IDS[n])),
+                Step::Report(n) => {
+                    let _ = world.agents.pane(SessionId::new(IDS[n]), &screen(&mut seq));
+                }
+                Step::Gap(n) => {
+                    let _ = world.agents.pane(SessionId::new(IDS[n]), &PaneSignal::Gap);
+                }
+                Step::Lost => world.agents.link_lost(&web),
+                Step::Regained => world.agents.link_regained(&web),
+            }
+            model.take(step);
+            let shown = row(&world.agents, &key);
+            assert_eq!(
+                shown.attached,
+                model.shown.map(|n| SessionId::new(IDS[n])),
+                "{steps:?} at {step:?}"
+            );
+            assert_eq!(shown.state.is_stale(), model.stale, "{steps:?} at {step:?}");
+        }
+    }
+
+    fn every_step() -> Vec<Step> {
+        let mut all = Vec::new();
+        for n in [A, B] {
+            all.extend([Step::Attach(n), Step::End(n), Step::Report(n), Step::Gap(n)]);
+        }
+        all.extend([Step::Lost, Step::Regained]);
+        all
+    }
+
+    /// Every order of four steps, then 3 000 seeded orders of twelve.
+    #[tokio::test]
+    async fn no_order_of_attaches_ends_reports_and_link_changes_lets_an_old_stream_speak_for_the_record()
+     {
+        let steps = every_step();
+        for n in 0..steps.len().pow(4) {
+            let mut rest = n;
+            let mut order = Vec::with_capacity(4);
+            for _ in 0..4 {
+                order.push(steps[rest % steps.len()]);
+                rest /= steps.len();
+            }
+            check_order(&order).await;
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..3000 {
+            let mut order = Vec::with_capacity(12);
+            for _ in 0..12 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                order.push(steps[usize::try_from(state % steps.len() as u64).unwrap()]);
+            }
+            check_order(&order).await;
+        }
+    }
+
+    /// The named interleavings, spelled out.
+    #[tokio::test]
+    async fn the_orders_the_review_names_hold() {
+        use Step::{Attach, End, Gap, Lost, Regained, Report};
+        for order in [
+            // A replaced by B, then A ends: the live B stays attached.
+            [Attach(A), Attach(B), End(A)].as_slice(),
+            // A late report from A after B replaced it changes nothing.
+            &[Attach(A), Attach(B), End(B), Report(A)],
+            // A's report queued, then A detaches: it cannot clear the stale.
+            &[Attach(A), End(A), Report(A)],
+            // The link is lost, then the shown stream reports: stays stale.
+            &[Attach(A), Lost, Report(A)],
+            // Lost, regained, then the stream reports: stale ends.
+            &[Attach(A), Lost, Regained, Report(A)],
+            // A gap of an old stream does not stale the new one.
+            &[Attach(A), Attach(B), Report(B), Gap(A)],
+            // An exit crossing a replacement, with the link lost between.
+            &[Attach(A), Lost, Attach(B), End(A), Regained, Report(B)],
+        ] {
+            check_order(order).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_cap_holds_for_streams_started_through_the_lifecycle() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let mut keys = Vec::new();
+        for _ in 0..=MAX_ATTACHED {
+            keys.push(world.agents.start(request(&web)).await.unwrap());
+        }
+        for key in &keys[..MAX_ATTACHED] {
+            let session = open(&world);
+            let slot = world.agents.reserve(key).unwrap();
+            world
+                .agents
+                .stream_started(slot, session, &StreamHandle::default(), &screens, size())
+                .unwrap();
+        }
+        assert!(matches!(
+            world.agents.reserve(&keys[MAX_ATTACHED]),
+            Err(AgentError::Cap)
+        ));
+    }
+}
+
+/// A row made after the loss was processed, and before the watcher saw the
+/// link back, is stale: the watcher's loss and the insert are ordered by the
+/// one lock.
+#[tokio::test]
+async fn a_row_made_while_the_link_is_down_is_stale_and_one_made_after_it_returns_is_fresh() {
+    let world = world();
+    let web = host("web");
+    let first = world.agents.start(request(&web)).await.unwrap();
+    world.agents.link_lost(&web);
+    let second = world.agents.start(request(&web)).await.unwrap();
+    assert!(row(&world.agents, &first).state.is_stale());
+    assert!(row(&world.agents, &second).state.is_stale());
+    world.agents.link_regained(&web);
+    let third = world.agents.start(request(&web)).await.unwrap();
+    assert!(!row(&world.agents, &third).state.is_stale());
+    assert!(row(&world.agents, &second).state.is_stale());
+}

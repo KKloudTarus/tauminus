@@ -434,6 +434,7 @@ async fn cancelling_before_the_attach_reply_terminates_the_control_stream() {
             terminator: Box::new(Ends(world.tmux.clone())),
         },
         true,
+        false,
     ));
     tokio::select! {
         biased;
@@ -459,6 +460,22 @@ impl World {
                 self.topology.clone(),
                 stream,
                 false,
+                false,
+            )
+            .await
+    }
+
+    /// As [`World::open`], for a session that is an agent's.
+    async fn open_agent(&self) -> Result<Opened, TmuxError> {
+        let stream = control_stream(&self.tmux);
+        self.tmuxes
+            .open_client(
+                &work_login(),
+                TerminalSize::new(100, 30).unwrap(),
+                self.topology.clone(),
+                stream,
+                false,
+                true,
             )
             .await
     }
@@ -579,6 +596,29 @@ async fn a_shown_pane_draws_its_screen_then_streams_and_takes_keys() {
     // The meta is the saved host's, so the guard applies as on SSH.
     assert_eq!(world.sessions.meta(id).unwrap().kind, SessionKind::Ssh);
     assert!(world.sessions.meta(id).unwrap().host.is_some());
+}
+
+#[tokio::test]
+async fn a_pane_of_an_agent_client_is_registered_as_an_agent_s_and_a_plain_one_is_not() {
+    for (agent, expected) in [(true, true), (false, false)] {
+        let world = world("3.4", &["@1 %1 1 shell"]);
+        let opened = if agent {
+            world.open_agent().await.unwrap()
+        } else {
+            world.open().await.unwrap()
+        };
+        let id = world
+            .tmuxes
+            .attach_pane(
+                opened.control,
+                PaneId(1),
+                TerminalSize::new(100, 30).unwrap(),
+                Sink::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(world.sessions.meta(id).unwrap().agent, expected);
+    }
 }
 
 #[tokio::test]
@@ -3344,6 +3384,7 @@ mod real {
                         key: identity.key.clone(),
                         witness: Some(identity.created_seconds),
                         size: TerminalSize::new(100, 30).unwrap(),
+                        agent: false,
                     },
                     prompter(),
                     topology.clone(),

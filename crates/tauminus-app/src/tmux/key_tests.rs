@@ -17,7 +17,8 @@ use std::fmt::Write as _;
 use std::sync::Mutex as StdMutex;
 
 use tauminus_domain::{
-    Encoding, HostRef, RuntimeId, RuntimeInstance, SessionKey, SessionName, SessionOptions,
+    Encoding, HostRef, LaunchPane, RuntimeId, RuntimeInstance, SessionKey, SessionName,
+    SessionOptions,
 };
 
 use super::tests::{FakeTmux, Sink, Topology, control_stream};
@@ -40,6 +41,14 @@ struct Sess {
     windows: Vec<u32>,
     /// The `TAUMINUS_SESSION` the session was made with.
     token: Option<String>,
+    /// The `TAUMINUS_AGENT` it was made with, for an agent's session.
+    agent: Option<String>,
+    /// The command it runs in place of the login shell, one word each.
+    command: Vec<String>,
+    /// Every pane of the session, in window order: `%N`.
+    pane_ids: Vec<u32>,
+    /// The pane tagged `@tauminus_launch` and the value it holds.
+    launch_tag: Option<(u32, String)>,
 }
 
 /// The host's tmux server, as far as the app can see it.
@@ -54,6 +63,25 @@ struct Server {
     now: u64,
     /// Every name `new-session` made.
     created: Vec<String>,
+    /// Every key `send-keys` sent: the session's id and the key's name.
+    keys: Vec<(u32, String)>,
+    /// The same keys by the pane they went to.
+    pane_keys: Vec<(u32, String)>,
+    next_pane: u32,
+    /// The pane a guard is being judged for: `#{pane_id}`.
+    eval_pane: u32,
+    /// Programs that end the moment they start: tmux prints the session, and
+    /// the session is gone before anyone can ask.
+    dying: Vec<String>,
+    /// `new-session` answers an error and makes nothing.
+    refuse_create: bool,
+    /// The pid of the process in a pane, where it is not the default one:
+    /// what `respawn-pane -k` changes while the pane keeps its id and tag.
+    pane_pids: Vec<(u32, u32)>,
+    /// A server hook (`after-new-session`) that splits the new window: a
+    /// second pane, which is the active one, and the one the create names
+    /// is still the first.
+    hook_split: bool,
 }
 
 const NO_SERVER: &str = "no server running on /tmp/tmux-1000/default\n";
@@ -69,7 +97,24 @@ impl Server {
             sessions: Vec::new(),
             now: 1_700_000_100,
             created: Vec::new(),
+            keys: Vec::new(),
+            pane_keys: Vec::new(),
+            next_pane: 0,
+            eval_pane: 0,
+            dying: Vec::new(),
+            refuse_create: false,
+            pane_pids: Vec::new(),
+            hook_split: false,
         }
+    }
+
+    /// The pid of the process in `pane`.
+    fn pane_pid(&self, pane: u32) -> u32 {
+        self.pane_pids
+            .iter()
+            .rev()
+            .find_map(|(n, pid)| (*n == pane).then_some(*pid))
+            .unwrap_or(7000 + pane)
     }
 
     fn instance(&self) -> RuntimeInstance {
@@ -84,7 +129,14 @@ impl Server {
             name: name.to_owned(),
             windows: windows.to_vec(),
             token: None,
+            agent: None,
+            command: Vec::new(),
+            pane_ids: (0..windows.iter().sum::<u32>())
+                .map(|n| self.next_pane + n)
+                .collect(),
+            launch_tag: None,
         };
+        self.next_pane += windows.iter().sum::<u32>();
         self.next_id += 1;
         self.sessions.push(session.clone());
         self.created.push(name.to_owned());
@@ -140,6 +192,15 @@ impl Server {
             "session_id" => session.map_or_else(String::new, |s| format!("${}", s.id)),
             "session_created" => session.map_or_else(String::new, |s| s.created.to_string()),
             "session_name" => session.map_or_else(String::new, |s| s.name.clone()),
+            "pane_id" => format!("%{}", self.eval_pane),
+            "pane_pid" => self.pane_pid(self.eval_pane).to_string(),
+            "TAUMINUS_SESSION" => session.and_then(|s| s.token.clone()).unwrap_or_default(),
+            // A pane option: the tag, on the one pane that has it.
+            "@tauminus_launch" => session
+                .and_then(|s| s.launch_tag.as_ref())
+                .filter(|(pane, _)| *pane == self.eval_pane)
+                .map(|(_, tag)| tag.clone())
+                .unwrap_or_default(),
             "window_id" | "window_panes" => String::new(),
             other => panic!("the model does not know #{{{other}}}"),
         }
@@ -237,29 +298,94 @@ impl Server {
     }
 
     fn new_session(&mut self, args: &[&str]) -> Outcome {
-        let arg = |flag: &str| {
-            args.iter()
-                .position(|a| *a == flag)
-                .and_then(|i| args.get(i + 1))
-                .copied()
-        };
-        let name = arg("-s").unwrap_or("0");
-        let format = arg("-F").unwrap_or("");
+        let (mut name, mut format) = ("0", "");
+        let mut environment: Vec<&str> = Vec::new();
+        let mut command: Vec<String> = Vec::new();
+        let mut at = 1;
+        while at < args.len() {
+            match args[at] {
+                "-d" | "-P" => at += 1,
+                "-s" => (name, at) = (args[at + 1], at + 2),
+                "-F" => (format, at) = (args[at + 1], at + 2),
+                "-e" => {
+                    environment.push(args[at + 1]);
+                    at += 2;
+                }
+                "-c" => at += 2,
+                // After `--`, every word is the command, and nothing is chained
+                // to the create: the tag is a second invocation.
+                "--" => {
+                    command = args[at + 1..].iter().map(|&w| w.to_owned()).collect();
+                    break;
+                }
+                other => panic!("the model does not know {other:?}"),
+            }
+        }
         if !self.running {
             self.restart();
         }
         if self.sessions.iter().any(|s| s.name == name) {
             return Outcome::exit(1, format!("duplicate session: {name}\n"));
         }
-        let mut session = self.add(name, &[1]);
-        let token = arg("-e")
-            .and_then(|e| e.strip_prefix("TAUMINUS_SESSION="))
-            .map(str::to_owned);
-        if let Some(made) = self.sessions.iter_mut().find(|s| s.id == session.id) {
-            made.token.clone_from(&token);
+        if self.refuse_create {
+            return Outcome::exit(1, "create session failed: no\n".to_owned());
         }
-        session.token = token;
-        Outcome::exit(0, format!("{}\n", self.expand(format, Some(&session))))
+        let mut session = self.add(name, &[1]);
+        let variable = |wanted: &str| {
+            environment
+                .iter()
+                .find_map(|e| e.strip_prefix(wanted)?.strip_prefix('='))
+                .map(str::to_owned)
+        };
+        session.token = variable("TAUMINUS_SESSION");
+        session.agent = variable("TAUMINUS_AGENT");
+        session.command = command;
+        if self.hook_split {
+            // `set-hook -g after-new-session 'split-window'`: a shell pane
+            // beside the program's, active, before the reply is printed.
+            session.windows = vec![2];
+            session.pane_ids.push(self.next_pane);
+            self.next_pane += 1;
+        }
+        if let Some(made) = self.sessions.iter_mut().find(|s| s.id == session.id) {
+            *made = session.clone();
+        }
+        self.eval_pane = session.pane_ids.first().copied().unwrap_or(0);
+        let reply = format!("{}\n", self.expand(format, Some(&session)));
+        if session
+            .command
+            .first()
+            .is_some_and(|program| self.dying.contains(program))
+        {
+            // The line was printed, then the program ended and took the
+            // session, and the server with its last session.
+            self.sessions.retain(|s| s.id != session.id);
+            if self.sessions.is_empty() {
+                self.running = false;
+            }
+        }
+        Outcome::exit(0, reply)
+    }
+
+    /// `'%N' @tauminus_launch KEY`: writes the tag on the pane `%N` of
+    /// `session` and returns the session as it is now.
+    fn tag_launch(&mut self, session: &Sess, set: &str) -> Sess {
+        let mut words = set.split(' ');
+        let pane: u32 = words
+            .next()
+            .and_then(|w| w.trim_matches('\'').strip_prefix('%'))
+            .and_then(|n| n.parse().ok())
+            .expect("the pane, by its id");
+        assert_eq!(words.next(), Some("@tauminus_launch"));
+        let key = words.next().expect("the launch key").to_owned();
+        assert!(session.pane_ids.contains(&pane), "{set}");
+        let made = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == session.id)
+            .unwrap();
+        made.launch_tag = Some((pane, key));
+        made.clone()
     }
 
     fn guarded(&mut self, target: &str, guard: &str, then: &str, otherwise: &str) -> Outcome {
@@ -268,16 +394,69 @@ impl Server {
         }
         // tmux evaluates a guard on a session that does not exist as false:
         // the else branch prints, and the target error is not raised.
-        let Some(session) = self.find(target).cloned() else {
+        let by_name = target
+            .strip_prefix('=')
+            .and_then(|t| t.strip_suffix(':'))
+            .and_then(|name| self.sessions.iter().find(|s| s.name == name));
+        let by_pane = target
+            .strip_prefix('%')
+            .and_then(|n| n.parse::<u32>().ok())
+            .and_then(|n| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.pane_ids.contains(&n))
+                    .map(|s| (s, n))
+            });
+        self.eval_pane = by_pane.map_or(0, |(_, n)| n);
+        let found = by_pane.map(|(s, _)| s).or(by_name);
+        let Some(mut session) = found.or_else(|| self.find(target)).cloned() else {
             assert!(otherwise.contains("MISMATCH"), "{otherwise}");
             return Outcome::Mismatch;
         };
+        if by_pane.is_none() && !target.starts_with('%') {
+            self.eval_pane = session.pane_ids.first().copied().unwrap_or(0);
+        }
         if !self.truth(guard, &session) {
             assert!(otherwise.contains("MISMATCH"), "{otherwise}");
             return Outcome::Mismatch;
         }
         if then.contains("attach-session") {
             return Outcome::Attach(session);
+        }
+        // The tag of the launch pane, then the list of the panes as below.
+        let mut then = then;
+        if let Some(rest) = then.strip_prefix("set-option -p -t ") {
+            let (set, list) = rest.split_once(" ; ").expect("the tag, then the list");
+            session = self.tag_launch(&session, set);
+            then = list;
+        }
+        // The agent marker read: only the length of the value is printed.
+        if let Some(rest) = then.strip_prefix("display-message -p -t ") {
+            assert!(
+                rest.starts_with(&format!("'${}' ", session.id)),
+                "the read names the session itself: {then}"
+            );
+            let length = session.agent.as_deref().map_or(0, str::len);
+            return Outcome::exit(0, format!("A {length}\n"));
+        }
+        // The panes of a session: one `K %N` line each.
+        if then.starts_with("list-panes -s -t ") {
+            // `K %N <pid> <0|1>`: whether the pane's launch tag equals the key
+            // the format compares it with. The tag's own text is never printed.
+            let wanted = then
+                .split_once("#{@tauminus_launch},")
+                .and_then(|(_, rest)| rest.split_once('}'))
+                .map(|(token, _)| token.to_owned())
+                .expect("the format compares the launch tag with a key");
+            let mut lines = String::new();
+            for n in &session.pane_ids {
+                let tagged = session
+                    .launch_tag
+                    .as_ref()
+                    .is_some_and(|(pane, tag)| pane == n && *tag == wanted);
+                writeln!(lines, "K %{n} {} {}", self.pane_pid(*n), u8::from(tagged)).unwrap();
+            }
+            return Outcome::exit(0, lines);
         }
         if let Some(rest) = then.strip_prefix("rename-session -t ") {
             let name = rest.split('\'').nth(3).expect("the new name, quoted");
@@ -286,6 +465,22 @@ impl Server {
                 .find(|s| s.id == session.id)
                 .unwrap()
                 .name = name.to_owned();
+        } else if let Some(rest) = then.strip_prefix("send-keys -t ") {
+            let key = rest.rsplit(' ').next().expect("the key");
+            self.keys.push((session.id, key.to_owned()));
+            // A key to a pane goes to that pane. A key to a session goes to
+            // the session's active pane, which is the last one made: the
+            // window the user opened last, as in tmux.
+            let target = rest
+                .split(' ')
+                .next()
+                .expect("the target")
+                .trim_matches('\'');
+            let pane = match target.strip_prefix('%').map(str::parse::<u32>) {
+                Some(Ok(pane)) => pane,
+                _ => session.pane_ids.last().copied().unwrap_or(0),
+            };
+            self.pane_keys.push((pane, key.to_owned()));
         } else if then.starts_with("kill-session") {
             self.sessions.retain(|s| s.id != session.id);
             if self.sessions.is_empty() {
@@ -359,6 +554,9 @@ impl Seen {
     }
 }
 
+/// A change made from outside the start, at a chosen moment.
+type Edit = Box<dyn FnOnce() + Send>;
+
 type Hook = Box<dyn FnOnce(&mut Server) + Send>;
 
 #[expect(
@@ -371,6 +569,12 @@ struct HostState {
     /// Runs once, when a client opens and before the server judges its
     /// guard: the moment between the probe and the attach.
     before_attach: Option<Hook>,
+    /// Runs once, before the server judges the guard of a changing command
+    /// (`if-shell`): the moment between a probe and the action it allows.
+    before_action: Option<Hook>,
+    /// Runs once, right after a `new-session` ran on the server and before
+    /// its reply is read: an edit that comes after the request was sent.
+    after_create: Option<Box<dyn FnOnce() + Send>>,
     /// Makes the next exec answer with this, whatever was asked.
     garble: Option<(Option<u32>, String)>,
     /// The chunks the next PTY client prints first, whatever the server
@@ -390,8 +594,18 @@ struct HostState {
     /// Becomes the next exec's answer once a `new-session` ran: the probe
     /// that follows a create.
     garble_after_create: Option<(Option<u32>, String)>,
+    /// Whether each shell channel opened asked for agent forwarding.
+    shell_forwards: Vec<bool>,
+    /// Programs and folders the host does not have.
+    absent_paths: Vec<String>,
+    /// Becomes the next exec's answer once a probe (`display-message`) ran.
+    garble_after_probe: Option<(Option<u32>, String)>,
     /// The next `new-session` runs and its reply is lost.
     lose_create_reply: bool,
+    /// The next tagging of a launch pane runs and its reply is lost.
+    lose_tag_reply: bool,
+    /// The next `new-session` runs and the host answers this instead.
+    create_says: Option<(Option<u32>, String)>,
     /// The next exec runs on the server and its reply is lost to a link that
     /// dropped: the channel reports the connection lost.
     lose_next_reply_to_a_dropped_link: bool,
@@ -400,6 +614,16 @@ struct HostState {
     hold_action_reply: bool,
     /// Opening an exec channel never completes: a request that was not sent.
     stall_open_session: bool,
+    /// Channels opened so far, and a change to run when the n-th is opened:
+    /// what an edit on another task does between two steps of a start.
+    opened: usize,
+    edit_on_open: Option<(usize, Edit)>,
+    /// Runs when the create command is polled to queue, inside the queueing.
+    during_enqueue: Option<Edit>,
+    /// Runs as the create command is handed to the channel, after the last
+    /// look at the fence and before the start checks it to queue: the last
+    /// instant at which another task's change can come first.
+    before_enqueue: Option<Edit>,
     /// The lost reply of that create also takes the link down.
     drop_link_with_reply: bool,
     /// The create answers, and every exec channel opened after it stalls: the
@@ -422,6 +646,8 @@ impl Host {
             server,
             seen: Vec::new(),
             before_attach: None,
+            before_action: None,
+            after_create: None,
             garble: None,
             pty_says: None,
             pty_greeting: None,
@@ -429,9 +655,18 @@ impl Host {
             pty_stream: PtyStream::Plain,
             pty_echoes_command: false,
             garble_after_create: None,
+            garble_after_probe: None,
+            shell_forwards: Vec::new(),
+            absent_paths: Vec::new(),
             lose_create_reply: false,
+            lose_tag_reply: false,
+            create_says: None,
             hold_action_reply: false,
             stall_open_session: false,
+            opened: 0,
+            edit_on_open: None,
+            during_enqueue: None,
+            before_enqueue: None,
             lose_next_reply_to_a_dropped_link: false,
             drop_link_with_reply: false,
             stall_after_create: false,
@@ -586,16 +821,43 @@ struct ExecChannel(Host, StdMutex<Option<String>>);
 
 impl ControlChannel for ExecChannel {
     fn exec(&self, command: String) -> BoxFuture<'_, Result<(), ConnectError>> {
+        let creating = command.contains("new-session");
         *lock(&self.1) = Some(command);
-        Box::pin(async { Ok(()) })
+        let before = creating
+            .then(|| self.0.state().before_enqueue.take())
+            .flatten();
+        if let Some(before) = before {
+            before();
+        }
+        let during = creating
+            .then(|| self.0.state().during_enqueue.take())
+            .flatten();
+        // What runs when the command is polled to queue, which is under the
+        // fence's lock when the start queues it.
+        Box::pin(async move {
+            if let Some(during) = during {
+                during();
+            }
+            Ok(())
+        })
     }
 
     fn stream(self: Box<Self>) -> TerminalStream {
         let command = lock(&self.1).take().unwrap_or_default();
+        // The check of an agent's program and folder is `sh`, not tmux.
+        let said = words(&command);
+        if let Some(at) = said.iter().position(|w| w.starts_with("[ -f \"$1\"")) {
+            return self.0.precheck(&said[at + 2], &said[at + 3]);
+        }
         let args = tmux_args(&command);
         let (code, text) = {
             let mut state = self.0.state();
             state.seen.push(Seen::Exec(args.clone()));
+            if args.first().is_some_and(|a| a == "if-shell")
+                && let Some(hook) = state.before_action.take()
+            {
+                hook(&mut state.server);
+            }
             if let Some(garbled) = state.garble.take() {
                 (garbled.0, garbled.1)
             } else {
@@ -604,13 +866,31 @@ impl ControlChannel for ExecChannel {
                     Outcome::Mismatch => (Some(0), "MISMATCH\n".to_owned()),
                     other @ Outcome::Attach(_) => panic!("an exec channel got {other:?}"),
                 };
+                let answer = match state.create_says.take() {
+                    Some(said) if args.first().is_some_and(|a| a == "new-session") => said,
+                    said => {
+                        state.create_says = said;
+                        answer
+                    }
+                };
+                if args.first().is_some_and(|a| a == "display-message") {
+                    state.garble = state.garble_after_probe.take();
+                }
                 if args.first().is_some_and(|a| a == "new-session") {
+                    if let Some(hook) = state.after_create.take() {
+                        hook();
+                    }
                     state.garble = state.garble_after_create.take();
                     if std::mem::take(&mut state.stall_after_create) {
                         state.stall_open_session = true;
                     }
                 }
-                if args.first().is_some_and(|a| a == "new-session")
+                if args.first().is_some_and(|a| a == "if-shell")
+                    && args.iter().any(|a| a.starts_with("set-option -p -t"))
+                    && std::mem::take(&mut state.lose_tag_reply)
+                {
+                    (Some(255), String::new())
+                } else if args.first().is_some_and(|a| a == "new-session")
                     && std::mem::take(&mut state.lose_create_reply)
                 {
                     if std::mem::take(&mut state.drop_link_with_reply) {
@@ -695,6 +975,7 @@ impl SshConnection for Host {
         options: &'a SessionOptions,
     ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
         let args = tmux_args(options.command.as_deref().expect("an attach command"));
+        self.state().shell_forwards.push(options.forward_agent);
         Box::pin(async move {
             if self.state().drop_clients {
                 return Err(ConnectError::Cancelled);
@@ -838,6 +1119,21 @@ impl SshConnection for Host {
             if host.state().stall_open_session {
                 std::future::pending::<()>().await;
             }
+            let edit = {
+                let mut state = host.state();
+                state.opened += 1;
+                let opened = state.opened;
+                match state.edit_on_open.take() {
+                    Some((nth, edit)) if nth == opened => Some(edit),
+                    other => {
+                        state.edit_on_open = other;
+                        None
+                    }
+                }
+            };
+            if let Some(edit) = edit {
+                edit();
+            }
             Ok(Box::new(ExecChannel(host, StdMutex::new(None))) as Box<dyn ControlChannel>)
         })
     }
@@ -859,6 +1155,37 @@ impl SshConnection for Host {
 
     fn closed(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::pending())
+    }
+}
+
+impl Host {
+    /// The host answers the check of an agent's program and folder: 3 for a
+    /// program it lacks, 4 for a folder it lacks, else 0.
+    fn precheck(&self, program: &str, folder: &str) -> TerminalStream {
+        let mut state = self.state();
+        state.seen.push(Seen::Exec(vec![
+            "precheck".to_owned(),
+            program.to_owned(),
+            folder.to_owned(),
+        ]));
+        let code = if state.absent_paths.iter().any(|p| p == program) {
+            3
+        } else if !folder.is_empty() && state.absent_paths.iter().any(|p| p == folder) {
+            4
+        } else {
+            0
+        };
+        drop(state);
+        let (to_app, events) = mpsc::channel(8);
+        let (input, _inputs) = mpsc::channel(1);
+        to_app
+            .try_send(TerminalEvent::Exited { code: Some(code) })
+            .unwrap();
+        TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Ended),
+        }
     }
 }
 
@@ -935,19 +1262,81 @@ struct Rig {
     access: SshHosts,
     login: Login,
     topology: Topology,
+    /// The pane the last agent start answered with.
+    pane: StdMutex<Option<LaunchPane>>,
+    /// What admits an agent start: open until a test turns the guard on.
+    admission: Arc<Admission>,
+}
+
+/// The saved hosts' decision whether an agent may start: the guard is off
+/// until [`Admission::guard`] turns it on, which also bumps the revision the
+/// decision's fence watches, as an edit of the host list does.
+struct Admission {
+    guarded: StdMutex<bool>,
+    revision: tokio::sync::watch::Sender<u64>,
+    /// The lock the list publishes a change under, which the fence holds from
+    /// its check to the end of the queueing.
+    order: Arc<StdMutex<()>>,
+    /// What happened, in order, for the tests of the boundary.
+    log: StdMutex<Vec<&'static str>>,
+}
+
+impl Admission {
+    fn guard(&self) {
+        let _order = lock(&self.order);
+        *lock(&self.guarded) = true;
+        self.revision.send_modify(|revision| *revision += 1);
+        lock(&self.log).push("edit published");
+    }
+
+    /// An edit that changes nothing that matters to an agent.
+    fn unrelated_edit(&self) {
+        let _order = lock(&self.order);
+        self.revision.send_modify(|revision| *revision += 1);
+        lock(&self.log).push("edit published");
+    }
+}
+
+impl crate::ports::AgentAdmission for Admission {
+    fn admit<'a>(
+        &'a self,
+        _host: &'a tauminus_domain::HostId,
+    ) -> BoxFuture<'a, Result<crate::ports::AdmissionFence, crate::ports::AgentRuntimeError>> {
+        Box::pin(async move {
+            if *lock(&self.guarded) {
+                return Err(crate::ports::AgentRuntimeError::Unavailable(
+                    "agents wait for the guard on guarded hosts".into(),
+                ));
+            }
+            Ok(crate::ports::AdmissionFence::new(
+                self.revision.subscribe(),
+                Arc::clone(&self.order),
+            ))
+        })
+    }
 }
 
 fn rig(server: Server) -> Rig {
     let host = Host::new(server);
     let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
     let connections = Arc::new(Connections::new(Arc::new(Connector(host.clone()))));
+    let admission = Arc::new(Admission {
+        guarded: StdMutex::new(false),
+        revision: tokio::sync::watch::channel(0).0,
+        order: Arc::default(),
+        log: StdMutex::default(),
+    });
+    let access = SshHosts::new(Arc::new(NoLogins), Arc::clone(&connections));
+    access.set_agent_admission(Arc::clone(&admission) as Arc<dyn crate::ports::AgentAdmission>);
     Rig {
-        access: SshHosts::new(Arc::new(NoLogins), Arc::clone(&connections)),
+        access,
+        admission,
         tmuxes: TmuxSessions::new(Arc::clone(&sessions)),
         connections,
         sessions,
         login: login("db", "db.example"),
         topology: Topology::default(),
+        pane: StdMutex::new(None),
         host,
     }
 }
@@ -986,6 +1375,7 @@ impl Rig {
                     key: key.clone(),
                     witness,
                     size: TerminalSize::new(100, 30).unwrap(),
+                    agent: false,
                 },
                 prompter(),
                 self.topology.clone(),
@@ -1094,10 +1484,12 @@ async fn a_session_whose_windows_hold_one_pane_attaches_through_control_mode() {
         (key.clone(), witness)
     );
     assert!(rig.tmuxes.is_open(&key));
-    // One probe, then one control client whose command carries the guard.
+    // One probe, one read of the agent marker, then one control client
+    // whose command carries the guard.
     let seen = rig.host.seen();
     assert!(matches!(&seen[0], Seen::Exec(a) if a[0] == "display-message"));
-    let Seen::Control(args) = &seen[1] else {
+    assert!(matches!(&seen[1], Seen::Exec(a) if a[0] == "if-shell"));
+    let Seen::Control(args) = &seen[2] else {
         panic!("{seen:?}");
     };
     assert_eq!(&args[..2], ["-u", "-C"]);
@@ -1691,16 +2083,33 @@ enum Act {
     End,
     Rename,
     Create,
+    Start,
+    Cancel,
 }
 
 /// Runs `act` against a host that holds its reply (after the command ran) or
 /// never opens a channel (before anything was sent), revokes, and returns what
 /// the call said and the server as it is.
+#[expect(clippy::too_many_lines, reason = "one table of acts, each one call")]
 async fn interrupted(act: Act, cause: Revoke, after_send: bool) -> (Result<(), TmuxError>, Server) {
     let mut server = Server::new("3.4");
     let session = server.add("work", &[1]);
     server.add("other", &[1]);
     let (key, witness) = server.key(&session);
+    let pane = LaunchPane {
+        id: PaneId(session.pane_ids[0]),
+        pid: server.pane_pid(session.pane_ids[0]),
+    };
+    // The agent's pane carries the launch tag its start gave it.
+    server
+        .sessions
+        .iter_mut()
+        .find(|s| s.id == session.id)
+        .unwrap()
+        .launch_tag = Some((
+        session.pane_ids[0],
+        agent::start_of(&["/usr/bin/claude"]).agent.to_string(),
+    ));
     let rig = Arc::new(rig(server));
     let (changes, source) = tokio::sync::watch::channel(0_u64);
     let login = rig.login.clone().with_sign_in_sources([source]);
@@ -1733,6 +2142,31 @@ async fn interrupted(act: Act, cause: Revoke, after_send: bool) -> (Result<(), T
                         )
                         .await
                 }
+                Act::Start | Act::Cancel => {
+                    drop(dial);
+                    let link = crate::host_access::AgentLink {
+                        host: login.host.clone(),
+                        connection: rig.link().await,
+                        mode: rig.connections.gate(&login.host).mode.subscribe(),
+                        sign_in: Some(LiveKey::of(&login)),
+                    };
+                    if matches!(act, Act::Start) {
+                        rig.access
+                            .start_on(&link, &agent::start_of(&["/usr/bin/claude"]))
+                            .await
+                            .map(drop)
+                    } else {
+                        rig.access
+                            .send_on(
+                                &link,
+                                &key,
+                                pane,
+                                crate::ports::CancelKey::Escape,
+                                agent::start_of(&["/usr/bin/claude"]).agent.as_str(),
+                            )
+                            .await
+                    }
+                }
                 Act::Create => rig
                     .tmuxes
                     .create(
@@ -1757,8 +2191,10 @@ async fn interrupted(act: Act, cause: Revoke, after_send: bool) -> (Result<(), T
     // wait until the call is stuck opening its channel.
     for _ in 0..400 {
         let reached = rig.host.seen().iter().any(|s| match act {
-            Act::End | Act::Rename => s.args().first().is_some_and(|a| a == "if-shell"),
-            Act::Create => s.args().first().is_some_and(|a| a == "new-session"),
+            Act::End | Act::Rename | Act::Cancel => {
+                s.args().first().is_some_and(|a| a == "if-shell")
+            }
+            Act::Create | Act::Start => s.args().first().is_some_and(|a| a == "new-session"),
         });
         if reached == after_send && (after_send || rig.host.state().stall_open_session) {
             break;
@@ -1781,7 +2217,7 @@ async fn interrupted(act: Act, cause: Revoke, after_send: bool) -> (Result<(), T
 #[tokio::test]
 async fn a_revocation_after_the_send_is_unconfirmed_and_before_it_says_what_it_is() {
     // Every action, every cause, each moment: the table is the whole space.
-    for act in [Act::End, Act::Rename, Act::Create] {
+    for act in [Act::End, Act::Rename, Act::Create, Act::Start, Act::Cancel] {
         for cause in [Revoke::HostDisabled, Revoke::LoginChanged] {
             // After the dispatch: the command ran, the reply was cut off.
             let (after, server) = interrupted(act, cause, true).await;
@@ -1793,6 +2229,14 @@ async fn a_revocation_after_the_send_is_unconfirmed_and_before_it_says_what_it_i
                 Act::End => assert_eq!(server.sessions.len(), 1, "the kill took effect"),
                 Act::Rename => assert!(server.sessions.iter().any(|s| s.name == "renamed")),
                 Act::Create => assert!(server.sessions.iter().any(|s| s.name == "fresh")),
+                Act::Start => assert!(
+                    server
+                        .sessions
+                        .iter()
+                        .any(|s| s.name == "tauminus-agent-01234567"),
+                    "the session was made"
+                ),
+                Act::Cancel => assert_eq!(server.keys.len(), 1, "the key was sent"),
             }
             // Before it: nothing was sent, and the cause is named.
             let (before, server) = interrupted(act, cause, false).await;
@@ -2091,6 +2535,10 @@ async fn a_stale_key_attaches_nothing_and_says_why() {
                     name: "other".into(),
                     windows: vec![1],
                     token: None,
+                    agent: None,
+                    command: Vec::new(),
+                    pane_ids: vec![900],
+                    launch_tag: None,
                 });
             },
             Change::WitnessChanged,
@@ -2705,5 +3153,1273 @@ async fn random_interleavings_hold_the_invariants() {
             live.len(),
             "seed {seed}: two live clients on one key"
         );
+    }
+}
+
+mod agent {
+    //! Agent sessions: a start that runs one agent, and a key sent by the
+    //! verified key. Nothing here attaches.
+
+    use tauminus_domain::agent_launch::LaunchToken;
+
+    use super::*;
+    use crate::host_access::agent_error;
+    use crate::host_links::TmuxSessionIdentity;
+    use crate::ports::{AgentRuntimeError, AgentTmux, AgentTmuxStart, CancelKey};
+
+    const SESSION: &str = "0123456789abcdef0123456789abcdef";
+    const AGENT: &str = "fedcba9876543210fedcba9876543210";
+
+    pub(super) fn start_of(argv: &[&str]) -> AgentTmuxStart {
+        AgentTmuxStart {
+            name: SessionName::parse("tauminus-agent-01234567").unwrap(),
+            folder: Some("/srv/web".into()),
+            session: LaunchToken::parse(SESSION).unwrap(),
+            agent: LaunchToken::parse(AGENT).unwrap(),
+            argv: argv.iter().map(|&w| w.to_owned()).collect(),
+        }
+    }
+
+    impl Rig {
+        pub(super) async fn link(&self) -> Arc<dyn SshConnection> {
+            let dial = self
+                .connections
+                .reserve_dial(&self.login.host)
+                .await
+                .unwrap();
+            dial.connect(
+                &self.login,
+                prompter(),
+                Arc::clone(&self.login.credentials),
+                false,
+            )
+            .await
+            .unwrap()
+        }
+
+        /// A link as the app takes one: open, with the host's epoch and the
+        /// sign-in to race an action against.
+        pub(super) async fn agent_link(&self) -> crate::host_access::AgentLink {
+            crate::host_access::AgentLink {
+                host: self.login.host.clone(),
+                connection: self.link().await,
+                mode: self.connections.gate(&self.login.host).mode.subscribe(),
+                sign_in: Some(LiveKey::of(&self.login)),
+            }
+        }
+
+        async fn start_agent(
+            &self,
+            start: &AgentTmuxStart,
+        ) -> Result<TmuxSessionIdentity, TmuxError> {
+            let (identity, pane) = self
+                .access
+                .start_on(&self.agent_link().await, start)
+                .await?;
+            *lock(&self.pane) = pane;
+            Ok(identity)
+        }
+
+        async fn send(&self, key: &SessionKey, cancel: CancelKey) -> Result<(), TmuxError> {
+            let pane = lock(&self.pane).expect("the start answered with a pane");
+            self.access
+                .send_on(
+                    &self.agent_link().await,
+                    key,
+                    pane,
+                    cancel,
+                    start_of(&["/usr/bin/claude"]).agent.as_str(),
+                )
+                .await
+        }
+    }
+
+    /// Words a shell, tmux or a format would read as more than one thing.
+    const AWKWARD: [&str; 15] = [
+        "/home/dev/.local/bin/claude",
+        "--permission-mode",
+        "default",
+        "opus 4; rm -rf /",
+        "$(touch x)",
+        "it's",
+        "*",
+        "",
+        "a;b",
+        r"a\b",
+        "#(x)",
+        "#{pid}",
+        "%Y",
+        "h\u{e9}llo \u{1f916}",
+        "--",
+    ];
+
+    #[tokio::test]
+    async fn a_start_makes_one_detached_session_that_runs_the_argv_as_words() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig.start_agent(&start_of(&AWKWARD)).await.unwrap();
+
+        let server = rig.server();
+        let [session] = server.sessions.as_slice() else {
+            panic!("one session expected, got {:?}", server.sessions);
+        };
+        assert_eq!(session.command, AWKWARD);
+        assert_eq!(session.agent.as_deref(), Some(AGENT));
+        assert_eq!(session.token.as_deref(), Some(SESSION));
+        // The key is what the server says: its instance and the session id.
+        assert_eq!(
+            (made.key.clone(), made.created_seconds),
+            server.key(session)
+        );
+        // The exact arguments tmux got: the environment, the folder, then the
+        // command after `--`, each word as it was.
+        let created: Vec<_> = rig
+            .host
+            .seen()
+            .into_iter()
+            .filter(|s| s.args().first().is_some_and(|a| a == "new-session"))
+            .collect();
+        let [Seen::Exec(args)] = created.as_slice() else {
+            panic!("one new-session expected, got {created:?}");
+        };
+        let mut expected: Vec<String> = [
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "P #{pid} #{start_time} #{session_id} #{session_created} #{pane_id} #{pane_pid}",
+            "-s",
+            "tauminus-agent-01234567",
+            "-e",
+            &format!("TAUMINUS_SESSION={SESSION}"),
+            "-e",
+            &format!("TAUMINUS_AGENT={AGENT}"),
+            // No forwarded agent reaches the program, whatever the server has.
+            "-e",
+            "SSH_AUTH_SOCK=",
+            "-e",
+            "SSH_AGENT_PID=",
+            "-e",
+            "GPG_AGENT_INFO=",
+            "-e",
+            "KRB5CCNAME=",
+            "-e",
+            "SSH_ASKPASS=",
+            "-c",
+            "/srv/web",
+            "--",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        expected.extend(AWKWARD.map(str::to_owned));
+        // Nothing is chained to the create: a `;` in this invocation would
+        // be a second tmux command, and the tag is its own invocation.
+        assert_eq!(args, &expected);
+        // The tag comes second, by the pane id the reply named (`%0`), and is
+        // guarded by the server, the session, the pane's id and its pid.
+        let seen = rig.host.seen();
+        let tagged: Vec<_> = seen
+            .iter()
+            .filter(|s| {
+                s.args()
+                    .iter()
+                    .any(|a| a.starts_with("set-option -p -t '%0'"))
+            })
+            .collect();
+        let [Seen::Exec(tag)] = tagged.as_slice() else {
+            panic!("one tag expected, got {tagged:?}");
+        };
+        assert_eq!(tag[0], "if-shell");
+        assert_eq!(tag[3], "%0", "the target is the pane");
+        assert!(
+            tag[4].contains("#{==:#{pane_id},%0}") && tag[4].contains("#{==:#{pane_pid},7000}"),
+            "{tag:?}"
+        );
+        assert!(
+            tag[5].starts_with(&format!(
+                "set-option -p -t '%0' @tauminus_launch {AGENT} ; list-panes"
+            )),
+            "{tag:?}"
+        );
+        assert_eq!(
+            seen.iter()
+                .position(|s| s.args().first().is_some_and(|a| a == "new-session")),
+            seen.iter().position(|s| s == tagged[0]).map(|n| n - 1),
+            "the tag follows the create at once"
+        );
+        // Nothing attached, and no `-A` joined an existing session.
+        assert_eq!(rig.host.clients(), 0);
+        assert!(!args.iter().any(|a| a == "-A" || a == "attach-session"));
+    }
+
+    impl Rig {
+        async fn attach_agent(
+            &self,
+            key: &SessionKey,
+            witness: u64,
+        ) -> Result<Attached, TmuxError> {
+            let dial = self
+                .connections
+                .reserve_dial(&self.login.host)
+                .await
+                .unwrap();
+            self.tmuxes
+                .attach(
+                    dial,
+                    &self.login,
+                    AttachRequest {
+                        key: key.clone(),
+                        witness: Some(witness),
+                        size: TerminalSize::new(100, 30).unwrap(),
+                        agent: true,
+                    },
+                    prompter(),
+                    self.topology.clone(),
+                    Sink::default(),
+                    &self.access,
+                )
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_session_attaches_on_a_pty_flagged_with_no_agent_forwarding() {
+        let mut rig = rig(Server::new("3.4"));
+        // The host setting is on: a plain session forwards the agent.
+        rig.login.target.session.forward_agent = true;
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        // Starting opened no shell channel, so asked for no forwarding.
+        assert_eq!(rig.host.state().shell_forwards, Vec::<bool>::new());
+
+        // The backend's own record says so: the request carries the flag.
+        let agent = rig
+            .attach_agent(&made.key, made.created_seconds)
+            .await
+            .unwrap();
+        let AttachedHow::Pty(session) = agent.how else {
+            panic!("an agent attaches on a PTY: {agent:?}");
+        };
+        assert!(rig.sessions.meta(session).unwrap().agent);
+        // The attach does not let tmux apply its update-environment list to
+        // the agent's session.
+        let command = rig
+            .host
+            .seen()
+            .into_iter()
+            .find_map(|seen| match seen {
+                Seen::Pty(args) => Some(args),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            command
+                .iter()
+                .any(|word| word.starts_with("attach-session -E -t ")),
+            "{command:?}"
+        );
+        // Only the agent's shell channel was opened, with forwarding off
+        // although the host's setting is on.
+        assert_eq!(rig.host.state().shell_forwards, [false]);
+        assert!(rig.login.target.session.forward_agent);
+        rig.sessions.close(session).unwrap();
+
+        // A plain session of the same host, one pane in one window, takes
+        // control mode, and a split one a PTY that still forwards.
+        let mut plain_server = Server::new("3.4");
+        let plain_session = plain_server.add("plain", &[1]);
+        let (plain_key, witness) = plain_server.key(&plain_session);
+        rig.host.state().server = plain_server;
+        let plain = rig.attach(&plain_key, Some(witness)).await.unwrap();
+        assert!(is_control(&plain));
+        rig.close(&plain);
+        rig.host.state().server.sessions[0].windows = vec![1, 2];
+        let plain = rig.attach(&plain_key, Some(witness)).await.unwrap();
+        assert_eq!(rig.host.state().shell_forwards, [false, true]);
+        let AttachedHow::Pty(session) = plain.how else {
+            panic!("{plain:?}");
+        };
+        assert!(!rig.sessions.meta(session).unwrap().agent);
+    }
+
+    /// After a restart the app has no record of the agent sessions that
+    /// kept running on the host: the session's own marker says what it is.
+    #[tokio::test]
+    async fn a_session_that_carries_the_agent_marker_is_an_agent_s_without_any_record() {
+        let mut rig = rig(Server::new("3.4"));
+        rig.login.target.session.forward_agent = true;
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        // A fresh run: the request is the plain one the view makes.
+        let attached = rig
+            .attach(&made.key, Some(made.created_seconds))
+            .await
+            .unwrap();
+        let AttachedHow::Pty(session) = attached.how else {
+            panic!("a marked session attaches on a PTY, never in control mode: {attached:?}");
+        };
+        assert!(rig.sessions.meta(session).unwrap().agent);
+        assert_eq!(rig.host.state().shell_forwards, [false]);
+        // The fill's own rule: no password is offered to a session so
+        // flagged, and none is typed when the command is called directly.
+        let fill = crate::fill::tests::fill_over(Arc::clone(&rig.sessions)).await;
+        assert!(matches!(
+            fill.offer(session).await,
+            Err(crate::FillError::AgentPane)
+        ));
+        assert!(matches!(
+            fill.type_password(session, 0).await,
+            Err(crate::FillError::AgentPane)
+        ));
+        rig.sessions.close(session).unwrap();
+
+        // A value that looks like "off", like a format, or like a command is
+        // still the marker: only its being there counts.
+        for value in ["0", "", "#(touch x)", "#{pid}", "two\nlines", "x,y}"] {
+            rig.host.state().server.sessions[0].agent = Some(value.to_owned());
+            let attached = rig
+                .attach(&made.key, Some(made.created_seconds))
+                .await
+                .unwrap();
+            let marked = !value.is_empty();
+            assert_eq!(
+                matches!(attached.how, AttachedHow::Pty(_)),
+                marked,
+                "{value:?}"
+            );
+            rig.close(&attached);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_without_the_marker_stays_a_normal_attach() {
+        let rig = rig(Server::new("3.4"));
+        let mut server = rig.server();
+        let session = server.add("plain", &[1]);
+        let (key, witness) = server.key(&session);
+        rig.host.state().server = server;
+        let attached = rig.attach(&key, Some(witness)).await.unwrap();
+        assert!(is_control(&attached));
+        rig.close(&attached);
+    }
+
+    #[tokio::test]
+    async fn a_marker_read_that_the_host_cannot_settle_attaches_nothing() {
+        let rig = rig(Server::new("3.4"));
+        let mut server = rig.server();
+        let session = server.add("plain", &[1]);
+        let (key, witness) = server.key(&session);
+        rig.host.state().server = server;
+        // The probe answers, and the marker read after it is nonsense.
+        {
+            let mut state = rig.host.state();
+            state.garble_after_probe = Some((Some(0), "A banana\n".to_owned()));
+        }
+        let failed = rig.attach(&key, Some(witness)).await;
+        assert!(
+            matches!(failed, Err(TmuxError::CheckFailed(_))),
+            "{failed:?}"
+        );
+        assert_eq!(rig.host.clients(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_launch_the_host_side_cannot_run_exactly_sends_nothing() {
+        let rig = rig(Server::new("3.4"));
+        let many: Vec<String> = (0..131).map(|n| format!("--{n}")).collect();
+        let mut cases: Vec<AgentTmuxStart> = [
+            // Not absolute: found through whatever PATH tmux's server has.
+            vec!["claude"],
+            vec!["./claude"],
+            // A path a single-word `default-shell -c` would split or expand.
+            vec!["/opt/my tools/claude"],
+            vec!["/opt/$HOME/claude"],
+            vec!["/opt/a;b"],
+            vec!["/opt/a'b"],
+            vec![],
+            // A word that ends in `;` would start another tmux command.
+            vec!["/usr/bin/claude", "--model", "x;"],
+            vec!["/usr/bin/claude", ";"],
+            vec!["/usr/bin/claude", "nul\0inside"],
+            // tmux rewrites `\;` inside a word: one backslash is lost.
+            vec!["/usr/bin/claude", r"a\;b"],
+            vec!["/usr/bin/claude", r"a\\;b"],
+            vec!["/usr/bin/claude", r"x\;"],
+            vec!["/usr/bin/claude", "two\nlines"],
+            // The executable, the conversation id and the resume words are
+            // words of the argv like any other.
+            vec!["/usr/bin/claude;"],
+            vec![
+                "/usr/bin/codex",
+                "resume",
+                "0f0e0d0c-0b0a-4908-8706-050403020100;",
+            ],
+            vec!["/usr/bin/claude", "--resume", r"0f0e0d0c\;x"],
+            vec!["/usr/bin/claude", "--session-id", "a;", "--model", "opus"],
+        ]
+        .iter()
+        .map(|argv| start_of(argv))
+        .collect();
+        let mut long = start_of(&["/usr/bin/claude"]);
+        long.argv.extend(many);
+        cases.push(long);
+        let mut heavy = start_of(&["/usr/bin/claude"]);
+        heavy.argv.push("x".repeat(33 * 1024));
+        cases.push(heavy);
+        for bad in ["relative/dir", "/srv/a;", "/srv/a;b", r"/srv/a\;b"] {
+            let mut folder = start_of(&["/usr/bin/claude"]);
+            folder.folder = Some(bad.into());
+            cases.push(folder);
+        }
+
+        for case in cases {
+            let refused = rig.start_agent(&case).await;
+            assert!(
+                matches!(refused, Err(TmuxError::Refused(_))),
+                "{:?}: {refused:?}",
+                case.argv.first()
+            );
+        }
+        // Not one command reached the host, not even a version check.
+        assert_eq!(rig.host.seen(), []);
+        assert!(rig.server().sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_start_with_a_lost_reply_finds_its_session_by_token_and_never_makes_two() {
+        let rig = rig(Server::new("3.4"));
+        rig.host.state().lose_create_reply = true;
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/codex"]))
+            .await
+            .unwrap();
+        assert_eq!(made.key, rig.server().key(&rig.server().sessions[0]).0);
+        assert_eq!(super::made(&rig), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_no_session_id_is_not_a_started_session() {
+        let rig = rig(Server::new("3.4"));
+        {
+            let mut state = rig.host.state();
+            // The host answers a line with no session id, and what it says
+            // when asked again cannot be read either.
+            state.create_says = Some((Some(0), "P 4000 1700000000\n".to_owned()));
+            state.garble_after_create = Some((Some(0), "nonsense\n".to_owned()));
+        }
+        let failed = rig.start_agent(&start_of(&["/usr/bin/codex"])).await;
+        // The session may exist and cannot be looked for: it is not ended.
+        assert!(matches!(failed, Err(TmuxError::Unconfirmed)), "{failed:?}");
+
+        // Asked again, the session that carries the token is the answer: the
+        // key comes from the host's own listing, never from a guess.
+        let rig = super::rig(Server::new("3.4"));
+        rig.host.state().create_says = Some((Some(0), "P 4000 1700000000\n".to_owned()));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/codex"]))
+            .await
+            .unwrap();
+        assert_eq!(made.key, rig.server().key(&rig.server().sessions[0]).0);
+    }
+
+    #[tokio::test]
+    async fn a_host_with_no_tmux_or_an_old_one_starts_nothing() {
+        let rig = rig(Server::new("3.1"));
+        let old = rig.start_agent(&start_of(&["/usr/bin/codex"])).await;
+        assert!(matches!(old, Err(TmuxError::TooOld(_))), "{old:?}");
+        assert!(rig.server().sessions.is_empty());
+        let runtime =
+            AgentTmux::start(&rig.access, &HostRef::Local, &start_of(&["/usr/bin/codex"])).await;
+        assert!(
+            matches!(runtime, Err(AgentRuntimeError::Unavailable(_))),
+            "{runtime:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_that_is_not_connected_is_unavailable_and_nothing_is_sent() {
+        let rig = rig(Server::new("3.4"));
+        let host = HostRef::Saved(rig.login.host.clone());
+        let started = AgentTmux::start(&rig.access, &host, &start_of(&["/usr/bin/codex"])).await;
+        assert!(
+            matches!(started, Err(AgentRuntimeError::Unavailable(_))),
+            "{started:?}"
+        );
+        let mut server = Server::new("3.4");
+        let session = server.add("seed", &[1]);
+        let (key, _) = server.key(&session);
+        let sent = AgentTmux::send_key(
+            &rig.access,
+            &key,
+            Some(LaunchPane {
+                id: PaneId(0),
+                pid: 7000,
+            }),
+            CancelKey::Escape,
+            &start_of(&["/usr/bin/claude"]).agent,
+        )
+        .await;
+        assert!(
+            matches!(sent, Err(AgentRuntimeError::Unavailable(_))),
+            "{sent:?}"
+        );
+        assert_eq!(rig.host.seen(), []);
+    }
+
+    #[tokio::test]
+    async fn a_key_goes_to_the_session_the_key_names_after_two_checks() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        rig.send(&made.key, CancelKey::Escape).await.unwrap();
+        let server = rig.server();
+        assert_eq!(server.keys, [(server.sessions[0].id, "Escape".to_owned())]);
+        // One probe by the key, then one guarded send in the server's queue.
+        let seen = rig.host.seen();
+        let [.., probe, send] = seen.as_slice() else {
+            panic!("{seen:?}");
+        };
+        assert_eq!(probe.args()[0], "display-message");
+        assert_eq!(send.args()[0], "if-shell");
+        assert!(
+            send.args().iter().any(|a| a == "send-keys -t '%0' Escape"),
+            "{send:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_to_a_session_that_is_gone_or_another_server_s_sends_nothing() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        // The session ended.
+        rig.host.state().server.sessions.clear();
+        let gone = rig.send(&made.key, CancelKey::Escape).await;
+        assert!(
+            matches!(gone, Err(TmuxError::Changed(Change::Gone))),
+            "{gone:?}"
+        );
+        // The server restarted and another session took the id.
+        {
+            let mut state = rig.host.state();
+            state.server.restart();
+            state.server.add("other", &[1]);
+        }
+        let other = rig.send(&made.key, CancelKey::Escape).await;
+        assert!(
+            matches!(other, Err(TmuxError::Changed(Change::InstanceChanged))),
+            "{other:?}"
+        );
+        // No server runs.
+        rig.host.state().server.running = false;
+        let none = rig.send(&made.key, CancelKey::Escape).await;
+        assert!(
+            matches!(none, Err(TmuxError::Changed(Change::NotRunning))),
+            "{none:?}"
+        );
+        assert_eq!(rig.server().keys, []);
+    }
+
+    #[tokio::test]
+    async fn a_restart_between_the_probe_and_the_send_sends_nothing() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        // The probe passes, then the server restarts and a new session takes
+        // the same id: only the guard in the server's own queue can tell.
+        rig.host.state().before_action = Some(Box::new(|server: &mut Server| {
+            server.restart();
+            server.add("stranger", &[1]);
+        }));
+        let sent = rig.send(&made.key, CancelKey::Escape).await;
+        assert!(
+            matches!(sent, Err(TmuxError::Changed(Change::Mismatch))),
+            "{sent:?}"
+        );
+        assert_eq!(rig.server().keys, []);
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ends_at_once_is_no_started_session_and_leaves_nothing() {
+        let rig = rig(Server::new("3.4"));
+        rig.host.state().server.dying = vec!["/usr/bin/stale".to_owned()];
+        // tmux printed the session and the exit status was 0, but the
+        // program is gone and so is its session.
+        let failed = rig.start_agent(&start_of(&["/usr/bin/stale"])).await;
+        assert!(
+            matches!(&failed, Err(TmuxError::Refused(why)) if why == "the agent exited at once"),
+            "{failed:?}"
+        );
+        assert!(rig.server().sessions.is_empty());
+        // The use case's view of it: a start that failed, with no record.
+        assert!(matches!(
+            agent_error(failed.unwrap_err()),
+            AgentRuntimeError::Failed(why) if why == "the agent exited at once"
+        ));
+        // A program that stays is a session.
+        assert!(
+            rig.start_agent(&start_of(&["/usr/bin/claude"]))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_program_or_folder_the_host_lacks_is_refused_before_anything_is_made() {
+        let rig = rig(Server::new("3.4"));
+        rig.host.state().absent_paths = vec!["/usr/bin/gone".to_owned(), "/srv/missing".to_owned()];
+        let program = rig.start_agent(&start_of(&["/usr/bin/gone"])).await;
+        assert!(
+            matches!(&program, Err(TmuxError::Refused(why)) if why.contains("/usr/bin/gone")),
+            "{program:?}"
+        );
+        let mut elsewhere = start_of(&["/usr/bin/claude"]);
+        elsewhere.folder = Some("/srv/missing".into());
+        let folder = rig.start_agent(&elsewhere).await;
+        assert!(
+            matches!(&folder, Err(TmuxError::Refused(why)) if why.contains("folder")),
+            "{folder:?}"
+        );
+        // Only the two checks ran: no version check, no create.
+        assert!(!rig.host.created_any());
+        assert!(rig.host.seen().iter().all(|s| s.args()[0] == "precheck"));
+        assert!(rig.server().sessions.is_empty());
+        // The words the host got are the validated ones, as arguments.
+        assert_eq!(
+            rig.host.seen()[0].args(),
+            ["precheck", "/usr/bin/gone", "/srv/web"]
+        );
+    }
+
+    /// A create whose reply is lost and whose listing cannot be read is a
+    /// session that may exist, and it may be one the user has attached by
+    /// now: nothing here proves it unused, so it is surfaced and never ended.
+    /// A session of the same name under another token is left alone as well.
+    #[tokio::test]
+    async fn a_start_whose_listing_cannot_be_read_surfaces_its_session_and_ends_nothing() {
+        let rig = rig(Server::new("3.4"));
+        {
+            let mut state = rig.host.state();
+            state.lose_create_reply = true;
+            state.garble_after_create = Some((Some(0), "nonsense\n".to_owned()));
+        }
+        let failed = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+        assert!(matches!(failed, Err(TmuxError::Unconfirmed)), "{failed:?}");
+        // The session exists, and no command ended anything.
+        assert_eq!(made(&rig), (1, 1), "the session does exist");
+        assert_eq!(rig.server().sessions.len(), 1);
+        let seen = rig.host.seen();
+        assert!(
+            !seen
+                .iter()
+                .any(|call| format!("{call:?}").contains("kill-session")),
+            "{seen:?}"
+        );
+        // The listing readable again: the same token finds it.
+        let link = rig.agent_link().await;
+        let token = start_of(&["/usr/bin/claude"]).session;
+        let found = rig
+            .access
+            .find_on(
+                &link,
+                token.as_str(),
+                start_of(&["/usr/bin/claude"]).agent.as_str(),
+            )
+            .await
+            .unwrap();
+        assert!(found.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_start_nothing_can_settle_is_a_session_that_may_exist() {
+        let rig = rig(Server::new("3.4"));
+        {
+            let mut state = rig.host.state();
+            // The session was made, the reply is lost, and the link goes
+            // down with it: nothing can be asked and nothing ended.
+            state.lose_create_reply = true;
+            state.drop_link_with_reply = true;
+        }
+        let failed = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+        assert!(matches!(failed, Err(TmuxError::Unconfirmed)), "{failed:?}");
+        assert_eq!(made(&rig), (1, 1), "the session does exist");
+        // The link is still down: a look for it settles nothing.
+        let link = crate::host_access::AgentLink {
+            host: rig.login.host.clone(),
+            connection: Arc::new(rig.host.clone()),
+            mode: rig.connections.gate(&rig.login.host).mode.subscribe(),
+            sign_in: None,
+        };
+        let token = start_of(&["/usr/bin/claude"]).session;
+        assert!(
+            rig.access
+                .find_on(
+                    &link,
+                    token.as_str(),
+                    start_of(&["/usr/bin/claude"]).agent.as_str()
+                )
+                .await
+                .is_err()
+        );
+        // Reconnected: the same token finds the session the first start made.
+        rig.host.state().fail_execs = false;
+        let (found, pane) = rig
+            .access
+            .find_on(
+                &link,
+                token.as_str(),
+                start_of(&["/usr/bin/claude"]).agent.as_str(),
+            )
+            .await
+            .unwrap()
+            .expect("the session carries the token");
+        assert_eq!(found.key, rig.server().key(&rig.server().sessions[0]).0);
+        // The reply that named the launch pane was lost, so no tag was ever
+        // written: no pane is the agent's, and a cancel would be refused.
+        assert_eq!(pane, None);
+        // A token no session carries is a settled "none".
+        let other = "ffffffffffffffffffffffffffffffff";
+        assert!(
+            rig.access
+                .find_on(&link, other, start_of(&["/usr/bin/claude"]).agent.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(made(&rig), (1, 1), "nothing was made by looking");
+        assert!(matches!(
+            agent_error(TmuxError::Unconfirmed),
+            AgentRuntimeError::MayExist(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_create_the_server_refused_and_that_no_session_carries_is_a_plain_failure() {
+        let rig = rig(Server::new("3.4"));
+        rig.host.state().server.refuse_create = true;
+        let failed = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+        assert!(matches!(failed, Err(TmuxError::Refused(_))), "{failed:?}");
+        assert!(rig.server().sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_goes_to_the_agent_s_pane_and_to_no_other() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        let agent_pane = lock(&rig.pane).expect("the start answered with the agent's pane");
+        // The user opens a second window and its pane is the active one: the
+        // session now has two panes, and the key still goes to the agent's.
+        {
+            let mut state = rig.host.state();
+            let extra = state.server.next_pane;
+            state.server.next_pane += 1;
+            state.server.sessions[0].pane_ids.push(extra);
+        }
+        rig.send(&made.key, CancelKey::Escape).await.unwrap();
+        assert_eq!(
+            rig.server().pane_keys,
+            [(agent_pane.id.0, "Escape".to_owned())]
+        );
+        assert_eq!(rig.server().sessions[0].pane_ids.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_to_a_pane_that_is_gone_answers_not_found_and_sends_nothing() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        // The agent's pane closed; the session lives on in another one.
+        {
+            let mut state = rig.host.state();
+            state.server.sessions[0].pane_ids = vec![state.server.next_pane];
+            state.server.next_pane += 1;
+        }
+        let gone = rig.send(&made.key, CancelKey::Escape).await;
+        assert!(
+            matches!(gone, Err(TmuxError::Changed(Change::Mismatch))),
+            "{gone:?}"
+        );
+        assert!(matches!(
+            agent_error(gone.unwrap_err()),
+            AgentRuntimeError::NotFound
+        ));
+        assert_eq!(rig.server().pane_keys, []);
+        assert_eq!(rig.server().keys, []);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_with_no_known_pane_is_refused_before_any_command() {
+        let rig = rig(Server::new("3.4"));
+        let mut server = Server::new("3.4");
+        let session = server.add("seed", &[1]);
+        let (key, _) = server.key(&session);
+        let refused = AgentTmux::send_key(
+            &rig.access,
+            &key,
+            None,
+            CancelKey::Escape,
+            &start_of(&["/usr/bin/claude"]).agent,
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(AgentRuntimeError::Unavailable(why)) if why.contains("pane")),
+            "{refused:?}"
+        );
+        assert_eq!(rig.host.seen(), []);
+    }
+
+    /// The invariant: an agent is sent to a host only if, after every wait
+    /// that came before, the host was still one that takes agents. The
+    /// decision is a fence on the whole start, not a check made first.
+    #[tokio::test]
+    async fn a_guard_turned_on_while_the_preflight_is_paused_sends_nothing() {
+        for edit in [
+            Admission::guard as fn(&Admission),
+            Admission::unrelated_edit,
+        ] {
+            let rig = Arc::new(rig(Server::new("3.4")));
+            // The check of the program and folder never answers: paused.
+            rig.host.state().stall_open_session = true;
+            let call = {
+                let rig = Arc::clone(&rig);
+                tokio::spawn(async move { rig.start_agent(&start_of(&["/usr/bin/claude"])).await })
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            edit(&rig.admission);
+            let result = tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .expect("the start ends on the edit")
+                .unwrap();
+            // Nothing was sent, and no session was made.
+            assert!(
+                matches!(&result, Err(TmuxError::CheckFailed(why))
+                    if why.contains("edited") && why.contains("nothing was started")),
+                "{result:?}"
+            );
+            assert!(!rig.host.created_any());
+            assert!(rig.server().sessions.is_empty());
+        }
+        // Once the guard is on, a start is refused at the decision, before the
+        // host is asked anything.
+        let rig = rig(Server::new("3.4"));
+        rig.admission.guard();
+        let refused = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+        assert!(
+            matches!(&refused, Err(TmuxError::CheckFailed(why)) if why.contains("guard")),
+            "{refused:?}"
+        );
+        assert_eq!(rig.host.seen(), []);
+    }
+
+    /// After the send the host holds a session. An edit of the saved hosts
+    /// then, related to agents or not, does not abort the start: it finishes
+    /// and gives the row, so the session is listed and not lost.
+    #[tokio::test]
+    async fn an_edit_after_the_send_leaves_the_start_to_finish_with_a_row() {
+        for edit in [
+            Admission::guard as fn(&Admission),
+            Admission::unrelated_edit,
+        ] {
+            let rig = rig(Server::new("3.4"));
+            let admission = Arc::clone(&rig.admission);
+            rig.host.state().after_create = Some(Box::new(move || edit(&admission)));
+            let made = rig
+                .start_agent(&start_of(&["/usr/bin/claude"]))
+                .await
+                .expect("the start finishes after the send");
+            assert_eq!(rig.server().sessions.len(), 1);
+            assert!(lock(&rig.pane).is_some(), "the pane is read after the send");
+            // A guarded host still lets the user stop the agent.
+            rig.send(&made.key, CancelKey::Escape)
+                .await
+                .expect("a cancel is allowed on a guarded host");
+            assert_eq!(rig.server().pane_keys.len(), 1);
+        }
+    }
+
+    /// The words of an unconfirmed start tell what to do: it may have made a
+    /// session, and the same start again finds it.
+    #[test]
+    fn an_unconfirmed_start_says_it_may_have_made_a_session_and_to_start_again() {
+        let error = agent_error(TmuxError::Unconfirmed);
+        assert!(
+            matches!(&error, AgentRuntimeError::MayExist(why)
+                if why.contains("may have made a session") && why.contains("start the same agent again")),
+            "{error:?}"
+        );
+    }
+
+    /// The exact boundary: the fence has been polled and is pending, and a
+    /// change of the saved hosts is published before the same poll queues the
+    /// create. The create is not queued, whatever the change was: nothing is
+    /// sent and no session is made. The channel of the create is the third
+    /// the start opens (the check of the program, the version, the create),
+    /// so the edit is run as that one opens, and also as each earlier one
+    /// does, since every point before the queueing is the same boundary.
+    #[tokio::test]
+    async fn a_change_published_between_the_fence_poll_and_the_queueing_sends_nothing() {
+        for edit in [
+            Admission::guard as fn(&Admission),
+            Admission::unrelated_edit,
+        ] {
+            for nth in [1, 2, 3] {
+                let rig = rig(Server::new("3.4"));
+                let admission = Arc::clone(&rig.admission);
+                rig.host.state().edit_on_open = Some((nth, Box::new(move || edit(&admission))));
+                let result = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+                assert!(
+                    matches!(&result, Err(TmuxError::CheckFailed(why))
+                        if why.contains("edited") && why.contains("nothing was started")),
+                    "nth {nth}: {result:?}"
+                );
+                assert!(!rig.host.created_any(), "nth {nth}: nothing was sent");
+                assert!(rig.server().sessions.is_empty(), "nth {nth}");
+            }
+        }
+    }
+
+    /// The last instant before the queueing: the create is handed to the
+    /// channel, the fence has been polled for the last time, and a change is
+    /// published before the start checks the fence to queue. Nothing is sent.
+    #[tokio::test]
+    async fn a_change_published_as_the_create_is_handed_to_the_channel_sends_nothing() {
+        for edit in [
+            Admission::guard as fn(&Admission),
+            Admission::unrelated_edit,
+        ] {
+            let rig = rig(Server::new("3.4"));
+            let admission = Arc::clone(&rig.admission);
+            rig.host.state().before_enqueue = Some(Box::new(move || edit(&admission)));
+            let result = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+            assert!(
+                matches!(&result, Err(TmuxError::CheckFailed(why))
+                    if why.contains("edited") && why.contains("nothing was started")),
+                "{result:?}"
+            );
+            assert!(!rig.host.created_any());
+            assert!(rig.server().sessions.is_empty());
+            assert_eq!(*lock(&rig.admission.log), ["edit published"]);
+        }
+    }
+
+    /// The other order: a change that comes while the create is being queued
+    /// does not interleave with it. It is published on another thread, which
+    /// waits for the queueing to end, so the start was admitted before it, and
+    /// the create is the host's and gets its row. The queueing here takes long
+    /// enough that a change that did not wait would be published inside it.
+    #[tokio::test]
+    async fn a_change_that_comes_while_the_create_is_queued_waits_for_it_and_follows_it() {
+        for edit in [
+            Admission::guard as fn(&Admission),
+            Admission::unrelated_edit,
+        ] {
+            let rig = rig(Server::new("3.4"));
+            let admission = Arc::clone(&rig.admission);
+            let log = Arc::clone(&rig.admission);
+            let threads = Arc::new(StdMutex::new(Vec::new()));
+            let spawned = Arc::clone(&threads);
+            rig.host.state().during_enqueue = Some(Box::new(move || {
+                let editor = Arc::clone(&admission);
+                let thread = std::thread::spawn(move || edit(&editor));
+                // Long enough for the change to be published if nothing held
+                // it back.
+                std::thread::park_timeout(Duration::from_millis(200));
+                lock(&log.log).push("create queued");
+                lock(&spawned).push(thread);
+            }));
+            let made = rig
+                .start_agent(&start_of(&["/usr/bin/claude"]))
+                .await
+                .expect("the start was admitted before the change");
+            for thread in std::mem::take(&mut *lock(&threads)) {
+                thread.join().unwrap();
+            }
+            assert_eq!(
+                *lock(&rig.admission.log),
+                ["create queued", "edit published"],
+                "the change followed the queueing"
+            );
+            assert_eq!(rig.server().sessions.len(), 1);
+            assert!(made.key.runtime_id.as_str().starts_with('$'));
+        }
+    }
+
+    /// A change after the queueing, and none at all, are admitted starts.
+    #[tokio::test]
+    async fn a_change_after_the_create_was_queued_leaves_the_start_admitted() {
+        let rig = rig(Server::new("3.4"));
+        let admission = Arc::clone(&rig.admission);
+        // The change comes as the fourth channel opens: the probe after the
+        // create, long after the command was queued.
+        rig.host.state().edit_on_open = Some((4, Box::new(move || admission.guard())));
+        let made = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+        assert!(made.is_ok(), "{made:?}");
+        assert_eq!(rig.server().sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn without_an_admission_no_agent_starts() {
+        let rig = rig(Server::new("3.4"));
+        let bare = SshHosts::new(Arc::new(NoLogins), Arc::clone(&rig.connections));
+        let link = crate::host_access::AgentLink {
+            host: rig.login.host.clone(),
+            connection: rig.link().await,
+            mode: rig.connections.gate(&rig.login.host).mode.subscribe(),
+            sign_in: None,
+        };
+        let refused = bare.start_on(&link, &start_of(&["/usr/bin/claude"])).await;
+        assert!(
+            matches!(refused, Err(TmuxError::CheckFailed(_))),
+            "{refused:?}"
+        );
+        assert_eq!(rig.host.seen(), []);
+    }
+
+    /// The pane of a session is the one the launch tagged, and only that one:
+    /// a pane the session gets later is never taken for it, and when the
+    /// agent's own pane has ended and a shell is what is left, no pane is.
+    #[tokio::test]
+    async fn the_pane_of_a_session_is_the_one_its_launch_tagged_and_no_other() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        let agent_pane = lock(&rig.pane).unwrap();
+        let link = rig.agent_link().await;
+        let launch = start_of(&["/usr/bin/claude"]).agent;
+        let ask = || rig.access.pane_of_on(&link, &made.key, launch.as_str());
+        assert_eq!(ask().await.unwrap(), Some(agent_pane));
+        // The user opens a second pane: the tagged one is still the agent's.
+        {
+            let mut state = rig.host.state();
+            let extra = state.server.next_pane;
+            state.server.next_pane += 1;
+            state.server.sessions[0].pane_ids.push(extra);
+        }
+        assert_eq!(ask().await.unwrap(), Some(agent_pane));
+        // Another launch's key names no pane of this session.
+        let other = "ffffffffffffffffffffffffffffffff";
+        assert_eq!(
+            rig.access
+                .pane_of_on(&link, &made.key, other)
+                .await
+                .unwrap(),
+            None
+        );
+        // The agent's pane ended and a shell of the user's is all that is left:
+        // nothing carries the tag, so nothing is the agent's.
+        {
+            let mut state = rig.host.state();
+            let shell = state.server.next_pane;
+            state.server.next_pane += 1;
+            state.server.sessions[0].pane_ids = vec![shell];
+        }
+        assert_eq!(ask().await.unwrap(), None);
+        // A session that is gone is not asked for a pane.
+        rig.host.state().server.sessions.clear();
+        let gone = ask().await;
+        assert!(matches!(gone, Err(TmuxError::Changed(_))), "{gone:?}");
+    }
+
+    /// The key goes only to a pane that carries the launch tag, checked by
+    /// the server in the same invocation as the send: after the agent's pane
+    /// ended, a pane id that now belongs to a shell gets nothing.
+    #[tokio::test]
+    async fn a_cancel_to_an_untagged_pane_sends_nothing() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        let link = rig.agent_link().await;
+        // The agent's pane is gone and its id is the shell's now: the id the
+        // cancel holds is in the session, but the tag is not on it.
+        {
+            let mut state = rig.host.state();
+            state.server.sessions[0].launch_tag = None;
+        }
+        let pane = lock(&rig.pane).unwrap();
+        let sent = rig
+            .access
+            .send_on(
+                &link,
+                &made.key,
+                pane,
+                CancelKey::Escape,
+                start_of(&["/usr/bin/claude"]).agent.as_str(),
+            )
+            .await;
+        assert!(
+            matches!(sent, Err(TmuxError::Changed(Change::Mismatch))),
+            "{sent:?}"
+        );
+        assert_eq!(rig.server().pane_keys, []);
+        // A key that is not one this start made is refused before any send.
+        let wrong = rig
+            .access
+            .send_on(&link, &made.key, pane, CancelKey::Escape, "not a key")
+            .await;
+        assert!(matches!(wrong, Err(TmuxError::Refused(_))), "{wrong:?}");
+    }
+
+    /// A start whose verification of the tag was lost leaves the pane unknown.
+    /// The tag was written, so after the reconnect a cancel finds the pane by
+    /// it, with its pid, and sends to it and to no other pane.
+    #[tokio::test]
+    async fn a_pane_whose_tag_could_not_be_verified_is_found_by_the_cancel_after_a_reconnect() {
+        let rig = rig(Server::new("3.4"));
+        {
+            let mut state = rig.host.state();
+            // The create answered with the pane. The tagging that follows ran
+            // and its reply was lost, so the tag cannot be verified here.
+            state.lose_tag_reply = true;
+        }
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        assert_eq!(*lock(&rig.pane), None, "the start could not say the pane");
+        let agent_pane = LaunchPane {
+            id: PaneId(rig.server().sessions[0].pane_ids[0]),
+            pid: rig.server().pane_pid(rig.server().sessions[0].pane_ids[0]),
+        };
+        assert_eq!(
+            rig.server().sessions[0].launch_tag.as_ref().map(|t| t.0),
+            Some(agent_pane.id.0),
+            "the tag was written on the launch pane"
+        );
+
+        // Reconnected: the pane is asked of the host, then a second window's
+        // pane appears, and the key still goes to the agent's own.
+        let link = rig.agent_link().await;
+        let found = rig
+            .access
+            .pane_of_on(
+                &link,
+                &made.key,
+                start_of(&["/usr/bin/claude"]).agent.as_str(),
+            )
+            .await
+            .unwrap()
+            .expect("the session's tagged pane");
+        assert_eq!(found, agent_pane);
+        {
+            let mut state = rig.host.state();
+            let extra = state.server.next_pane;
+            state.server.next_pane += 1;
+            state.server.sessions[0].pane_ids.push(extra);
+        }
+        rig.access
+            .send_on(
+                &link,
+                &made.key,
+                found,
+                CancelKey::Escape,
+                start_of(&["/usr/bin/claude"]).agent.as_str(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.server().pane_keys,
+            [(agent_pane.id.0, "Escape".to_owned())]
+        );
+    }
+
+    /// A start whose reply that made the session was lost never tagged a
+    /// pane: the session is found by its token, no pane is the agent's, and a
+    /// cancel is refused, whatever panes the session has.
+    #[tokio::test]
+    async fn a_start_whose_create_reply_was_lost_has_no_launch_pane() {
+        let rig = rig(Server::new("3.4"));
+        rig.host.state().lose_create_reply = true;
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        assert_eq!(*lock(&rig.pane), None);
+        assert_eq!(
+            rig.server().sessions[0].launch_tag,
+            None,
+            "nothing was tagged"
+        );
+        let link = rig.agent_link().await;
+        let found = rig
+            .access
+            .pane_of_on(
+                &link,
+                &made.key,
+                start_of(&["/usr/bin/claude"]).agent.as_str(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(found, None);
+        assert_eq!(rig.server().pane_keys, []);
+    }
+
+    /// A server hook (`set-hook -g after-new-session split-window`) puts a
+    /// shell pane beside the program's before the create's reply is read, and
+    /// it is the active one. The tag goes to the pane the reply names, by its
+    /// id, and not to the active pane of the session.
+    #[tokio::test]
+    async fn a_hook_that_splits_the_new_window_cannot_move_the_tag_off_the_launch_pane() {
+        let rig = rig(Server::new("3.4"));
+        rig.host.state().server.hook_split = true;
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        let server = rig.server();
+        let [first, hook_shell] = server.sessions[0].pane_ids[..] else {
+            panic!(
+                "the hook made a second pane: {:?}",
+                server.sessions[0].pane_ids
+            );
+        };
+        let pane = lock(&rig.pane).expect("the tag was verified");
+        assert_eq!(pane.id.0, first, "the reply names the program's pane");
+        assert_eq!(
+            server.sessions[0].launch_tag,
+            Some((first, AGENT.to_owned())),
+            "not the hook's shell ({hook_shell})"
+        );
+        drop(server);
+        rig.send(&made.key, CancelKey::Escape).await.unwrap();
+        assert_eq!(rig.server().pane_keys, [(first, "Escape".to_owned())]);
+    }
+
+    /// A pane that runs another process now is not the pane the agent was
+    /// launched in, though it keeps its id and its tag: nothing is sent.
+    #[tokio::test]
+    async fn a_cancel_to_a_pane_that_runs_another_process_now_sends_nothing() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        let pane = lock(&rig.pane).unwrap();
+        // `respawn-pane -k`: the id and the tag stay, the process is new.
+        rig.host.state().server.pane_pids.push((pane.id.0, 9999));
+        let sent = rig.send(&made.key, CancelKey::Escape).await;
+        assert!(
+            matches!(sent, Err(TmuxError::Changed(Change::Mismatch))),
+            "{sent:?}"
+        );
+        assert_eq!(rig.server().pane_keys, []);
     }
 }

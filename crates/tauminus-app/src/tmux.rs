@@ -424,6 +424,9 @@ struct Control {
     /// The pane each window shows.
     windows: StdMutex<HashMap<WindowId, PaneId>>,
     host: Option<SavedHost>,
+    /// The session is an agent's: every pane this client shows is registered
+    /// as an agent's, so no password is filled into it (spec 27-R8).
+    agent: bool,
     terminator: Box<dyn Terminator>,
     /// A pane was shown: once none is, the client detaches.
     shown: AtomicBool,
@@ -476,6 +479,7 @@ impl Control {
             panes: StdMutex::default(),
             windows: StdMutex::default(),
             host: None,
+            agent: false,
             terminator: Box::new(Nothing),
             shown: AtomicBool::new(false),
             started: AtomicBool::new(true),
@@ -677,6 +681,7 @@ impl TmuxSessions {
         topology: impl TopologySink,
         stream: TerminalStream,
         verify_attach: bool,
+        agent: bool,
     ) -> Result<Opened, TmuxError> {
         let (outgoing, requests) = mpsc::channel(256);
         let control = Arc::new(Control {
@@ -684,6 +689,7 @@ impl TmuxSessions {
             panes: StdMutex::default(),
             windows: StdMutex::default(),
             host: Some(login.saved()),
+            agent,
             terminator: stream.terminator,
             shown: AtomicBool::new(false),
             started: AtomicBool::new(false),
@@ -947,6 +953,7 @@ impl TmuxSessions {
                 kind: SessionKind::Ssh,
                 host: control.host.clone(),
                 transfers: false,
+                agent: control.agent,
             },
         );
         // The sink is installed: the reader finds the pane through the map, and
@@ -2499,6 +2506,7 @@ impl Terminator for PaneTerminator {
 }
 
 mod attach;
+pub(crate) use attach::interruptible;
 mod pane_life;
 
 pub use attach::{AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome};
