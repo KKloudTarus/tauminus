@@ -121,9 +121,13 @@ function inventoryHasRunning(
   view: NonNullable<HostInventory["view"]>,
   kind: PersistentRuntime,
 ): boolean {
-  const hasSessions = view.sessions.length > 0;
+  // Only sessions of this runtime say it holds any, and a runtime whose last
+  // read failed (`unconfirmed`) is never confirmed running, whatever it held.
+  const hasSessions = view.sessions.some((s) => s.runtime === kind);
   return view.runtimes.some(
-    (r) => r.kind === kind && (r.state === "running" || (r.state !== "absent" && hasSessions)),
+    (r) =>
+      r.kind === kind &&
+      (r.state === "running" || (r.state !== "absent" && r.state !== "unconfirmed" && hasSessions)),
   );
 }
 
@@ -203,15 +207,17 @@ function knownPersistentRuntime(
   lastConfirmed: LastConfirmedRuntime | undefined,
 ): PersistentRuntime | undefined {
   const runtimes = inventory?.view?.runtimes ?? [];
-  const hasKnownSessions = (inventory?.view?.sessions.length ?? 0) > 0;
+  const sessions = inventory?.view?.sessions ?? [];
+  const hasKnown = (kind: PersistentRuntime) => sessions.some((s) => s.runtime === kind);
+  // An unconfirmed runtime that held sessions may still hold them: its state is unknown.
   const herdr = runtimes.find(
     (r) =>
-      r.kind === "herdr" && (r.state === "running" || (r.state !== "absent" && hasKnownSessions)),
+      r.kind === "herdr" && (r.state === "running" || (r.state !== "absent" && hasKnown("herdr"))),
   );
   if (herdr) return "herdr";
   const tmux = runtimes.find(
     (r) =>
-      r.kind === "tmux" && (r.state === "running" || (r.state !== "absent" && hasKnownSessions)),
+      r.kind === "tmux" && (r.state === "running" || (r.state !== "absent" && hasKnown("tmux"))),
   );
   if (tmux) return "tmux";
   if (lastConfirmed) return lastConfirmed.runtime;

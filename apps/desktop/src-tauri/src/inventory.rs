@@ -102,10 +102,11 @@ struct SpaceView {
 struct RuntimeView {
     /// `tmux` or `herdr`.
     kind: String,
-    /// `running`, `notRunning`, `absent` or `needsUpdate`.
+    /// `running`, `notRunning`, `absent`, `needsUpdate` or `unconfirmed`.
     state: String,
     version: Option<String>,
-    /// Why the runtime needs an update; set with `needsUpdate` only.
+    /// Why the runtime needs an update, or why it is unconfirmed; set with
+    /// those two states only.
     reason: Option<String>,
 }
 
@@ -160,8 +161,11 @@ enum PlacementView {
 const PROJECTS_UNREADABLE: &str = "The projects could not be read, so the session is not placed";
 
 /// What a runtime outside the supported range says (ADR 0044).
-const HERDR_RANGE: &str =
+pub(crate) const HERDR_RANGE: &str =
     "Tauminus supports Herdr core protocol generation 1, version 0.1.22 or later";
+
+/// What a runtime whose last read failed says: its sessions are from before.
+const UNCONFIRMED: &str = "The last read of this runtime failed, so its sessions are from an earlier read and may have ended";
 
 /// The id of the space `space` of a core: never a stored project's id, which
 /// has no `#`.
@@ -269,11 +273,19 @@ fn view(snapshot: Snapshot, new: u32) -> SessionInventoryView {
                     tauminus_app::inventory::RuntimeState::NotRunning => "notRunning",
                     tauminus_app::inventory::RuntimeState::Absent => "absent",
                     tauminus_app::inventory::RuntimeState::NeedsUpdate => "needsUpdate",
+                    tauminus_app::inventory::RuntimeState::Unconfirmed => "unconfirmed",
                 }
                 .to_owned(),
                 version: r.version.clone(),
-                reason: (r.state == tauminus_app::inventory::RuntimeState::NeedsUpdate)
-                    .then(|| HERDR_RANGE.to_owned()),
+                reason: match r.state {
+                    tauminus_app::inventory::RuntimeState::NeedsUpdate => {
+                        Some(HERDR_RANGE.to_owned())
+                    }
+                    tauminus_app::inventory::RuntimeState::Unconfirmed => {
+                        Some(UNCONFIRMED.to_owned())
+                    }
+                    _ => None,
+                },
             })
             .collect(),
         sessions: sessions

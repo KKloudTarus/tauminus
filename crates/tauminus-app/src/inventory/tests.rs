@@ -830,10 +830,35 @@ async fn a_scan_lists_tmux_and_herdr_together_and_each_read_replaces_only_its_ow
         rig.placements.list
     );
 
-    // A Herdr read that fails keeps the Herdr sessions; tmux is replaced.
+    // A Herdr read that fails keeps the Herdr sessions, but no longer says
+    // Herdr runs, even though the tmux scan beside it succeeded and the
+    // inventory has no failure; tmux is replaced.
     scan_with_herdr(&rig, vec![], Err(ExecError::TimedOut)).await;
     let snapshot = rig.inventory.get(&saved()).await.unwrap();
     assert_eq!(names(&snapshot.sessions), [("t1", "t1"), ("t2", "t2")]);
+    assert_eq!(snapshot.sessions.failure, None);
+    assert_eq!(
+        herdr_state(&snapshot.sessions),
+        Some((RuntimeState::Unconfirmed, Some("0.1.22")))
+    );
+    // A later good read confirms it again.
+    scan_with_herdr(
+        &rig,
+        vec![],
+        Ok(HerdrScan::Running {
+            version: "0.1.22".into(),
+            sessions: vec![
+                herdr_terminal("t1", "/srv/train", "s1"),
+                herdr_terminal("t2", "/srv/eval", "s2"),
+            ],
+        }),
+    )
+    .await;
+    let snapshot = rig.inventory.get(&saved()).await.unwrap();
+    assert_eq!(
+        herdr_state(&snapshot.sessions),
+        Some((RuntimeState::Running, Some("0.1.22")))
+    );
 
     // A core that needs an update says so with its version, and keeps them.
     scan_with_herdr(

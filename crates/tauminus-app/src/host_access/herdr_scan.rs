@@ -25,7 +25,11 @@ const MAX_SESSIONS: usize = 20_000;
 const MAX_PATH_DEPTH: usize = 32;
 const CLOSED: &str = "the Herdr socket closed before replying";
 const STALE: &str = "the existing Herdr socket could not be opened. Start core in the Herdr tab, or remove the stale socket";
-const HELLO: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"generation\":1,\"framed\":false}}\n";
+// No generation is asked for: a core of another generation then answers with
+// its own generation and version instead of an error, so it reads Needs update
+// with what it runs (ADR 0044).
+const HELLO: &str =
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"framed\":false}}\n";
 const LIST: &str =
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"terminal.list\",\"params\":{\"all\":false}}\n";
 
@@ -326,12 +330,17 @@ async fn rpc<T: DeserializeOwned>(
     Err(closed())
 }
 
+/// What `hello` answers. Only the generation and the version are read from
+/// every core; the rest is checked once both are in range, so a core of
+/// another generation, whose reply may be shaped otherwise, still says what
+/// it runs.
 #[derive(Deserialize)]
 struct Hello {
     generation: u32,
     version: String,
+    #[serde(default)]
     framed: bool,
-    core: Core,
+    core: Option<Core>,
 }
 
 #[derive(Deserialize)]
@@ -367,7 +376,11 @@ impl Hello {
                 "the Herdr core needs a supported protocol and version",
             ));
         }
-        RuntimeInstance::herdr(&self.core.id)
+        let core = self
+            .core
+            .as_ref()
+            .ok_or_else(|| unavailable("the Herdr core identity could not be verified"))?;
+        RuntimeInstance::herdr(&core.id)
             .map_err(|_| unavailable("the Herdr core identity could not be verified"))
     }
 }

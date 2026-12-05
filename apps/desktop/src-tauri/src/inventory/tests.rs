@@ -358,3 +358,39 @@ fn a_placement_reaches_the_ui_as_a_project_or_the_reason_it_is_unassigned() {
         assert_eq!(placement["reason"], PROJECTS_UNREADABLE);
     }
 }
+
+#[test]
+fn a_runtime_whose_last_read_failed_reaches_the_ui_as_unconfirmed_with_why() {
+    let mut sessions = facts();
+    sessions.apply_runtime(
+        RuntimeFact {
+            kind: RuntimeKind::Herdr,
+            state: RuntimeState::Running,
+            version: Some("0.1.22".into()),
+        },
+        Some(vec![]),
+    );
+    sessions.apply_runtime_failure(RuntimeKind::Herdr);
+    let json = serde_json::to_value(view(
+        Snapshot {
+            scanning: false,
+            sessions,
+            unassigned: None,
+            placements: None,
+        },
+        0,
+    ))
+    .unwrap();
+    assert_eq!(
+        json["runtimes"][1],
+        json!({
+            "kind": "herdr",
+            "state": "unconfirmed",
+            "version": "0.1.22",
+            "reason": UNCONFIRMED,
+        })
+    );
+    // The tmux runtime beside it says nothing of the kind.
+    assert_eq!(json["runtimes"][0]["reason"], serde_json::Value::Null);
+    assert_eq!(json["failure"], serde_json::Value::Null);
+}

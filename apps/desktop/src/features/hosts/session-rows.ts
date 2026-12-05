@@ -144,7 +144,7 @@ export function hostSessions(
       placement.kind === "project"
         ? placement.projectId
         : placement.kind === "space"
-          ? placement.spaceId
+          ? spaceProjectId(host, placement.spaceId)
           : undefined;
     if (takenBy !== undefined && projects.has(takenBy)) {
       proposedSeen += 1;
@@ -213,11 +213,20 @@ export function indexSessions(
 /**
  * Whether a project id is that of a Herdr space shown as a project: such a
  * project is derived from the sessions that run in it and is not stored, so
- * nothing that changes a stored project applies to it. A stored id never
- * holds `#`. O(length).
+ * nothing that changes a stored project applies to it, and its branch in the
+ * tree is never saved. A stored id never holds `#`. O(length).
  */
 export function isSpaceProject(id: string): boolean {
   return id.includes("#");
+}
+
+/**
+ * The tree id of the Herdr space `spaceId` of the saved host `host`. The host
+ * is part of it: two saved hosts that reach one core show the space under
+ * each, and each is its own row.
+ */
+export function spaceProjectId(host: string, spaceId: string): string {
+  return `${host}/${spaceId}`;
 }
 
 /**
@@ -232,7 +241,7 @@ export function spaceProjects(inventory: InventorySnapshot): ProjectView[] {
   for (const [host, state] of inventory) {
     for (const [at, space] of (state.view?.spaces ?? []).entries()) {
       spaces.push({
-        id: space.id,
+        id: spaceProjectId(host, space.id),
         host,
         hostKnown: true,
         path: space.folder,
@@ -252,11 +261,21 @@ export const HERDR_ATTACH_LATER =
   "Attaching a Herdr session from here comes with the Herdr client. Copy its attach command to attach it by hand";
 
 /**
- * The command that attaches a Herdr session by hand on its host (ADR 0044).
- * The id is the terminal's address, `t` and digits, so it needs no quoting.
+ * The two names the Herdr client is installed under (ADR 0044): the installer
+ * always installs `herdr-core`, and some hosts have it as `hc` only. Discovery
+ * reads the core's socket and runs neither, so it cannot say which one a host
+ * has: the row offers both.
  */
-export function herdrAttachCommand(session: SessionRef): string {
-  return `herdr-core attach ${session.id}`;
+export const HERDR_CLIENTS = ["herdr-core", "hc"] as const;
+export type HerdrClient = (typeof HERDR_CLIENTS)[number];
+
+/**
+ * The command that attaches a Herdr session by hand on its host with `client`
+ * (ADR 0044). The id is the terminal's address, `t` and digits, so it needs no
+ * quoting.
+ */
+export function herdrAttachCommand(session: SessionRef, client: HerdrClient): string {
+  return `${client} attach ${session.id}`;
 }
 
 /** What a session row says after its name: its windows, or what a Herdr terminal has. */

@@ -70,6 +70,7 @@ import {
   type SessionList,
   type SessionRef,
   HERDR_ATTACH_LATER,
+  HERDR_CLIENTS,
   herdrAttachCommand,
   indexSessions,
   isSpaceProject,
@@ -360,11 +361,12 @@ export function HostsPanel({
 
   const herdrEntries = (session: SessionRef): MenuEntry[] => [
     { label: "Attach", icon: <TerminalMark />, reason: HERDR_ATTACH_LATER },
-    {
-      label: "Copy attach command",
+    // Which name the host has is not known here: both are offered.
+    ...HERDR_CLIENTS.map((client): MenuEntry => ({
+      label: `Copy ${client} attach command`,
       icon: <Copy />,
-      run: () => shell.copyText(herdrAttachCommand(session)),
-    },
+      run: () => shell.copyText(herdrAttachCommand(session, client)),
+    })),
     { label: "Assign…", icon: <FolderPlus />, reason: ASSIGN_LATER },
     "sep",
     { label: "Session info", icon: <Info />, reason: SESSION_ACTIONS_LATER },

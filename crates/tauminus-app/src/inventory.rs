@@ -47,7 +47,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tauminus_domain::{
-    HostRef, OsFamily, Placement, ProjectId, ProjectList, SessionKey, place as place_session,
+    HostRef, OsFamily, Placement, ProjectId, ProjectList, RuntimeKind, SessionKey,
+    place as place_session,
 };
 use thiserror::Error;
 
@@ -134,6 +135,15 @@ pub struct ScanLease<'a> {
 /// on the lease's own connection (ADR 0044). It never starts a core.
 pub trait HerdrSource: Send + Sync {
     fn read(&self) -> BoxFuture<'_, Result<HerdrScan, ExecError>>;
+}
+
+/// What came of a scan's Herdr read.
+enum HerdrRead {
+    /// None was asked for: a Windows login, a lease with no source, or no scan.
+    NotRead,
+    /// It failed or ran out of time: the Herdr sessions stay, unconfirmed.
+    Failed,
+    Read(HerdrScan),
 }
 
 /// What a scan left in the inventory.
@@ -327,7 +337,7 @@ impl Inventory {
         host: &HostRef,
         binding: Option<String>,
         result: Result<ScanFacts, Reason>,
-        herdr: Option<HerdrScan>,
+        herdr: HerdrRead,
         now_ms: i64,
     ) -> Result<ScanOutcome, InventoryError> {
         let _writer = self.writer.lock().await;
@@ -342,15 +352,19 @@ impl Inventory {
                 0
             }
         };
-        if let Some(scan) = herdr {
-            let (fact, sessions) = herdr::read(scan);
-            let sessions = sessions.map(|sessions| {
-                sessions
-                    .into_iter()
-                    .filter(|record| &record.session.key.host == host)
-                    .collect()
-            });
-            new = new.saturating_add(next.apply_runtime(fact, sessions));
+        match herdr {
+            HerdrRead::NotRead => {}
+            HerdrRead::Failed => next.apply_runtime_failure(RuntimeKind::Herdr),
+            HerdrRead::Read(scan) => {
+                let (fact, sessions) = herdr::read(scan);
+                let sessions = sessions.map(|sessions| {
+                    sessions
+                        .into_iter()
+                        .filter(|record| &record.session.key.host == host)
+                        .collect()
+                });
+                new = new.saturating_add(next.apply_runtime(fact, sessions));
+            }
         }
         match self.store.put(host, &next, now_ms).await {
             Ok(()) => Ok(ScanOutcome {
@@ -376,7 +390,8 @@ impl Inventory {
 impl Flight<'_> {
     /// Runs the scan on `lease`, then its Herdr read when it has one, and
     /// stores both. The Herdr read runs on a POSIX host only, and a Herdr
-    /// read that fails or runs out of time keeps the Herdr part as it was.
+    /// read that fails or runs out of time keeps the Herdr sessions as they were
+    /// and marks Herdr unconfirmed.
     ///
     /// # Errors
     /// [`InventoryError::HostChanged`] when the host's login is no longer the
@@ -393,12 +408,14 @@ impl Flight<'_> {
         let result = inventory.run(&self.host, &lease).await;
         let herdr = match lease.herdr {
             Some(source) if lease.family == OsFamily::Posix => {
-                tokio::time::timeout(SCAN_TIMEOUT + Duration::from_secs(2), source.read())
+                match tokio::time::timeout(SCAN_TIMEOUT + Duration::from_secs(2), source.read())
                     .await
-                    .ok()
-                    .and_then(Result::ok)
+                {
+                    Ok(Ok(scan)) => HerdrRead::Read(scan),
+                    Ok(Err(_)) | Err(_) => HerdrRead::Failed,
+                }
             }
-            _ => None,
+            _ => HerdrRead::NotRead,
         };
         inventory
             .commit(&self.host, lease.binding, result, herdr, now_ms)
@@ -421,7 +438,7 @@ impl Flight<'_> {
     ) -> Result<ScanOutcome, InventoryError> {
         if let Ok(binding) = attempted {
             self.inventory
-                .commit(&self.host, binding, Err(reason), None, now_ms)
+                .commit(&self.host, binding, Err(reason), HerdrRead::NotRead, now_ms)
                 .await
         } else {
             let mut sessions = HostSessions::default();

@@ -16,6 +16,10 @@
 //!    others. The exec scan covers every runtime but Herdr, and a Herdr read
 //!    ([`HostSessions::apply_runtime`]) covers Herdr only, so neither read
 //!    drops what the other found.
+//!
+//!    A Herdr read that fails ([`HostSessions::apply_runtime_failure`])
+//!    keeps the Herdr sessions and marks the Herdr fact unconfirmed: what was
+//!    read before is still listed, and never reads as running.
 //! 2. A failed scan ([`HostSessions::apply_failure`]) changes the failure and
 //!    nothing else: the sessions, the runtimes, the skipped count and the
 //!    time of the last good scan stay as they were.
@@ -129,6 +133,9 @@ pub enum RuntimeState {
     /// Running, with a protocol or version outside the supported range
     /// (ADR 0044). The fact's `version` says which.
     NeedsUpdate,
+    /// Its last read failed: the sessions kept are from an earlier read, and
+    /// nothing says they still run. Never shown as running.
+    Unconfirmed,
 }
 
 impl RuntimeState {
@@ -139,6 +146,7 @@ impl RuntimeState {
             Self::NotRunning => "not-running",
             Self::Absent => "absent",
             Self::NeedsUpdate => "needs-update",
+            Self::Unconfirmed => "unconfirmed",
         }
     }
 
@@ -149,6 +157,7 @@ impl RuntimeState {
             Self::NotRunning,
             Self::Absent,
             Self::NeedsUpdate,
+            Self::Unconfirmed,
         ]
         .into_iter()
         .find(|state| state.code() == code)
@@ -272,6 +281,21 @@ impl HostSessions {
             None => self.runtimes.push(fact),
         }
         new
+    }
+
+    /// Records that one runtime's own read failed: its sessions stay as the
+    /// last read left them, and its fact says it is unconfirmed, with the last
+    /// version read, so nothing reads it as running any more. The exec scan's
+    /// time and failure are left alone. O(R).
+    pub fn apply_runtime_failure(&mut self, kind: RuntimeKind) {
+        match self.runtimes.iter_mut().find(|r| r.kind == kind) {
+            Some(slot) => slot.state = RuntimeState::Unconfirmed,
+            None => self.runtimes.push(RuntimeFact {
+                kind,
+                state: RuntimeState::Unconfirmed,
+                version: None,
+            }),
+        }
     }
 
     /// Replaces the sessions whose runtime `covers` takes with `sessions`,

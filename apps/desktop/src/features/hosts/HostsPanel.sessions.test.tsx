@@ -543,7 +543,9 @@ describe("a Herdr space", () => {
       .toHaveAttribute("aria-disabled", "true");
     await row.click({ button: "right" });
     await expect.element(entry("Attach")).toHaveAttribute("aria-disabled", "true");
-    await expect.element(entry("Copy attach command")).toBeEnabled();
+    // Which name the host has the Herdr client under is not known: both are offered.
+    await expect.element(entry("Copy herdr-core attach command")).toBeEnabled();
+    await expect.element(entry("Copy hc attach command")).toBeEnabled();
     const before = tabs(app).length;
     focus(row);
     await userEvent.keyboard("{Enter}");

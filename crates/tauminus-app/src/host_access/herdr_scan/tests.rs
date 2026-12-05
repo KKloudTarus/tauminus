@@ -87,9 +87,9 @@ fn accepts_only_plain_generation_one_from_a_supported_core() {
         generation: 1,
         version: "0.1.22".into(),
         framed: false,
-        core: Core {
+        core: Some(Core {
             id: "fixture_core".into(),
-        },
+        }),
     };
     assert_eq!(hello.instance().unwrap().as_str(), "herdr:fixture_core");
     for unsupported in ["0.1.21", "0.01.22", "hc 0.1.22", "0.1.22.3"] {
@@ -192,9 +192,9 @@ fn a_core_outside_the_supported_range_needs_an_update_and_says_its_version() {
         generation,
         version: version.into(),
         framed: false,
-        core: Core {
+        core: Some(Core {
             id: "fixture_core".into(),
-        },
+        }),
     };
     assert!(hello(1, "0.1.22").supported());
     assert!(!hello(1, "0.1.21").supported());
@@ -594,6 +594,39 @@ async fn an_old_core_reads_needs_update_and_its_terminals_are_not_asked_for() {
         }
     );
     assert_eq!(*conn.requests.lock().unwrap(), [HELLO.as_bytes().to_vec()]);
+}
+
+#[tokio::test]
+async fn a_core_of_another_generation_says_its_version_and_reads_needs_update() {
+    // The request asks for no generation, so such a core answers with its
+    // own, in a reply that need not carry the generation 1 fields.
+    assert!(!HELLO.contains("generation"));
+    let other: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"generation":2,"version":"0.3.0"}}
+"#;
+    let conn = Conn::new(Socket::Replies(vec![other]));
+    let mut files = tree();
+    files.insert(SOCKET.into(), socket(1000));
+    assert_eq!(
+        scan_with(files, &conn, &env()).await.unwrap(),
+        HerdrScan::NeedsUpdate {
+            version: "0.3.0".into()
+        }
+    );
+    assert_eq!(*conn.requests.lock().unwrap(), [HELLO.as_bytes().to_vec()]);
+}
+
+#[tokio::test]
+async fn a_supported_core_that_does_not_name_itself_is_unavailable() {
+    let nameless: &[u8] =
+        br#"{"jsonrpc":"2.0","id":1,"result":{"generation":1,"version":"0.1.22","framed":false}}
+"#;
+    let conn = Conn::new(Socket::Replies(vec![nameless]));
+    let mut files = tree();
+    files.insert(SOCKET.into(), socket(1000));
+    assert_eq!(
+        reason(scan_with(files, &conn, &env()).await),
+        "the Herdr core identity could not be verified"
+    );
 }
 
 #[tokio::test]

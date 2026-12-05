@@ -1916,23 +1916,33 @@ export type LinkTargetView = {
 
 export type LinkView = LinkView_Serialize | LinkView_Deserialize;
 
-export type LinkView_Deserialize = ({ kind: "idle" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connecting" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "syncing" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connected"; 
+export type LinkView_Deserialize = ({ kind: "idle" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connecting" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "syncing" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connected"; 
 /**
  *  Persistent runtimes (`"tmux"`, `"herdr"`) confirmed running by this
  *  connection's host snapshot.
  */
 runtimes?: string[]; 
 /**  Unix millisecond timestamp when this connection snapshot was observed. */
-observedMs?: number | null }) & { attempt?: never; reason?: never; retryAtMs?: never; sinceMs?: never } | ({ kind: "stateUnavailable"; reason: string }) & { attempt?: never; observedMs?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "reconnecting"; attempt: number; retryAtMs: number | null }) & { observedMs?: never; reason?: never; runtimes?: never; sinceMs?: never } | ({ kind: "needsAttention"; reason: string; retryAtMs: number | null }) & { attempt?: never; observedMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "unreachable"; sinceMs: number | null; reason: string }) & { attempt?: never; observedMs?: never; retryAtMs?: never; runtimes?: never } | ({ kind: "disabled" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "removed" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never };
+observedMs?: number | null; 
+/**
+ *  Why the host's Herdr core cannot be used: it runs a protocol or
+ *  version outside the supported range (ADR 0044). Absent otherwise.
+ */
+herdrNeedsUpdate?: string | null }) & { attempt?: never; reason?: never; retryAtMs?: never; sinceMs?: never } | ({ kind: "stateUnavailable"; reason: string }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "reconnecting"; attempt: number; retryAtMs: number | null }) & { herdrNeedsUpdate?: never; observedMs?: never; reason?: never; runtimes?: never; sinceMs?: never } | ({ kind: "needsAttention"; reason: string; retryAtMs: number | null }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "unreachable"; sinceMs: number | null; reason: string }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; retryAtMs?: never; runtimes?: never } | ({ kind: "disabled" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "removed" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never };
 
-export type LinkView_Serialize = ({ kind: "idle" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connecting" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "syncing" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connected"; 
+export type LinkView_Serialize = ({ kind: "idle" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connecting" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "syncing" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connected"; 
 /**
  *  Persistent runtimes (`"tmux"`, `"herdr"`) confirmed running by this
  *  connection's host snapshot.
  */
 runtimes?: string[]; 
 /**  Unix millisecond timestamp when this connection snapshot was observed. */
-observedMs?: number | null }) & { attempt?: never; reason?: never; retryAtMs?: never; sinceMs?: never } | ({ kind: "stateUnavailable"; reason: string }) & { attempt?: never; observedMs?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "reconnecting"; attempt: number; retryAtMs: number | null }) & { observedMs?: never; reason?: never; runtimes?: never; sinceMs?: never } | ({ kind: "needsAttention"; reason: string; retryAtMs: number | null }) & { attempt?: never; observedMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "unreachable"; sinceMs: number | null; reason: string }) & { attempt?: never; observedMs?: never; retryAtMs?: never; runtimes?: never } | ({ kind: "disabled" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "removed" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never };
+observedMs?: number | null; 
+/**
+ *  Why the host's Herdr core cannot be used: it runs a protocol or
+ *  version outside the supported range (ADR 0044). Absent otherwise.
+ */
+herdrNeedsUpdate?: string | null }) & { attempt?: never; reason?: never; retryAtMs?: never; sinceMs?: never } | ({ kind: "stateUnavailable"; reason: string }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "reconnecting"; attempt: number; retryAtMs: number | null }) & { herdrNeedsUpdate?: never; observedMs?: never; reason?: never; runtimes?: never; sinceMs?: never } | ({ kind: "needsAttention"; reason: string; retryAtMs: number | null }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "unreachable"; sinceMs: number | null; reason: string }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; retryAtMs?: never; runtimes?: never } | ({ kind: "disabled" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "removed" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never };
 
 /**  A folder's entries and where it is, so the view can go up. */
 export type Listing = {
@@ -2377,10 +2387,13 @@ export type RuntimeCreateRequest = {
 export type RuntimeView = {
 	/**  `tmux` or `herdr`. */
 	kind: string,
-	/**  `running`, `notRunning`, `absent` or `needsUpdate`. */
+	/**  `running`, `notRunning`, `absent`, `needsUpdate` or `unconfirmed`. */
 	state: string,
 	version: string | null,
-	/**  Why the runtime needs an update; set with `needsUpdate` only. */
+	/**
+	 *  Why the runtime needs an update, or why it is unconfirmed; set with
+	 *  those two states only.
+	 */
 	reason: string | null,
 };
 
