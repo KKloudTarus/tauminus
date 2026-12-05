@@ -44,8 +44,15 @@
 //! A stream joins the record through [`AgentSessions::stream_started`]: the
 //! row shows it attached and the pane's screen model feeds its status. The
 //! end of the stream, through [`AgentSessions::sink`], leaves the row
-//! detached and stale. The hook journal and the process check are sources
-//! with no production reader yet, so a status comes from the screen alone.
+//! detached and stale.
+//!
+//! The invariant of streams: whatever a stream does to its record (end,
+//! exit, lost, a screen report, a gap) is checked and applied in one step
+//! under the book's lock, and it changes the record only while that stream is
+//! the one the record shows (and, for a report, while the host's link is
+//! up). A stream replaced by a later attach, or detached, has no say: its
+//! late end cannot detach its replacement and its late report cannot clear
+//! the staleness a detach or a link loss set.
 //!
 //! # Cost
 //!
@@ -222,6 +229,31 @@ struct Book {
 }
 
 impl Book {
+    /// The stream `session` ends, if it is the one its record shows now: the
+    /// record is detached and stale, in this one step, and its key is
+    /// returned. A stream the record no longer shows (replaced by a later
+    /// attach, or detached already) changes nothing.
+    fn detach_current(&mut self, session: SessionId) -> Option<SessionKey> {
+        let key = self.by_stream.get(&session)?.clone();
+        let record = self.records.get_mut(&key)?;
+        if record.attached != Some(session) {
+            return None;
+        }
+        record.attached = None;
+        record.state = record.state.mark_stale();
+        self.by_stream.remove(&session);
+        self.attached -= 1;
+        Some(key)
+    }
+
+    /// The key a report from stream `session` may change: the record shows
+    /// that stream now. `None` for an older stream, one detached, or an
+    /// unknown one.
+    fn current_stream_key(&self, session: SessionId) -> Option<SessionKey> {
+        let key = self.by_stream.get(&session)?;
+        (self.records.get(key)?.attached == Some(session)).then(|| key.clone())
+    }
+
     fn tracking(&self, host: &HostRef) -> Tracking {
         self.tracking.get(host).copied().unwrap_or_default()
     }
@@ -595,17 +627,35 @@ impl AgentSessions {
         self.update(key, |record| record.state = record.state.apply(evidence))
     }
 
-    /// Applies what the screen model of `key`'s attached pane reports.
+    /// Applies what the screen model of the pane that stream `session` shows
+    /// reports.
+    ///
+    /// The invariant: a report from a stream changes its record only while
+    /// that stream is the one the record shows and the host's link is up, and
+    /// the check and the change are one step under the book's lock. A report
+    /// that was queued before its stream was replaced or detached, or before
+    /// the link was lost, is dropped: it cannot clear the staleness the
+    /// detach or the loss set, and an old stream cannot speak for a new one.
     ///
     /// # Errors
-    /// [`AgentError::NotFound`].
-    pub fn pane(&self, key: &SessionKey, signal: &PaneSignal) -> Result<(), AgentError> {
-        self.update(key, |record| {
+    /// [`AgentError::NotFound`] when the stream is not the record's current
+    /// one: the caller's reader ends.
+    pub fn pane(&self, session: SessionId, signal: &PaneSignal) -> Result<(), AgentError> {
+        let mut book = self.book();
+        let key = book
+            .current_stream_key(session)
+            .ok_or(AgentError::NotFound)?;
+        if book.lost.contains(&key.host) {
+            return Ok(());
+        }
+        if let Some(record) = book.records.get_mut(&key) {
             record.state = match signal {
                 PaneSignal::Evidence { evidence, .. } => record.state.apply(*evidence),
                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
             };
-        })
+        }
+        self.publish(&book, &key);
+        Ok(())
     }
 
     /// The link to `host` was lost: every record there is stale, and none
@@ -711,14 +761,11 @@ impl AgentSessions {
     /// [`AgentError::NotFound`].
     pub fn detach(&self, key: &SessionKey) -> Result<(), AgentError> {
         let mut book = self.book();
-        let record = book.records.get_mut(key).ok_or(AgentError::NotFound)?;
-        let Some(id) = record.attached.take() else {
-            return Ok(());
-        };
-        record.state = record.state.mark_stale();
-        book.by_stream.remove(&id);
-        book.attached -= 1;
-        self.publish(&book, key);
+        let session = book.records.get(key).ok_or(AgentError::NotFound)?.attached;
+        if let Some(session) = session {
+            book.detach_current(session);
+            self.publish(&book, key);
+        }
         Ok(())
     }
 
@@ -909,7 +956,7 @@ impl AgentSessions {
                 let Some(sessions) = weak.upgrade() else {
                     return;
                 };
-                if sessions.pane(&key, &signal).is_err() {
+                if sessions.pane(session, &signal).is_err() {
                     return;
                 }
             }
@@ -922,9 +969,9 @@ impl AgentSessions {
     /// (9.2-R13). A stream that is not the record's current one, replaced by
     /// a later attach, changes nothing.
     pub fn stream_ended(&self, session: SessionId) {
-        let key = self.book().by_stream.get(&session).cloned();
-        if let Some(key) = key {
-            let _ = self.detach(&key);
+        let mut book = self.book();
+        if let Some(key) = book.detach_current(session) {
+            self.publish(&book, &key);
         }
     }
 

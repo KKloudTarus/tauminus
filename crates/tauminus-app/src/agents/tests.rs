@@ -629,7 +629,10 @@ async fn journal_items_reach_only_the_launch_they_name_on_its_own_host() {
     assert!(!row(&world.agents, &on_db).state.is_stale());
 
     // The screen of a pane feeds the same record; a gap there is stale.
-    world.agents.pane(&on_db, &PaneSignal::Gap).unwrap();
+    world
+        .agents
+        .pane(SessionId::new(2), &PaneSignal::Gap)
+        .unwrap();
     assert!(row(&world.agents, &on_db).state.is_stale());
 }
 
@@ -1239,6 +1242,189 @@ mod streams {
             .unwrap();
         assert!(world.sessions.meta(session).is_ok());
         assert_eq!(row(&world.agents, &key).attached, Some(session));
+    }
+
+    /// One thing that can happen to a record's streams and its host's link.
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        Attach(usize),
+        End(usize),
+        Report(usize),
+        Gap(usize),
+        Lost,
+        Regained,
+    }
+
+    /// The streams a record can have, by the id each is attached as.
+    const A: usize = 0;
+    const B: usize = 1;
+    const IDS: [u64; 2] = [10, 11];
+
+    /// What the record must show after each step, from the steps alone:
+    ///
+    /// - it shows the stream last attached, until that one ends;
+    /// - a stream's end detaches and stales the record only when that stream
+    ///   is the one shown, so an old stream's end after a replacement or a
+    ///   second end changes nothing;
+    /// - a link loss stales it;
+    /// - stale ends only by a report of the stream shown while the link is
+    ///   up, and a report of any other stream, or while the link is down,
+    ///   changes nothing at all.
+    #[derive(Debug, Default)]
+    struct Model {
+        shown: Option<usize>,
+        registered: [bool; 2],
+        stale: bool,
+        lost: bool,
+    }
+
+    impl Model {
+        /// Whether `step` can be taken now: a stream is attached once.
+        fn allows(&self, step: Step) -> bool {
+            !matches!(step, Step::Attach(n) if self.registered[n])
+        }
+
+        fn take(&mut self, step: Step) {
+            match step {
+                Step::Attach(n) => {
+                    self.registered[n] = true;
+                    self.shown = Some(n);
+                }
+                Step::End(n) => {
+                    if self.shown == Some(n) {
+                        self.shown = None;
+                        self.stale = true;
+                    }
+                }
+                Step::Report(n) => {
+                    if self.shown == Some(n) && !self.lost {
+                        self.stale = false;
+                    }
+                }
+                Step::Gap(n) => {
+                    if self.shown == Some(n) && !self.lost {
+                        self.stale = true;
+                    }
+                }
+                Step::Lost => {
+                    self.lost = true;
+                    self.stale = true;
+                }
+                Step::Regained => self.lost = false,
+            }
+        }
+    }
+
+    fn screen(seq: &mut u64) -> PaneSignal {
+        *seq += 1;
+        PaneSignal::Evidence {
+            evidence: Evidence::Screen(
+                Stamp {
+                    seq: *seq,
+                    at: HostTime(*seq),
+                },
+                ScreenReport::Working,
+            ),
+            rule: None,
+        }
+    }
+
+    /// Runs `steps` against the real use case and the model, and compares
+    /// them after each.
+    async fn check_order(steps: &[Step]) {
+        let world = world();
+        let web = host("web");
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let mut model = Model::default();
+        let mut seq = 0;
+        for &step in steps {
+            if !model.allows(step) {
+                continue;
+            }
+            match step {
+                Step::Attach(n) => {
+                    let slot = world.agents.reserve(&key).unwrap();
+                    world.agents.attach(slot, SessionId::new(IDS[n])).unwrap();
+                }
+                Step::End(n) => world.agents.stream_ended(SessionId::new(IDS[n])),
+                Step::Report(n) => {
+                    let _ = world.agents.pane(SessionId::new(IDS[n]), &screen(&mut seq));
+                }
+                Step::Gap(n) => {
+                    let _ = world.agents.pane(SessionId::new(IDS[n]), &PaneSignal::Gap);
+                }
+                Step::Lost => world.agents.link_lost(&web),
+                Step::Regained => world.agents.link_regained(&web),
+            }
+            model.take(step);
+            let shown = row(&world.agents, &key);
+            assert_eq!(
+                shown.attached,
+                model.shown.map(|n| SessionId::new(IDS[n])),
+                "{steps:?} at {step:?}"
+            );
+            assert_eq!(shown.state.is_stale(), model.stale, "{steps:?} at {step:?}");
+        }
+    }
+
+    fn every_step() -> Vec<Step> {
+        let mut all = Vec::new();
+        for n in [A, B] {
+            all.extend([Step::Attach(n), Step::End(n), Step::Report(n), Step::Gap(n)]);
+        }
+        all.extend([Step::Lost, Step::Regained]);
+        all
+    }
+
+    /// Every order of four steps, then 3 000 seeded orders of twelve.
+    #[tokio::test]
+    async fn no_order_of_attaches_ends_reports_and_link_changes_lets_an_old_stream_speak_for_the_record()
+     {
+        let steps = every_step();
+        for n in 0..steps.len().pow(4) {
+            let mut rest = n;
+            let mut order = Vec::with_capacity(4);
+            for _ in 0..4 {
+                order.push(steps[rest % steps.len()]);
+                rest /= steps.len();
+            }
+            check_order(&order).await;
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..3000 {
+            let mut order = Vec::with_capacity(12);
+            for _ in 0..12 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                order.push(steps[usize::try_from(state % steps.len() as u64).unwrap()]);
+            }
+            check_order(&order).await;
+        }
+    }
+
+    /// The named interleavings, spelled out.
+    #[tokio::test]
+    async fn the_orders_the_review_names_hold() {
+        use Step::{Attach, End, Gap, Lost, Regained, Report};
+        for order in [
+            // A replaced by B, then A ends: the live B stays attached.
+            [Attach(A), Attach(B), End(A)].as_slice(),
+            // A late report from A after B replaced it changes nothing.
+            &[Attach(A), Attach(B), End(B), Report(A)],
+            // A's report queued, then A detaches: it cannot clear the stale.
+            &[Attach(A), End(A), Report(A)],
+            // The link is lost, then the shown stream reports: stays stale.
+            &[Attach(A), Lost, Report(A)],
+            // Lost, regained, then the stream reports: stale ends.
+            &[Attach(A), Lost, Regained, Report(A)],
+            // A gap of an old stream does not stale the new one.
+            &[Attach(A), Attach(B), Report(B), Gap(A)],
+            // An exit crossing a replacement, with the link lost between.
+            &[Attach(A), Lost, Attach(B), End(A), Regained, Report(B)],
+        ] {
+            check_order(order).await;
+        }
     }
 
     #[tokio::test]
