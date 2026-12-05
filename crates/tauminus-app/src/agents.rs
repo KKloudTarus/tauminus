@@ -238,6 +238,11 @@ struct Book {
     /// Streams attached, and attaches under way.
     attached: usize,
     reserved: usize,
+    /// The journal follower now feeding each host, by its number. Only the
+    /// follower that is current ends the tracking of hooks when it stops, so
+    /// an older one that stops after a newer one began leaves it alone.
+    journals: HashMap<HostRef, u64>,
+    followers: u64,
 }
 
 impl Book {
@@ -388,7 +393,6 @@ impl AgentSessions {
                 conversation: started.conversation,
             },
         )
-        .await
     }
 
     /// Asks the runtime to start. A host with as many unconfirmed starts as
@@ -429,23 +433,13 @@ impl AgentSessions {
     }
 
     /// Records a session the runtime just started. A bare record the session
-    /// has already is filled (see `insert`). A record that cannot be made
-    /// because the launch key is known already leaves a running session the
-    /// list does not show: it is ended, unless the key itself has a record,
-    /// which is then that same session and stays.
-    async fn record_started(
-        &self,
-        key: SessionKey,
-        record: Record,
-    ) -> Result<SessionKey, AgentError> {
-        match self.insert(key.clone(), record, true) {
-            Err(AgentError::Duplicate) if !self.book().records.contains_key(&key) => {
-                // Best effort: the error stays the duplicate.
-                let _ = self.runtime.discard(&key).await;
-                Err(AgentError::Duplicate)
-            }
-            other => other,
-        }
+    /// has already is filled (see `insert`). A launch key that is known
+    /// already is not a reason to end the session: nothing here proves it
+    /// unused, since the user may have found it among the host's sessions and
+    /// attached it. It is listed without the launch key, so the one that is
+    /// known keeps its own, and nothing is ended.
+    fn record_started(&self, key: SessionKey, record: Record) -> Result<SessionKey, AgentError> {
+        self.insert(key, record, true)
     }
 
     /// Starts the conversation of `key` again in a new session, with the
@@ -487,7 +481,6 @@ impl AgentSessions {
                 conversation: started.conversation.or(start.resume),
             },
         )
-        .await
     }
 
     /// Records a session found running, such as by an inventory scan,
@@ -529,10 +522,18 @@ impl AgentSessions {
         launched: bool,
     ) -> Result<SessionKey, AgentError> {
         let mut book = self.book();
-        let launch_known = record
+        let mut launch_known = record
             .agent
             .as_ref()
             .is_some_and(|agent| book.by_agent.contains_key(agent));
+        // A launch key that is known belongs to the record that has it. A
+        // session a start made with the same key is still the host's, and
+        // listed: without the key, so the hook lines of the first launch
+        // stay with the first.
+        if launched && launch_known {
+            record.agent = None;
+            launch_known = false;
+        }
         // A start that adopts a session whose key already has a bare row, one
         // `enroll_stream` made when the stream of a marked session was
         // attached before the start's answer came, fills the row: the launch
@@ -704,7 +705,14 @@ impl AgentSessions {
         mut items: tokio::sync::mpsc::Receiver<JournalItem>,
     ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
-        self.set_hooks(&host, true);
+        let follower = {
+            let mut book = self.book();
+            book.followers += 1;
+            let follower = book.followers;
+            book.journals.insert(host.clone(), follower);
+            self.set_hooks(&mut book, &host, true);
+            follower
+        };
         tokio::spawn(async move {
             while let Some(item) = items.recv().await {
                 let Some(sessions) = weak.upgrade() else {
@@ -713,15 +721,43 @@ impl AgentSessions {
                 sessions.journal(&host, item);
             }
             if let Some(sessions) = weak.upgrade() {
-                sessions.journal(&host, JournalItem::Restarted);
-                sessions.set_hooks(&host, false);
+                sessions.journal_ended(&host, follower);
             }
         })
     }
 
-    fn set_hooks(&self, host: &HostRef, hooks: bool) {
-        let current = self.book().tracking(host);
-        self.set_tracking(host, Tracking { hooks, ..current });
+    /// The follower `follower` of `host` ended. If it is still the current
+    /// one, hooks are no longer tracked and every record of the host may have
+    /// missed events: a gap marks it stale until the next line of its launch.
+    /// All in one step under the lock.
+    fn journal_ended(&self, host: &HostRef, follower: u64) {
+        let mut book = self.book();
+        if book.journals.get(host) != Some(&follower) {
+            return;
+        }
+        book.journals.remove(host);
+        self.mark_host(&mut book, host, |state| state.mark_gap(Source::Hook));
+        self.set_hooks(&mut book, host, false);
+    }
+
+    /// Says on the rows of `host` whether hooks are tracked, in the step that
+    /// reads and writes the host's tracking.
+    fn set_hooks(&self, book: &mut Book, host: &HostRef, hooks: bool) {
+        let current = book.tracking(host);
+        let tracking = Tracking { hooks, ..current };
+        if current == tracking {
+            return;
+        }
+        book.tracking.insert(host.clone(), tracking);
+        let keys: Vec<SessionKey> = book
+            .records
+            .keys()
+            .filter(|key| &key.host == host)
+            .cloned()
+            .collect();
+        for key in &keys {
+            self.publish(book, key);
+        }
     }
 
     /// Applies what the process check reports of the session `key`, the one

@@ -48,7 +48,6 @@ struct Tmux {
     /// The launch key each cancel and each pane lookup carried.
     launches: Mutex<Vec<LaunchToken>>,
     pane_asks: Mutex<Vec<LaunchToken>>,
-    discards: Mutex<Vec<SessionKey>>,
     answer: Mutex<Option<AgentRuntimeError>>,
     /// Makes the session on this host whatever host was asked.
     elsewhere: Mutex<Option<HostRef>>,
@@ -164,14 +163,6 @@ impl AgentTmux for Tmux {
         self.keys.lock().unwrap().push((session.clone(), pane, key));
         let failed = self.answer.lock().unwrap().clone();
         Box::pin(async move { failed.map_or(Ok(()), Err) })
-    }
-
-    fn discard<'a>(
-        &'a self,
-        session: &'a SessionKey,
-    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        self.discards.lock().unwrap().push(session.clone());
-        Box::pin(async { Ok(()) })
     }
 
     fn pane_of<'a>(
@@ -377,7 +368,7 @@ async fn what_the_host_cannot_do_reaches_the_caller_as_it_is() {
 }
 
 #[tokio::test]
-async fn a_session_the_host_made_elsewhere_is_never_taken_for_this_one() {
+async fn a_session_the_host_made_elsewhere_is_never_taken_for_this_one_and_never_ended() {
     let world = world();
     *world.tmux.elsewhere.lock().unwrap() = Some(HostRef::Saved(HostId::parse("db-1").unwrap()));
     let error = world
@@ -385,7 +376,10 @@ async fn a_session_the_host_made_elsewhere_is_never_taken_for_this_one() {
         .start(&start(AgentCli::Codex, &[]))
         .await
         .unwrap_err();
-    assert!(matches!(error, AgentRuntimeError::Failed(_)), "{error:?}");
+    // The start is in doubt, not failed: the session exists, it is not ended,
+    // and its entry stays for the retry.
+    assert!(matches!(error, AgentRuntimeError::MayExist(_)), "{error:?}");
+    assert_eq!(world.runtime.registry().entries.len(), 1);
 }
 
 #[tokio::test]
@@ -576,13 +570,6 @@ async fn a_cancel_of_a_session_the_host_no_longer_holds_is_not_found() {
             .await,
         Err(AgentRuntimeError::NotFound)
     );
-}
-
-#[tokio::test]
-async fn a_discard_ends_the_session_the_key_names() {
-    let world = world();
-    world.runtime.discard(&key()).await.unwrap();
-    assert_eq!(*world.tmux.discards.lock().unwrap(), [key()]);
 }
 
 /// The case the review named: tmux starts the agent, the reply is lost and the
@@ -787,10 +774,6 @@ async fn a_start_at_the_cap_lists_the_sessions_of_unconfirmed_starts_and_ends_no
     *tmux.lose_reply.lock().unwrap() = false;
     *tmux.lookup_fails.lock().unwrap() = false;
     let started = sessions.start(request_with("--more")).await.unwrap();
-    assert!(
-        tmux.discards.lock().unwrap().is_empty(),
-        "nothing was ended"
-    );
     let rows = sessions.rows();
     assert_eq!(rows.len(), MAX_PENDING + 1);
     for key in &sessions_made {
@@ -817,7 +800,6 @@ async fn a_start_at_the_cap_drops_the_unconfirmed_starts_the_host_has_no_session
     *tmux.lose_reply.lock().unwrap() = false;
     *tmux.lookup_fails.lock().unwrap() = false;
     sessions.start(request_with("--more")).await.unwrap();
-    assert!(tmux.discards.lock().unwrap().is_empty());
     assert_eq!(sessions.rows().len(), 1);
 }
 
@@ -839,7 +821,6 @@ async fn a_start_at_the_cap_on_a_host_that_cannot_be_asked_is_refused_and_ends_n
         before,
         "nothing was sent"
     );
-    assert!(tmux.discards.lock().unwrap().is_empty());
     assert_eq!(sessions.rows(), []);
     // The same start, once the host can be asked, finds its own session.
     *tmux.lookup_fails.lock().unwrap() = false;
@@ -847,7 +828,6 @@ async fn a_start_at_the_cap_on_a_host_that_cannot_be_asked_is_refused_and_ends_n
     let found = sessions.start(request_with("--n0")).await.unwrap();
     assert_eq!(sessions.rows().len(), 1);
     assert_eq!(sessions.rows()[0].key, found);
-    assert!(tmux.discards.lock().unwrap().is_empty());
 }
 
 /// The host stops answering partway: the one listed stays listed and frees
@@ -864,7 +844,6 @@ async fn a_reconcile_that_loses_the_host_midway_keeps_what_it_listed_and_the_res
     let rows = sessions.rows();
     assert_eq!(rows.len(), 2, "the one found and the new one");
     assert!(rows.iter().any(|row| row.key == started));
-    assert!(tmux.discards.lock().unwrap().is_empty());
 }
 
 /// The cap is a host's own: a host full of unconfirmed starts does not keep

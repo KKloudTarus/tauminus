@@ -3832,25 +3832,6 @@ mod agent {
     }
 
     #[tokio::test]
-    async fn a_session_can_be_ended_by_its_verified_key() {
-        let rig = rig(Server::new("3.4"));
-        let made = rig
-            .start_agent(&start_of(&["/usr/bin/claude"]))
-            .await
-            .unwrap();
-        rig.access
-            .discard_on(&rig.agent_link().await, &made.key)
-            .await
-            .unwrap();
-        assert!(rig.server().sessions.is_empty());
-        let again = rig
-            .access
-            .discard_on(&rig.agent_link().await, &made.key)
-            .await;
-        assert!(matches!(again, Err(TmuxError::Changed(_))), "{again:?}");
-    }
-
-    #[tokio::test]
     async fn a_cancel_goes_to_the_agent_s_pane_and_to_no_other() {
         let rig = rig(Server::new("3.4"));
         let made = rig

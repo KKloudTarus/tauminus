@@ -296,7 +296,6 @@ mod runtime {
         next: AtomicU8,
         starts: Mutex<Vec<(HostRef, AgentTmuxStart)>>,
         keys: Mutex<Vec<(SessionKey, Option<PaneId>, CancelKey)>>,
-        ended: Mutex<Vec<SessionKey>>,
         /// The session is made and the reply is lost.
         lose_replies: std::sync::atomic::AtomicBool,
         /// The reply of a start does not name the pane.
@@ -355,14 +354,6 @@ mod runtime {
             }
             self.asked.lock().unwrap().push(launch.clone());
             self.keys.lock().unwrap().push((session.clone(), pane, key));
-            Box::pin(async { Ok(()) })
-        }
-
-        fn discard<'a>(
-            &'a self,
-            session: &'a SessionKey,
-        ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-            self.ended.lock().unwrap().push(session.clone());
             Box::pin(async { Ok(()) })
         }
 
@@ -714,12 +705,11 @@ mod runtime {
 
     /// Every method of the runtime reaches the runtime behind the wrapper the
     /// app installs: the guard decides a start and nothing else, so a cancel,
-    /// a pane lookup, a reconcile, a discard and a host's removal all pass,
+    /// a pane lookup, a reconcile and a host's removal all pass,
     /// guarded host or not. The trait has no default bodies, so a method added
     /// to it does not compile until the wrapper forwards it, and this test is
     /// where it is shown to.
     #[tokio::test]
-    #[expect(clippy::too_many_lines, reason = "one recorder and one table")]
     async fn the_wrapper_forwards_every_method_of_the_runtime() {
         #[derive(Default)]
         struct Recorder(Mutex<Vec<&'static str>>);
@@ -743,13 +733,6 @@ mod runtime {
                 } else {
                     "cancel"
                 });
-                Box::pin(async { Ok(()) })
-            }
-            fn discard<'a>(
-                &'a self,
-                _: &'a SessionKey,
-            ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-                self.0.lock().unwrap().push("discard");
                 Box::pin(async { Ok(()) })
             }
             fn reconcile_one<'a>(
@@ -808,7 +791,6 @@ mod runtime {
                 .cancel(&key, None, None, Some(&launch))
                 .await
                 .unwrap();
-            wrapper.discard(&key).await.unwrap();
             assert_eq!(wrapper.reconcile_one(&host).await, Ok(None));
             assert_eq!(
                 wrapper.locate_pane(&key, Some(&launch)).await,
@@ -819,7 +801,6 @@ mod runtime {
             // A guarded host's start stops at the wrapper, and nothing else does.
             let mut expected = vec![
                 "cancel+launch",
-                "discard",
                 "reconcile_one",
                 "locate_pane+launch",
                 "host_removed",
@@ -1380,9 +1361,8 @@ mod runtime {
                 ]
             );
         }
-        // A cancel is a key and not an end: no session was ended, and both rows
+        // A cancel is a key and not an end: the runtime cannot end a session, and both rows
         // are still listed.
-        assert_eq!(*tmux.ended.lock().unwrap(), []);
         call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
         let seen = wait_for(&events, |seen| !seen.is_empty());
         let rows = seen[0]["rows"].as_array().unwrap();
@@ -1445,7 +1425,6 @@ mod runtime {
             "{error}"
         );
         assert_eq!(*tmux.keys.lock().unwrap(), []);
-        assert_eq!(*tmux.ended.lock().unwrap(), []);
     }
 
     #[tokio::test]

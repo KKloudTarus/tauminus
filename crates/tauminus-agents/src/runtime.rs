@@ -501,11 +501,12 @@ impl TmuxAgentRuntime {
             )
             .await?;
         if created.key.host != start.host {
-            // A session that exists and that nothing here can find again: it
-            // is ended, as far as the host lets it be.
-            let _ = self.tmux.discard(&created.key).await;
-            return Err(AgentRuntimeError::Failed(
-                "the runtime made the session on another host".into(),
+            // A session that exists on a host nothing here asked, and that
+            // nothing here can find again. It is not ended: nothing proves it
+            // unused. The start is in doubt, so its entry stays for a retry or
+            // a reconcile, which says the same of it.
+            return Err(AgentRuntimeError::MayExist(
+                "the runtime made the session on another host: it is not listed".into(),
             ));
         }
         Ok(AgentStarted {
@@ -542,10 +543,6 @@ impl AgentRuntime for TmuxAgentRuntime {
             })?;
             self.tmux.send_key(key, pane, key_name, launch).await
         })
-    }
-
-    fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        Box::pin(self.tmux.discard(key))
     }
 
     fn locate_pane<'a>(

@@ -400,10 +400,6 @@ impl AgentRuntime for GuardedHostGate {
         self.inner.locate_pane(key, launch)
     }
 
-    fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        self.inner.discard(key)
-    }
-
     /// Settling an earlier start sends nothing new to the host: it only looks
     /// for what an unconfirmed start made, so the guard has nothing to decide.
     fn reconcile_one<'a>(
@@ -448,10 +444,6 @@ impl AgentRuntime for Offline {
         _key: &'a SessionKey,
         _launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
-        Box::pin(async { Err(AgentRuntimeError::Unavailable(self.0.clone())) })
-    }
-
-    fn discard<'a>(&'a self, _key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         Box::pin(async { Err(AgentRuntimeError::Unavailable(self.0.clone())) })
     }
 

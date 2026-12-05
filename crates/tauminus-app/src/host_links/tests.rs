@@ -1719,13 +1719,6 @@ impl crate::ports::AgentRuntime for Sessions {
         Box::pin(async { Ok(None) })
     }
 
-    fn discard<'a>(
-        &'a self,
-        _key: &'a SessionKey,
-    ) -> BoxFuture<'a, Result<(), crate::ports::AgentRuntimeError>> {
-        Box::pin(async { Ok(()) })
-    }
-
     fn reconcile_one<'a>(
         &'a self,
         _host: &'a HostRef,

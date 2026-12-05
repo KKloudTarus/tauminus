@@ -986,22 +986,6 @@ impl SshHosts {
         })
         .await
     }
-
-    /// Ends the session `key` names over `link`, under the same race.
-    pub(crate) async fn discard_on(
-        &self,
-        link: &AgentLink,
-        key: &SessionKey,
-    ) -> Result<(), TmuxError> {
-        let sent = Arc::new(AtomicBool::new(false));
-        interruptible(
-            &sent,
-            link.revoked(),
-            link.sign_in_changed(),
-            self.act_on_agent_session(&link.host, &link.connection, key, &Guarded::End, &sent),
-        )
-        .await
-    }
 }
 
 /// What a failed tmux action means to the agent runtime. A session another
@@ -1069,16 +1053,6 @@ impl AgentTmux for SshHosts {
                     ),
                     other => agent_error(other),
                 })
-        })
-    }
-
-    fn discard<'a>(
-        &'a self,
-        session: &'a SessionKey,
-    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        Box::pin(async move {
-            let link = self.agent_link(&session.host).await?;
-            self.discard_on(&link, session).await.map_err(agent_error)
         })
     }
 

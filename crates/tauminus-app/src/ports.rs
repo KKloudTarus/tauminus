@@ -2563,6 +2563,9 @@ pub struct AgentStarted {
 }
 
 /// Starts agent CLIs in runtime sessions and reaches them by key (ADR 0044).
+/// It has no way to end a session on purpose: a start that is in doubt is
+/// listed or retried, never ended, since the user may have attached the
+/// session it may have made.
 /// The adapter plans the launch (`tauminus-agents`), makes the session on an
 /// exec channel, which never asks for agent forwarding, and puts no vault
 /// secret in the environment (27-R8). A session that attaches later does so
@@ -2585,14 +2588,6 @@ pub trait AgentRuntime: Send + Sync + 'static {
         cli: Option<tauminus_domain::agent_launch::AgentCli>,
         pane: Option<tauminus_domain::PaneId>,
         launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
-    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
-
-    /// Ends a session this runtime started and the use case could not record,
-    /// so none is left running that the list does not show. Bound to the
-    /// verified key like every action on a session.
-    fn discard<'a>(
-        &'a self,
-        key: &'a tauminus_domain::SessionKey,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
 
     /// Settles the oldest unconfirmed start of `host` by its own token, for
@@ -2773,13 +2768,6 @@ pub trait AgentTmux: Send + Sync + 'static {
         pane: Option<tauminus_domain::PaneId>,
         key: CancelKey,
         launch: &'a tauminus_domain::agent_launch::LaunchToken,
-    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
-
-    /// Ends the session `session` names, after the host's server confirmed
-    /// its instance and id.
-    fn discard<'a>(
-        &'a self,
-        session: &'a tauminus_domain::SessionKey,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
 
     /// Looks, on the verified path, for the session a start made with

@@ -23,7 +23,6 @@ struct FakeRuntime {
     next: AtomicU8,
     starts: Mutex<Vec<AgentStart>>,
     cancels: Mutex<Vec<Cancel>>,
-    discards: Mutex<Vec<SessionKey>>,
     /// Every start answers with this launch key, whatever the count.
     same_agent: Mutex<Option<LaunchToken>>,
     /// The starts could not say which pane the agent runs in.
@@ -78,11 +77,6 @@ impl AgentRuntime for FakeRuntime {
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         self.launches.lock().unwrap().push(launch.cloned());
         self.cancels.lock().unwrap().push((key.clone(), cli, pane));
-        Box::pin(async { Ok(()) })
-    }
-
-    fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        self.discards.lock().unwrap().push(key.clone());
         Box::pin(async { Ok(()) })
     }
 
@@ -289,7 +283,6 @@ async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
     assert_eq!(world.agents.rows().len(), 2);
     assert_eq!(row(&world.agents, &found).cli, Some(AgentCli::Codex));
     assert!(world.agents.rows().iter().any(|r| r.key == started));
-    assert!(world.runtime.discards.lock().unwrap().is_empty());
     // The found session's hook line reaches it: its launch key is recorded.
     world.agents.journal(&web, hook(50, 1, HookReport::Working));
     assert_eq!(
@@ -308,7 +301,6 @@ async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
         "{refused:?}"
     );
     assert_eq!(world.agents.rows().len(), 2);
-    assert!(world.runtime.discards.lock().unwrap().is_empty());
 }
 
 /// A session whose stream was attached before the start's answer came has a
@@ -362,7 +354,6 @@ async fn a_row_with_another_launch_key_is_not_filled_by_a_start() {
     assert_eq!(world.agents.rows().len(), 1);
     assert_eq!(row(&world.agents, &key).cli, None);
     // The session the row names is not the runtime's to end.
-    assert!(world.runtime.discards.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -535,6 +526,40 @@ async fn a_followed_journal_feeds_the_rows_and_says_when_it_stops() {
     assert!(!after.tracking.hooks);
     assert!(after.state.is_stale(), "events may have been missed");
     assert_eq!(after.state.activity(), Activity::Working);
+}
+
+/// A reader that is replaced (the connection came back and a new one read
+/// the journal) is the current one; the old one stopping afterwards ends
+/// nothing that is the new one's: hooks stay tracked and no gap is marked.
+#[tokio::test]
+async fn an_older_journal_follower_stopping_after_a_newer_one_began_changes_nothing() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let (old_items, old_feed) = mpsc::channel(8);
+    let old = world.agents.follow_journal(web.clone(), old_feed);
+    let (new_items, new_feed) = mpsc::channel(8);
+    let new = world.agents.follow_journal(web.clone(), new_feed);
+    new_items
+        .send(hook(1, 1, HookReport::Working))
+        .await
+        .unwrap();
+    for _ in 0..400 {
+        if row(&world.agents, &key).state.activity() == Activity::Working {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    drop(old_items);
+    old.await.unwrap();
+    let after = row(&world.agents, &key);
+    assert!(after.tracking.hooks, "the new follower still reads");
+    assert!(!after.state.is_stale(), "no gap was marked");
+
+    drop(new_items);
+    new.await.unwrap();
+    assert!(!row(&world.agents, &key).tracking.hooks);
 }
 
 #[tokio::test]
@@ -968,22 +993,33 @@ async fn a_key_with_a_record_is_an_agent_session_and_one_without_is_not() {
     assert!(!world.agents.is_agent(&key));
 }
 
+/// A launch key that a record has already is no reason to end the session a
+/// start made: nothing proves it unused, since the user may have attached it.
+/// It is listed without the key, so the hook lines of the first launch stay
+/// with the first. A session key that has a record is that same session.
 #[tokio::test]
-async fn a_session_that_cannot_be_recorded_is_ended_unless_its_key_is_the_one_recorded() {
+async fn a_launch_key_that_is_known_lists_the_new_session_without_it_and_ends_nothing() {
     let world = world();
     let web = host("web");
     let first = world.agents.start(request(&web)).await.unwrap();
 
-    // The runtime answers with a launch key that has a record: the new
-    // session is one nothing tracks, so it is ended and no record is made.
     *world.runtime.same_agent.lock().unwrap() = Some(token(1));
-    let second = world.agents.start(request(&web)).await;
-    assert!(matches!(second, Err(AgentError::Duplicate)), "{second:?}");
-    assert_eq!(*world.runtime.discards.lock().unwrap(), [key_on(&web, 2)]);
-    assert_eq!(world.agents.rows().len(), 1);
+    let second = world.agents.start(request(&web)).await.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(world.agents.rows().len(), 2);
+    // The hook line of the key reaches the first launch and not the second.
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    assert_eq!(
+        row(&world.agents, &first).state.activity(),
+        Activity::Working
+    );
+    assert_ne!(
+        row(&world.agents, &second).state.activity(),
+        Activity::Working
+    );
 
     // The runtime answers with a key that has a record: that is the same
-    // session, which stays.
+    // session, which stays, and the start is a duplicate.
     let runtime = Arc::new(FakeRuntimeAnswer {
         key: Some(first.clone()),
         ..FakeRuntimeAnswer::default()
@@ -996,7 +1032,7 @@ async fn a_session_that_cannot_be_recorded_is_ended_unless_its_key_is_the_one_re
     agents.start(request(&web)).await.unwrap();
     let duplicate = agents.start(request(&web)).await;
     assert!(matches!(duplicate, Err(AgentError::Duplicate)));
-    assert!(runtime.discards.lock().unwrap().is_empty());
+    assert_eq!(agents.rows().len(), 1);
 }
 
 /// A runtime that always answers with one session key and a fresh launch key.
@@ -1004,7 +1040,6 @@ async fn a_session_that_cannot_be_recorded_is_ended_unless_its_key_is_the_one_re
 struct FakeRuntimeAnswer {
     key: Option<SessionKey>,
     next: AtomicU8,
-    discards: Mutex<Vec<SessionKey>>,
 }
 
 impl AgentRuntime for FakeRuntimeAnswer {
@@ -1040,11 +1075,6 @@ impl AgentRuntime for FakeRuntimeAnswer {
         _launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
         Box::pin(async { Ok(None) })
-    }
-
-    fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        self.discards.lock().unwrap().push(key.clone());
-        Box::pin(async { Ok(()) })
     }
 
     fn reconcile_one<'a>(
