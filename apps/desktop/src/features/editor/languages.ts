@@ -122,29 +122,39 @@ const SAMPLE_LINES = 2000;
 /**
  * The indent a file already uses. Tabs when more lines start with a tab than
  * with spaces. Otherwise the most common step between the indents of
- * consecutive lines, ignoring a step of one column (the space before `*` in a
- * block comment); on a tie the smaller step. A file with no indented line
- * takes its language's usual indent. O(text read), at most 2000 lines.
+ * consecutive lines, on a tie the smaller step. A line that starts with `*`
+ * under one that starts with `/*` or `*` counts for nothing: the space before
+ * that `*` is a block comment's margin, not an indent (Markdown's `*` starts
+ * a list item, which counts). A file with no indented line takes its
+ * language's usual indent. O(text read), at most 2000 lines.
  */
 export function detectIndent(text: string, language: LanguageId): Indent {
   let tabbed = 0;
   let spaced = 0;
   let previous = 0;
+  let above = "";
   const steps = new Map<number, number>();
   let start = 0;
   for (let n = 0; n < SAMPLE_LINES && start <= text.length; n++) {
     const end = text.indexOf("\n", start);
     const line = text.slice(start, end < 0 ? text.length : end);
     start = end < 0 ? text.length + 1 : end + 1;
-    if (line.trim() === "") continue;
+    const body = line.trimStart();
+    if (body === "") continue;
+    const margin =
+      language !== "markdown" &&
+      body.startsWith("*") &&
+      (above.startsWith("/*") || above.startsWith("*"));
+    above = body;
+    if (margin) continue;
     if (line.startsWith("\t")) {
       tabbed++;
       continue;
     }
-    const columns = line.length - line.trimStart().length;
+    const columns = line.length - body.length;
     if (columns > 0) spaced++;
     const step = Math.abs(columns - previous);
-    if (step > 1) steps.set(step, (steps.get(step) ?? 0) + 1);
+    if (step > 0) steps.set(step, (steps.get(step) ?? 0) + 1);
     previous = columns;
   }
   if (tabbed > spaced) return { tabs: true, width: 4 };

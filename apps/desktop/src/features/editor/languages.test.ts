@@ -45,6 +45,21 @@ describe("detectIndent", () => {
     expect(detectIndent(text, "typescript")).toEqual({ tabs: false, width: 4 });
   });
 
+  test("keeps a one-column indent, which only comment margins do not count as", () => {
+    expect(detectIndent("a:\n b:\n  c: 1\n d: 2\ne: 3\n", "yaml")).toEqual({
+      tabs: false,
+      width: 1,
+    });
+    // A block comment's margin would tie with the code's step: it counts for nothing.
+    const doc = "/**\n * a\n * b\n */\nx {\n    y;\n}\n";
+    expect(detectIndent(doc, "typescript")).toEqual({ tabs: false, width: 4 });
+    // A glob in a string opens no comment, and the lines after it still count.
+    const globs = '{\n "include": ["src/**/*.ts"],\n "a": {\n  "b": 1\n }\n}\n';
+    expect(detectIndent(globs, "json")).toEqual({ tabs: false, width: 1 });
+    // A Markdown list item that starts with `*` is an indent.
+    expect(detectIndent("* a\n * b\n * c\n* d\n", "markdown")).toEqual({ tabs: false, width: 1 });
+  });
+
   test("takes tabs when more lines start with one", () => {
     expect(detectIndent("func a() {\n\tb()\n\tc()\n}\n", "go")).toEqual({ tabs: true, width: 4 });
   });
