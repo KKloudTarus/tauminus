@@ -19,7 +19,7 @@ use tauminus_app::ports::{
     FoundAgent, InventoryError, Reconciled, ScreenModel,
 };
 use tauminus_app::preflight::Preflight;
-use tauminus_domain::agent_launch::AgentCli;
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
 use tauminus_domain::preflight::{CheckStatus, HostInventory};
 use tauminus_domain::{
@@ -384,8 +384,20 @@ impl AgentRuntime for GuardedHostGate {
         key: &'a SessionKey,
         cli: Option<AgentCli>,
         pane: Option<PaneId>,
+        launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        self.inner.cancel(key, cli, pane)
+        self.inner.cancel(key, cli, pane, launch)
+    }
+
+    /// Finding the pane of an agent sends nothing, so the guard has nothing
+    /// to decide: the wrapper forwards it, or a start with no recorded pane
+    /// could never recover it through Cancel.
+    fn locate_pane<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        launch: Option<&'a LaunchToken>,
+    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+        self.inner.locate_pane(key, launch)
     }
 
     fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
@@ -426,7 +438,16 @@ impl AgentRuntime for Offline {
         _key: &'a SessionKey,
         _cli: Option<AgentCli>,
         _pane: Option<PaneId>,
+        _launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        Box::pin(async { Err(AgentRuntimeError::Unavailable(self.0.clone())) })
+    }
+
+    fn locate_pane<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _launch: Option<&'a LaunchToken>,
+    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
         Box::pin(async { Err(AgentRuntimeError::Unavailable(self.0.clone())) })
     }
 

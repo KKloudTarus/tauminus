@@ -262,7 +262,11 @@ impl TmuxAgentRuntime {
         key: &AttemptKey,
     ) -> Result<Option<AgentStarted>, AgentRuntimeError> {
         while let Some((attempt, held)) = self.claim(key) {
-            match self.tmux.find(&key.host, &attempt.tokens.session).await {
+            match self
+                .tmux
+                .find(&key.host, &attempt.tokens.session, &attempt.tokens.agent)
+                .await
+            {
                 Ok(Some(created)) if created.key.host == key.host => {
                     held.settle();
                     return Ok(Some(AgentStarted {
@@ -322,7 +326,11 @@ impl TmuxAgentRuntime {
                     },
                 )
             };
-            match self.tmux.find(host, &attempt.tokens.session).await {
+            match self
+                .tmux
+                .find(host, &attempt.tokens.session, &attempt.tokens.agent)
+                .await
+            {
                 Ok(Some(created)) if &created.key.host == host => {
                     held.settle();
                     return Ok(Some(Reconciled {
@@ -522,10 +530,17 @@ impl AgentRuntime for TmuxAgentRuntime {
         key: &'a SessionKey,
         cli: Option<AgentCli>,
         pane: Option<PaneId>,
+        launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         Box::pin(async move {
             let key_name = cancel_key(cli)?;
-            self.tmux.send_key(key, pane, key_name).await
+            let launch = launch.ok_or_else(|| {
+                AgentRuntimeError::Unavailable(
+                    "the launch of this agent is not known, so its pane cannot be proven and no key is sent"
+                        .into(),
+                )
+            })?;
+            self.tmux.send_key(key, pane, key_name, launch).await
         })
     }
 
@@ -536,8 +551,15 @@ impl AgentRuntime for TmuxAgentRuntime {
     fn locate_pane<'a>(
         &'a self,
         key: &'a SessionKey,
+        launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
-        Box::pin(self.tmux.pane_of(key))
+        Box::pin(async move {
+            match launch {
+                Some(launch) => self.tmux.pane_of(key, launch).await,
+                // Without the launch key no pane can be proven the agent's.
+                None => Ok(None),
+            }
+        })
     }
 
     fn reconcile_one<'a>(

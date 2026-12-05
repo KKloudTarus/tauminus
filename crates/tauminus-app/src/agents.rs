@@ -868,25 +868,25 @@ impl AgentSessions {
     /// # Errors
     /// [`AgentError::NotFound`] and the runtime's.
     pub async fn cancel(&self, key: &SessionKey) -> Result<(), AgentError> {
-        let (cli, mut pane) = {
+        let (cli, mut pane, launch) = {
             let book = self.book();
             let record = book.records.get(key).ok_or(AgentError::NotFound)?;
-            (record.cli, record.pane)
+            (record.cli, record.pane, record.agent.clone())
         };
         // A start that could not say which pane is the agent's left it
-        // unknown. The host is asked now, after the key is verified. A cancel
-        // is never sent to "the active pane": without a pane the runtime
-        // refuses. The answer is "the session's only pane", and nothing
-        // says that pane is the agent's (the agent's own may have closed and
-        // left a shell of the user's), since the command the pane started
-        // with is not recorded to compare it with. So it serves this cancel
-        // and is not kept: only a pane a start named itself is the record's.
+        // unknown. The host is asked now, after the key is verified, for the
+        // pane that carries the launch key the start tagged its pane with. A
+        // record with no launch key cannot be proven a pane and has none
+        // asked. A cancel is never sent to "the active pane" or to "the only
+        // pane": the answer serves this cancel and is not kept, and the key
+        // goes through the same tag check at the host.
         if pane.is_none()
-            && let Ok(Some(found)) = self.runtime.locate_pane(key).await
+            && launch.is_some()
+            && let Ok(Some(found)) = self.runtime.locate_pane(key, launch.as_ref()).await
         {
             pane = Some(found);
         }
-        Ok(self.runtime.cancel(key, cli, pane).await?)
+        Ok(self.runtime.cancel(key, cli, pane, launch.as_ref()).await?)
     }
 
     /// This device showed `key`'s result to the user.

@@ -1705,8 +1705,18 @@ impl crate::ports::AgentRuntime for Sessions {
         _key: &'a SessionKey,
         _cli: Option<tauminus_domain::agent_launch::AgentCli>,
         _pane: Option<tauminus_domain::PaneId>,
+        _launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
     ) -> BoxFuture<'a, Result<(), crate::ports::AgentRuntimeError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn locate_pane<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
+    ) -> BoxFuture<'a, Result<Option<tauminus_domain::PaneId>, crate::ports::AgentRuntimeError>>
+    {
+        Box::pin(async { Ok(None) })
     }
 
     fn discard<'a>(

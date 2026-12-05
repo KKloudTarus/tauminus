@@ -30,6 +30,9 @@ struct FakeRuntime {
     no_pane: std::sync::atomic::AtomicBool,
     /// Every time the runtime was asked for a pane.
     located: Mutex<Vec<SessionKey>>,
+    /// The launch key each of those asks, and each cancel carried.
+    located_for: Mutex<Vec<Option<LaunchToken>>>,
+    launches: Mutex<Vec<Option<LaunchToken>>>,
     /// The next starts answer that the host is full, until reconciled.
     full: std::sync::atomic::AtomicBool,
     /// What reconciling finds, one session at a time.
@@ -71,7 +74,9 @@ impl AgentRuntime for FakeRuntime {
         key: &'a SessionKey,
         cli: Option<AgentCli>,
         pane: Option<PaneId>,
+        launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        self.launches.lock().unwrap().push(launch.cloned());
         self.cancels.lock().unwrap().push((key.clone(), cli, pane));
         Box::pin(async { Ok(()) })
     }
@@ -84,8 +89,10 @@ impl AgentRuntime for FakeRuntime {
     fn locate_pane<'a>(
         &'a self,
         key: &'a SessionKey,
+        launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
         self.located.lock().unwrap().push(key.clone());
+        self.located_for.lock().unwrap().push(launch.cloned());
         Box::pin(async { Ok(Some(PaneId(77))) })
     }
 
@@ -793,13 +800,19 @@ async fn cancel_goes_to_the_runtime_for_a_known_session_only() {
         .discovered(found.clone(), None, None, None)
         .unwrap();
     world.agents.cancel(&found).await.unwrap();
+    assert!(world.runtime.located.lock().unwrap().is_empty());
+    assert_eq!(
+        *world.runtime.launches.lock().unwrap(),
+        [Some(token(1)), None],
+        "the launch key goes with each cancel"
+    );
     assert_eq!(
         *world.runtime.cancels.lock().unwrap(),
         [
             (key, Some(AgentCli::ClaudeCode), Some(PaneId(10))),
-            // A session found without a launch has no pane recorded: the host
-            // is asked, and the pane it names is the one the cancel goes to.
-            (found, None, Some(PaneId(77)))
+            // A session found without a launch has no launch key, so no pane
+            // can be proven the agent's: none is asked for and none is sent to.
+            (found, None, None)
         ]
     );
 }
@@ -876,8 +889,17 @@ impl AgentRuntime for FakeRuntimeAnswer {
         _key: &'a SessionKey,
         _cli: Option<AgentCli>,
         _pane: Option<PaneId>,
+        _launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn locate_pane<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _launch: Option<&'a LaunchToken>,
+    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
@@ -909,10 +931,15 @@ async fn a_cancel_finds_the_pane_a_start_could_not_say_and_does_not_keep_it() {
     world.agents.cancel(&key).await.unwrap();
     world.agents.cancel(&key).await.unwrap();
 
-    // Asked each time, and both cancels went to the pane that was found.
+    // Asked each time, with the launch key the pane must carry, and both
+    // cancels went to the pane that was found.
     assert_eq!(
         *world.runtime.located.lock().unwrap(),
         [key.clone(), key.clone()]
+    );
+    assert_eq!(
+        *world.runtime.located_for.lock().unwrap(),
+        [Some(token(1)), Some(token(1))]
     );
     let cancels = world.runtime.cancels.lock().unwrap();
     assert_eq!(cancels.len(), 2);

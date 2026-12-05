@@ -45,6 +45,9 @@ struct Tmux {
     next: AtomicU8,
     starts: Mutex<Vec<(HostRef, AgentTmuxStart)>>,
     keys: Mutex<Vec<(SessionKey, Option<PaneId>, CancelKey)>>,
+    /// The launch key each cancel and each pane lookup carried.
+    launches: Mutex<Vec<LaunchToken>>,
+    pane_asks: Mutex<Vec<LaunchToken>>,
     discards: Mutex<Vec<SessionKey>>,
     answer: Mutex<Option<AgentRuntimeError>>,
     /// Makes the session on this host whatever host was asked.
@@ -118,6 +121,7 @@ impl AgentTmux for Tmux {
         &'a self,
         _host: &'a HostRef,
         session: &'a LaunchToken,
+        _agent: &'a LaunchToken,
     ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
         let answered = {
             let mut finds = self.finds.lock().unwrap();
@@ -154,7 +158,9 @@ impl AgentTmux for Tmux {
         session: &'a SessionKey,
         pane: Option<PaneId>,
         key: CancelKey,
+        launch: &'a LaunchToken,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        self.launches.lock().unwrap().push(launch.clone());
         self.keys.lock().unwrap().push((session.clone(), pane, key));
         let failed = self.answer.lock().unwrap().clone();
         Box::pin(async move { failed.map_or(Ok(()), Err) })
@@ -171,7 +177,9 @@ impl AgentTmux for Tmux {
     fn pane_of<'a>(
         &'a self,
         _session: &'a SessionKey,
+        launch: &'a LaunchToken,
     ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+        self.pane_asks.lock().unwrap().push(launch.clone());
         Box::pin(async { Ok(Some(PaneId(7))) })
     }
 }
@@ -522,7 +530,7 @@ async fn a_cancel_sends_escape_by_the_key_to_the_agents_that_stop_on_it() {
     ] {
         world
             .runtime
-            .cancel(&key(), Some(cli), Some(PaneId(7)))
+            .cancel(&key(), Some(cli), Some(PaneId(7)), Some(&token_of(1)))
             .await
             .unwrap();
     }
@@ -542,7 +550,10 @@ async fn a_cancel_of_an_agent_with_no_known_cancel_key_sends_nothing() {
     let world = world();
     for cli in [Some(AgentCli::Custom), None] {
         assert!(matches!(
-            world.runtime.cancel(&key(), cli, Some(PaneId(7))).await,
+            world
+                .runtime
+                .cancel(&key(), cli, Some(PaneId(7)), Some(&token_of(1)))
+                .await,
             Err(AgentRuntimeError::Unavailable(_))
         ));
     }
@@ -556,7 +567,12 @@ async fn a_cancel_of_a_session_the_host_no_longer_holds_is_not_found() {
     assert_eq!(
         world
             .runtime
-            .cancel(&key(), Some(AgentCli::ClaudeCode), Some(PaneId(7)))
+            .cancel(
+                &key(),
+                Some(AgentCli::ClaudeCode),
+                Some(PaneId(7)),
+                Some(&token_of(1)),
+            )
             .await,
         Err(AgentRuntimeError::NotFound)
     );
@@ -1278,7 +1294,47 @@ async fn a_retry_that_adopts_one_session_leaves_the_entry_of_the_other() {
 }
 
 #[tokio::test]
-async fn the_runtime_asks_the_host_for_the_pane_of_a_key() {
+async fn the_runtime_asks_the_host_for_the_pane_that_carries_the_launch_key() {
     let world = world();
-    assert_eq!(world.runtime.locate_pane(&key()).await, Ok(Some(PaneId(7))));
+    let launch = token_of(9);
+    assert_eq!(
+        world.runtime.locate_pane(&key(), Some(&launch)).await,
+        Ok(Some(PaneId(7)))
+    );
+    assert_eq!(*world.tmux.pane_asks.lock().unwrap(), [launch]);
+}
+
+/// A record with no launch key cannot be proven a pane: the host is not
+/// asked, and a cancel with none sends nothing.
+#[tokio::test]
+async fn a_pane_and_a_cancel_need_the_launch_key_and_without_it_nothing_is_asked_or_sent() {
+    let world = world();
+    assert_eq!(world.runtime.locate_pane(&key(), None).await, Ok(None));
+    assert!(world.tmux.pane_asks.lock().unwrap().is_empty());
+    let refused = world
+        .runtime
+        .cancel(&key(), Some(AgentCli::ClaudeCode), Some(PaneId(7)), None)
+        .await;
+    assert!(
+        matches!(refused, Err(AgentRuntimeError::Unavailable(_))),
+        "{refused:?}"
+    );
+    assert!(world.tmux.keys.lock().unwrap().is_empty());
+    // With the key it goes, and the key goes with it to the host.
+    let launch = token_of(4);
+    world
+        .runtime
+        .cancel(
+            &key(),
+            Some(AgentCli::ClaudeCode),
+            Some(PaneId(7)),
+            Some(&launch),
+        )
+        .await
+        .unwrap();
+    assert_eq!(*world.tmux.launches.lock().unwrap(), [launch]);
+}
+
+fn token_of(n: u8) -> LaunchToken {
+    LaunchToken::from_bytes([n; 16])
 }

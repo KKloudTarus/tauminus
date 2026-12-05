@@ -2576,12 +2576,15 @@ pub trait AgentRuntime: Send + Sync + 'static {
     /// Sends the agent CLI's own cancel key to the session: the user asked
     /// to stop the turn. Not a send the gate checks: the user gave it for
     /// this session. `cli` is the agent the record names, `None` for a
-    /// session found without a launch of Tauminus.
+    /// session found without a launch of Tauminus. `launch` is the record's
+    /// launch key: the key goes only to a pane that carries it, so a record
+    /// without one sends nothing.
     fn cancel<'a>(
         &'a self,
         key: &'a tauminus_domain::SessionKey,
         cli: Option<tauminus_domain::agent_launch::AgentCli>,
         pane: Option<tauminus_domain::PaneId>,
+        launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
 
     /// Ends a session this runtime started and the use case could not record,
@@ -2609,15 +2612,16 @@ pub trait AgentRuntime: Send + Sync + 'static {
     fn host_removed(&self, host: &HostRef);
 
     /// The pane the session's agent runs in, asked of the host when a start
-    /// could not say: the session's one pane, after the key is verified.
-    /// `None` when it has several, since which is the agent's is then not
-    /// known. A cancel is never sent to "the active pane".
+    /// could not say: the one pane of the session that carries `launch`, the
+    /// launch key the start tagged its pane with. `None` when no pane does (the
+    /// agent's pane ended and a shell is what is left) or when `launch` is
+    /// `None`, since the pane cannot then be proven to be the agent's. A cancel
+    /// is never sent to "the active pane" or to "the only pane".
     fn locate_pane<'a>(
         &'a self,
-        _key: &'a tauminus_domain::SessionKey,
-    ) -> BoxFuture<'a, Result<Option<tauminus_domain::PaneId>, AgentRuntimeError>> {
-        Box::pin(async { Ok(None) })
-    }
+        key: &'a tauminus_domain::SessionKey,
+        launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
+    ) -> BoxFuture<'a, Result<Option<tauminus_domain::PaneId>, AgentRuntimeError>>;
 }
 
 /// A key an agent CLI stops its turn on.
@@ -2707,12 +2711,15 @@ pub trait AgentTmux: Send + Sync + 'static {
     /// server confirmed its instance and id and that the pane is still in it.
     /// [`AgentRuntimeError::NotFound`] when the session or the pane is gone or
     /// another server holds that id: nothing is sent. Without a pane nothing is
-    /// sent either, since the session's active pane may be another's.
+    /// sent either, since the session's active pane may be another's, and the
+    /// server sends only to a pane that carries the `launch` key the start
+    /// tagged it with.
     fn send_key<'a>(
         &'a self,
         session: &'a tauminus_domain::SessionKey,
         pane: Option<tauminus_domain::PaneId>,
         key: CancelKey,
+        launch: &'a tauminus_domain::agent_launch::LaunchToken,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
 
     /// Ends the session `session` names, after the host's server confirmed
@@ -2726,19 +2733,21 @@ pub trait AgentTmux: Send + Sync + 'static {
     /// `session` as its `TAUMINUS_SESSION`, whatever its name is now. `Some`
     /// is that session, alive; `None` is a host that listed its sessions and
     /// none carries the token; an error is a host that could not be asked,
-    /// which settles nothing.
+    /// which settles nothing. The pane of a session found is the one that
+    /// carries `agent`, the start's launch key.
     fn find<'a>(
         &'a self,
         host: &'a HostRef,
         session: &'a tauminus_domain::agent_launch::LaunchToken,
+        agent: &'a tauminus_domain::agent_launch::LaunchToken,
     ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>>;
 
-    /// The one pane of the session `session` names, after the host's server
-    /// confirmed its instance and id. `None` for a session with several.
+    /// The launch pane of the session `session` names, after the host's server
+    /// confirmed its instance and id: the one pane that carries `launch`.
+    /// `None` when none does.
     fn pane_of<'a>(
         &'a self,
-        _session: &'a tauminus_domain::SessionKey,
-    ) -> BoxFuture<'a, Result<Option<tauminus_domain::PaneId>, AgentRuntimeError>> {
-        Box::pin(async { Ok(None) })
-    }
+        session: &'a tauminus_domain::SessionKey,
+        launch: &'a tauminus_domain::agent_launch::LaunchToken,
+    ) -> BoxFuture<'a, Result<Option<tauminus_domain::PaneId>, AgentRuntimeError>>;
 }
