@@ -19,10 +19,11 @@
 //! [`AgentState::apply`], which ranks them. The screen runs while a pane is
 //! attached, and the process check ([`AgentSessions::follow_processes`]) runs
 //! for every host with a record, while its link is up. The journal reader
-//! ([`AgentSessions::follow_journal`]) runs only where the guard helper is
-//! known on the host, which no part of this build records yet, so there a row
-//! says "no helper on this host". Each row says by [`Tracking`] what reads for
-//! it now and why a source does not.
+//! ([`AgentSessions::follow_journal`]) runs only where a guard helper was found
+//! on the host and verified (an install, a user's action of ADR 0045, put it
+//! there: the app never installs it itself). Where none is, a row says "no
+//! helper on this host". Each row says by [`Tracking`] what reads for it now and
+//! why a source does not.
 //!
 //! Evidence that arrives while the host's link is down is dropped, and this
 //! use case does not keep it or replay it: a reader of the journal or a
@@ -755,9 +756,8 @@ impl AgentSessions {
     /// it is marked stale by a gap, which the next hook line of its launch
     /// ends. The task holds the use case weakly.
     ///
-    /// The caller starts one for a host whose helper is known and plans the
-    /// launch's hook only there. In this build no host has a helper known, so
-    /// none runs.
+    /// The caller starts one for a host whose helper was verified and plans the
+    /// launch's hook only there. Where no helper is verified, none runs.
     pub fn follow_journal(
         self: &Arc<Self>,
         host: HostRef,
