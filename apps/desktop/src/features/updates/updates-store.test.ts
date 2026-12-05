@@ -42,6 +42,9 @@ function client(
       progress(50);
       progress(100);
     },
+    postpone: async () => {
+      events.push("postpone");
+    },
     restart: async () => {
       events.push("restart");
     },
@@ -128,15 +131,15 @@ describe("UpdatesStore", () => {
     expect(store.getSnapshot().postponed).toBe(false);
     expect(updateStatusLabel(store.getSnapshot())).toBe("Update 0.6.0 ready to restart");
 
-    // Later postpones without restarting.
-    store.postpone();
+    // Later postpones in the backend without restarting.
+    expect(await store.postpone()).toBe(true);
     expect(store.getSnapshot().phase).toBe("ready");
     expect(store.getSnapshot().postponed).toBe(true);
-    expect(events).toEqual(["install"]);
+    expect(events).toEqual(["install", "postpone"]);
 
     // Restart only happens when explicitly requested.
     await store.restart();
-    expect(events).toEqual(["install", "restart"]);
+    expect(events).toEqual(["install", "postpone", "restart"]);
   });
 
   it("keeps the update on download failure so Retry can run without re-checking", async () => {
@@ -156,6 +159,9 @@ describe("UpdatesStore", () => {
             });
           }
           progress(100);
+        },
+        postpone: async () => {
+          events.push("postpone");
         },
         restart: async () => {
           events.push("restart");
@@ -189,6 +195,7 @@ describe("UpdatesStore", () => {
             step = progress;
             finish = resolve;
           }),
+        postpone: async () => {},
         restart: async () => {},
       },
       memory(),

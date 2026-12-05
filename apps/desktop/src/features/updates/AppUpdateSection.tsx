@@ -269,15 +269,20 @@ export function AppUpdateSection({
                     <Button
                       size="sm"
                       onClick={() => {
-                        store.postpone();
-                        notify?.(
-                          `Tauminus ${state.update?.version ?? ""} installs on next restart. Nothing restarts now.`,
-                        );
+                        const version = state.update?.version ?? "";
+                        void store.postpone().then((ok) => {
+                          if (ok) {
+                            notify?.(
+                              `Tauminus ${version} installs on next restart. Nothing restarts now.`,
+                            );
+                          }
+                        });
                       }}
                     >
                       Later
                     </Button>
                   </p>
+                  {state.error && <p className="tm-set-error">{state.error}</p>}
                   {state.postponed && (
                     <p className="tm-set-desc">
                       Tauminus {state.update.version} will be used on next start. Nothing restarts

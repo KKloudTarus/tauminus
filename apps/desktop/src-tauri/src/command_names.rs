@@ -125,6 +125,7 @@ const COMMANDS: &[&str] = &[
     "update_version",
     "update_check",
     "update_install",
+    "update_postpone",
     "update_restart",
     "host_connect",
     "forward_start",

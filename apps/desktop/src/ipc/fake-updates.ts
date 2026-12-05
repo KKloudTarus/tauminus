@@ -60,6 +60,9 @@ export function fakeUpdates(storage: Storage | undefined): UpdatesClient {
       progress(100);
       storage?.setItem("tauminus.e2e.installed", "9.9.9");
     },
+    postpone: async () => {
+      storage?.setItem("tauminus.e2e.postponed", "9.9.9");
+    },
     restart: async () => {
       storage?.setItem("tauminus.e2e.restarted", "9.9.9");
     },

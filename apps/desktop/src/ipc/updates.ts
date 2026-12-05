@@ -19,6 +19,8 @@ export interface UpdatesClient {
    * restarting; `progress` hears each whole percent downloaded.
    */
   install(progress: (percent: number) => void): Promise<void>;
+  /** Marks the prepared update to be applied on the next start (Later). */
+  postpone(): Promise<void>;
   /** Restarts into the update that `install` finished preparing. */
   restart(): Promise<void>;
 }
@@ -36,6 +38,10 @@ export const tauriUpdates: UpdatesClient = {
     const channel = new Channel<number>();
     channel.onmessage = progress;
     const result = await commands.updateInstall(channel);
+    if (result.status === "error") throw new SessionCommandError(result.error);
+  },
+  async postpone() {
+    const result = await commands.updatePostpone();
     if (result.status === "error") throw new SessionCommandError(result.error);
   },
   async restart() {
