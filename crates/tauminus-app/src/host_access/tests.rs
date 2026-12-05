@@ -3715,6 +3715,110 @@ async fn round12_passive_reads_refuse_global_clean_filter() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn round16_global_attributes_preserve_builtin_conversion() {
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope, DiffStats, GitFileState, RefreshTrigger},
+    };
+
+    let repo = SavedGitFixture::new("external-conversion").await;
+    let root = &repo.root;
+    let home = &repo.home;
+    repo.git(&["config", "core.autocrlf", "false"]).await;
+    std::fs::write(root.join("norm.txt"), b"before\r\n").unwrap();
+    std::fs::write(root.join("plain.txt"), "before\n").unwrap();
+    repo.git(&["add", "norm.txt", "plain.txt"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    for (key, value) in [
+        ("diff.opaque.command", "touch helper-ran"),
+        ("diff.opaque.textconv", "touch helper-ran"),
+        ("filter.opaque.clean", "touch helper-ran"),
+        ("diff.external", "touch helper-ran"),
+    ] {
+        repo.git(&["config", key, value]).await;
+    }
+    std::fs::write(root.join("norm.txt"), b"before\r\n").unwrap();
+    std::fs::File::open(root.join("norm.txt"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    let git = &repo.git;
+    let scope = &repo.scope;
+    let id = ProjectId::home();
+    let status = git
+        .status(&id, scope, RefreshTrigger::Manual)
+        .await
+        .unwrap();
+    assert!(
+        status
+            .status
+            .entries
+            .iter()
+            .all(|entry| entry.path != "norm.txt")
+    );
+
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[core]\n attributesFile = ~/attributes\n excludesFile = ~/ignore\n",
+    )
+    .unwrap();
+    std::fs::write(home.join("ignore"), "/ignored\n").unwrap();
+    std::fs::write(root.join("ignored"), "ignored\n").unwrap();
+    std::fs::write(
+        home.join("attributes"),
+        "norm.txt text\n*.txt diff=opaque\n",
+    )
+    .unwrap();
+    let status = git
+        .status(&id, scope, RefreshTrigger::Manual)
+        .await
+        .unwrap();
+    assert!(status.status.entries.iter().any(|entry| {
+        entry.path == "norm.txt" && !entry.staged && entry.state == GitFileState::Modified
+    }));
+    assert!(
+        status
+            .status
+            .entries
+            .iter()
+            .all(|entry| entry.path != "ignored")
+    );
+    for diff_scope in [DiffScope::Head, DiffScope::Unstaged] {
+        let diff = git.diff(&id, scope, "norm.txt", diff_scope).await.unwrap();
+        assert!(
+            matches!(
+                diff.content,
+                DiffContent::Patch { ref hunks, stats: DiffStats { additions: 1, deletions: 1, binary: false } }
+                    if !hunks.is_empty()
+            ),
+            "{diff_scope:?}: {diff:?}"
+        );
+    }
+    repo.git(&["rm", "--cached", "-f", "plain.txt"]).await;
+    std::fs::write(root.join("plain.txt"), "after\n").unwrap();
+    let diff = git
+        .diff(&id, scope, "plain.txt", DiffScope::Head)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            diff.content,
+            DiffContent::Patch {
+                stats: DiffStats {
+                    additions: 1,
+                    deletions: 1,
+                    binary: false
+                },
+                ..
+            }
+        ),
+        "{diff:?}"
+    );
+    assert!(!root.join("helper-ran").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn round15_external_attributes_require_active_clean_filters() {
     use crate::GitError;
     use tauminus_domain::{
@@ -3814,7 +3918,7 @@ async fn round15_unset_driver_and_negative_diff_keep_distinct_meanings() {
     let repo = SavedGitFixture::new("unset-driver").await;
     let root = &repo.root;
     std::fs::write(
-        root.join(".gitattributes"),
+        root.join(".git/external-attributes"),
         "literal.dat diff=unset\nnegative.dat -diff\n",
     )
     .unwrap();
@@ -3825,6 +3929,8 @@ async fn round15_unset_driver_and_negative_diff_keep_distinct_meanings() {
     repo.git(&["add", "."]).await;
     repo.git(&["commit", "-qm", "base"]).await;
     repo.git(&["config", "diff.unset.binary", "false"]).await;
+    repo.git(&["config", "core.attributesFile", ".git/external-attributes"])
+        .await;
     for path in paths {
         std::fs::write(root.join(path), "after\n").unwrap();
     }
@@ -3955,7 +4061,6 @@ async fn round14_external_attributes_keep_binary_diffs_and_disable_helpers() {
 #[cfg(unix)]
 #[tokio::test]
 async fn round14_literal_driver_names_preserve_ordinary_patches() {
-    use crate::GitError;
     use tauminus_domain::{
         ProjectId,
         git_status::{DiffContent, DiffScope, DiffStats},
@@ -4030,11 +4135,17 @@ async fn round14_literal_driver_names_preserve_ordinary_patches() {
             repo.git(&remove).await;
         }
     }
-    std::fs::write(&attributes, "plain.txt diff=unspecified\n").unwrap();
-    assert!(matches!(
-        git.diff(&id, scope, "plain.txt", DiffScope::Head).await,
-        Err(GitError::Unavailable(_))
-    ));
+    for driver in ["unspecified", "set"] {
+        std::fs::write(&attributes, format!("plain.txt diff={driver}\n")).unwrap();
+        let diff = git
+            .diff(&id, scope, "plain.txt", DiffScope::Head)
+            .await
+            .unwrap();
+        assert!(
+            matches!(diff.content, DiffContent::Binary { .. }),
+            "{diff:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -4447,9 +4558,102 @@ fn frozen_git_snapshot_request(
             path: attrs.to_str().unwrap().into(),
         },
         excludes_file: None,
+        attributes_file: None,
         blob_comparison: None,
     });
     request
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round16_remote_blob_comparison_handles_both_snapshot_policies() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let repo = SavedGitFixture::new("blob-policies").await;
+    let root = &repo.root;
+    let git = root.join(".git");
+    std::fs::write(root.join("file"), "before\n").unwrap();
+    repo.git(&["add", "file"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    let oid = repo.git(&["rev-parse", "HEAD:file"]).await;
+    std::fs::write(root.join("file"), "after\n").unwrap();
+    std::fs::write(repo.home.join("ignore"), "/ignored\n").unwrap();
+    std::fs::write(repo.home.join("attributes"), "file -diff\n").unwrap();
+    let pin = |file: &std::path::Path| {
+        let metadata = std::fs::metadata(file).unwrap();
+        PathPin::FileSnapshot {
+            path: file.to_str().unwrap().into(),
+            id: DirIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            sha256: crate::ports::sha256_hex(&std::fs::read(file).unwrap()),
+        }
+    };
+    let absent = |name| PathPin::Absent {
+        path: git.join(name).to_str().unwrap().into(),
+    };
+    let git_dir = git.to_str().unwrap();
+    let worktree = root.to_str().unwrap();
+    for (ignore, attributes) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut request = ExecRequest::new(
+            [
+                "git",
+                "-c",
+                "core.excludesFile=",
+                "-c",
+                if attributes {
+                    "core.attributesFile="
+                } else {
+                    "core.attributesFile=/dev/null"
+                },
+                "--git-dir",
+                git_dir,
+                "--work-tree",
+                worktree,
+                "-C",
+                worktree,
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--numstat",
+                "--",
+                "file",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        )
+        .with_stderr(2048);
+        request.env.push(("GIT_ATTR_NOSYSTEM".into(), "1".into()));
+        request.git_snapshot = Some(crate::ports::GitReadSnapshot {
+            git_dir: git_dir.into(),
+            common_dir: git_dir.into(),
+            config: pin(&git.join("config")),
+            worktree_config: absent("config.worktree"),
+            info_attributes: absent("info/attributes"),
+            excludes_file: ignore.then(|| pin(&repo.home.join("ignore"))),
+            attributes_file: attributes.then(|| pin(&repo.home.join("attributes"))),
+            blob_comparison: Some(crate::ports::GitBlobComparison {
+                head_object: std::str::from_utf8(&oid).unwrap().trim().into(),
+                head_executable: false,
+                worktree_file: root.join("file").to_str().unwrap().into(),
+            }),
+        });
+        let command = remote_command(&request).unwrap();
+        let output = tokio::process::Command::new("sh")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", &command])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{ignore} {attributes}: {output:?}");
+        let expected = if attributes {
+            b"-\t-\tfile\n"
+        } else {
+            b"1\t1\tfile\n"
+        };
+        assert_eq!(output.stdout, expected);
+    }
 }
 
 #[cfg(unix)]

@@ -3031,6 +3031,113 @@ mod cancellation_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn round16_global_attributes_preserve_builtin_conversion() {
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffScope, DiffStats, GitFileState, RefreshTrigger},
+        };
+
+        let repo = GitTestRepo::new("external-conversion").await;
+        let root = &repo.0;
+        let home = root.join(".git/home");
+        std::fs::create_dir(&home).unwrap();
+        repo.git(&["config", "core.autocrlf", "false"]).await;
+        std::fs::write(root.join("norm.txt"), b"before\r\n").unwrap();
+        std::fs::write(root.join("plain.txt"), "before\n").unwrap();
+        repo.git(&["add", "norm.txt", "plain.txt"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        for (key, value) in [
+            ("diff.opaque.command", "touch helper-ran"),
+            ("diff.opaque.textconv", "touch helper-ran"),
+            ("filter.opaque.clean", "touch helper-ran"),
+            ("diff.external", "touch helper-ran"),
+        ] {
+            repo.git(&["config", key, value]).await;
+        }
+        std::fs::write(root.join("norm.txt"), b"before\r\n").unwrap();
+        std::fs::File::open(root.join("norm.txt"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let mut adapter = ObserveGit::new("", || {});
+        adapter.home = Some(home.clone());
+        let git = tauminus_app::GitChanges::new(Arc::new(adapter));
+        let scope = &repo.scope();
+        let id = ProjectId::home();
+        let status = git
+            .status(&id, scope, RefreshTrigger::Manual)
+            .await
+            .unwrap();
+        assert!(
+            status
+                .status
+                .entries
+                .iter()
+                .all(|entry| entry.path != "norm.txt")
+        );
+
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[core]\n attributesFile = ~/attributes\n excludesFile = ~/ignore\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("ignore"), "/ignored\n").unwrap();
+        std::fs::write(root.join("ignored"), "ignored\n").unwrap();
+        std::fs::write(
+            home.join("attributes"),
+            "norm.txt text\n*.txt diff=opaque\n",
+        )
+        .unwrap();
+        let status = git
+            .status(&id, scope, RefreshTrigger::Manual)
+            .await
+            .unwrap();
+        assert!(status.status.entries.iter().any(|entry| {
+            entry.path == "norm.txt" && !entry.staged && entry.state == GitFileState::Modified
+        }));
+        assert!(
+            status
+                .status
+                .entries
+                .iter()
+                .all(|entry| entry.path != "ignored")
+        );
+        for diff_scope in [DiffScope::Head, DiffScope::Unstaged] {
+            let diff = git.diff(&id, scope, "norm.txt", diff_scope).await.unwrap();
+            assert!(
+                matches!(
+                    diff.content,
+                    DiffContent::Patch { ref hunks, stats: DiffStats { additions: 1, deletions: 1, binary: false } }
+                        if !hunks.is_empty()
+                ),
+                "{diff_scope:?}: {diff:?}"
+            );
+        }
+        repo.git(&["rm", "--cached", "-f", "plain.txt"]).await;
+        std::fs::write(root.join("plain.txt"), "after\n").unwrap();
+        let diff = git
+            .diff(&id, scope, "plain.txt", DiffScope::Head)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                diff.content,
+                DiffContent::Patch {
+                    stats: DiffStats {
+                        additions: 1,
+                        deletions: 1,
+                        binary: false
+                    },
+                    ..
+                }
+            ),
+            "{diff:?}"
+        );
+        assert!(!root.join("helper-ran").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn round15_external_attributes_require_active_clean_filters() {
         use tauminus_app::{GitChanges, GitError};
         use tauminus_domain::{
@@ -3133,7 +3240,7 @@ mod cancellation_tests {
         let repo = GitTestRepo::new("unset-driver").await;
         let root = &repo.0;
         std::fs::write(
-            root.join(".gitattributes"),
+            root.join(".git/external-attributes"),
             "literal.dat diff=unset\nnegative.dat -diff\n",
         )
         .unwrap();
@@ -3144,6 +3251,8 @@ mod cancellation_tests {
         repo.git(&["add", "."]).await;
         repo.git(&["commit", "-qm", "base"]).await;
         repo.git(&["config", "diff.unset.binary", "false"]).await;
+        repo.git(&["config", "core.attributesFile", ".git/external-attributes"])
+            .await;
         for path in paths {
             std::fs::write(root.join(path), "after\n").unwrap();
         }
@@ -3243,7 +3352,7 @@ mod cancellation_tests {
 
     #[tokio::test]
     async fn round14_literal_driver_names_preserve_ordinary_patches() {
-        use tauminus_app::{GitChanges, GitError};
+        use tauminus_app::GitChanges;
         use tauminus_domain::{
             ProjectId,
             git_status::{DiffContent, DiffScope, DiffStats},
@@ -3332,11 +3441,17 @@ mod cancellation_tests {
                 repo.git(&remove).await;
             }
         }
-        std::fs::write(&attributes, "plain.txt diff=unspecified\n").unwrap();
-        assert!(matches!(
-            git.diff(&id, scope, "plain.txt", DiffScope::Head).await,
-            Err(GitError::Unavailable(_))
-        ));
+        for driver in ["unspecified", "set"] {
+            std::fs::write(&attributes, format!("plain.txt diff={driver}\n")).unwrap();
+            let diff = git
+                .diff(&id, scope, "plain.txt", DiffScope::Head)
+                .await
+                .unwrap();
+            assert!(
+                matches!(diff.content, DiffContent::Binary { .. }),
+                "{diff:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -3965,6 +4080,7 @@ mod cancellation_tests {
                 path: git_dir.join("info/attributes").to_str().unwrap().into(),
             },
             excludes_file: None,
+            attributes_file: None,
             blob_comparison: None,
         }
     }

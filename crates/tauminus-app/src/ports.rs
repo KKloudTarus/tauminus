@@ -1657,6 +1657,7 @@ pub struct GitReadSnapshot {
     pub worktree_config: PathPin,
     pub info_attributes: PathPin,
     pub excludes_file: Option<PathPin>,
+    pub attributes_file: Option<PathPin>,
     /// Compare one HEAD blob against the worktree using a private index.
     pub blob_comparison: Option<GitBlobComparison>,
 }
@@ -1689,6 +1690,14 @@ impl GitReadSnapshot {
         self.excludes_file.as_ref()?;
         argv.windows(2)
             .position(|pair| pair[0] == "-c" && pair[1] == "core.excludesFile=")
+            .map(|option| option + 1)
+    }
+
+    #[must_use]
+    pub fn attributes_file_argument(&self, argv: &[String]) -> Option<usize> {
+        self.attributes_file.as_ref()?;
+        argv.windows(2)
+            .position(|pair| pair[0] == "-c" && pair[1] == "core.attributesFile=")
             .map(|option| option + 1)
     }
 }

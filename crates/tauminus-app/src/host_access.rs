@@ -1843,6 +1843,8 @@ fn extended_remote_command(
         .map(|policy| policy.git_dir_argument(&words).ok_or_else(pin_changed))
         .transpose()?;
     let replacement_excludes = snapshot.and_then(|policy| policy.excludes_file_argument(&words));
+    let replacement_attributes =
+        snapshot.and_then(|policy| policy.attributes_file_argument(&words));
     let pin_count = request.pins.len() + request.dispatch_pins.len();
     if let Some(transaction) = transaction {
         if !buffered || snapshot.is_some() {
@@ -1865,6 +1867,7 @@ fn extended_remote_command(
                 pin_count,
                 replacement_index.expect("Git directory argument"),
                 replacement_excludes,
+                replacement_attributes,
             )?;
         }
         match (snapshot.is_some(), buffered) {
@@ -2015,6 +2018,7 @@ fn append_remote_snapshot(
     offset: usize,
     replacement_index: usize,
     replacement_excludes: Option<usize>,
+    replacement_attributes: Option<usize>,
 ) -> Result<(), ExecError> {
     use std::fmt::Write as _;
     let policy = request.git_snapshot.as_ref().ok_or_else(pin_changed)?;
@@ -2029,20 +2033,40 @@ fn append_remote_snapshot(
         r#"sc=$sn/common; sg=$sc; mkdir -p "$sc/info" || exit 125; "#,
         r#"if test "$gd" != "$cdpath"; then sg=$sn/git; mkdir "$sg" && printf '../common\n' >"$sg/commondir" || exit 125; fi; "#,
     ));
-    for (index, (pin, dest, fallback)) in [
+    let mut position = offset + 2;
+    for (pin, dest, fallback) in [
         (&policy.config, "$sc/config", Some("")),
         (&policy.worktree_config, "$sg/config.worktree", None),
         (&policy.info_attributes, "$sc/info/attributes", Some("#")),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
         let path = remote_snapshot_policy(script, pin, dest, fallback)?;
-        words.insert(offset + 2 + index, path.to_owned());
+        words.insert(position, path.to_owned());
+        position += 1;
     }
-    if let (Some(pin), Some(_)) = (&policy.excludes_file, replacement_excludes) {
-        let path = remote_snapshot_policy(script, pin, "$sc/global-exclude", Some(""))?;
-        words.insert(offset + 5, path.to_owned());
+    let mut replacements = String::new();
+    for (pin, index, key, dest) in [
+        (
+            &policy.excludes_file,
+            replacement_excludes,
+            "core.excludesFile",
+            "$sc/global-exclude",
+        ),
+        (
+            &policy.attributes_file,
+            replacement_attributes,
+            "core.attributesFile",
+            "$sc/global-attributes",
+        ),
+    ] {
+        if let (Some(pin), Some(index)) = (pin, index) {
+            let path = remote_snapshot_policy(script, pin, dest, Some(""))?;
+            words.insert(position, path.to_owned());
+            position += 1;
+            let _ = write!(
+                replacements,
+                r#"if test "$index" = "{index}"; then word={key}={dest}; fi; "#
+            );
+        }
     }
     let _ = write!(
         script,
@@ -2073,20 +2097,17 @@ fn append_remote_snapshot(
             let (command, record) = comparison
                 .index_info(&request.argv)
                 .ok_or_else(pin_changed)?;
-            let offset = offset + 5 + usize::from(replacement_excludes.is_some());
-            words.splice(offset..offset, [record, comparison.worktree_file.clone()]);
+            words.splice(
+                position..position,
+                [record, comparison.worktree_file.clone()],
+            );
             script.push_str("record=$1; operand=$2; shift 2; ");
             Ok::<_, ExecError>(command)
         })
         .transpose()?;
-    let excludes = replacement_excludes.map_or_else(String::new, |index| {
-        format!(
-            r#"if test "$index" = "{index}"; then word=core.excludesFile=$sc/global-exclude; fi; "#
-        )
-    });
     let _ = write!(
         script,
-        r#"index=0; for word do if test "$index" = "{replacement_index}"; then word=$sg; fi; {excludes}shift; set -- "$@" "$word"; index=$((index + 1)); done; "#
+        r#"index=0; for word do if test "$index" = "{replacement_index}"; then word=$sg; fi; {replacements}shift; set -- "$@" "$word"; index=$((index + 1)); done; "#
     );
     if let Some(command) = comparison {
         let prefix = env_count + command;

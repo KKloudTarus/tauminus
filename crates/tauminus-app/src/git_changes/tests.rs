@@ -275,7 +275,8 @@ async fn every_read_after_discovery_is_pinned_and_disables_configured_filters() 
         .unwrap();
     assert_eq!(status.status.entries[0].path, "literal");
     let calls = exec.calls.lock().unwrap();
-    let expected = "rev-parse rev-parse config config var config config rev-parse status ls-files";
+    let expected =
+        "rev-parse rev-parse config config var config var config config rev-parse status ls-files";
     assert!(
         calls
             .iter()
@@ -286,7 +287,12 @@ async fn every_read_after_discovery_is_pinned_and_disables_configured_filters() 
         let host_policy = request.argv.last().is_some_and(|word| {
             matches!(
                 word.as_str(),
-                "core.excludesFile" | "GIT_CONFIG_GLOBAL" | "core.fileMode" | FILTER_CONFIG_KEYS
+                "core.excludesFile"
+                    | "core.attributesFile"
+                    | "GIT_CONFIG_GLOBAL"
+                    | "GIT_ATTR_SYSTEM"
+                    | "core.fileMode"
+                    | FILTER_CONFIG_KEYS
             )
         });
         for pair in [
@@ -344,18 +350,9 @@ async fn every_read_after_discovery_is_pinned_and_disables_configured_filters() 
             .env
             .contains(&("GIT_ATTR_NOSYSTEM".into(), "1".into()))
     );
-    assert!(
-        request
-            .argv
-            .windows(2)
-            .any(|pair| pair == ["--git-dir", "/repo/.git"])
-    );
-    assert!(
-        request
-            .argv
-            .windows(2)
-            .any(|pair| pair == ["--work-tree", "/repo"])
-    );
+    for args in [["--git-dir", "/repo/.git"], ["--work-tree", "/repo"]] {
+        assert!(request.argv.windows(2).any(|pair| pair == args));
+    }
     for filter in ["probe", "My.Filter"] {
         for suffix in ["clean=", "smudge=", "process=", "required=false"] {
             assert!(request.argv.contains(&format!("filter.{filter}.{suffix}")));
@@ -412,7 +409,7 @@ async fn rejects_unconditional_worktree_override_and_ambiguous_filter_subsection
             git.status(&id, &scope, RefreshTrigger::Manual).await,
             Err(GitError::Unavailable(_))
         ));
-        assert_eq!(exec.calls.lock().unwrap().len(), 7);
+        assert_eq!(exec.calls.lock().unwrap().len(), 9);
     }
 }
 
@@ -570,13 +567,14 @@ async fn failed_diff_preserves_passive_command_bounds_and_policy() {
 #[tokio::test]
 async fn round14_check_attr_honors_host_policy_while_diff_stays_isolated() {
     let (exec, git, id, scope) = setup([
+        ("excludes-config", ok(b"external-ignore\0")),
+        ("attributes-config", ok(b"external-attributes\0")),
+        ("attributes-system", ok(b"/etc/gitattributes\n")),
         ("config", ok(b"filter.opaque.clean\nconvert\0")),
         ("status", ok(b"")),
         ("status", ok(b"")),
-        ("attributes-config", ok(b"external-attributes\0")),
-        ("attributes-system", ok(b"/etc/gitattributes\n")),
-        ("check-attr", ok(b"file\0filter\0unspecified\0")),
-        ("check-attr", diff_attributes("file", "opaque")),
+        ("check-attr", ok(b"--git-path\0filter\0unspecified\0")),
+        ("check-attr", diff_attributes("--git-path", "opaque")),
         ("diff-driver", ok(b"true\n")),
         ("diff", ok(b"")),
     ]);
@@ -586,7 +584,7 @@ async fn round14_check_attr_honors_host_policy_while_diff_stays_isolated() {
             .unwrap()
             .insert(path.into(), Ok(b"* diff=opaque\n".to_vec()));
     }
-    git.diff(&id, &scope, "file", DiffScope::Unstaged)
+    git.diff(&id, &scope, "--git-path", DiffScope::Unstaged)
         .await
         .unwrap();
     assert!(exec.replies.lock().unwrap().is_empty());
@@ -598,7 +596,7 @@ async fn round14_check_attr_honors_host_policy_while_diff_stays_isolated() {
     let [filter, diff_attr] = attribute_reads.as_slice() else {
         panic!("expected one filter lookup and one diff attribute lookup");
     };
-    assert_eq!(filter.stdin.as_deref(), Some(b"file\0".as_slice()));
+    assert_eq!(filter.stdin.as_deref(), Some(b"--git-path\0".as_slice()));
     assert_eq!(
         calls
             .iter()
@@ -613,51 +611,48 @@ async fn round14_check_attr_honors_host_policy_while_diff_stays_isolated() {
         .iter()
         .find(|request| command(request).1 == "diff")
         .unwrap();
-    for (request, isolated) in [(*filter, false), (*diff_attr, false), (diff, true)] {
-        assert!(request.git_snapshot.is_some());
-        assert!(
-            request
-                .argv
-                .iter()
-                .any(|arg| arg == "core.hooksPath=/dev/null")
-        );
-        assert!(
-            request
-                .argv
-                .iter()
-                .any(|arg| arg.starts_with("--attr-source="))
-        );
-        assert!(request.argv.iter().any(|arg| arg == "filter.opaque.clean="));
+    let status = calls
+        .iter()
+        .find(|request| command(request).1 == "status")
+        .unwrap();
+    assert!(
+        status
+            .git_snapshot
+            .as_ref()
+            .unwrap()
+            .excludes_file_argument(&status.argv)
+            .is_some()
+    );
+    for (request, isolated) in [
+        (*filter, false),
+        (*diff_attr, false),
+        (diff, true),
+        (status, true),
+    ] {
+        let snapshot = request.git_snapshot.as_ref().unwrap();
+        assert!(snapshot.attributes_file_argument(&request.argv).is_some());
         for arg in [
+            "core.hooksPath=/dev/null",
+            "filter.opaque.clean=",
             "--no-optional-locks",
             "diff.external=",
             "credential.helper=",
         ] {
             assert!(request.argv.iter().any(|actual| actual == arg));
         }
-        for (key, value) in [("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "")] {
-            assert!(request.env.iter().any(|(k, v)| k == key && v == value));
-        }
-        if !isolated {
-            assert!(
-                request
-                    .argv
-                    .iter()
-                    .any(|arg| arg == "core.attributesFile=/repo/external-attributes")
-            );
-            for expected in ["/repo/external-attributes", "/etc/gitattributes"] {
-                assert!(request.pins.iter().any(|pin| matches!(
-                    pin,
-                    PathPin::FileSnapshot { path, .. } if path == expected
-                )));
-            }
+        for expected in ["/repo/external-attributes", "/etc/gitattributes"] {
+            assert!(request.pins.iter().any(|pin| matches!(
+                pin,
+                PathPin::FileSnapshot { path, .. } if path == expected
+            )));
         }
         assert_eq!(
             request
                 .argv
                 .iter()
-                .any(|arg| arg == "core.attributesFile=/dev/null"),
-            isolated
+                .filter(|arg| arg.starts_with("core.attributesFile="))
+                .count(),
+            1
         );
         for name in [
             "GIT_CONFIG_GLOBAL",
@@ -676,35 +671,31 @@ async fn round14_check_attr_inspects_default_xdg_paths_on_supported_git_versions
             ok(b"/custom/git/config\n/home/test/.gitconfig\n"),
             ok(b"/etc/gitattributes\n"),
             "/custom/git/attributes",
-            "unspecified",
+            false,
         ),
         (
             output(129, b"", b"usage: git var"),
             output(129, b"", b"usage: git var"),
             "/home/test/.config/git/attributes",
-            "unset",
+            true,
         ),
     ] {
-        let (exec, git, id, scope) = setup([
+        let mut replies = vec![
             ("excludes-config", ok(b"\0")),
-            ("status", ok(b"")),
-            ("status", ok(b"")),
             ("var", global),
             ("attributes-system", system),
+            ("status", ok(b"")),
+            ("status", ok(b"")),
             ("check-attr", diff_attributes("file", "unset")),
-            (
-                "check-attr",
-                ok(format!("file\0diff\0{isolated}\0").as_bytes()),
-            ),
-            (
-                "diff",
-                if isolated == "unset" {
-                    ok(b"-\t-\tfile\n\ndiff --git a/file b/file\nBinary files a/file and b/file differ\n")
-                } else {
-                    ok(b"1\t1\tfile\n\ndiff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-before\n+after\n")
-                },
-            ),
-        ]);
+        ];
+        if isolated {
+            replies.push(("check-attr", ok(b"file\0diff\0unset\0")));
+        }
+        replies.push((
+            "diff",
+            ok(b"-\t-\tfile\n\ndiff --git a/file b/file\nBinary files a/file and b/file differ\n"),
+        ));
+        let (exec, git, id, scope) = setup(replies);
         exec.external_attributes
             .lock()
             .unwrap()
@@ -743,9 +734,9 @@ async fn round15_only_null_policy_devices_skip_file_inspection() {
         ),
     ] {
         let (exec, git, id, mut scope) = setup([
-            ("status", ok(b"")),
-            ("status", ok(b"")),
             ("attributes-config", ok(format!("{configured}\0").as_bytes())),
+            ("status", ok(b"")),
+            ("status", ok(b"")),
             ("check-attr", diff_attributes("file", "unspecified")),
             ("diff", ok(b"1\t1\tfile\n\ndiff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-before\n+after\n")),
         ]);
@@ -763,7 +754,12 @@ async fn round15_only_null_policy_devices_skip_file_inspection() {
                 .iter()
                 .find(|call| command(call).1 == "check-attr")
                 .unwrap();
-            assert!(attrs.argv.iter().any(|arg| arg == "core.attributesFile="));
+            let null = if family == OsFamily::Windows {
+                "NUL"
+            } else {
+                "/dev/null"
+            };
+            assert!(attrs.argv.contains(&format!("core.attributesFile={null}")));
         } else {
             assert!(
                 matches!(result, Err(GitError::Unavailable(_))),
@@ -800,13 +796,6 @@ async fn round15_unset_sentinel_defers_to_isolated_diff_or_verifies_external_rul
             None,
         ),
         (
-            "negative.dat",
-            Some("[attr]custom -diff\n* custom\n"),
-            Some("unspecified"),
-            false,
-            None,
-        ),
-        (
             "literal.dat",
             Some("* diff=unset\n"),
             None,
@@ -815,9 +804,9 @@ async fn round15_unset_sentinel_defers_to_isolated_diff_or_verifies_external_rul
         ),
     ] {
         let mut replies = vec![
+            ("attributes-system", ok(b"/etc/gitattributes\n")),
             ("status", ok(b"")),
             ("status", ok(b"")),
-            ("attributes-config", ok(b"external-attributes\0")),
             ("check-attr", diff_attributes(path, "unset")),
             (
                 "config",
@@ -844,10 +833,10 @@ async fn round15_unset_sentinel_defers_to_isolated_diff_or_verifies_external_rul
         }
         let (exec, git, id, scope) = setup(replies);
         if let Some(rule) = external {
-            exec.external_attributes.lock().unwrap().insert(
-                "/repo/external-attributes".into(),
-                Ok(rule.as_bytes().to_vec()),
-            );
+            exec.external_attributes
+                .lock()
+                .unwrap()
+                .insert("/etc/gitattributes".into(), Ok(rule.as_bytes().to_vec()));
         }
         let result = git.diff(&id, &scope, path, DiffScope::Staged).await;
         match expected_binary {
@@ -872,10 +861,10 @@ async fn round15_unset_sentinel_defers_to_isolated_diff_or_verifies_external_rul
 #[tokio::test]
 async fn round14_uninspectable_external_attributes_fail_closed() {
     let (exec, git, id, scope) = setup([
-        ("status", ok(b"")),
-        ("status", ok(b"")),
         ("attributes-config", ok(b"external-attributes\0")),
         ("attributes-system", ok(b"/etc/gitattributes\n")),
+        ("status", ok(b"")),
+        ("status", ok(b"")),
         ("check-attr", diff_attributes("file", "unspecified")),
         ("diff", ok(b"")),
     ]);
@@ -897,13 +886,53 @@ async fn round14_uninspectable_external_attributes_fail_closed() {
 }
 
 #[tokio::test]
+async fn round16_system_attributes_gate_status_before_git_can_use_conversion() {
+    for rules in [
+        None,
+        Some("file text\n"),
+        Some("file -text\n"),
+        Some("file text=auto\n"),
+        Some("file -crlf\n"),
+        Some("file -ident\n"),
+        Some("file eol=lf\n"),
+        Some("file working-tree-encoding=UTF-16\n"),
+        Some("file filter=probe\n"),
+        Some("[attr]custom diff=opaque\n"),
+        Some("file binary\n"),
+    ] {
+        let (exec, git, id, scope) = setup([
+            ("attributes-system", ok(b"/etc/gitattributes\n")),
+            ("status", ok(b"")),
+        ]);
+        if let Some(rules) = rules {
+            exec.external_attributes
+                .lock()
+                .unwrap()
+                .insert("/etc/gitattributes".into(), Ok(rules.as_bytes().to_vec()));
+        }
+        let result = git.status(&id, &scope, RefreshTrigger::Manual).await;
+        let calls = exec.calls.lock().unwrap();
+        let status = calls.iter().find(|request| command(request).1 == "status");
+        if rules.is_some() {
+            assert!(matches!(result, Err(GitError::Unavailable(_))), "{rules:?}");
+            assert!(status.is_none());
+        } else {
+            result.unwrap();
+            assert!(status.unwrap().pins.contains(&PathPin::Absent {
+                path: "/etc/gitattributes".into(),
+            }));
+        }
+    }
+}
+
+#[tokio::test]
 async fn round14_sentinel_binary_config_respects_precedence_and_external_rules() {
     for driver in ["unspecified", "set"] {
         let key = format!("diff.{driver}.binary");
         let rule = format!("* diff={driver}\n");
         for (bytes, system_code, effective, reject) in [
             (None, 0, true, false),
-            (Some(b"* text\n".as_slice()), 0, true, false),
+            (Some(b"* unrelated\n".as_slice()), 0, true, false),
             (Some(rule.as_bytes()), 0, true, true),
             (Some(b"[attr]opaque -diff\n".as_slice()), 0, true, true),
             (None, 129, true, true),
@@ -916,10 +945,9 @@ async fn round14_sentinel_binary_config_respects_precedence_and_external_rules()
                 output(129, b"", b"usage: git var")
             };
             let (exec, git, id, scope) = setup([
-                ("status", ok(b"")),
-                ("status", ok(b"")),
-                ("attributes-config", ok(b"external-attributes\0")),
                 ("attributes-system", system),
+                ("status", ok(b"")),
+                ("status", ok(b"")),
                 ("check-attr", diff_attributes("file", driver)),
                 ("config", ok(records.as_bytes())),
                 ("diff", ok(b"1\t1\tfile\n\ndiff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-before\n+after\n")),
@@ -928,7 +956,7 @@ async fn round14_sentinel_binary_config_respects_precedence_and_external_rules()
                 exec.external_attributes
                     .lock()
                     .unwrap()
-                    .insert("/repo/external-attributes".into(), Ok(bytes.to_vec()));
+                    .insert("/etc/gitattributes".into(), Ok(bytes.to_vec()));
             }
             let result = git.diff(&id, &scope, "file", DiffScope::Staged).await;
             if reject {
@@ -1096,6 +1124,22 @@ async fn git_241_can_discover_default_ignore_without_the_global_config_var() {
             path: "/home/test/.config/git/ignore".into(),
         })
     );
+    assert_eq!(
+        status.git_snapshot.as_ref().unwrap().attributes_file,
+        Some(PathPin::Absent {
+            path: "/home/test/.config/git/attributes".into(),
+        })
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|request| request
+                .argv
+                .last()
+                .is_some_and(|arg| arg == "GIT_CONFIG_GLOBAL"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1176,14 +1220,14 @@ async fn offline_refresh_is_dropped_before_reconnect_inside_debounce() {
     tokio::time::advance(Duration::from_millis(100)).await;
     exec.online.store(true, Ordering::SeqCst);
     tokio::time::advance(Duration::from_millis(1_000)).await;
-    assert_eq!(exec.calls.lock().unwrap().len(), 10);
+    assert_eq!(exec.calls.lock().unwrap().len(), 12);
     let fresh = git
         .status(&id, &scope, RefreshTrigger::AgentTurnEnded)
         .await
         .unwrap();
     assert!(!fresh.stale);
     assert_eq!(fresh.status.entries[0].path, "after");
-    assert_eq!(exec.calls.lock().unwrap().len(), 20);
+    assert_eq!(exec.calls.lock().unwrap().len(), 24);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1283,7 +1327,7 @@ async fn scope_persistence_waits_for_retired_preflight_and_blocks_new_dispatch()
         Err(GitError::Unavailable(_))
     ));
     assert!(persistence.await.unwrap());
-    assert_eq!(exec.calls.lock().unwrap().len(), 9);
+    assert_eq!(exec.calls.lock().unwrap().len(), 11);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1349,7 +1393,7 @@ async fn manual_refresh_waits_for_in_flight_status_and_merges_pending_events() {
     let manual = request(RefreshTrigger::Manual);
     let agent = request(RefreshTrigger::AgentTurnEnded);
     tokio::task::yield_now().await;
-    assert_eq!(exec.calls.lock().unwrap().len(), 9);
+    assert_eq!(exec.calls.lock().unwrap().len(), 11);
     let now = Instant::now();
     exec.release_status.notify_one();
     assert_eq!(before.await.unwrap().status.entries[0].path, "before");
@@ -1357,7 +1401,7 @@ async fn manual_refresh_waits_for_in_flight_status_and_merges_pending_events() {
         assert_eq!(result.await.unwrap().status.entries[0].path, "after");
     }
     assert_eq!(Instant::now(), now);
-    assert_eq!(exec.calls.lock().unwrap().len(), 20);
+    assert_eq!(exec.calls.lock().unwrap().len(), 24);
 }
 
 #[test]

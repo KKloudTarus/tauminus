@@ -56,14 +56,25 @@ impl GitSnapshotDir {
             &common.join("info/attributes"),
             Some(b"#\n"),
         )?;
-        if let Some(pin) = &policy.excludes_file
-            && let Some(index) = policy.excludes_file_argument(argv)
+        if let (Some(pin), Some(index)) =
+            (&policy.excludes_file, policy.excludes_file_argument(argv))
         {
             let excludes = common.join("global-exclude");
             copy_policy(pin, &excludes, Some(b""))?;
             argv[index] = format!(
                 "core.excludesFile={}",
                 excludes.to_str().ok_or_else(changed)?
+            );
+        }
+        if let (Some(pin), Some(index)) = (
+            &policy.attributes_file,
+            policy.attributes_file_argument(argv),
+        ) {
+            let attributes = common.join("global-attributes");
+            copy_policy(pin, &attributes, Some(b""))?;
+            argv[index] = format!(
+                "core.attributesFile={}",
+                attributes.to_str().ok_or_else(changed)?
             );
         }
 
