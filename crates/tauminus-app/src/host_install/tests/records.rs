@@ -774,7 +774,7 @@ fn stored(r: &Rig, id: &str, binding: &str, started_ms: u64, phase: RunPhase) ->
             inherits_since_ms: None,
             endpoint: format!("ops@{binding}.example:22"),
             programs: String::new(),
-            elevate: String::new(),
+            recovery: Recovery::usual(true).encode(),
             step_token: String::new(),
             step_sent_ms: None,
             dispatched_ms: None,
@@ -1686,6 +1686,7 @@ async fn a_restart_asks_the_stop_check_with_the_programs_and_the_step_token_of_t
     let mut held = stored(&r, "run-a", "b1", 5_000, RunPhase::Held);
     held.record.programs = "dnf|dnf5|microdnf|rpm|yum|/usr/bin/dnf5".into();
     held.record.step_token = "0123456789abcdef0123456789abcdef".into();
+    held.record.recovery = Recovery::usual(false).encode();
     *locked(&r.runs.rows) = vec![held];
     r.host.answer_idle(&["busy"; 1000]);
     let after = restarted(&r);
@@ -1696,22 +1697,24 @@ async fn a_restart_asks_the_stop_check_with_the_programs_and_the_step_token_of_t
     let asked = idle_asks(&r);
     assert_ne!(asked.len(), 0);
     for argv in asked {
+        let at = argv.iter().position(|w| w == "tauminus-probe").unwrap();
         assert_eq!(
-            argv.get(argv.iter().position(|w| w == "tauminus").unwrap() + 2)
-                .map(String::as_str),
+            argv.get(at + 9).map(String::as_str),
             Some("dnf|dnf5|microdnf|rpm|yum|/usr/bin/dnf5"),
             "{argv:?}"
         );
         // The token goes in two halves, so that it is whole in no command line of the check.
-        let at = argv.iter().position(|w| w == "tauminus").unwrap();
-        assert_eq!(argv[at + 3], "0123456789abcdef", "{argv:?}");
-        assert_eq!(argv[at + 4], "0123456789abcdef", "{argv:?}");
+        assert_eq!(argv[at + 10], "0123456789abcdef", "{argv:?}");
+        assert_eq!(argv[at + 11], "0123456789abcdef", "{argv:?}");
         assert!(
             argv.iter()
                 .all(|w| !w.contains("0123456789abcdef0123456789abcdef"))
         );
-        // The check's command line is short: a loader and a few words, whatever the script is.
-        assert!(argv.join(" ").len() < 1024, "{argv:?}");
+        // The check runs by absolute paths from the record: the shell first, the loader, no `env`.
+        assert_eq!(argv[0], "/usr/bin/dash", "{argv:?}");
+        assert_eq!(argv[at - 1], facts::PROBE_LOADER, "{argv:?}");
+        assert_eq!(argv[at + 2], "/usr/bin/ps", "{argv:?}");
+        assert!(argv.iter().all(|w| w != "env"), "{argv:?}");
     }
     assert_eq!(after.status(&r.web).phase, PhaseName::Held);
 }
@@ -1998,12 +2001,21 @@ async fn a_root_installer_the_account_cannot_see_holds_the_slot_and_the_check_go
     let asked = idle_asks(&r);
     assert_ne!(asked.len(), 0);
     for argv in &asked {
+        // The same `sudo` the steps went through, then the trusted shell, then the loader: no
+        // `env`, and no program named by a bare name.
         assert_eq!(
-            argv[..3],
-            ["/usr/bin/sudo", "-n", "/usr/bin/env"],
+            argv[..5],
+            [
+                "/usr/bin/sudo",
+                "-n",
+                "/usr/bin/dash",
+                "-c",
+                facts::PROBE_LOADER
+            ],
             "{argv:?}"
         );
-        assert!(argv[3].starts_with("TAUMINUS_SCRIPT="), "{argv:?}");
+        assert_eq!(argv[5], "tauminus-probe", "{argv:?}");
+        assert!(argv.iter().all(|w| w != "env"), "{argv:?}");
     }
     // After a restart the record gives the same two paths.
     let after = restarted(&r);
@@ -2023,9 +2035,11 @@ async fn a_root_installer_the_account_cannot_see_holds_the_slot_and_the_check_go
 #[tokio::test(start_paused = true)]
 async fn a_sudo_that_asks_for_a_password_reads_unknown_and_holds_the_slot() {
     let r = rig(FACTS_APT_USER).checked().await;
-    r.host.sudo_ok.store(false, Ordering::SeqCst);
-    r.host.on_step(|words| {
+    // The password is asked for after the install began: the dry check of the plan passed.
+    let host = Arc::clone(&r.host);
+    r.host.on_step(move |words| {
         if words.iter().any(|w| w == "install") {
+            host.sudo_ok.store(false, Ordering::SeqCst);
             Reply::Lost
         } else {
             Reply::Exit(0, "")
@@ -2052,7 +2066,8 @@ async fn an_account_that_is_root_checks_without_sudo_and_a_gone_wrapper_releases
     let asked = idle_asks(&r);
     assert_ne!(asked.len(), 0);
     for argv in &asked {
-        assert_eq!(argv[0], "sh", "{argv:?}");
+        assert_eq!(argv[0], "/usr/bin/dash", "{argv:?}");
+        assert_ne!(argv[1], "-n", "{argv:?}");
     }
     // An installer the check cannot see keeps the slot held for an account that is root too.
     let r = rig(&facts_root()).checked().await;
@@ -2060,4 +2075,156 @@ async fn an_account_that_is_root_checks_without_sudo_and_a_gone_wrapper_releases
     r.host.root_child.store(true, Ordering::SeqCst);
     let status = r.install().await;
     assert_eq!(status.phase, PhaseName::Held, "{status:?}");
+}
+
+/// The facts of the usual sudo host without one of the helper programs.
+fn facts_without(name: &str) -> String {
+    let drop = format!("tool\t{name}\t");
+    FACTS_APT_USER
+        .lines()
+        .filter(|line| !line.starts_with(&drop))
+        .flat_map(|line| [line, "\n"])
+        .collect()
+}
+
+/// A plan whose recovery cannot run is never offered, so never dispatched: a program the check
+/// needs that the read did not find with a checked chain, a `sudo` that does not run the exact
+/// check for the install's account, and a program of the check that does not run.
+#[tokio::test(start_paused = true)]
+async fn a_plan_whose_recovery_cannot_run_is_refused_before_anything_is_sent() {
+    for name in ["sh", "ps", "awk", "id", "sleep"] {
+        let r = rig(&facts_without(name)).checked().await;
+        let refused = r.plan().await.unwrap_err();
+        assert_eq!(refused.refusal, Refusal::RecoveryUnavailable, "{name}");
+        assert!(refused.manual.is_some(), "{name}: the manual way");
+        assert_eq!(r.host.steps_run().len(), 0, "{name}");
+        assert_eq!(r.installs.status(&r.web).phase, PhaseName::Idle, "{name}");
+    }
+    // `sudo -n` runs the install but not the check: the dry check gets no answer.
+    let r = rig(FACTS_APT_USER).checked().await;
+    r.host.sudo_ok.store(false, Ordering::SeqCst);
+    let refused = r.plan().await.unwrap_err();
+    assert_eq!(refused.refusal, Refusal::RecoveryUnavailable);
+    assert_eq!(r.host.steps_run().len(), 0);
+    // A program of the check that does not run: the frame comes back unknown.
+    let r = rig(FACTS_APT_USER).checked().await;
+    r.host.dry_fails.store(true, Ordering::SeqCst);
+    assert_eq!(
+        r.plan().await.unwrap_err().refusal,
+        Refusal::RecoveryUnavailable
+    );
+    // The same host with everything in place plans, and the dry check was the only extra call.
+    let r = rig(FACTS_APT_USER).checked().await;
+    r.plan().await.unwrap();
+}
+
+/// The recovery can stop working between the plan and the claim: the claim reads it again.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_that_stopped_working_after_the_plan_refuses_the_claim() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    let plan = r.plan().await.unwrap();
+    r.host.sudo_ok.store(false, Ordering::SeqCst);
+    let refused = r.run(&plan.id).await.unwrap_err();
+    assert_eq!(refused.refusal, Refusal::RecoveryUnavailable);
+    assert_eq!(r.host.steps_run().len(), 0);
+}
+
+/// A plan with no `env` (every manager but apt runs without it) has a working check, and the check
+/// names no `env`.
+#[tokio::test(start_paused = true)]
+async fn a_plan_without_env_has_a_working_check_that_never_names_env() {
+    let facts = FACTS_APT_USER
+        .replace(
+            "manager\tapt-get\t/usr/bin/apt-get",
+            "manager\tdnf\t/usr/bin/dnf",
+        )
+        .replace("tool\tenv\t/usr/bin/env\n", "");
+    let r = rig(&facts).checked().await;
+    r.host.on_step(|words| {
+        if words.iter().any(|w| w == "install") {
+            Reply::Lost
+        } else {
+            Reply::Exit(0, "")
+        }
+    });
+    let status = r.install().await;
+    assert_ne!(status.phase, PhaseName::Held, "{status:?}");
+    let asked = idle_asks(&r);
+    assert_ne!(asked.len(), 0);
+    assert!(
+        asked
+            .iter()
+            .all(|argv| argv.iter().all(|w| !w.ends_with("/env") && w != "env"))
+    );
+}
+
+/// A `BusyBox` host: `sh`, `ps`, `awk`, `id` and `sleep` are each `/bin/busybox <applet>`. An apk
+/// plan has a working check, a live step holds the slot, a stopped one releases it, and the record
+/// of the run gives the same command after a restart.
+#[tokio::test(start_paused = true)]
+async fn a_busybox_host_runs_the_check_by_applet_for_a_live_and_a_stopped_step_and_after_a_restart()
+{
+    let facts = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapk\t/sbin/apk\ntool\tsudo\t/usr/bin/sudo\ntool\tsh\t/bin/busybox\napplet\tsh\tsh\ntool\tps\t/bin/busybox\napplet\tps\tps\ntool\tawk\t/bin/busybox\napplet\tawk\tawk\ntool\tid\t/bin/busybox\napplet\tid\tid\ntool\tsleep\t/bin/busybox\napplet\tsleep\tsleep\nsudo\tyes\t\n";
+    let steps_lost = |words: &[String]| {
+        if words.iter().any(|w| w == "add") {
+            Reply::Lost
+        } else {
+            Reply::Exit(0, "")
+        }
+    };
+    // Live: the process is on the host, and the slot is held through checks and a restart.
+    let r = rig(facts).checked().await;
+    r.host.survive.store(true, Ordering::SeqCst);
+    r.host.on_step(steps_lost);
+    let status = r.install().await;
+    assert_eq!(status.phase, PhaseName::Held, "{status:?}");
+    tokio::time::advance(Duration::from_secs(60)).await;
+    settle().await;
+    assert_eq!(r.installs.status(&r.web).phase, PhaseName::Held);
+    let asked = idle_asks(&r);
+    assert_ne!(asked.len(), 0);
+    for argv in &asked {
+        assert_eq!(
+            argv[..6],
+            [
+                "/usr/bin/sudo",
+                "-n",
+                "/bin/busybox",
+                "sh",
+                "-c",
+                facts::PROBE_LOADER
+            ],
+            "{argv:?}"
+        );
+        let at = argv.iter().position(|w| w == "tauminus-probe").unwrap();
+        // ps, awk and id, each as its binary and its applet.
+        assert_eq!(
+            argv[at + 2..at + 8],
+            [
+                "/bin/busybox",
+                "ps",
+                "/bin/busybox",
+                "awk",
+                "/bin/busybox",
+                "id"
+            ],
+            "{argv:?}"
+        );
+    }
+    let after = restarted(&r);
+    after.recover().await;
+    settle().await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    settle().await;
+    assert_eq!(after.status(&r.web).phase, PhaseName::Held);
+    // The step ends: the check releases the slot.
+    r.host.end_steps();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    settle().await;
+    assert_ne!(after.status(&r.web).phase, PhaseName::Held);
+    // Stopped: nothing of the step is on the host, and the first check frees the slot.
+    let r = rig(facts).checked().await;
+    r.host.on_step(steps_lost);
+    let status = r.install().await;
+    assert_ne!(status.phase, PhaseName::Held, "{status:?}");
 }

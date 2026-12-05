@@ -289,9 +289,9 @@ async fn the_stop_check_carries_the_step_token_in_halves_and_the_log_never_shows
         .collect();
     assert_ne!(asked.len(), 0);
     for argv in &asked {
-        let at = argv.iter().position(|w| w == "tauminus").unwrap();
+        let at = argv.iter().position(|w| w == "tauminus-probe").unwrap();
         assert_eq!(
-            format!("{}{}", argv[at + 3], argv[at + 4]),
+            format!("{}{}", argv[at + 10], argv[at + 11]),
             token,
             "{argv:?}"
         );

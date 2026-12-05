@@ -36,7 +36,7 @@ mod tests;
 use crate::ports::{BoxFuture, Clock, ExecError, ExecOutput, HostExec};
 use crate::preflight::Preflight;
 use commands::{Step, StepRole, Tools, digest, display, request, tmux_steps_with};
-use facts::{HostFacts, Privilege, decide};
+use facts::{HostFacts, Privilege, Recovery, Tool, decide};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -241,8 +241,8 @@ struct InstallPlan {
     endpoint: String,
     /// The names and the canonical path of the manager, for the stop check after a restart.
     programs: String,
-    /// `sudo|env` of a plan that runs through `sudo`, or empty: the stop check goes through them.
-    elevate: String,
+    /// What the stop check runs by: `sudo` when the plan does, and the helper programs.
+    recovery: Recovery,
     built_ms: u64,
 }
 
@@ -258,7 +258,8 @@ struct Assessment {
     privilege: Privilege,
     steps: Vec<Step>,
     digest: String,
-    elevate: String,
+    /// What the stop check runs by.
+    recovery: Recovery,
     guard: GuardRead,
     inventory_rev: String,
 }
@@ -546,12 +547,37 @@ impl HostInstalls {
         // The programs that run as root are named by the canonical paths the read checked, and
         // those are the words the dialog shows and the plan runs.
         let tools = Tools {
-            env: facts.env_path.clone().unwrap_or_default(),
+            env: facts.env_path.clone().map(|path| Tool {
+                path,
+                applet: facts.env_applet.clone(),
+            }),
             sudo: (privilege == Privilege::Sudo)
-                .then(|| facts.sudo_path.clone())
+                .then(|| facts.sudo_path.clone().map(Tool::plain))
                 .flatten(),
         };
         let steps = tmux_steps_with(manager, &program, &tools);
+        // The check that tells whether an interrupted install still runs needs every program it
+        // uses, found with a checked chain, and a way to run as root when the install does. A plan
+        // whose recovery cannot run is never offered: the check is made now, as a no-op.
+        let refused = |refusal: Refusal| Refused {
+            refusal,
+            manual: refusal.shows_manual().then(|| {
+                facts::manual_for(&facts).map_or_else(|| MANUAL_GENERIC.to_owned(), str::to_owned)
+            }),
+        };
+        let recovery = Recovery::from_facts(&facts, privilege)
+            .ok_or_else(|| refused(Refusal::RecoveryUnavailable))?;
+        if !self
+            .recovery_runs(
+                host,
+                lease,
+                &recovery,
+                &facts::derived_programs(manager, &program),
+            )
+            .await
+        {
+            return Err(refused(Refusal::RecoveryUnavailable));
+        }
         // The guard is read last, after every await of this read, so the plan and the claim
         // hold the policy of the latest moment this function knows. It is read again just
         // before each command is sent (`run::gate`).
@@ -564,10 +590,7 @@ impl HostInstalls {
             uid: facts.uid,
             privilege,
             digest: digest(&steps),
-            elevate: tools
-                .sudo
-                .as_ref()
-                .map_or_else(String::new, |sudo| format!("{sudo}|{}", tools.env)),
+            recovery,
             steps,
             guard,
             inventory_rev: inventory_revision(&inventory),
@@ -644,7 +667,7 @@ impl HostInstalls {
             binding: lease.binding.clone(),
             endpoint: lease.endpoint.clone(),
             programs: facts::derived_programs(assessed.manager, &assessed.program),
-            elevate: assessed.elevate,
+            recovery: assessed.recovery,
             built_ms: self.clock.unix_ms(),
         };
         let view = plan_view(&plan);
@@ -892,7 +915,12 @@ pub(crate) fn sample_requests(
 ) -> Vec<(String, crate::ports::ExecRequest)> {
     commands::tmux_steps(manager, program, sudo)
         .iter()
-        .map(|step| (display(step), request(step, RUN_DEADLINE, &"0".repeat(32))))
+        .map(|step| {
+            (
+                display(step),
+                request(step, RUN_DEADLINE, &"0".repeat(32), &Recovery::usual(sudo)),
+            )
+        })
         .collect()
 }
 
@@ -926,7 +954,7 @@ fn differs(plan: &InstallPlan, now: &Assessment) -> Option<Difference> {
         Some(Difference::Manager)
     } else if plan.digest != now.digest || plan.steps != now.steps {
         Some(Difference::Commands)
-    } else if plan.repair != now.repair {
+    } else if plan.repair != now.repair || plan.recovery != now.recovery {
         Some(Difference::Host)
     } else {
         None

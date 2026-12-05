@@ -7,7 +7,8 @@ use rusqlite::{Connection, TransactionBehavior};
 
 /// One entry per schema version. `user_version` holds how many have run.
 /// Migrations only append: an entry is never edited once shipped.
-pub(super) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13];
+pub(super) const MIGRATIONS: &[&str] =
+    &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
 
 const V1: &str = "
 CREATE TABLE workspaces (
@@ -192,6 +193,15 @@ ALTER TABLE install_runs ADD COLUMN dispatched_ms INTEGER;
 /// slot unless the view shows a root-owned process.
 const V13: &str = "
 ALTER TABLE install_runs ADD COLUMN elevate TEXT NOT NULL DEFAULT '';
+";
+
+/// What the stop check of a run goes by: `sudo` when the run used it, and the absolute path of each
+/// program the check runs (`sh`, `ps`, `awk`, `id`, `sleep`), each found with a checked chain. It
+/// replaces the `elevate` of V13, which held two paths and left the check to find the rest through
+/// `PATH`. A row from before reads empty, and its check cannot run: the slot stays held.
+const V14: &str = "
+ALTER TABLE install_runs DROP COLUMN elevate;
+ALTER TABLE install_runs ADD COLUMN recovery TEXT NOT NULL DEFAULT '';
 ";
 
 /// The largest file the store lets SQLite grow to. The bounds of ADR 0042 and

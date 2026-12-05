@@ -178,6 +178,10 @@ pub enum Refusal {
     AlreadyInstalled,
     /// The inventory has no check of the runtimes yet, or shows a tmux the host no longer has.
     NeedsCheck,
+    /// The check that tells whether an interrupted install is still going cannot run on this
+    /// host: a program it needs was not found with a checked chain, or `sudo -n` does not run
+    /// it. Nothing is installed that Tauminus could not afterwards stand behind.
+    RecoveryUnavailable,
     /// The host or the approval changed after the plan was built.
     HostChanged,
     /// The plan is older than five minutes.
@@ -222,6 +226,7 @@ impl Refusal {
             Self::UntrustedProgram => "untrusted-program",
             Self::AlreadyInstalled => "already-installed",
             Self::NeedsCheck => "needs-check",
+            Self::RecoveryUnavailable => "recovery-unavailable",
             Self::HostChanged => "host-changed",
             Self::PlanExpired => "plan-expired",
             Self::PlanGone => "plan-gone",
@@ -261,6 +266,9 @@ impl Refusal {
             }
             Self::AlreadyInstalled => "tmux is already installed on this host.",
             Self::NeedsCheck => "Check the environment of this host first.",
+            Self::RecoveryUnavailable => {
+                "Tauminus cannot run the check that tells whether an interrupted install is still going on this host, so it does not start one. Install tmux yourself in a terminal tab."
+            }
             Self::HostChanged => "The host or the approval changed since this plan was built.",
             Self::PlanExpired => "The plan is older than 5 minutes. Review it again.",
             Self::PlanGone => "This approval was already used or replaced.",
@@ -294,6 +302,7 @@ impl Refusal {
                 | Self::NeedsRoot
                 | Self::ManagedOutside
                 | Self::UntrustedProgram
+                | Self::RecoveryUnavailable
         )
     }
 }

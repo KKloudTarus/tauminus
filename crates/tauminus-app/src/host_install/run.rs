@@ -297,7 +297,7 @@ impl HostInstalls {
                 deadline,
                 lease.exec.run_stoppable(
                     host,
-                    request(step, remaining, &token),
+                    request(step, remaining, &token, &plan.recovery),
                     &sink,
                     claimed.stopped.clone(),
                     escalate,
@@ -510,12 +510,20 @@ impl HostInstalls {
             return false;
         }
         let token = self.new_id().to_string();
+        let Some(recovery) = &held.recovery else {
+            // No way to run the check is known: the host stays held, and says it cannot see.
+            if let Some(slot) = locked(&self.slots).get_mut(host) {
+                slot.seen = Some(facts::Idle::Unseen);
+            }
+            return false;
+        };
         let mut idle = facts::idle_request(
             held.root,
             &token,
             &held.programs,
             &held.token,
-            &held.elevate,
+            recovery,
+            false,
         );
         idle.timeout = IDLE_TIMEOUT;
         let read = match tokio::time::timeout(IDLE_TIMEOUT, lease.exec.run(host, idle)).await {
@@ -534,6 +542,29 @@ impl HostInstalls {
             .preflight
             .binding_is_current(host, binding.as_deref())
             .await
+    }
+
+    /// Whether the recovery check of a plan can run: the dry check, through the same command a
+    /// restart would use, comes back with its frame. The binding the plan stands on is the
+    /// lease's, so the answer is for that endpoint.
+    pub(super) async fn recovery_runs(
+        &self,
+        host: &HostRef,
+        lease: &InstallLease,
+        recovery: &Recovery,
+        programs: &str,
+    ) -> bool {
+        let token = self.new_id().to_string();
+        let mut request = facts::idle_request(true, &token, programs, "", recovery, true);
+        request.timeout = IDLE_TIMEOUT;
+        match tokio::time::timeout(IDLE_TIMEOUT, lease.exec.run(host, request)).await {
+            Ok(Ok(output)) => {
+                output.code == Some(0)
+                    && !output.truncated
+                    && facts::read_idle(&output.stdout, &token) == Some(facts::Idle::Ready)
+            }
+            _ => false,
+        }
     }
 
     async fn confirm_gone(&self, host: &HostRef, held: &Held) -> bool {
@@ -601,9 +632,9 @@ pub(super) struct Held {
     pub(super) token: String,
     /// The names and the canonical path of the manager, from the record of the run.
     pub(super) programs: String,
-    /// `sudo|env`, the canonical paths the run's steps went through `sudo` by, or empty when the
-    /// run did not use `sudo`. The check goes through the same ones.
-    pub(super) elevate: String,
+    /// What the check runs by, from the record of the run. `None` for a record that has none, or
+    /// one that does not read back: the check cannot run and the slot stays held.
+    pub(super) recovery: Option<Recovery>,
 }
 
 /// What the marker still held (a step that said less than a line) is log text, and the line the

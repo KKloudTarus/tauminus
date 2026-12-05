@@ -22,7 +22,7 @@ mod records;
 mod runs;
 mod stopping;
 
-const FACTS_APT_USER: &str = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\ntool\tsudo\t/usr/bin/sudo\ntool\tenv\t/usr/bin/env\nsudo\tyes\t\n";
+const FACTS_APT_USER: &str = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\ntool\tsudo\t/usr/bin/sudo\ntool\tenv\t/usr/bin/env\ntool\tsh\t/usr/bin/dash\ntool\tps\t/usr/bin/ps\ntool\tawk\t/usr/bin/mawk\ntool\tid\t/usr/bin/id\ntool\tsleep\t/usr/bin/sleep\nsudo\tyes\t\n";
 const TMUX_34: &str = "found\ttmux\t/usr/bin/tmux\ttmux 3.4\u{1f}0\u{1f}\tunknown\tno\n";
 
 /// What a scripted step does.
@@ -48,6 +48,8 @@ enum Reply {
 enum Seen {
     Facts,
     Idle,
+    /// The no-op check a plan makes to prove its recovery can run.
+    Dry,
     Probe(String),
     Step(Vec<String>),
 }
@@ -112,31 +114,31 @@ struct Host {
     truncates: AtomicBool,
     /// `sudo -n` asks for a password: a check that goes through it gets no answer.
     sudo_ok: AtomicBool,
+    /// The dry check of a plan's recovery does not come back with its frame: a program of the
+    /// check does not run.
+    dry_fails: AtomicBool,
     /// An installer that runs as root outlives the shell above it. Only a check that goes through
     /// `sudo` sees it: the host hides root's processes from the account.
     root_child: AtomicBool,
 }
 
-/// The script a request carries: in its environment, or as the `TAUMINUS_SCRIPT=` word of a request
-/// that goes through `sudo`.
+/// The script a request carries: a step's in its environment, a stop check's as the word after
+/// `tauminus-probe`.
 fn carried_script(request: &ExecRequest) -> Option<String> {
-    let prefix = format!("{}=", commands::SCRIPT_VAR);
     request
         .env
         .iter()
         .find(|(name, _)| name == commands::SCRIPT_VAR)
         .map(|(_, value)| value.clone())
         .or_else(|| {
-            request
-                .argv
-                .iter()
-                .find_map(|w| w.strip_prefix(prefix.as_str()).map(str::to_owned))
+            let at = request.argv.iter().position(|w| w == "tauminus-probe")?;
+            request.argv.get(at + 1).cloned()
         })
 }
 
 /// Whether a request is a check for a running installer.
 fn is_idle_request(request: &ExecRequest) -> bool {
-    Host::classify_quiet(request).is_some()
+    Host::classify_quiet(request) == Some(Seen::Idle)
 }
 
 /// A reply cut at `cap` bytes and flagged truncated, as the adapters cut one. A streamed call keeps
@@ -188,6 +190,7 @@ impl Host {
             truncates: AtomicBool::new(false),
             sudo_ok: AtomicBool::new(true),
             root_child: AtomicBool::new(false),
+            dry_fails: AtomicBool::new(false),
         })
     }
 
@@ -291,9 +294,11 @@ impl Host {
 
     fn classify_quiet(request: &ExecRequest) -> Option<Seen> {
         let carried = carried_script(request)?;
-        (carried == crate::preflight::payload(&facts::idle_script(true))
-            || carried == crate::preflight::payload(&facts::idle_script(false)))
-        .then_some(Seen::Idle)
+        let is_check = carried == crate::preflight::payload(&facts::idle_script(true))
+            || carried == crate::preflight::payload(&facts::idle_script(false));
+        let at = request.argv.iter().position(|w| w == "tauminus-probe")?;
+        let dry = request.argv.get(at + 12).map(String::as_str) == Some("dry");
+        is_check.then_some(if dry { Seen::Dry } else { Seen::Idle })
     }
 
     fn classify(request: &ExecRequest) -> Seen {
@@ -305,7 +310,7 @@ impl Host {
             if carried == crate::preflight::payload(&facts::idle_script(true))
                 || carried == crate::preflight::payload(&facts::idle_script(false))
             {
-                return Seen::Idle;
+                return Self::classify_quiet(request).unwrap_or(Seen::Idle);
             }
             if carried == crate::preflight::payload(commands::STEP_SCRIPT)
                 || carried == crate::preflight::payload(&commands::step_script(StepRole::Install))
@@ -333,21 +338,25 @@ impl Host {
         sink: Option<ExecSink<'_>>,
     ) -> Result<ExecOutput, ExecError> {
         let seen = Self::classify(&request);
-        // The words of a check start at `tauminus`: its token, the programs and the two halves of
-        // the step token. A check through `sudo` has the same words behind the sudo ones.
-        let at = request.argv.iter().position(|w| w == "tauminus");
+        // The words of a check start at `tauminus-probe`: the script, the path and applet of `ps`,
+        // `awk` and `id`, the token, the programs, the two halves of the step token and the mode.
+        // A check through `sudo` has the same words behind the sudo ones.
+        let at = request.argv.iter().position(|w| w == "tauminus-probe");
         let word = |n: usize| at.and_then(|at| request.argv.get(at + n)).cloned();
         let token = match Self::classify_quiet(&request) {
-            Some(Seen::Idle) => word(1).unwrap_or_default(),
+            Some(Seen::Idle | Seen::Dry) => word(8).unwrap_or_default(),
             _ => request.argv.get(4).cloned().unwrap_or_default(),
         };
         // The step token of an idle check, joined from its two halves as the script does.
         let step_looked_for = format!(
             "{}{}",
-            word(3).unwrap_or_default(),
-            word(4).unwrap_or_default()
+            word(10).unwrap_or_default(),
+            word(11).unwrap_or_default()
         );
-        let elevated = request.argv.first().is_some_and(|w| w != "sh");
+        let elevated = request
+            .argv
+            .first()
+            .is_some_and(|w| w.rsplit('/').next() == Some("sudo"));
         // The token of a step is the `$0` of its shell.
         let step_token = request
             .argv
@@ -383,6 +392,21 @@ impl Host {
                 let framed = format!("tauminus-begin {token}\n{facts}tauminus-end {token}\n");
                 let body = format!("Last login: Mon Dec  4 09:30 from 10.0.0.2\n{framed}logout\n");
                 Ok(done(0, &body))
+            }
+            Seen::Dry => {
+                // A `sudo -n` that asks for a password runs nothing: no frame at all.
+                if elevated && !self.sudo_ok.load(Ordering::SeqCst) {
+                    return Ok(done(1, "sudo: a password is required\n"));
+                }
+                let reply = if self.dry_fails.load(Ordering::SeqCst) {
+                    "unknown"
+                } else {
+                    "ready"
+                };
+                Ok(done(
+                    0,
+                    &format!("tauminus-begin {token}\n{reply}\ntauminus-end {token}\n"),
+                ))
             }
             Seen::Idle => {
                 let hook = locked(&self.on_idle).clone();

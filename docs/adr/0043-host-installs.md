@@ -391,6 +391,13 @@ a manager (with Homebrew beside it, the two are still ambiguous), and Herdr Core
   `tauminus-marker <token> <pid>` first. Only the line that carries this step's own token is the
   marker: any other line, whatever its shape, is log text. The marker says the step started
   (`dispatched_ms`) and decides nothing else.
+- A stop the shell gets is passed to the program by the shell itself while it owns the child: the
+  signal, a second of waiting inside the handler, and a second signal only if the pid is still a
+  child of this shell (`/proc/<pid>/stat`, or `ps -o ppid=`). The second one is for a stop that
+  lands between the program's fork and its exec, when the new process still has the handler and
+  loses the signal. There is no helper process and no signal to a pid the shell may have reaped
+  (a shell reaps any child while it waits). A stop that came before the program started ends the
+  shell without starting it.
 - The stop of a run is confirmed by looking for `tauminus-step-<token>` in the first 256 bytes of
   each line of `ps -A -ww -o pid= -o ppid= -o args=` (the plain `ps -o pid,ppid,args` where that
   is all there is). The check believes the listing only when its own pid is in the pid column,
@@ -399,24 +406,38 @@ a manager (with Homebrew beside it, the two are still ambiguous), and Herdr Core
   such process means the step is gone, whether or not it ever printed anything and after a restart
   too (the token is in the record). A step that was recorded and never dispatched is read the same
   way, so it never locks the host. The check receives the token in two halves and joins them
-  inside. Its own command line is the same short loader and a few words, never the script.
+  inside.
+- Every program of the check and of the step shell is found by the facts read at one of the fixed
+  locations (`/bin`, `/usr/bin`, `/usr/sbin`, `/sbin`), never through `PATH`, with the rules of the
+  package manager: the canonical file root's and closed, and every directory above it. The plan
+  records them (`sh`, `ps`, `awk`, `id`, `sleep`, and `sudo` when the plan uses it) in the run's
+  record, so a restart has them. One rule serves every tool: a canonical file named `busybox`,
+  `toybox` or `coreutils` is a multicall binary, which under that name does nothing for the tool,
+  so the tool runs as `<canonical> <applet>`; any other target runs as itself. A package manager
+  that resolves to a multicall binary is refused as untrusted. The check is
+  `[sudo -n] <sh> -c <loader> tauminus-probe <script> <ps> <awk> <id> ...`: the loader sets
+  `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, unsets `ENV`, `BASH_ENV`, `CDPATH` and `IFS`, and the script
+  names no program but through the absolute paths it is given (a test fails on any bare command
+  name). It needs no `env`. The guard of a writing step runs as the account with the account's own
+  `PATH`, never as root, and is not part of this rule.
+- A plan whose recovery cannot run is never offered. At the plan and again at the claim the read
+  must find every program, and a dry run of the same command (`sudo -n` and all, mode `dry`) must
+  come back with its frame. Otherwise the plan is refused as recovery unavailable, with the manual
+  way, and nothing is sent. A record from before the recovery was kept cannot run the check and
+  holds its slot.
 - The token is carried by the account's shell, which a host that hides other accounts' processes
   (hidepid) still shows. The installer under `sudo` is root's, and is not. So the check also needs
   a view that reaches the installer's privilege: a root-owned process with a name in the owner
-  listing, with a token or without. A plan that ran through `sudo` runs the check through
-  `sudo -n`, by the canonical `sudo` and `env` paths its steps used (the record keeps them in
-  `elevate`), so root's processes are listed. A `sudo` that asks for a password gives no answer,
-  which reads as unknown. An account that is root needs no `sudo`. A package manager found by name
-  or by file still holds the slot beside the token, and only holds it. A view that cannot show
-  whether the installer is there answers unknown and the slot stays held, and the dialog says so.
-  A record from before steps carried a token falls back to the names and the same view rule.
+  listing, with a token or without. A plan that ran through `sudo` runs the check through `sudo -n`,
+  so root's processes are listed. A `sudo` that asks for a password gives no answer, which reads as
+  unknown. An account that is root needs no `sudo`. A package manager found by name or by file still
+  holds the slot beside the token, and only holds it. A view that cannot show whether the installer
+  is there answers unknown and the slot stays held, and the dialog says so.
 - The held dialog offers Check again, which makes the same look at once and releases the host
   when the installer is gone. A look that the backend refuses (the watcher released the slot
   first) is followed by a read of the slot, so the dialog never keeps a warning that no longer
   holds. There is no action that releases a host on the person's word. Such a release would
   override the one fact the slot exists for, an installer that may still be changing the host.
 - Limit: the program runs as a child of the shell, and a shell that is killed outright (SIGKILL)
-  leaves it with no token in any command line. A stop signal the shell receives is passed to the
-  program, a second time a second later because one that lands between the fork and the exec of
-  the program is lost, and the shell leaves only after the program has. The ordinary stops keep
-  the token.
+  leaves it with no token in any command line. The ordinary stops keep the token: the shell leaves
+  only after the program has.

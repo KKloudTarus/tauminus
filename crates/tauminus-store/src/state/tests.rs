@@ -2439,7 +2439,7 @@ fn a_version_1_file_moves_to_version_2_with_its_workspaces() {
     drop(store);
     let conn = Connection::open(dir.db()).unwrap();
     assert_eq!(schema::version(&conn).unwrap(), schema::latest());
-    assert_eq!(schema::latest(), 13);
+    assert_eq!(schema::latest(), 14);
 }
 
 #[test]
@@ -2630,7 +2630,7 @@ fn run_row(id: &str, phase: &str) -> tauminus_app::state::InstallRunRecord {
         inherits_since_ms: None,
         endpoint: "ops@web.example:22".into(),
         programs: "apt|apt-get|dpkg|/usr/bin/apt-get".into(),
-        elevate: String::new(),
+        recovery: String::new(),
         step_token: String::new(),
         step_sent_ms: None,
         dispatched_ms: None,
@@ -2713,7 +2713,7 @@ fn a_version_6_file_gains_inherits_since_ms_and_keeps_its_install_runs() {
     assert!(rows.contains(&retry));
     drop(store);
     let conn = Connection::open(dir.db()).unwrap();
-    assert_eq!(schema::version(&conn).unwrap(), 13);
+    assert_eq!(schema::version(&conn).unwrap(), 14);
 }
 
 #[test]
@@ -2858,26 +2858,27 @@ fn a_version_11_file_drops_the_unmarked_flag_and_keeps_its_rows() {
 }
 
 #[test]
-fn a_version_12_file_gains_elevate_and_old_rows_read_it_empty() {
-    let dir = Dir::new("v12-to-v13");
+fn a_version_13_file_swaps_elevate_for_recovery_and_old_rows_read_it_empty() {
+    let dir = Dir::new("v13-to-v14");
     fs::create_dir_all(&dir.0).unwrap();
     {
         let mut conn = Connection::open(dir.db()).unwrap();
-        schema::migrate(&mut conn, &schema::MIGRATIONS[..12]).unwrap();
+        schema::migrate(&mut conn, &schema::MIGRATIONS[..13]).unwrap();
         conn.execute_batch(
             "INSERT INTO install_runs (id, host_id, runtime, account, argv, argv_digest, binding,
-                root, started_ms, phase, seq, endpoint, programs, step_token)
+                root, started_ms, phase, seq, endpoint, programs, step_token, elevate)
              VALUES ('old', 'h1', 'tmux', 'deploy (uid 1000)', '[]', 'd', 'b1', 1, 1700000000000,
-                'held', 1, 'ops@web.example:22', 'dnf|dnf5', '0123456789abcdef0123456789abcdef');",
+                'held', 1, 'ops@web.example:22', 'dnf|dnf5', '0123456789abcdef0123456789abcdef',
+                '/usr/bin/sudo|/usr/bin/env');",
         )
         .unwrap();
     }
     let opened = open(&dir);
     let rows = futures_block(opened.store.open_install_runs()).unwrap();
-    assert_eq!(rows[0].elevate, "");
+    assert_eq!(rows[0].recovery, "");
     assert_eq!(rows[0].step_token, "0123456789abcdef0123456789abcdef");
     let mut new = run_row("new", "held");
-    new.elevate = "/usr/bin/sudo|/usr/bin/env".into();
+    new.recovery = "sudo=/usr/bin/sudo|sh=/bin/busybox:sh|ps=/bin/busybox:ps|awk=/usr/bin/awk|id=/usr/bin/id|sleep=/bin/sleep".into();
     futures_block(opened.store.put_install_run(new.clone())).unwrap();
     drop(opened);
     let again = open(&dir);

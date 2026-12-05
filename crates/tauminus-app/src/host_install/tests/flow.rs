@@ -23,10 +23,13 @@ async fn no_install_command_runs_from_preflight_rescan_or_reconnect() {
     let _ = r.preflight.inventory_get(&r.web).await.unwrap();
     r.plan().await.unwrap();
     assert_eq!(r.host.steps_run().len(), 0);
+    // The one thing a plan runs besides the reads is the no-op check of its recovery, which
+    // starts nothing and stops nothing.
+    assert_eq!(r.host.idle_checks(), 0);
     let seen = locked(&r.host.seen).clone();
     assert!(
         seen.iter()
-            .all(|s| matches!(s, Seen::Probe(_) | Seen::Facts))
+            .all(|s| matches!(s, Seen::Probe(_) | Seen::Facts | Seen::Dry))
     );
     // No argv of any request holds a word of an install command of any manager.
     let install_words: Vec<String> = PackageManager::ALL
@@ -332,11 +335,10 @@ async fn no_input_ever_reaches_the_host_and_no_secret_path_exists() {
         // The port carries an argv and an environment: nothing a person typed.
         // The only variable is the script a loader reads, which is fixed text.
         assert!(
-            request
-                .env
-                .iter()
-                .all(|(name, _)| name == commands::SCRIPT_VAR)
-                && request.env_remove.is_empty()
+            request.env.iter().all(|(name, _)| matches!(
+                name.as_str(),
+                commands::SCRIPT_VAR | "TAUMINUS_SLEEP" | "TAUMINUS_PS"
+            )) && request.env_remove.is_empty()
         );
         if request.argv.get(2).map(String::as_str) == Some(commands::LOADER)
             && request

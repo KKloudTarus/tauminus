@@ -38,10 +38,11 @@ pub struct RunRecord {
     /// check matches a process against beside the step token. Empty for a row written
     /// before this was kept, which falls back to the fixed names.
     pub programs: String,
-    /// `sudo|env`: the canonical paths of the programs the run's steps went through `sudo` by.
-    /// Empty when the run did not use `sudo`. The stop check goes through the same ones, so that
-    /// it sees root's processes where the host hides them from the account.
-    pub elevate: String,
+    /// What the stop check runs by (`sudo` when the run used it, and `sh`, `ps`, `awk`, `id` and
+    /// `sleep`, each an absolute path found with a checked chain), as the text of
+    /// `Recovery::encode`. Empty for a row from before it was kept: the check then cannot run, and
+    /// the slot stays held.
+    pub recovery: String,
     /// The token of the step the run recorded as possibly running. It is in that step's command
     /// line, so a check, after a restart too, finds the step in the process list by it. Empty
     /// before any step was prepared.
@@ -141,7 +142,7 @@ impl HostInstalls {
             binding: plan.binding.clone(),
             endpoint: plan.endpoint.clone(),
             programs: plan.programs.clone(),
-            elevate: plan.elevate.clone(),
+            recovery: plan.recovery.encode(),
             step_token: String::new(),
             step_sent_ms: None,
             dispatched_ms: None,
@@ -443,7 +444,7 @@ impl HostInstalls {
             binding: record.binding.clone(),
             root: record.root,
             programs: record.programs.clone(),
-            elevate: record.elevate.clone(),
+            recovery: Recovery::decode(&record.recovery),
             // The step the record kept as possibly running: found by its token, sent or not.
             token: record.step_token.clone(),
         };
@@ -462,7 +463,7 @@ impl HostInstalls {
                     binding: shown.binding.clone(),
                     root: shown.root,
                     programs: shown.programs.clone(),
-                    elevate: shown.elevate.clone(),
+                    recovery: Recovery::decode(&shown.recovery),
                     token: shown.step_token.clone(),
                 },
             ));

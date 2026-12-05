@@ -16,8 +16,8 @@
 use super::run::Held;
 use super::{
     Arc, Claimed, Difference, Event, HostInstalls, HostRef, InstallRuns, Interruption, Mutex,
-    Outcome, Pending, Phase, PlanId, RunPhase, RunRecord, Slot, StoredOutcome, StoredRun, locked,
-    record,
+    Outcome, Pending, Phase, PlanId, Recovery, RunPhase, RunRecord, Slot, StoredOutcome, StoredRun,
+    locked, record,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -506,11 +506,10 @@ impl HostInstalls {
                 .as_ref()
                 .map(|r| r.programs.clone())
                 .unwrap_or_default(),
-            elevate: slot
+            recovery: slot
                 .record
                 .as_ref()
-                .map(|r| r.elevate.clone())
-                .unwrap_or_default(),
+                .and_then(|r| Recovery::decode(&r.recovery)),
         })
     }
 

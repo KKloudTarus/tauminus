@@ -6,6 +6,7 @@
 //! what runs are made from the same list by [`display`] and [`request`], and the digest the
 //! claim compares is taken over that list.
 
+use super::facts::{Recovery, Tool};
 use crate::ports::ExecRequest;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -28,17 +29,23 @@ pub(super) struct Step {
 
 /// The words every step script ends with: the program runs as a child and the shell stays above
 /// it, so the token in the shell's command line (its `$0`) is in the process list for as long as
-/// the program runs, whatever the program makes of its own arguments. A signal the shell gets is
-/// passed to the program (one that came before the program started is passed as soon as it has,
-/// and never with an empty pid, which would make `kill` fail), and the shell
-/// leaves only when the program has. A signal that lands in the instant between the program's fork
-/// and its exec is caught by the new process and lost, so it is sent a second time a second later.
-pub(super) const STEP_TAIL: &str = r#""$@" & tm_c=$!; [ -z "$tm_t" ] || tm_stop; wait "$tm_c"; tm_r=$?; while kill -0 "$tm_c" 2>/dev/null; do wait "$tm_c"; tm_r=$?; done; exit "$tm_r""#;
+/// the program runs, whatever the program makes of its own arguments.
+///
+/// A stop the shell gets (`TERM`, `INT`, `HUP`) is passed to the program by the shell itself while
+/// it still owns the child: the signal, a second of waiting inside the handler, and a second
+/// signal only if the process is still this shell's own child. The second one is for a stop that
+/// landed between the program's fork and its exec, when the new process still has the shell's
+/// handler and loses it. There is no helper process and no signal to a pid the shell does not
+/// own: [`STEP_HEAD`]'s `tm_mine` reads the parent of the pid and the answer is a child of this
+/// shell or nothing. A stop that came before the program started ends the shell without starting
+/// it. The loop at the end waits again while the pid is still the shell's child.
+pub(super) const STEP_TAIL: &str = r#"[ -z "$tm_t" ] || exit 143; "$@" & tm_c=$!; [ -z "$tm_t" ] || tm_stop; wait "$tm_c"; tm_r=$?; while tm_mine "$tm_c"; do wait "$tm_c"; tm_r=$?; done; exit "$tm_r""#;
 
-/// The first words of every step script: stderr joins the output so the log shows the manager's
-/// own messages, and the shell says which step it is. `$0` is `tauminus-step-` and the token of
-/// the step, and the marker carries that token and the shell's pid.
-pub(super) const STEP_HEAD: &str = r#"exec 2>&1; tm_stop() { [ -z "$tm_c" ] || { kill -TERM "$tm_c" 2>/dev/null; ( sleep 1; kill -TERM "$tm_c" ) >/dev/null 2>&1 </dev/null & }; }; trap 'tm_t=1; tm_stop' TERM INT HUP; echo "tauminus-marker ${0#tauminus-step-} $$""#;
+/// The first words of every step script: stderr joins the output, the functions of the stop, the
+/// handler, and the marker that carries the token and the shell's pid. `sleep` and `ps` come from
+/// the variables `TAUMINUS_SLEEP` and `TAUMINUS_PS`, absolute paths the plan found; no program is
+/// named any other way.
+pub(super) const STEP_HEAD: &str = r#"exec 2>&1; tm_mine() { tm_l=; { read -r tm_l < "/proc/$1/stat"; } 2>/dev/null || tm_l=; if [ -n "$tm_l" ]; then tm_l=${tm_l##*) }; set -- $tm_l; [ "${2:-}" = "$$" ]; else tm_l=$($TAUMINUS_PS -o ppid= -p "$1" 2>/dev/null); set -- $tm_l; [ "${1:-}" = "$$" ]; fi; }; tm_stop() { [ -z "$tm_c" ] || { kill -TERM "$tm_c" 2>/dev/null; $TAUMINUS_SLEEP 1; if tm_mine "$tm_c"; then kill -TERM "$tm_c" 2>/dev/null; fi; }; }; trap 'tm_t=1; tm_stop' TERM INT HUP; echo "tauminus-marker ${0#tauminus-step-} $$""#;
 
 /// The variable that carries a script to the shell that runs it, as the text `printf %b` turns
 /// back into the script (see [`crate::preflight::payload`]).
@@ -55,7 +62,7 @@ pub(super) const STEP_NAME: &str = "tauminus-step-";
 
 /// The fixed script of a step that writes nothing: [`STEP_HEAD`], then [`STEP_TAIL`]. One line, no
 /// host text.
-pub(super) const STEP_SCRIPT: &str = r#"exec 2>&1; tm_stop() { [ -z "$tm_c" ] || { kill -TERM "$tm_c" 2>/dev/null; ( sleep 1; kill -TERM "$tm_c" ) >/dev/null 2>&1 </dev/null & }; }; trap 'tm_t=1; tm_stop' TERM INT HUP; echo "tauminus-marker ${0#tauminus-step-} $$"; "$@" & tm_c=$!; [ -z "$tm_t" ] || tm_stop; wait "$tm_c"; tm_r=$?; while kill -0 "$tm_c" 2>/dev/null; do wait "$tm_c"; tm_r=$?; done; exit "$tm_r""#;
+pub(super) const STEP_SCRIPT: &str = r#"exec 2>&1; tm_mine() { tm_l=; { read -r tm_l < "/proc/$1/stat"; } 2>/dev/null || tm_l=; if [ -n "$tm_l" ]; then tm_l=${tm_l##*) }; set -- $tm_l; [ "${2:-}" = "$$" ]; else tm_l=$($TAUMINUS_PS -o ppid= -p "$1" 2>/dev/null); set -- $tm_l; [ "${1:-}" = "$$" ]; fi; }; tm_stop() { [ -z "$tm_c" ] || { kill -TERM "$tm_c" 2>/dev/null; $TAUMINUS_SLEEP 1; if tm_mine "$tm_c"; then kill -TERM "$tm_c" 2>/dev/null; fi; }; }; trap 'tm_t=1; tm_stop' TERM INT HUP; echo "tauminus-marker ${0#tauminus-step-} $$"; [ -z "$tm_t" ] || exit 143; "$@" & tm_c=$!; [ -z "$tm_t" ] || tm_stop; wait "$tm_c"; tm_r=$?; while tm_mine "$tm_c"; do wait "$tm_c"; tm_r=$?; done; exit "$tm_r""#;
 
 /// The fixed script a step of `role` runs. A writing step looks for a manual tmux first, in the
 /// same remote action ([`super::facts::guarded_step_script`]).
@@ -90,13 +97,14 @@ fn words(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|p| (*p).to_owned()).collect()
 }
 
-/// The programs that run as root around the manager, by the canonical path the read checked.
+/// The programs that run as root around the manager, by the canonical path the read checked. A
+/// multicall binary carries its applet and runs as `<path> <applet>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Tools {
     /// `env`, which sets the front-end variables of apt.
-    pub(super) env: String,
+    pub(super) env: Option<Tool>,
     /// `sudo`, when the commands run through it.
-    pub(super) sudo: Option<String>,
+    pub(super) sudo: Option<Tool>,
 }
 
 impl Tools {
@@ -104,8 +112,8 @@ impl Tools {
     /// The usual places, for the layers above this one that only check the shape of the words.
     pub(super) fn usual(manager: PackageManager, sudo: bool) -> Self {
         Self {
-            env: ENV.to_owned(),
-            sudo: sudo.then(|| sudo_program(manager).to_owned()),
+            env: Some(Tool::plain(ENV.to_owned())),
+            sudo: sudo.then(|| Tool::plain(sudo_program(manager).to_owned())),
         }
     }
 }
@@ -114,18 +122,21 @@ impl Tools {
 /// With a `sudo`, a visible `sudo -n true` comes first and every command is prefixed `sudo -n`,
 /// so the missing permission is its own step and never a guess from the manager's text.
 pub(super) fn tmux_steps_with(manager: PackageManager, program: &str, tools: &Tools) -> Vec<Step> {
+    let env_words = |extra: &[&str]| -> Vec<String> {
+        let mut words = tools.env.as_ref().map(Tool::words).unwrap_or_default();
+        words.extend(extra.iter().map(|w| (*w).to_owned()));
+        words
+    };
     let commands: Vec<Vec<String>> = match manager {
         PackageManager::Apt => vec![
-            words(&[
-                &tools.env,
+            env_words(&[
                 "DEBIAN_FRONTEND=noninteractive",
                 NEEDRESTART_LIST,
                 NEEDRESTART_SUSPEND,
                 program,
                 "update",
             ]),
-            words(&[
-                &tools.env,
+            env_words(&[
                 "DEBIAN_FRONTEND=noninteractive",
                 NEEDRESTART_LIST,
                 NEEDRESTART_SUSPEND,
@@ -150,14 +161,17 @@ pub(super) fn tmux_steps_with(manager: PackageManager, program: &str, tools: &To
     };
     let mut steps = Vec::new();
     if let Some(sudo) = &tools.sudo {
+        let mut check = sudo.words();
+        check.extend(words(&["-n", "true"]));
         steps.push(Step {
-            words: words(&[sudo, "-n", "true"]),
+            words: check,
             role: StepRole::SudoCheck,
         });
     }
     for mut command in commands {
         if let Some(sudo) = &tools.sudo {
-            let mut prefixed = words(&[sudo, "-n"]);
+            let mut prefixed = sudo.words();
+            prefixed.push("-n".to_owned());
             prefixed.append(&mut command);
             command = prefixed;
         }
@@ -187,8 +201,14 @@ pub(super) fn display(step: &Step) -> String {
 
 /// The request that runs a step, named by its `token`. Its tail is [`display`]'s text; the words
 /// are not changed. The token is the shell's `$0`, which shows in the process list, right after a
-/// loader that is a few dozen bytes: the script itself travels in [`SCRIPT_VAR`].
-pub(super) fn request(step: &Step, timeout: Duration, token: &str) -> ExecRequest {
+/// loader that is a few dozen bytes: the script itself travels in [`SCRIPT_VAR`], and the absolute
+/// paths of the `sleep` and `ps` the shell uses in the variables beside it.
+pub(super) fn request(
+    step: &Step,
+    timeout: Duration,
+    token: &str,
+    recovery: &Recovery,
+) -> ExecRequest {
     let mut argv = vec![
         "sh".to_owned(),
         "-c".to_owned(),
@@ -201,6 +221,7 @@ pub(super) fn request(step: &Step, timeout: Duration, token: &str) -> ExecReques
         SCRIPT_VAR.to_owned(),
         crate::preflight::payload(&step_script(step.role)),
     )];
+    request.env.extend(recovery.step_env());
     request.timeout = timeout;
     request.live_only = true;
     request
@@ -307,7 +328,12 @@ mod tests {
     #[test]
     fn the_request_carries_the_shown_words_after_one_fixed_line() {
         let step = &tmux_steps(PackageManager::Apk, "/sbin/apk", false)[0];
-        let request = request(step, Duration::from_secs(9), &"a".repeat(32));
+        let request = request(
+            step,
+            Duration::from_secs(9),
+            &"a".repeat(32),
+            &Recovery::usual(false),
+        );
         assert_eq!(
             request.argv[..4],
             [
@@ -319,10 +345,14 @@ mod tests {
         );
         assert_eq!(
             request.env,
-            [(
-                SCRIPT_VAR.to_owned(),
-                crate::preflight::payload(&step_script(StepRole::Install))
-            )]
+            [
+                (
+                    SCRIPT_VAR.to_owned(),
+                    crate::preflight::payload(&step_script(StepRole::Install))
+                ),
+                ("TAUMINUS_SLEEP".to_owned(), "/usr/bin/sleep".to_owned()),
+                ("TAUMINUS_PS".to_owned(), "/usr/bin/ps".to_owned()),
+            ]
         );
         // The token is in the first 256 bytes of the command line a `ps` shows, however long the
         // script is.
@@ -342,12 +372,13 @@ mod tests {
             },
             Duration::from_secs(1),
             &"b".repeat(32),
+            &Recovery::usual(true),
         );
         assert_eq!(check.argv[2], LOADER);
         assert_eq!(check.env[0].1, crate::preflight::payload(STEP_SCRIPT));
         assert!(request.live_only);
         assert_eq!(request.timeout, Duration::from_secs(9));
-        assert_eq!(request.env.len(), 1);
+        assert_eq!(request.env.len(), 3);
         assert_eq!(request.env_remove.len(), 0);
     }
 
@@ -399,47 +430,193 @@ mod tests {
         assert_eq!(code, Some(0));
     }
 
-    /// While the program runs, the shell is above it with the token in its command line, and a
-    /// signal the shell gets reaches the program: the token is still there when the program is, and
-    /// the shell leaves only after it.
+    /// The absolute path of a program of this machine, as a plan would record it.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn the_real_step_script_keeps_its_token_in_the_process_list_and_passes_a_signal_on() {
-        use std::io::{BufRead, BufReader};
+    fn tool_path(name: &str) -> String {
+        ["/usr/bin", "/bin"]
+            .iter()
+            .map(|d| format!("{d}/{name}"))
+            .find(|p| std::path::Path::new(p).exists())
+            .unwrap_or_else(|| panic!("{name} is missing on this machine"))
+    }
+
+    /// Starts the real step shell the way an adapter does, for the role's script, around `words`.
+    /// `before` is shell text put in front of the script, to wrap a builtin in the test.
+    #[cfg(target_os = "linux")]
+    fn spawn_step(token: &str, before: &str, words: &[&str]) -> std::process::Child {
         use std::process::{Command, Stdio};
-        let token = "fedcba9876543210fedcba9876543210";
-        let mut shell = Command::new("/bin/sh")
+        Command::new("/bin/sh")
             .arg("-c")
             .arg(LOADER)
+            .arg(format!("{STEP_NAME}{token}"))
+            .args(words)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
             .env(
                 SCRIPT_VAR,
-                crate::preflight::payload(&step_script(StepRole::Install)),
+                crate::preflight::payload(&format!("{before}{}", step_script(StepRole::Install))),
             )
-            .arg(format!("{STEP_NAME}{token}"))
-            .args(["sleep", "30"])
+            .env("TAUMINUS_SLEEP", tool_path("sleep"))
+            .env("TAUMINUS_PS", tool_path("ps"))
             .stdout(Stdio::piped())
             .spawn()
-            .unwrap();
-        let mut first = String::new();
-        let mut reader = BufReader::new(shell.stdout.take().unwrap());
-        reader.read_line(&mut first).unwrap();
-        let pid = shell.id();
-        assert!(first.starts_with("tauminus-marker "), "{first}");
-        assert!(first.trim_end().ends_with(&format!(" {pid}")), "{first}");
-        // The command line of the shell, as `ps` reads it, holds the token.
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
-        assert!(
-            String::from_utf8_lossy(&cmdline).contains(&format!("{STEP_NAME}{token}")),
-            "{cmdline:?}"
+            .unwrap()
+    }
+
+    /// While the program runs, the shell is above it with the token in its command line, and a
+    /// signal the shell gets reaches the program, in every one of several runs: the token is still
+    /// there when the program is, a stop that lands at the instant of the fork and exec is not
+    /// lost, and the shell leaves only after the program, with its status.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_real_step_script_keeps_its_token_in_the_process_list_and_a_stop_is_never_lost() {
+        use std::io::{BufRead, BufReader};
+        use std::process::Command;
+        let token = "fedcba9876543210fedcba9876543210";
+        for run in 0..6 {
+            let mut shell = spawn_step(token, "", &["sleep", "30"]);
+            let mut first = String::new();
+            let mut reader = BufReader::new(shell.stdout.take().unwrap());
+            reader.read_line(&mut first).unwrap();
+            let pid = shell.id();
+            assert!(first.starts_with("tauminus-marker "), "{first}");
+            assert!(first.trim_end().ends_with(&format!(" {pid}")), "{first}");
+            if run == 0 {
+                // The command line of the shell, as `ps` reads it, holds the token.
+                let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+                assert!(
+                    String::from_utf8_lossy(&cmdline).contains(&format!("{STEP_NAME}{token}")),
+                    "{cmdline:?}"
+                );
+            }
+            // TERM at once, as a cancel that comes right after the start does.
+            let started = std::time::Instant::now();
+            Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .unwrap();
+            let status = shell.wait().unwrap();
+            assert_eq!(status.code(), Some(143), "run {run}: {status:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "run {run}: the program was not stopped"
+            );
+            drop(reader);
+        }
+    }
+
+    /// The step shell signals nothing it does not own. `kill` is wrapped to log its targets. The
+    /// program exits at once, so it is gone by the time the shell looks again, and the pid it had
+    /// could belong to anyone.
+    #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test runs fixed commands on this machine, with no async runtime to block"
+    )]
+    #[test]
+    fn the_step_shell_signals_only_its_own_child_and_never_a_pid_it_has_reaped() {
+        use std::io::Read;
+        use std::process::Command;
+        // The log is a file: the handler runs `kill` with its stderr dropped.
+        let file = std::env::temp_dir().join(format!("tauminus-kill-log-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let log = format!(
+            "tm_log_kill() {{ echo \"KILL $*\" >> {}; command kill \"$@\"; }}\nalias kill=tm_log_kill\n",
+            file.display()
         );
-        // TERM to the shell stops the program and then the shell, with the program's status.
-        Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .unwrap();
+        // The first signal ends the program at once: the shell reaps it while it waits in the
+        // handler, so a `kill` of that pid after the wait would signal whatever holds it now.
+        let mut shell = spawn_step(
+            "0123456789abcdef0123456789abcdef",
+            &log,
+            &["sh", "-c", "sleep 0.5"],
+        );
+        let mut out = shell.stdout.take().unwrap();
+        // Wait for the marker, then stop it while the program runs.
+        let mut seen = String::new();
+        let mut byte = [0u8; 1];
+        while !seen.ends_with('\n') {
+            out.read_exact(&mut byte).unwrap();
+            seen.push(char::from(byte[0]));
+        }
+        let own = shell.id().to_string();
+        // Let the guard finish and the program start: a stop before that starts nothing. The
+        // program is the child whose command line is exactly its own (a forked subshell of the
+        // guard has the shell's command line, which holds those words too).
+        let children = format!("/proc/{own}/task/{own}/children");
+        let mut started = false;
+        for _ in 0..200 {
+            let list = std::fs::read_to_string(&children).unwrap_or_default();
+            started = list.split_whitespace().any(|pid| {
+                std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|c| c == b"sh\0-c\0sleep 0.5\0")
+            });
+            if started {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started, "the program never started");
+        Command::new("kill").args(["-TERM", &own]).status().unwrap();
         let status = shell.wait().unwrap();
-        assert_eq!(status.code(), Some(143), "{status:?}");
-        drop(reader);
+        let mut ignored = String::new();
+        out.read_to_string(&mut ignored).unwrap();
+        let rest = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = std::fs::remove_file(&file);
+        let targets: Vec<&str> = rest
+            .lines()
+            .filter_map(|l| l.strip_prefix("KILL -TERM "))
+            .collect();
+        // One signal, to the child. Never two: the second would go to a pid the shell had reaped.
+        assert_eq!(targets.len(), 1, "{rest:?} {ignored:?} {status:?}");
+        assert_ne!(targets[0], own);
+        assert!(targets[0].bytes().all(|b| b.is_ascii_digit()) && targets[0] != "0");
+        let _ = Command::new("true").status();
+    }
+
+    /// The identity check the second signal rests on: a pid is the shell's own child, or it is not
+    /// signalled. A process that is not its child (here, the shell's parent) is not.
+    #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test runs fixed commands on this machine, with no async runtime to block"
+    )]
+    #[test]
+    fn the_ownership_check_accepts_a_child_of_the_shell_and_nothing_else() {
+        use std::process::Command;
+        let from = STEP_HEAD.find("tm_mine() {").unwrap();
+        let to = STEP_HEAD.find("; tm_stop()").unwrap();
+        let function = &STEP_HEAD[from..to];
+        let script = format!(
+            "{function}; sleep 5 & c=$!; tm_mine \"$c\" && echo child; tm_mine 1 || echo init; tm_mine \"$PPID\" || echo parent; tm_mine 999999999 || echo none; kill $c"
+        );
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TAUMINUS_PS", tool_path("ps"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "child\ninit\nparent\nnone\n"
+        );
+    }
+
+    #[test]
+    fn the_step_shell_starts_no_helper_that_outlives_its_handler() {
+        // The only background job is the program itself, and the handler waits inside itself for the
+        // second signal: no `( ... ) &`, no detached `sleep`.
+        assert_eq!(STEP_SCRIPT.matches(" & ").count(), 1, "{STEP_SCRIPT}");
+        assert!(STEP_TAIL.contains("\"$@\" & tm_c=$!"));
+        assert!(!STEP_HEAD.replace("2>&1", "").contains('&'));
+        assert!(
+            !STEP_SCRIPT.contains(") &") && !STEP_SCRIPT.contains(">/dev/null 2>&1 </dev/null &")
+        );
+        // A stop before the program started does not start it.
+        assert!(STEP_TAIL.starts_with("[ -z \"$tm_t\" ] || exit 143; \"$@\" &"));
+        // The handler is the only place that signals, after a wait inside itself.
+        assert!(STEP_HEAD.contains("$TAUMINUS_SLEEP 1; if tm_mine"));
     }
 
     #[test]
@@ -451,7 +628,7 @@ mod tests {
             .strip_prefix(STEP_HEAD)
             .and_then(|rest| rest.strip_suffix(STEP_TAIL))
             .unwrap();
-        for name in ["tm_c", "tm_t", "tm_r", "tm_stop"] {
+        for name in ["tm_c", "tm_t", "tm_r", "tm_l", "tm_stop", "tm_mine"] {
             assert!(!body.contains(name), "{name}");
         }
     }

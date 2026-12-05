@@ -174,8 +174,8 @@ async fn a_plan_older_than_five_minutes_is_never_run() {
 #[tokio::test]
 async fn whatever_the_approval_stood_on_changes_the_claim_runs_nothing() {
     type Change = fn(&Rig);
-    const OTHER_ACCOUNT: &str = "uid\t0\t\nuser\troot\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\ntool\tenv\t/usr/bin/env\nsudo\tnone\t\n";
-    const OTHER_MANAGER: &str = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tdnf\t/usr/bin/dnf\ntool\tsudo\t/usr/bin/sudo\nsudo\tyes\t\n";
+    const OTHER_ACCOUNT: &str = "uid\t0\t\nuser\troot\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\ntool\tenv\t/usr/bin/env\ntool\tsh\t/usr/bin/dash\ntool\tps\t/usr/bin/ps\ntool\tawk\t/usr/bin/mawk\ntool\tid\t/usr/bin/id\ntool\tsleep\t/usr/bin/sleep\nsudo\tnone\t\n";
+    const OTHER_MANAGER: &str = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tdnf\t/usr/bin/dnf\ntool\tsudo\t/usr/bin/sudo\ntool\tsh\t/usr/bin/dash\ntool\tps\t/usr/bin/ps\ntool\tawk\t/usr/bin/mawk\ntool\tid\t/usr/bin/id\ntool\tsleep\t/usr/bin/sleep\nsudo\tyes\t\n";
     let changes: [(&str, Change, Difference); 6] = [
         (
             "account",

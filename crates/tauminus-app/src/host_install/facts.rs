@@ -8,6 +8,7 @@
 //! can find with the manager that owns it. Its output is a closed set of tab-separated records;
 //! a line that is not one of them fails the whole read, which refuses the plan.
 
+use std::collections::BTreeMap;
 use tauminus_domain::host_install::{InstallRuntime, MANUAL_HOMEBREW, PackageManager, Refusal};
 
 /// Output of the read, in bytes. A longer answer is a failed read.
@@ -268,7 +269,22 @@ elif [ -e "$T$S" ] && canon "$S"; then
   rec tool sudo "$c"
   if "$T$c" -n true >/dev/null 2>&1; then rec sudo yes ''; else rec sudo no ''; fi
 else rec sudo none ''; fi
-if [ -e "$T/usr/bin/env" ] && canon /usr/bin/env; then rec tool env "$c"; fi
+# `tool NAME` records the first of the fixed locations that holds NAME with a checked chain, and no
+# other: a program that runs as root, or that the stop check runs, is never looked up through PATH.
+# A multicall binary (BusyBox, toybox, uutils coreutils) resolves to a canonical file that has lost
+# the name it was called by, and run under its own name it does nothing: it is then recorded with
+# its applet (`applet NAME NAME`), and the plan runs `<canonical> <applet>`.
+tool() {{
+  for d in /bin /usr/bin /usr/sbin /sbin; do
+    if [ -e "$T$d/$1" ] && canon "$d/$1"; then
+      rec tool "$1" "$c"
+      case "${{c##*/}}" in busybox|toybox|coreutils) rec applet "$1" "$1";; esac
+      return 0
+    fi
+  done
+  return 1
+}}
+for n in env sh ps awk id sleep; do tool "$n" || :; done
 {tmux_loop}printf 'tauminus-end %s\n' "${{1:-}}"
 "#,
         classify = CLASSIFY_SH,
@@ -321,8 +337,162 @@ pub(super) struct HostFacts {
     pub(super) sudo_path: Option<String>,
     /// The canonical path of `env`, checked, when it was found.
     pub(super) env_path: Option<String>,
+    /// `env` is a multicall binary: the applet to run it as.
+    pub(super) env_applet: Option<String>,
+    /// `sh`, `ps`, `awk`, `id` and `sleep` as the stop check and the step shells run them: each
+    /// found at a fixed location with a checked chain, never through `PATH`.
+    pub(super) helpers: BTreeMap<String, Tool>,
     pub(super) sudo: Sudo,
     pub(super) tmux: Vec<TmuxCopy>,
+}
+
+/// The programs besides `sudo` and `env` that the stop check and the step shells run.
+pub(super) const HELPERS: [&str; 5] = ["sh", "ps", "awk", "id", "sleep"];
+
+/// A program run by absolute path. A multicall binary is run as `<path> <applet>`, because under
+/// its canonical name it has lost the name it was called by and does nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Tool {
+    pub(super) path: String,
+    pub(super) applet: Option<String>,
+}
+
+impl Tool {
+    pub(super) fn plain(path: String) -> Self {
+        Self { path, applet: None }
+    }
+
+    /// The words that start the program: its path, then its applet when it has one.
+    pub(super) fn words(&self) -> Vec<String> {
+        let mut words = vec![self.path.clone()];
+        words.extend(self.applet.clone());
+        words
+    }
+
+    fn encode(&self) -> String {
+        match &self.applet {
+            Some(applet) => format!("{}:{applet}", self.path),
+            None => self.path.clone(),
+        }
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        let (path, applet) = match text.split_once(':') {
+            Some((path, applet)) => (path, Some(label(applet)?)),
+            None => (text, None),
+        };
+        Some(Self {
+            path: program_path(path)?,
+            applet,
+        })
+    }
+}
+
+/// What the stop check of an interrupted install runs by, kept in the run's record so that a restart
+/// has it: `sudo` when the plan went through it, and the programs the check needs. Each is a
+/// trusted absolute path found at plan time. The check names no program any other way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Recovery {
+    pub(super) sudo: Option<Tool>,
+    pub(super) sh: Tool,
+    pub(super) ps: Tool,
+    pub(super) awk: Tool,
+    pub(super) id: Tool,
+    pub(super) sleep: Tool,
+}
+
+impl Recovery {
+    /// The tools of a host read, or `None` when a program the check needs was not found with a
+    /// checked chain. A plan on such a host is refused: its recovery could not run.
+    pub(super) fn from_facts(facts: &HostFacts, privilege: Privilege) -> Option<Self> {
+        let get = |name: &str| facts.helpers.get(name).cloned();
+        Some(Self {
+            sudo: match privilege {
+                Privilege::Sudo => Some(Tool::plain(facts.sudo_path.clone()?)),
+                Privilege::Root => None,
+            },
+            sh: get("sh")?,
+            ps: get("ps")?,
+            awk: get("awk")?,
+            id: get("id")?,
+            sleep: get("sleep")?,
+        })
+    }
+
+    /// `name=path[:applet]` entries joined by `|`.
+    pub(super) fn encode(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(sudo) = &self.sudo {
+            parts.push(format!("sudo={}", sudo.encode()));
+        }
+        for (name, tool) in [
+            ("sh", &self.sh),
+            ("ps", &self.ps),
+            ("awk", &self.awk),
+            ("id", &self.id),
+            ("sleep", &self.sleep),
+        ] {
+            parts.push(format!("{name}={}", tool.encode()));
+        }
+        parts.join("|")
+    }
+
+    /// Reads [`Self::encode`] back. `None` for anything else, which a held slot reads as a check
+    /// that cannot run.
+    pub(super) fn decode(text: &str) -> Option<Self> {
+        let mut found: BTreeMap<&str, Tool> = BTreeMap::new();
+        for part in text.split('|') {
+            let (name, tool) = part.split_once('=')?;
+            if !(name == "sudo" || HELPERS.contains(&name)) || found.contains_key(name) {
+                return None;
+            }
+            found.insert(name, Tool::decode(tool)?);
+        }
+        Some(Self {
+            sudo: found.remove("sudo"),
+            sh: found.remove("sh")?,
+            ps: found.remove("ps")?,
+            awk: found.remove("awk")?,
+            id: found.remove("id")?,
+            sleep: found.remove("sleep")?,
+        })
+    }
+
+    /// The usual places of the helpers, for the tests of the layers above this one.
+    #[cfg(test)]
+    pub(super) fn usual_helpers() -> BTreeMap<String, Tool> {
+        [
+            ("sh", "/usr/bin/dash"),
+            ("ps", "/usr/bin/ps"),
+            ("awk", "/usr/bin/mawk"),
+            ("id", "/usr/bin/id"),
+            ("sleep", "/usr/bin/sleep"),
+        ]
+        .into_iter()
+        .map(|(name, path)| (name.to_owned(), Tool::plain(path.to_owned())))
+        .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn usual(sudo: bool) -> Self {
+        let helpers = Self::usual_helpers();
+        Self {
+            sudo: sudo.then(|| Tool::plain("/usr/bin/sudo".to_owned())),
+            sh: helpers["sh"].clone(),
+            ps: helpers["ps"].clone(),
+            awk: helpers["awk"].clone(),
+            id: helpers["id"].clone(),
+            sleep: helpers["sleep"].clone(),
+        }
+    }
+
+    /// The `PATH`-free words of the step shell's helpers: what the shell runs for `sleep` and `ps`.
+    pub(super) fn step_env(&self) -> Vec<(String, String)> {
+        vec![
+            ("TAUMINUS_SLEEP".to_owned(), self.sleep.words().join(" ")),
+            ("TAUMINUS_PS".to_owned(), self.ps.words().join(" ")),
+        ]
+    }
 }
 
 /// A short label: letters, digits, dot, underscore and hyphen, 64 characters at most.
@@ -387,6 +557,8 @@ struct Draft {
     bad_path: bool,
     sudo_path: Option<String>,
     env_path: Option<String>,
+    env_applet: Option<String>,
+    helpers: BTreeMap<String, Tool>,
     sudo: Option<Sudo>,
     tmux: Vec<TmuxCopy>,
 }
@@ -424,6 +596,24 @@ impl Draft {
                     return None;
                 }
                 *slot = Some(path);
+            }
+            "tool" if HELPERS.contains(&a) => {
+                let path = program_path(b)?;
+                match self.helpers.get(a) {
+                    Some(known) if known.path == path => {}
+                    Some(_) => return None,
+                    None => {
+                        self.helpers.insert(a.to_owned(), Tool::plain(path));
+                    }
+                }
+            }
+            // A multicall binary: the tool before it is run as `<path> <applet>`.
+            "applet" if a == b && (a == "env" || HELPERS.contains(&a)) => {
+                if a == "env" {
+                    self.env_applet = Some(a.to_owned());
+                } else {
+                    self.helpers.get_mut(a)?.applet = Some(a.to_owned());
+                }
             }
             "manager" => {
                 let path = program_path(b)?;
@@ -524,6 +714,8 @@ pub(super) fn parse(bytes: &[u8], token: &str) -> Option<HostFacts> {
         bad_path: draft.bad_path,
         sudo_path: draft.sudo_path,
         env_path: draft.env_path,
+        env_applet: draft.env_applet,
+        helpers: draft.helpers,
         sudo: draft.sudo?,
         tmux: draft.tmux,
     })
@@ -681,6 +873,8 @@ pub(super) enum Idle {
     /// privilege in view, a probe that could not elevate. The slot stays held.
     #[default]
     Unseen,
+    /// The dry check ran: the tools resolve, the elevation works and the frame came back.
+    Ready,
 }
 
 /// How many bytes of a command line the check looks at for the token of a step: the step's shell
@@ -688,12 +882,21 @@ pub(super) enum Idle {
 /// anywhere after 2 KiB.
 pub(super) const TOKEN_REACH: usize = 256;
 
+/// The loader of the stop check: the only script text on its command line besides the encoded
+/// script. It fixes `PATH`, drops what a shell reads at start or uses to find a file, and runs the
+/// script, which names no program except through the absolute paths it is given.
+pub(super) const PROBE_LOADER: &str = r#"PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH; unset ENV BASH_ENV CDPATH IFS; s=$1; shift; eval "$(printf %b "$s")""#;
+
 /// The read-only check that a stopped install is gone. Nothing is signalled.
 ///
-/// The words after the script are, in order: the token of this check, the names and canonical path
-/// of the manager the run was planned with (joined by `|`), and the two halves of the token of the
-/// step that may be running. The step token goes in two halves and is joined inside, so that the
-/// whole of it is in no command line of this check.
+/// It runs as `[sudo -n] <sh> -c PROBE_LOADER tauminus-probe <script> ...`, every program by its
+/// absolute path from the plan's [`Recovery`]. The words the script gets, after the loader has
+/// taken the script off, are: the path and applet of `ps`, of `awk` and of `id` (an empty applet
+/// for a program that is not a multicall binary), the token of this check, the names and canonical
+/// path of the manager the run was planned with (joined by `|`), the two halves of the token of the
+/// step that may be running, and the mode (`dry` makes a no-op check that proves the check can
+/// run). The step token goes in two halves and is joined inside, so that the whole of it is in no
+/// command line of this check. Nothing in the script is a bare command name.
 ///
 /// The check reads one listing of every process with its pid, parent pid and command line. It
 /// believes the listing only when it finds its own pid in the pid column, which a `ps` never cuts,
@@ -721,14 +924,25 @@ pub(super) fn idle_script(root: bool) -> String {
     };
     format!(
         r#"export LC_ALL=C
-# The first word after the script is the token of this check.
-tok=${{1:-}}
-# The second is the names and the canonical path of the program this run was planned with, joined
+# The first six words are the absolute path and the applet of `ps`, `awk` and `id`. Nothing below
+# runs a program by any other name.
+ps_p=${{1:-}}; ps_a=${{2:-}}; awk_p=${{3:-}}; awk_a=${{4:-}}; id_p=${{5:-}}; id_a=${{6:-}}
+for t in "$ps_p" "$awk_p" "$id_p"; do
+  case $t in /*) ;; *) exit 0;; esac
+  case $t in *[!A-Za-z0-9._+/-]*) exit 0;; esac
+done
+tm_ps() {{ if [ -n "$ps_a" ]; then "$ps_p" "$ps_a" "$@"; else "$ps_p" "$@"; fi; }}
+tm_awk() {{ if [ -n "$awk_a" ]; then "$awk_p" "$awk_a" "$@"; else "$awk_p" "$@"; fi; }}
+tm_id() {{ if [ -n "$id_a" ]; then "$id_p" "$id_a" "$@"; else "$id_p" "$@"; fi; }}
+# The seventh is the token of this check.
+tok=${{7:-}}
+# The eighth is the names and the canonical path of the program this run was planned with, joined
 # by `|`: what a restarted process knows of the installer, from its record. It adds to the fixed
 # names below and can only hold the slot.
-progs=${{2:-}}
-# The third and fourth are the two halves of the token of the step that may be running.
-step=${{3:-}}${{4:-}}
+progs=${{8:-}}
+# The ninth and tenth are the two halves of the token of the step that may be running.
+step=${{9:-}}${{10:-}}
+mode=${{11:-}}
 case $step in *[!0-9a-f]*) step='';; esac
 [ "${{#step}}" = 32 ] || step=''
 case $progs in *[!A-Za-z0-9._+/|-]*) progs='';; esac
@@ -747,17 +961,19 @@ say() {{ printf '%s\ntauminus-end %s\n' "$1" "$tok"; exit 0; }}
 # Every process with its pid, parent pid and command line, read once and wide (`-ww`: a BSD `ps`
 # cuts a line at the width of the terminal otherwise). A BusyBox `ps` has only the plain form and
 # cuts a line at 2 KiB, which the token's place near the start of the line allows for.
-rows=$(ps -A -ww -o pid= -o ppid= -o args= 2>/dev/null) || rows=''
-if [ -z "$rows" ]; then rows=$(ps -A -o pid= -o ppid= -o args= 2>/dev/null) || rows=''; fi
-if [ -z "$rows" ]; then rows=$(ps -o pid,ppid,args 2>/dev/null | awk 'NR > 1') || rows=''; fi
+rows=$(tm_ps -A -ww -o pid= -o ppid= -o args= 2>/dev/null) || rows=''
+if [ -z "$rows" ]; then rows=$(tm_ps -A -o pid= -o ppid= -o args= 2>/dev/null) || rows=''; fi
+if [ -z "$rows" ]; then rows=$(tm_ps -o pid,ppid,args 2>/dev/null | tm_awk 'NR > 1') || rows=''; fi
+# The listing is believed only if it holds this check's own pid, in a column no `ps` cuts.
+own=''
+if printf '%s
+' "$rows" | tm_awk -v me="$$" '$1 == me {{ f = 1 }} END {{ exit !f }}'; then own=1; fi
 if [ -n "$step" ]; then
-  # The listing is believed only if it holds this check's own pid, in a column no `ps` cuts.
-  if ! printf '%s
-' "$rows" | awk -v me="$$" '$1 == me {{ f = 1 }} END {{ exit !f }}'; then say unknown; fi
+  [ -n "$own" ] || say unknown
   # The needle comes in on the standard input, never as an argument that a listing would show.
   # This check and the processes above it are left out by pid, not by what their lines say.
   if printf 'tauminus-step-%s\n%s
-' "$step" "$rows" | awk -v me="$$" -v reach={reach} 'NR == 1 {{ needle = $0; next }} {{
+' "$step" "$rows" | tm_awk -v me="$$" -v reach={reach} 'NR == 1 {{ needle = $0; next }} {{
       pid = $1; par[pid] = $2; row[++n] = $0; at[n] = pid }}
     END {{
       skip[me] = 1; p = me; guard = 0
@@ -769,43 +985,49 @@ if [ -n "$step" ]; then
       }}
       exit !found }}'; then say busy; fi
 fi
-me=$(id -un 2>/dev/null) || me=''
+me=$(tm_id -un 2>/dev/null) || me=''
 # One listing of every process with its owner, pid and command name, read once. It is the proof
 # that the view reaches the installer's privilege and the text the manager names are matched
 # against. The columns are separate headerless `-o` options: a BSD ps reads the comma form as one
 # column with a custom header. A ps that lacks `-A` or the headerless form (BusyBox) is read
 # through its plain form.
 ok=1
-list=$(ps -A -o user= -o pid= -o comm= 2>/dev/null) || list=''
-if [ -z "$list" ]; then list=$(ps -o user,pid,comm 2>/dev/null | awk 'NR > 1') || list=''; fi
+list=$(tm_ps -A -o user= -o pid= -o comm= 2>/dev/null) || list=''
+if [ -z "$list" ]; then list=$(tm_ps -o user,pid,comm 2>/dev/null | tm_awk 'NR > 1') || list=''; fi
 [ -n "$list" ] || ok=''
+[ -n "$me" ] || ok=''
 # Every line must be an owner, a numeric pid and a name; anything else is not a listing we read.
 if [ -n "$ok" ] && ! printf '%s
-' "$list" | awk 'NF < 3 || $2 !~ /^[0-9]+$/ {{ bad = 1 }} END {{ exit bad }}'; then ok=''; fi
+' "$list" | tm_awk 'NF < 3 || $2 !~ /^[0-9]+$/ {{ bad = 1 }} END {{ exit bad }}'; then ok=''; fi
 if [ -n "$ok" ] && ! printf '%s
-' "$list" | awk -v me="$me" '{proof} {{ ok = 1 }} END {{ exit !ok }}'; then ok=''; fi
+' "$list" | tm_awk -v me="$me" '{proof} {{ ok = 1 }} END {{ exit !ok }}'; then ok=''; fi
 # A view that does not reach the installer's privilege cannot say it is gone.
 if [ -z "$ok" ]; then say unknown; fi
+# The dry mode proves that the check can run, from the tools to the frame, and decides nothing.
+if [ "$mode" = dry ]; then
+  [ -n "$own" ] || say unknown
+  say ready
+fi
 names=$(printf '%s
-' "$list" | awk '{{ $1 = ""; $2 = ""; sub(/^ +/, ""); n = split($0, a, "/"); print a[n] }}') || {{ say unknown; }}
+' "$list" | tm_awk '{{ $1 = ""; $2 = ""; sub(/^ +/, ""); n = split($0, a, "/"); print a[n] }}') || {{ say unknown; }}
 # The program's own file, named by its canonical path, is evidence beside its name: a process that
 # runs that very file (the same inode, as the kernel says for /proc/<pid>/exe where it can be read),
 # or has that path as a word of its command line (a script run by an interpreter), holds the slot,
 # whatever it is called.
 args=$(printf '%s
-' "$rows" | awk '{{ sub(/^ *[0-9]+ +[0-9]+ */, ""); print }}')
+' "$rows" | tm_awk '{{ sub(/^ *[0-9]+ +[0-9]+ */, ""); print }}')
 for p in $paths; do
   for e in /proc/[0-9]*/exe; do
     if [ -e "$e" ] && [ "$e" -ef "$p" ]; then say busy; fi
   done
   if printf '%s
-' "$args" | awk -v p="$p" '{{ for (i = 1; i <= NF; i++) if ($i == p) found = 1 }} END {{ exit !found }}'; then say busy; fi
+' "$args" | tm_awk -v p="$p" '{{ for (i = 1; i <= NF; i++) if ($i == p) found = 1 }} END {{ exit !found }}'; then say busy; fi
 done
 # The names are compared as strings, whole, never as a pattern: a recorded name with a `+` or a `.`
 # in it is that name and nothing else, and matches no other process.
 known='{names}'"$extra"
 printf '%s
-' "$names" | awk -v list="$known" 'BEGIN {{ n = split(list, a, "|"); for (i = 1; i <= n; i++) if (a[i] != "") known[a[i]] = 1 }} ($0 in known) {{ found = 1 }} END {{ exit !found }}'
+' "$names" | tm_awk -v list="$known" 'BEGIN {{ n = split(list, a, "|"); for (i = 1; i <= n; i++) if (a[i] != "") known[a[i]] = 1 }} ($0 in known) {{ found = 1 }} END {{ exit !found }}'
 case $? in 0) say busy;; 1) say idle;; *) say unknown;; esac
 "#,
         proof = proof,
@@ -814,50 +1036,49 @@ case $? in 0) say busy;; 1) say idle;; *) say unknown;; esac
     )
 }
 
-/// The request of the check of a held installer.
+/// The request of the check of a held installer, or the dry check of a plan (`dry`).
 ///
-/// The script travels in the environment and the command line is a loader and a few words, so a
-/// `ps` that cuts lines never cuts what the check is. An installer that ran through `sudo` is
-/// looked for through `sudo -n`, by the canonical paths of `sudo` and `env` the plan ran with
-/// (`elevate` is `sudo|env`), because only root's own view lists root's processes where the host
-/// hides them from the account (hidepid). A `sudo` that asks for a password gives no reply at all,
-/// which reads as unknown.
+/// The command is `[sudo -n] <sh> -c PROBE_LOADER tauminus-probe <script> <tools> <words>`: every
+/// program by an absolute path the plan found with a checked chain, a multicall binary as
+/// `<path> <applet>`, and no `env` and no program found through `PATH`. The script is passed as
+/// the text `printf %b` reads back, so no word has a control character. An installer that ran
+/// through `sudo` is looked for through `sudo -n`, because only root's own view lists root's
+/// processes where the host hides them from the account (hidepid). A `sudo` that asks for a
+/// password gives no reply at all, which reads as unknown.
 pub(super) fn idle_request(
     root: bool,
     check: &str,
     programs: &str,
     step: &str,
-    elevate: &str,
+    recovery: &Recovery,
+    dry: bool,
 ) -> crate::ports::ExecRequest {
-    use super::commands::{LOADER, SCRIPT_VAR};
     let (first, second) = step.split_at(step.len() / 2);
-    let payload = crate::preflight::payload(&idle_script(root));
-    let words = [
-        "tauminus".to_owned(),
+    let applet = |tool: &Tool| tool.applet.clone().unwrap_or_default();
+    let mut argv = Vec::new();
+    if let Some(sudo) = &recovery.sudo {
+        argv.extend(sudo.words());
+        argv.push("-n".to_owned());
+    }
+    argv.extend(recovery.sh.words());
+    argv.extend([
+        "-c".to_owned(),
+        PROBE_LOADER.to_owned(),
+        "tauminus-probe".to_owned(),
+        crate::preflight::payload(&idle_script(root)),
+        recovery.ps.path.clone(),
+        applet(&recovery.ps),
+        recovery.awk.path.clone(),
+        applet(&recovery.awk),
+        recovery.id.path.clone(),
+        applet(&recovery.id),
         check.to_owned(),
         programs.to_owned(),
         first.to_owned(),
         second.to_owned(),
-    ];
-    let mut request = if let Some((sudo, env)) = elevate.split_once('|') {
-        let mut argv = vec![
-            sudo.to_owned(),
-            "-n".to_owned(),
-            env.to_owned(),
-            format!("{SCRIPT_VAR}={payload}"),
-            "sh".to_owned(),
-            "-c".to_owned(),
-            LOADER.to_owned(),
-        ];
-        argv.extend(words);
-        crate::ports::ExecRequest::new(argv)
-    } else {
-        let mut argv = vec!["sh".to_owned(), "-c".to_owned(), LOADER.to_owned()];
-        argv.extend(words);
-        let mut request = crate::ports::ExecRequest::new(argv);
-        request.env = vec![(SCRIPT_VAR.to_owned(), payload)];
-        request
-    };
+        if dry { "dry" } else { "" }.to_owned(),
+    ]);
+    let mut request = crate::ports::ExecRequest::new(argv);
     request.max_output = IDLE_REPLY_CAP;
     request.live_only = true;
     request
@@ -875,6 +1096,7 @@ pub(super) fn read_idle(bytes: &[u8], token: &str) -> Option<Idle> {
         "idle" => Some(Idle::Gone),
         "busy" => Some(Idle::Running),
         "unknown" => Some(Idle::Unseen),
+        "ready" => Some(Idle::Ready),
         _ => None,
     }
 }
@@ -886,7 +1108,7 @@ pub(super) fn parse_idle(bytes: &[u8], token: &str) -> Option<bool> {
     match read_idle(bytes, token)? {
         Idle::Gone => Some(true),
         Idle::Running => Some(false),
-        Idle::Unseen => None,
+        Idle::Unseen | Idle::Ready => None,
     }
 }
 
@@ -943,6 +1165,8 @@ mod tests {
             bad_path: false,
             sudo_path: Some("/usr/bin/sudo".into()),
             env_path: Some("/usr/bin/env".into()),
+            env_applet: None,
+            helpers: Recovery::usual_helpers(),
             sudo,
             tmux: Vec::new(),
         }
@@ -1272,7 +1496,35 @@ mod tests {
             self.idle_of(script, &[])
         }
 
+        /// The check of `script` as the loader would run it: after `$0`, the absolute path of the
+        /// sandbox's `ps`, `awk` and `id` (with no applet), then the words of the check, which
+        /// `args` gives as `$0`, the token, the programs and the two halves of the step token.
         fn idle_of(&self, script: &str, args: &[&str]) -> String {
+            let tool = |name: &str| {
+                self.dir
+                    .join("path")
+                    .join(name)
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            let zero = args.first().copied().unwrap_or("tauminus");
+            let rest: Vec<&str> = args.iter().skip(1).copied().collect();
+            let mut full: Vec<String> = vec![
+                zero.to_owned(),
+                tool("ps"),
+                String::new(),
+                tool("awk"),
+                String::new(),
+                tool("id"),
+                String::new(),
+            ];
+            full.extend(rest.iter().map(|w| (*w).to_owned()));
+            let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+            self.idle_raw(script, &refs)
+        }
+
+        fn idle_raw(&self, script: &str, args: &[&str]) -> String {
             let out = self.run_with(script, args);
             let lines: Vec<&str> = out.lines().collect();
             let end = lines
@@ -2302,6 +2554,11 @@ mod tests {
 
     const STEP: &str = "0123456789abcdef0123456789abcdef";
 
+    /// What a `ps` stub starts with: the pid of the check that runs it, which is the parent of the
+    /// shell the check's `$(...)` forks to call the stub.
+    const ME_DEF: &str =
+        r"ME=$( { read -r l < /proc/$PPID/stat; } 2>/dev/null; l=${l##*) }; set -- $l; echo $2 ); ";
+
     /// A `ps` for the token check. The headerless `pid ppid args` listing is `procs` (one row per
     /// element, each `pid ppid args`) and, when `own` is set, the row of the process that runs the
     /// stub's parent: the check itself. The owner listing is `owners`. `cut` cuts every command line
@@ -2313,14 +2570,14 @@ mod tests {
             let _ = writeln!(rows, "printf '%s\\n' '{line}'");
         }
         if own {
-            rows.push_str("printf '%s\n' \"$PPID 1 sh -c LOADER tauminus tok\"\n");
+            rows.push_str("printf '%s\n' \"$ME 1 sh -c LOADER tauminus tok\"\n");
         }
         let cut = cut.map_or_else(String::new, |n| format!(" | cut -c1-{n}"));
         let owners = owners.replace('\n', "\\n");
         box_.stub(
             "ps",
             &format!(
-                "case \"$*\" in *args=*) {{ {rows} }}{cut};; *user=*) printf '{owners}\\n';; *) exit 1;; esac"
+                "{ME_DEF}case \"$*\" in *args=*) {{ {rows} }}{cut};; *user=*) printf '{owners}\\n';; *) exit 1;; esac"
             ),
         );
     }
@@ -2475,7 +2732,7 @@ mod tests {
         b.stub(
             "ps",
             &format!(
-                "case \"$*\" in *args=*) printf '%s\\n' '1 0 /sbin/init' '{line}'; printf '%s\\n' \"$PPID 20 sh -c LOADER tauminus tok\";; *user=*) printf 'root 1 init\\n';; *) exit 1;; esac"
+                "{ME_DEF}case \"$*\" in *args=*) printf '%s\\n' '1 0 /sbin/init' '{line}'; printf '%s\\n' \"$ME 20 sh -c LOADER tauminus tok\";; *user=*) printf 'root 1 init\\n';; *) exit 1;; esac"
             ),
         );
         assert_eq!(
@@ -2487,7 +2744,7 @@ mod tests {
         b.stub(
             "ps",
             &format!(
-                "case \"$*\" in *args=*) printf '%s\\n' '1 0 /sbin/init'; printf '%s\\n' \"$PPID 1 sh -c LOADER tauminus-step-{STEP}\";; *user=*) printf 'root 1 init\\n';; *) exit 1;; esac"
+                "{ME_DEF}case \"$*\" in *args=*) printf '%s\\n' '1 0 /sbin/init'; printf '%s\\n' \"$ME 1 sh -c LOADER tauminus-step-{STEP}\";; *user=*) printf 'root 1 init\\n';; *) exit 1;; esac"
             ),
         );
         assert_eq!(
@@ -2588,38 +2845,70 @@ mod tests {
         );
     }
 
-    /// The real idle script, the real `ps` and the real step script on this machine: the check
-    /// finds a step by its token while it runs, finds nothing when it has exited, and never finds
-    /// itself. The step is started as the adapters start it: a short loader, the token as `$0`
-    /// and the script in the environment.
+    /// The helper programs of this machine by their canonical absolute paths, or `None` when one
+    /// is missing: what a plan would record for the check.
+    #[cfg(target_os = "linux")]
+    fn real_recovery(sudo: Option<String>) -> Option<Recovery> {
+        let find = |name: &str| -> Option<Tool> {
+            ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+                .iter()
+                .map(|d| std::path::Path::new(d).join(name))
+                .find(|p| p.exists())
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .map(|p| Tool::plain(p.to_str().unwrap().to_owned()))
+        };
+        Some(Recovery {
+            sudo: sudo.map(Tool::plain),
+            sh: find("sh")?,
+            ps: find("ps")?,
+            awk: find("awk")?,
+            id: find("id")?,
+            sleep: find("sleep")?,
+        })
+    }
+
+    /// Runs the check as the adapters would: the argv of [`idle_request`], with `path` as the
+    /// inherited `PATH` and nothing else of the environment but what `extra` adds.
     #[cfg(target_os = "linux")]
     #[expect(
         clippy::disallowed_methods,
-        reason = "a test runs fixed scripts on this machine, with no async runtime to block"
+        reason = "a test runs a fixed script on this machine, with no async runtime to block"
     )]
+    fn real_check(
+        recovery: &Recovery,
+        step: &str,
+        dry: bool,
+        path: &str,
+        extra: &[(&str, &str)],
+    ) -> String {
+        let request = idle_request(false, "tok-real", "", step, recovery, dry);
+        let mut command = std::process::Command::new(&request.argv[0]);
+        command
+            .args(&request.argv[1..])
+            .env_clear()
+            .env("PATH", path);
+        for (name, value) in extra {
+            command.env(name, value);
+        }
+        let out = command.output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.lines().nth(1).unwrap_or_default().to_owned()
+    }
+
+    /// The real check, the real `ps` and the real step shell on this machine: the check finds a
+    /// step by its token while it runs, finds nothing when it has exited, and never finds itself.
+    /// The step is started as the adapters start it: a short loader, the token as `$0` and the
+    /// script in the environment.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_real_check_finds_a_real_step_by_its_token_and_never_itself() {
         use super::super::commands::{LOADER, SCRIPT_VAR, STEP_SCRIPT};
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
-        if Command::new("ps")
-            .args(["-A", "-ww", "-o", "args="])
-            .output()
-            .is_err()
-        {
+        let Some(recovery) = real_recovery(None) else {
             return;
-        }
-        let check = |step: &str| -> String {
-            let (first, second) = step.split_at(step.len() / 2);
-            let out = Command::new("/bin/sh")
-                .arg("-c")
-                .arg(idle_script(false))
-                .args(["tauminus", "tok-real", "", first, second])
-                .output()
-                .unwrap();
-            let text = String::from_utf8(out.stdout).unwrap();
-            text.lines().nth(1).unwrap_or_default().to_owned()
         };
+        let path = "/usr/bin:/bin";
         // Tokens made here, so that no other text on the machine can hold them.
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2639,6 +2928,8 @@ mod tests {
             .arg(format!("tauminus-step-{token}"))
             .args(["sleep", "30"])
             .env(SCRIPT_VAR, crate::preflight::payload(STEP_SCRIPT))
+            .env("TAUMINUS_SLEEP", &recovery.sleep.path)
+            .env("TAUMINUS_PS", &recovery.ps.path)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -2647,25 +2938,180 @@ mod tests {
         reader.read_line(&mut marker).unwrap();
         assert!(marker.starts_with("tauminus-marker "), "{marker}");
         // Running: the shell above `sleep` carries the token.
-        assert_eq!(check(token), "busy");
+        assert_eq!(real_check(&recovery, token, false, path, &[]), "busy");
         // A token nothing carries: gone, not busy and not the check finding itself.
-        assert_eq!(check(&absent), "idle");
+        assert_eq!(real_check(&recovery, &absent, false, path, &[]), "idle");
         Command::new("kill")
             .args(["-TERM", &shell.id().to_string()])
             .status()
             .unwrap();
         shell.wait().unwrap();
-        // The shell leaves a helper for a second that stops the program a second time, and the
-        // helper carries the token too: the check reads busy until it is gone, and idle then.
-        let mut after = check(token);
-        for _ in 0..40 {
-            if after == "idle" {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            after = check(token);
+        // The dry check runs the same command and answers `ready`.
+        assert_eq!(real_check(&recovery, "", true, path, &[]), "ready");
+        assert_eq!(real_check(&recovery, token, false, path, &[]), "idle");
+    }
+
+    /// A directory the account can write comes first in the inherited `PATH`, holding a program
+    /// of the name of every one the check or a step shell could run. None of them is ever run,
+    /// for the plain check, for the one through `sudo` and for the dry one, whatever `ENV`,
+    /// `BASH_ENV` and `CDPATH` say.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_writable_directory_first_in_path_is_never_run_by_the_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(plain) = real_recovery(None) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("tauminus-hostile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("ran");
+        let evil = format!("#!/bin/sh\necho \"$0 $*\" >> {}\nexit 1\n", log.display());
+        for name in [
+            "sh", "ps", "awk", "id", "sleep", "env", "uname", "find", "cut", "sed", "grep", "tr",
+            "cat", "readlink", "printf", "mawk", "dash", "sudo",
+        ] {
+            let program = dir.join(name);
+            std::fs::write(&program, &evil).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert_eq!(after, "idle");
+        let hostile = format!("{}:/usr/bin:/bin", dir.display());
+        let startup = dir.join("startup.sh");
+        std::fs::write(&startup, &evil).unwrap();
+        let extra = [
+            ("ENV", startup.to_str().unwrap()),
+            ("BASH_ENV", startup.to_str().unwrap()),
+            ("CDPATH", dir.to_str().unwrap()),
+        ];
+        // `sudo` here is a stub the test names by its absolute path, as a plan names the real one:
+        // it drops `-n` and runs the rest, as a `sudo` with `secure_path` unset and PATH kept would.
+        let sudo = dir.join("trusted-sudo");
+        std::fs::write(&sudo, "#!/bin/sh\nshift\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let elevated = real_recovery(Some(sudo.to_str().unwrap().to_owned())).unwrap();
+        for (recovery, label) in [(&plain, "plain"), (&elevated, "elevated")] {
+            for dry in [false, true] {
+                let step = if dry { "" } else { STEP };
+                let answer = real_check(recovery, step, dry, &hostile, &extra);
+                assert!(
+                    matches!(answer.as_str(), "ready" | "idle" | "busy" | "unknown"),
+                    "{label} dry={dry}: {answer:?}"
+                );
+            }
+        }
+        let ran = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ran, "", "a program of the writable directory was run");
+    }
+
+    /// The words in command position of `script` that name a program by a bare name: not a
+    /// builtin, a keyword, a function the script defines, an assignment, an absolute path or a
+    /// variable. Quotes (single and double) and comments are skipped. Coarse by design: it reads
+    /// the shapes these scripts use.
+    fn bare_commands(script: &str, functions: &[&str]) -> Vec<String> {
+        const ALLOWED: [&str; 33] = [
+            "export", "unset", "set", "eval", "shift", "printf", "read", "exit", "if", "then",
+            "else", "elif", "fi", "for", "do", "done", "while", "until", "case", "esac", "in",
+            "return", "break", "continue", "test", "[", "!", ":", "kill", "trap", "echo", "exec",
+            "wait",
+        ];
+        let keywords_before_command = ["then", "do", "else", "elif", "if", "while", "until", "!"];
+        let chars: Vec<char> = script.chars().collect();
+        let mut found = Vec::new();
+        let mut i = 0;
+        let mut command = true;
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '\'' => {
+                    i += 1;
+                    while i < chars.len() && chars[i] != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                    command = false;
+                }
+                '"' => {
+                    i += 1;
+                    while i < chars.len() && chars[i] != '"' {
+                        if chars[i] == '\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    i += 1;
+                    command = false;
+                }
+                '#' if command || (i > 0 && chars[i - 1].is_whitespace()) => {
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                }
+                '\n' | ';' | '|' | '&' | '(' | '{' => {
+                    command = true;
+                    i += 1;
+                }
+                '$' if chars.get(i + 1) == Some(&'(') => {
+                    command = true;
+                    i += 2;
+                }
+                c if c.is_whitespace() => i += 1,
+                _ => {
+                    let start = i;
+                    while i < chars.len()
+                        && !chars[i].is_whitespace()
+                        && !matches!(chars[i], ';' | '|' | '&' | '(' | ')' | '"' | '\'' | '`')
+                    {
+                        i += 1;
+                    }
+                    let word: String = chars[start..i].iter().collect();
+                    if command {
+                        let assignment = word.split_once('=').is_some_and(|(n, _)| {
+                            !n.is_empty()
+                                && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        });
+                        let fine = assignment
+                            || ALLOWED.contains(&word.as_str())
+                            || functions.contains(&word.as_str())
+                            || word.starts_with(['/', '$', '}', ')', '-', '2', '>', '<'])
+                            || word.ends_with(')')
+                            || word.chars().all(|c| !c.is_ascii_alphabetic());
+                        if !fine {
+                            found.push(word.clone());
+                        }
+                    }
+                    command = keywords_before_command.contains(&word.as_str());
+                }
+            }
+            if i < chars.len() && chars[i] == ')' {
+                // A case arm or the end of a substitution: what follows is a command or an
+                // operator.
+                command = true;
+                i += 1;
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn the_stop_check_and_the_step_shell_name_no_program_by_a_bare_name() {
+        let probe = idle_script(true);
+        let bare = bare_commands(
+            &probe,
+            &["say", "tm_ps", "tm_awk", "tm_id", "tm_mine", "tm_stop"],
+        );
+        assert!(bare.is_empty(), "the stop check: {bare:?}");
+        let loader = bare_commands(PROBE_LOADER, &[]);
+        assert!(loader.is_empty(), "the loader: {loader:?}");
+        let step = bare_commands(super::super::commands::STEP_SCRIPT, &["tm_mine", "tm_stop"]);
+        assert!(step.is_empty(), "the step shell: {step:?}");
+        // The scanner finds a bare name where there is one.
+        let planted = format!("{probe}\nawk 'x' /dev/null\nps -A\n");
+        let seen = bare_commands(&planted, &["say", "tm_ps", "tm_awk", "tm_id"]);
+        assert!(
+            seen.contains(&"awk".to_owned()) && seen.contains(&"ps".to_owned()),
+            "{seen:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -2876,8 +3322,9 @@ mod tests {
             manager,
             &program,
             &super::super::commands::Tools {
-                env: "/usr/bin/env".into(),
-                sudo: (privilege == Privilege::Sudo).then(|| "/usr/bin/sudo".to_owned()),
+                env: Some(Tool::plain("/usr/bin/env".into())),
+                sudo: (privilege == Privilege::Sudo)
+                    .then(|| Tool::plain("/usr/bin/sudo".to_owned())),
             },
         );
         assert!(
@@ -2942,7 +3389,7 @@ mod tests {
             PackageManager::Apt,
             "/usr/bin/apt-get",
             &super::super::commands::Tools {
-                env: facts.env_path.clone().unwrap(),
+                env: facts.env_path.clone().map(Tool::plain),
                 sudo: None,
             },
         );
@@ -2950,6 +3397,179 @@ mod tests {
             steps[0].words[0] == "/usr/libexec/coreutils/env",
             "{steps:?}"
         );
+    }
+
+    /// The one rule for every tool: a canonical file that is a multicall binary is run as
+    /// `<canonical> <applet>`, whatever the tool (`env`, `sh`, `ps`, `awk`, `id`, `sleep`), and any
+    /// other target is run as itself. A `BusyBox` layout has every one of them a link to
+    /// `/bin/busybox`, which under that name does nothing for the tool.
+    #[cfg(unix)]
+    #[test]
+    fn a_busybox_layout_records_each_tool_with_its_applet_and_other_targets_plain() {
+        use std::os::unix::fs::symlink;
+        let b = Sandbox::new("busybox-layout");
+        place(&b, "/sbin/apk", 0o755, 0o755);
+        place(&b, "/bin/busybox", 0o755, 0o755);
+        place(&b, "/usr/bin/mawk", 0o755, 0o755);
+        std::fs::create_dir_all(b.dir.join("usr/bin")).unwrap();
+        for (link, target) in [
+            ("usr/bin/env", "bin/busybox"),
+            ("bin/sh", "bin/busybox"),
+            ("bin/ps", "bin/busybox"),
+            ("usr/bin/awk", "usr/bin/mawk"),
+            ("usr/bin/id", "bin/busybox"),
+            ("bin/sleep", "bin/busybox"),
+        ] {
+            symlink(b.dir.join(target), b.dir.join(link)).unwrap();
+        }
+        let facts = read_of(&b);
+        let busybox = |name: &str| Tool {
+            path: "/bin/busybox".into(),
+            applet: Some(name.to_owned()),
+        };
+        assert_eq!(facts.env_path.as_deref(), Some("/bin/busybox"));
+        assert_eq!(facts.env_applet.as_deref(), Some("env"));
+        for name in ["sh", "ps", "id", "sleep"] {
+            assert_eq!(facts.helpers[name], busybox(name), "{name}");
+        }
+        // awk is a link to a single-purpose binary: run as itself, under any name.
+        assert_eq!(
+            facts.helpers["awk"],
+            Tool::plain("/usr/bin/mawk".to_owned())
+        );
+        assert_eq!(busybox("ps").words(), ["/bin/busybox", "ps"]);
+        // The record reads back whole, applets included.
+        let recovery = Recovery::from_facts(&facts, Privilege::Root).unwrap();
+        assert_eq!(Recovery::decode(&recovery.encode()), Some(recovery));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_in_a_writable_directory_or_missing_is_not_recorded_and_the_recovery_is_none() {
+        let b = Sandbox::new("tools-missing");
+        place(&b, "/usr/bin/apt-get", 0o755, 0o755);
+        for name in ["sh", "ps", "awk", "sleep"] {
+            place(&b, &format!("/usr/bin/{name}"), 0o755, 0o755);
+        }
+        // `id` is in a directory anyone can write, and nowhere else: not trusted, so not recorded.
+        place(&b, "/usr/sbin/id", 0o755, 0o777);
+        let facts = read_of(&b);
+        assert!(!facts.helpers.contains_key("id"), "{:?}", facts.helpers);
+        assert!(facts.helpers.contains_key("ps"));
+        assert_eq!(Recovery::from_facts(&facts, Privilege::Root), None);
+    }
+
+    #[test]
+    fn a_recovery_reads_back_only_what_it_wrote() {
+        let recovery = Recovery::usual(true);
+        let text = recovery.encode();
+        assert_eq!(Recovery::decode(&text), Some(recovery));
+        for bad in [
+            "",
+            "sh=/usr/bin/dash",
+            "sh=relative|ps=/usr/bin/ps|awk=/a|id=/i|sleep=/s",
+            "sh=/usr/bin/dash|sh=/usr/bin/dash|ps=/p|awk=/a|id=/i|sleep=/s",
+            "sh=/usr/bin/dash|ps=/p|awk=/a|id=/i|sleep=/s|rm=/bin/rm",
+            "sh=/usr/bin/da sh|ps=/p|awk=/a|id=/i|sleep=/s",
+            "sh=/usr/bin/dash:x y|ps=/p|awk=/a|id=/i|sleep=/s",
+            "sh=/usr/bin/dash;id|ps=/p|awk=/a|id=/i|sleep=/s",
+        ] {
+            assert_eq!(Recovery::decode(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A BusyBox-like layout end to end: every program of the check is `<busybox> <applet>`, and
+    /// the check runs, answers `ready` dry, finds a live step and releases a stopped one.
+    #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test runs fixed scripts on this machine, with no async runtime to block"
+    )]
+    #[test]
+    fn the_check_runs_through_a_multicall_binary_by_applet() {
+        use super::super::commands::{LOADER, SCRIPT_VAR, STEP_SCRIPT};
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        let Some(real) = real_recovery(None) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("tauminus-multicall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A multicall binary: the applet is its first word, and it runs the real program of that name.
+        let multicall = dir.join("busybox");
+        let mut table = String::new();
+        for (name, tool) in [
+            ("sh", &real.sh),
+            ("ps", &real.ps),
+            ("awk", &real.awk),
+            ("id", &real.id),
+            ("sleep", &real.sleep),
+        ] {
+            let _ = writeln!(table, "{name}) exec {} \"$@\";;", tool.path);
+        }
+        std::fs::write(
+            &multicall,
+            format!("#!/bin/sh\na=$1\nshift\ncase \"$a\" in\n{table}*) echo \"busybox: $a: applet not found\" >&2; exit 127;;\nesac\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&multicall, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = |name: &str| Tool {
+            path: multicall.to_str().unwrap().to_owned(),
+            applet: Some(name.to_owned()),
+        };
+        let recovery = Recovery {
+            sudo: None,
+            sh: tool("sh"),
+            ps: tool("ps"),
+            awk: tool("awk"),
+            id: tool("id"),
+            sleep: tool("sleep"),
+        };
+        let path = "/usr/bin:/bin";
+        assert_eq!(real_check(&recovery, "", true, path, &[]), "ready");
+        // Run under its own name, with no applet, the same binary does nothing for the tool.
+        let mut bare = recovery.clone();
+        bare.ps = Tool::plain(multicall.to_str().unwrap().to_owned());
+        assert_ne!(real_check(&bare, "", true, path, &[]), "ready");
+        // A live step is found, and a gone one is not.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let low = u64::try_from(nanos & u128::from(u64::MAX)).unwrap();
+        let token = format!("{:016x}{:016x}", low, u64::from(std::process::id()) * 31);
+        let mut shell = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(LOADER)
+            .arg(format!("tauminus-step-{token}"))
+            .args(["sleep", "30"])
+            .env(SCRIPT_VAR, crate::preflight::payload(STEP_SCRIPT))
+            .env("TAUMINUS_SLEEP", &real.sleep.path)
+            .env("TAUMINUS_PS", &real.ps.path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(shell.stdout.take().unwrap());
+        let mut marker = String::new();
+        reader.read_line(&mut marker).unwrap();
+        assert_eq!(real_check(&recovery, &token, false, path, &[]), "busy");
+        Command::new("kill")
+            .args(["-TERM", &shell.id().to_string()])
+            .status()
+            .unwrap();
+        shell.wait().unwrap();
+        let mut after = real_check(&recovery, &token, false, path, &[]);
+        for _ in 0..40 {
+            if after == "idle" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            after = real_check(&recovery, &token, false, path, &[]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, "idle");
     }
 
     #[cfg(unix)]

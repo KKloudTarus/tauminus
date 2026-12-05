@@ -88,11 +88,17 @@ enum Ev {
     ProbeElevated,
     /// The host's `ps` cuts every command line at 2048 bytes, as a `BusyBox` one does.
     PsTruncates,
+    /// A program the recovery check needs (`ps`) is not found with a checked chain, or is again.
+    /// Flips. A plan made while it is missing is refused before anything is sent.
+    ToolMissing,
+    /// The host's `sh`, `ps`, `awk`, `id` and `sleep` are each `/bin/busybox <applet>`, or are plain
+    /// programs again. Flips. Plans made then record the applets, and a restart reads them back.
+    BusyboxApplet,
     /// A claim whose first write is slow: a check in flight completes while it is pending.
     ClaimSlow,
 }
 
-const EVENTS: [Ev; 34] = [
+const EVENTS: [Ev; 36] = [
     Ev::Claim,
     Ev::Retry,
     Ev::Cancel,
@@ -127,6 +133,8 @@ const EVENTS: [Ev; 34] = [
     Ev::ProbeUnprivileged,
     Ev::ProbeElevated,
     Ev::PsTruncates,
+    Ev::ToolMissing,
+    Ev::BusyboxApplet,
 ];
 
 async fn settle() {
@@ -138,6 +146,7 @@ async fn settle() {
 const SUDO_ASKS: &str =
     "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\nsudo\tno\t\n";
 const ENDPOINTS: [&str; 2] = ["b1", "b2"];
+const HELPER_LINE: [&str; 5] = ["sh", "ps", "awk", "id", "sleep"];
 
 /// An interruption whose installer is gone and that no check has resolved.
 #[derive(Debug, Clone)]
@@ -228,6 +237,10 @@ struct Sim {
     blind: bool,
     /// `sudo -n` runs without a password.
     sudo_ok: bool,
+    /// The host read finds no `ps` with a checked chain.
+    tool_missing: bool,
+    /// The host's helper programs are `BusyBox` applets.
+    busybox: bool,
     /// The next claim's step record is refused.
     token_fails: bool,
     /// Step record refusals already looked at.
@@ -273,6 +286,8 @@ impl Sim {
             survive: false,
             blind: false,
             sudo_ok: true,
+            tool_missing: false,
+            busybox: false,
             token_fails: false,
             refusals_seen: 0,
             removed: Vec::new(),
@@ -305,7 +320,39 @@ impl Sim {
     }
 
     fn plannable(&self) -> bool {
-        self.model.hold.is_none() && self.model.inventory == Some((self.model.now, false))
+        self.model.hold.is_none()
+            && !self.tool_missing
+            && self.sudo_ok
+            && self.model.inventory == Some((self.model.now, false))
+    }
+
+    /// What the facts read of the host says now: with or without `ps`, with `BusyBox` applets or
+    /// plain programs.
+    fn facts(&self) -> String {
+        let mut facts: String = FACTS_APT_USER
+            .lines()
+            .filter(|line| {
+                !line.starts_with("tool\t")
+                    || !HELPER_LINE
+                        .iter()
+                        .any(|n| line.contains(&format!("\t{n}\t")))
+            })
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        for name in HELPER_LINE {
+            if self.tool_missing && name == "ps" {
+                continue;
+            }
+            if self.busybox {
+                let _ = write!(
+                    facts,
+                    "tool\t{name}\t/bin/busybox\napplet\t{name}\t{name}\n"
+                );
+            } else {
+                let _ = writeln!(facts, "tool\t{name}\t/usr/bin/{name}");
+            }
+        }
+        facts
     }
 
     /// The idle check of the confirmation reads this host: confirm what the model says is
@@ -339,6 +386,7 @@ impl Sim {
         self.confirm();
     }
 
+    #[expect(clippy::too_many_lines, reason = "one match over every event")]
     async fn step(&mut self, ev: Ev) {
         self.n += 1;
         self.log.push(ev);
@@ -358,7 +406,11 @@ impl Sim {
                 self.r.host.blind.store(self.blind, Ordering::SeqCst);
             }
             Ev::ForgedMarker => self.r.host.forge.store(true, Ordering::SeqCst),
-            Ev::ProbeUnprivileged | Ev::ProbeElevated | Ev::PsTruncates => self.host_knob(ev),
+            Ev::ProbeUnprivileged
+            | Ev::ProbeElevated
+            | Ev::PsTruncates
+            | Ev::ToolMissing
+            | Ev::BusyboxApplet => self.host_knob(ev),
             Ev::HeldCloseCancel => self.held_close_cancel(false).await,
             Ev::HeldCloseDispatchCancel => self.held_close_cancel(true).await,
             Ev::OfferOnly => {
@@ -408,7 +460,7 @@ impl Sim {
                         .installs
                         .run(&self.r.web, &plan.id, None, &*self.r.events)
                         .await;
-                    self.r.host.set_facts(FACTS_APT_USER);
+                    self.r.host.set_facts(&self.facts());
                     assert!(refused.is_err(), "{:?}", self.log);
                 }
             }
@@ -505,6 +557,19 @@ impl Sim {
             "{:?}: {planned:?}",
             self.log
         );
+        // A host whose recovery cannot run (no `ps` with a checked chain) is refused for that
+        // reason and nothing is sent, whatever else is in order.
+        if self.tool_missing
+            && self.model.hold.is_none()
+            && self.model.inventory == Some((self.model.now, false))
+        {
+            assert_eq!(
+                planned.as_ref().err().map(|refused| refused.refusal),
+                Some(Refusal::RecoveryUnavailable),
+                "{:?}: {planned:?}",
+                self.log
+            );
+        }
         if let Ok(plan) = planned {
             self.model.offered = false;
             self.model.results = vec![self.model.now];
@@ -723,12 +788,20 @@ impl Sim {
         }
     }
 
-    /// The switches of the host's `sudo` and `ps`.
+    /// The switches of the host's `sudo`, `ps` and tools.
     fn host_knob(&mut self, ev: Ev) {
         match ev {
             Ev::ProbeUnprivileged | Ev::ProbeElevated => {
                 self.sudo_ok = ev == Ev::ProbeElevated;
                 self.r.host.sudo_ok.store(self.sudo_ok, Ordering::SeqCst);
+            }
+            Ev::ToolMissing | Ev::BusyboxApplet => {
+                if ev == Ev::ToolMissing {
+                    self.tool_missing = !self.tool_missing;
+                } else {
+                    self.busybox = !self.busybox;
+                }
+                self.r.host.set_facts(&self.facts());
             }
             _ => self.r.host.truncates.store(true, Ordering::SeqCst),
         }
@@ -1000,6 +1073,8 @@ impl Sim {
             Ev::ProbeUnprivileged,
             Ev::ProbeElevated,
             Ev::PsTruncates,
+            Ev::ToolMissing,
+            Ev::BusyboxApplet,
         ];
         if self.plannable() {
             events.extend([
@@ -1719,8 +1794,9 @@ fn a_sent_step_without_its_marker_is_held_by_its_token_and_freed_when_it_is_gone
 #[test]
 fn a_root_installer_is_seen_through_sudo_and_a_cutting_ps_never_frees_a_live_step() {
     use Ev::{
-        Cancel, Claim, ConfirmStop, DispatchCrash, LostLink, ProbeElevated, ProbeSeesToken,
-        ProbeUnprivileged, PsTruncates, Restart, Retry, TokenWriteFails, WatcherTick,
+        BusyboxApplet, Cancel, Claim, ConfirmStop, DispatchCrash, LostLink, ProbeElevated,
+        ProbeSeesToken, ProbeUnprivileged, PsTruncates, Restart, Retry, TokenWriteFails,
+        ToolMissing, WatcherTick,
     };
     run_all(vec![
         // A root installer that outlives its shell is seen only through `sudo`, and a `sudo` that
@@ -1760,6 +1836,35 @@ fn a_root_installer_is_seen_through_sudo_and_a_cutting_ps_never_frees_a_live_ste
             DispatchCrash,
             WatcherTick,
             ProbeElevated,
+            WatcherTick,
+        ],
+        // A recovery that cannot run (no `ps`) refuses the plan before anything is sent, and a
+        // BusyBox host's applets are recorded and read back after a restart.
+        vec![ToolMissing, Claim, ToolMissing, Claim],
+        vec![
+            BusyboxApplet,
+            ProbeSeesToken,
+            Claim,
+            LostLink,
+            WatcherTick,
+            Restart,
+            ConfirmStop,
+        ],
+        vec![
+            BusyboxApplet,
+            Claim,
+            Cancel,
+            ConfirmStop,
+            Restart,
+            WatcherTick,
+        ],
+        vec![
+            Claim,
+            ToolMissing,
+            Cancel,
+            ConfirmStop,
+            WatcherTick,
+            Restart,
             WatcherTick,
         ],
         // A step record the store refuses: nothing is sent.
