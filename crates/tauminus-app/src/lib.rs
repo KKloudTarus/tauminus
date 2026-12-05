@@ -76,8 +76,8 @@ pub use preview::{
     Previews,
 };
 pub use project_files::{
-    CreateKind, FsEntry, MetadataReason, ProjectFiles, ProjectFilesError, ProjectListing,
-    ProjectScope, RangeOutcome, ReadOutcome, WriteOptions, WriteOutcome,
+    Baseline, CreateKind, Expected, FsEntry, MetadataReason, ProjectFiles, ProjectFilesError,
+    ProjectListing, ProjectScope, RangeOutcome, ReadOutcome, SaveGate, WriteOptions, WriteOutcome,
 };
 pub use projects::{
     AddedProject, BROWSE_LIMIT, Browse, BrowsedFolder, ForgeLookup, GitInfo, PathRefusal,

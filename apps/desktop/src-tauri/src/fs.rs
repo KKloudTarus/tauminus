@@ -667,7 +667,7 @@ pub(crate) fn parse_u64(value: f64, field: &str) -> Result<u64, CommandError> {
     clippy::cast_precision_loss,
     reason = "file sizes and timestamps fit JS safe integers up to 8 PiB"
 )]
-fn as_number(n: u64) -> f64 {
+pub(crate) fn as_number(n: u64) -> f64 {
     n as f64
 }
 
@@ -701,7 +701,11 @@ fn fs_error_code(error: &ProjectFilesError) -> ErrorCode {
         ProjectFilesError::TooLargeToEdit | ProjectFilesError::TooLargeToRead => {
             ErrorCode::LimitReached
         }
-        ProjectFilesError::PrivateKey | ProjectFilesError::BinaryFile => ErrorCode::NotAllowed,
+        ProjectFilesError::PrivateKey
+        | ProjectFilesError::BinaryFile
+        | ProjectFilesError::NotEligible(_) => ErrorCode::NotAllowed,
+        ProjectFilesError::Conflict { .. } => ErrorCode::Stale,
+        ProjectFilesError::Gone => ErrorCode::NotFound,
         ProjectFilesError::CleanupFailed { primary, .. } => fs_error_code(primary),
         ProjectFilesError::Fs(fs) => filesystem_error_code(fs),
     }
