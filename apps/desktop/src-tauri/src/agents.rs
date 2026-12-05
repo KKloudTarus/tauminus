@@ -156,6 +156,8 @@ pub(crate) fn agent_capabilities(family: Option<HostFamilyView>) -> Vec<AgentCap
 pub(crate) struct AgentsState {
     pub(crate) sessions: Arc<AgentSessions>,
     streams: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
+    /// The hosts whose link the records follow, one task each.
+    watching: Mutex<std::collections::HashMap<HostId, tokio::task::JoinHandle<()>>>,
 }
 
 /// List subscriptions at once: one per window is the norm.
@@ -166,6 +168,33 @@ impl AgentsState {
         Self {
             sessions,
             streams: Mutex::default(),
+            watching: Mutex::default(),
+        }
+    }
+
+    /// Makes the records of `host` follow its link. An agent starts over the
+    /// shared connection of the host, so the host monitor is started for it
+    /// (it does not prompt or reset a link in use), and a drop of that
+    /// connection is then seen: the records stay and go stale (9.2-R13).
+    pub(crate) async fn watch_host(
+        &self,
+        hosts: &crate::hosts::Hosts,
+        links: &crate::host_links::SavedLinks,
+        host: &HostRef,
+    ) {
+        let HostRef::Saved(id) = host else {
+            return;
+        };
+        if let Some(monitor) = crate::host_links::start_after_open(hosts, links, id).await {
+            tauri::async_runtime::spawn(monitor);
+        }
+        let Some(status) = links.status(id) else {
+            return;
+        };
+        let mut watching = self.watching.lock().unwrap_or_else(PoisonError::into_inner);
+        watching.retain(|_, task| !task.is_finished());
+        if !watching.contains_key(id) {
+            watching.insert(id.clone(), self.sessions.watch_link(id.clone(), status));
         }
     }
 
@@ -598,17 +627,39 @@ impl TryFrom<AgentStartView> for StartRequest {
 #[specta::specta]
 pub(crate) async fn agent_start(
     agents: State<'_, AgentsState>,
+    hosts: State<'_, crate::hosts::Hosts>,
+    links: State<'_, Arc<crate::host_links::SavedLinks>>,
     request: AgentStartView,
 ) -> Result<AgentKeyView, CommandError> {
-    let request = request.try_into()?;
+    let request: StartRequest = request.try_into()?;
+    let host = request.host.clone();
     let sessions = Arc::clone(&agents.sessions);
     // The start runs on its own task: a call that is dropped between the
     // host making the session and the record being made would otherwise
     // leave a session running that the list does not show.
-    let key = tauri::async_runtime::spawn(async move { sessions.start(request).await })
+    let started = tauri::async_runtime::spawn(async move { sessions.start(request).await })
         .await
-        .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))??;
-    Ok((&key).into())
+        .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
+    followed(&agents, &hosts, &links, &host, &started).await;
+    Ok((&started?).into())
+}
+
+/// A start that made a session, or may have, puts the host's records on its
+/// link: a drop of the link is seen for them.
+async fn followed(
+    agents: &AgentsState,
+    hosts: &crate::hosts::Hosts,
+    links: &crate::host_links::SavedLinks,
+    host: &HostRef,
+    started: &Result<SessionKey, AgentError>,
+) {
+    let may_exist = matches!(
+        started,
+        Err(AgentError::Runtime(AgentRuntimeError::MayExist(_)))
+    );
+    if started.is_ok() || may_exist {
+        agents.watch_host(hosts, links, host).await;
+    }
 }
 
 /// Streams the Agents list of every host: every row, then each change.
@@ -659,15 +710,19 @@ pub(crate) async fn agent_cancel(
 #[specta::specta]
 pub(crate) async fn agent_resume(
     agents: State<'_, AgentsState>,
+    hosts: State<'_, crate::hosts::Hosts>,
+    links: State<'_, Arc<crate::host_links::SavedLinks>>,
     key: AgentKeyView,
 ) -> Result<AgentKeyView, CommandError> {
     let old: SessionKey = key.try_into()?;
+    let host = old.host.clone();
     let sessions = Arc::clone(&agents.sessions);
     // As a start: it runs to its record even if this call is dropped.
-    let key = tauri::async_runtime::spawn(async move { sessions.resume(&old).await })
+    let started = tauri::async_runtime::spawn(async move { sessions.resume(&old).await })
         .await
-        .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))??;
-    Ok((&key).into())
+        .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
+    followed(&agents, &hosts, &links, &host, &started).await;
+    Ok((&started?).into())
 }
 
 /// This device showed the session's result to the user.

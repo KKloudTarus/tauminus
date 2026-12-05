@@ -57,10 +57,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tauminus_domain::agent_gate::{self, Refusal};
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::agent_status::{AgentState, Evidence, HostTime, Source};
-use tauminus_domain::{AgentRef, HostRef, PaneId, ProjectId, SessionId, SessionKey};
+use tauminus_domain::{AgentRef, HostId, HostRef, PaneId, ProjectId, SessionId, SessionKey};
 use thiserror::Error;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
+use crate::host_links::LinkStatus;
 use crate::ports::{AgentRuntime, AgentRuntimeError, AgentStart, JournalItem, PaneSignal};
 use crate::session::SessionManager;
 
@@ -737,6 +738,39 @@ impl AgentSessions {
     /// a session flags it, so no password or agent forwarding goes to it.
     pub fn is_agent(&self, key: &SessionKey) -> bool {
         self.book().records.contains_key(key)
+    }
+
+    /// Follows the link to `host`: every time it stops being usable the
+    /// host's records go stale (9.2-R13), once per loss and never removed, and
+    /// when the link's owner drops the host, the runtime forgets what it kept
+    /// of unconfirmed starts there. The task holds the use case weakly and
+    /// ends with the link's status channel.
+    pub fn watch_link(
+        self: &Arc<Self>,
+        host: HostId,
+        mut status: watch::Receiver<LinkStatus>,
+    ) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut was_lost = false;
+            loop {
+                let lost = status.borrow_and_update().is_lost();
+                let Some(sessions) = weak.upgrade() else {
+                    return;
+                };
+                if lost && !was_lost {
+                    sessions.link_lost(&HostRef::Saved(host.clone()));
+                }
+                was_lost = lost;
+                drop(sessions);
+                if status.changed().await.is_err() {
+                    if let Some(sessions) = weak.upgrade() {
+                        sessions.runtime.host_removed(&HostRef::Saved(host.clone()));
+                    }
+                    return;
+                }
+            }
+        })
     }
 
     /// Every row now.

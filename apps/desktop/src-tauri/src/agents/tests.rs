@@ -432,6 +432,16 @@ mod runtime {
         assert_eq!(first["runtimeId"], "$1");
         assert_eq!(second["runtimeId"], "$2");
 
+        // The host's records follow its link from the first start on.
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        assert!(
+            state
+                .watching
+                .lock()
+                .unwrap()
+                .contains_key(&HostId::parse("web").unwrap())
+        );
+
         call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
         let seen = wait_for(&events, |seen| !seen.is_empty());
         assert_eq!(seen[0]["kind"], "rows");
@@ -446,10 +456,17 @@ mod runtime {
 
         // A start after the subscription arrives as one change.
         let third = call(&app, "agent_start", start_request("codex", "web-app")).unwrap();
-        let seen = wait_for(&events, |seen| seen.len() >= 2);
-        assert_eq!(seen[1]["kind"], "row");
-        assert_eq!(seen[1]["row"]["key"], third);
-        assert_eq!(seen[1]["row"]["cli"], "codex");
+        // (The host cannot be reached here, so its link reports loss and rows
+        // of the host also change to stale; the new one is among the changes.)
+        let seen = wait_for(&events, |seen| {
+            seen.iter()
+                .any(|event| event["kind"] == "row" && event["row"]["key"] == third)
+        });
+        let changed = seen
+            .iter()
+            .find(|event| event["kind"] == "row" && event["row"]["key"] == third)
+            .unwrap();
+        assert_eq!(changed["row"]["cli"], "codex");
 
         // The host saw the plan as words, with the two launch tokens, and
         // each session its own.
@@ -530,6 +547,11 @@ mod runtime {
         let key = on("web", "claude-code").unwrap();
         assert_eq!(key["hostId"], "web");
         assert_eq!(tmux.starts.lock().unwrap().len(), 1);
+        // A refused start put no host on watch: only the one that started.
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let watching = state.watching.lock().unwrap();
+        assert!(watching.contains_key(&HostId::parse("web").unwrap()));
+        assert!(!watching.contains_key(&HostId::parse("prod").unwrap()));
     }
 
     #[tokio::test]
