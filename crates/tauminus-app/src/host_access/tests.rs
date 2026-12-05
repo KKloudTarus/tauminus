@@ -5274,6 +5274,93 @@ async fn round9_saved_git_head_comparison_matches_git_file_mode() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn saved_unstage_preserves_unselected_index_entries_on_file_directory_conflicts() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tauminus_domain::ProjectId;
+
+    for restore_child in [false, true] {
+        let repo = SavedGitFixture::new(&format!("unstage-conflict-{restore_child}")).await;
+        let (selected, concurrent) = if restore_child {
+            std::fs::create_dir(repo.root.join("target")).unwrap();
+            ("target/child", "target")
+        } else {
+            ("target", "target/child")
+        };
+        std::fs::write(repo.root.join(selected), "base\n").unwrap();
+        std::fs::write(repo.root.join("also"), "base\n").unwrap();
+        repo.git(&["add", "--", "also", selected]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(repo.root.join(selected), "first staged change\n").unwrap();
+        std::fs::write(repo.root.join("also"), "keep this staged\n").unwrap();
+        repo.git(&["add", "--", "also", selected]).await;
+
+        // ls-tree reads the entry to restore after selection validation. Let a
+        // second Git client stage the conflicting entry before the transaction.
+        let bin = repo.home.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let wrapper = bin.join("git");
+        std::fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+set -eu
+PATH=${PATH#*:}; export PATH
+case " $* " in
+    *" ls-tree -z "*" -- also target "|*" ls-tree -z "*" -- also target/child ")
+        git "$@"
+        test ! -e "$HOME/writer-done" || exit 0
+        cd "$HOME/../checkout"
+        unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
+        if test -d target; then
+            rm target/child && rmdir target
+            file=target
+        else
+            rm target && mkdir target
+            file=target/child
+        fi
+        printf 'independently staged\n' > "$file"
+        git add -A
+        printf 'newer worktree edit\n' > "$file"
+        touch "$HOME/writer-done"
+        ;;
+    *) exec git "$@" ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = repo
+            .git
+            .unstage(
+                &ProjectId::home(),
+                &repo.scope,
+                &["also".into(), selected.into()],
+            )
+            .await;
+        assert!(
+            repo.home.join("writer-done").exists(),
+            "{selected}: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(repo.root.join(concurrent)).unwrap(),
+            b"newer worktree edit\n"
+        );
+        assert_eq!(
+            repo.git(&["ls-files", "-z"]).await,
+            format!("also\0{concurrent}\0").as_bytes(),
+            "{selected}: {result:?}"
+        );
+        assert_eq!(
+            repo.git(&["show", &format!(":{concurrent}")]).await,
+            b"independently staged\n"
+        );
+        assert!(result.is_err(), "{selected}: {result:?}");
+        assert_eq!(repo.git(&["show", ":also"]).await, b"keep this staged\n");
+        assert!(!repo.root.join(".git/index.lock").exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn round7_saved_git_unstage_holds_ref_locks_after_update_index() {
     use std::os::unix::fs::PermissionsExt as _;
     use tauminus_domain::ProjectId;

@@ -419,6 +419,12 @@ async fn run_local(
             .env
             .push(("GIT_INDEX_FILE".into(), index.to_owned()));
     }
+    if let Some(metadata) = &request.git_index_transaction
+        && let Some(failed) =
+            guard_index_restores(&request, metadata, deadline, cancellation.as_mut()).await?
+    {
+        return Ok(failed);
+    }
     if request.git_snapshot.is_some() {
         verify_pins(&request.pins)?;
     }
@@ -455,6 +461,70 @@ async fn run_local(
     let output = run_local_process(request, deadline, cancellation, transaction.as_ref()).await;
     drop(snapshot);
     output
+}
+
+/// Git's --index-info allows a restored file to displace unselected index entries.
+/// Try restorations on the locked private index first, with replacement disabled.
+async fn guard_index_restores(
+    request: &ExecRequest,
+    metadata: &GitIndexTransaction,
+    deadline: tokio::time::Instant,
+    cancellation: impl Future<Output = ()>,
+) -> Result<Option<ExecOutput>, ExecError> {
+    tokio::pin!(cancellation);
+    let mut records = request
+        .stdin
+        .as_deref()
+        .unwrap_or_default()
+        .split(|b| *b == 0)
+        .peekable();
+    while records.peek().is_some() {
+        let mut args = vec![
+            "git".into(),
+            "--git-dir".into(),
+            metadata.git_dir.clone(),
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+            "-c".into(),
+            "core.splitIndex=false".into(),
+            "-c".into(),
+            if cfg!(windows) {
+                "core.hooksPath=NUL".into()
+            } else {
+                "core.hooksPath=/dev/null".into()
+            },
+            "update-index".into(),
+            "--add".into(),
+        ];
+        let mut bytes = 0;
+        for record in records.by_ref() {
+            if record.is_empty() || record.starts_with(b"0 ") {
+                continue;
+            }
+            let (header, path) = std::str::from_utf8(record)
+                .ok()
+                .and_then(|record| record.split_once('\t'))
+                .ok_or_else(|| ExecError::Spawn("invalid Git index record".into()))?;
+            let (mode, oid) = header
+                .split_once(' ')
+                .ok_or_else(|| ExecError::Spawn("invalid Git index record".into()))?;
+            args.extend(["--cacheinfo".into(), format!("{mode},{oid},{path}")]);
+            bytes += record.len() + 16;
+            if bytes >= 8192 {
+                break;
+            }
+        }
+        if bytes > 0 {
+            let mut guard = ExecRequest::new(args).with_stderr(request.max_stderr);
+            guard.env.clone_from(&request.env);
+            guard.env_remove.clone_from(&request.env_remove);
+            let out = run_local_process(guard, deadline, cancellation.as_mut(), None).await?;
+            if out.code != Some(0) {
+                return Ok(Some(out));
+            }
+        }
+    }
+    Ok(None)
 }
 
 async fn run_local_process(
@@ -5198,6 +5268,77 @@ exec git "$@"
                 assert!(outcome.is_err(), "{tag}: {outcome:?}");
                 assert_eq!(before, after, "{tag}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn unstage_preserves_unselected_index_entries_on_file_directory_conflicts() {
+        for restore_child in [false, true] {
+            let repo = GitTestRepo::new(&format!("unstage-conflict-{restore_child}")).await;
+            let parent = repo.0.join("target");
+            let child = parent.join("child");
+            let (selected, concurrent) = if restore_child {
+                std::fs::create_dir(&parent).unwrap();
+                ("target/child", "target")
+            } else {
+                ("target", "target/child")
+            };
+            std::fs::write(repo.0.join(selected), "base\n").unwrap();
+            std::fs::write(repo.0.join("also"), "base\n").unwrap();
+            repo.git(&["add", "--", "also", selected]).await;
+            repo.git(&["commit", "-qm", "base"]).await;
+            std::fs::write(repo.0.join(selected), "first staged change\n").unwrap();
+            std::fs::write(repo.0.join("also"), "keep this staged\n").unwrap();
+            repo.git(&["add", "--", "also", selected]).await;
+            let root = repo.0.clone();
+            let adapter =
+                ObserveGit::intercept("update-index", Some("--index-info"), true, async move {
+                    if restore_child {
+                        std::fs::remove_file(&child).unwrap();
+                        std::fs::remove_dir(&parent).unwrap();
+                    } else {
+                        std::fs::remove_file(&parent).unwrap();
+                        std::fs::create_dir(&parent).unwrap();
+                    }
+                    let file = root.join(concurrent);
+                    std::fs::write(&file, "independently staged\n").unwrap();
+                    assert!(
+                        Command::new("git")
+                            .arg("-C")
+                            .arg(&root)
+                            .args(["add", "-A"])
+                            .status()
+                            .await
+                            .unwrap()
+                            .success()
+                    );
+                    std::fs::write(&file, "newer worktree edit\n").unwrap();
+                    Ok(())
+                });
+            let git = tauminus_app::GitChanges::new(Arc::new(adapter));
+            let result = git
+                .unstage(
+                    &tauminus_domain::ProjectId::home(),
+                    &repo.scope(),
+                    &["also".into(), selected.into()],
+                )
+                .await;
+            assert_eq!(
+                std::fs::read(repo.0.join(concurrent)).unwrap(),
+                b"newer worktree edit\n"
+            );
+            assert_eq!(
+                repo.git(&["ls-files", "-z"]).await,
+                format!("also\0{concurrent}\0").as_bytes(),
+                "{selected}: {result:?}"
+            );
+            assert_eq!(
+                repo.git(&["show", &format!(":{concurrent}")]).await,
+                b"independently staged\n"
+            );
+            assert!(result.is_err(), "{selected}: {result:?}");
+            assert_eq!(repo.git(&["show", ":also"]).await, b"keep this staged\n");
+            assert!(!repo.0.join(".git/index.lock").exists());
         }
     }
 

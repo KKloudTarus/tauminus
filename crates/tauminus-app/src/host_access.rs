@@ -2150,7 +2150,11 @@ fn extended_remote_command(
         ));
     }
     if buffered {
-        append_atomic_input(&mut script, request.stdin.as_ref().map_or(0, Vec::len));
+        append_atomic_input(
+            &mut script,
+            request.stdin.as_ref().map_or(0, Vec::len),
+            transaction.is_some(),
+        );
     }
     if !request.pins.is_empty()
         || !request.dispatch_pins.is_empty()
@@ -2250,6 +2254,8 @@ fn append_remote_index_transaction(
         return Err(pin_changed());
     }
     script.push_str("gd=$1; cdpath=$2; ref=$3; shift 3; gi=$gd/index; check_pins() { ");
+    let env_words = words.len() - request.argv.len();
+    let pins = request.pins.len() + request.dispatch_pins.len();
     append_remote_pins(
         script,
         words,
@@ -2285,18 +2291,28 @@ fn append_remote_index_transaction(
         script,
         concat!(
             r#"copy_git_file "$gi" "$ti/index"; had_index=; if test -f "$ti/index"; then had_index=1; fi; "#,
-            r#"run_index() {{ shift {}; GIT_INDEX_FILE=$ti/index "$@" <&3 3<&-; }}; "#,
+            // Git's --index-info permits D/F replacements. Restore the same entries
+            // first using --cacheinfo, which refuses such conflicts by default.
+            // Pass the same env executable, removals, and overrides to the guard as
+            // to update-index. Its positional parameters are individual argv words.
+            r#"guard_index() {{ shift {pins}; total=$#; remaining={env_words}; for word do set -- "$@" "$word"; remaining=$((remaining-1)); test "$remaining" -gt 0 || break; done; shift "$total"; "#,
+            r#""$@" xargs -0 -n 64 sh -c 'gd=$1; shift; count=$#; set -- "$@" git --git-dir "$gd" -c core.fsmonitor=false -c core.splitIndex=false -c core.hooksPath=/dev/null update-index --add; changed=; "#,
+            "tab=$(printf \"\\t\"); ",
+            r#"while test "$count" -gt 0; do record=$1; shift; count=$((count-1)); case "$record" in "0 "*) continue;; esac; header=${{record%%"$tab"*}}; path=${{record#*"$tab"}}; mode=${{header%% *}}; oid=${{header#* }}; set -- "$@" --cacheinfo "$mode,$oid,$path"; changed=1; done; test -z "$changed" || "$@"' sh "$gd" <&4; }}; "#,
+            r#"GIT_INDEX_FILE=$ti/index guard_index "$@" || exit 125; exec 4<&-; "#,
+            r#"run_index() {{ shift {pins}; GIT_INDEX_FILE=$ti/index "$@" <&3 3<&-; }}; "#,
             r#"run_index "$@" || exit $?; check_pins "$@"; "#,
             r#"if test -f "$ti/index" && ! test -L "$ti/index"; then "#,
             r#"! test -L "$gi" && {{ ! test -e "$gi" || test -f "$gi"; }} && mv -f -- "$ti/index" "$gi" || exit 125; "#,
             r#"else test -z "$had_index" && ! test -e "$gi" && ! test -L "$gi" || exit 125; fi; exit 0"#,
         ),
-        request.pins.len() + request.dispatch_pins.len()
+        pins = pins,
+        env_words = env_words
     );
     Ok(())
 }
 
-fn append_atomic_input(script: &mut String, stdin_len: usize) {
+fn append_atomic_input(script: &mut String, stdin_len: usize, replay_index: bool) {
     use std::fmt::Write as _;
     let _ = write!(
         script,
@@ -2307,12 +2323,16 @@ fn append_atomic_input(script: &mut String, stdin_len: usize) {
             r#"payload=$(mktemp "$input_dir/tm-in.XXXXXX") && head -c {} <"$tmpsrc" >"$payload" || exit 125; "#,
             r#"bytes=$(wc -c <"$payload") && test "$((bytes))" = "{}" || exit 125; "#,
             r#"rm -f -- "$tmpsrc" || exit 125; tmpsrc=; "#,
-            r#"exec 3<"$payload" && rm -f -- "$payload" || exit 125; payload=; "#,
+            r#"exec 3<"$payload" || exit 125; "#,
         ),
         stdin_len + 1,
         stdin_len,
         stdin_len,
     );
+    if replay_index {
+        script.push_str(r#"exec 4<"$payload" || exit 125; "#);
+    }
+    script.push_str(r#"rm -f -- "$payload" || exit 125; payload=; "#);
 }
 
 fn append_remote_pins<'a>(
