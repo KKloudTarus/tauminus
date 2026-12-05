@@ -4597,3 +4597,241 @@ async fn a_detach_with_a_full_queue_ends_the_panes_and_returns_their_slots() {
     drop(world);
     until("no task is left", || alive_tasks() <= before).await;
 }
+
+/// How many times the view was told window `window` has pane `pane`.
+fn told_times(world: &World, window: u32, pane: u32) -> usize {
+    world
+        .topology
+        .events()
+        .iter()
+        .filter(|e| {
+            matches!(e, TopologyEvent::Window(w)
+                if w.window == WindowId(window) && w.pane == PaneId(pane))
+        })
+        .count()
+}
+
+/// Windows 1 and 2 are shown. Window 3 is created, window 1's pane is swapped
+/// into it and window 1 is closed: the host has `@2 %2` and `@3 %1`.
+async fn a_created_window_takes_the_pane_of_a_closed_one()
+-> (World, ControlId, Vec<(SessionId, Sink)>) {
+    let world = windows_world(2);
+    let control = world.open().await.unwrap().control;
+    let shown = visible(&world, control, 2).await;
+    {
+        let mut state = world.tmux.state();
+        state.windows.push("@3 %3 1 w3".to_owned());
+        state.screens.insert(3, vec!["screen of 3".to_owned()]);
+        state.windows.retain(|w| !w.starts_with("@1 "));
+        let at = state
+            .windows
+            .iter()
+            .position(|w| w.starts_with("@3 "))
+            .unwrap();
+        state.windows[at] = "@3 %1 1 w3".to_owned();
+    }
+    (world, control, shown)
+}
+
+async fn the_new_window_is_published_and_attachable(
+    world: &World,
+    control: ControlId,
+    first: &(SessionId, Sink),
+) {
+    until("window 3 is told its pane", || told_times(world, 3, 1) >= 1).await;
+    assert_eq!(told_times(world, 3, 1), 1);
+    // The closed window's session ended with its entry.
+    until("window 1's session ends", || {
+        !lock(&first.1.exits).is_empty()
+    })
+    .await;
+    // The late or early close of window 1 leaves window 3's pane alone.
+    let (id, sink) = attach_told(world, control, 3, PaneId(1)).await.unwrap();
+    until("window 3 shows pane 1", || {
+        sink.text().contains("screen of 1")
+    })
+    .await;
+    world.sessions.write(id, "in3".into()).await.unwrap();
+    until("its keys reach pane 1", || {
+        world
+            .tmux
+            .state()
+            .keys
+            .get(&1)
+            .is_some_and(|k| k.ends_with(b"in3"))
+    })
+    .await;
+    assert!(lock(&sink.exits).is_empty());
+    assert_eq!(told_times(world, 3, 1), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_window_holding_the_pane_of_a_window_not_listed_is_published_before_the_close() {
+    let (world, control, shown) = a_created_window_takes_the_pane_of_a_closed_one().await;
+    // The listing of windows 2 and 3 comes first, and window 1's close later.
+    world.tmux.emit(b"%window-add @3\n").await;
+    until("window 3 is tracked", || {
+        lock(&lock(&world.tmuxes.controls)[&control].windows).contains_key(&WindowId(3))
+    })
+    .await;
+    world.tmux.emit(b"%window-close @1\n").await;
+    until("the close is read", || {
+        world
+            .topology
+            .events()
+            .iter()
+            .any(|e| matches!(e, TopologyEvent::Closed { window } if *window == WindowId(1)))
+    })
+    .await;
+    the_new_window_is_published_and_attachable(&world, control, &shown[0]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_window_holding_the_pane_of_a_closed_window_is_published_after_the_close() {
+    let (world, control, shown) = a_created_window_takes_the_pane_of_a_closed_one().await;
+    // The close comes first, and the listing after it.
+    world.tmux.emit(b"%window-close @1\n").await;
+    until("the close is read", || {
+        world
+            .topology
+            .events()
+            .iter()
+            .any(|e| matches!(e, TopologyEvent::Closed { window } if *window == WindowId(1)))
+    })
+    .await;
+    world.tmux.emit(b"%window-add @3\n").await;
+    the_new_window_is_published_and_attachable(&world, control, &shown[0]).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Life3 {
+    /// The host creates window 3 (pane 3), announced by nothing yet.
+    Create,
+    /// The host swaps the panes of windows 1 and 3.
+    Swap,
+    /// The host closes window 1, announced by nothing yet.
+    CloseOne,
+    /// tmux announces window 3, so the app lists the windows.
+    Relist,
+    /// tmux announces the close of window 1.
+    LateClose,
+}
+
+const LIFE3: [Life3; 5] = [
+    Life3::Create,
+    Life3::Swap,
+    Life3::CloseOne,
+    Life3::Relist,
+    Life3::LateClose,
+];
+
+fn host_has(world: &World, window: u32) -> bool {
+    world
+        .tmux
+        .state()
+        .windows
+        .iter()
+        .any(|w| w.starts_with(&format!("@{window} ")))
+}
+
+/// One ordering of creating window 3, swapping its pane with window 1's,
+/// closing window 1, listings and the late announcement of the close, over
+/// windows 1 and 2 shown. The rule: once every announcement has come and the
+/// listings settled, each window the host has is tracked with the pane the host
+/// gives it, and no window was told the same pane twice in a row.
+async fn run_life3(moves: &[Life3]) {
+    let world = windows_world(2);
+    let control = world.open().await.unwrap().control;
+    let _shown = visible(&world, control, 2).await;
+    let mut closed_announced = false;
+    for mv in moves {
+        match mv {
+            Life3::Create => {
+                if !host_has(&world, 3) {
+                    let mut state = world.tmux.state();
+                    state.windows.push("@3 %3 1 w3".to_owned());
+                    state.screens.insert(3, vec!["screen of 3".to_owned()]);
+                }
+            }
+            Life3::Swap => {
+                if host_has(&world, 3) && host_has(&world, 1) {
+                    let (a, c) = (host_pane_of(&world, 1).0, host_pane_of(&world, 3).0);
+                    assign_host_panes(&world, &[(1, c), (3, a)]);
+                }
+            }
+            Life3::CloseOne => world.tmux.state().windows.retain(|w| !w.starts_with("@1 ")),
+            Life3::Relist => world.tmux.emit(b"%window-add @2\n").await,
+            Life3::LateClose => {
+                if !host_has(&world, 1) && !closed_announced {
+                    closed_announced = true;
+                    world.tmux.emit(b"%window-close @1\n").await;
+                }
+            }
+        }
+    }
+    // Every announcement comes.
+    if !host_has(&world, 1) && !closed_announced {
+        world.tmux.emit(b"%window-close @1\n").await;
+    }
+    world.tmux.emit(b"%window-add @2\n").await;
+    announce_layout(&world, &[2]).await;
+    let existing: Vec<u32> = (1..=3).filter(|w| host_has(&world, *w)).collect();
+    until(&format!("{moves:?}: every window is tracked"), || {
+        let client = Arc::clone(&lock(&world.tmuxes.controls)[&control]);
+        let windows = lock(&client.windows);
+        (1..=3).all(|w| {
+            if host_has(&world, w) {
+                windows.get(&WindowId(w)) == Some(&host_pane_of(&world, w))
+            } else {
+                !windows.contains_key(&WindowId(w))
+            }
+        })
+    })
+    .await;
+    for window in &existing {
+        until(&format!("{moves:?}: window {window} told"), || {
+            *window == 2 || told_pane(&world, *window) == host_pane_of(&world, *window)
+        })
+        .await;
+    }
+    // Told once for each pane it had in a row, never twice.
+    let events = world.topology.events();
+    for window in 1..=3u32 {
+        let panes: Vec<PaneId> = events
+            .iter()
+            .filter_map(|e| match e {
+                TopologyEvent::Window(w) if w.window == WindowId(window) => Some(w.pane),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            panes.windows(2).all(|pair| pair[0] != pair[1]),
+            "{moves:?}: window {window} told twice in a row: {panes:?}"
+        );
+    }
+    if existing.contains(&3) {
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TopologyEvent::Window(w) if w.window == WindowId(3))),
+            "{moves:?}: window 3 never published"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_ordering_of_create_swap_close_and_listings_tracks_and_publishes_each_window_once() {
+    let mut frontier: Vec<Vec<Life3>> = vec![vec![]];
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for prefix in &frontier {
+            for mv in LIFE3 {
+                let mut sequence = prefix.clone();
+                sequence.push(mv);
+                run_life3(&sequence).await;
+                next.push(sequence);
+            }
+        }
+        frontier = next;
+    }
+}

@@ -27,7 +27,7 @@
 //! is paused too, so it costs the link nothing. `%N:off`, which stops
 //! tmux reading the pane, is never sent: it crashed tmux 3.4 under a flood.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::time::Duration;
@@ -1468,7 +1468,7 @@ impl Control {
     /// (refused), whether or not its new pane is held by a session that is
     /// about to end, and a window new to the
     /// tracking unless an attach holds its pane already. O(n) for n listed.
-    fn follow_windows(&self, infos: &[WindowInfo]) -> Vec<TabWindow> {
+    fn follow_windows(&self, infos: &[WindowInfo], complete: bool) -> Vec<TabWindow> {
         let _tracking = lock(&self.extras);
         let mut changed: Vec<(&WindowInfo, PaneId)> = Vec::new();
         let mut fresh: Vec<&WindowInfo> = Vec::new();
@@ -1497,6 +1497,21 @@ impl Control {
                 }
             }
         }
+        // A pane a new binding takes may still be the entry of a window that is
+        // not in a complete listing: tmux closed it, and its close was not
+        // announced yet. That window is gone now, so its entry ends here and
+        // the late announcement finds nothing of the pane to end. A holder
+        // that is in the listing is a window of this same step.
+        if complete {
+            let listed: HashSet<WindowId> = infos.iter().map(|i| i.window).collect();
+            for info in changed
+                .iter()
+                .map(|(info, _)| *info)
+                .chain(fresh.iter().copied())
+            {
+                self.retire_holder_of(info, &listed);
+            }
+        }
         let mut told = Vec::new();
         let tabbed = |info: &WindowInfo| TabWindow {
             window: info.window,
@@ -1514,19 +1529,37 @@ impl Control {
                 continue;
             }
             let window = tabbed(info);
-            let (_, in_use) = self.add(&window, false);
-            // The pane is one an attach holds or a session shows: the view has it.
-            if !in_use {
-                told.push(window);
-            }
+            self.add(&window, false);
+            // A new window is told whatever its pane was held by: a holder
+            // still listed ended with the step, and one that is not was just
+            // retired.
+            told.push(window);
         }
         told
+    }
+
+    /// Ends the entry of the window that holds `info`'s pane while it is not
+    /// in `listed`. The caller holds the tracking lock.
+    fn retire_holder_of(&self, info: &WindowInfo, listed: &HashSet<WindowId>) {
+        let holder = lock(&self.windows)
+            .iter()
+            .find(|(window, pane)| **pane == info.pane && !listed.contains(window))
+            .map(|(window, _)| *window);
+        let Some(holder) = holder else { return };
+        lock(&self.windows).remove(&holder);
+        let old = lock(&self.panes).remove(&info.pane);
+        if let Some(old) = old {
+            let effects = transition(&mut lock(&old.state), Event::TopologyReplaced);
+            if effects.contains(&Effect::EndSession) {
+                old.end(TerminalEvent::Exited { code: None });
+            }
+        }
     }
 
     /// [`Control::follow_windows`] for one window.
     #[cfg(test)]
     fn follow_window(&self, info: &WindowInfo) -> Option<TabWindow> {
-        self.follow_windows(std::slice::from_ref(info)).pop()
+        self.follow_windows(std::slice::from_ref(info), false).pop()
     }
 
     /// What to do once no pane is shown. With no window left in tmux there
@@ -1969,7 +2002,7 @@ impl Reader {
             let _ = self.topology.send(TopologyEvent::Total { total });
         }
         let infos: Vec<WindowInfo> = lines.iter().filter_map(|l| WindowInfo::parse(l)).collect();
-        for window in control.follow_windows(&infos) {
+        for window in control.follow_windows(&infos, true) {
             let _ = self.topology.send(TopologyEvent::Window(window));
         }
     }
