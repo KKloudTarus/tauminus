@@ -64,6 +64,9 @@ struct Runtime {
     kind: String,
     state: String,
     version: Option<String>,
+    /// When this runtime was last read. Absent in rows written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_ms: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,11 +79,18 @@ struct Session {
     attached: u32,
     windows: Vec<Win>,
     panes: Vec<Pane>,
+    /// The Herdr space of a Herdr terminal. Absent in rows written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    space: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    metadata_unavailable: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Win {
     index: u32,
+    #[serde(default)]
+    id: Option<u32>,
     name: String,
     start_dir: Option<String>,
     current_dir: Option<String>,
@@ -140,6 +150,7 @@ fn encode(sessions: &HostSessions) -> Result<String, StateError> {
                 kind: kind_code(r.kind).to_owned(),
                 state: r.state.code().to_owned(),
                 version: r.version.clone(),
+                observed_ms: r.observed_ms,
             })
             .collect(),
         sessions: sessions.sessions.iter().map(session).collect(),
@@ -166,6 +177,7 @@ fn session(record: &SessionRecord) -> Session {
             .iter()
             .map(|w| Win {
                 index: w.index,
+                id: w.id,
                 name: w.name.clone(),
                 start_dir: w.start_dir.clone(),
                 current_dir: w.current_dir.clone(),
@@ -183,6 +195,8 @@ fn session(record: &SessionRecord) -> Session {
                 current_dir: p.current_dir.clone(),
             })
             .collect(),
+        space: record.space.clone(),
+        metadata_unavailable: record.metadata_unavailable,
     }
 }
 
@@ -225,6 +239,7 @@ fn decode(host: &HostRef, payload: &str) -> Result<HostSessions, StateError> {
             kind,
             state,
             version: r.version,
+            observed_ms: r.observed_ms,
         });
     }
     let mut seen = HashSet::new();
@@ -262,6 +277,9 @@ fn record(host: &HostRef, s: Session) -> Result<SessionRecord, StateError> {
     let instance = RuntimeInstance::parse(&s.instance).map_err(|_| corrupt())?;
     let runtime_id = RuntimeId::parse(&s.id).map_err(|_| corrupt())?;
     if !plain(&s.name, MAX_NAME_CHARS)
+        || s.space
+            .as_deref()
+            .is_some_and(|space| space.is_empty() || !plain(space, MAX_NAME_CHARS))
         || s.windows.len() > MAX_LINES
         || s.panes.len() > MAX_LINES
         || s.windows.iter().any(|w| {
@@ -290,6 +308,7 @@ fn record(host: &HostRef, s: Session) -> Result<SessionRecord, StateError> {
                 .into_iter()
                 .map(|w| Window {
                     index: w.index,
+                    id: w.id,
                     name: w.name,
                     start_dir: w.start_dir,
                     current_dir: w.current_dir,
@@ -310,6 +329,8 @@ fn record(host: &HostRef, s: Session) -> Result<SessionRecord, StateError> {
                 current_dir: p.current_dir,
             })
             .collect(),
+        space: s.space,
+        metadata_unavailable: s.metadata_unavailable,
     })
 }
 

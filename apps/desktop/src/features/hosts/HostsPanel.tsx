@@ -69,10 +69,17 @@ import {
   type PageState,
   type SessionList,
   type SessionRef,
+  HERDR_ATTACH_LATER,
+  HERDR_CLIENTS,
+  herdrAttachCommand,
   indexSessions,
+  isSpaceProject,
+  spaceProjects,
 } from "./session-rows.ts";
+import { projectKey } from "./tree-state.ts";
 import { messageOf } from "./hosts-store.ts";
 import { ImportMenu } from "./ImportMenu.tsx";
+import { AssignSessionDialog, DiscoveredSessionInfo } from "./AssignSessionDialog.tsx";
 import { ProjectDialog, type ProjectDialogMode } from "./ProjectDialog.tsx";
 import { NEEDS_HOST_LINK, ProjectRowMenu, RemoveProjectDialog } from "./ProjectRowMenu.tsx";
 import { orderHosts } from "./reorder.ts";
@@ -95,10 +102,10 @@ const noSubscribe = () => noop;
 const noSnapshot = () => NO_INVENTORY;
 const NO_KEYS: ReadonlySet<string> = new Set();
 const NO_TAB_SESSIONS: ReadonlyMap<string, string> = new Map();
-/** Why Assign is off until the Assign session dialog exists. */
-export const ASSIGN_LATER = "Available with Assign session";
-/** Why Session info and End session are off for a row, which is no tab. */
-export const SESSION_ACTIONS_LATER = "Available with Session info and End session";
+/** Ending a discovered session is a separate runtime action. */
+const END_SESSION_LATER = "Ending a discovered session is unavailable";
+/** Why a Herdr space shown as a project opens no tab until it is kept. */
+export const SPACE_NOT_KEPT = "Keep this Herdr space as a project to open tabs in it";
 
 interface HostsPanelProps {
   shell: AppShell;
@@ -158,6 +165,24 @@ export function HostsPanel({
   const [editing, setEditing] = useState<Editing | undefined>();
   const [cloud, setCloud] = useState(false);
   const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
+  const [sessionDialog, setSessionDialog] = useState<{
+    kind: "assign" | "info";
+    session: SessionRef;
+  }>();
+  const selected = sessionDialog?.session;
+  const selectedSession =
+    selected &&
+    inventory
+      .get(selected.host)
+      ?.view?.sessions.find((s) => s.instance === selected.instance && s.id === selected.id);
+  const closeSessionDialog = () => {
+    setSessionDialog(undefined);
+    requestAnimationFrame(() => {
+      if (!aside.current?.contains(document.activeElement)) {
+        aside.current?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]')?.focus();
+      }
+    });
+  };
   const [projectDialog, setProjectDialog] = useState<ProjectDialogMode>();
   // Until the list is in, a new project could not be told from one it holds.
   const projectsReady = projects.status === "ready";
@@ -268,8 +293,12 @@ export function HostsPanel({
         tabs
           .filter((tab) =>
             paneIds(tab.root).some((id) => {
-              const kind = shell.workspace.terminal(id)?.spec.kind;
-              return kind === "runtime" || kind === "runtime-new";
+              const spec = shell.workspace.terminal(id)?.spec;
+              // A Herdr session attaches by key too, and is no tmux tab.
+              return (
+                spec?.kind === "runtime-new" ||
+                (spec?.kind === "runtime" && !spec.key.instance.startsWith("herdr:"))
+              );
             }),
           )
           .map((tab) => tab.id),
@@ -295,9 +324,15 @@ export function HostsPanel({
       return new Map(before).set(id, { ...now, [list]: now[list] + 1 });
     });
   };
+  // The tree's projects: the stored ones, then the live Herdr spaces no project
+  // holds, each shown as a project of its host and stored only when kept.
+  const treeProjects = useMemo(
+    () => (projectsReady ? [...projects.projects, ...spaceProjects(inventory)] : projects.projects),
+    [projects.projects, projectsReady, inventory],
+  );
   const sessionRows = useMemo(
-    () => indexSessions(inventory, projects.projects, openKeys ?? NO_KEYS, projectsReady, pages),
-    [inventory, projects.projects, openKeys, projectsReady, pages],
+    () => indexSessions(inventory, treeProjects, openKeys ?? NO_KEYS, projectsReady, pages),
+    [inventory, treeProjects, openKeys, projectsReady, pages],
   );
   const lostTabs = useMemo(() => {
     const lost = new Set<string>();
@@ -323,6 +358,11 @@ export function HostsPanel({
    * tabs, a waiting one in the host's own; no mapping is stored for either.
    */
   const attachSession = (session: SessionRef, project: ProjectView | undefined) => {
+    // A Herdr session attaches with the Herdr client, which comes later.
+    if (session.runtime === "herdr") {
+      store.notify(HERDR_ATTACH_LATER);
+      return;
+    }
     if (session.witness === null) return;
     const result = shell.attachRuntimeSession(
       session.host,
@@ -333,7 +373,62 @@ export function HostsPanel({
     if (result.ok) onDone();
   };
 
-  const sessionEntries = (session: SessionRef, project: ProjectView | undefined): MenuEntry[] => [
+  const sessionActions = (session: SessionRef): MenuEntry[] => [
+    {
+      label: "Assign\u2026",
+      icon: <FolderPlus />,
+      run: () => setSessionDialog({ kind: "assign", session }),
+    },
+    "sep",
+    {
+      label: "Session info",
+      icon: <Info />,
+      run: () => setSessionDialog({ kind: "info", session }),
+    },
+    { label: "End session", icon: <Power />, danger: true, reason: END_SESSION_LATER },
+  ];
+
+  const sessionEntries = (session: SessionRef, project: ProjectView | undefined): MenuEntry[] =>
+    session.runtime === "herdr" ? herdrEntries(session) : tmuxEntries(session, project);
+
+  const herdrEntries = (session: SessionRef): MenuEntry[] => [
+    { label: "Attach", icon: <TerminalMark />, reason: HERDR_ATTACH_LATER },
+    // Which name the host has is not known here: both are offered.
+    ...HERDR_CLIENTS.map((client): MenuEntry => ({
+      label: `Copy ${client} attach command`,
+      icon: <Copy />,
+      run: () => shell.copyText(herdrAttachCommand(session, client)),
+    })),
+    ...sessionActions(session),
+  ];
+
+  /** Keeps a Herdr space the tree shows as a stored project with origin Herdr. */
+  const keepSpace = (project: ProjectView) => {
+    if (project.origin.kind !== "herdr") return;
+    void shell.projects
+      .add({
+        host: project.host,
+        path: project.path,
+        name: project.name,
+        origin: "herdr",
+        space: project.origin.space,
+      })
+      // A read places the sessions again: the stored project now holds the
+      // folder, so the space stops showing beside it.
+      .then(() => (project.host === null ? undefined : shell.inventory?.read(project.host)))
+      .catch((error: unknown) => {
+        store.notify(`Could not keep ${project.name} as a project: ${messageOf(error)}`);
+      });
+  };
+
+  const spaceEntries = (project: ProjectView): MenuEntry[] => [
+    { label: "Keep as project", icon: <FolderPlus />, run: () => keepSpace(project) },
+    { label: "New terminal", icon: <TerminalMark />, reason: SPACE_NOT_KEPT },
+    "sep",
+    { label: "Copy folder path", icon: <Copy />, run: () => shell.copyText(project.path) },
+  ];
+
+  const tmuxEntries = (session: SessionRef, project: ProjectView | undefined): MenuEntry[] => [
     session.witness === null
       ? {
           label: "Attach",
@@ -341,14 +436,15 @@ export function HostsPanel({
           reason: "This session has no creation time to check before it attaches",
         }
       : { label: "Attach", icon: <TerminalMark />, run: () => attachSession(session, project) },
-    { label: "Assign\u2026", icon: <FolderPlus />, reason: ASSIGN_LATER },
-    "sep",
-    { label: "Session info", icon: <Info />, reason: SESSION_ACTIONS_LATER },
-    { label: "End session", icon: <Power />, danger: true, reason: SESSION_ACTIONS_LATER },
+    ...sessionActions(session),
   ];
 
   const home = projects.projects.find((p) => p.host === null && p.id === HOME_PROJECT);
   const newTerminal = (project: ProjectView) => {
+    if (isSpaceProject(project.id)) {
+      store.notify(SPACE_NOT_KEPT);
+      return;
+    }
     if (shell.newTerminalIn(project).ok) onDone();
   };
 
@@ -580,7 +676,7 @@ export function HostsPanel({
       )}
       <HostTree
         hosts={hosts}
-        projects={projects.projects}
+        projects={treeProjects}
         tabs={tabRefs}
         tree={shell.tree}
         avatars={shell.avatars}
@@ -588,6 +684,7 @@ export function HostsPanel({
         sessions={sessionRows}
         lostTabs={lostTabs}
         onAttachSession={attachSession}
+        onAssignSession={(session) => setSessionDialog({ kind: "assign", session })}
         onShowMoreSessions={showMoreSessions}
         addProject={projectsReady}
         missingReason={
@@ -609,6 +706,11 @@ export function HostsPanel({
           defaultTitle: "Terminal",
         })}
         onSelectProject={(project) => {
+          // A space shown as a project has no tabs to show until it is kept.
+          if (isSpaceProject(project.id)) {
+            shell.tree.toggle(projectKey(project.id));
+            return;
+          }
           shell.selectProject(project);
           onDone();
         }}
@@ -635,18 +737,22 @@ export function HostsPanel({
             />
           ) : undefined
         }
-        renderProjectMenu={(project, host, props) => (
-          <ProjectRowMenu
-            key={project.id}
-            shell={shell}
-            project={project}
-            menu={props}
-            onOpenTerminal={() => newTerminal(project)}
-            onRename={() => setProjectDialog({ kind: "rename", project })}
-            onChangePath={() => setProjectDialog({ kind: "path", project })}
-            onRemove={() => setRemoving({ project, host: host.label })}
-          />
-        )}
+        renderProjectMenu={(project, host, props) =>
+          isSpaceProject(project.id) ? (
+            <Menu {...props} items={spaceEntries(project)} />
+          ) : (
+            <ProjectRowMenu
+              key={project.id}
+              shell={shell}
+              project={project}
+              menu={props}
+              onOpenTerminal={() => newTerminal(project)}
+              onRename={() => setProjectDialog({ kind: "rename", project })}
+              onChangePath={() => setProjectDialog({ kind: "path", project })}
+              onRemove={() => setRemoving({ project, host: host.label })}
+            />
+          )
+        }
         renderSessionMenu={(session, project, props) => (
           <Menu {...props} items={sessionEntries(session, project)} />
         )}
@@ -682,19 +788,23 @@ export function HostsPanel({
         onMoveProject={
           canReorder
             ? (id, targetId, after) =>
-                shell.projects.moveRelative(id, targetId, after).catch((error: unknown) => {
-                  store.notify(`Could not save project order: ${messageOf(error)}`);
-                  return undefined;
-                })
+                isSpaceProject(id) || (targetId !== null && isSpaceProject(targetId))
+                  ? Promise.resolve(undefined)
+                  : shell.projects.moveRelative(id, targetId, after).catch((error: unknown) => {
+                      store.notify(`Could not save project order: ${messageOf(error)}`);
+                      return undefined;
+                    })
             : undefined
         }
         onStepProject={
           canReorder
             ? (id, delta) =>
-                shell.projects.step(id, delta).catch((error: unknown) => {
-                  store.notify(`Could not save project order: ${messageOf(error)}`);
-                  return undefined;
-                })
+                isSpaceProject(id)
+                  ? Promise.resolve(undefined)
+                  : shell.projects.step(id, delta).catch((error: unknown) => {
+                      store.notify(`Could not save project order: ${messageOf(error)}`);
+                      return undefined;
+                    })
             : undefined
         }
       />
@@ -750,6 +860,29 @@ export function HostsPanel({
           }}
         />
       )}
+      {sessionDialog &&
+        selected &&
+        shell.inventory &&
+        (sessionDialog.kind === "assign" ? (
+          <AssignSessionDialog
+            shell={shell}
+            inventory={shell.inventory}
+            host={selected.host}
+            session={selectedSession}
+            name={selected.name}
+            projects={projects.projects}
+            onClose={closeSessionDialog}
+          />
+        ) : (
+          <DiscoveredSessionInfo
+            inventory={shell.inventory}
+            host={selected.host}
+            session={selectedSession}
+            name={selected.name}
+            projects={projects.projects}
+            onClose={closeSessionDialog}
+          />
+        ))}
       {projectDialog && (
         <ProjectDialog
           shell={shell}

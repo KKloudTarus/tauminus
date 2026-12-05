@@ -82,6 +82,7 @@ pub(super) fn parse(
         kind: RuntimeKind::Tmux,
         state,
         version: version.clone(),
+        observed_ms: None,
     };
     let status = output.code.ok_or(Reason::RuntimeFailed)?;
     match (status, scan.trailer.as_ref()) {
@@ -97,6 +98,7 @@ pub(super) fn parse(
                 kind: RuntimeKind::Tmux,
                 state: RuntimeState::Absent,
                 version: None,
+                observed_ms: None,
             }],
             sessions: Vec::new(),
             skipped: scan.skipped,
@@ -615,6 +617,7 @@ fn record(key: SessionKey, family: OsFamily, s: Sess<'_>) -> SessionRecord {
             }));
             Window {
                 index: w.index,
+                id: w.id.strip_prefix('@').and_then(|id| id.parse().ok()),
                 name: if w.name.is_empty() {
                     w.index.to_string()
                 } else {
@@ -636,5 +639,7 @@ fn record(key: SessionKey, family: OsFamily, s: Sess<'_>) -> SessionRecord {
         witness: s.witness,
         attached: s.attached,
         panes,
+        space: None,
+        metadata_unavailable: false,
     }
 }

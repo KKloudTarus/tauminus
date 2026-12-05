@@ -1563,7 +1563,11 @@ impl<'a> GitHost<'a> {
 
     async fn verify_diff_path(&self, path: &str) -> Result<GitStatus, GitError> {
         match self
-            .verify_batch(&[path], true, |_| GitError::FileNotFound)
+            .verify_batch(
+                &[path],
+                |entry, path| entry.path == path || is_staged_rename_source(entry, path),
+                |_| GitError::FileNotFound,
+            )
             .await
         {
             Err(GitError::FileNotFound) => {
@@ -1632,12 +1636,10 @@ impl<'a> GitHost<'a> {
         let removed_from_index = entries
             .clone()
             .any(|entry| entry.staged && entry.state == GitFileState::Deleted)
-            || status.entries.iter().any(|entry| {
-                entry.staged
-                    && entry.exact_path
-                    && entry.state == GitFileState::Renamed
-                    && entry.orig_path.as_deref() == Some(path)
-            });
+            || status
+                .entries
+                .iter()
+                .any(|entry| is_staged_rename_source(entry, path));
         let head = if status.truncated && scope == DiffScope::Head {
             self.head().await?
         } else {
@@ -2464,7 +2466,7 @@ impl<'a> GitHost<'a> {
     async fn verify_batch(
         &self,
         batch: &[&str],
-        exact_status_files: bool,
+        matches_status_file: impl Fn(&GitStatusEntry, &str) -> bool,
         missing_error: impl Fn(&str) -> GitError,
     ) -> Result<GitStatus, GitError> {
         let status = self.status_for(batch, true).await?;
@@ -2486,12 +2488,11 @@ impl<'a> GitHost<'a> {
             return Err(GitPathError.into());
         }
         for path in batch {
-            if exact_status_files
-                && !path.ends_with('/')
+            if !path.ends_with('/')
                 && status
                     .entries
                     .iter()
-                    .any(|entry| entry.exact_path && entry.path == *path)
+                    .any(|entry| entry.exact_path && matches_status_file(entry, path))
                 && !status.entries.iter().any(|entry| {
                     !entry.exact_path
                         && (entry.path == *path || entry.orig_path.as_deref() == Some(*path))
@@ -2513,16 +2514,20 @@ impl<'a> GitHost<'a> {
         while !paths.is_empty() {
             let (batch, remaining) = next_batch(paths);
             paths = remaining;
-            self.verify_batch(batch, exact_status_files, |path| {
-                if missing_is_command_failure(path) {
-                    GitError::CommandFailed {
-                        code: None,
-                        stderr: format!("Git path does not identify a file: {path}"),
+            self.verify_batch(
+                batch,
+                |entry, path| exact_status_files && entry.path == path,
+                |path| {
+                    if missing_is_command_failure(path) {
+                        GitError::CommandFailed {
+                            code: None,
+                            stderr: format!("Git path does not identify a file: {path}"),
+                        }
+                    } else {
+                        GitPathError.into()
                     }
-                } else {
-                    GitPathError.into()
-                }
-            })
+                },
+            )
             .await?;
         }
         Ok(())
@@ -4705,6 +4710,13 @@ fn exact_diff_pathspec(path: &str) -> String {
         pattern.push(c);
     }
     pattern
+}
+
+fn is_staged_rename_source(entry: &GitStatusEntry, path: &str) -> bool {
+    entry.exact_path
+        && entry.staged
+        && entry.state == GitFileState::Renamed
+        && entry.orig_path.as_deref() == Some(path)
 }
 
 fn lossy_status_paths(entries: &[GitStatusEntry]) -> HashSet<&str> {

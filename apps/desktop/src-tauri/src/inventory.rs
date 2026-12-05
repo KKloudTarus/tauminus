@@ -8,40 +8,26 @@
 //! `inventory_sessions_get` reads the same view without asking the host.
 //! (`inventory_get` is the preflight inventory of shells and tools.)
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::Serialize;
 use specta::Type;
 use tauminus_app::inventory::{
-    Inventory, InventoryError, PlacementInput, PlacementSource, Reason, ScanLease, Snapshot,
+    AssignmentError, Inventory, InventoryError, Reason, ScanLease, SessionAssignments,
+    SessionRecord, Snapshot,
 };
-use tauminus_app::ports::{BoxFuture, ProjectStore};
 use tauminus_app::preflight::Reason as LeaseReason;
-use tauminus_domain::{HostId, HostRef, Placement, RuntimeKind};
+use tauminus_domain::{
+    HostId, HostRef, Placement, ProjectId, RuntimeId, RuntimeInstance, RuntimeKind, SessionKey,
+};
 use tauri::State;
 
 use crate::ipc::{CommandError, ErrorCode};
 
 pub(crate) struct InventoryState {
     pub(crate) inventory: Option<Arc<Inventory>>,
+    pub(crate) assignments: Option<Arc<SessionAssignments>>,
     pub(crate) access: Option<Arc<tauminus_app::SshHosts>>,
-}
-
-/// Reads the project list for the Unassigned count and nothing else.
-pub(crate) struct ProjectPlacements(pub(crate) Arc<dyn ProjectStore>);
-
-impl PlacementSource for ProjectPlacements {
-    fn load(&self) -> BoxFuture<'_, Result<PlacementInput, String>> {
-        Box::pin(async move {
-            let projects = self.0.load().await.map_err(|error| error.to_string())?;
-            // Mappings the user confirmed arrive with Assign session (M4-07).
-            Ok(PlacementInput {
-                projects,
-                confirmed: BTreeMap::new(),
-            })
-        })
-    }
 }
 
 impl InventoryState {
@@ -73,6 +59,27 @@ pub(crate) struct SessionInventoryView {
     new: u32,
     /// Why the last scan failed. The sessions above are from the scan before.
     failure: Option<FailureView>,
+    /// The live Herdr spaces whose shared folder no project holds, in the
+    /// order their first session is listed. Each shows as a project of the
+    /// host with origin Herdr; none is stored (spec 5-R4, 5-R5).
+    spaces: Vec<SpaceView>,
+}
+
+/// A Herdr space shown as a project of its host. It is derived from the
+/// sessions that run in it and lasts while they do.
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+struct SpaceView {
+    /// Stable while the space is live: the core and the space's id. Never a
+    /// stored project's id.
+    id: String,
+    /// The space's id, from the `herdr.space` label. Its display name is not
+    /// in the core's API (ADR 0044, open item 5).
+    space: String,
+    /// The folder its terminals share, as the host wrote it.
+    folder: String,
+    /// What the row is called: the folder's last part.
+    name: String,
 }
 
 #[derive(Serialize, Type)]
@@ -80,9 +87,18 @@ pub(crate) struct SessionInventoryView {
 struct RuntimeView {
     /// `tmux` or `herdr`.
     kind: String,
-    /// `running`, `notRunning` or `absent`.
+    /// `running`, `notRunning`, `absent`, `needsUpdate` or `unconfirmed`.
     state: String,
     version: Option<String>,
+    /// Why the runtime needs an update, or why it is unconfirmed; set with
+    /// those two states only.
+    reason: Option<String>,
+    /// When this runtime was last read, failed reads included. Quit orders a
+    /// Herdr read against the connection snapshot by it, apart from the exec
+    /// scan time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    observed_ms: Option<f64>,
 }
 
 #[derive(Serialize, Type)]
@@ -98,13 +114,19 @@ struct SessionView {
     name: String,
     attached: u32,
     windows: Vec<WindowView>,
+    pane_directories: Vec<PaneDirectoryView>,
     /// Where the project list puts the session (spec 6.2, 6.3).
     placement: PlacementView,
+    /// The Herdr space of a Herdr terminal.
+    space: Option<String>,
+    /// Only the session's identity could be read; it can still be attached by
+    /// hand (spec 6.4-R5).
+    metadata_unavailable: bool,
 }
 
-/// A project that takes the session, or why none does. The tree shows the
-/// first as a proposed row under the project and the second in the host's
-/// Unassigned group.
+/// A project that takes the session, a Herdr space shown as a project, or
+/// why none does. The tree shows the first two as proposed rows under the
+/// project and the last in the host's Unassigned group.
 #[derive(Serialize, Type)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 enum PlacementView {
@@ -114,6 +136,11 @@ enum PlacementView {
         project_id: String,
         /// A mapping the user confirmed, or a match the app suggests.
         confirmed: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Space {
+        /// The id of the space in the view's `spaces`.
+        space_id: String,
     },
     Unassigned {
         /// The words the group shows: from a fixed set, with a window number.
@@ -125,11 +152,27 @@ enum PlacementView {
 /// no project is guessed.
 const PROJECTS_UNREADABLE: &str = "The projects could not be read, so the session is not placed";
 
-fn placement_view(placement: Option<&Placement>) -> PlacementView {
+/// What a runtime outside the supported range says (ADR 0044).
+pub(crate) const HERDR_RANGE: &str =
+    "Tauminus supports Herdr core protocol generation 1, version 0.1.22 or later";
+
+/// What a runtime whose last read failed says: its sessions are from before.
+const UNCONFIRMED: &str = "The last read of this runtime failed, so its sessions are from an earlier read and may have ended";
+
+/// The id of the space `space` of a core: never a stored project's id, which
+/// has no `#`.
+fn space_id(instance: &RuntimeInstance, space: &str) -> String {
+    format!("{instance}#{space}")
+}
+
+fn placement_view(record: &SessionRecord, placement: Option<&Placement>) -> PlacementView {
     match placement {
         Some(Placement::Project { id, confirmed }) => PlacementView::Project {
             project_id: id.as_str().to_owned(),
             confirmed: *confirmed,
+        },
+        Some(Placement::Space { space, .. }) => PlacementView::Space {
+            space_id: space_id(&record.session.key.instance, space),
         },
         Some(Placement::Unassigned { reason }) => PlacementView::Unassigned {
             reason: reason.to_string(),
@@ -140,10 +183,50 @@ fn placement_view(placement: Option<&Placement>) -> PlacementView {
     }
 }
 
+/// The spaces the placements show as projects, once each, in the order their
+/// first session is listed. O(S log G).
+fn spaces_of(sessions: &[SessionRecord], placements: Option<&Vec<Placement>>) -> Vec<SpaceView> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut spaces = Vec::new();
+    for (record, placement) in sessions.iter().zip(placements.into_iter().flatten()) {
+        let Placement::Space { space, folder } = placement else {
+            continue;
+        };
+        let id = space_id(&record.session.key.instance, space);
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let name = folder
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(folder)
+            .to_owned();
+        spaces.push(SpaceView {
+            id,
+            space: space.clone(),
+            folder: folder.clone(),
+            name,
+        });
+    }
+    spaces
+}
+
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+struct PaneDirectoryView {
+    id: String,
+    start_dir: Option<String>,
+    current_dir: Option<String>,
+}
+
 #[derive(Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 struct WindowView {
     index: u32,
+    /// The runtime's stable window id. Null when unknown. Never the index.
+    id: Option<u32>,
     name: String,
     panes: u32,
     start_dir: Option<String>,
@@ -173,6 +256,7 @@ fn view(snapshot: Snapshot, new: u32) -> SessionInventoryView {
         unassigned,
         placements,
     } = snapshot;
+    let spaces = spaces_of(&sessions.sessions, placements.as_ref());
     SessionInventoryView {
         scanning,
         scanned_ms: sessions.scanned_ms.map(timestamp),
@@ -190,9 +274,21 @@ fn view(snapshot: Snapshot, new: u32) -> SessionInventoryView {
                     tauminus_app::inventory::RuntimeState::Running => "running",
                     tauminus_app::inventory::RuntimeState::NotRunning => "notRunning",
                     tauminus_app::inventory::RuntimeState::Absent => "absent",
+                    tauminus_app::inventory::RuntimeState::NeedsUpdate => "needsUpdate",
+                    tauminus_app::inventory::RuntimeState::Unconfirmed => "unconfirmed",
                 }
                 .to_owned(),
                 version: r.version.clone(),
+                reason: match r.state {
+                    tauminus_app::inventory::RuntimeState::NeedsUpdate => {
+                        Some(HERDR_RANGE.to_owned())
+                    }
+                    tauminus_app::inventory::RuntimeState::Unconfirmed => {
+                        Some(UNCONFIRMED.to_owned())
+                    }
+                    _ => None,
+                },
+                observed_ms: r.observed_ms.map(timestamp),
             })
             .collect(),
         sessions: sessions
@@ -216,6 +312,7 @@ fn view(snapshot: Snapshot, new: u32) -> SessionInventoryView {
                     .iter()
                     .map(|w| WindowView {
                         index: w.index,
+                        id: w.id,
                         name: w.name.clone(),
                         panes: u32::try_from(
                             record.panes.iter().filter(|p| p.window == w.index).count(),
@@ -225,7 +322,18 @@ fn view(snapshot: Snapshot, new: u32) -> SessionInventoryView {
                         current_dir: w.current_dir.clone(),
                     })
                     .collect(),
-                placement: placement_view(placements.as_ref().and_then(|all| all.get(at))),
+                pane_directories: record
+                    .panes
+                    .iter()
+                    .map(|pane| PaneDirectoryView {
+                        id: pane.id.clone(),
+                        start_dir: pane.start_dir.clone(),
+                        current_dir: pane.current_dir.clone(),
+                    })
+                    .collect(),
+                placement: placement_view(record, placements.as_ref().and_then(|all| all.get(at))),
+                space: record.space.clone(),
+                metadata_unavailable: record.metadata_unavailable,
             })
             .collect(),
         skipped: sessions.skipped,
@@ -235,6 +343,7 @@ fn view(snapshot: Snapshot, new: u32) -> SessionInventoryView {
             message: f.reason.message().to_owned(),
             at_ms: timestamp(f.at_ms),
         }),
+        spaces,
     }
 }
 
@@ -301,6 +410,7 @@ pub(crate) async fn inventory_scan(
                         exec: &lease,
                         family: lease.family,
                         binding: Some(lease.binding.clone()),
+                        herdr: Some(&lease),
                     },
                     now(),
                 )
@@ -325,6 +435,53 @@ pub(crate) async fn inventory_scan(
         snapshot.sessions.failure = outcome.sessions.failure;
     }
     Ok(view(snapshot, outcome.new))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inventory_set_mapping(
+    state: State<'_, InventoryState>,
+    host_id: String,
+    key: crate::runtime_sessions::SessionKeyView,
+    project_id: Option<String>,
+) -> Result<(), CommandError> {
+    let invalid = |message: String| CommandError::new(ErrorCode::InvalidArgument, message);
+    let host = host(&host_id)?;
+    let key = SessionKey::new(
+        host.clone(),
+        RuntimeInstance::parse(&key.instance).map_err(|e| invalid(e.to_string()))?,
+        RuntimeId::parse(&key.runtime_id).map_err(|e| invalid(e.to_string()))?,
+    );
+    let id = project_id
+        .as_deref()
+        .map(ProjectId::parse)
+        .transpose()
+        .map_err(|e| invalid(e.to_string()))?;
+    if id.is_some() {
+        let (inventory, _) = state.ready()?;
+        let snapshot = inventory.get(&host).await.map_err(error)?;
+        if !snapshot
+            .sessions
+            .sessions
+            .iter()
+            .any(|r| r.session.key == key)
+        {
+            return Err(CommandError::new(
+                ErrorCode::NotFound,
+                "The session is no longer listed",
+            ));
+        }
+    }
+    let assignments = state.assignments.as_ref().ok_or_else(|| {
+        CommandError::new(ErrorCode::StoreFailed, "Session mappings are unavailable")
+    })?;
+    assignments
+        .set(&key, id.as_ref())
+        .await
+        .map_err(|e| match e {
+            AssignmentError::WrongHost => invalid(e.to_string()),
+            _ => CommandError::new(ErrorCode::StoreFailed, e.to_string()),
+        })
 }
 
 #[cfg(test)]

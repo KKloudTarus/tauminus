@@ -73,7 +73,7 @@ function view(scannedMs: number, names: string[] = []): SessionInventoryView {
   return {
     scanning: false,
     scannedMs,
-    runtimes: [{ kind: "tmux", state: "running", version: "3.4" }],
+    runtimes: [{ kind: "tmux", state: "running", version: "3.4", reason: null }],
     sessions: names.map((name, i) => ({
       runtime: "tmux",
       instance: "tmux:1:2",
@@ -81,12 +81,16 @@ function view(scannedMs: number, names: string[] = []): SessionInventoryView {
       witness: 1_700_000_000 + i,
       name,
       attached: 0,
+      space: null,
+      metadataUnavailable: false,
       windows: [],
+      paneDirectories: [],
       placement: { kind: "unassigned", reason: "Window 0 has no working directory" },
     })),
     skipped: 0,
     unassigned: null,
     new: 0,
+    spaces: [],
     failure: null,
   };
 }
@@ -269,6 +273,41 @@ class Gated implements SessionInventoryClient {
   }
 }
 
+it("reads the committed mapping after a pending scan and ignores an older cached answer", async () => {
+  const client = new Gated();
+  const store = new InventoryStore({
+    get: () => client.get(),
+    scan: () => client.scan(),
+    setMapping: () => Promise.resolve(),
+  });
+  const before = listing(1, "$0");
+  const after = listing(1, "$0");
+  after.sessions[0]!.placement = { kind: "project", projectId: "chosen", confirmed: true };
+  const oldRead = store.read("web");
+  const scan = store.scan("web");
+  const save = store.setMapping("web", { instance: "tmux:10:20", runtimeId: "$0" }, "chosen");
+  client.scans.shift()?.(before);
+  await scan;
+  await settle();
+  expect(client.reads).toHaveLength(2);
+  client.reads[1]?.(after);
+  await save;
+  client.reads[0]?.(before);
+  await oldRead;
+  expect(store.state("web").view?.sessions[0]?.placement).toEqual(after.sessions[0]?.placement);
+});
+
+it("reports a committed mapping whose updated inventory could not be read", async () => {
+  const store = new InventoryStore({
+    get: () => Promise.reject(new Error("device busy")),
+    scan: () => Promise.resolve(view(0)),
+    setMapping: () => Promise.resolve(),
+  });
+  await expect(
+    store.setMapping("web", { instance: "tmux:10:20", runtimeId: "$0" }, null),
+  ).rejects.toThrow("The mapping changed, but the session inventory could not be refreshed");
+});
+
 type Step = "readStart" | "readEnd" | "scanStart" | "scanEnd";
 const STEPS: readonly Step[] = ["readStart", "readEnd", "scanStart", "scanEnd"];
 
@@ -400,10 +439,29 @@ describe("what the tree says", () => {
       scanSummary("web-1", {
         ...base,
         sessions: base.sessions.slice(0, 1),
-        runtimes: [{ kind: "tmux", state: "notRunning", version: "3.4" }],
+        runtimes: [{ kind: "tmux", state: "notRunning", version: "3.4", reason: null }],
         unassigned: 0,
       }),
     ).toBe("web-1: tmux 3.4 (no server), 1 session; 0 new, 0 unassigned");
+    // A Herdr core that needs an update, or whose read failed, says why: it
+    // never reads as an empty running core.
+    expect(
+      scanSummary("web-1", {
+        ...base,
+        sessions: [],
+        runtimes: [
+          { kind: "tmux", state: "running", version: "3.4", reason: null },
+          { kind: "herdr", state: "needsUpdate", version: "0.1.20", reason: "range" },
+        ],
+      }),
+    ).toBe("web-1: tmux 3.4, herdr 0.1.20 (needs an update: range), 0 sessions; 0 new");
+    expect(
+      scanSummary("web-1", {
+        ...base,
+        sessions: [],
+        runtimes: [{ kind: "herdr", state: "unconfirmed", version: "0.1.22", reason: "failed" }],
+      }),
+    ).toBe("web-1: herdr 0.1.22 (not confirmed: failed), 0 sessions; 0 new");
     expect(FAKE_SESSIONS).toHaveLength(3);
   });
 });

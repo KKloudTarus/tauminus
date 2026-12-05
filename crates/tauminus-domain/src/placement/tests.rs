@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::hosts::{HostId, Label};
-use crate::project::ProjectOrigin;
+use crate::project::{HostRef, ProjectOrigin};
 use crate::runtime::{RuntimeId, RuntimeInstance};
 
 fn saved(id: &str) -> HostRef {
@@ -40,6 +40,7 @@ fn key(host: &HostRef, instance: u64, id: &str) -> SessionKey {
 fn window(index: u32, start: Option<&str>) -> Window {
     Window {
         index,
+        id: Some(index),
         name: format!("w{index}"),
         start_dir: start.map(str::to_owned),
         current_dir: None,
@@ -79,7 +80,9 @@ fn suggested(id: &str) -> Placement {
 fn reason(p: &Placement) -> String {
     match p {
         Placement::Unassigned { reason } => reason.to_string(),
-        Placement::Project { .. } => panic!("expected Unassigned, got {p:?}"),
+        Placement::Project { .. } | Placement::Space { .. } => {
+            panic!("expected Unassigned, got {p:?}")
+        }
     }
 }
 
