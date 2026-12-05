@@ -210,7 +210,11 @@ impl GitHost<'_> {
             request.argv.splice(1..1, overrides.iter().cloned());
             request.max_output = MAX_STATUS_BYTES;
             let out = self.runner.read_request(request).await?;
-            if out.code != Some(0) || !out.stderr.is_empty() || out.truncated {
+            if out.code != Some(0)
+                || out.truncated
+                || out.stopped_at_cap
+                || !valid_rename_diagnostics(&out.stderr)
+            {
                 continue;
             }
             let mut counts = HashMap::new();
@@ -286,4 +290,37 @@ fn attribute_value<'a>(
         return Err(invalid_attributes());
     }
     fields.next().ok_or_else(invalid_attributes)
+}
+
+// A successful diff can omit expensive rename matching while still returning
+// complete numstat records. Only accept Git's exact C-locale diagnostic lines.
+fn valid_rename_diagnostics(stderr: &[u8]) -> bool {
+    if stderr.is_empty() {
+        return true;
+    }
+    let Some(stderr) = stderr.strip_suffix(b"\n") else {
+        return false;
+    };
+    let mut lines = stderr
+        .split(|&byte| byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    if lines.next()
+        != Some(
+            b"warning: exhaustive rename detection was skipped due to too many files.".as_slice(),
+        )
+    {
+        return false;
+    }
+    let Some(hint) = lines.next() else {
+        return true;
+    };
+    let minimum = hint
+        .strip_prefix(b"warning: you may want to set your diff.renameLimit variable to at least ")
+        .and_then(|rest| rest.strip_suffix(b" and retry the command."));
+    lines.next().is_none()
+        && minimum.is_some_and(|digits| {
+            matches!(digits.first(), Some(b'1'..=b'9'))
+                && digits.iter().all(u8::is_ascii_digit)
+                && std::str::from_utf8(digits).is_ok_and(|s| s.parse::<i32>().is_ok())
+        })
 }

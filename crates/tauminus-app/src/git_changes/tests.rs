@@ -2539,3 +2539,47 @@ async fn status_counts_reject_a_changed_host_scope_during_optional_reads() {
         Err(GitError::Unavailable(message)) if message == "repository moved")
     );
 }
+
+#[tokio::test]
+async fn status_counts_accept_only_complete_rename_limit_diagnostics() {
+    let warning = "warning: exhaustive rename detection was skipped due to too many files.";
+    let hint = "warning: you may want to set your diff.renameLimit variable to at least 2 and retry the command.";
+    let record = format!("1 M. N... 100644 100644 100644 {OLD_HEAD} {OLD_HEAD} notes.txt\0");
+    for (diagnostics, code, truncated, known) in [
+        (format!("{warning}\n"), 0, false, true),
+        (format!("{warning}\n{hint}\n"), 0, false, true),
+        (format!("{warning}\r\n{hint}\r\n"), 0, false, true),
+        (format!("{hint}\n"), 0, false, false),
+        (
+            format!("{warning}\nwarning: something else\n"),
+            0,
+            false,
+            false,
+        ),
+        (format!("unexpected\n{warning}\n"), 0, false, false),
+        (
+            format!("{warning}\n{}\n", hint.replace("2 and", "2x and")),
+            0,
+            false,
+            false,
+        ),
+        (format!("{warning}\n{hint}\nextra\n"), 0, false, false),
+        (format!("{warning}\n"), 1, false, false),
+        (format!("{warning}\n"), 0, true, false),
+    ] {
+        let mut numstat = output(code, b"1\t0\tnotes.txt\0", diagnostics.as_bytes());
+        numstat.truncated = truncated;
+        let (_, git, id, scope) = setup([("status", ok(record.as_bytes())), ("diff", numstat)]);
+        let snapshot = git
+            .status_with_counts(&id, &scope, RefreshTrigger::Manual, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.status.entries[0]
+                .stats
+                .map(|s| (s.additions, s.deletions)),
+            known.then_some((1, 0)),
+            "{diagnostics:?} code={code} truncated={truncated}"
+        );
+    }
+}

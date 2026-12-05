@@ -6896,6 +6896,55 @@ exec git "$@"
     }
 
     #[tokio::test]
+    async fn local_git_counts_survive_rename_limit_warning() {
+        use tauminus_domain::git_status::RefreshTrigger;
+        let repo = GitTestRepo::new("counts-rename-limit").await;
+        for (path, content) in [
+            ("old-a", "alpha\n"),
+            ("old-b", "beta\n"),
+            ("notes.txt", "notes\n"),
+        ] {
+            std::fs::write(repo.0.join(path), content).unwrap();
+        }
+        repo.git(&["add", "--all"]).await;
+        repo.git(&["commit", "-qm", "baseline"]).await;
+        repo.git(&["rm", "old-a", "old-b"]).await;
+        for (path, content) in [
+            ("new-c", "gamma\n"),
+            ("new-d", "delta\n"),
+            ("notes.txt", "notes\nextra\n"),
+        ] {
+            std::fs::write(repo.0.join(path), content).unwrap();
+        }
+        repo.git(&["add", "--all"]).await;
+        repo.git(&["config", "status.renameLimit", "1"]).await;
+        let git = tauminus_app::GitChanges::new(Arc::new(LocalHost::new()));
+        let snapshot = git
+            .status_with_counts(
+                &tauminus_domain::ProjectId::home(),
+                &repo.scope(),
+                RefreshTrigger::Manual,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.status.entries.len(), 5);
+        for entry in &snapshot.status.entries {
+            let expected = if entry.path.starts_with("old-") {
+                (0, 1)
+            } else {
+                (1, 0)
+            };
+            assert_eq!(
+                entry.stats.map(|s| (s.additions, s.deletions)),
+                Some(expected),
+                "{}",
+                entry.path
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn local_git_counts_follow_status_rename_policy() {
         use tauminus_domain::git_status::{GitFileState, RefreshTrigger};
         let repo = GitTestRepo::new("counts-status-renames").await;
