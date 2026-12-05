@@ -22,12 +22,12 @@
 //! | state     | event              | next      | effects                              |
 //! |-----------|--------------------|-----------|--------------------------------------|
 //! | Hidden    | ReaderAdd          | Hidden    | Pause                                |
-//! | Hidden    | Claim              | Pinned    | (generation + 1)                     |
+//! | Hidden    | Claim              | Pinned    |                                      |
 //! | Hidden    | Evict              | Hidden    | Remove                               |
 //! | Hidden    | TopologyReplaced   | Replaced  | Remove, Reattach                     |
 //! | Hidden    | Detach             | Hidden    |                                      |
-//! | Pinned    | Begin              | Attaching | Continue, Capture                    |
-//! | Pinned    | AttachFailed       | Hidden    | (generation + 1)                     |
+//! | Pinned    | Begin              | Attaching | Continue, Capture (generation + 1)   |
+//! | Pinned    | AttachFailed       | Hidden    | Pause                                |
 //! | Pinned    | Detach             | Hidden    | Pause (generation + 1)               |
 //! | Pinned    | TopologyReplaced   | Replaced  | EndSession, Reattach                 |
 //! | Attaching | Installed          | Live      |                                      |
@@ -40,13 +40,21 @@
 //! | any other | ReaderAdd, TopologySame, Evict, Claim | same | (none) |
 //! ```
 //!
+//! `Hidden` implies a `Pause` for the pane's current generation is queued or
+//! already written: every way into `Hidden` either keeps the generation of the
+//! `Pause` that put the pane there (a claim that never began) or makes a new
+//! generation and queues its `Pause` in the same transition. A claim does not
+//! change the generation, so the `Pause` queued for a hidden pane stays valid
+//! until an attach begins; the generation changes at `Pinned -> Attaching`.
+//!
 //! A pane that is Pinned, Attaching or Live is never paused by the reader and
 //! is never evicted. A topology event that leaves the pane as it was does
 //! nothing, so the pane a tab shows is never attached again. One that gives
 //! the window a new pane gives one `Reattach`, for the new pane.
 //!
-//! Commands that act on a pane carry its generation, which every move out of
-//! `Hidden` and every return to it changes: a command whose generation is no
+//! Commands that act on a pane, and the replies tmux gives to them, carry its
+//! generation, which beginning an attach and every return to `Hidden` from a
+//! begun attach change: a command whose generation is no
 //! longer the pane's is dropped when it is written, so a `Pause` queued for a
 //! pane that has since been claimed does nothing, and an attach that was
 //! superseded queues nothing.
@@ -134,11 +142,11 @@ pub(super) fn step(pane: Pane, event: Event) -> (Pane, Vec<Effect>) {
     match (life, event) {
         (Replaced, _) => (pane, vec![]),
         (Hidden, ReaderAdd) => (pane, vec![Pause]),
-        (Hidden, Claim) => (next(Pinned, generation + 1), vec![]),
+        (Hidden, Claim) => (next(Pinned, generation), vec![]),
         (Hidden, Evict) => (pane, vec![Remove]),
         (Hidden, TopologyReplaced) => (next(Replaced, generation), vec![Remove, Reattach]),
-        (Pinned, Begin) => (next(Attaching, generation), vec![Continue, Capture]),
-        (Pinned, AttachFailed) => (next(Hidden, generation + 1), vec![]),
+        (Pinned, Begin) => (next(Attaching, generation + 1), vec![Continue, Capture]),
+        (Pinned, AttachFailed) => (next(Hidden, generation), vec![Pause]),
         (Attaching, Installed) => (next(Live, generation), vec![]),
         (Pinned | Attaching | Live, Detach) | (Attaching, AttachFailed) => {
             (next(Hidden, generation + 1), vec![Pause])
@@ -199,12 +207,12 @@ mod tests {
         use Life::*;
         let rows: [(Life, Event, Life, u64, &[Effect]); 18] = [
             (Hidden, ReaderAdd, Hidden, 7, &[Pause]),
-            (Hidden, Claim, Pinned, 8, &[]),
+            (Hidden, Claim, Pinned, 7, &[]),
             (Hidden, Evict, Hidden, 7, &[Remove]),
             (Hidden, TopologyReplaced, Replaced, 7, &[Remove, Reattach]),
             (Hidden, Detach, Hidden, 7, &[]),
-            (Pinned, Begin, Attaching, 7, &[Continue, Capture]),
-            (Pinned, AttachFailed, Hidden, 8, &[]),
+            (Pinned, Begin, Attaching, 8, &[Continue, Capture]),
+            (Pinned, AttachFailed, Hidden, 7, &[Pause]),
             (Pinned, Detach, Hidden, 8, &[Pause]),
             (
                 Pinned,
@@ -274,14 +282,15 @@ mod tests {
     }
 
     #[test]
-    fn the_generation_only_grows_and_every_move_out_of_hidden_changes_it() {
+    fn the_generation_only_grows_and_begin_and_detach_change_it_but_a_claim_does_not() {
         for life in LIVES {
             for event in EVENTS {
                 let (pane, _) = run(life, event);
                 assert!(pane.generation >= 7, "{life:?} {event:?}");
             }
         }
-        assert_ne!(run(Life::Hidden, Event::Claim).0.generation, 7);
+        assert_eq!(run(Life::Hidden, Event::Claim).0.generation, 7);
+        assert_ne!(run(Life::Pinned, Event::Begin).0.generation, 7);
         assert_ne!(run(Life::Live, Event::Detach).0.generation, 7);
     }
 
@@ -294,6 +303,32 @@ mod tests {
                 life == Life::Hidden,
                 "{life:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod hidden_invariant {
+    use super::*;
+
+    /// Every way into `Hidden`, from every state: the pause that keeps the
+    /// pane quiet is the one of the generation it ends in, or a new one.
+    #[test]
+    fn every_way_into_hidden_keeps_or_makes_the_pause_of_its_generation() {
+        for life in [Life::Pinned, Life::Attaching, Life::Live] {
+            for event in [Event::AttachFailed, Event::Detach] {
+                let before = Pane {
+                    life,
+                    generation: 7,
+                };
+                let (after, effects) = step(before, event);
+                if after.life == Life::Hidden {
+                    // A new generation queues its own pause; the same generation
+                    // is one a claim never began, whose pause is still queued
+                    // or written, and one more is queued with the release.
+                    assert!(effects.contains(&Effect::Pause), "{life:?} {event:?}");
+                }
+            }
         }
     }
 }

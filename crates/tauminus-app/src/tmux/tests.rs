@@ -41,6 +41,10 @@ pub(super) struct State {
     pub(super) guarded: Option<bool>,
     pub(super) to_app: Option<mpsc::Sender<TerminalEvent>>,
     pub(super) next_window: u32,
+    /// The next capture is answered as it was asked, and its reply, and every
+    /// reply after it, wait for `release`: tmux answers in order.
+    pub(super) hold_capture: bool,
+    pub(super) release: Arc<Notify>,
 }
 
 #[derive(Clone, Default)]
@@ -106,6 +110,12 @@ impl FakeTmux {
             for line in text.lines().flat_map(|l| l.split(" ; ")) {
                 number += 1;
                 let (lines, ok, after) = self.answer(line);
+                let held = line.starts_with("capture-pane")
+                    && std::mem::take(&mut self.state().hold_capture);
+                if held {
+                    let release = Arc::clone(&self.state().release);
+                    release.notified().await;
+                }
                 let mut out = Vec::new();
                 if line.starts_with("capture-pane") {
                     out.extend(self.state().before_capture.clone());
@@ -258,8 +268,12 @@ struct World {
 }
 
 fn world(version: &str, windows: &[&str]) -> World {
+    world_of(version, windows, SessionConfig::default())
+}
+
+fn world_of(version: &str, windows: &[&str], config: SessionConfig) -> World {
     let tmux = FakeTmux::new(version, windows);
-    let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+    let sessions = Arc::new(SessionManager::new(config));
     World {
         tmuxes: TmuxSessions::new(Arc::clone(&sessions)),
         tmux,
@@ -1110,9 +1124,12 @@ enum Op {
     TopologySame,
     TopologyReplaced,
     Evict,
+    /// The attach held the pane and the session table was full: it ends
+    /// without having begun.
+    ReservationFails,
 }
 
-const OPS: [Op; 7] = [
+const OPS: [Op; 8] = [
     Op::AttachClaim,
     Op::AttachContinueCapture,
     Op::ReaderAdd,
@@ -1120,6 +1137,7 @@ const OPS: [Op; 7] = [
     Op::TopologySame,
     Op::TopologyReplaced,
     Op::Evict,
+    Op::ReservationFails,
 ];
 
 /// One window whose pane an attach, the reader and tmux act on in `ops` order,
@@ -1209,6 +1227,10 @@ fn run_ops(ops: &[Op], eager: bool) {
                 current = next;
                 next += 1;
             }
+            Op::ReservationFails => {
+                // The pin is released with no attach begun.
+                drop(held.take());
+            }
             Op::Evict => {
                 let gone = control.try_evict(WindowId(window));
                 // A pane that is claimed, attaching or shown stays.
@@ -1236,6 +1258,14 @@ fn run_ops(ops: &[Op], eager: bool) {
                     "{label}: paused after {op:?}"
                 );
             }
+            // A hidden pane is paused, whatever happened to its attach.
+            if life == Some(Life::Hidden) {
+                assert_eq!(
+                    paused.get(&PaneId(current)),
+                    Some(&true),
+                    "{label}: a hidden pane is not paused after {op:?}"
+                );
+            }
         }
     }
     replay(&control, &mut requests, &mut paused);
@@ -1248,6 +1278,13 @@ fn run_ops(ops: &[Op], eager: bool) {
             paused.get(&PaneId(current)),
             Some(&true),
             "{label}: ends paused"
+        );
+    }
+    if life_of(&control, current) == Some(Life::Hidden) {
+        assert_eq!(
+            paused.get(&PaneId(current)),
+            Some(&true),
+            "{label}: ends hidden and not paused"
         );
     }
     let _ = replaced_events;
@@ -1271,7 +1308,7 @@ fn every_ordering_of_the_attach_the_reader_and_topology_keeps_a_shown_pane_flowi
         }
         frontier = next;
     }
-    assert_eq!(checked, (1..=6).map(|n| 7_usize.pow(n)).sum::<usize>());
+    assert_eq!(checked, (1..=6).map(|n| 8_usize.pow(n)).sum::<usize>());
 }
 
 /// The queue of redraw and output a pane holds for its session, as text.
@@ -1525,6 +1562,395 @@ async fn a_pane_another_client_replaced_is_attached_once_for_its_new_id_without_
     .await;
     world.tmux.emit(b"%output %910 on-the-new-pane\n").await;
     until("its output", || sink.text().contains("on-the-new-pane")).await;
+}
+
+fn dropped_replies(control: &Control) -> Vec<String> {
+    lock(&control.dropped).iter().cloned().collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_capture_reply_delayed_across_a_switch_away_and_back_does_not_take_the_new_screen() {
+    let world = world("3.4", &["@1 %1 1 a", "@2 %2 1 b"]);
+    world
+        .tmux
+        .state()
+        .screens
+        .insert(1, vec!["old screen".to_owned()]);
+    world
+        .tmux
+        .state()
+        .screens
+        .insert(2, vec!["b screen".to_owned()]);
+    let opened = world.open().await.unwrap();
+    let control = Arc::clone(&lock(&world.tmuxes.controls)[&opened.control]);
+    // A's first capture is answered as it was asked, with the old screen, and
+    // the reply is held: tmux answers in order, so every reply after waits too.
+    world.tmux.state().hold_capture = true;
+    let first = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(1),
+            TerminalSize::default(),
+            Sink::default(),
+        )
+        .await
+        .unwrap();
+    until("the capture reached tmux", || {
+        world
+            .tmux
+            .commands()
+            .iter()
+            .any(|c| c.starts_with("capture-pane") && c.contains("%1"))
+    })
+    .await;
+    // Switch to B and back to A, while that reply is out.
+    world.sessions.close(first).unwrap();
+    let to_b = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(2),
+            TerminalSize::default(),
+            Sink::default(),
+        )
+        .await
+        .unwrap();
+    world.sessions.close(to_b).unwrap();
+    // Output written to A while it was paused is in its screen now.
+    world
+        .tmux
+        .state()
+        .screens
+        .insert(1, vec!["new screen written while paused".to_owned()]);
+    let sink = Sink::default();
+    world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(1),
+            TerminalSize::default(),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    // The late reply comes first, then the new attach's own.
+    let release = Arc::clone(&world.tmux.state().release);
+    release.notify_one();
+    until("the new screen", || {
+        sink.text().contains("new screen written while paused")
+    })
+    .await;
+    assert!(!sink.text().contains("old screen"), "{}", sink.text());
+    // The old reply, cursor and screen, was dropped, and said so.
+    let dropped = dropped_replies(&control);
+    assert!(
+        dropped.iter().any(|d| d.starts_with("screen for %1")),
+        "{dropped:?}"
+    );
+}
+
+/// The screen of a capture is the generation's, so the model's snapshots carry it.
+fn tag(generation: u64, written: &[String]) -> String {
+    format!("[gen{generation}] {}", written.join(" "))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    AttachA,
+    SwitchToB,
+    SwitchBack,
+    ReplyNext,
+    ReplyAll,
+    Output,
+}
+
+const MOVES: [Move; 6] = [
+    Move::AttachA,
+    Move::SwitchToB,
+    Move::SwitchBack,
+    Move::ReplyNext,
+    Move::ReplyAll,
+    Move::Output,
+];
+
+/// A pane that is attached, switched away from and back to while its capture
+/// replies come late and in tmux's order. The rule: the screen installed is
+/// the current generation's, and nothing written is missing from what shows.
+fn run_replies(ops: &[Move]) {
+    let (control, _requests) = Control::for_test();
+    let a = PaneId(1);
+    control.add(
+        &TabWindow {
+            window: WindowId(1),
+            pane: a,
+            name: "a".into(),
+        },
+        false,
+    );
+    let shared = lock(&control.panes).get(&a).cloned().unwrap();
+    let terminator = PaneTerminator {
+        id: a,
+        pane: Arc::clone(&shared),
+        control: Arc::downgrade(&control),
+    };
+    let mut written: Vec<String> = Vec::new();
+    // Captures asked and not answered, in the order tmux answers them.
+    let mut pending: VecDeque<(u64, String)> = VecDeque::new();
+    let label = format!("{ops:?}");
+    let attach = |pending: &mut VecDeque<(u64, String)>, written: &[String]| {
+        if lock(&shared.state).life.life != Life::Hidden {
+            return;
+        }
+        let pin = control
+            .track(
+                &TabWindow {
+                    window: WindowId(1),
+                    pane: a,
+                    name: "a".into(),
+                },
+                true,
+            )
+            .ok()
+            .flatten()
+            .unwrap();
+        let (_, generation) = TmuxSessions::begin(&pin.0).unwrap();
+        transition(&mut lock(&pin.0.state), Event::Installed);
+        // tmux executes the capture as it receives it.
+        pending.push_back((generation, tag(generation, written)));
+    };
+    let reply = |pending: &mut VecDeque<(u64, String)>| {
+        if let Some((generation, screen)) = pending.pop_front() {
+            control.apply_cursor(a, generation, &[]);
+            control.apply_screen(a, generation, true, &[screen]);
+        }
+    };
+    for op in ops {
+        match op {
+            Move::AttachA | Move::SwitchBack => attach(&mut pending, &written),
+            Move::SwitchToB => {
+                if matches!(lock(&shared.state).life.life, Life::Attaching | Life::Live) {
+                    terminator.terminate();
+                }
+            }
+            Move::ReplyNext => reply(&mut pending),
+            Move::ReplyAll => {
+                while !pending.is_empty() {
+                    reply(&mut pending);
+                }
+            }
+            Move::Output => {
+                // The stream is ordered: what tmux sent before this output,
+                // replies included, was delivered before it.
+                while !pending.is_empty() {
+                    reply(&mut pending);
+                }
+                let token = format!("out{}", written.len());
+                written.push(token.clone());
+                let mut state = lock(&shared.state);
+                if state.phase == Phase::Live && state.ended.is_none() && !state.behind {
+                    state.queue.push_back(token.into_bytes());
+                }
+            }
+        }
+    }
+    while !pending.is_empty() {
+        reply(&mut pending);
+    }
+    let state = lock(&shared.state);
+    if matches!(state.life.life, Life::Attaching | Life::Live) {
+        let visible: String = state
+            .queue
+            .iter()
+            .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        // The screen is installed, and is the current generation's alone.
+        assert!(state.phase == Phase::Live, "{label}: no screen installed");
+        let current = tag(state.life.generation, &[]);
+        let current = current.trim_end();
+        assert!(
+            visible.contains(current),
+            "{label}: screen of the current generation missing in {visible:?}"
+        );
+        let screens = visible.matches("[gen").count();
+        assert_eq!(screens, 1, "{label}: {screens} screens in {visible:?}");
+        // Nothing written is lost: it is in the screen or came after it.
+        for token in &written {
+            assert!(
+                visible.contains(token.as_str()),
+                "{label}: {token} lost from {visible:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_ordering_of_late_capture_replies_installs_only_the_current_screen_and_loses_no_output() {
+    let mut frontier: Vec<Vec<Move>> = vec![vec![]];
+    let mut checked = 0_usize;
+    for _length in 1..=6 {
+        let mut next = Vec::new();
+        for prefix in &frontier {
+            for op in MOVES {
+                let mut sequence = prefix.clone();
+                sequence.push(op);
+                run_replies(&sequence);
+                checked += 1;
+                next.push(sequence);
+            }
+        }
+        frontier = next;
+    }
+    assert_eq!(checked, (1..=6).map(|n| 6_usize.pow(n)).sum::<usize>());
+}
+
+fn table_full_world() -> World {
+    world_of(
+        "3.4",
+        &["@1 %1 1 a", "@2 %2 1 b", "@3 %3 1 c"],
+        SessionConfig {
+            max_sessions: 1,
+            ..SessionConfig::default()
+        },
+    )
+}
+
+fn pauses_of(world: &World, pane: u32) -> usize {
+    pane_commands(world, pane)
+        .iter()
+        .filter(|c| c.ends_with("pause'"))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pane_whose_attach_found_the_session_table_full_stays_paused() {
+    let world = table_full_world();
+    let opened = world.open().await.unwrap();
+    let control = Arc::clone(&lock(&world.tmuxes.controls)[&opened.control]);
+    // Another pane keeps the client open and holds the only session.
+    let shown = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(1),
+            TerminalSize::default(),
+            Sink::default(),
+        )
+        .await
+        .unwrap();
+    until("pane 2 was paused when it was tracked", || {
+        pauses_of(&world, 2) >= 1
+    })
+    .await;
+    let before = pauses_of(&world, 2);
+    let failed = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(2),
+            TerminalSize::default(),
+            Sink::default(),
+        )
+        .await;
+    assert!(failed.is_err(), "{failed:?}");
+    // It is hidden again, and a pause for the generation it ends in was
+    // written after the failure.
+    assert_eq!(life_of(&control, 2), Some(Life::Hidden));
+    until("a pause after the failure", || {
+        pauses_of(&world, 2) > before
+    })
+    .await;
+    let log = pane_commands(&world, 2);
+    assert!(!log.last().unwrap().ends_with("continue'"), "{log:?}");
+    world.sessions.close(shown).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pane_whose_attach_failed_or_was_cancelled_stays_paused() {
+    let world = Arc::new(table_full_world());
+    let opened = world.open().await.unwrap();
+    let control = Arc::clone(&lock(&world.tmuxes.controls)[&opened.control]);
+    // An attach error: the pane ended before it could be shown.
+    until("pane 3 tracked and paused", || pauses_of(&world, 3) >= 1).await;
+    let before = pauses_of(&world, 3);
+    lock(&control.panes)
+        .get(&PaneId(3))
+        .unwrap()
+        .end(TerminalEvent::Exited { code: None });
+    let failed = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(3),
+            TerminalSize::default(),
+            Sink::default(),
+        )
+        .await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(life_of(&control, 3), Some(Life::Hidden));
+    until("a pause after the error", || pauses_of(&world, 3) > before).await;
+    // A cancellation, at each point the attach can be stopped at.
+    for step in [HandoffStep::Pinned, HandoffStep::Capturing] {
+        let before = pauses_of(&world, 2);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let reached = Arc::new(AtomicUsize::new(0));
+        {
+            let (gate, reached) = (Arc::clone(&gate), Arc::clone(&reached));
+            install_hook(&world, move |at| {
+                let (gate, reached) = (Arc::clone(&gate), Arc::clone(&reached));
+                Box::pin(async move {
+                    if at == step {
+                        reached.fetch_add(1, Ordering::SeqCst);
+                        gate.acquire().await.unwrap().forget();
+                    }
+                })
+            });
+        }
+        let task = {
+            let world = Arc::clone(&world);
+            let control_id = opened.control;
+            tokio::spawn(async move {
+                world
+                    .tmuxes
+                    .attach_pane(
+                        control_id,
+                        PaneId(2),
+                        TerminalSize::default(),
+                        Sink::default(),
+                    )
+                    .await
+            })
+        };
+        until(&format!("{step:?} reached"), || {
+            reached.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        task.abort();
+        let _ = task.await;
+        assert_eq!(life_of(&control, 2), Some(Life::Hidden), "{step:?}");
+        until(&format!("a pause after a cancel at {step:?}"), || {
+            pauses_of(&world, 2) > before
+        })
+        .await;
+        // It can be attached afterwards: nothing was left half done.
+        *lock(&world.tmuxes.handoff_hook) = None;
+        let session = world
+            .tmuxes
+            .attach_pane(
+                opened.control,
+                PaneId(2),
+                TerminalSize::default(),
+                Sink::default(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{step:?}: {e:?}"));
+        world.sessions.close(session).unwrap();
+        until("hidden again", || {
+            life_of(&control, 2) == Some(Life::Hidden)
+        })
+        .await;
+    }
 }
 
 fn target_window() -> TabWindow {

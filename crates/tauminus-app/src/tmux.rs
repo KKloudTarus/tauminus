@@ -277,7 +277,23 @@ struct Reply {
     lines: Vec<String>,
 }
 
-/// What a reply in the queue is for.
+/// What a reply in the queue is for. tmux answers in the order it was asked,
+/// so the position of a reply names its command, and the entry carries what the
+/// command was decided for. Every reply that reaches a pane is bound to the
+/// generation of the attach that asked, and applied only while that is still
+/// the pane's:
+///
+/// | Reply                                | Entry                | Applied when               |
+/// |--------------------------------------|----------------------|----------------------------|
+/// | capture, cursor                      | `Cursor(pane, gen)`  | `gen` is the pane's        |
+/// | capture, screen                      | `Screen(pane, gen)`  | `gen` is the pane's, and it waits for it |
+/// | pause, continue                      | `Ack(pane, gen)`     | nothing is applied; a stale one is logged |
+/// | list of windows                      | `Windows`            | windows, not a pane's reply: `follow_window` |
+/// | resize, keys, new window, detach     | `Ignore`, `Reply`    | nothing is applied to a pane |
+///
+/// Output is not a reply: it arrives in tmux's stream, after the replies to what
+/// was asked before it, and a pane keeps it only in the phase that waits for it.
+/// A stale reply is dropped and noted in `Control::dropped`.
 enum Pending {
     Ignore,
     Reply(oneshot::Sender<Reply>),
@@ -286,15 +302,18 @@ enum Pending {
     Windows {
         replace: Option<WindowId>,
     },
-    Cursor(PaneId),
-    Screen(PaneId),
+    /// The cursor of a capture: the pane and the generation of the attach
+    /// that asked. The reply is applied only while that is still the pane's.
+    Cursor(PaneId, u64),
+    /// The screen of a capture, bound the same way.
+    Screen(PaneId, u64),
+    /// tmux's acknowledgement of a pause or continue for a pane: nothing is
+    /// applied from it, and it is counted as stale when the generation moved.
+    Ack(PaneId, u64),
 }
 
 enum Outgoing {
     Command(TmuxCommand, Option<oneshot::Sender<Reply>>),
-    /// Read a pane's cursor and screen, with this much history, then go on
-    /// with its output.
-    Capture(PaneId, u32),
     /// A command on a pane, carrying the generation of the pane it was decided
     /// for. The reader writes it only while that is still the pane's: one
     /// that is stale (the pane was claimed, detached or replaced since) is
@@ -362,6 +381,8 @@ struct Control {
     /// A test acts between the check and the pin of [`Control::track`].
     #[cfg(test)]
     track_hook: StdMutex<Option<TrackHook>>,
+    /// The last commands and replies dropped for being stale.
+    dropped: StdMutex<VecDeque<String>>,
     /// A test acts in [`Control::follow_window`], after it read the pane the
     /// window had and before it acts on it.
     #[cfg(test)]
@@ -389,6 +410,7 @@ impl Control {
             closing: AtomicBool::new(false),
             total: AtomicUsize::new(0),
             extras: StdMutex::default(),
+            dropped: StdMutex::default(),
             track_hook: StdMutex::default(),
             follow_hook: StdMutex::default(),
         });
@@ -428,15 +450,40 @@ struct NoRoom;
 /// A hold on a tracked pane, taken in the same step as the lookup and kept
 /// until the attach is registered with the reader or fails: while it lasts the
 /// pane stays in the tracking map, whatever pages are read meanwhile.
-struct PanePin(Arc<Pane>);
+struct PanePin(Arc<Pane>, PaneId, mpsc::Sender<Outgoing>);
 
 impl Drop for PanePin {
     fn drop(&mut self) {
         let mut state = lock(&self.0.state);
         state.pins = state.pins.saturating_sub(1);
-        // Released with the attach never started: the pane is hidden again.
-        if state.pins == 0 && state.life.life == Life::Pinned {
-            transition(&mut state, Event::AttachFailed);
+        // Released before the attach showed the pane (the session table was
+        // full, the attach failed or was cancelled): the pane is hidden again,
+        // and a hidden pane is paused, so a pause for the generation it ends in
+        // is queued in the same step. One that began and never installed its
+        // sink is undone first.
+        if state.pins == 0 && matches!(state.life.life, Life::Pinned | Life::Attaching) {
+            let began = state.life.life == Life::Attaching;
+            let effects = transition(&mut state, Event::AttachFailed);
+            if began {
+                state.phase = Phase::Hidden;
+                state.queue.clear();
+                state.bytes = 0;
+                state.behind = false;
+                state.epoch += 1;
+            }
+            let generation = state.life.generation;
+            drop(state);
+            if began {
+                self.0.ready.notify_one();
+                self.0.released.notify_waiters();
+            }
+            if effects.contains(&Effect::Pause) {
+                let _ = self.2.try_send(Outgoing::Pane {
+                    pane: self.1,
+                    generation,
+                    what: PaneCommand::Pause,
+                });
+            }
         }
     }
 }
@@ -531,6 +578,7 @@ impl TmuxSessions {
             closing: AtomicBool::new(false),
             total: AtomicUsize::new(0),
             extras: StdMutex::default(),
+            dropped: StdMutex::default(),
             #[cfg(test)]
             track_hook: StdMutex::default(),
             #[cfg(test)]
@@ -1081,7 +1129,7 @@ impl Control {
             state.pins += 1;
             transition(&mut state, Event::Claim);
         }
-        Some(PanePin(Arc::clone(shared)))
+        Some(PanePin(Arc::clone(shared), pane, self.outgoing.clone()))
     }
 
     /// Starts tracking `window`'s pane, not shown yet: paused, so its
@@ -1108,7 +1156,7 @@ impl Control {
             };
             let generation = state.life.generation;
             drop(state);
-            let held = pin.then(|| PanePin(Arc::clone(shared)));
+            let held = pin.then(|| PanePin(Arc::clone(shared), window.pane, self.outgoing.clone()));
             (
                 held,
                 effects.contains(&Effect::Pause).then_some(generation),
@@ -1120,6 +1168,67 @@ impl Control {
             self.queue(window.pane, generation, PaneCommand::Pause);
         }
         (held, in_use)
+    }
+
+    /// Whether `generation` is still the one of `pane`, which must be tracked.
+    fn is_current(&self, pane: PaneId, generation: u64) -> bool {
+        lock(&self.panes)
+            .get(&pane)
+            .is_some_and(|shared| lock(&shared.state).life.generation == generation)
+    }
+
+    /// Remembers that a command or a reply was dropped for being stale: the
+    /// last of them, for tests to read.
+    fn log_stale(&self, what: String) {
+        tracing::debug!(%what, "dropped a stale tmux command or reply");
+        let mut dropped = lock(&self.dropped);
+        if dropped.len() >= 64 {
+            dropped.pop_front();
+        }
+        dropped.push_back(what);
+    }
+
+    /// The cursor tmux read for a capture, applied while the generation that
+    /// asked for it is the pane's.
+    fn apply_cursor(&self, pane: PaneId, generation: u64, lines: &[String]) {
+        let shared = lock(&self.panes).get(&pane).cloned();
+        let Some(shared) = shared else { return };
+        let mut state = lock(&shared.state);
+        if state.life.generation != generation {
+            drop(state);
+            self.log_stale(format!("cursor for {pane} of generation {generation}"));
+            return;
+        }
+        state.cursor = lines.first().and_then(|l| PaneCursor::parse(l));
+    }
+
+    /// The screen tmux read for a capture, installed only while the
+    /// generation that asked for it is the pane's, and while that attach waits
+    /// for it. A reply of an earlier attach, which a switch away and back
+    /// leaves behind, is dropped: it would take the place of the screen the
+    /// new attach asked for. `true` when it was installed.
+    fn apply_screen(&self, pane: PaneId, generation: u64, ok: bool, lines: &[String]) -> bool {
+        let shared = lock(&self.panes).get(&pane).cloned();
+        let Some(shared) = shared else { return false };
+        let mut state = lock(&shared.state);
+        if state.life.generation != generation {
+            drop(state);
+            self.log_stale(format!("screen for {pane} of generation {generation}"));
+            return false;
+        }
+        let cursor = state.cursor.take();
+        let mut installed = false;
+        // A failed read (the pane gone) is no screen.
+        if state.phase == Phase::Capturing && ok {
+            // Not counted against the pane: a screen with much history is no
+            // sign of a flood.
+            state.queue.push_back(redraw(lines, cursor));
+            state.phase = Phase::Live;
+            installed = true;
+        }
+        drop(state);
+        shared.ready.notify_one();
+        installed
     }
 
     /// Queues a command on a pane for the generation it was decided for.
@@ -1330,30 +1439,33 @@ impl Reader {
                 generation,
                 what,
             } => {
-                let current = self
-                    .control
-                    .upgrade()
-                    .and_then(|control| lock(&control.panes).get(&pane).cloned())
-                    .map(|shared| lock(&shared.state).life.generation);
-                if current != Some(generation) {
+                let Some(control) = self.control.upgrade() else {
+                    return;
+                };
+                if !control.is_current(pane, generation) {
+                    control.log_stale(format!("command for {pane} of generation {generation}"));
                     return;
                 }
                 match what {
                     PaneCommand::Pause => {
-                        self.write(Outgoing::Command(TmuxCommand::Pause { pane }, None));
+                        for line in (TmuxCommand::Pause { pane }).encode() {
+                            self.line(line, Pending::Ack(pane, generation));
+                        }
                     }
                     PaneCommand::Continue => {
-                        self.write(Outgoing::Command(TmuxCommand::Continue { pane }, None));
+                        for line in (TmuxCommand::Continue { pane }).encode() {
+                            self.line(line, Pending::Ack(pane, generation));
+                        }
                     }
-                    PaneCommand::Capture(history) => self.write(Outgoing::Capture(pane, history)),
-                }
-            }
-            // One line, two replies: the cursor's, then the screen's.
-            Outgoing::Capture(pane, history) => {
-                for line in (TmuxCommand::Snapshot { pane, history }).encode() {
-                    self.line(line, Pending::Cursor(pane));
-                    if self.broken.is_none() {
-                        self.fifo.push_back(Pending::Screen(pane));
+                    // One line, two replies: the cursor's, then the screen's,
+                    // each remembered with the generation that asked.
+                    PaneCommand::Capture(history) => {
+                        for line in (TmuxCommand::Snapshot { pane, history }).encode() {
+                            self.line(line, Pending::Cursor(pane, generation));
+                            if self.broken.is_none() {
+                                self.fifo.push_back(Pending::Screen(pane, generation));
+                            }
+                        }
                     }
                 }
             }
@@ -1381,25 +1493,17 @@ impl Reader {
                     {
                         self.windows(&control, &lines, replace);
                     }
-                    Some(Pending::Cursor(pane)) => {
-                        if let Some(shared) = lock(&control.panes).get(&pane) {
-                            lock(&shared.state).cursor =
-                                lines.first().and_then(|l| PaneCursor::parse(l));
-                        }
+                    Some(Pending::Cursor(pane, generation)) => {
+                        control.apply_cursor(pane, generation, &lines);
                     }
-                    Some(Pending::Screen(pane)) => {
-                        if let Some(shared) = lock(&control.panes).get(&pane).cloned() {
-                            let mut state = lock(&shared.state);
-                            let cursor = state.cursor.take();
-                            // A failed read (the pane gone) is no screen.
-                            if state.phase == Phase::Capturing && ok {
-                                // Not counted against the pane: a screen with
-                                // much history is no sign of a flood.
-                                state.queue.push_back(redraw(&lines, cursor));
-                                state.phase = Phase::Live;
-                            }
-                            drop(state);
-                            shared.ready.notify_one();
+                    Some(Pending::Screen(pane, generation)) => {
+                        control.apply_screen(pane, generation, ok, &lines);
+                    }
+                    Some(Pending::Ack(pane, generation)) => {
+                        if !control.is_current(pane, generation) {
+                            control.log_stale(format!(
+                                "acknowledgement for {pane} of generation {generation}"
+                            ));
                         }
                     }
                     Some(Pending::Ignore | Pending::Windows { .. }) | None => {}
