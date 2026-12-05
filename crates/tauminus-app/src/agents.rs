@@ -378,6 +378,7 @@ impl AgentSessions {
             folder: request.folder.clone(),
             executable: request.executable,
             resume: None,
+            project: request.project.clone(),
         };
         let started = self.run_start(&start).await?;
         self.record_started(
@@ -417,7 +418,7 @@ impl AgentSessions {
                             agent: Some(found.started.agent),
                             pane: found.started.pane,
                             cli: Some(found.cli),
-                            project: None,
+                            project: found.project,
                             folder: found.folder,
                             state: AgentState::launched(HostTime::default()),
                             attached: None,
@@ -464,6 +465,7 @@ impl AgentSessions {
                 folder: record.folder.clone(),
                 executable: None,
                 resume: Some(conversation.clone()),
+                project: record.project.clone(),
             };
             (start, record.project.clone())
         };

@@ -2524,6 +2524,8 @@ pub enum AgentRuntimeError {
 pub struct Reconciled {
     pub cli: tauminus_domain::agent_launch::AgentCli,
     pub folder: Option<String>,
+    /// The project of the start that made the session, as that start gave it.
+    pub project: Option<tauminus_domain::ProjectId>,
     pub started: AgentStarted,
 }
 
@@ -2541,6 +2543,10 @@ pub struct AgentStart {
     pub executable: Option<String>,
     /// The conversation to resume (1-R15), `None` for a new one.
     pub resume: Option<tauminus_domain::AgentRef>,
+    /// The project the start is for. The runtime does not use it to launch or
+    /// to match a retry: it keeps it with an unconfirmed start so the row of a
+    /// session found later ([`Reconciled`]) is still the project's.
+    pub project: Option<tauminus_domain::ProjectId>,
 }
 
 /// A started agent session.

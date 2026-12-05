@@ -283,6 +283,7 @@ async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
         .push(crate::ports::Reconciled {
             cli: AgentCli::Codex,
             folder: Some("/srv/db".into()),
+            project: Some(project()),
             started: crate::ports::AgentStarted {
                 key: found.clone(),
                 agent: token(50),
@@ -293,6 +294,7 @@ async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
     let started = world.agents.start(request(&web)).await.unwrap();
     assert_eq!(world.agents.rows().len(), 2);
     assert_eq!(row(&world.agents, &found).cli, Some(AgentCli::Codex));
+    assert_eq!(row(&world.agents, &found).project, Some(project()));
     assert!(world.agents.rows().iter().any(|r| r.key == started));
     // The found session's hook line reaches it: its launch key is recorded.
     world.agents.journal(&web, hook(50, 1, HookReport::Working));

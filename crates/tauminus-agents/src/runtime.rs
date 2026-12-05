@@ -40,7 +40,9 @@ use tauminus_app::ports::{
     AgentTmuxStart, BoxFuture, CancelKey, Reconciled,
 };
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
-use tauminus_domain::{AgentRef, HostRef, LaunchPane, OsFamily, SessionKey, SessionName};
+use tauminus_domain::{
+    AgentRef, HostRef, LaunchPane, OsFamily, ProjectId, SessionKey, SessionName,
+};
 
 use crate::launch::{LaunchError, LaunchRequest, Launcher, is_conversation_uuid};
 
@@ -115,6 +117,9 @@ enum Phase {
 struct Attempt {
     id: u64,
     key: AttemptKey,
+    /// The project of the start, which a retry's key does not include: kept
+    /// for the row a reconcile lists.
+    project: Option<ProjectId>,
     tokens: Tokens,
     phase: Phase,
 }
@@ -336,6 +341,7 @@ impl TmuxAgentRuntime {
                     return Ok(Some(Reconciled {
                         cli: attempt.key.cli,
                         folder: attempt.key.folder,
+                        project: attempt.project,
                         started: AgentStarted {
                             key: created.key,
                             agent: attempt.tokens.agent,
@@ -416,16 +422,32 @@ impl TmuxAgentRuntime {
         let held = {
             let mut registry = self.registry();
             if registry.count(&key.host) >= MAX_PENDING {
-                return Err(AgentRuntimeError::Full(format!(
-                    "host {} has {MAX_PENDING} agent starts whose result is not known, and none could be settled now: start the same agent again with the same settings to find them, or reconnect the host",
-                    host_label(&key.host)
-                )));
+                // A reconcile that claims an entry leaves the next one nothing
+                // to take while it looks: the cap is then not a host that
+                // cannot be asked, and the start can be tried again once the
+                // other one has settled.
+                let settling = registry
+                    .entries
+                    .iter()
+                    .any(|entry| entry.key.host == key.host && entry.phase == Phase::Claimed);
+                return Err(AgentRuntimeError::Full(if settling {
+                    format!(
+                        "host {} has {MAX_PENDING} agent starts whose result is not known, and another start is settling them: try again in a moment",
+                        host_label(&key.host)
+                    )
+                } else {
+                    format!(
+                        "host {} has {MAX_PENDING} agent starts whose result is not known, and none could be settled now: start the same agent again with the same settings to find them, or reconnect the host",
+                        host_label(&key.host)
+                    )
+                }));
             }
             registry.next += 1;
             let id = registry.next;
             registry.entries.push(Attempt {
                 id,
                 key,
+                project: start.project.clone(),
                 tokens: tokens.clone(),
                 phase: Phase::InFlight,
             });

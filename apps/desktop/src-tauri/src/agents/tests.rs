@@ -792,6 +792,7 @@ mod runtime {
                 folder: None,
                 executable: None,
                 resume: None,
+                project: None,
             };
             let _ = wrapper.start(&start).await;
             wrapper

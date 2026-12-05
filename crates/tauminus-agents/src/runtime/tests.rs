@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use tauminus_app::agents::AgentError;
 use tauminus_app::ports::{AgentTmuxCreated, FoundAgent, InventoryError};
-use tauminus_domain::{HostId, LaunchPane, PaneId, RuntimeId, RuntimeInstance};
+use tauminus_domain::{HostId, LaunchPane, PaneId, ProjectId, RuntimeId, RuntimeInstance};
 
 use super::*;
 
@@ -231,6 +231,7 @@ fn start(cli: AgentCli, args: &[&str]) -> AgentStart {
         folder: Some("/srv/web".into()),
         executable: None,
         resume: None,
+        project: None,
     }
 }
 
@@ -719,6 +720,53 @@ async fn the_unconfirmed_starts_are_bounded_and_a_removed_host_drops_its_own() {
     assert!(world.runtime.registry().entries.is_empty());
 }
 
+/// Two starts at the cap at once: the first reconcile claims an entry and is
+/// still looking, so the second finds none to take. Its refusal says that
+/// another start is settling the host's starts and to try again, not that the
+/// host cannot be asked; and once the first has settled, the same start goes
+/// on.
+#[tokio::test]
+async fn a_start_at_the_cap_beside_a_reconcile_in_progress_says_to_try_again() {
+    let world = world();
+    *world.tmux.lose_reply.lock().unwrap() = true;
+    *world.tmux.lookup_fails.lock().unwrap() = true;
+    for n in 0..MAX_PENDING {
+        let flag = format!("--n{n}");
+        let error = world.runtime.start(&start(AgentCli::Codex, &[&flag])).await;
+        assert!(matches!(error, Err(AgentRuntimeError::MayExist(_))));
+    }
+    *world.tmux.lose_reply.lock().unwrap() = false;
+    *world.tmux.lookup_fails.lock().unwrap() = false;
+    *world.tmux.hold_finds.lock().unwrap() = true;
+    let host = web();
+    let reconcile = world.runtime.reconcile_one(&host);
+    let second = async {
+        // The reconcile has claimed its entry and waits for the host.
+        world.tmux.find_entered.notified().await;
+        let refused = world
+            .runtime
+            .start(&start(AgentCli::Codex, &["--more"]))
+            .await;
+        *world.tmux.hold_finds.lock().unwrap() = false;
+        world.tmux.find_release.notify_one();
+        refused
+    };
+    let (settled, refused) = tokio::join!(reconcile, second);
+    assert!(matches!(settled, Ok(Some(_))), "{settled:?}");
+    assert!(
+        matches!(&refused, Err(AgentRuntimeError::Full(why))
+            if why.contains("another start is settling") && why.contains("try again")
+                && !why.contains("none could be settled")),
+        "{refused:?}"
+    );
+    // The other reconcile is done: the entry it settled made room.
+    let started = world
+        .runtime
+        .start(&start(AgentCli::Codex, &["--more"]))
+        .await;
+    assert!(started.is_ok(), "{started:?}");
+}
+
 /// The use case over the runtime and the fake host, for the tests of the cap.
 fn use_case(world: World) -> (tauminus_app::agents::AgentSessions, Arc<Tmux>) {
     use tauminus_app::agents::AgentSessions;
@@ -736,6 +784,7 @@ fn use_case(world: World) -> (tauminus_app::agents::AgentSessions, Arc<Tmux>) {
 fn request_with(flag: &str) -> tauminus_app::agents::StartRequest {
     tauminus_app::agents::StartRequest {
         args: vec![flag.to_owned()],
+        project: Some(ProjectId::parse("shop").unwrap()),
         ..request()
     }
 }
@@ -787,6 +836,13 @@ async fn a_start_at_the_cap_lists_the_sessions_of_unconfirmed_starts_and_ends_no
     for key in &sessions_made {
         let row = rows.iter().find(|row| &row.key == key).expect("a row");
         assert_eq!(row.cli, Some(AgentCli::Codex), "{key:?}");
+        // The project the unconfirmed start was made for is the row's. The
+        // oldest had a bare row of the user's own, and it is filled.
+        assert_eq!(
+            row.project,
+            Some(ProjectId::parse("shop").unwrap()),
+            "{key:?}"
+        );
     }
     assert!(rows.iter().any(|row| row.key == started));
     assert_eq!(
