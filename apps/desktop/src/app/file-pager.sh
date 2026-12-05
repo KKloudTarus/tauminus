@@ -18,26 +18,84 @@ path=$(printf '%s' "$2" | base64 -d && printf .); path=${path%.}
 case "$root" in /*) ;; *) fail 'Invalid project root' ;; esac
 case "/$path/" in *//*|*/./*|*/../*) fail 'Invalid project path' ;; esac
 check_name "$path"
+# Resolve legitimate links, then pin the target parent as our working directory.
+# The native open below operates on a single component, without following it.
 cd -P "$root"
-# Skip special files in ordinary use; verify the actual descriptor again after open.
-[ -f "./$path" ] || fail 'Not a regular file'
-exec 3<"./$path"
-[ -f /dev/fd/3 ] || fail 'Not a regular file'
-
-# Get the kernel's name for the open file. A realpath of the input would
-# describe a separate lookup. macOS provides F_GETPATH on the open descriptor.
-if [ -d /proc/self/fd ]; then
-    location=$(readlink /proc/self/fd/3 && printf .)
-    location=${location%??}
-elif [ "$(uname -s)" = Darwin ]; then
-    location=$(/usr/bin/perl -e 'open(my $f,"<&=3") or die; my $p="\0"x1024; fcntl($f,50,$p) or die; $p =~ s/\0.*//s; print $p,"."' )
-    location=${location%.}
-else
-    fail 'Cannot verify the open file on this host'
-fi
 physical=$(pwd -P && printf .); physical=${physical%??}
-case "$location" in *" (deleted)") fail 'File was removed' ;; "${physical%/}/"*) ;; *) fail 'File is outside the project' ;; esac
-check_name "$location"
+platform=$(uname -s)
+case "$platform" in
+    Linux) target=$(realpath -e -- "./$path" && printf .); target=${target%??} ;;
+    Darwin) target=$(/usr/bin/perl -MCwd=abs_path -e 'my $p=abs_path($ARGV[0]); defined($p) or die; print $p,"."' "./$path"); target=${target%.} ;;
+    *) fail 'Cannot verify the open file on this host' ;;
+esac
+case "$target" in "${physical%/}/"*) ;; *) fail 'File is outside the project' ;; esac
+check_name "$target"
+parent=${target%/*}
+cd -P "${parent:-/}"
+check_parent() {
+    # Refresh the physical cwd after capture, including after a directory rename.
+    cd -P .
+    here=$(pwd -P && printf .)
+    [ "${here%??}" = "${parent:-/}" ] || fail 'Project directory changed'
+}
+check_parent
+name=./${target##*/}
+
+# Keep separate read and write descriptors on a private, unlinked snapshot.
+# Only the snapshot is classified and paged. It cannot change with the source.
+umask 077
+scratch=$(mktemp -d /tmp/tauminus-pager.XXXXXXXX)
+trap 'rm -f "$scratch/snapshot" "$scratch/source.tar"; rmdir "$scratch" 2>/dev/null || :' EXIT
+trap 'exit 1' HUP INT TERM
+exec 4>"$scratch/snapshot"
+exec 3<"$scratch/snapshot"
+rm "$scratch/snapshot"
+
+# Called from the verified physical parent directory with a single ./basename.
+# GNU tar opens regular inputs nonblocking and without following a final symlink,
+# checks the opened file, and reports changes during archiving via its exit status.
+snapshot_linux() (
+    unset TAR_OPTIONS
+    export LC_ALL=C
+    archive=$scratch/source.tar
+    # Independent read offsets allow validation and extraction after unlinking.
+    exec 5>"$archive" 6<"$archive" 7<"$archive" || return 1
+    rm -- "$archive" || return 1
+    before=$(stat --printf='%d:%i:%f:%s:%y:%z' -- "$1") || return 1
+    tar --create --format=gnu --no-recursion --file=- -- "$1" >&5 2>/dev/null || return 1
+    exec 5>&-
+    after=$(stat --printf='%d:%i:%f:%s:%y:%z' -- "$1") || return 1
+    [ "$before" = "$after" ] || return 1
+
+    # No recursion and a single operand yield at most one member. GNU tar's
+    # verbose listing starts with '-' for a regular file, including an empty one.
+    # Escaping keeps names with line breaks on a single line.
+    member=$(tar --list --verbose --quoting-style=escape --file=- <&6 2>/dev/null) || return 1
+    case "$member" in -*) ;; *) return 1 ;; esac
+    tar --extract --to-stdout --file=- <&7 >&4 2>/dev/null
+)
+
+if [ "$platform" = Linux ]; then
+    snapshot_linux "$name" || fail 'Cannot snapshot a stable regular project file'
+else
+    /usr/bin/perl -MFcntl=:DEFAULT,:mode -e '
+        sysopen(my $f, $ARGV[0], O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY) or die "Cannot open file";
+        my @before=stat($f); @before && S_ISREG($before[2]) or die "Not a regular file";
+        my $path="\0"x1024; fcntl($f,50,$path) or die "Cannot verify the open file";
+        $path =~ s/\0.*//s; $path eq $ARGV[1] or die "File is outside the project";
+        my $total=0;
+        while ($total < $before[7]) {
+            my $n=sysread($f,my $buf,65536); defined($n) && $n or die "Source changed";
+            $total+=$n; $total <= $before[7] or die "Source changed";
+            print STDOUT $buf or die "Cannot write pager snapshot";
+        }
+        my @after=stat($f);
+        @after && $after[7]==$total && $after[9]==$before[9] && $after[10]==$before[10] or die "Source changed";
+        close(STDOUT) or die "Cannot finish pager snapshot";
+    ' "$name" "$target" >&4
+fi
+exec 4>&-
+check_parent
 
 # dd reads one bounded block from descriptor 3. Encode it as octal so the
 # shell can replay the same bytes, including NULs, when the header is allowed.

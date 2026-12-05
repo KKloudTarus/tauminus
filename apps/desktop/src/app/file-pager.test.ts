@@ -33,10 +33,14 @@ function fixture() {
       "gzip",
       "less",
       "od",
-      "readlink",
+      "mktemp",
+      "rm",
+      "rmdir",
+      "tar",
       "sh",
       "tr",
       "uname",
+      ...(process.platform === "linux" ? ["realpath", "stat"] : []),
     ]) {
       const found = spawnSync("/bin/sh", ["-c", 'command -v "$1"', "sh", name], {
         encoding: "utf8",
@@ -60,7 +64,7 @@ function fixture() {
     expect(result.error).toBeUndefined();
     return result;
   }
-  return { root, inside, outside, page };
+  return { root, inside, outside, tools, page };
 }
 
 it("pages the in-project target of a directory link even from a different cwd", async () => {
@@ -118,3 +122,25 @@ it.skipIf(windows)(
     expect(result.stdout).toEqual(bytes);
   },
 );
+
+it.skipIf(windows)(
+  "pages the classified snapshot when the source is updated before display",
+  async () => {
+    const { root, tools, page } = fixture();
+    const first = "initial snapshot\n".repeat(128);
+    writeFileSync(join(root, "notes"), first);
+    unlinkSync(join(tools, "less"));
+    writeFileSync(join(tools, "less"), "#!/bin/sh\nprintf updated > notes\ncat\n", { mode: 0o700 });
+    const result = await page("notes");
+    expect([result.status, result.stderr.toString()]).toEqual([0, ""]);
+    expect(result.stdout.toString()).toBe(first);
+  },
+);
+
+it.skipIf(process.platform !== "linux")("refuses a named pipe with no writer", async () => {
+  const { root, page } = fixture();
+  expect(spawnSync("mkfifo", [join(root, "pipe")]).status).toBe(0);
+  const result = await page("pipe");
+  expect(result.status).not.toBe(0);
+  expect(result.stdout.length).toBe(0);
+});

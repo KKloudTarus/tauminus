@@ -474,7 +474,7 @@ impl ProjectFiles {
             OpenContent::Metadata(reason) => {
                 return Ok(ReadOutcome::MetadataOnly { entry, reason });
             }
-            OpenContent::Range => {
+            OpenContent::Range(_) => {
                 return Ok(ReadOutcome::ReadOnlyRange {
                     entry,
                     range_size: RANGE_BYTES,
@@ -595,7 +595,7 @@ impl ProjectFiles {
     }
 
     /// Downloads one confined regular file into a new local destination. Inspect
-    /// the same opened handle that is copied, including oversized files whose
+    /// the prefix of the bytes being copied, including oversized files whose
     /// metadata view need not sniff their contents.
     pub(crate) async fn download_to(
         &self,
@@ -626,31 +626,24 @@ impl ProjectFiles {
             if stat.entry.kind != EntryKind::File {
                 return Err("Not a regular file".to_owned());
             }
-            let total = stat.known_size.ok_or("Unknown file size")?;
-            let first = handle
-                .read_at(0, BINARY_WINDOW as u64)
-                .await
-                .map_err(|e| e.to_string())?;
-            if is_private_key(resolved.file_name().unwrap_or(""), &first) {
+            if is_private_key(&stat.entry.name, &[]) {
                 return Err(ProjectFilesError::PrivateKey.to_string());
             }
-            let parent = destination
-                .parent()
-                .ok_or("Missing destination directory")?
-                .to_owned();
-            let stage =
-                tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(parent))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
+            let total = stat.known_size.ok_or("Unknown file size")?;
+            let stage = create_download_stage(destination).await?;
             let (file, stage) = stage.into_parts();
             let mut output = tokio::fs::File::from_std(file);
+            let header_len = usize::try_from(total.min(512)).expect("bounded header length");
+            let mut header = Vec::with_capacity(header_len);
+            let report = |done| {
+                progress.send_replace(crate::ports::TransferProgress {
+                    done,
+                    total,
+                    resumed_from: 0,
+                })
+            };
             let mut done = 0;
-            progress.send_replace(crate::ports::TransferProgress {
-                done,
-                total,
-                resumed_from: 0,
-            });
+            report(done);
             while done < total {
                 let count = (total - done).min(RANGE_BYTES);
                 let bytes = tokio::select! {
@@ -661,13 +654,25 @@ impl ProjectFiles {
                 if bytes.is_empty() || bytes.len() as u64 > count {
                     return Err("Source size changed".to_owned());
                 }
-                output.write_all(&bytes).await.map_err(|e| e.to_string())?;
                 done += bytes.len() as u64;
-                progress.send_replace(crate::ports::TransferProgress {
-                    done,
-                    total,
-                    resumed_from: 0,
-                });
+                let mut remaining = bytes.as_slice();
+                if header.len() < header_len {
+                    let needed = (header_len - header.len()).min(bytes.len());
+                    header.extend_from_slice(&bytes[..needed]);
+                    if header.len() < header_len {
+                        continue;
+                    }
+                    if is_private_key(resolved.file_name().unwrap_or(""), &header) {
+                        return Err(ProjectFilesError::PrivateKey.to_string());
+                    }
+                    output.write_all(&header).await.map_err(|e| e.to_string())?;
+                    remaining = &bytes[needed..];
+                }
+                output
+                    .write_all(remaining)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                report(done);
             }
             let after = handle.stat().await.map_err(|e| e.to_string())?;
             if after.known_size != Some(total) || after.entry.modified != stat.entry.modified {
@@ -1070,10 +1075,23 @@ fn publish_target(stat: &FsStat) -> PublishTarget {
     }
 }
 
+async fn create_download_stage(
+    destination: &std::path::Path,
+) -> Result<tempfile::NamedTempFile, String> {
+    let parent = destination
+        .parent()
+        .ok_or("Missing destination directory")?
+        .to_owned();
+    tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(parent))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
 enum OpenContent {
     Image(&'static str, Vec<u8>),
     Metadata(MetadataReason),
-    Range,
+    Range(Vec<u8>),
     Editable(Vec<u8>),
 }
 
@@ -1109,7 +1127,7 @@ async fn ensure_editable_target(
         OpenContent::Image(..) | OpenContent::Metadata(MetadataReason::Binary) => {
             Err(ProjectFilesError::BinaryFile)
         }
-        OpenContent::Metadata(MetadataReason::TooLarge) | OpenContent::Range => {
+        OpenContent::Metadata(MetadataReason::TooLarge) | OpenContent::Range(_) => {
             Err(ProjectFilesError::TooLargeToEdit)
         }
         OpenContent::Metadata(MetadataReason::NotRegularFile) => {
@@ -1224,7 +1242,7 @@ async fn classify_open_file(
             return Ok((entry, OpenContent::Metadata(MetadataReason::TooLarge)));
         }
     }
-    Ok((entry, OpenContent::Range))
+    Ok((entry, OpenContent::Range(bytes)))
 }
 
 async fn range_open(
@@ -1251,14 +1269,29 @@ async fn range_open(
             let count = usize::try_from(count).unwrap_or(0);
             data[start..start + count].to_vec()
         }
-        OpenContent::Range if count == 0 => Vec::new(),
-        OpenContent::Range => {
-            let bytes = handle.read_at(offset, count).await?;
+        OpenContent::Range(_) if count == 0 => Vec::new(),
+        OpenContent::Range(prefix) => {
+            if prefix.len() < 512 {
+                return Err(FsError::Io("incomplete range read".into()).into());
+            }
+            let start = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(prefix.len());
+            let available =
+                (prefix.len() - start).min(usize::try_from(count).unwrap_or(usize::MAX));
+            let mut bytes = prefix[start..start + available].to_vec();
+            let remaining = count - available as u64;
+            if remaining > 0 {
+                bytes.extend(handle.read_at(offset + available as u64, remaining).await?);
+            }
             let after = handle.stat().await?;
             if after.known_size != Some(entry.size) || after.entry.modified != entry.modified {
                 return Err(FsError::Io("file changed during range read".into()).into());
             }
             let received = bytes.len() as u64;
+            if received > count {
+                return Err(FsError::Io("oversized range read".into()).into());
+            }
             if received < count
                 && after
                     .known_size

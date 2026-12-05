@@ -18,6 +18,8 @@ use crate::project_files::{
     ReadOutcome, WriteOptions,
 };
 
+use super::BINARY_WINDOW;
+
 struct TestCodec;
 
 impl FileCodec for TestCodec {
@@ -48,6 +50,8 @@ enum ModeOnRead {
 
 #[derive(Default)]
 struct FakeFsState {
+    opened_name: Option<String>,
+    max_read_len: Option<usize>,
     read_requests: Arc<Mutex<Vec<(u64, u64)>>>,
     close_error: Option<&'static str>,
     entries: HashMap<String, (EntryKind, Vec<u8>, Option<u32>)>,
@@ -305,9 +309,13 @@ impl ProjectFs for FakeFs {
                 .unwrap()
                 .ops
                 .push(format!("open_read:{path}"));
-            let stat = self.stat(path).await?;
+            let mut stat = self.stat(path).await?;
             let state = self.state.lock().unwrap();
+            if let Some(name) = &state.opened_name {
+                stat.entry.name.clone_from(name);
+            }
             Ok(Box::new(FakeRead {
+                max_read_len: state.max_read_len,
                 read_requests: Arc::clone(&state.read_requests),
                 close_error: state.close_error,
                 stat: Mutex::new(stat),
@@ -528,6 +536,7 @@ impl ProjectStage for FakeStage {
 }
 
 struct FakeRead {
+    max_read_len: Option<usize>,
     read_requests: Arc<Mutex<Vec<(u64, u64)>>>,
     close_error: Option<&'static str>,
     stat: Mutex<FsStat>,
@@ -570,7 +579,11 @@ impl ProjectReadHandle for FakeRead {
                 .unwrap_or(self.data.len())
                 .min(self.data.len());
             let end = start
-                .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
+                .saturating_add(
+                    usize::try_from(len)
+                        .unwrap_or(usize::MAX)
+                        .min(self.max_read_len.unwrap_or(usize::MAX)),
+                )
                 .min(self.data.len());
             Ok(self.data[start..end].to_vec())
         })
@@ -1299,6 +1312,62 @@ async fn range_read_refuses_an_incomplete_reply_with_unchanged_size() {
 }
 
 #[tokio::test]
+async fn range_reuses_the_classified_prefix_across_its_boundary() {
+    let (pf, state) = disconnecting_project_files();
+    let requests = {
+        let mut state = state.lock().unwrap();
+        let path = "/srv/project/target.txt";
+        let mut data = vec![b'x'; BINARY_WINDOW];
+        data.extend_from_slice(b"tail");
+        state.entries.get_mut(path).unwrap().1 = data;
+        state.reported_size.insert(path.into(), MAX_EDIT_BYTES + 1);
+        Arc::clone(&state.read_requests)
+    };
+    let start = BINARY_WINDOW as u64 - 2;
+    assert_eq!(
+        pf.read_range(&scope(), "target.txt", start, 6)
+            .await
+            .unwrap()
+            .bytes,
+        b"xxtail"
+    );
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [(0, BINARY_WINDOW as u64), (BINARY_WINDOW as u64, 4)]
+    );
+}
+
+#[tokio::test]
+async fn download_checks_the_name_reported_by_the_open_handle() {
+    let (pf, state) = disconnecting_project_files();
+    state.lock().unwrap().opened_name = Some("identity".into());
+    let dir = tempfile::tempdir().unwrap();
+    let (progress, _) = tokio::sync::watch::channel(crate::ports::TransferProgress::default());
+    let (_stop, mut cancel) = tokio::sync::watch::channel(());
+    let err = pf
+        .download_to(
+            &scope(),
+            "target.txt",
+            &dir.path().join("copy"),
+            &progress,
+            &mut cancel,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, ProjectFilesError::PrivateKey.to_string());
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .read_requests
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
 async fn range_read_refuses_a_file_that_changed_during_the_read() {
     let (pf, state) = disconnecting_project_files();
     {
@@ -1306,10 +1375,11 @@ async fn range_read_refuses_a_file_that_changed_during_the_read() {
         state
             .reported_size
             .insert("/srv/project/target.txt".into(), MAX_EDIT_BYTES + 1);
+        state.entries.get_mut("/srv/project/target.txt").unwrap().1 = vec![b'x'; BINARY_WINDOW + 8];
         state.modified_on_range_read = Some(1_700_000_001);
     }
     assert!(matches!(
-        pf.read_range(&scope(), "target.txt", 1, 2).await,
+        pf.read_range(&scope(), "target.txt", BINARY_WINDOW as u64, 2).await,
         Err(ProjectFilesError::Fs(FsError::Io(message))) if message == "file changed during range read"
     ));
 }
@@ -1552,6 +1622,77 @@ async fn ranged_search_reports_utf16_byte_offsets_across_page_boundaries() {
             Vec::<u32>::new()
         );
     }
+}
+
+#[tokio::test]
+async fn project_download_classifies_the_copied_prefix_across_short_reads() {
+    let (fs, state) = FakeFs::new();
+    let bytes = vec![b'x'; 517];
+    let requests = {
+        let mut s = state.lock().unwrap();
+        s.max_read_len = Some(7);
+        s.entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        for (name, data) in [
+            ("notes", bytes.clone()),
+            (
+                "sample",
+                b"-----BEGIN PRIVATE KEY-----\nsynthetic marker only".to_vec(),
+            ),
+        ] {
+            s.entries.insert(
+                format!("/srv/project/{name}"),
+                (EntryKind::File, data, None),
+            );
+        }
+        Arc::clone(&s.read_requests)
+    };
+    let files = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+    let dir = tempfile::tempdir().unwrap();
+    let (progress, _) = tokio::sync::watch::channel(crate::ports::TransferProgress::default());
+    let (_stop, mut cancel) = tokio::sync::watch::channel(());
+    let destination = dir.path().join("notes");
+    files
+        .download_to(&scope(), "notes", &destination, &progress, &mut cancel)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+    let offsets: Vec<_> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|&(offset, _)| offset)
+        .collect();
+    assert_eq!(offsets, (0..517).step_by(7).collect::<Vec<_>>());
+    for size in [0, 511, 512, 513] {
+        let expected = bytes[..size].to_vec();
+        state
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut("/srv/project/notes")
+            .unwrap()
+            .1
+            .clone_from(&expected);
+        std::fs::remove_file(&destination).unwrap();
+        files
+            .download_to(&scope(), "notes", &destination, &progress, &mut cancel)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), expected);
+    }
+    let err = files
+        .download_to(
+            &scope(),
+            "sample",
+            &dir.path().join("sample"),
+            &progress,
+            &mut cancel,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, ProjectFilesError::PrivateKey.to_string());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[tokio::test]
@@ -1824,8 +1965,8 @@ async fn ranges_use_the_full_content_policy() {
                 None,
             ),
         );
-        let mut late_nul = vec![b'x'; tauminus_domain::project_files::BINARY_WINDOW + 16];
-        late_nul[tauminus_domain::project_files::BINARY_WINDOW + 8] = 0;
+        let mut late_nul = vec![b'x'; BINARY_WINDOW + 16];
+        late_nul[BINARY_WINDOW + 8] = 0;
         s.entries.insert(
             "/srv/project/late-nul.txt".into(),
             (EntryKind::File, late_nul, None),

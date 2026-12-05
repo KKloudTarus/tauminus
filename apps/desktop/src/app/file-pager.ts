@@ -18,7 +18,7 @@ export async function filePagerCommand(root: string, path: string): Promise<stri
   const folder = encode(root);
   const file = encode(path);
   if (!/^(?:[a-z]:[\\/]|\\\\)/iu.test(root)) {
-    const source = await compressed(posix);
+    const source = await compressed(posix.replace(/^[ \t]*#[^\n]*$/gmu, ""));
     // Only the fixed program uses the pipe. Its pager receives the checked file descriptor.
     return `printf %s '${source}' | base64 -d | gzip -dc | sh -s -- '${folder}' '${file}'`;
   }
