@@ -4,10 +4,11 @@
 import "./inspector.css";
 import { useSyncExternalStore } from "react";
 import { expect, it, vi } from "vitest";
+import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { Workspace } from "@/features/workspace/workspace.ts";
 import { FakeGitClient } from "@/ipc/fake-git.ts";
-import type { GitDiffView } from "@/ipc/git.ts";
+import type { GitDiffHunkView, GitDiffView } from "@/ipc/git.ts";
 import { ChangesPanel } from "./ChangesPanel.tsx";
 import { GitDiffTab } from "./GitDiffTab.tsx";
 
@@ -165,18 +166,18 @@ it("reloads the active diff after a commit and preserves unstaged changes", asyn
     .toBeVisible();
 });
 
-it("mounts only nearby hunk editors and reaches the final coordinates of a long patch", async () => {
+it.each(["unified", "split"])("copies a selection across a virtualized %s patch", async (mode) => {
   const git = new FakeGitClient();
-  const hunks = Array.from({ length: 128 }, (_, i) => ({
+  const hunks: GitDiffHunkView[] = Array.from({ length: 128 }, (_, i) => ({
     header: "@@ " + i + " @@",
-    oldStart: i * 10 + 1,
-    newStart: i * 10 + 1,
+    oldStart: i * 1000 + 1,
+    newStart: i * 1000 + 1,
     oldCount: 1,
     newCount: 1,
     lines: [
       {
         kind: "deletion" as const,
-        oldLine: i * 10 + 1,
+        oldLine: i * 1000 + 1,
         newLine: null,
         text: "old " + i,
         noNewline: false,
@@ -184,31 +185,83 @@ it("mounts only nearby hunk editors and reaches the final coordinates of a long 
       {
         kind: "addition" as const,
         oldLine: null,
-        newLine: i * 10 + 1,
+        newLine: i * 1000 + 1,
         text: "new " + i,
         noNewline: false,
       },
     ],
   }));
+  // Even a mounted endpoint hunk can contain offscreen CodeMirror line gaps.
+  const first = hunks[0]!;
+
+  for (let i = 0; i < 200; i++) {
+    first.lines.push({
+      kind: "context",
+      oldLine: i + 2,
+      newLine: i + 2,
+      text: "after " + i,
+      noNewline: false,
+    });
+  }
+  first.oldCount = first.newCount = 201;
   vi.spyOn(git, "diff").mockResolvedValue({
     path: "long.ts",
     origPath: null,
     content: { kind: "patch", hunks, stats: { binary: false, additions: 128, deletions: 128 } },
   });
   const view = await render(
-    <div style={{ height: 320, width: 840 }}>
+    <div style={{ height: 320, width: mode === "split" ? 840 : 640 }}>
       <GitDiffTab git={git} project="p" path="long.ts" />
+      <textarea aria-label="Paste target" />
     </div>,
   );
-  await expect.element(view.getByText("new 0", { exact: true })).toBeVisible();
   const panel = view.getByRole("region", { name: "Diff for long.ts" }).element();
-  expect(panel.querySelectorAll(".cm-editor").length).toBeLessThan(64);
-  panel.scrollTop = panel.scrollHeight;
-  await expect.element(view.getByText("new 127", { exact: true })).toBeVisible();
-  expect(panel.querySelectorAll(".cm-editor").length).toBeLessThan(64);
-  expect(
-    panel.querySelector(".git-diff-body section:last-child .cm-lineNumbers")?.textContent,
-  ).toContain("1271");
+  const selection = document.getSelection()!;
+  const findEnd = async (last: boolean) => {
+    const selector = "section:" + (last ? "last" : "first") + "-of-type .cm-line";
+    const label = last ? "new 127" : "new 0";
+    const line = await vi.waitFor(() => {
+      panel.scrollTop = last ? panel.scrollHeight : 0;
+      const el = [...panel.querySelectorAll(selector)].find((n) => n.textContent === label);
+      expect(el).toBeDefined();
+      return el!;
+    });
+    expect(line.closest("section")?.querySelector(".cm-gutters")?.textContent).toContain(
+      last ? "127001" : "1",
+    );
+    const text = document.createTreeWalker(line, NodeFilter.SHOW_TEXT).nextNode()!;
+    return { text, offset: last ? 2 : 1 };
+  };
+  const paste = view.getByRole("textbox", { name: "Paste target" });
+  const checkCopy = async (backwards: boolean) => {
+    const anchor = await findEnd(backwards);
+    selection.collapse(anchor.text, anchor.offset);
+    const focus = await findEnd(!backwards);
+    expect(selection.anchorNode).toBe(anchor.text);
+    selection.extend(focus.text, focus.offset);
+    expect(selection.toString().slice(0, 8)).toMatch(/^ew 0/);
+    await userEvent.keyboard("{Control>}c{/Control}");
+    await paste.fill("");
+    await paste.click();
+    await userEvent.keyboard("{Control>}v{/Control}");
+    const full = hunks
+      .flatMap((hunk) => {
+        const lines =
+          mode === "split"
+            ? hunk.lines
+                .filter((line) => line.oldLine !== null)
+                .concat(hunk.lines.filter((line) => line.newLine !== null))
+            : hunk.lines;
+        return [hunk.header].concat(lines.map((line) => line.text));
+      })
+      .join("\n");
+    await expect
+      .element(paste)
+      .toHaveValue(full.slice(full.indexOf("new 0") + 1, full.indexOf("new 127") + 2));
+    expect(panel.querySelectorAll(".cm-editor").length).toBeLessThan(64);
+  };
+  await checkCopy(false);
+  await checkCopy(true);
 });
 
 it.each(["unified", "split"])(

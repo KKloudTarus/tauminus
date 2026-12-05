@@ -3364,6 +3364,7 @@ fn diff_args() -> Vec<&'static str> {
         "-M",
         "--patch",
         "--unified=3",
+        "--inter-hunk-context=0",
         "--full-index",
         "--output-indicator-new=+",
         "--output-indicator-old=-",

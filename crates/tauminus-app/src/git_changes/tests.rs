@@ -581,6 +581,13 @@ async fn diff_rejects_a_different_snapshot_when_reading_omitted_context() {
             "Git content changed while reading the diff.".into()
         ))
     );
+    let calls = exec.calls.lock().unwrap();
+    let diffs: Vec<_> = calls.iter().filter(|r| command(r).1 == "diff").collect();
+    assert_eq!(diffs.len(), 2);
+    for (diff, context) in diffs.iter().zip(["--unified=3", "--unified=1048576"]) {
+        assert!(diff.argv.iter().any(|arg| arg == context));
+        assert!(diff.argv.iter().any(|arg| arg == "--inter-hunk-context=0"));
+    }
     assert!(exec.replies.lock().unwrap().is_empty());
 }
 

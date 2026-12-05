@@ -323,6 +323,21 @@ impl Range {
         })
     }
 
+    // A zero-count range starts just after the named line. Use zero-based
+    // boundaries so inserts and deletes can be compared to nonempty ranges.
+    fn end_after(self, previous: u64) -> Result<u64, GitParseError> {
+        let start = if self.remaining == 0 {
+            self.line
+        } else {
+            self.line.checked_sub(1).ok_or(GitParseError::Hunk)?
+        };
+        let start = u64::from(start);
+        if start < previous {
+            return Err(GitParseError::Hunk);
+        }
+        Ok(start + u64::from(self.remaining))
+    }
+
     fn take(&mut self) -> Result<u32, GitParseError> {
         self.remaining = self.remaining.checked_sub(1).ok_or(GitParseError::Hunk)?;
         let line = self.line;
@@ -535,6 +550,7 @@ pub fn parse_unified_diff(path: &str, bytes: &[u8]) -> Result<FileDiff, GitParse
         return Ok(diff);
     }
     let mut hunks: Vec<DiffHunk> = Vec::new();
+    let mut previous_end = [0_u64; 2];
     let mut stats = DiffStats::default();
     let (mut old, mut new) = (Range::default(), Range::default());
     for line in patch_lines(bytes) {
@@ -584,6 +600,10 @@ pub fn parse_unified_diff(path: &str, bytes: &[u8]) -> Result<FileDiff, GitParse
             diff.orig_path = Some(quoted_path(orig)?);
         } else if header_line.starts_with(b"@@") {
             (old, new) = hunk_ranges(header_line).ok_or(GitParseError::Hunk)?;
+            previous_end = [
+                old.end_after(previous_end[0])?,
+                new.end_after(previous_end[1])?,
+            ];
             hunks.push(DiffHunk {
                 header: text(header_line),
                 old_start: old.line,

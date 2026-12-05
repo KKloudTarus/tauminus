@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { MergeView, unifiedMergeView, getChunks } from "@codemirror/merge";
+import { MergeView, unifiedMergeView, getChunks, getOriginalDoc } from "@codemirror/merge";
 import { EditorState, Text } from "@codemirror/state";
 import { EditorView, gutter, GutterMarker, lineNumbers } from "@codemirror/view";
 import { language as activeLanguage, syntaxHighlighting } from "@codemirror/language";
@@ -68,6 +68,9 @@ export async function mountDiff(
     editorTheme,
     EditorState.readOnly.of(true),
     EditorView.editable.of(false),
+    // Unfocused, non-tabbable read-only editors synchronize a native range
+    // anchored inside them back to their own (hunk-local) selection.
+    EditorView.contentAttributes.of({ tabindex: "0" }),
   ];
   if (highlightStyle.module) {
     const style = document.createElement("style");
@@ -76,18 +79,176 @@ export async function mountDiff(
   }
   const documents = new Map<Element, GitDiffHunkView>();
   const mounted = new Map<Element, { destroy(): void }>();
+  const nearby = new Set<Element>();
+
+  function records(hunk: GitDiffHunkView) {
+    return wide
+      ? [
+          ...hunk.lines.filter((l) => l.oldLine !== null),
+          ...hunk.lines.filter((l) => l.newLine !== null),
+        ]
+      : hunk.lines;
+  }
+
+  function endpoint(node: Node, offset: number) {
+    const element = node instanceof HTMLElement ? node : node.parentElement;
+    const section = element?.closest(".git-diff-body > section");
+    const body = section?.lastElementChild;
+    const hunk = body && documents.get(body);
+    if (!element || !hunk || !body) return undefined;
+    if (element.closest("header")) return { hunk, row: -1, column: offset };
+    const pane = element.closest(".diff-placeholder pre");
+    if (pane) {
+      const prefix = document.createRange();
+      prefix.selectNodeContents(pane);
+      prefix.setEnd(node, offset);
+      const lines = prefix.toString().split("\n");
+      return {
+        hunk,
+        row: lines.length - 1 + (pane.previousElementSibling ? hunk.oldCount : 0),
+        column: lines[lines.length - 1]!.length,
+      };
+    }
+    const code = element.closest("code");
+    const deleted = element.closest<HTMLElement>(".cm-deletedChunk > .cm-deletedLine");
+    const editor = EditorView.findFromDOM(element);
+    let row: number, column: number;
+    if (code || deleted) {
+      const line = code ?? deleted!;
+      const prefix = document.createRange();
+      prefix.selectNodeContents(line);
+      prefix.setEnd(node, offset);
+      column = prefix.toString().length;
+      if (code) row = Array.from(body.querySelectorAll("code")).indexOf(code);
+      else {
+        const widget = line.parentElement!;
+        const chunk =
+          editor &&
+          getChunks(editor.state)?.chunks.find((c) => c.fromB === editor.posAtDOM(widget));
+        if (!editor || !chunk) return undefined;
+        const index =
+          getOriginalDoc(editor.state).lineAt(chunk.fromA).number -
+          1 +
+          Array.from(widget.children).indexOf(line);
+        row = hunk.lines.findIndex((l) => l.oldLine === hunk.oldStart + index);
+      }
+    } else if (editor && element.closest(".cm-line")) {
+      const pos = editor.posAtDOM(node, offset);
+      const line = editor.state.doc.lineAt(pos);
+      column = pos - line.from;
+      const before = editor.dom.classList.contains("cm-merge-a");
+      row = wide
+        ? line.number - 1 + (before ? 0 : hunk.oldCount)
+        : hunk.lines.findIndex((l) => l.newLine === hunk.newStart + line.number - 1);
+    } else return undefined;
+    return row < 0 ? undefined : { hunk, row, column };
+  }
+
+  // CodeMirror also virtualizes lines inside a single large hunk. The source
+  // records, including unified deletions, are authoritative between endpoints.
+  function selectedCode(range: Range) {
+    const from = endpoint(range.startContainer, range.startOffset);
+    const to = endpoint(range.endContainer, range.endOffset);
+    if (!from || !to) return undefined;
+    const result: string[] = [];
+    for (const hunk of hunks.slice(hunks.indexOf(from.hunk), hunks.indexOf(to.hunk) + 1)) {
+      const rows = records(hunk);
+      const first = hunk === from.hunk ? from.row : -1;
+      const last = hunk === to.hunk ? to.row : rows.length - 1;
+      for (let i = first; i <= last; i++) {
+        const text = i === -1 ? hunk.header : rows[i]?.text;
+        if (text !== undefined)
+          result.push(
+            text.slice(
+              hunk === from.hunk && i === first ? from.column : 0,
+              hunk === to.hunk && i === last ? to.column : undefined,
+            ),
+          );
+      }
+    }
+    return result.join("\n");
+  }
+
+  // A scrollbar jump can skip whole hunks. Keep their source in the native
+  // selection with one lightweight text node per pane between live editors.
+  function placeholder(body: HTMLElement, hunk: GitDiffHunkView) {
+    const plain = document.createElement("div");
+    plain.className = wide ? "diff-placeholder split" : "diff-placeholder";
+    const panes = wide
+      ? [hunk.lines.filter((l) => l.oldLine !== null), hunk.lines.filter((l) => l.newLine !== null)]
+      : [hunk.lines];
+    for (const lines of panes) {
+      const pane = document.createElement("pre");
+      pane.textContent = lines.map((line) => line.text).join("\n");
+      plain.append(pane);
+    }
+    body.append(plain);
+  }
+
+  function updateBody(body: HTMLElement) {
+    const selection = document.getSelection();
+    // Even a collapsed anchor may be the start of an in-progress drag.
+    if (body.contains(selection?.anchorNode ?? null) || body.contains(selection?.focusNode ?? null))
+      return;
+    const hunk = documents.get(body);
+    if (!hunk) return;
+    if (nearby.has(body) && !mounted.has(body)) {
+      body.replaceChildren();
+      mounted.set(body, mountHunk(body, hunk));
+    } else if (!nearby.has(body) && mounted.has(body)) {
+      body.style.minHeight = body.offsetHeight + "px";
+      mounted.get(body)?.destroy();
+      mounted.delete(body);
+      placeholder(body, hunk);
+    }
+  }
+
+  // Use native cross-editor selection instead of CodeMirror's per-editor drag.
+  parent.addEventListener(
+    "mousedown",
+    (e) => {
+      if (e.button === 0) e.stopPropagation();
+    },
+    { capture: true, signal },
+  );
+  document.addEventListener(
+    "copy",
+    (e) => {
+      const selection = document.getSelection();
+      if (
+        !selection ||
+        selection.isCollapsed ||
+        !parent.contains(selection.anchorNode) ||
+        !parent.contains(selection.focusNode)
+      )
+        return;
+      // A focused CodeMirror instance otherwise writes only its local selection.
+      e.stopPropagation();
+      e.clipboardData?.setData(
+        "text/plain",
+        selectedCode(selection.getRangeAt(0)) ?? selection.toString(),
+      );
+      e.preventDefault();
+    },
+    { capture: true, signal },
+  );
+  document.addEventListener(
+    "selectionchange",
+    () => {
+      for (const body of mounted.keys())
+        if (body instanceof HTMLElement && !nearby.has(body)) updateBody(body);
+      for (const body of nearby)
+        if (body instanceof HTMLElement && !mounted.has(body)) updateBody(body);
+    },
+    { signal },
+  );
   const observer = new IntersectionObserver(
     (entries) => {
       for (const { target, isIntersecting } of entries) {
         if (!(target instanceof HTMLElement)) continue;
-        if (isIntersecting && !mounted.has(target)) {
-          const hunk = documents.get(target);
-          if (hunk) mounted.set(target, mountHunk(target, hunk));
-        } else if (!isIntersecting && mounted.has(target)) {
-          target.style.minHeight = target.offsetHeight + "px";
-          mounted.get(target)?.destroy();
-          mounted.delete(target);
-        }
+        if (isIntersecting) nearby.add(target);
+        else nearby.delete(target);
+        updateBody(target);
       }
     },
     { root: parent.closest(".git-diff-tab"), rootMargin: "320px 0px" },
@@ -107,6 +268,7 @@ export async function mountDiff(
     const body = document.createElement("div");
     body.style.minHeight =
       (wide ? Math.max(hunk.oldCount, hunk.newCount) : hunk.lines.length) * 20 + 8 + "px";
+    placeholder(body, hunk);
     section.append(heading, body);
     parent.append(section);
     documents.set(body, hunk);

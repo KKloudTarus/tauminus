@@ -321,3 +321,15 @@ fn snapshot_headers_accept_suppressed_blank_context_and_reject_split_fallbacks()
         None
     );
 }
+
+#[test]
+fn reject_overlapping_hunk_coordinates_on_either_side() {
+    let first = "diff --git a/file b/file\n@@ -1,2 +1,2 @@\n first\n-old\n+new\n";
+    for (start, expected) in [("-2 +3", false), ("-3 +2", false), ("-3 +3", true)] {
+        let patch = format!("{first}@@ {start} @@\n-before\n+after\n");
+        assert_eq!(
+            parse_unified_diff("file", patch.as_bytes()).is_ok(),
+            expected
+        );
+    }
+}

@@ -337,3 +337,23 @@ output.inspector-note {
 .diff-record.deletion {
   background: var(--tm-diff-del-bg);
 }
+
+.git-diff-body section > div {
+  position: relative;
+}
+.diff-placeholder {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+.diff-placeholder.split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+.diff-placeholder pre {
+  margin: 0;
+}
+.git-diff-body .cm-content {
+  /* Keep mouse focus on the scroller so the browser owns cross-hunk drags. */
+  pointer-events: none;
+}
