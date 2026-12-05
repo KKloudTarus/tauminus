@@ -337,10 +337,11 @@ impl AgentSessions {
         .await
     }
 
-    /// Records a session the runtime just started. A record that cannot be
-    /// made because the launch key is known already leaves a running session
-    /// the list does not show: it is ended, unless the key itself has a
-    /// record, which is then that same session and stays.
+    /// Records a session the runtime just started. A bare record the session
+    /// has already is filled (see `insert`). A record that cannot be made
+    /// because the launch key is known already leaves a running session the
+    /// list does not show: it is ended, unless the key itself has a record,
+    /// which is then that same session and stays.
     async fn record_started(
         &self,
         key: SessionKey,
@@ -437,12 +438,39 @@ impl AgentSessions {
         launched: bool,
     ) -> Result<SessionKey, AgentError> {
         let mut book = self.book();
-        if book.records.contains_key(&key)
-            || record
-                .agent
-                .as_ref()
-                .is_some_and(|agent| book.by_agent.contains_key(agent))
+        let launch_known = record
+            .agent
+            .as_ref()
+            .is_some_and(|agent| book.by_agent.contains_key(agent));
+        // A start that adopts a session whose key already has a bare row, one
+        // `enroll_stream` made when the stream of a marked session was
+        // attached before the start's answer came, fills the row: the launch
+        // key, the agent, the pane, the project, the folder and the
+        // conversation it lacks. One row stays, and the retry is not refused
+        // for good. A row that has a launch key of its own is another
+        // launch's and a launch key that is known is a duplicate, as before.
+        if launched
+            && !launch_known
+            && book
+                .records
+                .get(&key)
+                .is_some_and(|existing| existing.agent.is_none())
         {
+            if let Some(agent) = &record.agent {
+                book.by_agent.insert(agent.clone(), key.clone());
+            }
+            if let Some(existing) = book.records.get_mut(&key) {
+                existing.agent = record.agent;
+                existing.pane = existing.pane.or(record.pane);
+                existing.cli = existing.cli.or(record.cli);
+                existing.project = existing.project.take().or(record.project);
+                existing.folder = existing.folder.take().or(record.folder);
+                existing.conversation = existing.conversation.take().or(record.conversation);
+            }
+            self.publish(&book, &key);
+            return Ok(key);
+        }
+        if book.records.contains_key(&key) || launch_known {
             return Err(AgentError::Duplicate);
         }
         let at = (self.clock)();

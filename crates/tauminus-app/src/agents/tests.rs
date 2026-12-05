@@ -221,6 +221,60 @@ async fn two_sessions_of_one_agent_in_one_project_are_two_records_and_never_merg
     );
 }
 
+/// A session whose stream was attached before the start's answer came has a
+/// bare row. The retry that adopts the session fills it instead of failing
+/// for good with a duplicate.
+#[tokio::test]
+async fn adopting_a_session_that_has_a_bare_row_fills_it_and_keeps_one_row() {
+    let world = world();
+    let web = host("web");
+    let key = key_on(&web, 1);
+    world
+        .agents
+        .discovered(key.clone(), None, None, None)
+        .unwrap();
+    assert_eq!(row(&world.agents, &key).cli, None);
+
+    let adopted = world.agents.start(request(&web)).await.unwrap();
+    assert_eq!(adopted, key);
+    assert_eq!(world.agents.rows().len(), 1);
+    let shown = row(&world.agents, &key);
+    assert_eq!(shown.cli, Some(AgentCli::ClaudeCode));
+    assert_eq!(shown.project, Some(project()));
+    assert!(shown.conversation.is_some());
+    // The launch key is the row's: the agent's hook reaches it.
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+    // The pane is known, so a cancel goes to it and asks nobody.
+    world.agents.cancel(&key).await.unwrap();
+    assert_eq!(
+        world.runtime.cancels.lock().unwrap()[0],
+        (key.clone(), Some(AgentCli::ClaudeCode), Some(PaneId(10)))
+    );
+    assert!(world.runtime.located.lock().unwrap().is_empty());
+    // And the conversation can be resumed.
+    world.agents.resume(&key).await.unwrap();
+}
+
+/// A row that has a launch key of its own is another launch's: the start
+/// that meets it is a duplicate and the row is left as it was.
+#[tokio::test]
+async fn a_row_with_another_launch_key_is_not_filled_by_a_start() {
+    let world = world();
+    let web = host("web");
+    let key = key_on(&web, 1);
+    world
+        .agents
+        .discovered(key.clone(), Some(token(99)), None, None)
+        .unwrap();
+    let refused = world.agents.start(request(&web)).await;
+    assert!(matches!(refused, Err(AgentError::Duplicate)), "{refused:?}");
+    assert_eq!(world.agents.rows().len(), 1);
+    assert_eq!(row(&world.agents, &key).cli, None);
+    // The session the row names is not the runtime's to end.
+    assert!(world.runtime.discards.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_lost_link_marks_the_host_s_records_stale_and_removes_none() {
     let world = world();
