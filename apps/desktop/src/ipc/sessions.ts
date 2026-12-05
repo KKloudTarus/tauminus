@@ -40,8 +40,8 @@ export type {
 };
 
 /**
- * What a session runs: a shell of This computer in a project's folder, a
- * shell on an SSH host, or a saved host. A saved host connects by id, so its settings, including a
+ * What a session runs: a shell of This computer in a project's folder, or a
+ * saved host. A saved host connects by id, so its settings, including a
  * ProxyCommand, come from the store and never from the view; `target` is
  * for showing where it goes.
  */
@@ -52,7 +52,6 @@ export type SessionSpec =
    * default shell. It is not kept: a restored pane starts the default.
    */
   | { kind: "local"; project: string; shell?: string }
-  | { kind: "ssh"; target: SshTargetSpec }
   | {
       kind: "host";
       hostId: string;
@@ -357,7 +356,7 @@ export const tauriSessions: SessionClient = {
       opening = commands.serialOpen(spec.port, ...channels());
     } else if (spec.kind === "mosh") {
       opening = commands.moshConnect(spec.hostId, size, ...channels(), prompts());
-    } else if (spec.kind === "host") {
+    } else {
       opening = withHostOpen(spec.hostId, "shell", events.signal, (attempt) =>
         commands.hostConnect(
           spec.hostId,
@@ -369,8 +368,6 @@ export const tauriSessions: SessionClient = {
           prompts(),
         ),
       );
-    } else {
-      opening = commands.sshOpen(spec.target, size, ...channels(), prompts());
     }
     const id = await unwrap(opening);
     if (
