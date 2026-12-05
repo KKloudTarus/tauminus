@@ -680,6 +680,8 @@ export const commands = {
 	 *  is never overwritten, including when two jobs select the same name.
 	 */
 	inspectorDownload: (projectId: string, scope: InspectorReadScope, path: string) => typedError<number | null, CommandError>(__TAURI_INVOKE("inspector_download", { projectId, scope, path })),
+	/**  Prepares the fixed, read-only pager helper for the currently selected project. */
+	inspectorPreparePager: (projectId: string, scope: InspectorReadScope) => typedError<string | null, CommandError>(__TAURI_INVOKE("inspector_prepare_pager", { projectId, scope })),
 	inspectorGitStatus: (projectId: string) => typedError<InspectorGitView, CommandError>(__TAURI_INVOKE("inspector_git_status", { projectId })),
 	inspectorGitDiff: (projectId: string, path: string, staged: boolean, onData: Channel<ArrayBuffer>) => typedError<number, CommandError>(__TAURI_INVOKE("inspector_git_diff", { projectId, path, staged, onData })),
 	inspectorBranchesGet: (projectId: string, scopePath: string, scopeContext: string) => typedError<BranchSnapshot, CommandError>(__TAURI_INVOKE("inspector_branches_get", { projectId, scopePath, scopeContext })),

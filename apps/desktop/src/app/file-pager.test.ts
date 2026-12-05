@@ -1,8 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -49,8 +59,8 @@ function fixture() {
       symlinkSync(found.stdout.trim(), join(tools, name));
     }
   }
-  async function page(file: string) {
-    const command = await filePagerCommand(root, file);
+  async function page(file: string, reader: string | null = null) {
+    const command = await filePagerCommand(root, file, reader);
     const result = windows
       ? spawnSync("powershell.exe", ["-NoProfile", "-Command", command], {
           cwd: base,
@@ -58,13 +68,13 @@ function fixture() {
         })
       : spawnSync("/bin/sh", ["-c", command], {
           cwd: base,
-          env: { ...process.env, PATH: tools },
+          env: { ...process.env, PATH: tools, HOME: base },
           timeout: 15000,
         });
     expect(result.error).toBeUndefined();
     return result;
   }
-  return { root, inside, outside, tools, page };
+  return { base, root, inside, outside, tools, page };
 }
 
 it("pages the in-project target of a directory link even from a different cwd", async () => {
@@ -144,3 +154,48 @@ it.skipIf(process.platform !== "linux")("refuses a named pipe with no writer", a
   expect(result.status).not.toBe(0);
   expect(result.stdout.length).toBe(0);
 });
+
+it.skipIf(process.platform !== "linux")(
+  "reports an archive extraction error after a partial read",
+  async () => {
+    const { root, tools, page } = fixture();
+    const tar = spawnSync("sh", ["-c", "command -v tar"], { encoding: "utf8" }).stdout.trim();
+    unlinkSync(join(tools, "tar"));
+    writeFileSync(
+      join(tools, "tar"),
+      `#!/bin/sh
+if [ "$1" = --extract ]; then printf partial; exit 2; fi
+exec "${tar}" "$@"
+`,
+      { mode: 0o700 },
+    );
+    writeFileSync(join(root, "notes"), "ordinary file");
+    const result = await page("notes");
+    expect(result.status).not.toBe(0);
+    expect(result.stderr.toString()).toContain("Could not read the complete pager snapshot");
+  },
+);
+
+it.skipIf(process.platform !== "linux" || !["arm64", "x64"].includes(process.arch))(
+  "pages with the verified native reader without tar, and refuses a different reader",
+  async () => {
+    const { base, root, tools, page } = fixture();
+    const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+    const bytes = readFileSync(new URL(`./pager-native/linux-${arch}.bin`, import.meta.url));
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const reader = join(base, ".tauminus-pager-" + digest);
+    writeFileSync(reader, bytes, { mode: 0o700 });
+    unlinkSync(join(tools, "tar"));
+    const sum = spawnSync("sh", ["-c", "command -v sha256sum"], { encoding: "utf8" }).stdout.trim();
+    symlinkSync(sum, join(tools, "sha256sum"));
+    writeFileSync(join(root, "notes"), "fixture ".repeat(95));
+    const allowed = await page("notes", digest);
+    expect([allowed.status, allowed.stdout.toString()]).toEqual([0, "fixture ".repeat(95)]);
+    writeFileSync(reader, "changed");
+    chmodSync(reader, 0o700);
+    const denied = await page("notes", digest);
+    expect(denied.status).not.toBe(0);
+    expect(denied.stdout.length).toBe(0);
+    expect(denied.stderr.toString()).toContain("verification failed");
+  },
+);

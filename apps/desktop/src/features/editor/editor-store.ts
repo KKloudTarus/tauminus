@@ -32,7 +32,7 @@ export interface OpenRequest {
   readonly scope: InspectorReadScope;
   readonly files: EditorFiles;
   readonly download?: () => Promise<void>;
-  readonly openInTerminal?: () => void;
+  readonly openInTerminal?: () => void | Promise<void>;
   readonly path: string;
 }
 

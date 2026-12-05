@@ -12,6 +12,7 @@ import { Button, IconButton } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
 import { ArrowLeft, ChevronRight, Close, Reveal, Warning } from "@/design/icons.tsx";
 import { Pill, type PillTone } from "@/design/Pill.tsx";
+import { SessionCommandError } from "@/ipc/sessions.ts";
 import { displayChord } from "@/features/keymap/keymap.ts";
 
 import type { EditorDoc, EditorSnapshot, EditorStore, Navigator } from "./editor-store.ts";
@@ -124,6 +125,22 @@ function DocumentView({
   const next = asking?.next;
   const actions = store.metadataActions(doc);
   const [actionError, setActionError] = useState("");
+  const [preparingPager, setPreparingPager] = useState(false);
+  const openInTerminal = async () => {
+    if (preparingPager) return;
+    setPreparingPager(true);
+    setActionError("");
+    try {
+      await actions.openInTerminal?.();
+    } catch (error) {
+      if (!(error instanceof SessionCommandError && error.code === "cancelled"))
+        setActionError(
+          error instanceof Error ? error.message : "Could not open the file in a terminal.",
+        );
+    } finally {
+      setPreparingPager(false);
+    }
+  };
 
   return (
     <section className="tm-editor" aria-label={`Editor: ${plain(path)}`}>
@@ -244,7 +261,13 @@ function DocumentView({
             </Button>
           )}
           {actions.openInTerminal && (
-            <Button onClick={actions.openInTerminal}>Open in terminal</Button>
+            <Button
+              busy={preparingPager}
+              disabled={preparingPager}
+              onClick={() => void openInTerminal()}
+            >
+              Open in terminal
+            </Button>
           )}
           {actionError && <span role="alert">{actionError}</span>}
         </div>

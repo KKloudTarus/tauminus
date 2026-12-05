@@ -193,6 +193,7 @@
     "allow-inspector-read-range",
     "allow-inspector-search-range",
     "allow-inspector-download",
+    "allow-inspector-prepare-pager",
     "allow-inspector-git-status",
     "allow-inspector-git-diff",
     "allow-inspector-branches-get",

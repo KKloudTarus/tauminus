@@ -45,7 +45,7 @@ name=./${target##*/}
 # Only the snapshot is classified and paged. It cannot change with the source.
 umask 077
 scratch=$(mktemp -d /tmp/tauminus-pager.XXXXXXXX)
-trap 'rm -f "$scratch/snapshot"; rmdir "$scratch" 2>/dev/null || :' EXIT
+trap 'rm -f "$scratch/snapshot" "$scratch/extract-status"; rmdir "$scratch" 2>/dev/null || :' EXIT
 trap 'exit 1' HUP INT TERM
 exec 4>"$scratch/snapshot"
 exec 3<"$scratch/snapshot" 5<"$scratch/snapshot"
@@ -64,7 +64,18 @@ snapshot_gnu() (
     case "$member" in -*) ;; *) return 1 ;; esac
 )
 
-if [ "$platform" = Linux ]; then
+archive=false
+if [ "$platform" = Linux ] && [ -n "${3:-}" ]; then
+    digest=$3
+    case "$digest" in *[!0-9a-f]*|'') fail 'Invalid pager helper digest' ;; esac
+    [ "${#digest}" -eq 64 ] || fail 'Invalid pager helper digest'
+    reader="$HOME/.tauminus-pager-$digest"
+    [ -f "$reader" ] && [ ! -L "$reader" ] && [ -x "$reader" ] || fail 'Reopen the file to prepare its pager'
+    actual=$(sha256sum < "$reader")
+    [ "${actual%% *}" = "$digest" ] || fail 'Pager helper verification failed'
+    "$reader" "$name" || fail 'Cannot snapshot a stable regular project file'
+elif [ "$platform" = Linux ]; then
+    archive=true
     snapshot_gnu "$name" || fail 'Cannot snapshot a stable regular project file'
 else
     /usr/bin/perl -MFcntl=:DEFAULT,:mode -e '
@@ -128,9 +139,16 @@ escaped=$(printf '%s\n' "$prefix" | LC_ALL=C awk '
     }') || private
 { printf '%b' "$escaped"; cat <&3; } | LESSSECURE=1 LESSOPEN= LESSCLOSE= LESS= less --
 }
-if [ "$platform" = Linux ]; then
+if [ "$archive" = true ]; then
     unset TAR_OPTIONS
-    tar --extract --to-stdout --file=- <&3 | page_snapshot 3<&0
+    {
+        status=0
+        tar --extract --to-stdout --file=- <&3 || status=$?
+        printf '%s\n' "$status" > "$scratch/extract-status"
+    } | page_snapshot 3<&0
+    # GNU tar receives SIGPIPE when the user quits less before EOF.
+    read -r status < "$scratch/extract-status"
+    case "$status" in 0|141) ;; *) fail 'Could not read the complete pager snapshot' ;; esac
 else
     page_snapshot
 fi

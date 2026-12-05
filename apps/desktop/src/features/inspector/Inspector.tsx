@@ -219,9 +219,25 @@ function TreePane({
       scope: { host: tree.project.host, root: tree.project.path, context: tree.context },
       files: tree.client,
       path: file,
-      openInTerminal: () => {
-        const opened = shell.openFileInTerminal(tree.project, file);
-        if (opened.ok) void editor.close(tree.project.id);
+      openInTerminal: async () => {
+        const { project } = tree;
+        const generation = editor.getSnapshot().docs.get(project.id)?.generation;
+        const pane = shell.workspace.activeTab;
+        const reader = await tree.client.preparePager?.(project.id, {
+          host: project.host,
+          root: project.path,
+          context: tree.context,
+        });
+        const current = editor.getSnapshot().docs.get(project.id);
+        if (
+          !current ||
+          current.generation !== generation ||
+          shell.workspace.activeTab?.id !== pane?.id ||
+          shell.workspace.activeTab?.focused !== pane?.focused
+        )
+          return;
+        const opened = shell.openFileInTerminal(project, file, reader ?? null);
+        if (opened.ok) await editor.close(project.id);
       },
       ...(tree.client.download
         ? {

@@ -738,6 +738,35 @@ it("offers both file actions for a 200 MiB file and neither for a private key", 
   expect(page.getByRole("button", { name: "Download", exact: true }).query()).toBeNull();
   expect(page.getByRole("button", { name: "Open in terminal" }).query()).toBeNull();
 });
+it("keeps the metadata view open while pager setup is pending and after cancel", async () => {
+  const f = await fixture();
+  const request = f.request("archive.bin");
+  const reference = await f.client.read("p", "notes.txt", request.scope);
+  let rejectSetup!: (error: Error) => void;
+  const openInTerminal = vi.fn<() => Promise<void>>(
+    () =>
+      new Promise<void>((_, reject) => {
+        rejectSetup = reject;
+      }),
+  );
+  vi.mocked(f.client.read).mockResolvedValueOnce({
+    kind: "metadataOnly",
+    entry: reference.entry,
+    reason: "binary",
+  });
+  f.store.open({ ...request, openInTerminal });
+  await render(<Mounted f={f} />);
+  const action = page.getByRole("button", { name: "Open in terminal" });
+  await action.click();
+  await expect.element(action).toBeDisabled();
+  rejectSetup(new SessionCommandError({ code: "cancelled", message: "Cancelled fixture" }));
+  await expect.element(action).toBeEnabled();
+  expect(page.getByText("Cancelled fixture").query()).toBeNull();
+  await action.click();
+  rejectSetup(new Error("Could not verify the helper"));
+  await expect.element(page.getByRole("alert")).toHaveTextContent("Could not verify the helper");
+  expect(openInTerminal).toHaveBeenCalledTimes(2);
+});
 it("a file with no text to show says why", async () => {
   const f = await fixture();
   await render(<Mounted f={f} />);

@@ -858,7 +858,7 @@ export class AppShell {
     void store.open();
   }
 
-  openFileInTerminal(project: ProjectView, path: string): Opened {
+  openFileInTerminal(project: ProjectView, path: string, reader: string | null = null): Opened {
     // No control sequence or command separator may come from a filename.
     if (/[\p{Cc}\p{Cf}]/u.test(path))
       return this.#say({ ok: false, reason: "This path contains terminal control characters." });
@@ -904,7 +904,7 @@ export class AppShell {
     const whenRunning = () => {
       if (preparing || cancelled) return;
       preparing = true;
-      void filePagerCommand(project.path, path).then(send, () => {
+      void filePagerCommand(project.path, path, reader).then(send, () => {
         stopFocus();
         stopStatus?.();
         this.toast("Could not prepare the file pager.");

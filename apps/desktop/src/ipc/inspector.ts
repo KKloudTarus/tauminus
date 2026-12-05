@@ -48,6 +48,7 @@ export interface InspectorClient {
     length: number,
     scope: InspectorReadScope,
   ): Promise<FsRangeResult>;
+  preparePager?(project: string, scope: InspectorReadScope): Promise<string | null>;
   download?(project: string, path: string, scope: InspectorReadScope): Promise<number | null>;
   searchRange?(
     project: string,
@@ -102,6 +103,7 @@ async function unwrap<T>(
 }
 
 export const tauriInspector: InspectorClient = {
+  preparePager: (project, scope) => unwrap(commands.inspectorPreparePager(project, scope)),
   mutate: (project, scope, action) => unwrap(commands.inspectorMutate(project, scope, action)),
   context: (project) => unwrap(commands.inspectorContext(project)),
   list: (project, path) => unwrap(commands.fsList(project, path, true)),

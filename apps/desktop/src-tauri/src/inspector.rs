@@ -15,6 +15,8 @@ use std::sync::Arc;
 use tauminus_app::{ProjectFiles, project_git::ProjectGit};
 use tauri::{Manager, State, ipc::Channel};
 
+pub(crate) mod pager;
+
 pub(crate) struct GitState(pub Option<Arc<ProjectGit>>);
 
 /// Resolves only effective connection metadata; never reads credentials or opens a link.
@@ -159,6 +161,7 @@ impl InspectorReadScope {
 }
 
 struct ResolvedPreview {
+    connection: Option<Arc<dyn tauminus_app::ports::SshConnection>>,
     scope: tauminus_app::ProjectScope,
     context: String,
     files: Arc<ProjectFiles>,
@@ -188,6 +191,10 @@ async fn resolve_preview<R: tauri::Runtime>(
     if scope.root != current.root || scope.host != current.host {
         return Err(unavailable("The preview scope changed. Reopen the file."));
     }
+    let connection = snapshot
+        .lease
+        .as_ref()
+        .map(|lease| Arc::clone(&lease.connection));
     let files = match &scope.host {
         tauminus_domain::HostRef::Local => Arc::clone(&app.state::<Arc<ProjectFiles>>()),
         tauminus_domain::HostRef::Saved(_) => {
@@ -202,6 +209,7 @@ async fn resolve_preview<R: tauri::Runtime>(
         }
     };
     Ok(ResolvedPreview {
+        connection,
         scope,
         files,
         context: snapshot.context,
