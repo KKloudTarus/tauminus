@@ -3029,6 +3029,151 @@ mod cancellation_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round15_external_attributes_require_active_clean_filters() {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffScope, RefreshTrigger},
+        };
+
+        let repo = GitTestRepo::new("external-clean-filter").await;
+        let root = &repo.0;
+        let home = root.join(".git/home");
+        std::fs::create_dir(&home).unwrap();
+        let attributes = root.join(".git/external-attributes");
+        std::fs::write(root.join("norm.txt"), "HELLO\n").unwrap();
+        repo.git(&["add", "norm.txt"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(&attributes, "norm.txt filter=normalize\n").unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[core]\n attributesFile = .git/external-attributes\n[filter \"normalize\"]\n clean = touch helper-ran && tr '[:lower:]' '[:upper:]'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("norm.txt"), "hello\n").unwrap();
+        let mut adapter = ObserveGit::new("", || {});
+        adapter.home = Some(home.clone());
+        let git = GitChanges::new(Arc::new(adapter));
+        let scope = &repo.scope();
+        let id = ProjectId::home();
+        let native = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+            .arg("-C")
+            .arg(root)
+            .args(["-c", "filter.normalize.clean=tr '[:lower:]' '[:upper:]'"])
+            .args([
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--",
+                "norm.txt",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(native.status.success(), "{native:?}");
+        assert!(native.stdout.is_empty(), "{native:?}");
+        for symlink in [false, true] {
+            if symlink {
+                let target = attributes.with_extension("real");
+                std::fs::rename(&attributes, &target).unwrap();
+                std::os::unix::fs::symlink(target, &attributes).unwrap();
+            }
+            let status = git.status(&id, scope, RefreshTrigger::Manual).await;
+            let unstaged = git.diff(&id, scope, "norm.txt", DiffScope::Unstaged).await;
+            let head = git.diff(&id, scope, "norm.txt", DiffScope::Head).await;
+            assert!(!root.join("helper-ran").exists());
+            assert!(
+                matches!(status, Err(GitError::Unavailable(_))),
+                "{status:?}"
+            );
+            assert!(
+                matches!(unstaged, Err(GitError::Unavailable(_))),
+                "{unstaged:?}"
+            );
+            assert!(matches!(head, Err(GitError::Unavailable(_))), "{head:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn round15_explicit_null_attributes_keeps_text_diffs() {
+        use tauminus_app::GitChanges;
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffScope},
+        };
+
+        let repo = GitTestRepo::new("null-attributes").await;
+        let root = &repo.0;
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        repo.git(&["config", "core.attributesFile", null]).await;
+        std::fs::write(root.join("file.txt"), "before\n").unwrap();
+        repo.git(&["add", "file.txt"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(root.join("file.txt"), "after\n").unwrap();
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        let scope = &repo.scope();
+        let diff = git
+            .diff(&ProjectId::home(), scope, "file.txt", DiffScope::Head)
+            .await
+            .unwrap();
+        assert!(matches!(diff.content, DiffContent::Patch { ref hunks, .. } if !hunks.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn round15_unset_driver_and_negative_diff_keep_distinct_meanings() {
+        use tauminus_app::GitChanges;
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffScope, DiffStats},
+        };
+
+        let repo = GitTestRepo::new("unset-driver").await;
+        let root = &repo.0;
+        std::fs::write(
+            root.join(".gitattributes"),
+            "literal.dat diff=unset\nnegative.dat -diff\n",
+        )
+        .unwrap();
+        let paths = ["literal.dat", "negative.dat"];
+        for path in paths {
+            std::fs::write(root.join(path), "before\n").unwrap();
+        }
+        repo.git(&["add", "."]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        repo.git(&["config", "diff.unset.binary", "false"]).await;
+        for path in paths {
+            std::fs::write(root.join(path), "after\n").unwrap();
+        }
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        let scope = &repo.scope();
+        let id = ProjectId::home();
+        for recreated in [false, true] {
+            if recreated {
+                repo.git(&["rm", "--cached", "-f", "--", "literal.dat", "negative.dat"])
+                    .await;
+            }
+            let literal = git
+                .diff(&id, scope, "literal.dat", DiffScope::Head)
+                .await
+                .unwrap();
+            assert!(
+                matches!(literal.content, DiffContent::Patch { ref hunks, stats: DiffStats { additions: 1, deletions: 1, binary: false } } if !hunks.is_empty()),
+                "recreated={recreated}: {literal:?}"
+            );
+            let negative = git
+                .diff(&id, scope, "negative.dat", DiffScope::Head)
+                .await
+                .unwrap();
+            assert!(
+                matches!(negative.content, DiffContent::Binary { .. }),
+                "recreated={recreated}: {negative:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn round14_external_attributes_keep_binary_diffs_and_disable_helpers() {
         use tauminus_app::{GitChanges, GitError};
@@ -3060,10 +3205,7 @@ mod cancellation_tests {
         let git = GitChanges::new(Arc::new(LocalHost::new()));
         let scope = &repo.scope();
         let id = ProjectId::home();
-        for rule in [
-            "*.dat -diff filter=opaque\n",
-            "*.dat diff=opaque filter=opaque\n",
-        ] {
+        for rule in ["*.dat -diff\n", "*.dat diff=opaque\n"] {
             std::fs::write(&attributes, rule).unwrap();
             for diff_scope in [DiffScope::Head, DiffScope::Staged, DiffScope::Unstaged] {
                 let diff = git.diff(&id, scope, "data.dat", diff_scope).await.unwrap();

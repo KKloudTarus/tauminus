@@ -570,11 +570,12 @@ async fn failed_diff_preserves_passive_command_bounds_and_policy() {
 #[tokio::test]
 async fn round14_check_attr_honors_host_policy_while_diff_stays_isolated() {
     let (exec, git, id, scope) = setup([
-        ("config", ok(b"filter.opaque.clean\0")),
+        ("config", ok(b"filter.opaque.clean\nconvert\0")),
         ("status", ok(b"")),
         ("status", ok(b"")),
         ("attributes-config", ok(b"external-attributes\0")),
         ("attributes-system", ok(b"/etc/gitattributes\n")),
+        ("check-attr", ok(b"file\0filter\0unspecified\0")),
         ("check-attr", diff_attributes("file", "opaque")),
         ("diff-driver", ok(b"true\n")),
         ("diff", ok(b"")),
@@ -585,16 +586,34 @@ async fn round14_check_attr_honors_host_policy_while_diff_stays_isolated() {
             .unwrap()
             .insert(path.into(), Ok(b"* diff=opaque\n".to_vec()));
     }
-    git.diff(&id, &scope, "file", DiffScope::Staged)
+    git.diff(&id, &scope, "file", DiffScope::Unstaged)
         .await
         .unwrap();
     assert!(exec.replies.lock().unwrap().is_empty());
     let calls = exec.calls.lock().unwrap();
-    for (name, isolated) in [("check-attr", false), ("diff", true)] {
-        let request = calls
+    let attribute_reads: Vec<_> = calls
+        .iter()
+        .filter(|request| command(request).1 == "check-attr")
+        .collect();
+    let [filter, diff_attr] = attribute_reads.as_slice() else {
+        panic!("expected one filter lookup and one diff attribute lookup");
+    };
+    assert_eq!(filter.stdin.as_deref(), Some(b"file\0".as_slice()));
+    assert_eq!(
+        calls
             .iter()
-            .find(|request| command(request).1 == name)
-            .unwrap();
+            .filter(|request| request
+                .argv
+                .last()
+                .is_some_and(|arg| arg == "core.attributesFile"))
+            .count(),
+        1
+    );
+    let diff = calls
+        .iter()
+        .find(|request| command(request).1 == "diff")
+        .unwrap();
+    for (request, isolated) in [(*filter, false), (*diff_attr, false), (diff, true)] {
         assert!(request.git_snapshot.is_some());
         assert!(
             request
@@ -609,6 +628,16 @@ async fn round14_check_attr_honors_host_policy_while_diff_stays_isolated() {
                 .any(|arg| arg.starts_with("--attr-source="))
         );
         assert!(request.argv.iter().any(|arg| arg == "filter.opaque.clean="));
+        for arg in [
+            "--no-optional-locks",
+            "diff.external=",
+            "credential.helper=",
+        ] {
+            assert!(request.argv.iter().any(|actual| actual == arg));
+        }
+        for (key, value) in [("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "")] {
+            assert!(request.env.iter().any(|(k, v)| k == key && v == value));
+        }
         if !isolated {
             assert!(
                 request
@@ -642,16 +671,18 @@ async fn round14_check_attr_honors_host_policy_while_diff_stays_isolated() {
 
 #[tokio::test]
 async fn round14_check_attr_inspects_default_xdg_paths_on_supported_git_versions() {
-    for (global, system, path) in [
+    for (global, system, path, isolated) in [
         (
             ok(b"/custom/git/config\n/home/test/.gitconfig\n"),
             ok(b"/etc/gitattributes\n"),
             "/custom/git/attributes",
+            "unspecified",
         ),
         (
             output(129, b"", b"usage: git var"),
             output(129, b"", b"usage: git var"),
             "/home/test/.config/git/attributes",
+            "unset",
         ),
     ] {
         let (exec, git, id, scope) = setup([
@@ -661,7 +692,18 @@ async fn round14_check_attr_inspects_default_xdg_paths_on_supported_git_versions
             ("var", global),
             ("attributes-system", system),
             ("check-attr", diff_attributes("file", "unset")),
-            ("diff", ok(b"1\t1\tfile\n\ndiff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-before\n+after\n")),
+            (
+                "check-attr",
+                ok(format!("file\0diff\0{isolated}\0").as_bytes()),
+            ),
+            (
+                "diff",
+                if isolated == "unset" {
+                    ok(b"-\t-\tfile\n\ndiff --git a/file b/file\nBinary files a/file and b/file differ\n")
+                } else {
+                    ok(b"1\t1\tfile\n\ndiff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-before\n+after\n")
+                },
+            ),
         ]);
         exec.external_attributes
             .lock()
@@ -680,6 +722,150 @@ async fn round14_check_attr_inspects_default_xdg_paths_on_supported_git_versions
         assert!(request.pins.iter().any(|pin| matches!(
             pin, PathPin::FileSnapshot { path: actual, .. } if actual == path
         )));
+    }
+}
+
+#[tokio::test]
+async fn round15_only_null_policy_devices_skip_file_inspection() {
+    for (family, root, configured, inspected, disabled) in [
+        (OsFamily::Posix, "/repo", "/dev/null", "/dev/null", true),
+        (OsFamily::Posix, "/repo", "/dev/zero", "/dev/zero", false),
+        (OsFamily::Windows, "C:/repo", "NUL", r"C:\repo/NUL", true),
+        (OsFamily::Windows, "C:/repo", "nul", r"C:\repo/nul", true),
+        (OsFamily::Windows, "C:/repo", r"\\.\NUL", "//./NUL", true),
+        (OsFamily::Windows, "C:/repo", "//./NUL", "//./NUL", true),
+        (
+            OsFamily::Windows,
+            "C:/repo",
+            "device",
+            r"C:\repo/device",
+            false,
+        ),
+    ] {
+        let (exec, git, id, mut scope) = setup([
+            ("status", ok(b"")),
+            ("status", ok(b"")),
+            ("attributes-config", ok(format!("{configured}\0").as_bytes())),
+            ("check-attr", diff_attributes("file", "unspecified")),
+            ("diff", ok(b"1\t1\tfile\n\ndiff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-before\n+after\n")),
+        ]);
+        scope.root = HostPath::parse(family, root).unwrap();
+        exec.external_attributes.lock().unwrap().insert(
+            inspected.into(),
+            Err(ExecError::ScopeChanged("special file".into())),
+        );
+        let result = git.diff(&id, &scope, "file", DiffScope::Staged).await;
+        if disabled {
+            let diff = result.unwrap_or_else(|error| panic!("{configured}: {error:?}"));
+            assert!(matches!(diff.content, DiffContent::Patch { .. }));
+            let calls = exec.calls.lock().unwrap();
+            let attrs = calls
+                .iter()
+                .find(|call| command(call).1 == "check-attr")
+                .unwrap();
+            assert!(attrs.argv.iter().any(|arg| arg == "core.attributesFile="));
+        } else {
+            assert!(
+                matches!(result, Err(GitError::Unavailable(_))),
+                "{configured}: {result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn round15_unset_sentinel_defers_to_isolated_diff_or_verifies_external_rules() {
+    for (path, external, isolated, binary_config, expected_binary) in [
+        ("literal.dat", None, None, false, Some(false)),
+        ("negative.dat", None, None, false, Some(true)),
+        (
+            "literal.dat",
+            Some("* diff=unset\n"),
+            Some("unset"),
+            false,
+            Some(false),
+        ),
+        (
+            "negative.dat",
+            Some("* -diff\n"),
+            Some("unspecified"),
+            false,
+            Some(true),
+        ),
+        (
+            "literal.dat",
+            Some("* diff=unset\n"),
+            Some("unspecified"),
+            false,
+            None,
+        ),
+        (
+            "negative.dat",
+            Some("[attr]custom -diff\n* custom\n"),
+            Some("unspecified"),
+            false,
+            None,
+        ),
+        (
+            "literal.dat",
+            Some("* diff=unset\n"),
+            None,
+            true,
+            Some(true),
+        ),
+    ] {
+        let mut replies = vec![
+            ("status", ok(b"")),
+            ("status", ok(b"")),
+            ("attributes-config", ok(b"external-attributes\0")),
+            ("check-attr", diff_attributes(path, "unset")),
+            (
+                "config",
+                ok(format!("diff.unset.binary\n{binary_config}\0").as_bytes()),
+            ),
+        ];
+        if let Some(value) = isolated {
+            replies.push((
+                "check-attr",
+                ok(format!("{path}\0diff\0{value}\0").as_bytes()),
+            ));
+        }
+        if expected_binary.is_some() {
+            let output = if path == "negative.dat" && external.is_none() {
+                format!(
+                    "-\t-\t{path}\n\ndiff --git a/{path} b/{path}\nBinary files a/{path} and b/{path} differ\n"
+                )
+            } else {
+                format!(
+                    "1\t1\t{path}\n\ndiff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-before\n+after\n"
+                )
+            };
+            replies.push(("diff", ok(output.as_bytes())));
+        }
+        let (exec, git, id, scope) = setup(replies);
+        if let Some(rule) = external {
+            exec.external_attributes.lock().unwrap().insert(
+                "/repo/external-attributes".into(),
+                Ok(rule.as_bytes().to_vec()),
+            );
+        }
+        let result = git.diff(&id, &scope, path, DiffScope::Staged).await;
+        match expected_binary {
+            Some(true) => assert!(matches!(
+                result.unwrap().content,
+                DiffContent::Binary { .. }
+            )),
+            Some(false) => assert!(matches!(result.unwrap().content, DiffContent::Patch { .. })),
+            None => assert!(matches!(result, Err(GitError::Unavailable(_)))),
+        }
+        assert!(exec.replies.lock().unwrap().is_empty());
+        let calls = exec.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .any(|call| call.argv.iter().any(|arg| arg == "diff.unset.binary=true")),
+            binary_config
+        );
     }
 }
 

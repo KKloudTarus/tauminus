@@ -3715,6 +3715,148 @@ async fn round12_passive_reads_refuse_global_clean_filter() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn round15_external_attributes_require_active_clean_filters() {
+    use crate::GitError;
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffScope, RefreshTrigger},
+    };
+
+    let repo = SavedGitFixture::new("external-clean-filter").await;
+    let root = &repo.root;
+    let home = &repo.home;
+    let attributes = root.join(".git/external-attributes");
+    std::fs::write(root.join("norm.txt"), "HELLO\n").unwrap();
+    repo.git(&["add", "norm.txt"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    std::fs::write(&attributes, "norm.txt filter=normalize\n").unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[core]\n attributesFile = .git/external-attributes\n[filter \"normalize\"]\n clean = touch helper-ran && tr '[:lower:]' '[:upper:]'\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("norm.txt"), "hello\n").unwrap();
+    let git = &repo.git;
+    let scope = &repo.scope;
+    let id = ProjectId::home();
+    let native = tokio::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "filter.normalize.clean=tr '[:lower:]' '[:upper:]'"])
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--",
+            "norm.txt",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(native.status.success(), "{native:?}");
+    assert!(native.stdout.is_empty(), "{native:?}");
+    for symlink in [false, true] {
+        if symlink {
+            let target = attributes.with_extension("real");
+            std::fs::rename(&attributes, &target).unwrap();
+            std::os::unix::fs::symlink(target, &attributes).unwrap();
+        }
+        let status = git.status(&id, scope, RefreshTrigger::Manual).await;
+        let unstaged = git.diff(&id, scope, "norm.txt", DiffScope::Unstaged).await;
+        let head = git.diff(&id, scope, "norm.txt", DiffScope::Head).await;
+        assert!(!root.join("helper-ran").exists());
+        assert!(
+            matches!(status, Err(GitError::Unavailable(_))),
+            "{status:?}"
+        );
+        assert!(
+            matches!(unstaged, Err(GitError::Unavailable(_))),
+            "{unstaged:?}"
+        );
+        assert!(matches!(head, Err(GitError::Unavailable(_))), "{head:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round15_explicit_null_attributes_keeps_text_diffs() {
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope},
+    };
+
+    let repo = SavedGitFixture::new("null-attributes").await;
+    let root = &repo.root;
+    let null = "/dev/null";
+    repo.git(&["config", "core.attributesFile", null]).await;
+    std::fs::write(root.join("file.txt"), "before\n").unwrap();
+    repo.git(&["add", "file.txt"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    std::fs::write(root.join("file.txt"), "after\n").unwrap();
+    let git = &repo.git;
+    let scope = &repo.scope;
+    let diff = git
+        .diff(&ProjectId::home(), scope, "file.txt", DiffScope::Head)
+        .await
+        .unwrap();
+    assert!(matches!(diff.content, DiffContent::Patch { ref hunks, .. } if !hunks.is_empty()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round15_unset_driver_and_negative_diff_keep_distinct_meanings() {
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope, DiffStats},
+    };
+
+    let repo = SavedGitFixture::new("unset-driver").await;
+    let root = &repo.root;
+    std::fs::write(
+        root.join(".gitattributes"),
+        "literal.dat diff=unset\nnegative.dat -diff\n",
+    )
+    .unwrap();
+    let paths = ["literal.dat", "negative.dat"];
+    for path in paths {
+        std::fs::write(root.join(path), "before\n").unwrap();
+    }
+    repo.git(&["add", "."]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    repo.git(&["config", "diff.unset.binary", "false"]).await;
+    for path in paths {
+        std::fs::write(root.join(path), "after\n").unwrap();
+    }
+    let git = &repo.git;
+    let scope = &repo.scope;
+    let id = ProjectId::home();
+    for recreated in [false, true] {
+        if recreated {
+            repo.git(&["rm", "--cached", "-f", "--", "literal.dat", "negative.dat"])
+                .await;
+        }
+        let literal = git
+            .diff(&id, scope, "literal.dat", DiffScope::Head)
+            .await
+            .unwrap();
+        assert!(
+            matches!(literal.content, DiffContent::Patch { ref hunks, stats: DiffStats { additions: 1, deletions: 1, binary: false } } if !hunks.is_empty()),
+            "recreated={recreated}: {literal:?}"
+        );
+        let negative = git
+            .diff(&id, scope, "negative.dat", DiffScope::Head)
+            .await
+            .unwrap();
+        assert!(
+            matches!(negative.content, DiffContent::Binary { .. }),
+            "recreated={recreated}: {negative:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn round14_external_attributes_keep_binary_diffs_and_disable_helpers() {
     use crate::GitError;
     use tauminus_domain::{
@@ -3755,10 +3897,7 @@ async fn round14_external_attributes_keep_binary_diffs_and_disable_helpers() {
     let git = &repo.git;
     let scope = &repo.scope;
     let id = ProjectId::home();
-    for rule in [
-        "*.dat -diff filter=opaque\n",
-        "*.dat diff=opaque filter=opaque\n",
-    ] {
+    for rule in ["*.dat -diff\n", "*.dat diff=opaque\n"] {
         std::fs::write(&attributes, rule).unwrap();
         for diff_scope in [DiffScope::Head, DiffScope::Staged, DiffScope::Unstaged] {
             let diff = git.diff(&id, scope, "data.dat", diff_scope).await.unwrap();
@@ -3794,7 +3933,7 @@ async fn round14_external_attributes_keep_binary_diffs_and_disable_helpers() {
     std::fs::remove_file(repo.home.join(".gitconfig")).unwrap();
     let xdg = repo.home.join("xdg/git");
     std::fs::create_dir_all(&xdg).unwrap();
-    std::fs::write(xdg.join("attributes"), "*.dat -diff filter=opaque\n").unwrap();
+    std::fs::write(xdg.join("attributes"), "*.dat -diff\n").unwrap();
     repo.git(&["rm", "--cached", "-f", "data.dat"]).await;
     let diff = git
         .diff(&id, scope, "data.dat", DiffScope::Head)
