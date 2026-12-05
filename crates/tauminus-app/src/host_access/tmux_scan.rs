@@ -2528,6 +2528,88 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&seen).unwrap(), "en_US.UTF-8");
     }
 
+    /// The host-side check refuses a word tmux would cut at its end (`x;`) or
+    /// rewrite (`a\;b`) wherever it stands in the argv: the executable, a
+    /// flag, a conversation id (`--session-id`, `--resume`, `resume`), a
+    /// user argument and the last word. It is the check `start_agent_session`
+    /// runs before any command is sent. A word with a `;` inside is no
+    /// problem, and the arguments `new_session_args` builds from an accepted
+    /// launch hold no `;` of their own: nothing is chained to the create.
+    #[test]
+    fn a_word_tmux_would_cut_or_rewrite_is_refused_at_every_place_of_the_argv() {
+        const ID: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
+        let shapes: [Vec<&str>; 3] = [
+            vec!["/usr/bin/claude", "--session-id", ID, "--model", "opus"],
+            vec!["/usr/bin/claude", "--resume", ID, "--model", "opus"],
+            vec!["/usr/bin/codex", "resume", ID, "--search"],
+        ];
+        let refused = |argv: &[String]| {
+            matches!(
+                check_launch(&Launch {
+                    agent: "fedcba9876543210fedcba9876543210",
+                    argv,
+                }),
+                Err(TmuxError::Refused(_))
+            )
+        };
+        for shape in &shapes {
+            let plain: Vec<String> = shape.iter().map(|&w| w.to_owned()).collect();
+            assert!(!refused(&plain), "{plain:?}");
+            for bad in ["x;", ";", r"a\;b", r"\;", r"x\;", r"x\\;"] {
+                for at in 0..shape.len() {
+                    let mut argv = plain.clone();
+                    argv[at] = if at == 0 {
+                        format!("{}{bad}", shape[0])
+                    } else {
+                        bad.to_owned()
+                    };
+                    assert!(refused(&argv), "{bad:?} at {at} of {shape:?}");
+                    // The same word as an extra last word.
+                    let mut last = plain.clone();
+                    last.push(bad.to_owned());
+                    assert!(refused(&last), "{bad:?} last of {shape:?}");
+                }
+            }
+            // The id is a word like another: it ends in `;` or holds `\;`.
+            for id in [format!("{ID};"), format!("{ID}\\;x")] {
+                let argv: Vec<String> = shape
+                    .iter()
+                    .map(|&w| if w == ID { id.clone() } else { w.to_owned() })
+                    .collect();
+                assert!(refused(&argv), "{id:?} in {shape:?}");
+            }
+        }
+        // A `;` inside a word is not at its end and is not escaped.
+        let inside: Vec<String> = ["/usr/bin/claude", "a;b", "opus 4; rm -rf /", ";x"]
+            .map(str::to_owned)
+            .to_vec();
+        assert!(!refused(&inside));
+        let name = SessionName::parse("agent").unwrap();
+        let launch = Launch {
+            agent: "fedcba9876543210fedcba9876543210",
+            argv: &inside,
+        };
+        let args = new_session_args(
+            &name,
+            "0123456789abcdef0123456789abcdef",
+            Some("/srv/a;b"),
+            Some(&launch),
+        );
+        let own: Vec<_> = args
+            .iter()
+            .filter(|word| !inside.contains(word) && (word.ends_with(';') || word.contains("\\;")))
+            .collect();
+        assert!(
+            own.is_empty(),
+            "words of the create that tmux would cut: {own:?}"
+        );
+        // The folder is checked on the same path, anywhere it holds a `;`.
+        for folder in ["/srv/a;", "/srv/a;b", r"/srv/a\;b", ";"] {
+            let checked = check_create_request("0123456789abcdef0123456789abcdef", Some(folder));
+            assert!(matches!(checked, Err(TmuxError::Refused(_))), "{folder:?}");
+        }
+    }
+
     #[test]
     fn the_launch_pane_is_read_only_when_exactly_one_pane_carries_the_tag() {
         let pane = |id, pid| {

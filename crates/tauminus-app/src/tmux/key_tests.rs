@@ -3549,6 +3549,16 @@ mod agent {
             vec!["/usr/bin/claude", r"a\\;b"],
             vec!["/usr/bin/claude", r"x\;"],
             vec!["/usr/bin/claude", "two\nlines"],
+            // The executable, the conversation id and the resume words are
+            // words of the argv like any other.
+            vec!["/usr/bin/claude;"],
+            vec![
+                "/usr/bin/codex",
+                "resume",
+                "0f0e0d0c-0b0a-4908-8706-050403020100;",
+            ],
+            vec!["/usr/bin/claude", "--resume", r"0f0e0d0c\;x"],
+            vec!["/usr/bin/claude", "--session-id", "a;", "--model", "opus"],
         ]
         .iter()
         .map(|argv| start_of(argv))
@@ -3559,9 +3569,11 @@ mod agent {
         let mut heavy = start_of(&["/usr/bin/claude"]);
         heavy.argv.push("x".repeat(33 * 1024));
         cases.push(heavy);
-        let mut folder = start_of(&["/usr/bin/claude"]);
-        folder.folder = Some("relative/dir".into());
-        cases.push(folder);
+        for bad in ["relative/dir", "/srv/a;", "/srv/a;b", r"/srv/a\;b"] {
+            let mut folder = start_of(&["/usr/bin/claude"]);
+            folder.folder = Some(bad.into());
+            cases.push(folder);
+        }
 
         for case in cases {
             let refused = rig.start_agent(&case).await;
