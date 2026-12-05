@@ -38,6 +38,10 @@ pub struct RunRecord {
     /// check matches a process against beside the step token. Empty for a row written
     /// before this was kept, which falls back to the fixed names.
     pub programs: String,
+    /// `sudo|env`: the canonical paths of the programs the run's steps went through `sudo` by.
+    /// Empty when the run did not use `sudo`. The stop check goes through the same ones, so that
+    /// it sees root's processes where the host hides them from the account.
+    pub elevate: String,
     /// The token of the step the run recorded as possibly running. It is in that step's command
     /// line, so a check, after a restart too, finds the step in the process list by it. Empty
     /// before any step was prepared.
@@ -137,6 +141,7 @@ impl HostInstalls {
             binding: plan.binding.clone(),
             endpoint: plan.endpoint.clone(),
             programs: plan.programs.clone(),
+            elevate: plan.elevate.clone(),
             step_token: String::new(),
             step_sent_ms: None,
             dispatched_ms: None,
@@ -438,6 +443,7 @@ impl HostInstalls {
             binding: record.binding.clone(),
             root: record.root,
             programs: record.programs.clone(),
+            elevate: record.elevate.clone(),
             // The step the record kept as possibly running: found by its token, sent or not.
             token: record.step_token.clone(),
         };
@@ -456,6 +462,7 @@ impl HostInstalls {
                     binding: shown.binding.clone(),
                     root: shown.root,
                     programs: shown.programs.clone(),
+                    elevate: shown.elevate.clone(),
                     token: shown.step_token.clone(),
                 },
             ));

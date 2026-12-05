@@ -241,6 +241,8 @@ struct InstallPlan {
     endpoint: String,
     /// The names and the canonical path of the manager, for the stop check after a restart.
     programs: String,
+    /// `sudo|env` of a plan that runs through `sudo`, or empty: the stop check goes through them.
+    elevate: String,
     built_ms: u64,
 }
 
@@ -256,6 +258,7 @@ struct Assessment {
     privilege: Privilege,
     steps: Vec<Step>,
     digest: String,
+    elevate: String,
     guard: GuardRead,
     inventory_rev: String,
 }
@@ -561,6 +564,10 @@ impl HostInstalls {
             uid: facts.uid,
             privilege,
             digest: digest(&steps),
+            elevate: tools
+                .sudo
+                .as_ref()
+                .map_or_else(String::new, |sudo| format!("{sudo}|{}", tools.env)),
             steps,
             guard,
             inventory_rev: inventory_revision(&inventory),
@@ -637,6 +644,7 @@ impl HostInstalls {
             binding: lease.binding.clone(),
             endpoint: lease.endpoint.clone(),
             programs: facts::derived_programs(assessed.manager, &assessed.program),
+            elevate: assessed.elevate,
             built_ms: self.clock.unix_ms(),
         };
         let view = plan_view(&plan);

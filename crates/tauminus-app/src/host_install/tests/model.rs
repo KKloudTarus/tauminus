@@ -82,11 +82,17 @@ enum Ev {
     /// From now on the connection prints a marker-shaped line without the step's token before each
     /// step.
     ForgedMarker,
+    /// `sudo -n` asks for a password: a check that goes through it gets no answer.
+    ProbeUnprivileged,
+    /// `sudo -n` runs without a password again.
+    ProbeElevated,
+    /// The host's `ps` cuts every command line at 2048 bytes, as a `BusyBox` one does.
+    PsTruncates,
     /// A claim whose first write is slow: a check in flight completes while it is pending.
     ClaimSlow,
 }
 
-const EVENTS: [Ev; 31] = [
+const EVENTS: [Ev; 34] = [
     Ev::Claim,
     Ev::Retry,
     Ev::Cancel,
@@ -118,6 +124,9 @@ const EVENTS: [Ev; 31] = [
     Ev::ProbeSeesToken,
     Ev::ProbeBlind,
     Ev::ForgedMarker,
+    Ev::ProbeUnprivileged,
+    Ev::ProbeElevated,
+    Ev::PsTruncates,
 ];
 
 async fn settle() {
@@ -217,6 +226,8 @@ struct Sim {
     survive: bool,
     /// The check cannot see the process list.
     blind: bool,
+    /// `sudo -n` runs without a password.
+    sudo_ok: bool,
     /// The next claim's step record is refused.
     token_fails: bool,
     /// Step record refusals already looked at.
@@ -261,6 +272,7 @@ impl Sim {
             marker: true,
             survive: false,
             blind: false,
+            sudo_ok: true,
             token_fails: false,
             refusals_seen: 0,
             removed: Vec::new(),
@@ -278,6 +290,7 @@ impl Sim {
             self.r.host.answer_idle(&vec!["idle"; 20_000]);
             if word == "idle" {
                 self.r.host.end_steps();
+                self.r.host.root_child.store(false, Ordering::SeqCst);
             }
         } else {
             self.r.host.answer_idle(&vec![word; 20_000]);
@@ -301,9 +314,15 @@ impl Sim {
         let Some(hold) = self.model.hold.clone() else {
             return;
         };
-        // A view that cannot see never confirms; one that can frees a slot whose step process is not
-        // there, with or without a marker.
-        if hold.stopped && !self.blind && !self.model.alive && self.model.now == hold.binding {
+        // A view that cannot see never confirms, and neither does a check that cannot go through
+        // `sudo` to see root's processes; one that can frees a slot whose installer is not there,
+        // with or without a marker.
+        if hold.stopped
+            && !self.blind
+            && self.sudo_ok
+            && !self.model.alive
+            && self.model.now == hold.binding
+        {
             self.model.hold = None;
             self.model.open.retain(|o| o.binding != hold.binding);
             self.model.open.push(Open {
@@ -339,6 +358,7 @@ impl Sim {
                 self.r.host.blind.store(self.blind, Ordering::SeqCst);
             }
             Ev::ForgedMarker => self.r.host.forge.store(true, Ordering::SeqCst),
+            Ev::ProbeUnprivileged | Ev::ProbeElevated | Ev::PsTruncates => self.host_knob(ev),
             Ev::HeldCloseCancel => self.held_close_cancel(false).await,
             Ev::HeldCloseDispatchCancel => self.held_close_cancel(true).await,
             Ev::OfferOnly => {
@@ -511,6 +531,14 @@ impl Sim {
             }
             // A refused first write means the run never began: nothing was sent. A refused step
             // record ends the run the same way: the step is not sent.
+            // With the processes on the host, a run in every other claim has lost its shell while
+            // its installer, which runs as root, goes on: only a check through `sudo` sees it.
+            if self.survive && self.n % 2 == 1 && self.model.check.is_none() {
+                self.r.host.root_child.store(true, Ordering::SeqCst);
+            }
+            // A refusal that the claim never reached (its first write was refused) is not carried
+            // over to the next run.
+            *locked(&self.r.runs.fail_step) = None;
             let refusals = self.r.runs.step_refusals.load(Ordering::SeqCst);
             let step_refused = refusals > self.refusals_seen;
             self.refusals_seen = refusals;
@@ -610,7 +638,7 @@ impl Sim {
     async fn held_close_cancel(&mut self, dispatch: bool) {
         // A retry that sent its command is stopped with a look at the host, and a view that cannot
         // see leaves that stop unconfirmed: the other events cover that case.
-        if !self.plannable() || (dispatch && self.blind) {
+        if !self.plannable() || (dispatch && (self.blind || !self.sudo_ok)) {
             return;
         }
         if self.model.check.is_none() {
@@ -692,6 +720,17 @@ impl Sim {
                 gone_at: self.n,
                 blocked: false,
             });
+        }
+    }
+
+    /// The switches of the host's `sudo` and `ps`.
+    fn host_knob(&mut self, ev: Ev) {
+        match ev {
+            Ev::ProbeUnprivileged | Ev::ProbeElevated => {
+                self.sudo_ok = ev == Ev::ProbeElevated;
+                self.r.host.sudo_ok.store(self.sudo_ok, Ordering::SeqCst);
+            }
+            _ => self.r.host.truncates.store(true, Ordering::SeqCst),
         }
     }
 
@@ -958,6 +997,9 @@ impl Sim {
             Ev::ProbeSeesToken,
             Ev::ProbeBlind,
             Ev::ForgedMarker,
+            Ev::ProbeUnprivileged,
+            Ev::ProbeElevated,
+            Ev::PsTruncates,
         ];
         if self.plannable() {
             events.extend([
@@ -1030,9 +1072,14 @@ impl Sim {
             slot.phase,
             PhaseName::Running | PhaseName::Stopping | PhaseName::Held
         );
-        // I8: a step whose process may be on the host never frees the slot.
+        // I8: a step whose process may be on the host never frees the slot, and neither does a root
+        // installer that the check could not see, which a check that cannot go through `sudo` is
+        // (I9), nor a listing that a `ps` cut (I10: the token sits where a cut line still shows it).
         if self.model.alive {
             assert!(holds, "I8 {log}: {:?}", slot.phase);
+        }
+        if !self.sudo_ok && self.model.hold.as_ref().is_some_and(|h| h.stopped) {
+            assert!(holds, "I9 {log}: {:?}", slot.phase);
         }
         // I1
         assert_eq!(
@@ -1208,6 +1255,8 @@ impl Sim {
             // Every installer exits and the view clears: the way out of a hold is a positive look.
             self.blind = false;
             self.r.host.blind.store(false, Ordering::SeqCst);
+            self.sudo_ok = true;
+            self.r.host.sudo_ok.store(true, Ordering::SeqCst);
             self.answers("idle");
             self.r.host.end_steps();
             *locked(&self.leases.binding) = Some(hold.binding.into());
@@ -1598,7 +1647,7 @@ fn a_dispatching_retry_keeps_its_own_interruption_whatever_becomes_of_the_close(
 fn a_sent_step_without_its_marker_is_held_by_its_token_and_freed_when_it_is_gone() {
     use Ev::{
         Cancel, Claim, ConfirmStop, DispatchCrash, ForgedMarker, LostLink, MarkerOff, ProbeBlind,
-        ProbeSeesToken, Restart, Retry, TokenWriteFails, WatcherTick,
+        ProbeSeesToken, Restart, WatcherTick,
     };
     run_all(vec![
         // The token process is there: held with no marker, in this process and after a restart.
@@ -1662,6 +1711,57 @@ fn a_sent_step_without_its_marker_is_held_by_its_token_and_freed_when_it_is_gone
             WatcherTick,
         ],
         vec![ForgedMarker, Claim, LostLink, ConfirmStop, WatcherTick],
+    ]);
+}
+
+/// A root installer that outlives its shell is seen only through `sudo`; a `ps` that cuts lines
+/// still shows a live step and a stopped one is freed.
+#[test]
+fn a_root_installer_is_seen_through_sudo_and_a_cutting_ps_never_frees_a_live_step() {
+    use Ev::{
+        Cancel, Claim, ConfirmStop, DispatchCrash, LostLink, ProbeElevated, ProbeSeesToken,
+        ProbeUnprivileged, PsTruncates, Restart, Retry, TokenWriteFails, WatcherTick,
+    };
+    run_all(vec![
+        // A root installer that outlives its shell is seen only through `sudo`, and a `sudo` that
+        // asks for a password leaves the slot held until it does not.
+        vec![
+            ProbeSeesToken,
+            ProbeElevated,
+            Claim,
+            LostLink,
+            WatcherTick,
+            Restart,
+            WatcherTick,
+            ConfirmStop,
+        ],
+        vec![
+            ProbeSeesToken,
+            Claim,
+            Cancel,
+            ProbeUnprivileged,
+            ConfirmStop,
+            WatcherTick,
+            ProbeElevated,
+            WatcherTick,
+        ],
+        // A `ps` that cuts lines at 2048 bytes still shows a live step and a stopped one is freed.
+        vec![
+            PsTruncates,
+            ProbeSeesToken,
+            Claim,
+            LostLink,
+            WatcherTick,
+            Restart,
+            ConfirmStop,
+        ],
+        vec![
+            ProbeUnprivileged,
+            DispatchCrash,
+            WatcherTick,
+            ProbeElevated,
+            WatcherTick,
+        ],
         // A step record the store refuses: nothing is sent.
         vec![TokenWriteFails, Claim, Restart],
         vec![Claim, Cancel, ConfirmStop, TokenWriteFails, Retry, Restart],

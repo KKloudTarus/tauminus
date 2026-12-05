@@ -29,21 +29,33 @@ pub(super) struct Step {
 /// The words every step script ends with: the program runs as a child and the shell stays above
 /// it, so the token in the shell's command line (its `$0`) is in the process list for as long as
 /// the program runs, whatever the program makes of its own arguments. A signal the shell gets is
-/// passed to the program (one that came before the program started is passed as soon as it has),
-/// and the shell leaves only when the program has.
-pub(super) const STEP_TAIL: &str = r#""$@" & c=$!; [ -z "$t" ] || kill -TERM "$c" 2>/dev/null; wait "$c"; r=$?; while kill -0 "$c" 2>/dev/null; do wait "$c"; r=$?; done; exit "$r""#;
+/// passed to the program (one that came before the program started is passed as soon as it has,
+/// and never with an empty pid, which `kill` reads as the whole process group), and the shell
+/// leaves only when the program has. A signal that lands in the instant between the program's fork
+/// and its exec is caught by the new process and lost, so it is sent a second time a second later.
+pub(super) const STEP_TAIL: &str = r#""$@" & tm_c=$!; [ -z "$tm_t" ] || tm_stop; wait "$tm_c"; tm_r=$?; while kill -0 "$tm_c" 2>/dev/null; do wait "$tm_c"; tm_r=$?; done; exit "$tm_r""#;
 
 /// The first words of every step script: stderr joins the output so the log shows the manager's
 /// own messages, and the shell says which step it is. `$0` is `tauminus-step-` and the token of
 /// the step, and the marker carries that token and the shell's pid.
-pub(super) const STEP_HEAD: &str = r#"exec 2>&1; trap 'kill -TERM "$c" 2>/dev/null; t=1' TERM INT HUP; echo "tauminus-marker ${0#tauminus-step-} $$""#;
+pub(super) const STEP_HEAD: &str = r#"exec 2>&1; tm_stop() { [ -z "$tm_c" ] || { kill -TERM "$tm_c" 2>/dev/null; ( sleep 1; kill -TERM "$tm_c" ) >/dev/null 2>&1 </dev/null & }; }; trap 'tm_t=1; tm_stop' TERM INT HUP; echo "tauminus-marker ${0#tauminus-step-} $$""#;
+
+/// The variable that carries a script to the shell that runs it, as the text `printf %b` turns
+/// back into the script (see [`crate::preflight::payload`]).
+pub(super) const SCRIPT_VAR: &str = "TAUMINUS_SCRIPT";
+
+/// The only script text on the command line of a step or of a check: it loads the real script from
+/// [`SCRIPT_VAR`]. The command line stays a few dozen bytes before the first word that names it,
+/// whatever the length of the script, because a `ps` may cut a line at 2 KiB (`BusyBox`) and the
+/// token must be in what it shows.
+pub(super) const LOADER: &str = r#"eval "$(printf %b "$TAUMINUS_SCRIPT")""#;
 
 /// The prefix of the `$0` of a step, followed by its token.
 pub(super) const STEP_NAME: &str = "tauminus-step-";
 
 /// The fixed script of a step that writes nothing: [`STEP_HEAD`], then [`STEP_TAIL`]. One line, no
 /// host text.
-pub(super) const STEP_SCRIPT: &str = r#"exec 2>&1; trap 'kill -TERM "$c" 2>/dev/null; t=1' TERM INT HUP; echo "tauminus-marker ${0#tauminus-step-} $$"; "$@" & c=$!; [ -z "$t" ] || kill -TERM "$c" 2>/dev/null; wait "$c"; r=$?; while kill -0 "$c" 2>/dev/null; do wait "$c"; r=$?; done; exit "$r""#;
+pub(super) const STEP_SCRIPT: &str = r#"exec 2>&1; tm_stop() { [ -z "$tm_c" ] || { kill -TERM "$tm_c" 2>/dev/null; ( sleep 1; kill -TERM "$tm_c" ) >/dev/null 2>&1 </dev/null & }; }; trap 'tm_t=1; tm_stop' TERM INT HUP; echo "tauminus-marker ${0#tauminus-step-} $$"; "$@" & tm_c=$!; [ -z "$tm_t" ] || tm_stop; wait "$tm_c"; tm_r=$?; while kill -0 "$tm_c" 2>/dev/null; do wait "$tm_c"; tm_r=$?; done; exit "$tm_r""#;
 
 /// The fixed script a step of `role` runs. A writing step looks for a manual tmux first, in the
 /// same remote action ([`super::facts::guarded_step_script`]).
@@ -174,16 +186,21 @@ pub(super) fn display(step: &Step) -> String {
 }
 
 /// The request that runs a step, named by its `token`. Its tail is [`display`]'s text; the words
-/// are not changed. The token is the shell's `$0`, which shows in the process list.
+/// are not changed. The token is the shell's `$0`, which shows in the process list, right after a
+/// loader that is a few dozen bytes: the script itself travels in [`SCRIPT_VAR`].
 pub(super) fn request(step: &Step, timeout: Duration, token: &str) -> ExecRequest {
     let mut argv = vec![
         "sh".to_owned(),
         "-c".to_owned(),
-        step_script(step.role),
+        LOADER.to_owned(),
         format!("{STEP_NAME}{token}"),
     ];
     argv.extend(step.words.iter().cloned());
     let mut request = ExecRequest::new(argv);
+    request.env = vec![(
+        SCRIPT_VAR.to_owned(),
+        crate::preflight::payload(&step_script(step.role)),
+    )];
     request.timeout = timeout;
     request.live_only = true;
     request
@@ -296,12 +313,27 @@ mod tests {
             [
                 "sh",
                 "-c",
-                &step_script(StepRole::Install),
+                LOADER,
                 &format!("tauminus-step-{}", "a".repeat(32))
             ]
         );
+        assert_eq!(
+            request.env,
+            [(
+                SCRIPT_VAR.to_owned(),
+                crate::preflight::payload(&step_script(StepRole::Install))
+            )]
+        );
+        // The token is in the first 256 bytes of the command line a `ps` shows, however long the
+        // script is.
+        let line = request.argv.join(" ");
+        assert!(
+            line.find("tauminus-step-").unwrap() + 14 + 32 <= 256,
+            "{line}"
+        );
         assert_eq!(request.argv[4..], step.words[..]);
         assert!(!STEP_SCRIPT.contains('\n'));
+        assert!(LOADER.len() < 64 && !LOADER.contains('\n'));
         // The sudo check carries no guard: it writes nothing.
         let check = super::request(
             &Step {
@@ -311,10 +343,12 @@ mod tests {
             Duration::from_secs(1),
             &"b".repeat(32),
         );
-        assert_eq!(check.argv[2], STEP_SCRIPT);
+        assert_eq!(check.argv[2], LOADER);
+        assert_eq!(check.env[0].1, crate::preflight::payload(STEP_SCRIPT));
         assert!(request.live_only);
         assert_eq!(request.timeout, Duration::from_secs(9));
-        assert_eq!(request.env.len(), 0);
+        assert_eq!(request.env.len(), 1);
+        assert_eq!(request.env_remove.len(), 0);
     }
 
     #[test]
@@ -323,7 +357,7 @@ mod tests {
         // The program is a child and the shell stays above it, so the token stays in the process
         // list: nothing replaces the shell.
         assert!(!STEP_SCRIPT.contains("exec \"$@\""));
-        assert!(STEP_SCRIPT.contains("wait \"$c\""));
+        assert!(STEP_SCRIPT.contains("wait \"$tm_c\""));
     }
 
     /// Runs the real step script in a real shell with `words` as its program.
@@ -335,7 +369,11 @@ mod tests {
     fn run_step(token: &str, words: &[&str]) -> (String, Option<i32>) {
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(STEP_SCRIPT)
+            .arg(LOADER)
+            .env(
+                SCRIPT_VAR,
+                crate::preflight::payload(&step_script(StepRole::Install)),
+            )
             .arg(format!("{STEP_NAME}{token}"))
             .args(words)
             .output()
@@ -372,7 +410,11 @@ mod tests {
         let token = "fedcba9876543210fedcba9876543210";
         let mut shell = Command::new("/bin/sh")
             .arg("-c")
-            .arg(STEP_SCRIPT)
+            .arg(LOADER)
+            .env(
+                SCRIPT_VAR,
+                crate::preflight::payload(&step_script(StepRole::Install)),
+            )
             .arg(format!("{STEP_NAME}{token}"))
             .args(["sleep", "30"])
             .stdout(Stdio::piped())
@@ -398,6 +440,20 @@ mod tests {
         let status = shell.wait().unwrap();
         assert_eq!(status.code(), Some(143), "{status:?}");
         drop(reader);
+    }
+
+    #[test]
+    fn the_names_the_step_shell_keeps_are_used_by_nothing_between_its_head_and_its_tail() {
+        // The guard of a writing step runs between the two. A name it also used would lose a stop
+        // that came while it ran, so the names are ones no other script text has.
+        let guarded = step_script(StepRole::Install);
+        let body = guarded
+            .strip_prefix(STEP_HEAD)
+            .and_then(|rest| rest.strip_suffix(STEP_TAIL))
+            .unwrap();
+        for name in ["tm_c", "tm_t", "tm_r", "tm_stop"] {
+            assert!(!body.contains(name), "{name}");
+        }
     }
 
     #[test]

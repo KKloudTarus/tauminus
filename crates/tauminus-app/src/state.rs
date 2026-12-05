@@ -237,6 +237,8 @@ pub struct InstallRunRecord {
     pub endpoint: String,
     /// The names and the canonical path of the manager the plan ran, joined by `|`.
     pub programs: String,
+    /// `sudo|env`, the canonical paths the run went through `sudo` by; empty without `sudo`.
+    pub elevate: String,
     /// The token of the step the run recorded as possibly running: carried in that step's command
     /// line, so a restart finds the step in the process list. Empty before any step.
     pub step_token: String,
@@ -715,6 +717,7 @@ impl InstallRunRecord {
         opt_text("install binding", self.binding.as_deref(), MAX_NAME_BYTES)?;
         text("install endpoint", &self.endpoint, MAX_NAME_BYTES)?;
         text("install programs", &self.programs, MAX_INSTALL_ARGV_BYTES)?;
+        text("install elevate", &self.elevate, MAX_INSTALL_ARGV_BYTES)?;
         if !(self.step_token.is_empty()
             || self.step_token.len() == 32
                 && self

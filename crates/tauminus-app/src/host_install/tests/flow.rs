@@ -330,8 +330,20 @@ async fn no_input_ever_reaches_the_host_and_no_secret_path_exists() {
     r.install().await;
     for request in locked(&r.host.requests).iter() {
         // The port carries an argv and an environment: nothing a person typed.
-        assert!(request.env.is_empty() && request.env_remove.is_empty());
-        if request.argv.get(2).map(String::as_str) == Some(commands::STEP_SCRIPT) {
+        // The only variable is the script a loader reads, which is fixed text.
+        assert!(
+            request
+                .env
+                .iter()
+                .all(|(name, _)| name == commands::SCRIPT_VAR)
+                && request.env_remove.is_empty()
+        );
+        if request.argv.get(2).map(String::as_str) == Some(commands::LOADER)
+            && request
+                .argv
+                .get(3)
+                .is_some_and(|w| w.starts_with(commands::STEP_NAME))
+        {
             let text = request.argv[4..].join(" ");
             assert!(
                 !text.contains("--stdin") && !text.contains(" -S "),
@@ -354,8 +366,9 @@ async fn the_request_the_host_gets_carries_the_words_the_dialog_showed() {
     let steps: Vec<_> = requests
         .iter()
         .filter(|q| {
-            q.argv.get(2).is_some_and(|s| {
-                s == commands::STEP_SCRIPT || *s == commands::step_script(StepRole::Install)
+            carried_script(q).is_some_and(|s| {
+                s == crate::preflight::payload(commands::STEP_SCRIPT)
+                    || s == crate::preflight::payload(&commands::step_script(StepRole::Install))
             })
         })
         .collect();

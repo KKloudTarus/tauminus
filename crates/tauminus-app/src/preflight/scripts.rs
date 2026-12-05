@@ -33,6 +33,12 @@ pub(crate) fn wire_argv(argv: &[String]) -> Vec<String> {
 }
 
 fn wire_script(script: &str) -> String {
+    format!("eval \"$(printf %b '{}')\"", payload(script))
+}
+
+/// The text that `printf %b` turns back into `script`: backslash, quote and every control
+/// character as escapes, so the text has no newline and no quote of its own.
+pub(crate) fn payload(script: &str) -> String {
     let mut payload = String::with_capacity(script.len() * 2);
     for c in script.chars() {
         match c {
@@ -44,7 +50,7 @@ fn wire_script(script: &str) -> String {
             c => payload.push(c),
         }
     }
-    format!("eval \"$(printf %b '{payload}')\"")
+    payload
 }
 
 /// The argv of a group. A cached login shell path, when there is one, is a separate argument

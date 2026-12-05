@@ -15,7 +15,7 @@ mod scripts;
 
 pub use outcome::Reason;
 use outcome::{Parsed, merge_probe};
-pub(crate) use scripts::wire_argv;
+pub(crate) use scripts::{payload, wire_argv};
 
 /// The groups and argv of the probe, for the tests of the layers between the script generator
 /// and the wire.

@@ -510,23 +510,14 @@ impl HostInstalls {
             return false;
         }
         let token = self.new_id().to_string();
-        // The step token goes in two halves: the whole of it is in no command line of the check,
-        // so the check cannot find itself.
-        let (first, second) = held.token.split_at(held.token.len() / 2);
-        let mut idle = crate::ports::ExecRequest::new(vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            facts::idle_script(held.root),
-            "tauminus".to_owned(),
-            token.clone(),
-            held.programs.clone(),
-            first.to_owned(),
-            second.to_owned(),
-            facts::IDLE_END.to_owned(),
-        ]);
-        idle.max_output = facts::IDLE_REPLY_CAP;
+        let mut idle = facts::idle_request(
+            held.root,
+            &token,
+            &held.programs,
+            &held.token,
+            &held.elevate,
+        );
         idle.timeout = IDLE_TIMEOUT;
-        idle.live_only = true;
         let read = match tokio::time::timeout(IDLE_TIMEOUT, lease.exec.run(host, idle)).await {
             Ok(Ok(output)) if output.code == Some(0) && !output.truncated => {
                 facts::read_idle(&output.stdout, &token)
@@ -610,6 +601,9 @@ pub(super) struct Held {
     pub(super) token: String,
     /// The names and the canonical path of the manager, from the record of the run.
     pub(super) programs: String,
+    /// `sudo|env`, the canonical paths the run's steps went through `sudo` by, or empty when the
+    /// run did not use `sudo`. The check goes through the same ones.
+    pub(super) elevate: String,
 }
 
 /// What the marker still held (a step that said less than a line) is log text, and the line the

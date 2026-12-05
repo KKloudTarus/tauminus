@@ -192,10 +192,10 @@ async fn a_recovered_run_is_judged_by_the_privilege_it_ran_with() {
     settle().await;
     let asked: Vec<String> = locked(&root.host.requests)
         .iter()
-        .filter_map(|q| q.argv.get(2).cloned())
+        .filter_map(carried_script)
         .collect();
-    assert!(asked.contains(&facts::idle_script(true)));
-    assert!(!asked.contains(&facts::idle_script(false)));
+    assert!(asked.contains(&crate::preflight::payload(&facts::idle_script(true))));
+    assert!(!asked.contains(&crate::preflight::payload(&facts::idle_script(false))));
 }
 
 #[tokio::test]
@@ -774,6 +774,7 @@ fn stored(r: &Rig, id: &str, binding: &str, started_ms: u64, phase: RunPhase) ->
             inherits_since_ms: None,
             endpoint: format!("ops@{binding}.example:22"),
             programs: String::new(),
+            elevate: String::new(),
             step_token: String::new(),
             step_sent_ms: None,
             dispatched_ms: None,
@@ -1392,10 +1393,7 @@ async fn the_stop_probe_fits_its_limit_after_a_lost_link_and_again_after_a_resta
     // Every idle request leaves room for its frame and a banner.
     let caps: Vec<usize> = locked(&r.host.requests)
         .iter()
-        .filter(|req| {
-            let script = req.argv.get(2).map_or("", String::as_str);
-            script == facts::idle_script(true) || script == facts::idle_script(false)
-        })
+        .filter(|req| is_idle_request(req))
         .map(|req| req.max_output)
         .collect();
     assert_ne!(caps.len(), 0);
@@ -1677,10 +1675,7 @@ async fn a_close_of_the_first_interruption_never_ends_the_one_a_dispatching_retr
 fn idle_asks(r: &Rig) -> Vec<Vec<String>> {
     locked(&r.host.requests)
         .iter()
-        .filter(|req| {
-            let script = req.argv.get(2).map_or("", String::as_str);
-            script == facts::idle_script(true) || script == facts::idle_script(false)
-        })
+        .filter(|req| is_idle_request(req))
         .map(|req| req.argv.clone())
         .collect()
 }
@@ -1702,18 +1697,21 @@ async fn a_restart_asks_the_stop_check_with_the_programs_and_the_step_token_of_t
     assert_ne!(asked.len(), 0);
     for argv in asked {
         assert_eq!(
-            argv.get(5).map(String::as_str),
+            argv.get(argv.iter().position(|w| w == "tauminus").unwrap() + 2)
+                .map(String::as_str),
             Some("dnf|dnf5|microdnf|rpm|yum|/usr/bin/dnf5"),
             "{argv:?}"
         );
         // The token goes in two halves, so that it is whole in no command line of the check.
-        assert_eq!(argv[6], "0123456789abcdef", "{argv:?}");
-        assert_eq!(argv[7], "0123456789abcdef", "{argv:?}");
+        let at = argv.iter().position(|w| w == "tauminus").unwrap();
+        assert_eq!(argv[at + 3], "0123456789abcdef", "{argv:?}");
+        assert_eq!(argv[at + 4], "0123456789abcdef", "{argv:?}");
         assert!(
             argv.iter()
                 .all(|w| !w.contains("0123456789abcdef0123456789abcdef"))
         );
-        assert_eq!(argv[8], facts::IDLE_END);
+        // The check's command line is short: a loader and a few words, whatever the script is.
+        assert!(argv.join(" ").len() < 1024, "{argv:?}");
     }
     assert_eq!(after.status(&r.web).phase, PhaseName::Held);
 }
@@ -1966,4 +1964,100 @@ async fn a_marker_shaped_line_the_connection_printed_never_stands_for_the_step()
     let log = r.installs.status(&r.web).log;
     assert!(log.contains("tauminus-marker ffff"), "{log}");
     run.abort();
+}
+
+/// The facts of an account that is root: no `sudo`, the commands run as the login itself.
+fn facts_root() -> String {
+    FACTS_APT_USER
+        .replace("uid\t1000", "uid\t0")
+        .replace("user\tdeploy", "user\troot")
+        .replace("sudo\tyes", "sudo\tno")
+        .replace("tool\tsudo\t/usr/bin/sudo\n", "")
+}
+
+/// A run whose shell was lost and whose installer, which runs as root, is still going. Only a
+/// check that goes through `sudo` sees it, and every check of a plan that ran through `sudo` does.
+#[tokio::test(start_paused = true)]
+async fn a_root_installer_the_account_cannot_see_holds_the_slot_and_the_check_goes_through_sudo() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    r.host.root_child.store(true, Ordering::SeqCst);
+    r.host.on_step(|words| {
+        if words.iter().any(|w| w == "install") {
+            Reply::Lost
+        } else {
+            Reply::Exit(0, "")
+        }
+    });
+    let status = r.install().await;
+    assert_eq!(status.phase, PhaseName::Held, "{status:?}");
+    assert_eq!(status.note, Some(RUNNING_NOTE));
+    tokio::time::advance(Duration::from_secs(120)).await;
+    settle().await;
+    assert_eq!(r.installs.status(&r.web).phase, PhaseName::Held);
+    // Every check of the host went through the same `sudo` and `env` the steps did.
+    let asked = idle_asks(&r);
+    assert_ne!(asked.len(), 0);
+    for argv in &asked {
+        assert_eq!(
+            argv[..3],
+            ["/usr/bin/sudo", "-n", "/usr/bin/env"],
+            "{argv:?}"
+        );
+        assert!(argv[3].starts_with("TAUMINUS_SCRIPT="), "{argv:?}");
+    }
+    // After a restart the record gives the same two paths.
+    let after = restarted(&r);
+    after.recover().await;
+    settle().await;
+    tokio::time::advance(Duration::from_secs(120)).await;
+    settle().await;
+    assert_eq!(after.status(&r.web).phase, PhaseName::Held);
+    assert!(idle_asks(&r).iter().all(|argv| argv[0] == "/usr/bin/sudo"));
+    // The installer ends: the elevated check reads it gone and releases the slot.
+    r.host.root_child.store(false, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    settle().await;
+    assert_ne!(after.status(&r.web).phase, PhaseName::Held);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sudo_that_asks_for_a_password_reads_unknown_and_holds_the_slot() {
+    let r = rig(FACTS_APT_USER).checked().await;
+    r.host.sudo_ok.store(false, Ordering::SeqCst);
+    r.host.on_step(|words| {
+        if words.iter().any(|w| w == "install") {
+            Reply::Lost
+        } else {
+            Reply::Exit(0, "")
+        }
+    });
+    let status = r.install().await;
+    assert_eq!(status.phase, PhaseName::Held, "{status:?}");
+    assert_eq!(status.note, Some(UNSEEN_NOTE));
+    tokio::time::advance(Duration::from_secs(120)).await;
+    settle().await;
+    assert_eq!(r.installs.status(&r.web).phase, PhaseName::Held);
+    // The password is no longer asked for: the next look releases the slot.
+    r.host.sudo_ok.store(true, Ordering::SeqCst);
+    let after = r.installs.recheck(&r.web).await.unwrap();
+    assert_ne!(after.phase, PhaseName::Held, "{after:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_account_that_is_root_checks_without_sudo_and_a_gone_wrapper_releases_the_slot() {
+    let r = rig(&facts_root()).checked().await;
+    r.host.on_step(|_| Reply::Lost);
+    let status = r.install().await;
+    assert_ne!(status.phase, PhaseName::Held, "{status:?}");
+    let asked = idle_asks(&r);
+    assert_ne!(asked.len(), 0);
+    for argv in &asked {
+        assert_eq!(argv[0], "sh", "{argv:?}");
+    }
+    // An installer the check cannot see keeps the slot held for an account that is root too.
+    let r = rig(&facts_root()).checked().await;
+    r.host.on_step(|_| Reply::Lost);
+    r.host.root_child.store(true, Ordering::SeqCst);
+    let status = r.install().await;
+    assert_eq!(status.phase, PhaseName::Held, "{status:?}");
 }

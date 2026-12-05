@@ -596,11 +596,11 @@ async fn a_tmux_that_appears_during_the_index_refresh_stops_the_write_with_a_fix
     let shown = status.outcome.unwrap().message;
     assert!(shown.contains("no package manager owns"), "{shown}");
     // Every writing step of the plan carries the guard, so each one rechecks as it starts.
-    let guarded = commands::step_script(StepRole::Install);
+    let guarded = crate::preflight::payload(&commands::step_script(StepRole::Install));
     let requests = locked(&r.host.requests);
     let writing: Vec<_> = requests
         .iter()
-        .filter(|q| q.argv.get(2).is_some_and(|s| *s == guarded))
+        .filter(|q| carried_script(q).is_some_and(|s| s == guarded))
         .collect();
     assert_eq!(writing.len(), 2, "the update and the install");
 }

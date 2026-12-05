@@ -58,7 +58,7 @@ async fn the_command_the_channel_gets_ends_with_the_text_the_dialog_showed() {
                     "{sent}"
                 );
                 // The wire quotes the `!` of `$!`, so the check stops before it.
-                assert!(sent.contains(r#""$@" & c=$"#), "{sent}");
+                assert!(sent.contains(r#""$@" & tm_c=$"#), "{sent}");
                 assert!(sent.starts_with("sh -c 'exec \"$@\" 2>/dev/null' sh 'env' 'sh' '-c' "));
             }
         }

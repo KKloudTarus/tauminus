@@ -7,7 +7,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 /// One entry per schema version. `user_version` holds how many have run.
 /// Migrations only append: an entry is never edited once shipped.
-pub(super) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12];
+pub(super) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13];
 
 const V1: &str = "
 CREATE TABLE workspaces (
@@ -184,6 +184,14 @@ ALTER TABLE install_runs DROP COLUMN unmarked;
 ALTER TABLE install_runs ADD COLUMN step_token TEXT NOT NULL DEFAULT '';
 ALTER TABLE install_runs ADD COLUMN step_sent_ms INTEGER;
 ALTER TABLE install_runs ADD COLUMN dispatched_ms INTEGER;
+";
+
+/// The programs a run went through `sudo` by (`sudo|env`, canonical paths), so that after a restart
+/// the stop check looks at the host through the same ones and sees root's processes. Rows from an
+/// earlier file read empty: the check then goes unelevated and, for a root installer, holds the
+/// slot unless the view shows a root-owned process.
+const V13: &str = "
+ALTER TABLE install_runs ADD COLUMN elevate TEXT NOT NULL DEFAULT '';
 ";
 
 /// The largest file the store lets SQLite grow to. The bounds of ADR 0042 and

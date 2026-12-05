@@ -506,6 +506,11 @@ impl HostInstalls {
                 .as_ref()
                 .map(|r| r.programs.clone())
                 .unwrap_or_default(),
+            elevate: slot
+                .record
+                .as_ref()
+                .map(|r| r.elevate.clone())
+                .unwrap_or_default(),
         })
     }
 

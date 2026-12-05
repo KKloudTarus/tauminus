@@ -384,26 +384,39 @@ a manager (with Homebrew beside it, the two are still ambiguous), and Herdr Core
   and the binding and the guard are read again after the wait. The step's command line carries
   the token as the `$0` of its shell (`tauminus-step-<token>`), and that shell stays above the
   program until it exits, so the token is in the process list for as long as the installer runs.
-  The shell prints `tauminus-marker <token> <pid>` first. Only the line that carries this step's
-  own token is the marker: any other line, whatever its shape, is log text. The marker says the
-  step started (`dispatched_ms`) and decides nothing else.
-- The stop of a run is confirmed by looking for the token in `ps -A -ww -o args=`. A process
-  whose command line holds the token means the step is running and the slot stays held. No such
-  process, in a listing in which the check finds its own line whole, means the step is gone and
-  the slot is released, whether or not the step ever printed anything and after a restart too
-  (the token is in the record). A step that was recorded and never dispatched is read the same
-  way: nothing carries its token, so it never locks the host. The check receives the token in two
-  halves and joins them inside, so no command line of the check holds the whole of it. A package
-  manager found by name or by file still holds the slot beside the token, and only holds it. A
-  view that cannot show whether the step is there (no listing, a cut line, no `ps -A`) answers
-  unknown and the slot stays held, and the dialog says so. A record from before steps carried a
-  token falls back to the names, with the stricter rule that a root installer needs a root-owned
-  process in view.
+  The command line is a loader of under 64 bytes, `eval "$(printf %b "$TAUMINUS_SCRIPT")"`, then
+  the token: the script travels in the environment (as the text `printf %b` reads back), so the
+  token is within the first 256 bytes of what `ps` shows whatever the length of the script, and a
+  `ps` that cuts lines at 2 KiB (BusyBox) still shows it. The shell prints
+  `tauminus-marker <token> <pid>` first. Only the line that carries this step's own token is the
+  marker: any other line, whatever its shape, is log text. The marker says the step started
+  (`dispatched_ms`) and decides nothing else.
+- The stop of a run is confirmed by looking for `tauminus-step-<token>` in the first 256 bytes of
+  each line of `ps -A -ww -o pid= -o ppid= -o args=` (the plain `ps -o pid,ppid,args` where that
+  is all there is). The check believes the listing only when its own pid is in the pid column,
+  which no `ps` cuts, and it leaves out its own process and the ones above it by pid, not by what
+  their lines say. A process with the token means the step is running and the slot stays held. No
+  such process means the step is gone, whether or not it ever printed anything and after a restart
+  too (the token is in the record). A step that was recorded and never dispatched is read the same
+  way, so it never locks the host. The check receives the token in two halves and joins them
+  inside. Its own command line is the same short loader and a few words, never the script.
+- The token is carried by the account's shell, which a host that hides other accounts' processes
+  (hidepid) still shows. The installer under `sudo` is root's, and is not. So the check also needs
+  a view that reaches the installer's privilege: a root-owned process with a name in the owner
+  listing, with a token or without. A plan that ran through `sudo` runs the check through
+  `sudo -n`, by the canonical `sudo` and `env` paths its steps used (the record keeps them in
+  `elevate`), so root's processes are listed. A `sudo` that asks for a password gives no answer,
+  which reads as unknown. An account that is root needs no `sudo`. A package manager found by name
+  or by file still holds the slot beside the token, and only holds it. A view that cannot show
+  whether the installer is there answers unknown and the slot stays held, and the dialog says so.
+  A record from before steps carried a token falls back to the names and the same view rule.
 - The held dialog offers Check again, which makes the same look at once and releases the host
-  when the step is gone. There is no action that releases a host on the person's word. Such a
-  release would override the one fact the slot exists for, a step that may still be changing the
-  host. The way out of a view that cannot see is a host on which the check can see: `ps` that
-  lists command lines, with the account's own processes in view.
+  when the installer is gone. A look that the backend refuses (the watcher released the slot
+  first) is followed by a read of the slot, so the dialog never keeps a warning that no longer
+  holds. There is no action that releases a host on the person's word. Such a release would
+  override the one fact the slot exists for, an installer that may still be changing the host.
 - Limit: the program runs as a child of the shell, and a shell that is killed outright (SIGKILL)
   leaves it with no token in any command line. A stop signal the shell receives is passed to the
-  program and the shell leaves only after the program has, so the ordinary stops keep the token.
+  program, a second time a second later because one that lands between the fork and the exec of
+  the program is lost, and the shell leaves only after the program has. The ordinary stops keep
+  the token.

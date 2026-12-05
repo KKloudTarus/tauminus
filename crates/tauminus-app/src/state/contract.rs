@@ -1136,6 +1136,7 @@ fn install_run(id: &str, host: &str, phase: &str, started_ms: i64) -> InstallRun
         inherits_since_ms: None,
         endpoint: "ops@web.example:22".into(),
         programs: "apt|apt-get|dpkg|/usr/bin/apt-get".into(),
+        elevate: "/usr/bin/sudo|/usr/bin/env".into(),
         step_token: String::new(),
         step_sent_ms: None,
         dispatched_ms: None,

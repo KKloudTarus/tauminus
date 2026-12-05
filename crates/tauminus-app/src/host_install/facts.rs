@@ -670,11 +670,6 @@ pub(super) fn derived_programs(manager: PackageManager, canonical: &str) -> Stri
     names.join("|")
 }
 
-/// The last word of the check's own command line. The check looks for itself in the process
-/// listing and believes the listing only when its own line is there whole, ending in this word: a
-/// `ps` that cuts long lines would otherwise hide the very step it looks for.
-pub(super) const IDLE_END: &str = "tauminus-args-end";
-
 /// What the check of a held installer read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Idle {
@@ -682,30 +677,37 @@ pub(super) enum Idle {
     Gone,
     /// A process of the step (its token) or of a package manager (its name or file) is there.
     Running,
-    /// The view could not show whether it is there: no listing, a cut listing, no process of the
-    /// installer's privilege in view. The slot stays held.
+    /// The view could not show whether it is there: no listing, no process of the installer's
+    /// privilege in view, a probe that could not elevate. The slot stays held.
     #[default]
     Unseen,
 }
 
+/// How many bytes of a command line the check looks at for the token of a step: the step's shell
+/// has the token within the first few dozen (its loader is short), and a `ps` may cut a line
+/// anywhere after 2 KiB.
+pub(super) const TOKEN_REACH: usize = 256;
+
 /// The read-only check that a stopped install is gone. Nothing is signalled.
 ///
 /// The words after the script are, in order: the token of this check, the names and canonical path
-/// of the manager the run was planned with (joined by `|`), the two halves of the token of the step
-/// that may be running, and [`IDLE_END`]. The step token is passed in two halves and joined inside,
-/// so that the whole of it is in no command line of this check and the check cannot find itself.
+/// of the manager the run was planned with (joined by `|`), and the two halves of the token of the
+/// step that may be running. The step token goes in two halves and is joined inside, so that the
+/// whole of it is in no command line of this check.
 ///
-/// With a step token, the step's wrapper (the shell that stays above the installer for as long as
-/// it runs, with the token in its command line) is looked for in a full listing of the command
-/// lines. The listing is believed only if the check finds its own line in it, whole. A process
-/// whose command line holds the token is the step, running: busy. None is the step, gone, even if
-/// the step never said anything. A package manager by name or by file is also busy, and only ever
-/// busy.
+/// The check reads one listing of every process with its pid, parent pid and command line. It
+/// believes the listing only when it finds its own pid in the pid column, which a `ps` never cuts,
+/// and it leaves out its own process and the ones above it by pid. The step's shell, which stays
+/// above the installer for as long as it runs, carries `tauminus-step-<token>` as its `$0`, right
+/// after a loader a few dozen bytes long; that text is looked for in the first [`TOKEN_REACH`]
+/// bytes of each command line, so a `ps` that cuts a line at 2 KiB still shows it. A process with
+/// the token means the step is running (busy).
 ///
-/// Without a step token (a record from before steps carried one) the verdict is the stricter one:
-/// the listing of names and owners must show a process of the privilege the installer ran with
-/// (`root`), a root installer needs a root-owned process in view, and any shape or matcher failure
-/// is unknown.
+/// A second listing of owners, pids and names must show a process of the privilege the installer
+/// ran with (`root`: a root-owned one, so a view that hides root's processes cannot read the
+/// installer's absence): without it the answer is unknown, with a token or without. A package
+/// manager found by name or by file is busy, and only ever busy. No token and no manager, in a view
+/// that reaches the installer's privilege, is idle. Any shape or matcher failure is unknown.
 pub(super) fn idle_script(root: bool) -> String {
     let mut names: Vec<&str> = PackageManager::ALL.iter().map(|m| m.program()).collect();
     // What a manager runs or becomes: apt and dpkg for apt-get, rpm, dnf5 and microdnf for dnf and
@@ -742,26 +744,37 @@ IFS=$oldifs
 set +f
 printf 'tauminus-begin %s\n' "$tok"
 say() {{ printf '%s\ntauminus-end %s\n' "$1" "$tok"; exit 0; }}
-# The full command lines of every process, read once and wide (`-ww`: a BSD `ps` cuts a line at the
-# width of the terminal otherwise).
-args=$(ps -A -ww -o args= 2>/dev/null) || args=''
-if [ -z "$args" ]; then args=$(ps -A -o args= 2>/dev/null) || args=''; fi
+# Every process with its pid, parent pid and command line, read once and wide (`-ww`: a BSD `ps`
+# cuts a line at the width of the terminal otherwise). A BusyBox `ps` has only the plain form and
+# cuts a line at 2 KiB, which the token's place near the start of the line allows for.
+rows=$(ps -A -ww -o pid= -o ppid= -o args= 2>/dev/null) || rows=''
+if [ -z "$rows" ]; then rows=$(ps -A -o pid= -o ppid= -o args= 2>/dev/null) || rows=''; fi
+if [ -z "$rows" ]; then rows=$(ps -o pid,ppid,args 2>/dev/null | awk 'NR > 1') || rows=''; fi
 if [ -n "$step" ]; then
-  # The step's own wrapper is the check's own account's process, so a view that hides other
-  # accounts (hidepid) still shows it. The listing is believed only if it shows this check's own
-  # line whole: its token, and its last word at the end of the line.
+  # The listing is believed only if it holds this check's own pid, in a column no `ps` cuts.
   if ! printf '%s
-' "$args" | awk -v t="$tok" 'index($0, t) && $NF == "{end}" {{ f = 1 }} END {{ exit !f }}'; then say unknown; fi
-  # The token comes in on the standard input, never as an argument that a listing would show.
-  if printf '%s\n%s
-' "$step" "$args" | awk 'NR == 1 {{ t = $0; next }} index($0, t) {{ f = 1 }} END {{ exit !f }}'; then say busy; fi
+' "$rows" | awk -v me="$$" '$1 == me {{ f = 1 }} END {{ exit !f }}'; then say unknown; fi
+  # The needle comes in on the standard input, never as an argument that a listing would show.
+  # This check and the processes above it are left out by pid, not by what their lines say.
+  if printf 'tauminus-step-%s\n%s
+' "$step" "$rows" | awk -v me="$$" -v reach={reach} 'NR == 1 {{ needle = $0; next }} {{
+      pid = $1; par[pid] = $2; row[++n] = $0; at[n] = pid }}
+    END {{
+      skip[me] = 1; p = me; guard = 0
+      while ((p in par) && par[p] + 0 > 0 && guard++ < 4096) {{ p = par[p]; skip[p] = 1 }}
+      for (i = 1; i <= n; i++) {{
+        if (at[i] in skip) continue
+        a = row[i]; sub(/^ *[0-9]+ +[0-9]+ */, "", a)
+        if (index(substr(a, 1, reach), needle)) found = 1
+      }}
+      exit !found }}'; then say busy; fi
 fi
 me=$(id -un 2>/dev/null) || me=''
-# One listing of every process with its owner, pid and command name, read once. It is both the
-# proof that the view reaches the installer's privilege and the text the manager names are
-# matched against. The columns are separate headerless `-o` options: a BSD ps reads the comma
-# form as one column with a custom header. A ps that lacks `-A` or the headerless form
-# (BusyBox) is read through its plain form.
+# One listing of every process with its owner, pid and command name, read once. It is the proof
+# that the view reaches the installer's privilege and the text the manager names are matched
+# against. The columns are separate headerless `-o` options: a BSD ps reads the comma form as one
+# column with a custom header. A ps that lacks `-A` or the headerless form (BusyBox) is read
+# through its plain form.
 ok=1
 list=$(ps -A -o user= -o pid= -o comm= 2>/dev/null) || list=''
 if [ -z "$list" ]; then list=$(ps -o user,pid,comm 2>/dev/null | awk 'NR > 1') || list=''; fi
@@ -771,18 +784,16 @@ if [ -n "$ok" ] && ! printf '%s
 ' "$list" | awk 'NF < 3 || $2 !~ /^[0-9]+$/ {{ bad = 1 }} END {{ exit bad }}'; then ok=''; fi
 if [ -n "$ok" ] && ! printf '%s
 ' "$list" | awk -v me="$me" '{proof} {{ ok = 1 }} END {{ exit !ok }}'; then ok=''; fi
-# With no step token the listing of names is all there is, so a view that is not good is unknown.
-# With one, the step was looked for above and a name can only add to what holds the slot.
-if [ -z "$ok" ] && [ -z "$step" ]; then say unknown; fi
-names=''
-if [ -n "$ok" ]; then
-  names=$(printf '%s
+# A view that does not reach the installer's privilege cannot say it is gone.
+if [ -z "$ok" ]; then say unknown; fi
+names=$(printf '%s
 ' "$list" | awk '{{ $1 = ""; $2 = ""; sub(/^ +/, ""); n = split($0, a, "/"); print a[n] }}') || {{ say unknown; }}
-fi
 # The program's own file, named by its canonical path, is evidence beside its name: a process that
 # runs that very file (the same inode, as the kernel says for /proc/<pid>/exe where it can be read),
 # or has that path as a word of its command line (a script run by an interpreter), holds the slot,
 # whatever it is called.
+args=$(printf '%s
+' "$rows" | awk '{{ sub(/^ *[0-9]+ +[0-9]+ */, ""); print }}')
 for p in $paths; do
   for e in /proc/[0-9]*/exe; do
     if [ -e "$e" ] && [ "$e" -ef "$p" ]; then say busy; fi
@@ -799,8 +810,57 @@ case $? in 0) say busy;; 1) say idle;; *) say unknown;; esac
 "#,
         proof = proof,
         names = names.join("|"),
-        end = IDLE_END,
+        reach = TOKEN_REACH,
     )
+}
+
+/// The request of the check of a held installer.
+///
+/// The script travels in the environment and the command line is a loader and a few words, so a
+/// `ps` that cuts lines never cuts what the check is. An installer that ran through `sudo` is
+/// looked for through `sudo -n`, by the canonical paths of `sudo` and `env` the plan ran with
+/// (`elevate` is `sudo|env`), because only root's own view lists root's processes where the host
+/// hides them from the account (hidepid). A `sudo` that asks for a password gives no reply at all,
+/// which reads as unknown.
+pub(super) fn idle_request(
+    root: bool,
+    check: &str,
+    programs: &str,
+    step: &str,
+    elevate: &str,
+) -> crate::ports::ExecRequest {
+    use super::commands::{LOADER, SCRIPT_VAR};
+    let (first, second) = step.split_at(step.len() / 2);
+    let payload = crate::preflight::payload(&idle_script(root));
+    let words = [
+        "tauminus".to_owned(),
+        check.to_owned(),
+        programs.to_owned(),
+        first.to_owned(),
+        second.to_owned(),
+    ];
+    let mut request = if let Some((sudo, env)) = elevate.split_once('|') {
+        let mut argv = vec![
+            sudo.to_owned(),
+            "-n".to_owned(),
+            env.to_owned(),
+            format!("{SCRIPT_VAR}={payload}"),
+            "sh".to_owned(),
+            "-c".to_owned(),
+            LOADER.to_owned(),
+        ];
+        argv.extend(words);
+        crate::ports::ExecRequest::new(argv)
+    } else {
+        let mut argv = vec!["sh".to_owned(), "-c".to_owned(), LOADER.to_owned()];
+        argv.extend(words);
+        let mut request = crate::ports::ExecRequest::new(argv);
+        request.env = vec![(SCRIPT_VAR.to_owned(), payload)];
+        request
+    };
+    request.max_output = IDLE_REPLY_CAP;
+    request.live_only = true;
+    request
 }
 
 /// What the check said, `None` when the reply is not one of the three words in its frame.
@@ -2233,35 +2293,51 @@ mod tests {
     }
 
     /// The words of an idle check for the step with this token: the check's own token, the
-    /// programs, the two halves of the step token and the last word.
+    /// programs and the two halves of the step token.
     #[cfg(unix)]
     fn token_words<'a>(step: &'a str, programs: &'a str) -> Vec<&'a str> {
         let (first, second) = step.split_at(step.len() / 2);
-        vec!["tauminus", "tok", programs, first, second, IDLE_END]
+        vec!["tauminus", "tok", programs, first, second]
     }
 
     const STEP: &str = "0123456789abcdef0123456789abcdef";
 
-    /// The line the check's own process has in the listing, as a `ps` shows it: it ends with the
-    /// last word and holds the check's token.
+    /// A `ps` for the token check. The headerless `pid ppid args` listing is `procs` (one row per
+    /// element, each `pid ppid args`) and, when `own` is set, the row of the process that runs the
+    /// stub's parent: the check itself. The owner listing is `owners`. `cut` cuts every command line
+    /// at that many bytes, as a `BusyBox` `ps` does at 2048.
     #[cfg(unix)]
-    fn own_line() -> String {
-        format!("/bin/sh -c SCRIPT tauminus tok  0123456789abcdef fedcba9876543210 {IDLE_END}")
+    fn ps_procs(box_: &Sandbox, owners: &str, procs: &[&str], own: bool, cut: Option<usize>) {
+        let mut rows = String::new();
+        for line in procs {
+            let _ = writeln!(rows, "printf '%s\\n' '{line}'");
+        }
+        if own {
+            rows.push_str("printf '%s\n' \"$PPID 1 sh -c LOADER tauminus tok\"\n");
+        }
+        let cut = cut.map_or_else(String::new, |n| format!(" | cut -c1-{n}"));
+        let owners = owners.replace('\n', "\\n");
+        box_.stub(
+            "ps",
+            &format!(
+                "case \"$*\" in *args=*) {{ {rows} }}{cut};; *user=*) printf '{owners}\\n';; *) exit 1;; esac"
+            ),
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn a_process_that_carries_the_step_token_holds_the_slot_whatever_the_view_shows() {
         let b = Sandbox::new("token-alive");
-        // The step's shell is listed, and no package manager: busy. The owners are no root
-        // process, as under hidepid.
-        ps_names_and_args(
+        // The step's shell is listed, and no package manager: busy, though no root process is in
+        // the owner listing, as under hidepid.
+        let line = format!("10 1 sh -c LOADER tauminus-step-{STEP} /usr/bin/apt-get install tmux");
+        ps_procs(
             &b,
             &format!("{} 500 sh\n", account(&b)),
-            &format!(
-                "/sbin/init\nsh -c SCRIPT tauminus-step-{STEP} /usr/bin/apt-get install tmux\n{}\n",
-                own_line()
-            ),
+            &["1 0 /sbin/init", &line],
+            true,
+            None,
         );
         assert_eq!(
             b.idle_of(&idle_script(true), &token_words(STEP, "")),
@@ -2271,27 +2347,239 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn no_process_with_the_token_and_a_whole_own_line_is_gone_even_when_root_is_not_in_view() {
-        // Nothing carries the token. The check sees its own line whole, so it sees the account's
-        // processes: gone, though no root process is in the listing (hidepid) and no marker or
-        // pid was ever seen.
+    fn no_token_in_a_listing_with_root_in_view_is_gone_and_without_root_in_view_is_unknown() {
+        // Nothing carries the token and the view shows a root-owned process: gone.
         let b = Sandbox::new("token-gone");
-        ps_names_and_args(
+        ps_procs(
             &b,
-            &format!("{} 500 sh\n", account(&b)),
-            &format!("/sbin/init\nsshd: deploy\n{}\n", own_line()),
+            &format!("root 1 init\n{} 500 sh\n", account(&b)),
+            &["1 0 /sbin/init"],
+            true,
+            None,
         );
         assert_eq!(
             b.idle_of(&idle_script(true), &token_words(STEP, "")),
             "idle"
         );
-        // With no step token the same view is not believed for a root installer.
-        assert_eq!(b.idle(&idle_script(true)), "unknown");
+        // The same, and the view hides root's processes (hidepid): the account's wrapper is gone
+        // and a root installer could be running unseen, so the answer is unknown.
+        let b = Sandbox::new("token-gone-hidepid");
+        ps_procs(
+            &b,
+            &format!("{} 500 sh\n", account(&b)),
+            &["500 1 sshd: deploy"],
+            true,
+            None,
+        );
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "")),
+            "unknown"
+        );
+        // An installer that ran as the account needs the account's own processes in view, which
+        // hidepid leaves it.
+        assert_eq!(
+            b.idle_of(&idle_script(false), &token_words(STEP, "")),
+            "idle"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_without_the_checks_own_pid_is_unknown() {
+        // The own pid is missing from the pid column: the listing is not whole.
+        let b = Sandbox::new("token-not-listed");
+        ps_procs(
+            &b,
+            "root 1 init\n",
+            &["1 0 /sbin/init", "77 1 other"],
+            false,
+            None,
+        );
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "")),
+            "unknown"
+        );
+        // No listing of the command lines at all.
+        let b = Sandbox::new("token-no-args");
+        b.stub(
+            "ps",
+            "case \"$*\" in *args=*) exit 1;; *) printf 'root 1 init\\n';; esac",
+        );
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "")),
+            "unknown"
+        );
+    }
+
+    /// A `BusyBox` `ps` cuts every command line at 2048 bytes. The step's shell has its token within
+    /// the first few dozen, so a live step stays held and a stopped one is released, whatever the
+    /// login shells above it carry (a 64 KiB script travels in the environment of the step and in
+    /// the long line of the process that started it, which the cut ends before the token).
+    #[cfg(unix)]
+    #[test]
+    fn a_ps_that_cuts_lines_at_2048_bytes_still_finds_a_live_step_and_releases_a_stopped_one() {
+        let long_login = format!(
+            "5 1 sh -c exec \"$@\" sh env TAUMINUS_SCRIPT={} sh -c LOADER tauminus-step-{STEP} words",
+            "x".repeat(64 * 1024)
+        );
+        let wrapper =
+            format!("10 5 sh -c LOADER tauminus-step-{STEP} /usr/bin/apt-get install tmux");
+        let owners = |b: &Sandbox| format!("root 1 init\n{} 500 sh\n", account(b));
+        // The step runs: its wrapper is short and shows the token whole.
+        let b = Sandbox::new("cut-live");
+        ps_procs(
+            &b,
+            &owners(&b),
+            &["1 0 /sbin/init", &long_login, &wrapper],
+            true,
+            Some(2048),
+        );
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "")),
+            "busy"
+        );
+        // It has exited: only the long line is left, cut before its token. Gone.
+        let b = Sandbox::new("cut-stopped");
+        ps_procs(
+            &b,
+            &owners(&b),
+            &["1 0 /sbin/init", &long_login],
+            true,
+            Some(2048),
+        );
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "")),
+            "idle"
+        );
+        // A token that sits past the reach of the check is not the step: the check looks where the
+        // shell puts it.
+        let late = format!("10 1 {} tauminus-step-{STEP}", "y".repeat(TOKEN_REACH));
+        let b = Sandbox::new("cut-late");
+        ps_procs(&b, &owners(&b), &["1 0 /sbin/init", &late], true, None);
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "")),
+            "idle"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_check_and_the_processes_above_it_are_left_out_by_pid() {
+        // A process above the check carries the whole token (an adapter that passed it whole):
+        // it is left out by pid, not by what its line says. The same line on a process that is not
+        // above the check holds the slot.
+        let line = format!("20 1 sh -c LOADER tauminus-step-{STEP} words");
+        let b = Sandbox::new("above");
+        // The stub's parent is the check, pid P; the row of the process above it is `20` with the
+        // check as its child: the parent chain is declared with the check's row naming 20.
+        b.stub(
+            "ps",
+            &format!(
+                "case \"$*\" in *args=*) printf '%s\\n' '1 0 /sbin/init' '{line}'; printf '%s\\n' \"$PPID 20 sh -c LOADER tauminus tok\";; *user=*) printf 'root 1 init\\n';; *) exit 1;; esac"
+            ),
+        );
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "")),
+            "idle"
+        );
+        let b = Sandbox::new("beside");
+        ps_procs(&b, "root 1 init\n", &["1 0 /sbin/init", &line], true, None);
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "")),
+            "busy"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_package_manager_still_holds_the_slot_beside_a_step_token_that_is_not_listed() {
+        // The step's shell is gone but dpkg runs: the manager's name holds the slot, and its file
+        // does too. A name only ever adds to what holds.
+        let b = Sandbox::new("token-manager");
+        ps_procs(
+            &b,
+            &format!("root 1 init\nroot 90 dpkg\n{} 500 sh\n", account(&b)),
+            &["1 0 /sbin/init", "90 1 /usr/bin/dpkg --configure -a"],
+            true,
+            None,
+        );
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "")),
+            "busy"
+        );
+        let b = Sandbox::new("token-manager-path");
+        ps_procs(
+            &b,
+            &format!("root 1 init\nroot 90 renamed\n{} 500 sh\n", account(&b)),
+            &["1 0 /sbin/init", "90 1 /opt/dnf-real install"],
+            true,
+            None,
+        );
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "/opt/dnf-real")),
+            "busy"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn half_of_the_token_or_a_token_that_is_not_32_hex_digits_is_not_the_step() {
+        let b = Sandbox::new("token-half");
+        // A process with only the first half: not the step.
+        ps_procs(
+            &b,
+            &format!("root 1 init\n{} 500 sh\n", account(&b)),
+            &["1 0 /sbin/init", "30 1 0123456789abcdef"],
+            true,
+            None,
+        );
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "")),
+            "idle"
+        );
+        // A step word that is too short, or not hex, is ignored: the check reads as with no token.
+        for odd in [
+            "0123",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcdeg",
+        ] {
+            let b = Sandbox::new("token-odd");
+            ps_procs(
+                &b,
+                &format!("{} 500 sh\n", account(&b)),
+                &["500 1 sshd"],
+                true,
+                None,
+            );
+            assert_eq!(
+                b.idle_of(&idle_script(true), &token_words(odd, "")),
+                "unknown",
+                "{odd}"
+            );
+        }
+        // The token is looked for as text: a name with a `.` between the halves matches nothing
+        // but itself.
+        let b = Sandbox::new("token-text");
+        ps_procs(
+            &b,
+            &format!("root 1 init\n{} 500 sh\n", account(&b)),
+            &[
+                "1 0 /sbin/init",
+                "31 1 tauminus-step-0123456789abcdef.0123456789abcdef",
+            ],
+            true,
+            None,
+        );
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "")),
+            "idle"
+        );
     }
 
     /// The real idle script, the real `ps` and the real step script on this machine: the check
     /// finds a step by its token while it runs, finds nothing when it has exited, and never finds
-    /// itself.
+    /// itself. The step is started as the adapters start it: a short loader, the token as `$0`
+    /// and the script in the environment.
     #[cfg(target_os = "linux")]
     #[expect(
         clippy::disallowed_methods,
@@ -2299,6 +2587,7 @@ mod tests {
     )]
     #[test]
     fn the_real_check_finds_a_real_step_by_its_token_and_never_itself() {
+        use super::super::commands::{LOADER, SCRIPT_VAR, STEP_SCRIPT};
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
         if Command::new("ps")
@@ -2313,7 +2602,7 @@ mod tests {
             let out = Command::new("/bin/sh")
                 .arg("-c")
                 .arg(idle_script(false))
-                .args(["tauminus", "tok-real", "", first, second, IDLE_END])
+                .args(["tauminus", "tok-real", "", first, second])
                 .output()
                 .unwrap();
             let text = String::from_utf8(out.stdout).unwrap();
@@ -2324,32 +2613,30 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let token = format!(
-            "{:016x}{:016x}",
-            u64::try_from(nanos & u128::from(u64::MAX)).unwrap(),
-            u64::from(std::process::id()) * 7919
-        );
+        let low = u64::try_from(nanos & u128::from(u64::MAX)).unwrap();
+        let token = format!("{:016x}{:016x}", low, u64::from(std::process::id()) * 7919);
         let absent = format!(
             "{:016x}{:016x}",
-            !u64::try_from(nanos & u128::from(u64::MAX)).unwrap(),
+            !low,
             u64::from(std::process::id()) * 104_729
         );
         let token = token.as_str();
         let mut shell = Command::new("/bin/sh")
             .arg("-c")
-            .arg(super::super::commands::STEP_SCRIPT)
+            .arg(LOADER)
             .arg(format!("tauminus-step-{token}"))
             .args(["sleep", "30"])
+            .env(SCRIPT_VAR, crate::preflight::payload(STEP_SCRIPT))
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let mut reader = BufReader::new(shell.stdout.take().unwrap());
         let mut marker = String::new();
         reader.read_line(&mut marker).unwrap();
+        assert!(marker.starts_with("tauminus-marker "), "{marker}");
         // Running: the shell above `sleep` carries the token.
         assert_eq!(check(token), "busy");
-        // A token nothing carries, with a whole line of the check's own: gone, not busy and not the
-        // check finding itself.
+        // A token nothing carries: gone, not busy and not the check finding itself.
         assert_eq!(check(&absent), "idle");
         Command::new("kill")
             .args(["-TERM", &shell.id().to_string()])
@@ -2357,116 +2644,6 @@ mod tests {
             .unwrap();
         shell.wait().unwrap();
         assert_eq!(check(token), "idle");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_listing_without_the_checks_own_whole_line_is_unknown() {
-        // A `ps` that cuts long lines: the check's line does not end with its last word.
-        let b = Sandbox::new("token-cut");
-        ps_names_and_args(
-            &b,
-            "root 1 init\n",
-            "/sbin/init\n/bin/sh -c SCRIPT tauminus tok  0123456789abcdef fedcba98\n",
-        );
-        assert_eq!(
-            b.idle_of(&idle_script(true), &token_words(STEP, "")),
-            "unknown"
-        );
-        // No line of the check at all.
-        let b = Sandbox::new("token-not-listed");
-        ps_names_and_args(&b, "root 1 init\n", "/sbin/init\n");
-        assert_eq!(
-            b.idle_of(&idle_script(true), &token_words(STEP, "")),
-            "unknown"
-        );
-        // No listing of the command lines.
-        let b = Sandbox::new("token-no-args");
-        b.stub(
-            "ps",
-            "case \"$*\" in *args=*) exit 1;; *) printf 'root 1 init\\n';; esac",
-        );
-        assert_eq!(
-            b.idle_of(&idle_script(true), &token_words(STEP, "")),
-            "unknown"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_package_manager_still_holds_the_slot_beside_a_step_token_that_is_not_listed() {
-        // The step's shell is gone but dpkg runs: the manager's name holds the slot, and its file
-        // does too. A name only ever adds to what holds.
-        let b = Sandbox::new("token-manager");
-        ps_names_and_args(
-            &b,
-            &format!("root 1 init\nroot 90 dpkg\n{} 500 sh\n", account(&b)),
-            &format!("/sbin/init\n/usr/bin/dpkg --configure -a\n{}\n", own_line()),
-        );
-        assert_eq!(
-            b.idle_of(&idle_script(true), &token_words(STEP, "")),
-            "busy"
-        );
-        let b = Sandbox::new("token-manager-path");
-        ps_names_and_args(
-            &b,
-            &format!("root 1 init\nroot 90 renamed\n{} 500 sh\n", account(&b)),
-            &format!("/sbin/init\n/opt/dnf-real install\n{}\n", own_line()),
-        );
-        assert_eq!(
-            b.idle_of(&idle_script(true), &token_words(STEP, "/opt/dnf-real")),
-            "busy"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn half_of_the_token_or_a_token_that_is_not_32_hex_digits_is_not_the_step() {
-        let b = Sandbox::new("token-half");
-        // A process with only the first half: not the step.
-        ps_names_and_args(
-            &b,
-            &format!("{} 500 sh\n", account(&b)),
-            &format!("0123456789abcdef\n{}\n", own_line()),
-        );
-        assert_eq!(
-            b.idle_of(&idle_script(true), &token_words(STEP, "")),
-            "idle"
-        );
-        // A step word that is too short, or not hex, is ignored: the check reads as with no token,
-        // and a root installer's view with no root process is unknown.
-        for odd in [
-            "0123",
-            "0123456789ABCDEF0123456789ABCDEF",
-            "0123456789abcdef0123456789abcdeg",
-        ] {
-            let b = Sandbox::new("token-odd");
-            ps_names_and_args(
-                &b,
-                &format!("{} 500 sh\n", account(&b)),
-                &format!("{}\n", own_line()),
-            );
-            assert_eq!(
-                b.idle_of(&idle_script(true), &token_words(odd, "")),
-                "unknown",
-                "{odd}"
-            );
-        }
-        // The token is looked for as text: a process whose name has a `.` or a `*` in it matches
-        // nothing but itself.
-        let b = Sandbox::new("token-text");
-        ps_names_and_args(
-            &b,
-            &format!("{} 500 sh\n", account(&b)),
-            &format!(
-                "tauminus-step-0123456789abcdef.0123456789abcdef\n{}\n",
-                own_line()
-            ),
-        );
-        assert_eq!(
-            b.idle_of(&idle_script(true), &token_words(STEP, "")),
-            "idle"
-        );
     }
 
     #[cfg(unix)]
@@ -2918,7 +3095,13 @@ mod tests {
     #[cfg(unix)]
     fn ps_names_and_args(box_: &Sandbox, rows: &str, args: &str) {
         let rows = rows.replace('\n', "\\n");
-        let args = args.replace('\n', "\\n");
+        // Each command line has a pid and a parent pid in front, as the listing prints them.
+        let args = args
+            .lines()
+            .enumerate()
+            .map(|(i, line)| format!("{} 1 {line}", 100 + i))
+            .collect::<Vec<_>>()
+            .join("\\n");
         box_.stub(
             "ps",
             &format!(

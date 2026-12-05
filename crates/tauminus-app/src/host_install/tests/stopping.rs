@@ -284,15 +284,17 @@ async fn the_stop_check_carries_the_step_token_in_halves_and_the_log_never_shows
     let token = r.host.step_tokens().pop().unwrap();
     let asked: Vec<Vec<String>> = locked(&r.host.requests)
         .iter()
-        .filter(|req| {
-            let script = req.argv.get(2).map_or("", String::as_str);
-            script == facts::idle_script(true) || script == facts::idle_script(false)
-        })
+        .filter(|req| is_idle_request(req))
         .map(|req| req.argv.clone())
         .collect();
     assert_ne!(asked.len(), 0);
     for argv in &asked {
-        assert_eq!(format!("{}{}", argv[6], argv[7]), token, "{argv:?}");
+        let at = argv.iter().position(|w| w == "tauminus").unwrap();
+        assert_eq!(
+            format!("{}{}", argv[at + 3], argv[at + 4]),
+            token,
+            "{argv:?}"
+        );
         assert!(argv.iter().all(|w| !w.contains(&token)), "{argv:?}");
     }
     // The line is not log text, and the manager's output is.

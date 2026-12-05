@@ -2439,7 +2439,7 @@ fn a_version_1_file_moves_to_version_2_with_its_workspaces() {
     drop(store);
     let conn = Connection::open(dir.db()).unwrap();
     assert_eq!(schema::version(&conn).unwrap(), schema::latest());
-    assert_eq!(schema::latest(), 12);
+    assert_eq!(schema::latest(), 13);
 }
 
 #[test]
@@ -2630,6 +2630,7 @@ fn run_row(id: &str, phase: &str) -> tauminus_app::state::InstallRunRecord {
         inherits_since_ms: None,
         endpoint: "ops@web.example:22".into(),
         programs: "apt|apt-get|dpkg|/usr/bin/apt-get".into(),
+        elevate: String::new(),
         step_token: String::new(),
         step_sent_ms: None,
         dispatched_ms: None,
@@ -2712,7 +2713,7 @@ fn a_version_6_file_gains_inherits_since_ms_and_keeps_its_install_runs() {
     assert!(rows.contains(&retry));
     drop(store);
     let conn = Connection::open(dir.db()).unwrap();
-    assert_eq!(schema::version(&conn).unwrap(), 12);
+    assert_eq!(schema::version(&conn).unwrap(), 13);
 }
 
 #[test]
@@ -2854,4 +2855,32 @@ fn a_version_11_file_drops_the_unmarked_flag_and_keeps_its_rows() {
     let mut bad = run_row("bad", "held");
     bad.step_token = "XYZ".into();
     assert!(futures_block(opened.store.put_install_run(bad)).is_err());
+}
+
+#[test]
+fn a_version_12_file_gains_elevate_and_old_rows_read_it_empty() {
+    let dir = Dir::new("v12-to-v13");
+    fs::create_dir_all(&dir.0).unwrap();
+    {
+        let mut conn = Connection::open(dir.db()).unwrap();
+        schema::migrate(&mut conn, &schema::MIGRATIONS[..12]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO install_runs (id, host_id, runtime, account, argv, argv_digest, binding,
+                root, started_ms, phase, seq, endpoint, programs, step_token)
+             VALUES ('old', 'h1', 'tmux', 'deploy (uid 1000)', '[]', 'd', 'b1', 1, 1700000000000,
+                'held', 1, 'ops@web.example:22', 'dnf|dnf5', '0123456789abcdef0123456789abcdef');",
+        )
+        .unwrap();
+    }
+    let opened = open(&dir);
+    let rows = futures_block(opened.store.open_install_runs()).unwrap();
+    assert_eq!(rows[0].elevate, "");
+    assert_eq!(rows[0].step_token, "0123456789abcdef0123456789abcdef");
+    let mut new = run_row("new", "held");
+    new.elevate = "/usr/bin/sudo|/usr/bin/env".into();
+    futures_block(opened.store.put_install_run(new.clone())).unwrap();
+    drop(opened);
+    let again = open(&dir);
+    let rows = futures_block(again.store.open_install_runs()).unwrap();
+    assert!(rows.contains(&new));
 }
