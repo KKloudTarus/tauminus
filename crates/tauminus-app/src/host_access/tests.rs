@@ -3758,6 +3758,77 @@ async fn round12_recreated_text_uses_named_binary_diff_driver() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn round13_binary_driver_applies_to_all_diff_scopes() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope, DiffStats},
+    };
+
+    let repo = SavedGitFixture::new("binary-all-scopes").await;
+    let root = &repo.root;
+    let home = &repo.home;
+    std::fs::write(
+        root.join(".gitattributes"),
+        "*.dat diff=opaque\n*.raw -diff\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("data.dat"), "plain text before\n").unwrap();
+    repo.git(&["add", ".gitattributes", "data.dat"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    std::fs::write(root.join("data.dat"), "plain text staged\n").unwrap();
+    repo.git(&["add", "data.dat"]).await;
+    std::fs::write(root.join("data.dat"), "plain text unstaged\n").unwrap();
+    std::fs::write(root.join("new.dat"), "untracked text\n").unwrap();
+    std::fs::write(root.join("new.raw"), "untracked text\n").unwrap();
+
+    let helper = root.join(".git/diff-helper");
+    let marker = root.join("helper-ran");
+    std::fs::write(&helper, "#!/bin/sh\ntouch helper-ran\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[diff \"opaque\"]\n binary = true\n command = ./.git/diff-helper\n textconv = ./.git/diff-helper\n",
+    )
+    .unwrap();
+    let git = &repo.git;
+    let scope = &repo.scope;
+    let id = ProjectId::home();
+    let mut failures = Vec::new();
+    for (path, diff_scope) in [
+        ("data.dat", DiffScope::Head),
+        ("data.dat", DiffScope::Staged),
+        ("data.dat", DiffScope::Unstaged),
+        ("new.dat", DiffScope::Head),
+        ("new.dat", DiffScope::Unstaged),
+        ("new.raw", DiffScope::Head),
+        ("new.raw", DiffScope::Unstaged),
+    ] {
+        let diff = git.diff(&id, scope, path, diff_scope).await.unwrap();
+        if diff.content
+            != (DiffContent::Binary {
+                stats: DiffStats {
+                    binary: true,
+                    ..DiffStats::default()
+                },
+            })
+        {
+            failures.push((diff_scope, diff));
+        }
+    }
+    assert!(!marker.exists());
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert_eq!(
+        git.diff(&id, scope, "new.dat", DiffScope::Staged)
+            .await
+            .unwrap()
+            .content,
+        DiffContent::Empty
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn round7_saved_git_large_recreated_file_uses_the_private_comparison() {
     use tauminus_domain::{
         ProjectId,

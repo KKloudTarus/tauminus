@@ -122,6 +122,9 @@ impl BoundHostExec for ScriptedGit {
                 ("config", Some("--list")) => "config-origins",
                 ("config", Some("core.excludesFile")) => "excludes-config",
                 ("config", Some("core.fileMode")) => "file-mode-config",
+                ("config", Some(key)) if key.starts_with("diff.") && key.ends_with(".binary") => {
+                    "diff-driver"
+                }
                 ("ls-files", Some(":(glob,icase,top)**/.gitattributes")) => "list-attributes",
                 ("status", Some(".gitattributes")) => "attr-status",
                 _ => command,
@@ -213,6 +216,13 @@ fn output(code: i32, stdout: &[u8], stderr: &[u8]) -> ExecOutput {
 
 fn ok(bytes: &[u8]) -> ExecOutput {
     output(0, bytes, b"")
+}
+
+fn diff_attributes(path: &str, driver: &str) -> ExecOutput {
+    let conversions = ["text", "crlf", "ident", "eol", "working-tree-encoding"]
+        .map(|attr| format!("{path}\0{attr}\0unspecified\0"))
+        .concat();
+    ok(format!("{path}\0diff\0{driver}\0{conversions}").as_bytes())
 }
 
 fn scope(path: &str) -> ProjectScope {
@@ -440,6 +450,7 @@ async fn output_cap_with_exit_one_is_only_accepted_after_intentional_stop() {
                 "status",
                 ok(format!("# branch.oid {OLD_HEAD}\0").as_bytes()),
             ),
+            ("check-attr", diff_attributes("file", "unspecified")),
             ("diff", capped),
         ]);
         let diff = git.diff(&id, &scope, "file", DiffScope::Head).await;
@@ -473,6 +484,7 @@ async fn diff_propagates_connection_loss_and_timeout() {
                 "status",
                 ok(format!("# branch.oid {OLD_HEAD}\0").as_bytes()),
             ),
+            ("check-attr", diff_attributes("file", "unspecified")),
         ]);
         exec.replies
             .lock()
@@ -490,6 +502,7 @@ async fn failed_diff_preserves_passive_command_bounds_and_policy() {
     let (exec, git, id, scope) = setup([
         ("status", ok(b"")),
         ("status", ok(b"")),
+        ("check-attr", diff_attributes("file", "unspecified")),
         ("diff", output(128, b"", &vec![b'x'; MAX_STDERR_BYTES * 2])),
     ]);
     assert_eq!(
@@ -540,6 +553,87 @@ async fn failed_diff_preserves_passive_command_bounds_and_policy() {
                 .iter()
                 .any(|(key, val)| key == name && val == value),
             "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn diff_attribute_query_has_room_to_echo_long_paths() {
+    let path = format!("{}file", "directory-with-a-long-name/".repeat(115));
+    let attributes = diff_attributes(&path, "unspecified");
+    let response_size = attributes.stdout.len();
+    let (exec, git, id, scope) = setup([
+        ("status", ok(b"")),
+        ("status", ok(b"")),
+        ("check-attr", attributes),
+        ("diff", ok(b"")),
+    ]);
+    git.diff(&id, &scope, &path, DiffScope::Staged)
+        .await
+        .unwrap();
+    let calls = exec.calls.lock().unwrap();
+    let request = calls
+        .iter()
+        .find(|request| command(request).1 == "check-attr")
+        .unwrap();
+    assert!(request.max_output >= response_size);
+}
+
+#[tokio::test]
+async fn diff_rejects_unverified_binary_driver_policy_before_reading_patch() {
+    for (attributes, driver_read) in [
+        (diff_attributes("file", "opaque=other"), None),
+        (diff_attributes("other", "opaque"), None),
+        (
+            ExecOutput {
+                stderr: b"attribute warning".to_vec(),
+                ..diff_attributes("file", "opaque")
+            },
+            None,
+        ),
+        (
+            ExecOutput {
+                truncated: true,
+                ..diff_attributes("file", "opaque")
+            },
+            None,
+        ),
+        (
+            diff_attributes("file", "opaque"),
+            Some(output(0, b"true\n", b"config warning")),
+        ),
+        (
+            diff_attributes("file", "opaque"),
+            Some(output(128, b"", b"invalid boolean")),
+        ),
+        (
+            diff_attributes("file", "opaque"),
+            Some(ExecOutput {
+                truncated: true,
+                ..ok(b"true\n")
+            }),
+        ),
+    ] {
+        let (exec, git, id, scope) = setup(
+            [
+                ("status", ok(b"")),
+                ("status", ok(b"")),
+                ("check-attr", attributes),
+            ]
+            .into_iter()
+            .chain(driver_read.map(|reply| ("diff-driver", reply))),
+        );
+        assert!(matches!(
+            git.diff(&id, &scope, "file", DiffScope::Staged).await,
+            Err(GitError::Unavailable(_))
+        ));
+        assert!(exec.replies.lock().unwrap().is_empty());
+        assert!(
+            exec.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| command(request).1 != "diff")
         );
     }
 }
@@ -1272,6 +1366,7 @@ async fn diff_and_stage_still_work_when_untracked_files_truncate_full_status() {
         ("status", untracked.clone()),
         ("status", full_truncated.clone()),
         ("rev-parse", head),
+        ("check-attr", diff_attributes("fresh.txt", "unspecified")),
         ("diff", ok(b"")),
         ("diff", no_index),
         // stage()

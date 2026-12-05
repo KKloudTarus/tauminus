@@ -3068,6 +3068,116 @@ mod cancellation_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round13_binary_driver_applies_to_all_diff_scopes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tauminus_app::GitChanges;
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffScope, DiffStats},
+        };
+
+        let repo = GitTestRepo::new("binary-all-scopes").await;
+        let root = &repo.0;
+        let home = root.join(".git/home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            root.join(".gitattributes"),
+            "*.dat diff=opaque\n*.raw -diff\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("data.dat"), "plain text before\n").unwrap();
+        repo.git(&["add", ".gitattributes", "data.dat"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(root.join("data.dat"), "plain text staged\n").unwrap();
+        repo.git(&["add", "data.dat"]).await;
+        std::fs::write(root.join("data.dat"), "plain text unstaged\n").unwrap();
+        std::fs::write(root.join("new.dat"), "untracked text\n").unwrap();
+        std::fs::write(root.join("new.raw"), "untracked text\n").unwrap();
+
+        let helper = root.join(".git/diff-helper");
+        let marker = root.join("helper-ran");
+        std::fs::write(&helper, "#!/bin/sh\ntouch helper-ran\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[diff \"opaque\"]\n binary = true\n command = ./.git/diff-helper\n textconv = ./.git/diff-helper\n",
+        )
+        .unwrap();
+        let mut adapter = ObserveGit::new("", || {});
+        adapter.home = Some(home);
+        let git = GitChanges::new(Arc::new(adapter));
+        let scope = &repo.scope();
+        let id = ProjectId::home();
+        let mut failures = Vec::new();
+        for (path, diff_scope) in [
+            ("data.dat", DiffScope::Head),
+            ("data.dat", DiffScope::Staged),
+            ("data.dat", DiffScope::Unstaged),
+            ("new.dat", DiffScope::Head),
+            ("new.dat", DiffScope::Unstaged),
+            ("new.raw", DiffScope::Head),
+            ("new.raw", DiffScope::Unstaged),
+        ] {
+            let diff = git.diff(&id, scope, path, diff_scope).await.unwrap();
+            if diff.content
+                != (DiffContent::Binary {
+                    stats: DiffStats {
+                        binary: true,
+                        ..DiffStats::default()
+                    },
+                })
+            {
+                failures.push((diff_scope, diff));
+            }
+        }
+        assert!(!marker.exists());
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert_eq!(
+            git.diff(&id, scope, "new.dat", DiffScope::Staged)
+                .await
+                .unwrap()
+                .content,
+            DiffContent::Empty
+        );
+    }
+
+    #[tokio::test]
+    async fn round13_ordinary_git_diffs_keep_builtin_conversion() {
+        use tauminus_app::{GitChanges, GitError};
+        use tauminus_domain::{
+            ProjectId,
+            git_status::{DiffContent, DiffScope},
+        };
+
+        let repo = GitTestRepo::new("diff-conversion").await;
+        let path = "text.txt";
+        std::fs::write(repo.0.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        std::fs::write(repo.0.join(path), "before\n").unwrap();
+        repo.git(&["add", ".gitattributes", path]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::write(repo.0.join(path), "staged\r\n").unwrap();
+        repo.git(&["add", path]).await;
+        std::fs::write(repo.0.join(path), "unstaged\r\n").unwrap();
+
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        let id = ProjectId::home();
+        let scope = &repo.scope();
+        for diff_scope in [DiffScope::Head, DiffScope::Staged, DiffScope::Unstaged] {
+            let diff = git.diff(&id, scope, path, diff_scope).await.unwrap();
+            assert!(
+                matches!(diff.content, DiffContent::Patch { .. }),
+                "{diff:?}"
+            );
+        }
+        repo.git(&["rm", "--cached", "-f", path]).await;
+        assert!(matches!(
+            git.diff(&id, scope, path, DiffScope::Head).await,
+            Err(GitError::Unavailable(message)) if message.contains("content conversion")
+        ));
+    }
+
     #[tokio::test]
     async fn round7_large_head_blob_comparison_uses_patch_size_and_line_counts() {
         use tauminus_app::GitChanges;

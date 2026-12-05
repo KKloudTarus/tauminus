@@ -913,6 +913,26 @@ struct GitHost<'a> {
     project: &'a ProjectGitState,
 }
 
+#[derive(Default)]
+struct DiffAttributePolicy {
+    binary: bool,
+    binary_drivers: Vec<String>,
+    requires_conversion: bool,
+}
+
+impl DiffAttributePolicy {
+    fn classify(&self, diff: &mut FileDiff) {
+        if self.binary && !matches!(diff.content, DiffContent::Empty) {
+            diff.content = DiffContent::Binary {
+                stats: DiffStats {
+                    binary: true,
+                    ..DiffStats::default()
+                },
+            };
+        }
+    }
+}
+
 struct GitRunner<'a> {
     exec: Arc<dyn BoundHostExec>,
     cwd: &'a HostPath,
@@ -1459,31 +1479,32 @@ impl<'a> GitHost<'a> {
         } else {
             status.branch.oid
         };
+        if let Some(head) = head.as_deref()
+            && scope == DiffScope::Head
+            && untracked
+            && removed_from_index
+        {
+            let policy = self.diff_attribute_policy(path, None).await?;
+            return self
+                .diff_head_blob_to_worktree(path, head, path, None, &policy)
+                .await;
+        }
+        let policy = self.diff_attribute_policy(path, orig).await?;
         let mut args = diff_args();
         args.push("--numstat");
         match scope {
-            DiffScope::Head if untracked && removed_from_index && head.is_some() => {
-                return self
-                    .diff_head_blob_to_worktree(
-                        path,
-                        head.as_deref().expect("born HEAD"),
-                        path,
-                        None,
-                    )
-                    .await;
-            }
             DiffScope::Head => args.push(head.as_deref().unwrap_or(self.repo().empty_tree)),
             DiffScope::Staged => args.push("--cached"),
             DiffScope::Unstaged => (),
         }
         args.extend(["--", path]);
         args.extend(orig);
-        let mut out = check(self.runner.read(&args, DIFF_OUTPUT).await?, false)?;
+        let mut out = self.read_diff(&args, &policy, false).await?;
         if scope != DiffScope::Staged && untracked && !out.truncated && out.stdout.is_empty() {
             let operand = format!("./{path}");
             let mut args = diff_args();
             args.extend(["--numstat", "--no-index", "--", "/dev/null", &operand]);
-            out = check(self.runner.read(&args, DIFF_OUTPUT).await?, true)?;
+            out = self.read_diff(&args, &policy, true).await?;
         }
         let mut diff = match parse_diff_with_numstat(path, &out.stdout, out.truncated) {
             Err(GitParseError::MultipleFiles) if scope == DiffScope::Head => {
@@ -1491,15 +1512,38 @@ impl<'a> GitHost<'a> {
                     return Err(GitParseError::MultipleFiles.into());
                 };
                 return self
-                    .diff_head_blob_to_worktree(path, head, source, Some(source))
+                    .diff_head_blob_to_worktree(path, head, source, Some(source), &policy)
                     .await;
             }
             result => result?,
         };
+        policy.classify(&mut diff);
         if !matches!(diff.content, DiffContent::Empty) && diff.orig_path.is_none() {
             diff.orig_path = orig.map(str::to_owned);
         }
         Ok(diff)
+    }
+
+    async fn read_diff(
+        &self,
+        args: &[&str],
+        policy: &DiffAttributePolicy,
+        accept_one: bool,
+    ) -> Result<ExecOutput, GitError> {
+        let request = self.diff_request(args, policy);
+        check(self.runner.read_request(request).await?, accept_one)
+    }
+
+    fn diff_request(&self, args: &[&str], policy: &DiffAttributePolicy) -> ExecRequest {
+        let mut request = self.runner.request(args, DIFF_OUTPUT, true, false);
+        request.argv.splice(
+            1..1,
+            policy
+                .binary_drivers
+                .iter()
+                .flat_map(|key| ["-c".into(), format!("{key}=true")]),
+        );
+        request
     }
 
     async fn check_diff_attributes(
@@ -1621,12 +1665,13 @@ impl<'a> GitHost<'a> {
         head: &str,
         head_path: &str,
         orig_path: Option<&str>,
+        policy: &DiffAttributePolicy,
     ) -> Result<FileDiff, GitError> {
-        let finish = |mut diff: FileDiff| {
-            diff.orig_path = orig_path.map(str::to_owned);
-            diff
-        };
-        let (binary, binary_drivers) = self.check_blob_diff_attributes(path, head_path).await?;
+        if !policy.binary && policy.requires_conversion {
+            return Err(GitError::Unavailable(
+                "Git attributes require content conversion for this comparison".into(),
+            ));
+        }
         let tree = check(
             self.runner
                 .read(&["ls-tree", "-z", head, "--", head_path], SMALL_OUTPUT)
@@ -1641,17 +1686,10 @@ impl<'a> GitHost<'a> {
         let worktree_file = repo_file(root, path)?;
         let mut args = diff_args();
         args.extend(["--numstat", "--", path]);
-        let mut request = self.runner.request(&args, DIFF_OUTPUT, true, false);
-        request.argv.splice(
-            1..1,
-            ["-c".into(), "core.splitIndex=false".into()]
-                .into_iter()
-                .chain(
-                    binary_drivers
-                        .into_iter()
-                        .flat_map(|key| ["-c".into(), format!("{key}=true")]),
-                ),
-        );
+        let mut request = self.diff_request(&args, policy);
+        request
+            .argv
+            .splice(1..1, ["-c".into(), "core.splitIndex=false".into()]);
         for (end, _) in path.match_indices('/') {
             let ancestor = repo_file(root, &path[..end])?;
             let ancestor = ancestor.as_str();
@@ -1683,103 +1721,88 @@ impl<'a> GitHost<'a> {
         });
         let out = check(self.runner.read_request(request).await?, false)?;
         let mut diff = parse_diff_with_numstat(path, &out.stdout, out.truncated)?;
-        if binary && !matches!(diff.content, DiffContent::Empty) {
-            diff.content = DiffContent::Binary {
-                stats: DiffStats {
-                    binary: true,
-                    ..DiffStats::default()
-                },
-            };
-        }
-        Ok(finish(diff))
+        policy.classify(&mut diff);
+        diff.orig_path = orig_path.map(str::to_owned);
+        Ok(diff)
     }
 
-    async fn check_blob_diff_attributes(
+    async fn diff_attribute_policy(
         &self,
         path: &str,
-        head_path: &str,
-    ) -> Result<(bool, Vec<String>), GitError> {
-        let attrs = check(
-            self.runner
-                .read(
-                    &[
-                        "check-attr",
-                        "-z",
-                        "diff",
-                        "text",
-                        "crlf",
-                        "ident",
-                        "eol",
-                        "working-tree-encoding",
-                        "--",
-                        path,
-                        head_path,
-                    ],
-                    SMALL_OUTPUT,
-                )
-                .await?,
-            false,
-        )?;
-        let fields = attrs
-            .stdout
-            .strip_suffix(b"\0")
-            .ok_or_else(invalid_attributes)?
-            .split(|byte| *byte == 0)
-            .collect::<Vec<_>>();
-        if attrs.truncated || fields.len() != 36 {
+        orig: Option<&str>,
+    ) -> Result<DiffAttributePolicy, GitError> {
+        // Keep conversion attributes from the same lookup for the private HEAD
+        // comparison. Ordinary diffs let Git apply built-in conversions.
+        const NAMES: [&str; 6] = [
+            "diff",
+            "text",
+            "crlf",
+            "ident",
+            "eol",
+            "working-tree-encoding",
+        ];
+        let paths = [Some(path), orig];
+        let mut args = vec!["check-attr", "-z"];
+        args.extend(NAMES);
+        args.push("--");
+        args.extend(paths.into_iter().flatten());
+        // Git echoes both paths for every attribute.
+        let cap = SMALL_OUTPUT + NAMES.len() * (path.len() + orig.map_or(0, str::len));
+        let attrs = check(self.runner.read(&args, cap).await?, false)?;
+        if !attrs.stderr.is_empty() {
             return Err(invalid_attributes());
         }
-        let (attributes, _) = fields.as_chunks::<3>();
-        let mut binary = false;
+        let mut fields = nul_records(&attrs).ok_or_else(invalid_attributes)?;
+        let mut result = DiffAttributePolicy::default();
         let mut drivers = BTreeSet::new();
-        let mut binary_drivers = Vec::new();
-        for [_, name, value] in attributes {
-            if *name != b"diff" {
-                continue;
-            }
-            match *value {
-                b"unset" => binary = true,
-                b"set" | b"unspecified" => (),
-                driver if drivers.insert(driver) => {
-                    let driver = std::str::from_utf8(driver).map_err(|_| invalid_attributes())?;
-                    if driver.is_empty()
-                        || driver.contains('=')
-                        || driver.chars().any(char::is_control)
-                    {
-                        return Err(invalid_attributes());
-                    }
-                    let key = format!("diff.{driver}.binary");
-                    let policy = self
-                        .runner
-                        .read_policy(&["config", "--type=bool", "--get", &key], SMALL_OUTPUT)
-                        .await?;
-                    match (
-                        policy.code,
-                        policy.stdout.as_slice(),
-                        policy.stderr.as_slice(),
-                    ) {
-                        (Some(0), b"true\n" | b"true\r\n", []) if !policy.truncated => {
-                            binary = true;
-                            binary_drivers.push(key);
-                        }
-                        (Some(0), b"false\n" | b"false\r\n", []) | (Some(1), [], [])
-                            if !policy.truncated => {}
-                        _ => return Err(invalid_attributes()),
-                    }
+        for path in paths.into_iter().flatten() {
+            for name in NAMES {
+                let (Some(actual_path), Some(actual_name), Some(value)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    return Err(invalid_attributes());
+                };
+                if actual_path != path.as_bytes() || actual_name != name.as_bytes() {
+                    return Err(invalid_attributes());
                 }
-                _ => (),
+                match (name, value) {
+                    ("diff", b"unset") => result.binary = true,
+                    (_, b"unset" | b"unspecified") | ("diff", b"set") => (),
+                    ("diff", driver) => {
+                        drivers.insert(driver);
+                    }
+                    _ => result.requires_conversion = true,
+                }
             }
         }
-        if !binary
-            && attributes.iter().any(|[_, name, value]| {
-                *name != b"diff" && !matches!(*value, b"unset" | b"unspecified")
-            })
-        {
-            return Err(GitError::Unavailable(
-                "Git attributes require content conversion for this comparison".into(),
-            ));
+        if fields.next().is_some() {
+            return Err(invalid_attributes());
         }
-        Ok((binary, binary_drivers))
+        for driver in drivers {
+            let driver = std::str::from_utf8(driver).map_err(|_| invalid_attributes())?;
+            if driver.is_empty() || driver.contains('=') || driver.chars().any(char::is_control) {
+                return Err(invalid_attributes());
+            }
+            let key = format!("diff.{driver}.binary");
+            let policy = self
+                .runner
+                .read_policy(&["config", "--type=bool", "--get", &key], SMALL_OUTPUT)
+                .await?;
+            match (
+                policy.code,
+                policy.stdout.as_slice(),
+                policy.stderr.as_slice(),
+            ) {
+                (Some(0), b"true\n" | b"true\r\n", []) if !policy.truncated => {
+                    result.binary = true;
+                    result.binary_drivers.push(key);
+                }
+                (Some(0), b"false\n" | b"false\r\n", []) | (Some(1), [], [])
+                    if !policy.truncated => {}
+                _ => return Err(invalid_attributes()),
+            }
+        }
+        Ok(result)
     }
 
     async fn update_index(
