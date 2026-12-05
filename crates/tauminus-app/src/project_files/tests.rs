@@ -1745,6 +1745,47 @@ async fn range_search_rejects_changed_bom_at_a_nonzero_offset_until_reopened() {
 }
 
 #[tokio::test]
+async fn search_ignores_only_the_initial_byte_order_mark() {
+    use super::RangeBom;
+    let (files, state) = disconnecting_project_files();
+    for (mark, bom, encoding) in [
+        (
+            b"\xef\xbb\xbf".as_slice(),
+            RangeBom::Utf8,
+            FileEncoding::Utf8,
+        ),
+        (b"\xff\xfe", RangeBom::Utf16Le, FileEncoding::Utf16Le),
+        (b"\xfe\xff", RangeBom::Utf16Be, FileEncoding::Utf16Be),
+    ] {
+        let bytes = mark.repeat(3);
+        state
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut("/srv/project/target.txt")
+            .unwrap()
+            .1
+            .clone_from(&bytes);
+        let version = (bytes.len() as u64, Some(1_700_000_000), bom);
+        let width = u32::try_from(mark.len()).unwrap();
+        for offset in [0, width] {
+            let hits = files
+                .search_range(
+                    &scope(),
+                    "target.txt",
+                    offset,
+                    "\u{feff}",
+                    Some(encoding),
+                    version,
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits.matches, [width, width * 2]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn ranged_search_reports_utf16_byte_offsets_across_page_boundaries() {
     use super::RANGE_BYTES;
     let query = "caf\u{e9}\u{1f642}";

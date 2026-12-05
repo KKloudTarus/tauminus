@@ -246,9 +246,6 @@ export class EditorStore {
   // Private per project: none of it reaches a snapshot.
   readonly #states = new Map<string, EditorState>();
   readonly #saved = new Map<string, Text>();
-  // Keep just the visible provisional page for reinterpretation if search
-  // establishes Windows-1252 elsewhere in this document.
-  readonly #provisionalWindows = new Map<string, RangeWindow>();
   readonly #views = new Map<string, EditorView>();
   readonly #sources = new Map<string, OpenRequest>();
   readonly #next = new Map<string, OpenRequest>();
@@ -397,7 +394,6 @@ export class EditorStore {
         const window = await readWindow(request, 0, version, encoding);
         if (!current()) return;
         const range = decodeWindow(window, encoding, file.encodingProvisional);
-        if (range.provisional) this.#provisionalWindows.set(projectId, window);
         text = range.text;
         body = {
           kind: "text",
@@ -558,7 +554,7 @@ export class EditorStore {
   async showRange(
     projectId: string,
     offset: number,
-    match?: { from: number; length: number },
+    match?: { from: number; query: string },
   ): Promise<void> {
     const doc = this.#snapshot.docs.get(projectId);
     const source = this.#sources.get(projectId);
@@ -568,7 +564,7 @@ export class EditorStore {
       source,
       offset,
       doc.body.rangeVersion,
-      doc.body.encoding ?? "utf-8",
+      doc.body.rangeVersion.bom === "none" ? "utf-8" : (doc.body.encoding ?? "utf-8"),
     );
     const cm = await this.#editorChunk();
     const current = this.#snapshot.docs.get(projectId);
@@ -594,14 +590,12 @@ export class EditorStore {
     encoding: string,
     provisional: boolean,
     cm: Editor,
-    match?: { from: number; length: number },
+    match?: { from: number; query: string },
   ) {
     if (doc.body.kind !== "text") return;
     const { projectId } = doc;
     const view = this.#views.get(projectId);
     const range = decodeWindow(window, encoding, provisional);
-    if (range.provisional) this.#provisionalWindows.set(projectId, window);
-    else this.#provisionalWindows.delete(projectId);
     const text = range.text;
     const from = match
       ? new TextDecoder(range.encoding, { ignoreBOM: range.from !== 0 })
@@ -615,6 +609,13 @@ export class EditorStore {
       indent: doc.body.indent,
       save: () => {},
     });
+    const needle = match?.query.replace(/\r\n?/gu, "\n") ?? "";
+    if (
+      match &&
+      (match.from < range.from || state.doc.sliceString(from, from + needle.length) !== needle)
+    ) {
+      throw new Error("This match has changed. Find again.");
+    }
     view?.setState(state);
     this.#states.set(projectId, state);
     this.#saved.set(projectId, state.doc);
@@ -635,7 +636,7 @@ export class EditorStore {
     if (!view) return;
     if (match)
       view.dispatch({
-        selection: { anchor: from, head: Math.min(state.doc.length, from + match.length) },
+        selection: { anchor: from, head: from + needle.length },
         scrollIntoView: true,
       });
     else view.scrollDOM.scrollTop = 0;
@@ -651,7 +652,32 @@ export class EditorStore {
     const version = doc.body.rangeVersion;
     let hits: number[] = [];
     const fallbackHits: number[] = [];
-    let encoding = doc.body.encodingProvisional ? "auto" : (doc.body.encoding ?? "utf-8");
+    let encoding = version.bom === "none" ? "auto" : (doc.body.encoding ?? "utf-8");
+    const refresh = async (detected: string) => {
+      while (!signal.aborted && this.#sources.get(projectId) === source) {
+        const current = this.#snapshot.docs.get(projectId);
+        if (current?.body.kind !== "text" || current.generation !== doc.generation) return;
+        if (current.body.encoding === detected) {
+          if (current.body.encodingProvisional) {
+            this.#doc(
+              projectId,
+              { body: { ...current.body, encodingProvisional: false } },
+              current.generation,
+            );
+          }
+          return;
+        }
+        const offset = current.body.rangeOffset ?? 0;
+        // oxlint-disable-next-line no-await-in-loop -- navigation may change the visible page during this read
+        const window = await readWindow(source, offset, version, detected);
+        if (signal.aborted || this.#sources.get(projectId) !== source) return;
+        const latest = this.#snapshot.docs.get(projectId);
+        if (latest?.body.kind !== "text" || latest.generation !== doc.generation) return;
+        if ((latest.body.rangeOffset ?? 0) !== offset) continue;
+        this.#displayWindow(latest, window, detected, false, cm);
+        return;
+      }
+    };
     for (let offset = 0; offset < version.size && !signal.aborted; offset += RANGE_BYTES) {
       // oxlint-disable-next-line no-await-in-loop -- one bounded range in flight; cancellation stops the scan
       const next = await source.files.searchRange(
@@ -670,9 +696,8 @@ export class EditorStore {
         if (next.invalidUtf8) {
           encoding = "windows-1252";
           hits = fallbackHits;
-          const window = this.#provisionalWindows.get(projectId);
-          const current = this.#snapshot.docs.get(projectId);
-          if (window && current) this.#displayWindow(current, window, encoding, false, cm);
+          // oxlint-disable-next-line no-await-in-loop -- refresh when the scan first rules out UTF-8
+          await refresh(encoding);
         }
       }
       // A later page can still invalidate provisional UTF-8 matches, including
@@ -680,15 +705,8 @@ export class EditorStore {
       if (encoding !== "auto" && hits.length === 1000) break;
     }
     if (signal.aborted || this.#sources.get(projectId) !== source) return [];
-    const current = this.#snapshot.docs.get(projectId);
-    if (encoding === "auto" && current?.body.kind === "text" && current.body.encodingProvisional) {
-      this.#provisionalWindows.delete(projectId);
-      this.#doc(
-        projectId,
-        { body: { ...current.body, encodingProvisional: false } },
-        current.generation,
-      );
-    }
+    if (encoding === "auto") await refresh("utf-8");
+    if (signal.aborted || this.#sources.get(projectId) !== source) return [];
     return hits;
   }
 
@@ -809,7 +827,6 @@ export class EditorStore {
   }
 
   #drop(projectId: string): void {
-    this.#provisionalWindows.delete(projectId);
     this.#waiting.delete(projectId);
     this.#views.get(projectId)?.destroy();
     this.#views.delete(projectId);

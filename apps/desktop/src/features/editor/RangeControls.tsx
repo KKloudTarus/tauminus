@@ -41,7 +41,7 @@ export function RangeControls({
         await store.showRange(
           projectId,
           next,
-          match === undefined ? undefined : { from: match, length: query.length },
+          match === undefined ? undefined : { from: match, query },
         );
       } catch (e) {
         setError(e instanceof Error ? e.message : "Range could not be read.");
@@ -68,6 +68,11 @@ export function RangeControls({
     container.addEventListener("scroll", onScroll, true);
     return () => container.removeEventListener("scroll", onScroll, true);
   }, [source, offset, size, move]);
+  function cancelSearch() {
+    scan.current?.abort();
+    scan.current = null;
+    setSearching(false);
+  }
   async function search() {
     scan.current?.abort();
     const controller = new AbortController();
@@ -109,7 +114,7 @@ export function RangeControls({
           aria-label="Search entire file"
           value={query}
           onChange={(e) => {
-            scan.current?.abort();
+            cancelSearch();
             setQuery(e.target.value);
             setHits([]);
             setSearched(false);
@@ -117,7 +122,7 @@ export function RangeControls({
         />
         <button disabled={!query || searching}>Find</button>
         {searching && (
-          <button type="button" onClick={() => scan.current?.abort()}>
+          <button type="button" onClick={cancelSearch}>
             Cancel search
           </button>
         )}

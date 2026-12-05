@@ -725,7 +725,9 @@ it.each(["utf-8", "utf-16le", "utf-16be", "windows-1252"] as const)(
     await page.getByRole("button", { name: "Find", exact: true }).click();
     await expect.element(page.getByText("1 matches", { exact: true })).toBeVisible();
     expect(view.state.doc.toString()).toContain(legacy ? "\u00c3\u00a9" : "a");
-    expect(readRange.mock.calls).toHaveLength(readsBeforeSearch);
+    expect(readRange.mock.calls.slice(readsBeforeSearch).map((call) => [call[2], call[3]])).toEqual(
+      legacy ? [[pageSize, pageSize]] : [],
+    );
     await page.getByLabelText("Search matches").selectOptions(String(hit));
     await expect
       .poll(() => view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to))
@@ -761,6 +763,88 @@ it.each(["utf-8", "utf-16le", "utf-16be", "windows-1252"] as const)(
     expect(readRange.mock.calls.every((call) => call[3] <= pageSize)).toBe(true);
   },
 );
+it.each([1711111111, null])(
+  "finds and selects text after BOM-less rewrites in both directions with mtime %s",
+  async (modified) => {
+    const f = await fixture();
+    const request = f.request("rewrite.log");
+    const meta = await f.client.read("p", "notes.txt", request.scope);
+    const pageSize = 1024 * 1024;
+    const entry = { ...meta.entry, size: 11 * pageSize, modified };
+    vi.mocked(f.client.read).mockResolvedValueOnce({
+      kind: "readOnlyRange",
+      entry,
+      rangeSize: pageSize,
+      encoding: "utf-8",
+      encodingProvisional: true,
+      bom: "none",
+    });
+    const query = "caf\u00e9";
+    const utf8 = new TextEncoder().encode(query);
+    const legacy = Uint8Array.of(0x63, 0x61, 0x66, 0xe9);
+    const bytes = new Uint8Array(entry.size).fill(0x20);
+    for (let i = 79; i < bytes.length; i += 80) bytes[i] = 10;
+    const readRange: InspectorClient["readRange"] = async (_id, _path, offset, length) => ({
+      entry,
+      offset,
+      length,
+      bytes: bytes.slice(offset, offset + length),
+      eof: offset + length === bytes.length,
+      bom: "none",
+    });
+    const searchRange: NonNullable<InspectorClient["searchRange"]> = async (
+      _id,
+      _path,
+      offset,
+      _query,
+      _scope,
+      mode,
+    ) => {
+      const chunk = bytes.subarray(offset, offset + pageSize);
+      const start = chunk.indexOf(0x63);
+      const hits = (needle: Uint8Array) =>
+        start >= 0 && needle.every((b, i) => b === chunk[start + i]) ? [offset + start] : [];
+      return {
+        matches: hits(mode === "windows-1252" ? legacy : utf8),
+        windows1252Matches: mode === "auto" ? hits(legacy) : [],
+        invalidUtf8: mode === "auto" && chunk.includes(0xe9),
+      };
+    };
+    await render(<Mounted f={f} />);
+    f.store.open({ ...request, files: { ...f.client, readRange, searchRange } });
+    const view = await viewOf("rewrite.log");
+    await page.getByLabelText("Search entire file").fill(query);
+    let hit = 10 * pageSize + 40;
+    const rewriteAndFind = async (needle: Uint8Array) => {
+      bytes.fill(0x20, hit, hit + utf8.length);
+      hit += 8;
+      bytes.set(needle, hit);
+      await page.getByRole("button", { name: "Find", exact: true }).click();
+      await expect.element(page.getByText("1 matches", { exact: true })).toBeVisible();
+      await page.getByLabelText("Search matches").selectOptions(String(hit));
+      await expect
+        .poll(() => f.store.getSnapshot().docs.get("p")?.body)
+        .toMatchObject({
+          rangeOffset: hit,
+          encoding: needle === legacy ? "windows-1252" : "utf-8",
+        });
+      expect(
+        view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to),
+      ).toBe(query);
+    };
+    await rewriteAndFind(utf8);
+    await rewriteAndFind(legacy);
+    await rewriteAndFind(utf8);
+    // The result remains in the list while the host rewrites the matched bytes.
+    bytes.fill(0x78, hit, hit + utf8.length);
+    await page.getByLabelText("Search matches").selectOptions(String(hit));
+    await expect.element(page.getByRole("alert")).toMatchTextContent(/again/iu);
+    expect(view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)).toBe(
+      query,
+    );
+  },
+);
+
 it("learns Windows-1252 from a later range and keeps it when paging back", async () => {
   const f = await fixture();
   const request = f.request("later.log");
@@ -823,7 +907,11 @@ it("keeps the detected encoding when a search is cancelled during navigation", a
     resumeSearch = resolve;
   });
   const searchRange = vi.fn<NonNullable<InspectorClient["searchRange"]>>(
-    async (_id, _path, offset) => {
+    async (_id, _path, offset, query) => {
+      if (query === "aa") {
+        const matches = offset === 0 ? [7] : [];
+        return { matches, windows1252Matches: matches, invalidUtf8: offset === 0 };
+      }
       if (offset > 0) await searchReady;
       return { matches: [], windows1252Matches: [7], invalidUtf8: offset === 0 };
     },
@@ -840,6 +928,14 @@ it("keeps the detected encoding when a search is cancelled during navigation", a
     .toEqual(["auto", "windows-1252"]);
   expect(view.state.doc.sliceString(0, 2)).toBe("\u00c3\u00a9");
   await page.getByRole("button", { name: "Cancel search" }).click();
+  expect(
+    page.getByRole("button", { name: "Find", exact: true }).element().hasAttribute("disabled"),
+  ).toBe(false);
+  await page.getByLabelText("Search entire file").fill("aa");
+  await page.getByRole("button", { name: "Find", exact: true }).click();
+  await expect
+    .element(page.getByRole("option", { name: "Byte 8", exact: true }))
+    .toBeInTheDocument();
   resumeSearch();
   resumePage();
   await expect
@@ -850,7 +946,8 @@ it("keeps the detected encoding when a search is cancelled during navigation", a
       encodingProvisional: false,
     });
   expect(view.state.doc.sliceString(0, 2)).toBe("\u00c3\u00a9");
-  expect(page.getByRole("combobox", { name: "Search matches" }).query()).toBeNull();
+  await expect.element(page.getByText("1 matches", { exact: true })).toBeVisible();
+  expect(page.getByRole("option", { name: "Byte 8", exact: true }).element()).toBeTruthy();
 });
 
 it("offers both file actions for a 200 MiB file and neither for a private key", async () => {

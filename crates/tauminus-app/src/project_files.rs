@@ -612,9 +612,9 @@ impl ProjectFiles {
             }
             bytes.extend(tail.bytes);
         }
-        let matches = page_hits(&bytes, length, offset, &needle, alignment);
+        let matches = page_hits(&bytes, length, offset, &needle, alignment, range.bom);
         let (windows1252_matches, invalid_utf8) = if encoding.is_none() {
-            let hits = page_hits(&bytes, length, offset, &legacy, 1);
+            let hits = page_hits(&bytes, length, offset, &legacy, 1, range.bom);
             let mut start = 0;
             // A page may begin within a scalar. Verify its leading fragment
             // using at most three preceding bytes from the same file version.
@@ -1356,18 +1356,26 @@ fn page_hits(
     offset: u32,
     needle: &[u8],
     alignment: usize,
+    bom: RangeBom,
 ) -> Vec<u32> {
     if needle.is_empty() {
         return Vec::new();
     }
     let skip = usize::try_from(offset % 2).unwrap_or(0) % alignment;
+    // Only the opening signature is absent from the editor's decoded text.
+    let signature_len: u32 = match bom {
+        RangeBom::Utf8 => 3,
+        RangeBom::Utf16Le | RangeBom::Utf16Be => 2,
+        RangeBom::None => 0,
+    };
+    let content_start = usize::try_from(signature_len.saturating_sub(offset)).unwrap_or(0);
     bytes
         .windows(needle.len())
         .take(length)
         .enumerate()
         .skip(skip)
         .step_by(alignment)
-        .filter(|(_, window)| *window == needle)
+        .filter(|(pos, window)| *window == needle && *pos >= content_start)
         .filter_map(|(pos, _)| offset.checked_add(u32::try_from(pos).ok()?))
         .take(1000)
         .collect()
