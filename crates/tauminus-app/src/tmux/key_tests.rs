@@ -249,6 +249,7 @@ impl Server {
             ["display-message", ..] => self.probe(&args),
             ["new-session", ..] => self.new_session(&args),
             ["list-sessions", "-F", _] => self.list(),
+            ["list-panes", "-a", "-F", _] => self.list_all_panes(),
             ["if-shell", "-F", "-t", target, guard, then, otherwise] => {
                 self.guarded(target, guard, then, otherwise)
             }
@@ -297,6 +298,28 @@ impl Server {
                 s.token.as_deref().unwrap_or("")
             )
             .unwrap();
+        }
+        Outcome::exit(0, out)
+    }
+
+    /// `list-panes -a`: every pane of every session, in the process format.
+    fn list_all_panes(&self) -> Outcome {
+        if !self.running || self.sessions.is_empty() {
+            return Outcome::exit(1, NO_SERVER.to_owned());
+        }
+        let mut out = String::new();
+        for s in &self.sessions {
+            for pane in &s.pane_ids {
+                writeln!(
+                    out,
+                    "Q {} {} ${} %{pane} {} -",
+                    self.pid,
+                    self.start,
+                    s.id,
+                    self.pane_pid(*pane)
+                )
+                .unwrap();
+            }
         }
         Outcome::exit(0, out)
     }
@@ -3918,6 +3941,83 @@ mod agent {
         let failed = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
         assert!(matches!(failed, Err(TmuxError::Refused(_))), "{failed:?}");
         assert!(rig.server().sessions.is_empty());
+    }
+
+    /// One command lists every pane of the host, however many agents there are,
+    /// and each agent's pane is judged by the pane's id and pid and the
+    /// session and server it is in: running, then replaced, then gone.
+    #[tokio::test]
+    async fn the_process_check_reads_one_listing_for_all_of_a_hosts_agents() {
+        use crate::ports::{ProcessTarget, ProcessVerdict};
+        let rig = rig(Server::new("3.4"));
+        let first = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        let pane = lock(&rig.pane).unwrap();
+        let mut second = start_of(&["/usr/bin/codex"]);
+        second.name = SessionName::parse("tauminus-agent-76543210").unwrap();
+        second.session = LaunchToken::parse("76543210765432107654321076543210").unwrap();
+        second.agent = LaunchToken::parse("abababababababababababababababab").unwrap();
+        let other = rig.start_agent(&second).await.unwrap();
+        let other_pane = lock(&rig.pane).unwrap();
+        let targets = [
+            ProcessTarget {
+                key: first.key.clone(),
+                pane,
+            },
+            ProcessTarget {
+                key: other.key.clone(),
+                pane: other_pane,
+            },
+        ];
+        let link = rig.agent_link().await;
+        let before = rig.host.seen().len();
+        let verdicts = rig
+            .access
+            .check_processes_on(&link, &targets)
+            .await
+            .unwrap();
+        assert_eq!(
+            verdicts.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+            [ProcessVerdict::Running, ProcessVerdict::Running]
+        );
+        let seen = rig.host.seen();
+        assert_eq!(seen.len(), before + 1, "one command for both agents");
+        assert_eq!(
+            seen.last().unwrap().args(),
+            ["list-panes", "-a", "-F", crate::host_access::FORMAT_PROCESS]
+        );
+        // The first agent's pane is replaced, the second's session is gone.
+        rig.host.state().server.pane_pids.push((pane.id.0, 4242));
+        rig.host.state().server.sessions.retain(|session| {
+            session.id != other_pane_session(&rig, other.key.runtime_id.as_str())
+        });
+        let ended = ProcessVerdict::Ended {
+            code: None,
+            signal: None,
+        };
+        let verdicts = rig
+            .access
+            .check_processes_on(&link, &targets)
+            .await
+            .unwrap();
+        assert_eq!(
+            verdicts.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+            [ended, ended]
+        );
+        // A host that cannot answer is no evidence.
+        rig.host.state().fail_execs = true;
+        assert!(
+            rig.access
+                .check_processes_on(&link, &targets)
+                .await
+                .is_err()
+        );
+    }
+
+    fn other_pane_session(_rig: &Rig, runtime_id: &str) -> u32 {
+        runtime_id.trim_start_matches('$').parse().unwrap()
     }
 
     #[tokio::test]

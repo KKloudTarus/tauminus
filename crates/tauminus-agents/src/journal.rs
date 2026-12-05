@@ -61,7 +61,8 @@ impl Watched {
             .remove(agent);
     }
 
-    fn contains(&self, agent: &LaunchToken) -> bool {
+    #[must_use]
+    pub fn contains(&self, agent: &LaunchToken) -> bool {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

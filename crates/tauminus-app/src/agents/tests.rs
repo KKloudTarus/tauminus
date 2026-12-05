@@ -156,6 +156,8 @@ fn request(on: &HostRef) -> StartRequest {
 const HOOKS: Tracking = Tracking {
     hooks: true,
     screens: false,
+    process: false,
+    no_helper: false,
 };
 
 struct World {
@@ -426,25 +428,17 @@ async fn a_row_tracks_the_screen_while_its_pane_is_attached_and_names_what_is_no
     let key = world.agents.start(request(&web)).await.unwrap();
     let detached = row(&world.agents, &key).tracking;
     assert!(!detached.reports_status());
-    assert!(
-        detached
-            .describe()
-            .starts_with("Nothing reports agent status")
+    assert_eq!(
+        detached.describe(),
+        "Hook events are not read on this host; the pane is not attached, so its screen is not read; process exits are not checked now"
     );
-    assert!(detached.describe().contains("process exits are not read"));
 
     attach(&world.agents, &key, 7);
     let attached = row(&world.agents, &key).tracking;
     assert!(attached.reports_status());
-    assert!(
-        attached
-            .describe()
-            .starts_with("The screen of the attached pane reports status")
-    );
-    assert!(
-        attached
-            .describe()
-            .contains("hook events and process exits are not read")
+    assert_eq!(
+        attached.describe(),
+        "Hook events are not read on this host; the screen of the attached pane is read; process exits are not checked now"
     );
     assert!(!attached.hooks);
 
@@ -514,6 +508,224 @@ async fn a_detached_agent_s_hook_report_and_process_exit_update_its_row() {
     ));
 }
 
+/// A process check that answers from a table and counts its asks.
+#[derive(Default)]
+struct FakeCheck {
+    answers: Mutex<HashMap<SessionKey, ProcessVerdict>>,
+    asks: Mutex<Vec<Vec<ProcessTarget>>>,
+    /// The host cannot be asked.
+    fails: std::sync::atomic::AtomicBool,
+}
+
+impl ProcessCheck for FakeCheck {
+    fn check<'a>(
+        &'a self,
+        _host: &'a HostRef,
+        targets: &'a [ProcessTarget],
+    ) -> BoxFuture<'a, Result<Vec<(SessionKey, ProcessVerdict)>, AgentRuntimeError>> {
+        self.asks.lock().unwrap().push(targets.to_vec());
+        let failed = self.fails.load(Ordering::Relaxed);
+        let answers = self.answers.lock().unwrap().clone();
+        let found: Vec<_> = targets
+            .iter()
+            .map(|target| {
+                let verdict = answers
+                    .get(&target.key)
+                    .copied()
+                    .unwrap_or(ProcessVerdict::Running);
+                (target.key.clone(), verdict)
+            })
+            .collect();
+        Box::pin(async move {
+            if failed {
+                Err(AgentRuntimeError::Unavailable("not connected".into()))
+            } else {
+                Ok(found)
+            }
+        })
+    }
+}
+
+/// Waits until `until` holds, up to two seconds.
+async fn eventually(until: impl Fn() -> bool) {
+    for _ in 0..400 {
+        if until() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("it did not come");
+}
+
+const EVERY: Duration = Duration::from_millis(5);
+
+/// A detached agent's process that ends reaches its row from the check itself:
+/// the poller asks the host for the pane the record holds, with its pid, and a
+/// found end is evidence. The host kept no status, so none is made up, and a
+/// turn in progress ends with no evidence of its result.
+#[tokio::test]
+async fn the_process_check_ends_a_detached_row_whose_pane_is_gone() {
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+    assert!(!row(&world.agents, &key).tracking.process);
+
+    let check = Arc::new(FakeCheck::default());
+    let follower = world
+        .agents
+        .follow_processes(web.clone(), Arc::clone(&check) as _, EVERY);
+    // It runs: the row says the process is checked, and what it asks about is
+    // the pane the start gave, with its pid.
+    eventually(|| row(&world.agents, &key).tracking.process).await;
+    let asked = check.asks.lock().unwrap()[0].clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].key, key);
+    assert_eq!(asked[0].pane, launch_pane(10));
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+
+    // The pane is gone and the host kept no status.
+    check.answers.lock().unwrap().insert(
+        key.clone(),
+        ProcessVerdict::Ended {
+            code: None,
+            signal: None,
+        },
+    );
+    eventually(|| row(&world.agents, &key).state.has_exited()).await;
+    let ended = row(&world.agents, &key).state;
+    assert_eq!(ended.activity(), Activity::Unknown);
+    assert_eq!(
+        ended.result(),
+        Some(tauminus_domain::agent_status::TurnResult::Unconfirmed)
+    );
+    // An end is asked about no more.
+    let asks = check.asks.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(check.asks.lock().unwrap().len(), asks, "{asks}");
+    follower.abort();
+}
+
+/// A status the host kept (a dead pane the user keeps) is the cause: a status
+/// is an exit by itself, a signal is a kill.
+#[tokio::test]
+async fn the_process_check_reports_the_status_or_signal_the_host_kept() {
+    use tauminus_domain::agent_status::TurnResult;
+    for (verdict, result) in [
+        (
+            ProcessVerdict::Ended {
+                code: Some(0),
+                signal: None,
+            },
+            TurnResult::Unconfirmed,
+        ),
+        (
+            ProcessVerdict::Ended {
+                code: Some(3),
+                signal: None,
+            },
+            TurnResult::Interrupted,
+        ),
+        (
+            ProcessVerdict::Ended {
+                code: None,
+                signal: Some(9),
+            },
+            TurnResult::Interrupted,
+        ),
+    ] {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        let key = world.agents.start(request(&web)).await.unwrap();
+        world.agents.journal(&web, hook(1, 1, HookReport::Working));
+        let check = Arc::new(FakeCheck::default());
+        check.answers.lock().unwrap().insert(key.clone(), verdict);
+        let follower = world
+            .agents
+            .follow_processes(web.clone(), Arc::clone(&check) as _, EVERY);
+        eventually(|| row(&world.agents, &key).state.has_exited()).await;
+        assert_eq!(row(&world.agents, &key).state.result(), Some(result));
+        follower.abort();
+    }
+}
+
+/// While the link is down the host is not asked and the row says the process
+/// is not checked; evidence is dropped for the time and the check starts again
+/// when the link is back.
+#[tokio::test]
+async fn the_process_check_stops_with_the_link_and_starts_again_when_it_is_back() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let check = Arc::new(FakeCheck::default());
+    let follower = world
+        .agents
+        .follow_processes(web.clone(), Arc::clone(&check) as _, EVERY);
+    eventually(|| row(&world.agents, &key).tracking.process).await;
+
+    world.agents.link_lost(&web);
+    assert!(
+        !row(&world.agents, &key).tracking.process,
+        "it says so at once"
+    );
+    // A tick may be in flight: let it end, then count.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let asks = check.asks.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        check.asks.lock().unwrap().len(),
+        asks,
+        "not asked while down"
+    );
+    assert!(!row(&world.agents, &key).tracking.process);
+
+    world.agents.link_regained(&web);
+    eventually(|| check.asks.lock().unwrap().len() > asks).await;
+    eventually(|| row(&world.agents, &key).tracking.process).await;
+    follower.abort();
+}
+
+/// A host that cannot be asked is no evidence: the process is not tracked, no
+/// row changes, and the next answer makes it tracked again. A record whose pane
+/// is not known is not asked about and is never tracked.
+#[tokio::test]
+async fn the_process_check_makes_up_nothing_for_a_host_it_cannot_ask_or_a_pane_it_lacks() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    world.runtime.no_pane.store(true, Ordering::Relaxed);
+    let unknown = world.agents.start(request(&web)).await.unwrap();
+    let before = row(&world.agents, &key).state;
+    let check = Arc::new(FakeCheck::default());
+    check.fails.store(true, Ordering::Relaxed);
+    let follower = world
+        .agents
+        .follow_processes(web.clone(), Arc::clone(&check) as _, EVERY);
+    eventually(|| !check.asks.lock().unwrap().is_empty()).await;
+    assert!(!row(&world.agents, &key).tracking.process);
+    assert_eq!(row(&world.agents, &key).state, before, "no row changed");
+    check.fails.store(false, Ordering::Relaxed);
+    eventually(|| row(&world.agents, &key).tracking.process).await;
+    assert!(
+        !row(&world.agents, &unknown).tracking.process,
+        "no pane, nothing to check"
+    );
+    assert!(
+        check
+            .asks
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .all(|target| target.key == key),
+        "the record with no pane is never asked about"
+    );
+    follower.abort();
+}
+
 /// The journal reader's channel feeds the rows for as long as it is open: the
 /// host says hooks are tracked then, and when it ends hooks are not tracked
 /// and every row of the host is stale by a gap that the next line of its
@@ -533,7 +745,7 @@ async fn a_followed_journal_feeds_the_rows_and_says_when_it_stops() {
         if row(&world.agents, &key).state.activity() == Activity::Working {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
 
@@ -565,7 +777,7 @@ async fn an_older_journal_follower_stopping_after_a_newer_one_began_changes_noth
         if row(&world.agents, &key).state.activity() == Activity::Working {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
     drop(old_items);
@@ -596,7 +808,7 @@ async fn a_host_without_any_status_source_lists_its_sessions_as_unknown_and_says
         assert!(
             row.tracking
                 .describe()
-                .starts_with("Nothing reports agent status")
+                .starts_with("Hook events are not read on this host; the pane is not attached")
         );
     }
 
@@ -608,19 +820,28 @@ async fn a_host_without_any_status_source_lists_its_sessions_as_unknown_and_says
     assert_eq!(row.state.activity(), Activity::Starting);
     assert_eq!(
         row.tracking.describe(),
-        "Hook events report status; the pane is not attached, so its screen is not read, and process exits are not read"
+        "Hook events are read; the pane is not attached, so its screen is not read; process exits are not checked now"
     );
     // Every tracking says something different.
     let all = [
         Tracking::default(),
         HOOKS,
         Tracking {
-            hooks: false,
             screens: true,
+            ..Tracking::default()
         },
         Tracking {
             hooks: true,
             screens: true,
+            ..Tracking::default()
+        },
+        Tracking {
+            process: true,
+            ..Tracking::default()
+        },
+        Tracking {
+            no_helper: true,
+            ..Tracking::default()
         },
     ]
     .map(Tracking::describe);
@@ -1299,7 +1520,7 @@ mod streams {
             if done() {
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("{what}");
     }

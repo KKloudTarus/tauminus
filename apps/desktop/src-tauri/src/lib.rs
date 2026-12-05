@@ -707,6 +707,26 @@ fn manage_host_discovery<R: tauri::Runtime>(
     });
 }
 
+/// The sources the tests put in place of the build's own, when they manage
+/// them: a process check, a locator of the guard helper and a journal stream.
+#[cfg(test)]
+fn test_sources<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    mut sources: agents::Sources,
+) -> agents::Sources {
+    if let Some(check) = app.try_state::<Arc<dyn tauminus_app::ports::ProcessCheck>>() {
+        sources.process = Some(Arc::clone(&check));
+        sources.process_every = std::time::Duration::from_millis(10);
+    }
+    if let Some(helper) = app.try_state::<Arc<dyn tauminus_app::ports::HelperLocator>>() {
+        sources.helper = Arc::clone(&helper);
+    }
+    if let Some(journal) = app.try_state::<Arc<dyn tauminus_app::ports::AgentEventSource>>() {
+        sources.journal = Some(Arc::clone(&journal));
+    }
+    sources
+}
+
 /// The agent sessions of every host. An agent starts in a new tmux session on
 /// a saved host through its link, planned from the host check's inventory.
 /// Without the saved hosts or the host checks, a start says why it cannot.
@@ -725,11 +745,29 @@ fn manage_agents<R: tauri::Runtime>(
     if let (Some(saved), hosts::Hosts::Ready(book)) = (saved, &*app.state::<hosts::Hosts>()) {
         saved.set_agent_admission(Arc::clone(book) as Arc<dyn tauminus_app::ports::AgentAdmission>);
     }
+    // What reads a host's panes and its hook journal besides an attached pane's
+    // screen. The process check runs over the saved hosts. No part of the app
+    // knows where the guard helper is on a host, so no journal is read and no
+    // hook is planned: the rows say there is no helper on the host.
+    let watched = tauminus_agents::journal::Watched::default();
+    let sources = agents::Sources {
+        process: saved.map(|saved| Arc::clone(saved) as Arc<dyn tauminus_app::ports::ProcessCheck>),
+        process_every: agents::PROCESS_EVERY,
+        helper: Arc::new(agents::NoHelperKnown),
+        journal: None,
+        watched: watched.clone(),
+    };
+    #[cfg(test)]
+    let sources = test_sources(app, sources);
+    let helper = Arc::clone(&sources.helper);
     let runtime: Arc<dyn tauminus_app::ports::AgentRuntime> = match (saved, preflight) {
-        (Some(saved), Some(preflight)) => Arc::new(tauminus_agents::TmuxAgentRuntime::new(
-            Arc::new(agents::PreflightInventory(preflight)),
-            Arc::clone(saved) as Arc<dyn tauminus_app::ports::AgentTmux>,
-        )),
+        (Some(saved), Some(preflight)) => Arc::new(
+            tauminus_agents::TmuxAgentRuntime::new(
+                Arc::new(agents::PreflightInventory(preflight)),
+                Arc::clone(saved) as Arc<dyn tauminus_app::ports::AgentTmux>,
+            )
+            .with_journal(Arc::clone(&helper), watched.clone()),
+        ),
         _ => Arc::new(agents::Offline(
             "the saved hosts or their checks could not be read".into(),
         )),
@@ -739,10 +777,10 @@ fn manage_agents<R: tauri::Runtime>(
         app.try_state::<Arc<dyn tauminus_app::ports::AgentTmux>>(),
         app.try_state::<Arc<dyn tauminus_app::ports::AgentInventory>>(),
     ) {
-        (Some(tmux), Some(inventory)) => Arc::new(tauminus_agents::TmuxAgentRuntime::new(
-            Arc::clone(&inventory),
-            Arc::clone(&tmux),
-        )) as Arc<dyn tauminus_app::ports::AgentRuntime>,
+        (Some(tmux), Some(inventory)) => Arc::new(
+            tauminus_agents::TmuxAgentRuntime::new(Arc::clone(&inventory), Arc::clone(&tmux))
+                .with_journal(Arc::clone(&helper), watched.clone()),
+        ) as Arc<dyn tauminus_app::ports::AgentRuntime>,
         _ => runtime,
     };
     // A guarded host, or one whose guard state cannot be read, starts nothing.
@@ -766,6 +804,7 @@ fn manage_agents<R: tauri::Runtime>(
             agents::now,
         )),
         screens,
+        sources,
     ));
 }
 

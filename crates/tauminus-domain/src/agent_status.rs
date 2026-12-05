@@ -233,6 +233,11 @@ pub enum ExitCause {
     Exited { code: i32 },
     /// A signal the user did not send through Tauminus killed the process.
     Signal { signal: i32 },
+    /// The process is gone and the host did not say how: the pane or its
+    /// session ended and the host keeps no status for it (tmux keeps a dead
+    /// pane's status only for a user who sets `remain-on-exit`). No status is
+    /// made up: a turn in progress ends with no evidence of its result.
+    Unknown,
 }
 
 impl ExitCause {
@@ -241,10 +246,13 @@ impl ExitCause {
     /// Interrupted. A close by the user is a stop someone asked for, but no
     /// cancel was sent and confirmed, so it is not Cancelled either: the turn
     /// ended with no evidence of its result, which is Unconfirmed. So is a
-    /// turn the agent ended itself with status 0.
+    /// turn the agent ended itself with status 0, and one that ended with no
+    /// status known.
     const fn turn_result(self) -> TurnResult {
         match self {
-            Self::ClosedByUser | Self::Exited { code: 0 } => TurnResult::Unconfirmed,
+            Self::ClosedByUser | Self::Exited { code: 0 } | Self::Unknown => {
+                TurnResult::Unconfirmed
+            }
             Self::Exited { .. } | Self::Signal { .. } => TurnResult::Interrupted,
         }
     }

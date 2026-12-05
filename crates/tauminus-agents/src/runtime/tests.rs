@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use tauminus_app::agents::AgentError;
-use tauminus_app::ports::{AgentTmuxCreated, FoundAgent, InventoryError};
+use tauminus_app::ports::{AgentTmuxCreated, FoundAgent, HelperLocator, InventoryError};
 use tauminus_domain::{HostId, LaunchPane, PaneId, ProjectId, RuntimeId, RuntimeInstance};
 
 use super::*;
@@ -233,6 +233,82 @@ fn start(cli: AgentCli, args: &[&str]) -> AgentStart {
         resume: None,
         project: None,
     }
+}
+
+/// A locator that knows the helper on the hosts it was told of.
+struct Helpers(Mutex<Option<String>>);
+
+impl HelperLocator for Helpers {
+    fn path<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Option<String>> {
+        let path = self.0.lock().unwrap().clone();
+        Box::pin(async move { path })
+    }
+}
+
+/// A hook is planned only where the host's helper is known, by the helper's
+/// absolute path and its `status` mode, and the reader watches the launch key
+/// before the agent starts. Without the helper nothing is planned and nothing
+/// is watched; a start that fails for good forgets its key.
+#[tokio::test]
+async fn a_status_hook_is_planned_only_where_the_helper_is_known() {
+    let helper = Arc::new(Helpers(Mutex::new(None)));
+    let watched = Watched::default();
+    let world = world();
+    let world = World {
+        runtime: world.runtime.with_journal(
+            Arc::clone(&helper) as Arc<dyn HelperLocator>,
+            watched.clone(),
+        ),
+        ..world
+    };
+    let settings_of = |world: &World| {
+        let starts = world.tmux.starts.lock().unwrap();
+        let (_, last) = starts.last().unwrap();
+        last.argv
+            .iter()
+            .position(|word| word == "--settings")
+            .map(|at| last.argv[at + 1].clone())
+    };
+    // No helper known: no hook, nothing watched.
+    let started = world
+        .runtime
+        .start(&start(AgentCli::ClaudeCode, &[]))
+        .await
+        .unwrap();
+    assert_eq!(settings_of(&world), None);
+    assert!(!watched.contains(&started.agent));
+
+    // The helper is known: the hook runs it by path, in status mode, for the
+    // events of the journal, and the key is watched.
+    *helper.0.lock().unwrap() = Some("/home/dev/.local/bin/tauminus-guard".into());
+    let started = world
+        .runtime
+        .start(&start(AgentCli::ClaudeCode, &["--more"]))
+        .await
+        .unwrap();
+    let settings = settings_of(&world).expect("a hook is planned");
+    assert!(
+        settings.contains("'/home/dev/.local/bin/tauminus-guard' 'status'"),
+        "{settings}"
+    );
+    assert!(watched.contains(&started.agent));
+
+    // A start the host refused for good forgets its key.
+    *world.tmux.answer.lock().unwrap() = Some(AgentRuntimeError::Failed("no".into()));
+    let refused = world
+        .runtime
+        .start(&start(AgentCli::ClaudeCode, &["--other"]))
+        .await;
+    assert!(refused.is_err());
+    let keys: Vec<LaunchToken> = world
+        .tmux
+        .starts
+        .lock()
+        .unwrap()
+        .last()
+        .map(|(_, start)| vec![start.agent.clone()])
+        .unwrap();
+    assert!(!watched.contains(&keys[0]), "a failed start is not watched");
 }
 
 #[tokio::test]

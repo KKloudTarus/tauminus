@@ -2884,7 +2884,7 @@ mod herdr_scan;
 mod journal_scan;
 mod tmux_scan;
 #[cfg(test)]
-pub(crate) use tmux_scan::{AgentLink, LAUNCH_WRAPPER, agent_error};
+pub(crate) use tmux_scan::{AgentLink, FORMAT_PROCESS, LAUNCH_WRAPPER, agent_error};
 pub(crate) use tmux_scan::{
     Attach, Guarded, attach_acknowledgement, attach_refusal, check_create_request,
     verified_tmux_attach,

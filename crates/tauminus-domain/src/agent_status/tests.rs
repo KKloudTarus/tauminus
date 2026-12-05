@@ -628,6 +628,8 @@ fn the_exit_cause_decides_how_a_running_turn_ends() {
         (ExitCause::Exited { code: 1 }, TurnResult::Interrupted),
         (ExitCause::Exited { code: -1 }, TurnResult::Interrupted),
         (ExitCause::Signal { signal: 9 }, TurnResult::Interrupted),
+        // Gone, and the host did not say how: no status is made up.
+        (ExitCause::Unknown, TurnResult::Unconfirmed),
     ];
     for (cause, result) in cases {
         let exited = apply(working, process(1, ProcessReport::Exited(cause)));

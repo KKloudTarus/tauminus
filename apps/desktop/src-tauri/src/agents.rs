@@ -9,14 +9,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use tauminus_agents::journal::{JournalReader, ReadEnd, Watched, journal_channel};
 use tauminus_agents::{Capabilities, Support, matrix};
 use tauminus_app::HostBook;
 use tauminus_app::agents::{
     AgentChange, AgentError, AgentRow, AgentSessions, AttachSlot, ListEvent, StartRequest,
 };
 use tauminus_app::ports::{
-    AgentInventory, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, BoxFuture,
-    FoundAgent, InventoryError, Reconciled, ScreenModel,
+    AgentEventSource, AgentInventory, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted,
+    BoxFuture, EventSourceError, FoundAgent, HelperLocator, InventoryError, ProcessCheck,
+    Reconciled, ScreenModel,
 };
 use tauminus_app::preflight::Preflight;
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
@@ -161,18 +163,72 @@ pub(crate) struct AgentsState {
     streams: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     /// The hosts whose link the records follow, one task each.
     watching: Mutex<std::collections::HashMap<HostId, tokio::task::JoinHandle<()>>>,
+    /// The other two sources of status: what reads a host's panes, and what
+    /// reads its hook journal.
+    sources: Sources,
+    /// Per host, the process check and the journal reader that run for it.
+    feeds: Mutex<std::collections::HashMap<HostId, Feeds>>,
 }
 
 /// List subscriptions at once: one per window is the norm.
 const MAX_LIST_STREAMS: usize = 16;
 
+/// How long the process check of a host waits between two reads of its panes:
+/// one exec call per host per interval, however many agents there are.
+pub(crate) const PROCESS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a journal reader waits before it opens its stream again, and the longer
+/// wait after the host refused it.
+const JOURNAL_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+const JOURNAL_REFUSED: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What feeds the rows besides an attached pane's screen.
+pub(crate) struct Sources {
+    /// Reads the host's panes for the agents' processes. `None` where the saved
+    /// hosts could not be read: the rows then say the process is not checked.
+    pub(crate) process: Option<Arc<dyn ProcessCheck>>,
+    pub(crate) process_every: std::time::Duration,
+    /// Where the guard helper is on a host. A journal is read only where it is
+    /// known.
+    pub(crate) helper: Arc<dyn HelperLocator>,
+    /// The journal stream of a host. `None` where nothing can open one.
+    pub(crate) journal: Option<Arc<dyn AgentEventSource>>,
+    /// The launch keys the journal readers read by.
+    pub(crate) watched: Watched,
+}
+
+/// What this build knows of the guard helper on a host: nothing. No part of
+/// the app installs it or records its path yet (the helper install is its own
+/// work, ADR 0043 and 0045), so every host is one with no helper, and its rows
+/// say so rather than "hook events are not read".
+pub(crate) struct NoHelperKnown;
+
+impl HelperLocator for NoHelperKnown {
+    fn path<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+}
+
+/// The tasks one host has: its process check and its journal reader.
+#[derive(Default)]
+struct Feeds {
+    process: Option<tokio::task::JoinHandle<()>>,
+    journal: Option<tokio::task::JoinHandle<()>>,
+}
+
 impl AgentsState {
-    pub(crate) fn new(sessions: Arc<AgentSessions>, screens: Arc<dyn ScreenModel>) -> Self {
+    pub(crate) fn new(
+        sessions: Arc<AgentSessions>,
+        screens: Arc<dyn ScreenModel>,
+        sources: Sources,
+    ) -> Self {
         Self {
             sessions,
             screens,
             streams: Mutex::default(),
             watching: Mutex::default(),
+            sources,
+            feeds: Mutex::default(),
         }
     }
 
@@ -228,10 +284,55 @@ impl AgentsState {
         let Some(status) = links.status(id) else {
             return;
         };
-        let mut watching = self.watching.lock().unwrap_or_else(PoisonError::into_inner);
-        watching.retain(|_, task| !task.is_finished());
-        if !watching.contains_key(id) {
-            watching.insert(id.clone(), self.sessions.watch_link(id.clone(), status));
+        {
+            let mut watching = self.watching.lock().unwrap_or_else(PoisonError::into_inner);
+            watching.retain(|_, task| !task.is_finished());
+            if !watching.contains_key(id) {
+                watching.insert(id.clone(), self.sessions.watch_link(id.clone(), status));
+            }
+        }
+        self.start_feeds(host).await;
+    }
+
+    /// Starts the process check of `host` and, where its helper is known, its
+    /// journal reader, once each: a task that has ended is started again. A
+    /// host with no helper known says so on its rows, and no hook is read.
+    async fn start_feeds(&self, host: &HostRef) {
+        let HostRef::Saved(id) = host else {
+            return;
+        };
+        let helper = self.sources.helper.path(host).await;
+        let reader = match (&helper, &self.sources.journal) {
+            (Some(_), Some(source)) => Some(Arc::clone(source)),
+            _ => None,
+        };
+        self.sessions.set_helper_known(host, reader.is_some());
+        let mut feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+        let feed = feeds.entry(id.clone()).or_default();
+        if let Some(check) = &self.sources.process
+            && feed
+                .process
+                .as_ref()
+                .is_none_or(tokio::task::JoinHandle::is_finished)
+        {
+            feed.process = Some(self.sessions.follow_processes(
+                host.clone(),
+                Arc::clone(check),
+                self.sources.process_every,
+            ));
+        }
+        if let Some(source) = reader
+            && feed
+                .journal
+                .as_ref()
+                .is_none_or(tokio::task::JoinHandle::is_finished)
+        {
+            feed.journal = Some(tokio::spawn(read_journal(
+                Arc::downgrade(&self.sessions),
+                host.clone(),
+                source,
+                self.sources.watched.clone(),
+            )));
         }
     }
 
@@ -245,6 +346,38 @@ impl AgentsState {
         {
             task.abort();
         }
+    }
+}
+
+/// Reads the journal of `host` for as long as the use case lives, one stream
+/// after another. Each stream has its own channel, which the use case follows:
+/// the rows say hooks are read while it is open, and are stale by a gap when it
+/// ends. The reader keeps its position, so a stream continues after the last
+/// line it read, and a host that refuses the stream is asked again after a
+/// longer wait.
+async fn read_journal(
+    sessions: std::sync::Weak<AgentSessions>,
+    host: HostRef,
+    source: Arc<dyn AgentEventSource>,
+    watched: Watched,
+) {
+    let mut reader = JournalReader::new(host.clone(), watched, None);
+    loop {
+        let Some(live) = sessions.upgrade() else {
+            return;
+        };
+        let (to, items) = journal_channel();
+        let follower = live.follow_journal(host.clone(), items);
+        drop(live);
+        let ended = reader.read(&*source, &to).await;
+        drop(to);
+        let _ = follower.await;
+        let wait = match ended {
+            ReadEnd::Closed => return,
+            ReadEnd::Failed(EventSourceError::Refused(_)) => JOURNAL_REFUSED,
+            ReadEnd::Ended | ReadEnd::Failed(_) => JOURNAL_RETRY,
+        };
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -633,7 +766,7 @@ impl From<&AgentRow> for AgentRowView {
             attached: row.attached.is_some(),
             unseen: row.unseen,
             conversation: row.conversation.as_ref().map(|c| c.as_str().to_owned()),
-            tracked: row.tracking.describe().to_owned(),
+            tracked: row.tracking.describe(),
         }
     }
 }

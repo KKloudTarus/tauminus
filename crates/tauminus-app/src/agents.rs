@@ -16,9 +16,13 @@
 //! ([`AgentSessions::journal`], by launch key), the stream tap of an attached
 //! pane ([`AgentSessions::pane`], by stream) and the process check
 //! ([`AgentSessions::process`], by session key). Each goes through
-//! [`AgentState::apply`], which ranks them. In this build the screen is the
-//! one that runs: no journal reader and no process check is started (see
-//! [`AgentSessions::follow_journal`]), and a row says so by what it tracks.
+//! [`AgentState::apply`], which ranks them. The screen runs while a pane is
+//! attached, and the process check ([`AgentSessions::follow_processes`]) runs
+//! for every host with a record, while its link is up. The journal reader
+//! ([`AgentSessions::follow_journal`]) runs only where the guard helper is
+//! known on the host, which no part of this build records yet, so there a row
+//! says "no helper on this host". Each row says by [`Tracking`] what reads for
+//! it now and why a source does not.
 //!
 //! Evidence that arrives while the host's link is down is dropped, and this
 //! use case does not keep it or replay it: a reader of the journal or a
@@ -86,10 +90,13 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tauminus_domain::agent_gate::{self, Refusal};
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
-use tauminus_domain::agent_status::{AgentState, Evidence, HostTime, Source};
+use tauminus_domain::agent_status::{
+    AgentState, Evidence, ExitCause, HostTime, ProcessReport, Source, Stamp,
+};
 use tauminus_domain::{
     AgentRef, HostId, HostRef, LaunchPane, ProjectId, SessionId, SessionKey, TerminalSize,
 };
@@ -98,8 +105,8 @@ use tokio::sync::{broadcast, watch};
 
 use crate::host_links::LinkStatus;
 use crate::ports::{
-    AgentRuntime, AgentRuntimeError, AgentStart, JournalItem, OutputSink, PaneSignal, ScreenModel,
-    SinkClosed,
+    AgentRuntime, AgentRuntimeError, AgentStart, JournalItem, OutputSink, PaneSignal, ProcessCheck,
+    ProcessTarget, ProcessVerdict, ScreenModel, SinkClosed,
 };
 use crate::session::{SessionManager, TapKind};
 
@@ -124,17 +131,25 @@ pub enum AgentError {
 }
 
 /// What reports agent status for a session, as the list says it (9.2-R12).
-/// Only a source that reads now is tracked: the screen of an attached pane,
-/// and the host's hook journal where a reader of it runs. The process check
-/// has no reader in this build, so it is never tracked, and neither are hooks
-/// on a host with no journal reader. A session nothing reports on is listed
-/// as Unknown, or as the last report it had, stale.
+/// Only a source that reads now is tracked, and each of the three says so on
+/// its own: the host's hook journal where a reader of it runs, the screen of
+/// an attached pane, and the process check, which reads the host's panes while
+/// the link is up. A session nothing reports on is listed as Unknown, or as
+/// the last report it had, stale.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag for each source of status, and why one is off"
+)]
 pub struct Tracking {
     /// The host's hook journal is read.
     pub hooks: bool,
     /// The session's pane is attached and has a screen model.
     pub screens: bool,
+    /// The process check reads this session's pane now.
+    pub process: bool,
+    /// The host has no guard helper known, which is why hooks are not read.
+    pub no_helper: bool,
 }
 
 impl Tracking {
@@ -143,22 +158,28 @@ impl Tracking {
         self.hooks || self.screens
     }
 
-    /// What is tracked, and what is not, as the list says it.
-    pub const fn describe(self) -> &'static str {
-        match (self.hooks, self.screens) {
-            (true, true) => {
-                "Hook events and the screen of the attached pane report status; process exits are not read"
-            }
-            (true, false) => {
-                "Hook events report status; the pane is not attached, so its screen is not read, and process exits are not read"
-            }
-            (false, true) => {
-                "The screen of the attached pane reports status; hook events and process exits are not read on this host"
-            }
-            (false, false) => {
-                "Nothing reports agent status for this session: hook events and process exits are not read on this host and its pane is not attached"
-            }
-        }
+    /// What is tracked, and what is not, and why a source is not, as the
+    /// list says it: one clause for each of the three sources.
+    #[must_use]
+    pub fn describe(self) -> String {
+        let hooks = if self.hooks {
+            "Hook events are read"
+        } else if self.no_helper {
+            "Hook events are not read: no helper on this host"
+        } else {
+            "Hook events are not read on this host"
+        };
+        let screen = if self.screens {
+            "the screen of the attached pane is read"
+        } else {
+            "the pane is not attached, so its screen is not read"
+        };
+        let process = if self.process {
+            "process exits are checked"
+        } else {
+            "process exits are not checked now"
+        };
+        format!("{hooks}; {screen}; {process}")
     }
 }
 
@@ -313,6 +334,9 @@ impl Book {
         Tracking {
             hooks: host.hooks,
             screens: host.screens || record.attached.is_some(),
+            // Only a session whose pane is known can be checked.
+            process: host.process && record.pane.is_some(),
+            no_helper: host.no_helper,
         }
     }
 
@@ -721,9 +745,9 @@ impl AgentSessions {
     /// it is marked stale by a gap, which the next hook line of its launch
     /// ends. The task holds the use case weakly.
     ///
-    /// Nothing in this build starts a journal reader: the launch plans no hook
-    /// (no helper path is known on a host) and no event source reads the
-    /// journal over a channel. This is where one is connected.
+    /// The caller starts one for a host whose helper is known and plans the
+    /// launch's hook only there. In this build no host has a helper known, so
+    /// none runs.
     pub fn follow_journal(
         self: &Arc<Self>,
         host: HostRef,
@@ -768,8 +792,197 @@ impl AgentSessions {
     /// Says on the rows of `host` whether hooks are tracked, in the step that
     /// reads and writes the host's tracking.
     fn set_hooks(&self, book: &mut Book, host: &HostRef, hooks: bool) {
+        self.set_tracking_in(book, host, |tracking| Tracking { hooks, ..tracking });
+    }
+
+    /// Applies what the process check reports of the session `key`, the one
+    /// source of evidence by session key. Only a process report is taken: a
+    /// stream's reports come through [`Self::pane`], which knows their stream,
+    /// and a hook's through [`Self::journal`], which knows their launch. The
+    /// record is found and changed in one step, and a report is dropped while
+    /// the host's link is down, and is not replayed here: the process check
+    /// ([`Self::follow_processes`]) reads the host again after the reconnect.
+    /// A row is published only when the report changed it.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`].
+    pub fn process(
+        &self,
+        key: &SessionKey,
+        stamp: Stamp,
+        report: ProcessReport,
+    ) -> Result<(), AgentError> {
+        let mut book = self.book();
+        if !book.records.contains_key(key) {
+            return Err(AgentError::NotFound);
+        }
+        if book.lost.contains(&key.host) {
+            return Ok(());
+        }
+        let mut changed = false;
+        if let Some(record) = book.records.get_mut(key) {
+            let state = record.state.apply(Evidence::Process(stamp, report));
+            changed = state != record.state;
+            record.state = state;
+        }
+        if changed {
+            self.publish(&book, key);
+        }
+        Ok(())
+    }
+
+    /// The process check of `host`: one task that, every `every`, asks `check`
+    /// once for every record of the host whose pane is known, and feeds what
+    /// it finds to [`Self::process`]. The host is asked only while its link is
+    /// up: nothing runs while it is down, evidence is not made up for the
+    /// time, and the first check after the link is back is the next one. The
+    /// rows say the process is checked only while checks answer.
+    ///
+    /// A record whose process was found ended is not asked about again, and a
+    /// running one is reported once, so a row is published for a change and
+    /// not for a tick. What the host says of an end is what it kept: the
+    /// status of a dead pane (only where the user keeps them with
+    /// `remain-on-exit`) or nothing, which is [`ExitCause::Unknown`], never a
+    /// made-up status.
+    ///
+    /// Cost: one exec call per host per `every`, however many rows, and never
+    /// two at once (a check ends before the next wait starts); an exec call
+    /// ends within the adapter's own 15 s bound. The caller starts one task
+    /// per host, and the task holds the use case weakly.
+    pub fn follow_processes(
+        self: &Arc<Self>,
+        host: HostRef,
+        check: Arc<dyn ProcessCheck>,
+        every: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            // The number of the next report, strictly increasing for the source.
+            let mut seq = 0_u64;
+            // What each record has been told: Running, or ended for good.
+            let mut told: HashMap<SessionKey, bool> = HashMap::new();
+            loop {
+                let Some(sessions) = weak.upgrade() else {
+                    return;
+                };
+                let targets = sessions.process_targets(&host, &mut told);
+                drop(sessions);
+                if let Some(targets) = targets
+                    && !targets.is_empty()
+                {
+                    let answer = check.check(&host, &targets).await;
+                    let Some(sessions) = weak.upgrade() else {
+                        return;
+                    };
+                    match answer {
+                        Ok(verdicts) => {
+                            sessions.set_process(&host, true);
+                            for (key, verdict) in verdicts {
+                                seq += 1;
+                                sessions.apply_verdict(&key, seq, verdict, &mut told);
+                            }
+                        }
+                        Err(_) => sessions.set_process(&host, false),
+                    }
+                }
+                tokio::time::sleep(every).await;
+            }
+        })
+    }
+
+    /// The records of `host` the process check asks about now: those with a
+    /// known pane whose end was not seen. `None` while the link is down, and
+    /// then the rows say the process is not checked. `told` forgets the
+    /// records that are gone.
+    fn process_targets(
+        &self,
+        host: &HostRef,
+        told: &mut HashMap<SessionKey, bool>,
+    ) -> Option<Vec<ProcessTarget>> {
+        let mut book = self.book();
+        if book.lost.contains(host) {
+            self.set_process_in(&mut book, host, false);
+            return None;
+        }
+        told.retain(|key, _| book.records.contains_key(key));
+        Some(
+            book.records
+                .iter()
+                .filter(|(key, _)| &key.host == host && told.get(*key) != Some(&true))
+                .filter_map(|(key, record)| {
+                    record.pane.map(|pane| ProcessTarget {
+                        key: key.clone(),
+                        pane,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn apply_verdict(
+        &self,
+        key: &SessionKey,
+        seq: u64,
+        verdict: ProcessVerdict,
+        told: &mut HashMap<SessionKey, bool>,
+    ) {
+        let (report, ended) = match verdict {
+            ProcessVerdict::Running if told.contains_key(key) => return,
+            ProcessVerdict::Running => (ProcessReport::Running, false),
+            ProcessVerdict::Ended { code, signal } => (
+                ProcessReport::Exited(match (code, signal) {
+                    (Some(code), _) => ExitCause::Exited { code },
+                    (None, Some(signal)) => ExitCause::Signal { signal },
+                    (None, None) => ExitCause::Unknown,
+                }),
+                true,
+            ),
+        };
+        let stamp = Stamp {
+            seq,
+            at: (self.clock)(),
+        };
+        if self.process(key, stamp, report).is_ok() {
+            told.insert(key.clone(), ended);
+        }
+    }
+
+    /// Says on the rows of `host` whether the process is checked, in the step
+    /// that reads and writes the host's tracking. A check that answers while
+    /// the link has gone down meanwhile says nothing.
+    fn set_process(&self, host: &HostRef, on: bool) {
+        let mut book = self.book();
+        let on = on && !book.lost.contains(host);
+        self.set_process_in(&mut book, host, on);
+    }
+
+    fn set_process_in(&self, book: &mut Book, host: &HostRef, process: bool) {
+        self.set_tracking_in(book, host, |tracking| Tracking {
+            process,
+            ..tracking
+        });
+    }
+
+    /// Says on the rows of `host` that the host has no guard helper (or has
+    /// one), which is why its hook events are not read.
+    pub fn set_helper_known(&self, host: &HostRef, known: bool) {
+        let mut book = self.book();
+        self.set_tracking_in(&mut book, host, |tracking| Tracking {
+            no_helper: !known,
+            ..tracking
+        });
+    }
+
+    /// Changes the host's tracking with `change` and publishes its rows if it
+    /// changed, in one step under the lock.
+    fn set_tracking_in(
+        &self,
+        book: &mut Book,
+        host: &HostRef,
+        change: impl FnOnce(Tracking) -> Tracking,
+    ) {
         let current = book.tracking(host);
-        let tracking = Tracking { hooks, ..current };
+        let tracking = change(current);
         if current == tracking {
             return;
         }
@@ -783,37 +996,6 @@ impl AgentSessions {
         for key in &keys {
             self.publish(book, key);
         }
-    }
-
-    /// Applies what the process check reports of the session `key`, the one
-    /// source of evidence by session key. Only a process report is taken: a
-    /// stream's reports come through [`Self::pane`], which knows their stream,
-    /// and a hook's through [`Self::journal`], which knows their launch. The
-    /// record is found and changed in one step, and a report is dropped while
-    /// the host's link is down, and is not replayed here: a process check
-    /// reports again after the reconnect. No process check runs in this build,
-    /// so nothing calls this yet.
-    ///
-    /// # Errors
-    /// [`AgentError::NotFound`].
-    pub fn process(
-        &self,
-        key: &SessionKey,
-        stamp: tauminus_domain::agent_status::Stamp,
-        report: tauminus_domain::agent_status::ProcessReport,
-    ) -> Result<(), AgentError> {
-        let mut book = self.book();
-        if !book.records.contains_key(key) {
-            return Err(AgentError::NotFound);
-        }
-        if book.lost.contains(&key.host) {
-            return Ok(());
-        }
-        if let Some(record) = book.records.get_mut(key) {
-            record.state = record.state.apply(Evidence::Process(stamp, report));
-        }
-        self.publish(&book, key);
-        Ok(())
     }
 
     /// Applies what the screen model of the pane that stream `session` shows
@@ -853,6 +1035,9 @@ impl AgentSessions {
         let mut book = self.book();
         book.lost.insert(host.clone());
         self.mark_host(&mut book, host, AgentState::mark_stale);
+        // Nothing reads the host's panes now: the rows say so at once, and the
+        // process check says it again with its first answer after the link.
+        self.set_process_in(&mut book, host, false);
     }
 
     /// The link to `host` is usable again. The records stay stale: staleness

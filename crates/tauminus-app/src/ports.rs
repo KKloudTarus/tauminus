@@ -2467,6 +2467,50 @@ pub trait AgentEventSource: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Box<dyn JournalStream>, EventSourceError>>;
 }
 
+/// Where the guard helper (`tauminus-guard`) is on a host, when the app
+/// knows. The helper writes the hook journal and streams it, so the launch
+/// plans a status hook and a journal reader starts only where this answers.
+pub trait HelperLocator: Send + Sync + 'static {
+    /// The absolute path of the helper on `host`, `None` when none is known to
+    /// be installed there.
+    fn path<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Option<String>>;
+}
+
+/// An agent's pane, as a process check names it: the session and the pane
+/// with the pid its process had at launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessTarget {
+    pub key: tauminus_domain::SessionKey,
+    pub pane: tauminus_domain::LaunchPane,
+}
+
+/// What a process check found for one pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessVerdict {
+    /// The pane is there and runs the process it had at launch.
+    Running,
+    /// The process is gone: the pane or its session ended, a new process runs
+    /// in the pane (`respawn-pane`), or the host's server restarted. `code`
+    /// and `signal` are what the host kept of its end, which is something only
+    /// where dead panes are kept (`remain-on-exit`, never set by the app).
+    Ended {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+}
+
+/// Whether the processes of agents still run, one answer per target, from the
+/// host itself over a verified link. An error is a host that could not be
+/// asked, which is no evidence.
+pub trait ProcessCheck: Send + Sync + 'static {
+    /// One check of every `targets` of `host`, which are all on that host.
+    fn check<'a>(
+        &'a self,
+        host: &'a HostRef,
+        targets: &'a [ProcessTarget],
+    ) -> BoxFuture<'a, Result<Vec<(tauminus_domain::SessionKey, ProcessVerdict)>, AgentRuntimeError>>;
+}
+
 /// What the journal reader passes on, in journal order, through a channel
 /// bounded at [`tauminus_domain::agent_journal::EVIDENCE_CAPACITY`].
 #[derive(Debug, Clone, PartialEq, Eq)]

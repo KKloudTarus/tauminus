@@ -116,7 +116,7 @@ mod sessions {
             &web,
             Tracking {
                 hooks: true,
-                screens: false,
+                ..Tracking::default()
             },
         );
         agents
@@ -165,7 +165,7 @@ mod sessions {
                     "attached": false,
                     "unseen": false,
                     "conversation": null,
-                    "tracked": "Hook events report status; the pane is not attached, so its screen is not read, and process exits are not read",
+                    "tracked": "Hook events are read; the pane is not attached, so its screen is not read; process exits are not checked now",
                 }]
             })
         );
@@ -419,21 +419,39 @@ mod runtime {
         Arc<Tmux>,
         Events,
     ) {
+        app_with(name, |builder| builder)
+    }
+
+    /// As [`app`], with more managed on the builder: the sources of status the
+    /// build would otherwise take from its own parts.
+    fn app_with(
+        name: &str,
+        more: impl FnOnce(
+            tauri::Builder<tauri::test::MockRuntime>,
+        ) -> tauri::Builder<tauri::test::MockRuntime>,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        crate::ipc_tests::Scratch,
+        Arc<Tmux>,
+        Events,
+    ) {
         let tmux = Arc::new(Tmux::default());
         let events: Events = Arc::default();
         let seen = Arc::clone(&events);
-        let builder = mock_builder()
-            .manage(Arc::clone(&tmux) as Arc<dyn AgentTmux>)
-            .manage(Arc::new(Inventory) as Arc<dyn AgentInventory>)
-            .channel_interceptor(move |_, CallbackFn(_), _, body| {
-                let InvokeResponseBody::Json(text) = body else {
-                    panic!("the list sends JSON");
-                };
-                seen.lock()
-                    .unwrap()
-                    .push(serde_json::from_str(text).unwrap());
-                true
-            });
+        let builder = more(
+            mock_builder()
+                .manage(Arc::clone(&tmux) as Arc<dyn AgentTmux>)
+                .manage(Arc::new(Inventory) as Arc<dyn AgentInventory>),
+        )
+        .channel_interceptor(move |_, CallbackFn(_), _, body| {
+            let InvokeResponseBody::Json(text) = body else {
+                panic!("the list sends JSON");
+            };
+            seen.lock()
+                .unwrap()
+                .push(serde_json::from_str(text).unwrap());
+            true
+        });
         let (app, scratch) = app_with_builder(name, seed_hosts, builder);
         (app, scratch, tmux, events)
     }
@@ -973,6 +991,274 @@ mod runtime {
             .link_regained(&HostRef::Saved(HostId::parse("web").unwrap()));
     }
 
+    /// A process check of the tests: answers from a table, counts what it is
+    /// asked, and says nothing is wrong until told.
+    #[derive(Default)]
+    struct Check {
+        ended: Mutex<std::collections::HashSet<SessionKey>>,
+        asks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ProcessCheck for Check {
+        fn check<'a>(
+            &'a self,
+            _host: &'a HostRef,
+            targets: &'a [tauminus_app::ports::ProcessTarget],
+        ) -> BoxFuture<
+            'a,
+            Result<Vec<(SessionKey, tauminus_app::ports::ProcessVerdict)>, AgentRuntimeError>,
+        > {
+            use tauminus_app::ports::ProcessVerdict;
+            self.asks.fetch_add(1, Ordering::Relaxed);
+            let ended = self.ended.lock().unwrap().clone();
+            let found = targets
+                .iter()
+                .map(|target| {
+                    let verdict = if ended.contains(&target.key) {
+                        ProcessVerdict::Ended {
+                            code: None,
+                            signal: None,
+                        }
+                    } else {
+                        ProcessVerdict::Running
+                    };
+                    (target.key.clone(), verdict)
+                })
+                .collect();
+            Box::pin(async move { Ok(found) })
+        }
+    }
+
+    /// A guard helper known at one path on every host.
+    struct Helper;
+
+    impl HelperLocator for Helper {
+        fn path<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Option<String>> {
+            Box::pin(async { Some("/home/dev/.local/bin/tauminus-guard".to_owned()) })
+        }
+    }
+
+    /// A journal stream that gives what the test feeds it, one chunk at a time.
+    struct Feed(Mutex<Option<tokio::sync::mpsc::Receiver<Vec<u8>>>>);
+
+    struct FeedStream(tokio::sync::mpsc::Receiver<Vec<u8>>);
+
+    impl tauminus_app::ports::JournalStream for FeedStream {
+        fn next(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, EventSourceError>> {
+            Box::pin(async { Ok(self.0.recv().await) })
+        }
+    }
+
+    impl AgentEventSource for Feed {
+        fn open<'a>(
+            &'a self,
+            _host: &'a HostRef,
+            _from: Option<tauminus_domain::agent_journal::Position>,
+        ) -> BoxFuture<'a, Result<Box<dyn tauminus_app::ports::JournalStream>, EventSourceError>>
+        {
+            let stream = self.0.lock().unwrap().take();
+            Box::pin(async move {
+                stream
+                    .map(|rx| {
+                        Box::new(FeedStream(rx)) as Box<dyn tauminus_app::ports::JournalStream>
+                    })
+                    .ok_or(EventSourceError::NotConnected)
+            })
+        }
+    }
+
+    /// The row of `key` as the last event of the list says it.
+    fn last_row(events: &Events, key: &Value) -> Option<Value> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|event| match event["kind"].as_str() {
+                Some("row") if &event["row"]["key"] == key => Some(event["row"].clone()),
+                Some("rows") => event["rows"]
+                    .as_array()?
+                    .iter()
+                    .find(|row| &row["key"] == key)
+                    .cloned(),
+                _ => None,
+            })
+    }
+
+    /// A detached agent's process that ends reaches its row: the poller of the
+    /// host asks the host for the pane the start gave, and an end it finds is
+    /// evidence from the process source, with no status made up. Before that
+    /// the row says the process is checked.
+    #[test]
+    fn a_detached_agent_s_process_ending_updates_its_row_through_the_list() {
+        let check = Arc::new(Check::default());
+        let managed = Arc::clone(&check);
+        let (app, _scratch, _tmux, events) = app_with("agent-process-list", move |builder| {
+            builder.manage(managed as Arc<dyn ProcessCheck>)
+        });
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        // The poller runs: the row says so, and the host was asked.
+        wait_for(&events, |_| {
+            last_row(&events, &started).is_some_and(|row| {
+                row["tracked"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("process exits are checked"))
+            })
+        });
+        assert!(check.asks.load(Ordering::Relaxed) > 0);
+        assert_eq!(last_row(&events, &started).unwrap()["attached"], false);
+
+        // The agent's process is gone.
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        check.ended.lock().unwrap().insert(key);
+        wait_for(&events, |_| {
+            last_row(&events, &started).is_some_and(|row| row["source"] == "process")
+        });
+        let ended = last_row(&events, &started).unwrap();
+        assert_eq!(ended["activity"], "unknown");
+        assert_eq!(ended["attached"], false);
+    }
+
+    /// While the link is down the host is not asked and the row says the
+    /// process is not checked; when it is back the poller asks again.
+    #[test]
+    fn the_process_check_stops_when_the_link_is_lost_and_starts_again_when_it_is_back() {
+        let check = Arc::new(Check::default());
+        let managed = Arc::clone(&check);
+        let (app, _scratch, _tmux, events) = app_with("agent-process-link", move |builder| {
+            builder.manage(managed as Arc<dyn ProcessCheck>)
+        });
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |_| {
+            last_row(&events, &started).is_some_and(|row| {
+                row["tracked"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("process exits are checked"))
+            })
+        });
+
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let web = HostRef::Saved(HostId::parse("web").unwrap());
+        state.sessions.link_lost(&web);
+        wait_for(&events, |_| {
+            last_row(&events, &started).is_some_and(|row| {
+                row["tracked"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("process exits are not checked now"))
+            })
+        });
+        // A check that was in flight ends, and then the count stands still.
+        std::thread::park_timeout(std::time::Duration::from_millis(100));
+        let asks = check.asks.load(Ordering::Relaxed);
+        std::thread::park_timeout(std::time::Duration::from_millis(200));
+        assert_eq!(
+            check.asks.load(Ordering::Relaxed),
+            asks,
+            "not asked while down"
+        );
+
+        state.sessions.link_regained(&web);
+        wait_for(&events, |_| {
+            check.asks.load(Ordering::Relaxed) > asks
+                && last_row(&events, &started).is_some_and(|row| {
+                    row["tracked"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("process exits are checked"))
+                })
+        });
+    }
+
+    /// Where the guard helper is known the launch plans the status hook and the
+    /// host's journal is read: a report for a detached agent reaches its row
+    /// by its launch key, and the row says hook events are read.
+    #[test]
+    fn a_journal_report_for_a_detached_agent_updates_its_row_when_the_reader_is_available() {
+        let (feed, from_host) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let source = Arc::new(Feed(Mutex::new(Some(from_host))));
+        let (app, _scratch, tmux, events) = app_with("agent-journal-list", move |builder| {
+            builder
+                .manage(Arc::new(Helper) as Arc<dyn HelperLocator>)
+                .manage(source as Arc<dyn AgentEventSource>)
+        });
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        // The launch planned the hook, by the helper's path.
+        let launch = tmux.starts.lock().unwrap().last().cloned().unwrap().1;
+        let at = launch.argv.iter().position(|w| w == "--settings").unwrap();
+        assert!(
+            launch.argv[at + 1].contains("'/home/dev/.local/bin/tauminus-guard' 'status'"),
+            "{:?}",
+            launch.argv
+        );
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        wait_for(&events, |_| {
+            last_row(&events, &started).is_some_and(|row| {
+                row["tracked"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("Hook events are read"))
+            })
+        });
+        // The journal says the agent works.
+        let agent = launch.agent.as_str();
+        for line in [
+            "{\"start\":\"continue\"}\n".to_owned(),
+            "{\"generation\":1,\"created_ms\":1}\n".to_owned(),
+            format!(
+                "{{\"agent\":\"{agent}\",\"seq\":1,\"ms\":5,\"event\":\"UserPromptSubmit\"}}\n"
+            ),
+        ] {
+            feed.try_send(line.into_bytes()).unwrap();
+        }
+        wait_for(&events, |_| {
+            last_row(&events, &started).is_some_and(|row| row["activity"] == "working")
+        });
+        let working = last_row(&events, &started).unwrap();
+        assert_eq!(working["source"], "hook");
+        assert_eq!(working["attached"], false);
+        assert!(
+            working["tracked"]
+                .as_str()
+                .unwrap()
+                .starts_with("Hook events are read"),
+            "{working}"
+        );
+    }
+
+    /// With no helper known there is no hook in the launch and no journal is
+    /// read, and the row says why, not just that hooks are not read.
+    #[test]
+    fn a_host_with_no_helper_says_its_hooks_are_not_read_and_why() {
+        let (app, _scratch, tmux, events) = app("agent-no-helper");
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let launch = tmux.starts.lock().unwrap().last().cloned().unwrap().1;
+        assert!(
+            !launch.argv.iter().any(|word| word == "--settings"),
+            "no hook is planned: {:?}",
+            launch.argv
+        );
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let row = last_row(&events, &started).unwrap();
+        assert!(
+            row["tracked"]
+                .as_str()
+                .unwrap()
+                .starts_with("Hook events are not read: no helper on this host;"),
+            "{row}"
+        );
+    }
+
     /// The first half of the attach of an agent session, as the attach
     /// command wires it: a stream of the session manager flagged as an agent's
     /// with the sink the command gives it, running, not yet enrolled. Returns
@@ -1094,7 +1380,9 @@ mod runtime {
         // The list says what reads: the screen, not "nothing reports".
         let tracked = working["row"]["tracked"].as_str().unwrap();
         assert!(
-            tracked.starts_with("The screen of the attached pane reports status"),
+            tracked.starts_with(
+                "Hook events are not read: no helper on this host; the screen of the attached pane is read"
+            ),
             "{tracked}"
         );
 
@@ -1112,10 +1400,9 @@ mod runtime {
             .rfind(|e| row(e) && e["row"]["attached"] == false)
             .unwrap();
         assert!(
-            detached["row"]["tracked"]
-                .as_str()
-                .unwrap()
-                .starts_with("Nothing reports agent status"),
+            detached["row"]["tracked"].as_str().unwrap().starts_with(
+                "Hook events are not read: no helper on this host; the pane is not attached"
+            ),
             "{detached}"
         );
     }

@@ -37,14 +37,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tauminus_app::ports::{
     AgentInventory, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, AgentTmux,
-    AgentTmuxStart, BoxFuture, CancelKey, Reconciled,
+    AgentTmuxStart, BoxFuture, CancelKey, HelperLocator, Reconciled,
 };
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::{
     AgentRef, HostRef, LaunchPane, OsFamily, ProjectId, SessionKey, SessionName,
 };
 
-use crate::launch::{LaunchError, LaunchRequest, Launcher, is_conversation_uuid};
+use crate::journal::Watched;
+use crate::launch::{HookCommand, LaunchError, LaunchRequest, Launcher, is_conversation_uuid};
 
 /// 16 random bytes, or `None` when the system has none.
 type Entropy = Arc<dyn Fn() -> Option<[u8; 16]> + Send + Sync>;
@@ -55,6 +56,15 @@ pub struct TmuxAgentRuntime {
     tmux: Arc<dyn AgentTmux>,
     entropy: Entropy,
     attempts: Mutex<Registry>,
+    /// Where the guard helper is, and the launch keys the journal reader
+    /// watches. `None`: no journal is read, so no hook is planned.
+    journal: Option<Journal>,
+}
+
+/// What the status hook of a launch needs from the host and from the reader.
+struct Journal {
+    helper: Arc<dyn HelperLocator>,
+    watched: Watched,
 }
 
 /// Starts of one host that are not settled at once. A start that would be
@@ -228,7 +238,37 @@ impl TmuxAgentRuntime {
             tmux,
             entropy: Arc::new(entropy),
             attempts: Mutex::default(),
+            journal: None,
         }
+    }
+
+    /// Plans the status hook of a launch where `helper` knows the guard helper
+    /// on the host, and adds the launch key to `watched`, which the journal
+    /// reader of the host reads by, before the agent can write a line. A host
+    /// where the helper is not known gets no hook: its status comes from the
+    /// other sources, and its rows say the journal is not read.
+    #[must_use]
+    pub fn with_journal(mut self, helper: Arc<dyn HelperLocator>, watched: Watched) -> Self {
+        self.journal = Some(Journal { helper, watched });
+        self
+    }
+
+    /// The status hook of a launch, when the host's helper is known: the
+    /// helper's `status` mode, by its absolute path.
+    async fn status_hook(
+        &self,
+        host: &HostRef,
+        agent: &LaunchToken,
+    ) -> Result<Option<HookCommand>, AgentRuntimeError> {
+        let Some(journal) = &self.journal else {
+            return Ok(None);
+        };
+        let Some(path) = journal.helper.path(host).await else {
+            return Ok(None);
+        };
+        let hook = HookCommand::new(&path, &["status"]).map_err(launch_error)?;
+        journal.watched.watch(agent.clone());
+        Ok(Some(hook))
     }
 
     fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
@@ -457,7 +497,15 @@ impl TmuxAgentRuntime {
                 settled: false,
             }
         };
+        let watched = tokens.agent.clone();
         let result = self.start_fresh(start, tokens).await;
+        // A start that failed for good made no session: its key is watched no
+        // more. One in doubt keeps it, since its session may write.
+        if !matches!(&result, Ok(_) | Err(AgentRuntimeError::MayExist(_)))
+            && let Some(journal) = &self.journal
+        {
+            journal.watched.forget(&watched);
+        }
         // Only a start whose reply is lost is in doubt: every other answer
         // says nothing was made, or what was made was ended or listed absent.
         match &result {
@@ -485,9 +533,9 @@ impl TmuxAgentRuntime {
             args,
             agent: agent.clone(),
             session: Some(session.clone()),
-            // No status hook is installed on the host from here, so none is
-            // planned: status comes from the other sources.
-            hook: None,
+            // A hook is planned where the host's helper is known, and only
+            // there: status comes from the other sources elsewhere.
+            hook: self.status_hook(&start.host, &agent).await?,
             // tmux runs on POSIX hosts only.
             family: OsFamily::Posix,
             executable: start.executable.clone(),

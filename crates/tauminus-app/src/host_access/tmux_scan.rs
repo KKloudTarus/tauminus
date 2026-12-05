@@ -8,14 +8,14 @@ use tauminus_domain::agent_launch::LaunchToken;
 use tauminus_domain::{
     Acted, CreateError, HostRef, LaunchPane, PaneId, Probe, ProbeError, RuntimeId, RuntimeInstance,
     SessionKey, SessionName, SessionVerdict, TmuxVersion, judge, read_action, read_by_token,
-    read_created, read_created_with_pane, read_probe,
+    read_created, read_created_with_pane, read_probe, tmux_session_id,
 };
 
 use crate::connections::LiveKey;
 use crate::host_links::{TmuxSessionIdentity, TmuxSessionScan};
 use crate::ports::{
     AdmissionFence, AgentRuntimeError, AgentTmux, AgentTmuxCreated, AgentTmuxStart, BoxFuture,
-    CancelKey,
+    CancelKey, ProcessCheck, ProcessTarget, ProcessVerdict,
 };
 use crate::tmux::{Change, TmuxError, interruptible};
 
@@ -591,6 +591,18 @@ impl SshHosts {
         connection: &Arc<dyn SshConnection>,
         command: &str,
     ) -> Result<ExecOutput, TmuxError> {
+        self.exec_tmux_capped(host, connection, command, PROBE_OUTPUT)
+            .await
+    }
+
+    /// As [`exec_tmux`](Self::exec_tmux), reading up to `cap` bytes of output.
+    async fn exec_tmux_capped(
+        &self,
+        host: &HostId,
+        connection: &Arc<dyn SshConnection>,
+        command: &str,
+        cap: usize,
+    ) -> Result<ExecOutput, TmuxError> {
         let channels = self.exec_channels(host, connection);
         tokio::time::timeout(
             SCAN_TIMEOUT,
@@ -599,7 +611,7 @@ impl SshHosts {
                 OpenClass::Regular,
                 connection,
                 command,
-                PROBE_OUTPUT,
+                cap,
                 SCAN_TIMEOUT,
             ),
         )
@@ -694,11 +706,18 @@ impl SshHosts {
         match output.code {
             Some(0) if !output.truncated => {
                 let text = std::str::from_utf8(&output.stdout).map_err(|_| unreadable())?;
-                text.strip_suffix('\n')
+                let path = text
+                    .strip_suffix('\n')
                     .and_then(|line| line.strip_prefix("T "))
-                    .filter(|path| plain_path(path))
-                    .map(str::to_owned)
-                    .ok_or_else(unreadable)
+                    .ok_or_else(unreadable)?;
+                if plain_path(path) {
+                    Ok(path.to_owned())
+                } else {
+                    Err(TmuxError::Refused(
+                        "tmux is at a path the launch cannot pass safely: use letters, digits and / . _ + @ : , = - only"
+                            .into(),
+                    ))
+                }
             }
             Some(5) => Err(TmuxError::Refused(
                 "tmux is not an executable with an absolute path on the host's login shell".into(),
@@ -1146,6 +1165,172 @@ pub(crate) fn agent_error(error: TmuxError) -> AgentRuntimeError {
         ),
         TmuxError::Refused(reason) => AgentRuntimeError::Failed(reason),
         other => AgentRuntimeError::Failed(other.to_string()),
+    }
+}
+
+/// The panes of every session on the server, one line each: the server and
+/// session the pane is in, the pane's id and pid, and `-` for a pane that runs
+/// or `x<status>:<signal>` for a dead one the user keeps (either number is
+/// empty when tmux has none). One command for all of a host's agents.
+pub(crate) const FORMAT_PROCESS: &str = "Q #{pid} #{start_time} #{session_id} #{pane_id} #{pane_pid} #{?pane_dead,x#{pane_dead_status}:#{pane_dead_signal},-}";
+
+/// The most bytes of the pane list: about 15 000 panes.
+const PROCESS_OUTPUT: usize = 1024 * 1024;
+
+/// One pane line of [`FORMAT_PROCESS`].
+struct ProcessLine {
+    instance: String,
+    session: String,
+    pane: LaunchPane,
+    ended: Option<(Option<i32>, Option<i32>)>,
+}
+
+/// Reads the reply of the pane list. Every line must read, or the reply is no
+/// evidence. `None` for a server that is not there: no pane runs. O(n).
+fn read_process_lines(code: Option<i32>, text: &str) -> Result<Option<Vec<ProcessLine>>, ()> {
+    if code == Some(1) && no_server(text.trim_end_matches('\n')) {
+        return Ok(None);
+    }
+    if code != Some(0) {
+        return Err(());
+    }
+    let number = |text: &str| {
+        let plain = !text.is_empty()
+            && text.len() <= 9
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && (text == "0" || !text.starts_with('0'));
+        plain.then(|| text.parse::<u32>().ok()).flatten()
+    };
+    let body = text.strip_suffix('\n').ok_or(())?;
+    let mut lines = Vec::new();
+    for line in body.split('\n') {
+        let rest = line.strip_prefix("Q ").ok_or(())?;
+        let mut fields = rest.split(' ');
+        let (Some(pid), Some(start), Some(session), Some(pane), Some(pane_pid), Some(state), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(());
+        };
+        let (pid, start) = (
+            number(pid).ok_or(())?,
+            start.parse::<u64>().map_err(|_| ())?,
+        );
+        tmux_session_id(session).ok_or(())?;
+        let pane = number(pane.strip_prefix('%').ok_or(())?).ok_or(())?;
+        let pane_pid = number(pane_pid).filter(|pid| *pid > 0).ok_or(())?;
+        let ended = match state {
+            "-" => None,
+            dead => {
+                let (status, signal) = dead
+                    .strip_prefix('x')
+                    .and_then(|d| d.split_once(':'))
+                    .ok_or(())?;
+                let part = |text: &str| {
+                    if text.is_empty() {
+                        Ok(None)
+                    } else {
+                        number(text)
+                            .and_then(|n| i32::try_from(n).ok())
+                            .map(Some)
+                            .ok_or(())
+                    }
+                };
+                Some((part(status)?, part(signal)?))
+            }
+        };
+        lines.push(ProcessLine {
+            instance: format!("tmux:{pid}:{start}"),
+            session: session.to_owned(),
+            pane: LaunchPane {
+                id: PaneId(pane),
+                pid: pane_pid,
+            },
+            ended,
+        });
+    }
+    Ok(Some(lines))
+}
+
+/// What the pane list says of each target. A target is running only while a
+/// pane with its id, in its session on its server, still has the pid it had at
+/// launch. A session that is not listed, a pane that is not in it, a pane
+/// with another pid (respawned) and a server that is another one are all an
+/// end, with no status; a dead pane the user keeps gives its status and
+/// signal. O(targets * panes).
+fn process_verdicts(
+    lines: Option<&[ProcessLine]>,
+    targets: &[ProcessTarget],
+) -> Vec<(SessionKey, ProcessVerdict)> {
+    let ended = |code, signal| ProcessVerdict::Ended { code, signal };
+    targets
+        .iter()
+        .map(|target| {
+            let verdict = lines
+                .and_then(|lines| {
+                    lines.iter().find(|line| {
+                        line.instance == target.key.instance.as_str()
+                            && line.session == target.key.runtime_id.as_str()
+                            && line.pane.id == target.pane.id
+                    })
+                })
+                .map_or(ended(None, None), |line| {
+                    if line.pane.pid != target.pane.pid {
+                        ended(None, None)
+                    } else if let Some((code, signal)) = line.ended {
+                        ended(code, signal)
+                    } else {
+                        ProcessVerdict::Running
+                    }
+                });
+            (target.key.clone(), verdict)
+        })
+        .collect()
+}
+
+impl SshHosts {
+    /// One read of the host's panes over `link`, under the same race as the
+    /// other agent actions, and a verdict for each of `targets`. Nothing is
+    /// changed on the host.
+    pub(crate) async fn check_processes_on(
+        &self,
+        link: &AgentLink,
+        targets: &[ProcessTarget],
+    ) -> Result<Vec<(SessionKey, ProcessVerdict)>, AgentRuntimeError> {
+        let command = default_tmux_command(["list-panes", "-a", "-F", FORMAT_PROCESS])
+            .map_err(|e| agent_error(exec_failure(&e)))?;
+        let sent = Arc::new(AtomicBool::new(false));
+        let output = interruptible(&sent, link.revoked(), link.sign_in_changed(), async {
+            self.exec_tmux_capped(&link.host, &link.connection, &command, PROCESS_OUTPUT)
+                .await
+        })
+        .await
+        .map_err(agent_error)?;
+        let text = std::str::from_utf8(&output.stdout)
+            .ok()
+            .filter(|_| !output.truncated)
+            .ok_or_else(|| agent_error(unreadable()))?;
+        let lines =
+            read_process_lines(output.code, text).map_err(|()| agent_error(unreadable()))?;
+        Ok(process_verdicts(lines.as_deref(), targets))
+    }
+}
+
+impl ProcessCheck for SshHosts {
+    fn check<'a>(
+        &'a self,
+        host: &'a HostRef,
+        targets: &'a [ProcessTarget],
+    ) -> BoxFuture<'a, Result<Vec<(SessionKey, ProcessVerdict)>, AgentRuntimeError>> {
+        Box::pin(async move {
+            let link = self.agent_link(host).await?;
+            self.check_processes_on(&link, targets).await
+        })
     }
 }
 
@@ -1785,7 +1970,7 @@ fn positive<T: std::str::FromStr>(value: Option<&str>) -> Option<T> {
 }
 
 fn tmux_id(value: &str) -> bool {
-    tauminus_domain::tmux_session_id(value).is_some()
+    tmux_session_id(value).is_some()
 }
 
 fn no_server(text: &str) -> bool {
@@ -2725,6 +2910,194 @@ mod tests {
         assert_eq!(
             std::fs::read(&shell_out).unwrap_or_default(),
             Vec::<u8>::new()
+        );
+    }
+
+    fn instance_key(session: &str) -> SessionKey {
+        SessionKey::new(
+            HostRef::Saved(HostId::parse("web").unwrap()),
+            RuntimeInstance::tmux(4000, 1_700_000_000),
+            RuntimeId::parse(session).unwrap(),
+        )
+    }
+
+    fn target(session: &str, pane: u32, pid: u32) -> ProcessTarget {
+        ProcessTarget {
+            key: instance_key(session),
+            pane: LaunchPane {
+                id: PaneId(pane),
+                pid,
+            },
+        }
+    }
+
+    /// The pane list says what each agent's process is: running only while a
+    /// pane of that id in that session on that server has the pid it launched
+    /// with, and an end otherwise, with a status only where the host kept one.
+    #[test]
+    fn the_pane_list_gives_each_target_a_verdict_and_makes_up_no_status() {
+        let ended = |code, signal| ProcessVerdict::Ended { code, signal };
+        let text = "Q 4000 1700000000 $1 %3 900 -\n\
+                    Q 4000 1700000000 $1 %4 901 -\n\
+                    Q 4000 1700000000 $2 %5 902 x3:\n\
+                    Q 4000 1700000000 $3 %6 903 x:9\n\
+                    Q 4000 1700000000 $4 %7 904 x:\n";
+        let lines = read_process_lines(Some(0), text).unwrap();
+        let targets = [
+            target("$1", 3, 900),
+            // Respawned: the id stays and the pid is another.
+            target("$1", 4, 7777),
+            // Dead panes the user keeps: the status and the signal.
+            target("$2", 5, 902),
+            target("$3", 6, 903),
+            // Dead with neither.
+            target("$4", 7, 904),
+            // A pane that is not listed, and a session that is not.
+            target("$1", 99, 1),
+            target("$9", 3, 900),
+        ];
+        let got: Vec<ProcessVerdict> = process_verdicts(lines.as_deref(), &targets)
+            .into_iter()
+            .map(|(_, verdict)| verdict)
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ProcessVerdict::Running,
+                ended(None, None),
+                ended(Some(3), None),
+                ended(None, Some(9)),
+                ended(None, None),
+                ended(None, None),
+                ended(None, None),
+            ]
+        );
+        // Another server (restarted: another start time) is an end for all.
+        let other = "Q 4000 1700000999 $1 %3 900 -\n";
+        let lines = read_process_lines(Some(0), other).unwrap();
+        assert_eq!(
+            process_verdicts(lines.as_deref(), &targets[..1])[0].1,
+            ended(None, None)
+        );
+        // No server runs: nothing runs.
+        let none =
+            read_process_lines(Some(1), "no server running on /tmp/tmux-1000/default\n").unwrap();
+        assert!(none.is_none());
+        assert_eq!(
+            process_verdicts(none.as_deref(), &targets[..1])[0].1,
+            ended(None, None)
+        );
+    }
+
+    #[test]
+    fn a_pane_list_out_of_shape_is_no_evidence() {
+        for (code, text) in [
+            (Some(0), ""),
+            (Some(0), "Q 4000 1700000000 $1 %3 900 -"),
+            (Some(0), "Q 4000 1700000000 $1 %3 900\n"),
+            (Some(0), "Q 4000 1700000000 $1 %3 900 - -\n"),
+            (Some(0), "Q 4000 1700000000 1 %3 900 -\n"),
+            (Some(0), "Q 4000 1700000000 $1 3 900 -\n"),
+            (Some(0), "Q 4000 1700000000 $1 %3 0 -\n"),
+            (Some(0), "Q 4000 1700000000 $1 %3 900 x3\n"),
+            (Some(0), "Q 4000 1700000000 $1 %3 900 xa:b\n"),
+            (Some(0), "Q 4000 1700000000 $1 %3 900 -\nnonsense\n"),
+            (Some(0), "MISMATCH\n"),
+            (Some(1), "something else failed\n"),
+            (Some(127), "tmux: not found\n"),
+            (None, "Q 4000 1700000000 $1 %3 900 -\n"),
+        ] {
+            assert!(read_process_lines(code, text).is_err(), "{code:?} {text:?}");
+        }
+    }
+
+    /// On a real tmux the one listing tells a running agent from one whose
+    /// process was replaced or ended, and gives the status of a dead pane only
+    /// where the user keeps it.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_real_tmux_pane_list_tells_a_running_agent_from_a_replaced_or_ended_one() {
+        const KEY: &str = "fedcba9876543210fedcba9876543210";
+        let Some(real) = RealTmux::new("process").await else {
+            return;
+        };
+        let words = ["/bin/sleep".to_owned(), "60".to_owned()];
+        let launch = Launch {
+            agent: KEY,
+            argv: &words,
+            tmux: &tmux_path(),
+        };
+        let name = SessionName::parse("agent").unwrap();
+        let (identity, named, tagged) = real
+            .launch(&name, &launch, "0123456789abcdef0123456789abcdef")
+            .await;
+        assert_eq!(tagged, Some(named));
+        let targets = [ProcessTarget {
+            key: identity.key.clone(),
+            pane: named,
+        }];
+        let verdict = |real: &RealTmux| {
+            let reply = real.tmux(&["list-panes", "-a", "-F", FORMAT_PROCESS]);
+            let lines = read_process_lines(reply.0, &reply.1).unwrap();
+            process_verdicts(lines.as_deref(), &targets)[0].1
+        };
+        // The same text the app's command prints, read from this server.
+        assert_eq!(verdict(&real), ProcessVerdict::Running);
+        // Replaced in place: the id stays, the process is another.
+        real.tmux(&[
+            "respawn-pane",
+            "-k",
+            "-t",
+            &named.id.to_string(),
+            "/bin/sleep",
+            "50",
+        ]);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            verdict(&real),
+            ProcessVerdict::Ended {
+                code: None,
+                signal: None
+            }
+        );
+        // Ended and kept by the user's setting: the status is there.
+        let second = SessionName::parse("second").unwrap();
+        let words = ["/bin/sh".to_owned(), "-c".to_owned(), "exit 3".to_owned()];
+        let launch = Launch {
+            agent: KEY,
+            argv: &words,
+            tmux: &tmux_path(),
+        };
+        real.tmux(&["set-option", "-g", "remain-on-exit", "on"]);
+        let (identity, named) = real
+            .launch_unread(&second, &launch, "11111111111111111111111111111111")
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let targets = [ProcessTarget {
+            key: identity.key,
+            pane: named,
+        }];
+        let reply = real.tmux(&["list-panes", "-a", "-F", FORMAT_PROCESS]);
+        let lines = read_process_lines(reply.0, &reply.1).unwrap();
+        assert_eq!(
+            process_verdicts(lines.as_deref(), &targets)[0].1,
+            ProcessVerdict::Ended {
+                code: Some(3),
+                signal: None
+            }
+        );
+        // Without that setting the session is gone with its pane: an end with no
+        // status, which is all the host knows.
+        real.tmux(&["set-option", "-g", "remain-on-exit", "off"]);
+        real.tmux(&["kill-session", "-t", targets[0].key.runtime_id.as_str()]);
+        let reply = real.tmux(&["list-panes", "-a", "-F", FORMAT_PROCESS]);
+        let lines = read_process_lines(reply.0, &reply.1).unwrap();
+        assert_eq!(
+            process_verdicts(lines.as_deref(), &targets)[0].1,
+            ProcessVerdict::Ended {
+                code: None,
+                signal: None
+            }
         );
     }
 
