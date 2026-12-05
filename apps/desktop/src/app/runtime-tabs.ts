@@ -80,6 +80,11 @@ interface Record {
   active: number | undefined;
   /** The pane each shown window has. */
   shown: Map<number, PaneId>;
+  /**
+   * The selection that started last: each choice of a window takes the next
+   * number, and what a lookup for an older one answers is discarded.
+   */
+  selection: number;
   ended: boolean;
   /** The pane that is attaching the key again after its link returned. */
   reattaching?: PaneId | undefined;
@@ -241,6 +246,7 @@ export class RuntimeTabs {
       total: 0,
       active: undefined,
       shown: new Map(),
+      selection: 0,
       ended: false,
       ...(spec.detached === true ? { detached: true } : {}),
     });
@@ -319,6 +325,7 @@ export class RuntimeTabs {
         total: 0,
         active: undefined,
         shown: new Map(),
+        selection: 0,
         ended: false,
       };
       this.#byKey.set(text, record);
@@ -652,7 +659,10 @@ export class RuntimeTabs {
    * that answers is the one shown: the pane id a bar entry holds is a copy
    * that another client may have made stale, and is never used to attach.
    */
-  switchWindow(tabId: string, window: number): Promise<"shown" | "gone" | "unavailable"> {
+  switchWindow(
+    tabId: string,
+    window: number,
+  ): Promise<"shown" | "gone" | "unavailable" | "superseded"> {
     return this.showWindow(tabId, { window });
   }
 
@@ -733,7 +743,7 @@ export class RuntimeTabs {
     tabId: string,
     offered: { window: number },
     from?: string,
-  ): Promise<"shown" | "gone" | "unavailable"> {
+  ): Promise<"shown" | "gone" | "unavailable" | "superseded"> {
     const record = this.#recordOfTab(tabId);
     const client = this.#host.client;
     if (!record || record.control === undefined || !client) return "unavailable";
@@ -741,10 +751,15 @@ export class RuntimeTabs {
     // before anything is asked or replaced: its pane id means nothing here.
     if (from !== undefined && from !== clientKey(record)) return "unavailable";
     const control = record.control;
+    // Taken before anything is awaited: a later choice of any window, from the
+    // bar or the list, outdates this one wherever it is when the host answers.
+    record.selection += 1;
+    const mine = record.selection;
     let view: TabWindowView;
     try {
       view = await client.resolveWindow(control, offered.window);
     } catch (error) {
+      if (record.selection !== mine) return "superseded";
       if (error instanceof SessionCommandError && error.code === "window_gone") {
         // Closed on the host: its entry goes, and the count with it.
         const listed = record.windows.length;
@@ -757,6 +772,9 @@ export class RuntimeTabs {
       }
       throw error;
     }
+    // A newer choice was made while the host answered: this answer touches
+    // neither the record, the bar nor the focus.
+    if (record.selection !== mine) return "superseded";
     // The client may have ended or been replaced while the host answered.
     if (record.control !== control || !this.#owns(record)) return "unavailable";
     // The entry takes the pane and the name the host answered with, whether it

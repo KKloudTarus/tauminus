@@ -23,6 +23,7 @@ const commands = vi.hoisted(() => ({
   runtimeAttach: vi.fn<typeof wireCommands.runtimeAttach>(),
   runtimeCreate: vi.fn<typeof wireCommands.runtimeCreate>(),
   runtimePaneAttach: vi.fn<typeof wireCommands.runtimePaneAttach>(),
+  runtimeWindowResolve: vi.fn<typeof wireCommands.runtimeWindowResolve>(),
   runtimeDetach: vi
     .fn<typeof wireCommands.runtimeDetach>()
     .mockResolvedValue({ status: "ok", data: null }),
@@ -436,8 +437,54 @@ describe("opening a saved host", () => {
     await expect(
       tauriSessions.open(spec, SIZE, { onOutput: () => {}, onExit: () => {} }),
     ).resolves.toMatchObject({ id: 64 });
-    expect(commands.runtimePaneAttach.mock.calls[0]?.slice(0, 3)).toEqual([5, 3, SIZE]);
+    expect(commands.runtimePaneAttach.mock.calls[0]?.slice(0, 4)).toEqual([5, 2, 3, SIZE]);
     expect(commands.hostOpenBegin).not.toHaveBeenCalled();
+  });
+
+  it("resolves the window again once when the backend finds another pane in it", async () => {
+    commands.runtimePaneAttach
+      .mockResolvedValueOnce({
+        status: "error",
+        error: { code: "window_changed", message: "swapped" },
+      })
+      .mockResolvedValueOnce(ok(65));
+    commands.runtimeWindowResolve.mockResolvedValueOnce(ok({ window: 2, pane: 9, name: "w" }));
+    const spec: SessionSpec = { ...TMUX, control: 5, window: 2, pane: 3 };
+    await expect(
+      tauriSessions.open(spec, SIZE, { onOutput: () => {}, onExit: () => {} }),
+    ).resolves.toMatchObject({ id: 65 });
+    expect(commands.runtimeWindowResolve.mock.calls).toEqual([[5, 2]]);
+    expect(commands.runtimePaneAttach.mock.calls.map((c) => c.slice(0, 3))).toEqual([
+      [5, 2, 3],
+      [5, 2, 9],
+    ]);
+  });
+
+  it("fails with window_gone when the window closed after the swap", async () => {
+    commands.runtimePaneAttach.mockResolvedValueOnce({
+      status: "error",
+      error: { code: "window_changed", message: "swapped" },
+    });
+    commands.runtimeWindowResolve.mockResolvedValueOnce({
+      status: "error",
+      error: { code: "window_gone", message: "gone" },
+    });
+    const spec: SessionSpec = { ...TMUX, control: 5, window: 2, pane: 3 };
+    await expect(
+      tauriSessions.open(spec, SIZE, { onOutput: () => {}, onExit: () => {} }),
+    ).rejects.toMatchObject({ code: "window_gone" });
+    expect(commands.runtimePaneAttach).toHaveBeenCalledOnce();
+  });
+
+  it("does not retry twice when the second attach also finds another pane", async () => {
+    const changed = { status: "error", error: { code: "window_changed", message: "x" } } as const;
+    commands.runtimePaneAttach.mockResolvedValueOnce(changed).mockResolvedValueOnce(changed);
+    commands.runtimeWindowResolve.mockResolvedValueOnce(ok({ window: 2, pane: 9, name: "w" }));
+    const spec: SessionSpec = { ...TMUX, control: 5, window: 2, pane: 3 };
+    await expect(
+      tauriSessions.open(spec, SIZE, { onOutput: () => {}, onExit: () => {} }),
+    ).rejects.toMatchObject({ code: "window_changed" });
+    expect(commands.runtimePaneAttach).toHaveBeenCalledTimes(2);
   });
 });
 

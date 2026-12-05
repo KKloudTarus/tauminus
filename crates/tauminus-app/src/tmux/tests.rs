@@ -3437,3 +3437,244 @@ mod real {
         .await;
     }
 }
+
+/// Another tmux client swaps the panes of two windows on the host and tmux
+/// sends the layout of both windows.
+async fn swap_on_host(world: &World, control: ControlId, a: u32, b: u32) {
+    {
+        let mut state = world.tmux.state();
+        let (ia, ib) = (
+            state
+                .windows
+                .iter()
+                .position(|w| w.starts_with(&format!("@{a} ")))
+                .unwrap(),
+            state
+                .windows
+                .iter()
+                .position(|w| w.starts_with(&format!("@{b} ")))
+                .unwrap(),
+        );
+        let (la, lb) = (state.windows[ia].clone(), state.windows[ib].clone());
+        let split = |line: &str| -> (String, String) {
+            let mut parts = line.splitn(4, ' ');
+            let _ = parts.next();
+            let pane = parts.next().unwrap().to_owned();
+            let rest = format!("{} {}", parts.next().unwrap(), parts.next().unwrap());
+            (pane, rest)
+        };
+        let ((pa, ra), (pb, rb)) = (split(&la), split(&lb));
+        state.windows[ia] = format!("@{a} {pb} {ra}");
+        state.windows[ib] = format!("@{b} {pa} {rb}");
+    }
+    // tmux tells each window its layout, which now names the other pane.
+    for window in [a, b] {
+        let pane = host_pane_of(world, window).0;
+        world
+            .tmux
+            .emit(
+                format!(
+                    "%layout-change @{window} b25f,100x30,0,0,{pane} b25f,100x30,0,0,{pane} *\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+    }
+    let host_pane = host_pane_of(world, a);
+    until("the swap is noticed", || {
+        lock(&lock(&world.tmuxes.controls)[&control].windows)
+            .get(&WindowId(a))
+            .is_none_or(|bound| *bound == host_pane)
+    })
+    .await;
+}
+
+fn host_pane_of(world: &World, window: u32) -> PaneId {
+    let state = world.tmux.state();
+    let line = state
+        .windows
+        .iter()
+        .find(|w| w.starts_with(&format!("@{window} ")))
+        .unwrap();
+    let pane = line.split(' ').nth(1).unwrap();
+    PaneId(pane.trim_start_matches('%').parse().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attach_by_a_pane_the_window_gave_up_is_refused_and_a_new_lookup_attaches_the_windows_pane()
+ {
+    let lines = many_windows(400);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    let opened = full_with_the_oldest_extra(&world).await;
+    let control = opened.control;
+    // The page loads drop window 300: the attach has to ask the host.
+    page_load(&world, control).await;
+    assert!(!lock(&lock(&world.tmuxes.controls)[&control].windows).contains_key(&WindowId(300)));
+    // The bar resolved window 300 to pane 300. Another client then swaps its
+    // pane with window 299's, before the attach reaches the backend.
+    swap_on_host(&world, control, 300, 299).await;
+    let sink = Sink::default();
+    let refused = world
+        .tmuxes
+        .attach_window(
+            control,
+            WindowId(300),
+            PaneId(300),
+            TerminalSize::default(),
+            sink.clone(),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(TmuxError::WindowChanged)),
+        "{refused:?}"
+    );
+    // Window 299 never got a session of the pane it just lost to it.
+    assert_eq!(sink.text(), "");
+    // The window is resolved again by its id and its own pane is attached.
+    let again = world
+        .tmuxes
+        .resolve_window(control, WindowId(300))
+        .await
+        .unwrap();
+    assert_eq!(again.pane, PaneId(299));
+    let id = world
+        .tmuxes
+        .attach_window(
+            control,
+            WindowId(300),
+            again.pane,
+            TerminalSize::default(),
+            sink,
+        )
+        .await
+        .unwrap();
+    world.sessions.close(id).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_that_closed_after_the_swap_is_gone_not_changed() {
+    let lines = many_windows(400);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    let opened = full_with_the_oldest_extra(&world).await;
+    page_load(&world, opened.control).await;
+    world
+        .tmux
+        .state()
+        .windows
+        .retain(|w| !w.starts_with("@300 "));
+    let refused = world
+        .tmuxes
+        .attach_window(
+            opened.control,
+            WindowId(300),
+            PaneId(300),
+            TerminalSize::default(),
+            Sink::default(),
+        )
+        .await;
+    assert!(matches!(refused, Err(TmuxError::WindowGone)), "{refused:?}");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Swap {
+    Resolve,
+    Evict,
+    Other,
+    Attach,
+    Reresolve,
+}
+
+const SWAPS: [Swap; 5] = [
+    Swap::Resolve,
+    Swap::Evict,
+    Swap::Other,
+    Swap::Attach,
+    Swap::Reresolve,
+];
+
+/// One ordering of the bar's lookup, the eviction of the window's entry, a
+/// swap of its pane by another client, the attach and the lookup again. The
+/// rule: the pane an attach opens is the one the host gives window 300 at that
+/// moment, and an attach by any other pane is refused as changed.
+async fn run_swaps(moves: &[Swap]) {
+    let lines = many_windows(400);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    let opened = full_with_the_oldest_extra(&world).await;
+    let control = opened.control;
+    // What the bar holds for window 300: the pane its list offered.
+    let mut hint = PaneId(300);
+    let mut refused = false;
+    for mv in moves {
+        match mv {
+            Swap::Resolve => {
+                hint = world
+                    .tmuxes
+                    .resolve_window(control, WindowId(300))
+                    .await
+                    .unwrap()
+                    .pane;
+            }
+            Swap::Evict => page_load(&world, control).await,
+            Swap::Other => swap_on_host(&world, control, 300, 299).await,
+            Swap::Reresolve => {
+                if refused {
+                    hint = world
+                        .tmuxes
+                        .resolve_window(control, WindowId(300))
+                        .await
+                        .unwrap()
+                        .pane;
+                    refused = false;
+                }
+            }
+            Swap::Attach => {
+                let host = host_pane_of(&world, 300);
+                let result = world
+                    .tmuxes
+                    .attach_window(
+                        control,
+                        WindowId(300),
+                        hint,
+                        TerminalSize::default(),
+                        Sink::default(),
+                    )
+                    .await;
+                let label = format!("{moves:?}: hint {hint:?}, host {host:?}: {result:?}");
+                match result {
+                    Ok(id) => {
+                        assert_eq!(hint, host, "{label}");
+                        world.sessions.close(id).unwrap();
+                    }
+                    Err(TmuxError::WindowChanged) => {
+                        assert_ne!(hint, host, "{label}");
+                        refused = true;
+                    }
+                    Err(other) => panic!("{label}: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_ordering_of_a_lookup_an_eviction_a_swap_and_an_attach_opens_the_windows_own_pane() {
+    let mut frontier: Vec<Vec<Swap>> = vec![vec![]];
+    let mut checked = 0;
+    for _length in 1..=5 {
+        let mut next = Vec::new();
+        for prefix in &frontier {
+            for mv in SWAPS {
+                let mut sequence = prefix.clone();
+                sequence.push(mv);
+                run_swaps(&sequence).await;
+                checked += 1;
+                next.push(sequence);
+            }
+        }
+        frontier = next;
+    }
+    assert_eq!(checked, 5 + 25 + 125 + 625 + 3125);
+}

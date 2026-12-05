@@ -2571,7 +2571,13 @@ async fn phase_active_window_close(rig: &AttachRig) {
     assert_eq!(control.windows.len(), 3);
     let shown = control.windows[0].clone();
     rig.tmux
-        .attach_pane(control.control, shown.pane, SIZE(), Collect::default())
+        .attach_window(
+            control.control,
+            shown.window,
+            shown.pane,
+            SIZE(),
+            Collect::default(),
+        )
         .await
         .unwrap();
     rig.isolated
@@ -2608,7 +2614,13 @@ async fn phase_active_window_close(rig: &AttachRig) {
     // The replacement attaches on the same client.
     let next = control.windows[1].clone();
     rig.tmux
-        .attach_pane(control.control, next.pane, SIZE(), Collect::default())
+        .attach_window(
+            control.control,
+            next.window,
+            next.pane,
+            SIZE(),
+            Collect::default(),
+        )
         .await
         .expect("another window shows on the client that stayed");
     rig.tmux.detach(control.control).unwrap();

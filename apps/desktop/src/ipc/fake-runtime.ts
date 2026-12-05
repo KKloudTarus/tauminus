@@ -100,6 +100,8 @@ const log: string[] = [];
 let checkFailure: string | null = null;
 /** Window lookups wait for `releaseResolves`. */
 let holdingResolves = false;
+/** Runs between a pane being chosen for a window and the attach, as another client acts then. */
+let beforeAttach: ((control: number, window: number) => void) | undefined;
 const resolveWaiters: (() => void)[] = [];
 /** Page requests wait for `releasePages`. */
 let holdingPages = false;
@@ -192,6 +194,7 @@ export const fakeRuntimeControls = {
     holdingPages = false;
     pageWaiters.length = 0;
     holdingResolves = false;
+    beforeAttach = undefined;
     resolveWaiters.length = 0;
     nextControl = 1;
   },
@@ -286,6 +289,26 @@ export const fakeRuntimeControls = {
     if (announce) client.topology?.({ kind: "window", window, pane, name: found.name });
   },
   /**
+   * Another tmux client swaps the panes of two windows (`swap-pane`): each
+   * keeps its place and takes the other's pane. Nothing tells the view.
+   */
+  swapPanes(control: number, windowA: number, windowB: number) {
+    const client = controls.get(control);
+    if (!client?.alive) return;
+    const windows = host(client.host).sessions.find((s) => s.id === client.session)?.windows;
+    const a = windows?.find((w) => w.index === windowA);
+    const b = windows?.find((w) => w.index === windowB);
+    if (!a || !b) return;
+    const paneA = paneOf(a);
+    a.pane = paneOf(b);
+    b.pane = paneA;
+    for (const index of [windowA, windowB]) {
+      client.shown.delete(index);
+      for (const free of client.waiting.get(index) ?? []) free();
+      client.waiting.delete(index);
+    }
+  },
+  /**
    * Gives a session of the host `count` windows in all, named `w<index>`:
    * before it is attached, to test a session past the bar's limit.
    */
@@ -309,6 +332,18 @@ export const fakeRuntimeControls = {
   },
   releaseResolves() {
     for (const answer of resolveWaiters.splice(0)) answer();
+  },
+  /** `hook` runs once per attach, before the host checks the window's pane. */
+  onAttach(hook: ((control: number, window: number) => void) | undefined) {
+    beforeAttach = hook;
+  },
+  /** Answers only the `nth` lookup that waits, in request order, so replies can arrive reversed. */
+  releaseResolve(nth: number) {
+    resolveWaiters.splice(nth, 1)[0]?.();
+  },
+  /** How many lookups wait. */
+  waitingResolves(): number {
+    return resolveWaiters.length;
   },
   /** Answers every page request that waited. */
   releasePages() {
@@ -394,8 +429,10 @@ async function showWindow(
     .sessions.find((s) => s.id === client.session)
     ?.windows.find((w) => w.index === window);
   log.push(`show ${clientId} ${window} %${pane ?? "?"}`);
+  // The window must hold the pane asked for, as the backend checks under its
+  // lock: a swap by another client shows as `window_changed`.
   if (current && pane !== undefined && pane !== paneOf(current)) {
-    throw fail("not_found", "no such tmux pane");
+    throw fail("window_changed", "that tmux window has another pane now");
   }
   if (window >= MAX_WINDOWS && !client.extras.includes(window)) {
     throw fail("not_found", "no such tmux pane");
@@ -478,7 +515,22 @@ export const fakeRuntime = {
     void size;
     const state = host(spec.hostId);
     if (spec.kind === "runtime" && spec.control !== undefined && spec.window !== undefined) {
-      return await showWindow(spec.hostId, spec.control, spec.window, spec.pane, newShell, events);
+      const { control, window, pane } = spec;
+      beforeAttach?.(control, window);
+      try {
+        return await showWindow(spec.hostId, control, window, pane, newShell, events);
+      } catch (error) {
+        // As the real client does once: the window is looked up again by its id
+        // and the pane the host reports is attached.
+        if (!(error instanceof SessionCommandError) || error.code !== "window_changed") throw error;
+        const client = controls.get(control);
+        const found = host(spec.hostId)
+          .sessions.find((s) => s.id === client?.session)
+          ?.windows.find((w) => w.index === window);
+        log.push(`resolve ${control} ${window}`);
+        if (!found) throw fail("window_gone", "that tmux window no longer exists");
+        return await showWindow(spec.hostId, control, window, paneOf(found), newShell, events);
+      }
     }
     // The backend answers after a round trip.
     await new Promise((resolve) => setTimeout(resolve, 5));

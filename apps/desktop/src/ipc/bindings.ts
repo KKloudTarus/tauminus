@@ -72,8 +72,12 @@ export const commands = {
 	 *  (`already_exists`), never joined.
 	 */
 	runtimeCreate: (id: string, attempt: number, request: RuntimeCreateRequest, size: GridSize, onTopology: Channel<TopologyView>, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<RuntimeAttachedView, RuntimeCreateError>(__TAURI_INVOKE("runtime_create", { id, attempt, request, size, onTopology, onOutput, onExit, onPrompt })),
-	/**  Shows `pane` of control client `control` in a session of its own. */
-	runtimePaneAttach: (control: number, pane: number, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("runtime_pane_attach", { control, pane, size, onOutput, onExit })),
+	/**
+	 *  Shows `pane` of `window` of control client `control` in a session of its
+	 *  own. The window must hold the pane: otherwise `window_changed`, and nothing
+	 *  is shown.
+	 */
+	runtimePaneAttach: (control: number, window: number, pane: number, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("runtime_pane_attach", { control, window, pane, size, onOutput, onExit })),
 	/**  A new window in the attached session; it comes back as a topology event. */
 	runtimeWindowNew: (control: number) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_window_new", { control })),
 	/**
@@ -1044,7 +1048,9 @@ export type EnvSpec = {
  */
 export type ErrorCode = "invalid_argument" | "not_found" | 
 /**  A tmux window a list offered is closed on the host now. */
-"window_gone" | "limit_reached" | "launch_failed" | 
+"window_gone" | 
+/**  A tmux window holds another pane than the one the view asked for. */
+"window_changed" | "limit_reached" | "launch_failed" | 
 /**  Could not reach the host: DNS, refused, timeout, proxy, or network. */
 "connect_failed" | 
 /**  The host key differs from the one on record. Never offered for trust. */

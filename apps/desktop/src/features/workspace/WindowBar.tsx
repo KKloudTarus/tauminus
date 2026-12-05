@@ -165,6 +165,9 @@ function WindowList({
         if (result === "shown") {
           onClose();
           shell.focusActivePane();
+        } else if (result === "superseded") {
+          // A newer choice took over: it closes the list and moves the focus.
+          return;
         } else if (result === "gone") {
           setFound((before) => ({
             ...before,

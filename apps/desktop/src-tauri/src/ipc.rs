@@ -87,6 +87,8 @@ pub(crate) enum ErrorCode {
     NotFound,
     /// A tmux window a list offered is closed on the host now.
     WindowGone,
+    /// A tmux window holds another pane than the one the view asked for.
+    WindowChanged,
     LimitReached,
     LaunchFailed,
     /// Could not reach the host: DNS, refused, timeout, proxy, or network.

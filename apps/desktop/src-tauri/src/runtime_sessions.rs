@@ -74,6 +74,7 @@ impl From<TmuxError> for CommandError {
             | TmuxError::NotStarted => ErrorCode::Unsupported,
             TmuxError::Refused(_) => ErrorCode::ProtocolError,
             TmuxError::WindowGone => ErrorCode::WindowGone,
+            TmuxError::WindowChanged => ErrorCode::WindowChanged,
             TmuxError::Ended | TmuxError::NoSuchPane | TmuxError::AttachUnavailable(_) => {
                 ErrorCode::NotFound
             }
@@ -571,12 +572,15 @@ fn ssh_hosts<R: tauri::Runtime>(
         })
 }
 
-/// Shows `pane` of control client `control` in a session of its own.
+/// Shows `pane` of `window` of control client `control` in a session of its
+/// own. The window must hold the pane: otherwise `window_changed`, and nothing
+/// is shown.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn runtime_pane_attach(
     tmux: State<'_, Arc<TmuxSessions>>,
     control: u32,
+    window: u32,
     pane: u32,
     size: GridSize,
     on_output: Channel<OutputChunk>,
@@ -587,7 +591,13 @@ pub(crate) async fn runtime_pane_attach(
         exit: on_exit,
     };
     let session = tmux
-        .attach_pane(control_id(control), PaneId(pane), size.try_into()?, sink)
+        .attach_window(
+            control_id(control),
+            WindowId(window),
+            PaneId(pane),
+            size.try_into()?,
+            sink,
+        )
         .await?;
     SessionHandle::try_from(session)
 }

@@ -142,6 +142,9 @@ pub enum TmuxError {
     /// The window a list offered is closed on the host now.
     #[error("that tmux window no longer exists")]
     WindowGone,
+    /// The window holds another pane now: another client moved it.
+    #[error("that tmux window has another pane now")]
+    WindowChanged,
     #[error("{0}")]
     AttachUnavailable(String),
     /// A create made the session, and a later step failed: the probe, the
@@ -237,6 +240,16 @@ enum HandoffStep {
     AfterList,
     /// The pin found no pane, and the window is about to be looked up again.
     AfterTrack,
+}
+
+/// Whether the host lists `pane` for the window it was asked about: the
+/// binding an attach is checked against when it has to look the window up.
+fn holds_pane(found: &WindowInfo, pane: PaneId) -> Result<(), TmuxError> {
+    if found.pane == pane {
+        Ok(())
+    } else {
+        Err(TmuxError::WindowChanged)
+    }
 }
 
 /// How many times a dropped pane's window is looked up and tracked again.
@@ -757,25 +770,35 @@ impl TmuxSessions {
         controls.get(&id).cloned().ok_or(TmuxError::Ended)
     }
 
-    /// Shows `pane` in a session of its own, which streams to `sink`: its
-    /// screen first, as tmux has it, then what it prints.
-    pub async fn attach_pane(
+    /// Shows `pane` of `window` in a session of its own, which streams to
+    /// `sink`: its screen first, as tmux has it, then what it prints. The pane
+    /// is shown only as the pane of that window: where the tracking entry binds
+    /// the window to another pane, or the host lists another pane for it, the
+    /// answer is [`TmuxError::WindowChanged`] and nothing is attached, so a
+    /// pane another client moved to another window is never shown for this one.
+    ///
+    /// # Errors
+    /// [`TmuxError::WindowChanged`] when the window does not hold `pane`,
+    /// [`TmuxError::WindowGone`] when it is closed, and those of the attach.
+    pub async fn attach_window(
         &self,
         id: ControlId,
+        window: WindowId,
         pane: PaneId,
         size: TerminalSize,
         sink: impl OutputSink,
     ) -> Result<SessionId, TmuxError> {
         let control = self.control(id)?;
         self.handoff(HandoffStep::BeforeLookup).await;
-        // The pane is pinned in the step that finds it, so a page read
-        // meanwhile cannot drop it between the lookup and the attach. One the
-        // list offered may have been dropped to make room for others: it is
-        // looked up and tracked again, pinned as it is tracked. A window that
-        // closed since is gone.
-        let pinned = match control.pin(pane) {
+        // The pane is pinned in the step that checks that it is the window's,
+        // so a page read meanwhile cannot drop it between the lookup and the
+        // attach. One the list offered may have been dropped to make room for
+        // others: the window is looked up by its id and tracked again, pinned
+        // as it is tracked, and only the pane the host reports for it is
+        // accepted. A window that closed since is gone.
+        let pinned = match control.pin_bound(window, pane)? {
             Some(pin) => pin,
-            None => self.track_pane(&control, pane).await?,
+            None => self.track_window_pane(&control, window, pane).await?,
         };
         let shared = Arc::clone(&pinned.0);
         self.handoff(HandoffStep::Pinned).await;
@@ -877,6 +900,27 @@ impl TmuxSessions {
         state.behind = false;
         state.epoch += 1;
         Ok((state.epoch, state.life.generation))
+    }
+
+    /// For tests that know the pane and not its window: the window the pane is
+    /// tracked for, else the one of the same number.
+    #[cfg(test)]
+    async fn attach_pane(
+        &self,
+        id: ControlId,
+        pane: PaneId,
+        size: TerminalSize,
+        sink: impl OutputSink,
+    ) -> Result<SessionId, TmuxError> {
+        let window = {
+            let control = self.control(id)?;
+            let windows = lock(&control.windows);
+            windows
+                .iter()
+                .find(|(_, bound)| **bound == pane)
+                .map_or(WindowId(pane.0), |(window, _)| *window)
+        };
+        self.attach_window(id, window, pane, size, sink).await
     }
 
     /// A point of the attach where a test lets another task act.
@@ -1006,36 +1050,33 @@ impl TmuxSessions {
         Ok(shown)
     }
 
-    /// Tracks the window that holds `pane`, found in tmux's list now.
+    /// Tracks `window`, looked up by its id in tmux's list now, and pins its
+    /// pane. A pane id alone is never accepted: the pane the host reports for
+    /// the window must be `pane`, else the window has changed.
     ///
-    /// The window is looked up by its pane the first time and by its id after
-    /// that. When the tracked entry is gone by the time it is pinned, the
-    /// window is looked up and tracked again, up to [`TRACK_TRIES`] times:
-    /// only a window that tmux no longer lists is gone, and a live one is
-    /// never refused as a missing pane.
-    async fn track_pane(&self, control: &Control, pane: PaneId) -> Result<PanePin, TmuxError> {
-        let mut window: Option<WindowId> = None;
+    /// When the tracked entry is gone by the time it is pinned, the window is
+    /// looked up and tracked again, up to [`TRACK_TRIES`] times: only a window
+    /// that tmux no longer lists is gone, and a live one is never refused as a
+    /// missing pane.
+    async fn track_window_pane(
+        &self,
+        control: &Control,
+        window: WindowId,
+        pane: PaneId,
+    ) -> Result<PanePin, TmuxError> {
         for _ in 0..TRACK_TRIES {
             self.handoff(HandoffStep::BeforeList).await;
-            let found = match window {
-                None => control
-                    .ask(TmuxCommand::ListWindows)
-                    .await?
-                    .iter()
-                    .filter_map(|line| WindowInfo::parse(line))
-                    .find(|w| w.pane == pane),
-                Some(id) => control
-                    .ask(TmuxCommand::ListWindow { window: id })
-                    .await?
-                    .iter()
-                    .filter_map(|line| WindowInfo::parse(line))
-                    .find(|w| w.window == id),
-            }
-            .ok_or(TmuxError::WindowGone)?;
-            window = Some(found.window);
+            let found = control
+                .ask(TmuxCommand::ListWindow { window })
+                .await?
+                .iter()
+                .filter_map(|line| WindowInfo::parse(line))
+                .find(|w| w.window == window)
+                .ok_or(TmuxError::WindowGone)?;
             if found.panes != 1 {
                 return Err(TmuxError::Split);
             }
+            holds_pane(&found, pane)?;
             self.handoff(HandoffStep::AfterList).await;
             let shown = TabWindow {
                 window: found.window,
@@ -1160,6 +1201,19 @@ impl Control {
         Ok(held)
     }
 
+    /// Holds `pane` as the pane of `window`, in one step under the tracking
+    /// lock: the window must be tracked with this pane. `Ok(None)` when it is
+    /// not tracked (the caller looks the window up by its id), and
+    /// [`TmuxError::WindowChanged`] when the window is tracked with another.
+    fn pin_bound(&self, window: WindowId, pane: PaneId) -> Result<Option<PanePin>, TmuxError> {
+        let _tracking = lock(&self.extras);
+        match lock(&self.windows).get(&window).copied() {
+            Some(bound) if bound == pane => Ok(self.pin(pane)),
+            Some(_) => Err(TmuxError::WindowChanged),
+            None => Ok(None),
+        }
+    }
+
     /// Holds the tracked pane `pane`, if there is one, in the step that finds
     /// it: eviction takes the same lock to check and to drop.
     fn pin(&self, pane: PaneId) -> Option<PanePin> {
@@ -1206,7 +1260,13 @@ impl Control {
                 in_use,
             )
         };
-        let previous = lock(&self.windows).insert(window.window, window.pane);
+        let previous = {
+            let mut windows = lock(&self.windows);
+            // Another client moved the pane to this window: no other window is
+            // bound to it any more.
+            windows.retain(|other, bound| *other == window.window || *bound != window.pane);
+            windows.insert(window.window, window.pane)
+        };
         // The window had another pane, which another client replaced: its
         // entry goes, when no attach holds it and no session shows it, so it
         // is not kept for a pane that is retired.

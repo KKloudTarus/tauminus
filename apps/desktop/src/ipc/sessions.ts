@@ -305,6 +305,26 @@ async function withHostOpen<T>(
   }
 }
 
+/**
+ * Shows `pane` as the pane of `window`. When the window holds another pane by
+ * now (another client moved it), the host is asked for the window by its id
+ * once, and the pane it reports is shown. A window that closed since answers
+ * `window_gone`.
+ */
+async function attachWindowPane(
+  control: number,
+  window: number,
+  pane: number,
+  size: GridSize,
+  channels: () => readonly [Channel<ArrayBuffer>, Channel<SessionExit>],
+): CommandResult<number> {
+  const first = await commands.runtimePaneAttach(control, window, pane, size, ...channels());
+  if (first.status === "ok" || first.error.code !== "window_changed") return first;
+  const found = await commands.runtimeWindowResolve(control, window);
+  if (found.status === "error") return { status: "error", error: found.error };
+  return commands.runtimePaneAttach(control, window, found.data.pane, size, ...channels());
+}
+
 export const tauriSessions: SessionClient = {
   async open(spec, size, events) {
     if (spec.kind === "unavailable") {
@@ -320,7 +340,9 @@ export const tauriSessions: SessionClient = {
     const prompts = () => promptChannel(events.onPrompt);
     let opening: CommandResult<number>;
     if (spec.kind === "runtime" && spec.control !== undefined && spec.pane !== undefined) {
-      opening = commands.runtimePaneAttach(spec.control, spec.pane, size, ...channels());
+      // The window is named with its pane: the backend shows the pane only as
+      // that window's.
+      opening = attachWindowPane(spec.control, spec.window ?? 0, spec.pane, size, channels);
     } else if (spec.kind === "runtime" || spec.kind === "runtime-new") {
       opening = openRuntime(spec, size, channels, events);
     } else if (spec.kind === "local") {
@@ -469,7 +491,7 @@ async function openRuntime(
       if (overflow) void detach();
     };
     signal?.addEventListener("abort", abort, { once: true });
-    const attached = await commands.runtimePaneAttach(control, first.pane, size, ...channels());
+    const attached = await attachWindowPane(control, first.window, first.pane, size, channels);
     if (signal?.aborted || overflow) {
       if (attached.status === "ok")
         await commands.sessionClose(attached.data).catch(openCleanupFailed);

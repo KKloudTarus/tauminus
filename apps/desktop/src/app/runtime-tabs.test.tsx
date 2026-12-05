@@ -1856,3 +1856,161 @@ describe("the notice for dropped settings", () => {
     expect(app.migration?.getSnapshot()).toBeUndefined();
   });
 });
+
+describe("a pane swap between resolving a window and attaching it", () => {
+  it("never shows the pane of the other window", async () => {
+    const { app, tabId, bar, control } = await attachedWith(8);
+    const focused = () => app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    // Window 5 holds pane 6 and window 1 pane 2. Another client swaps them
+    // after the lookup answered and before the attach reaches the host.
+    let swapped = false;
+    fakeRuntimeControls.onAttach((c, window) => {
+      if (window !== 5 || swapped) return;
+      swapped = true;
+      fakeRuntimeControls.swapPanes(c, 5, 1);
+    });
+    const before = shows().length;
+    await app.runtimeTabs.switchWindow(tabId, 5);
+    await waitFor(() => expect(bar()?.active).toBe(5));
+    await waitFor(() => expect(focused().getStatus().kind).toBe("running"));
+    const asked = shows().slice(before);
+    // The old pane of window 5 was refused for it; its own pane now was attached.
+    expect(asked.filter((c) => c.endsWith(" 5 %6"))).toHaveLength(1);
+    expect(asked.some((c) => c.endsWith(" 5 %2"))).toBe(true);
+    expect(fakeRuntimeControls.commands().filter((c) => c.endsWith(" 1 %6"))).toHaveLength(0);
+    expect(swapped).toBe(true);
+    void control;
+  });
+});
+
+const focusedScreen = (app: AppShell) =>
+  screen(app.workspace.terminal(app.workspace.activeTab!.focused)!);
+const lookupsWaiting = (count: number) =>
+  waitFor(() => expect(fakeRuntimeControls.waitingResolves()).toBe(count));
+
+describe("a window chosen while an earlier choice is still being looked up", () => {
+  it("keeps the later choice when the earlier answer arrives last, from the bar", async () => {
+    const { app, tabId, bar } = await attachedWith(8);
+    fakeRuntimeControls.holdResolves(true);
+    barButton(1)!.click();
+    barButton(5)!.click();
+    await waitFor(() => expect(fakeRuntimeControls.waitingResolves()).toBe(2));
+    fakeRuntimeControls.releaseResolve(1);
+    await waitFor(() => expect(bar()?.active).toBe(5));
+    await waitFor(() => expect(focusedScreen(app)).toContain("window 5"));
+    const asked = shows().length;
+    fakeRuntimeControls.releaseResolve(0);
+    await settle();
+    await settle();
+    expect(bar()?.active).toBe(5);
+    expect(focusedScreen(app)).toContain("window 5");
+    expect(
+      shows()
+        .slice(asked)
+        .filter((c) => / 1 %/.test(c)),
+    ).toHaveLength(0);
+    void tabId;
+  });
+
+  it("keeps the later choice when the earlier attach had already started", async () => {
+    const { app, bar } = await attachedWith(8);
+    fakeRuntimeControls.holdResolves(true);
+    barButton(1)!.click();
+    await waitFor(() => expect(fakeRuntimeControls.waitingResolves()).toBe(1));
+    fakeRuntimeControls.releaseResolve(0);
+    await waitFor(() => expect(bar()?.active).toBe(1));
+    barButton(5)!.click();
+    await waitFor(() => expect(fakeRuntimeControls.waitingResolves()).toBe(1));
+    fakeRuntimeControls.releaseResolve(0);
+    await waitFor(() => expect(bar()?.active).toBe(5));
+    await waitFor(() => expect(focusedScreen(app)).toContain("window 5"));
+    await settle();
+    expect(bar()?.active).toBe(5);
+    expect(app.workspace.getSnapshot().tabs.length).toBe(1);
+  });
+
+  it("keeps a bar choice when the overflow list answers last", async () => {
+    const { app, bar } = await attachedWith(300);
+    document.querySelector<HTMLButtonElement>("[data-testid=window-overflow]")!.click();
+    await waitFor(() => expect(row(10)).not.toBeNull());
+    const search = document.querySelector<HTMLInputElement>("[aria-label='Search windows']")!;
+    await userEvent.fill(search, "w280");
+    await waitFor(() => expect(row(280)).not.toBeNull());
+    fakeRuntimeControls.holdResolves(true);
+    row(280)!.click();
+    barButton(1)!.click();
+    await waitFor(() => expect(fakeRuntimeControls.waitingResolves()).toBe(2));
+    fakeRuntimeControls.releaseResolve(1);
+    await waitFor(() => expect(bar()?.active).toBe(1));
+    fakeRuntimeControls.releaseResolve(0);
+    await settle();
+    await settle();
+    expect(bar()?.active).toBe(1);
+    expect(focusedScreen(app)).toContain("window 1");
+  });
+});
+
+describe("the order of selections and answers", () => {
+  /**
+   * Windows 1 (A) and 5 (B) are each chosen at most once and each answer
+   * arrives at most once, in every order that keeps an answer after its choice:
+   * up to four steps. Whenever the last choice has been answered, it is the
+   * window shown; at the end it always is.
+   */
+  it("always shows the latest choice", async () => {
+    type Step = "selA" | "selB" | "resA" | "resB";
+    const orders: Step[][] = [];
+    const walk = (done: Step[]) => {
+      orders.push(done);
+      for (const step of ["selA", "selB", "resA", "resB"] as const) {
+        if (done.includes(step)) continue;
+        if (step === "resA" && !done.includes("selA")) continue;
+        if (step === "resB" && !done.includes("selB")) continue;
+        walk([...done, step]);
+      }
+    };
+    walk([]);
+    const { app, tabId, bar } = await attachedWith(8);
+    let ran = 0;
+    for (const order of orders) {
+      if (!order.some((s) => s.startsWith("sel"))) continue;
+      ran += 1;
+      // Back to window 0 between runs, with nothing held.
+      fakeRuntimeControls.holdResolves(false);
+      // oxlint-disable-next-line no-await-in-loop -- one run at a time
+      await app.runtimeTabs.switchWindow(tabId, 0);
+      // oxlint-disable-next-line no-await-in-loop -- one run at a time
+      await waitFor(() => expect(bar()?.active).toBe(0));
+      fakeRuntimeControls.holdResolves(true);
+      const waiting: Step[] = [];
+      const answered = new Set<Step>();
+      let latest: number | undefined;
+      const pending: Promise<unknown>[] = [];
+      for (const step of order) {
+        if (step === "selA" || step === "selB") {
+          latest = step === "selA" ? 1 : 5;
+          waiting.push(step === "selA" ? "resA" : "resB");
+          pending.push(app.runtimeTabs.switchWindow(tabId, latest));
+          // oxlint-disable-next-line no-await-in-loop -- the lookup must be waiting
+          await lookupsWaiting(waiting.length);
+        } else {
+          fakeRuntimeControls.releaseResolve(waiting.indexOf(step));
+          waiting.splice(waiting.indexOf(step), 1);
+          answered.add(step);
+          // oxlint-disable-next-line no-await-in-loop -- let the answer land
+          await settle();
+        }
+        const lastAnswered = latest === 1 ? answered.has("resA") : answered.has("resB");
+        const shownNow = latest !== undefined && lastAnswered ? latest : bar()?.active;
+        expect(bar()?.active).toBe(shownNow);
+      }
+      // Every answer arrives; the latest choice is shown.
+      fakeRuntimeControls.holdResolves(false);
+      // oxlint-disable-next-line no-await-in-loop -- one run at a time
+      await Promise.all(pending);
+      // oxlint-disable-next-line no-await-in-loop -- one run at a time
+      await waitFor(() => expect(bar()?.active).toBe(latest));
+    }
+    expect(ran).toBeGreaterThan(10);
+  });
+});
