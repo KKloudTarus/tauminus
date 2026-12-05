@@ -220,6 +220,58 @@ impl Login {
         .await
     }
 
+    /// Resolves a host that is not saved, as Add host tries one (spec
+    /// 4.1-R5): `put` places it in a copy of the saved list, so its groups'
+    /// settings and the Connections defaults apply as they would once it is
+    /// saved. Nothing is saved and no vault secret is read; see
+    /// [`for_draft`](Self::for_draft). O(H) for the copy.
+    ///
+    /// # Errors
+    /// What `put` refuses, or [`HostsError`] when the host does not resolve.
+    pub async fn draft(
+        book: &HostBook,
+        local_user: &UserName,
+        put: impl FnOnce(&mut Inventory) -> Result<HostId, HostsError>,
+    ) -> Result<Draft, HostsError> {
+        let mut inventory = book.reading().await.clone();
+        let host = put(&mut inventory)?;
+        let mut target = inventory.resolve(&host, local_user)?;
+        book.tune(&inventory, &mut target, &host, local_user)?;
+        let identity = book.identity_in(&inventory, &host)?;
+        Ok(Draft {
+            host,
+            target,
+            identity,
+        })
+    }
+
+    /// The login for `draft`, with its identity's credentials read from
+    /// `vault`. The caller asks whether that identity may be used first.
+    ///
+    /// # Errors
+    /// [`LoginError::Vault`] when the identity cannot be read, and
+    /// [`LoginError::Name`] for a user name in it that is not valid.
+    pub async fn for_draft(draft: Draft, vault: &Vault) -> Result<Self, LoginError> {
+        let Draft {
+            host,
+            mut target,
+            identity,
+        } = draft;
+        let credentials = match &identity {
+            Some(identity) => vault.credentials(identity.as_str()).await?,
+            None => Credentials::default(),
+        };
+        if let Some(user) = credentials.user.as_deref() {
+            let destination = &target.destination;
+            target.destination = Endpoint::new(
+                UserName::parse(user)?,
+                destination.host.clone(),
+                destination.port,
+            )?;
+        }
+        Ok(Self::new(host, target, identity, Arc::new(credentials)))
+    }
+
     async fn resolve_with(
         book: &HostBook,
         vault: &Vault,
@@ -262,6 +314,17 @@ impl Login {
         });
         Ok(login.with_sign_in_sources(vault_revision))
     }
+}
+
+/// A host that is not saved, resolved for one try ([`Login::draft`]).
+#[derive(Debug, Clone)]
+pub struct Draft {
+    pub host: HostId,
+    /// Its target, which the caller may still tune, as with the limits
+    /// typed in Add host.
+    pub target: SshTarget,
+    /// The vault identity it would sign in with.
+    pub identity: Option<IdentityId>,
 }
 
 /// Finds an open shared connection without resolving vault credentials.

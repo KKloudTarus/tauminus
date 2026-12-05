@@ -19,6 +19,7 @@ import {
 } from "react";
 
 import { Button, IconButton } from "@/design/Button.tsx";
+import { focusFellBack } from "@/design/focus.ts";
 import {
   Close,
   CollapseAll,
@@ -52,7 +53,8 @@ import type {
 } from "@/ipc/index.ts";
 import type { AppShell } from "@/app/shell.ts";
 
-import { CloudImportDialog } from "./CloudImportDialog.tsx";
+import { AddHostDialog } from "./AddHostDialog.tsx";
+import type { AddHostMode } from "./add-host.ts";
 import { type Editing, EditorDialog } from "./HostEditor.tsx";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
 import type { HostNode } from "./host-tree.ts";
@@ -72,7 +74,6 @@ import {
   indexSessions,
 } from "./session-rows.ts";
 import { messageOf } from "./hosts-store.ts";
-import { ImportMenu } from "./ImportMenu.tsx";
 import { ProjectDialog, type ProjectDialogMode } from "./ProjectDialog.tsx";
 import { NEEDS_HOST_LINK, ProjectRowMenu, RemoveProjectDialog } from "./ProjectRowMenu.tsx";
 import { orderHosts } from "./reorder.ts";
@@ -138,7 +139,7 @@ export function HostsPanel({
     shell.workspace.getSnapshot,
   );
   // Picking a project with no tab changes the shell's state, not the workspace's.
-  const { maximized, pickedProject, addingHost, treeFocus } = useSyncExternalStore(
+  const { maximized, pickedProject, addingHost, addHostMode, treeFocus } = useSyncExternalStore(
     shell.subscribe,
     shell.getState,
   );
@@ -156,7 +157,6 @@ export function HostsPanel({
   );
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<Editing | undefined>();
-  const [cloud, setCloud] = useState(false);
   const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
   const [projectDialog, setProjectDialog] = useState<ProjectDialogMode>();
   // Until the list is in, a new project could not be told from one it holds.
@@ -217,14 +217,18 @@ export function HostsPanel({
   }, [matches, deferredQuery, saved, tabRefs, hostLabels, state.status, state.error, inventory]);
 
   // Add host chosen on the rail: the frame docks this tree (or opens its
-  // sheet), then the editor opens here, where its dialog is in the page.
+  // sheet), then Add host opens here, where its dialog is in the page.
   const aside = useRef<HTMLElement>(null);
   const addFromRail = useRef(false);
+  // The mode Add host shows, while it is open.
+  const [adding, setAdding] = useState<AddHostMode>();
+  // A saved host Add host checks: its fields filled, its ProxyCommand read-only.
+  const [checking, setChecking] = useState<HostView>();
   useEffect(() => {
     if (!addingHost || addFromRail.current || !aside.current?.isConnected) return;
     addFromRail.current = true;
-    setEditing({ kind: "host", host: undefined });
-  }, [addingHost]);
+    setAdding(addHostMode);
+  }, [addingHost, addHostMode]);
   // Open in Host tools in Settings: the shown tree opens the host's editor. A
   // sheet that has just opened is not in the page yet, so the panel looks for
   // itself on the next frames. A host that is not saved (any more) opens nothing.
@@ -254,11 +258,18 @@ export function HostsPanel({
     focusSeen.current = treeFocus;
     if (search.current?.isConnected) search.current.focus();
   }, [treeFocus]);
-  const closeEditor = () => {
-    setEditing(undefined);
+  const closeAdd = () => {
+    setAdding(undefined);
     if (addFromRail.current) {
       addFromRail.current = false;
       shell.addHostDone();
+      // The dialog gives focus back to what opened it: a row, or the pane the
+      // palette focused before it ran Add host. When that is gone, focus
+      // falls to the page: it goes to the pane, or the view over it, as
+      // after a Host tools dialog.
+      requestAnimationFrame(() => {
+        if (focusFellBack()) shell.focusActivePane();
+      });
     }
   };
   // A pane's session kind never changes, so the set follows the tabs. O(panes).
@@ -446,6 +457,14 @@ export function HostsPanel({
     );
     if (onFiles && view.protocol !== "telnet") {
       entries.push({ label: "Files", run: () => onFiles(view) });
+    }
+    if (view.protocol !== "telnet") {
+      entries.push({
+        label: "Check environment…",
+        ...(link?.kind === "disabled"
+          ? { reason: "This host is disabled" }
+          : { run: () => setChecking(view) }),
+      });
     }
     entries.push({
       label: "Edit host",
@@ -706,17 +725,7 @@ export function HostsPanel({
             size="sm"
             label="Add host"
             icon={<Plus />}
-            onClick={() => setEditing({ kind: "host", host: undefined })}
-          />
-          <ImportMenu
-            onImport={(kind) => {
-              if (kind === "cloud") {
-                setCloud(true);
-                return;
-              }
-              const run = kind === "sshConfig" ? store.importConfig() : store.importFrom(kind);
-              run.catch((error: unknown) => store.notify(`Import failed: ${messageOf(error)}`));
-            }}
+            onClick={() => setAdding("create")}
           />
           <IconButton
             size="sm"
@@ -764,7 +773,6 @@ export function HostsPanel({
           }}
         />
       )}
-      {cloud && <CloudImportDialog store={store} onClose={() => setCloud(false)} />}
       {editing && (
         <EditorDialog
           store={store}
@@ -772,7 +780,18 @@ export function HostsPanel({
           identities={identities}
           {...(snippets ? { snippets } : {})}
           {...(highlightSets ? { highlightSets } : {})}
-          onClose={closeEditor}
+          onClose={() => setEditing(undefined)}
+        />
+      )}
+      {adding && (
+        <AddHostDialog shell={shell} identities={identities} mode={adding} onClose={closeAdd} />
+      )}
+      {checking && (
+        <AddHostDialog
+          shell={shell}
+          identities={identities}
+          host={checking}
+          onClose={() => setChecking(undefined)}
         />
       )}
     </aside>

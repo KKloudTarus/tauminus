@@ -7,12 +7,19 @@ import type {
   CloudPreview,
   GroupInput,
   HostInput,
+  HostLoginView,
   HostMoveTarget,
+  HostTestView,
   HostView,
   HostsClient,
   HostsView,
   ImportKind,
   ImportResult,
+  KeyReplacementSpec,
+  LinkLimitsSpec,
+  PromptHandler,
+  SshConfigImported,
+  SshConfigPreview,
 } from "@/ipc/index.ts";
 
 import { type MoveOutcome, orderHosts } from "./reorder.ts";
@@ -47,7 +54,8 @@ export const IMPORT_SOURCES: Record<ImportKind, string> = {
   secureCrt: "SecureCRT",
 };
 
-function importNotice(result: ImportResult, from: string): string {
+/** What an import did, in a sentence: what it added, and each skip and why. */
+export function importNotice(result: ImportResult, from: string): string {
   const skipped = result.skippedCount;
   const unlisted = skipped - result.skipped.length;
   const listed = result.skipped.map((s) => `${s.alias} (${s.reason})`).join(", ");
@@ -155,8 +163,34 @@ export class HostsStore {
   groupName = (host: HostView): string =>
     host.group ? (this.#groupNames.get(host.group) ?? "") : "";
 
-  async saveHost(host: HostInput): Promise<void> {
-    this.#setView(await this.#client.saveHost(host));
+  /**
+   * Saves `host` and returns its id: the one it had, or for a new host the
+   * one the saved list gave it, found as the host with its name and address
+   * that was not listed before.
+   */
+  async saveHost(host: HostInput): Promise<string | undefined> {
+    const before = new Set(this.#hosts.keys());
+    const view = await this.#client.saveHost(host);
+    this.#setView(view);
+    if (host.id) return host.id;
+    return view.hosts.find(
+      (h) => !before.has(h.id) && h.label === host.label && h.address === host.address,
+    )?.id;
+  }
+
+  /** Tries `host` before it is saved; see {@link HostsClient.test}. */
+  test(
+    host: HostInput,
+    limits: LinkLimitsSpec | null,
+    replace: KeyReplacementSpec | null,
+    ask: PromptHandler,
+  ): Promise<HostTestView> {
+    return this.#client.test(host, limits, replace, ask);
+  }
+
+  /** Who `host` signs in as; see {@link HostsClient.login}. */
+  login(host: HostInput): Promise<HostLoginView> {
+    return this.#client.login(host);
   }
 
   async duplicateHost(id: string): Promise<void> {
@@ -223,19 +257,30 @@ export class HostsStore {
     this.#setView(await this.#client.deleteGroup(id));
   }
 
-  async importConfig(): Promise<void> {
-    const result = await this.#client.importConfig();
-    this.#setView(result.view, { notice: importNotice(result, "~/.ssh/config") });
+  /** What importing each alias of `~/.ssh/config` would do; nothing is saved. */
+  sshConfigPreview(): Promise<SshConfigPreview> {
+    return this.#client.sshConfigPreview();
+  }
+
+  /**
+   * Imports the aliases at `chosen`, positions in the preview `token`
+   * showed. The list shows the hosts saved; Add host reports the rest.
+   */
+  async importSshConfig(token: number, chosen: readonly number[]): Promise<SshConfigImported> {
+    const done = await this.#client.importSshConfig(token, chosen);
+    this.#setView(done.result.view);
+    return done;
   }
 
   /**
    * Imports from another client's file, which the backend asks the user
-   * for; picking nothing changes nothing.
+   * for; picking nothing changes nothing and gives `null`.
    */
-  async importFrom(kind: ImportKind): Promise<void> {
+  async importFrom(kind: ImportKind): Promise<ImportResult | null> {
     const result = await this.#client.importFrom(kind);
-    if (!result) return;
+    if (!result) return null;
     this.#setView(result.view, { notice: importNotice(result, IMPORT_SOURCES[kind] ?? kind) });
+    return result;
   }
 
   /** What importing a cloud account would do, as its CLI lists it now. */

@@ -16,7 +16,6 @@ import {
   type HistorySuggestionSource,
 } from "@/features/complete/history-suggestion.ts";
 import { environmentSummary } from "./preflight-summary.ts";
-import { formatEndpoint } from "@/features/ssh/destination.ts";
 import type { RendererPreference } from "@/features/terminal/renderer.ts";
 import { Broadcast, typedByUser } from "@/features/workspace/broadcast.ts";
 import { WorkspaceSaver, templateOf, workspaceSpecOf } from "@/features/workspace/persist.ts";
@@ -44,6 +43,7 @@ import {
   type Tab,
   Workspace,
 } from "@/features/workspace/workspace.ts";
+import type { AddHostMode } from "@/features/hosts/add-host.ts";
 import { THIS_COMPUTER } from "@/features/hosts/host-nodes.ts";
 import { indexTree, revealOf } from "@/features/hosts/host-tree.ts";
 import { HostsStore, messageOf } from "@/features/hosts/hosts-store.ts";
@@ -184,6 +184,8 @@ interface ShellState {
    * the tree shows until its editor closes. Never saved.
    */
   addingHost: boolean;
+  /** The mode that Add host opens in, as `addHost` asked. Never saved. */
+  addHostMode: AddHostMode;
   /**
    * Bumped when the tree should take the keyboard as it shows, such as
    * after Pin on a rail flyout whose button went away. Never saved.
@@ -504,6 +506,7 @@ export class AppShell {
       frameMode: "wide",
       navSheet: false,
       addingHost: false,
+      addHostMode: "create",
       treeFocus: 0,
       pickedProject: undefined,
       pickedHost: undefined,
@@ -2915,13 +2918,14 @@ export class AppShell {
 
   /**
    * Add host from where the tree is not shown: the tree shows, in the
-   * sheet of a narrow window, and its editor opens on a new host.
+   * sheet of a narrow window, and its dialog opens in `mode`.
    */
-  addHost(): void {
+  addHost(mode: AddHostMode = "create"): void {
     if (this.#state.addingHost) return;
     this.#set({
       ...this.#state,
       addingHost: true,
+      addHostMode: mode,
       navSheet: this.#state.frameMode === "narrow" || this.#state.navSheet,
     });
   }
@@ -3358,10 +3362,17 @@ export class AppShell {
 
   focusActivePane(): void {
     // Wait a frame: a split or new tab mounts its view first.
-    requestAnimationFrame(() => {
-      if (this.#cover?.()) return;
-      this.activeController()?.focus();
-    });
+    requestAnimationFrame(() => this.focusShownPane());
+  }
+
+  /**
+   * Focuses the active pane, or the view over it such as the editor, now:
+   * for a view already in the page, as the palette's before it runs a
+   * command, so a dialog that command opens has that view as its opener.
+   */
+  focusShownPane(): void {
+    if (this.#cover?.()) return;
+    this.activeController()?.focus();
   }
 
   #cover: (() => boolean) | undefined;
@@ -3438,9 +3449,7 @@ export class AppShell {
       spec?.kind === "runtime" ||
       spec?.kind === "runtime-new"
         ? spec.label
-        : spec?.kind === "ssh"
-          ? formatEndpoint(spec.target.destination)
-          : "Local";
+        : "Local";
     return (entry) => {
       this.#history
         ?.record({

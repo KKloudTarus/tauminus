@@ -15,20 +15,25 @@ const focusedScreen = (page: Page) => frame(page).focusedScreen;
 
 async function importConfig(page: Page) {
   await frame(page).importSshConfig();
-  await expect(sidebar(page).getByRole("status")).toHaveText(/Imported 3 hosts/);
+  await expect(page.getByText("Imported 3 hosts. Connect to run preflight.")).toBeVisible();
 }
 
+/**
+ * Saves a host through Add host, then sets its group and tags in Edit host.
+ * A host in a group with no user of its own inherits the group's.
+ */
 async function newHost(
   page: Page,
   fields: { name: string; address: string; user?: string; group?: string; tags?: string },
 ) {
-  await frame(page).addHostButton.click();
-  const dialog = dialogs(page).named("New host");
-  await dialog.getByLabel("Name").fill(fields.name);
-  await dialog.getByLabel("Address").fill(fields.address);
-  if (fields.user) await dialog.getByLabel("User (blank inherits)").fill(fields.user);
-  if (fields.group)
+  const { name, address, user } = fields;
+  await frame(page).addHost({ name, address, ...(user && { user }) });
+  if (!fields.group && !fields.tags) return;
+  const dialog = await frame(page).editHost(name);
+  if (fields.group) {
     await dialog.getByRole("combobox", { name: "Group" }).selectOption({ label: fields.group });
+    if (!user) await dialog.getByLabel("User (blank inherits)").fill("");
+  }
   if (fields.tags) await dialog.getByLabel("Tags (comma-separated)").fill(fields.tags);
   await dialog.getByRole("button", { name: "Save" }).click();
   await expect(dialog).toHaveCount(0);
@@ -65,7 +70,12 @@ test.describe("saved hosts", () => {
   test("the first-launch hint imports ~/.ssh/config", async ({ page }) => {
     const hint = page.getByRole("region", { name: "Getting started" });
     await hint.getByRole("button", { name: "Import from ~/.ssh/config" }).click();
-    await expect(sidebar(page).getByRole("status")).toHaveText(/Imported 3 hosts/);
+    // Add host opens on the list of ~/.ssh/config, where the hosts are chosen.
+    await expect(
+      frame(page).addHostDialog.getByRole("tab", { name: "Import from SSH config" }),
+    ).toHaveAttribute("aria-selected", "true");
+    await frame(page).importListedSshConfig();
+    await expect(page.getByText("Imported 3 hosts. Connect to run preflight.")).toBeVisible();
     await Promise.all(
       ["prompt", "kbd", "changed"].map((name) => expect(frame(page).host(name)).toBeVisible()),
     );
@@ -75,14 +85,16 @@ test.describe("saved hosts", () => {
     await expect(prompt).toHaveAccessibleDescription("Host connection status unknown");
   });
 
-  test("imports another client's sessions from the menu and the palette", async ({ page }) => {
-    await sidebar(page).getByRole("button", { name: "Import hosts" }).click();
-    const menu = sidebar(page).getByRole("menu", { name: "Import hosts" });
-    await menu.getByRole("menuitem", { name: /MobaXterm/ }).click();
-    await expect(menu).toHaveCount(0);
-    await expect(sidebar(page).getByRole("status")).toHaveText(
-      "Imported 1 host from MobaXterm; skipped 1: desk (a RDP session, not SSH)",
-    );
+  test("imports another client's sessions in Add host and from the palette", async ({ page }) => {
+    await frame(page).addHostButton.click();
+    const dialog = frame(page).addHostDialog;
+    await dialog.getByRole("tab", { name: "File or cloud" }).click();
+    await dialog.getByRole("button", { name: "MobaXterm (.ini, .mxtsessions)…" }).click();
+    const report = "Imported 1 host from MobaXterm; skipped 1: desk (a RDP session, not SSH)";
+    await expect(dialog.getByRole("alert")).toHaveText(report);
+    await expect(sidebar(page).getByRole("status")).toHaveText(report);
+    await dialog.getByRole("button", { name: "Done", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
     await expect(frame(page).host("moba-web")).toBeVisible();
 
     // Again from the palette: the host is already saved.
@@ -96,15 +108,16 @@ test.describe("saved hosts", () => {
   });
 
   test("imports a cloud account after showing what would change", async ({ page }) => {
-    await sidebar(page).getByRole("button", { name: "Import hosts" }).click();
-    await sidebar(page).getByRole("menuitem", { name: "From a cloud account…" }).click();
-    const dialog = dialogs(page).named("Import from a cloud account");
-    await dialog.getByLabel("Provider").selectOption("digitalOcean");
+    await frame(page).addHostButton.click();
+    const dialog = frame(page).addHostDialog;
+    await dialog.getByRole("tab", { name: "File or cloud" }).click();
+    await dialog.getByRole("button", { name: "Provider" }).click();
+    await page.getByRole("option", { name: "DigitalOcean (doctl)" }).click();
     await dialog.getByRole("button", { name: "List" }).click();
     await expect(dialog.getByText("web-1 203.0.113.7 (nyc3)")).toBeVisible();
     // Listing saves nothing.
     await expect(frame(page).host("web-1")).toHaveCount(0);
-    await dialog.getByRole("button", { name: "Import" }).click();
+    await dialog.getByRole("button", { name: "Import", exact: true }).click();
     await expect(dialog).toHaveCount(0);
     await expect(sidebar(page).getByRole("status")).toHaveText(
       /^Imported 2 hosts from DigitalOcean; skipped 1: meta/,
@@ -334,11 +347,12 @@ test.describe("saved hosts", () => {
   test("keeps the editor's buttons in reach in a short window", async ({ page }) => {
     await page.setViewportSize({ width: 1200, height: 560 });
     await frame(page).addHostButton.click();
-    const editor = dialogs(page).named("New host");
-    const save = editor.getByRole("button", { name: "Save" });
+    const editor = frame(page).addHostDialog;
+    const save = editor.getByRole("button", { name: "Save host" });
     await expect(save).toBeInViewport();
-    await editor.getByLabel("Name").fill("web");
-    await editor.getByLabel("Address").fill("web.test");
+    await editor.getByRole("textbox", { name: "Host name or IP", exact: true }).fill("web.test");
+    await editor.getByRole("textbox", { name: "User name", exact: true }).fill("me");
+    await editor.getByRole("textbox", { name: "Name", exact: true }).fill("web");
     await save.click();
     await expect(editor).toHaveCount(0);
     await expect(frame(page).host("web")).toBeVisible();

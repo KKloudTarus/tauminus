@@ -13,7 +13,7 @@ describe("HostsStore", () => {
     const store = new HostsStore(fakeHosts());
     expect(store.getSnapshot().status).toBe("loading");
     await store.load();
-    expect(store.getSnapshot()).toMatchObject({ status: "ready", configAliases: 3 });
+    expect(store.getSnapshot()).toMatchObject({ status: "ready", configAliases: 4 });
   });
 
   it("shows only what the backend returned after a change", async () => {
@@ -57,16 +57,38 @@ describe("HostsStore", () => {
     });
   });
 
-  it("summarizes an import, including what it skipped", async () => {
+  it("imports the aliases chosen from a reading of ~/.ssh/config, and shows them saved", async () => {
     const store = new HostsStore(fakeHosts());
     await store.load();
-    await store.importConfig();
-    expect(store.getSnapshot().notice).toBe("Imported 3 hosts from ~/.ssh/config");
-    await store.importConfig();
-    expect(store.getSnapshot().notice).toMatch(
-      /^Imported 0 hosts from ~\/\.ssh\/config; skipped 3: prompt \(already saved\)/,
-    );
-    store.dismissNotice();
+    const preview = await store.sshConfigPreview();
+    expect(preview.hosts.map((h) => [h.alias, h.state.kind])).toEqual([
+      ["prompt", "new"],
+      ["kbd", "new"],
+      ["changed", "new"],
+      ["legacy", "problem"],
+    ]);
+    const done = await store.importSshConfig(preview.token, [1, 0]);
+    expect(done.result).toMatchObject({ added: 2, skippedCount: 0 });
+    expect(
+      store
+        .getSnapshot()
+        .view.hosts.map((h) => h.label)
+        .toSorted(),
+    ).toEqual(["kbd", "prompt"]);
+    expect(done.preview.hosts.slice(0, 2).map((h) => h.state)).toEqual([
+      { kind: "added", label: "prompt" },
+      { kind: "added", label: "kbd" },
+    ]);
+    const again = await store.importSshConfig(preview.token, [0, 3]);
+    expect(again.result).toMatchObject({
+      added: 0,
+      skippedCount: 2,
+      skipped: [
+        { alias: "prompt", reason: "already saved" },
+        { alias: "legacy", reason: "Bad configuration option: compresion" },
+      ],
+    });
+    // Add host reports it: the sidebar notice is for imports run elsewhere.
     expect(store.getSnapshot().notice).toBeUndefined();
   });
 
@@ -74,7 +96,7 @@ describe("HostsStore", () => {
     const client = fakeHosts();
     const store = new HostsStore(client);
     await store.load();
-    await store.importFrom("mobaXterm");
+    expect(await store.importFrom("mobaXterm")).toMatchObject({ added: 1, skippedCount: 1 });
     const state = store.getSnapshot();
     expect(state.notice).toBe(
       "Imported 1 host from MobaXterm; skipped 1: desk (a RDP session, not SSH)",
@@ -86,7 +108,7 @@ describe("HostsStore", () => {
     const picked: HostsClient = { ...client, importFrom: async () => null };
     const cancelled = new HostsStore(picked);
     await cancelled.load();
-    await cancelled.importFrom("csv");
+    expect(await cancelled.importFrom("csv")).toBeNull();
     expect(cancelled.getSnapshot().notice).toBeUndefined();
   });
 

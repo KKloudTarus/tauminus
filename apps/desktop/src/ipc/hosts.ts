@@ -15,16 +15,25 @@ import {
   type GuardSpec,
   type GuardVerdict,
   type HostInput,
+  type HostLoginView,
   type HostMoveResult,
   type HostMoveTarget,
+  type HostTestView,
   type HostView,
   type HostsView,
   type ImportKind,
   type ImportResult,
+  type KeyReplacementSpec,
+  type LinkLimitsSpec,
+  type LoginIdentityView,
   type SettingsSpec,
+  type SshConfigHost,
+  type SshConfigImported,
+  type SshConfigPreview,
+  type SshConfigState,
   commands,
 } from "./bindings.ts";
-import { SessionCommandError } from "./sessions.ts";
+import { type PromptHandler, SessionCommandError, promptChannel } from "./sessions.ts";
 
 export type {
   CloudAsk,
@@ -42,17 +51,44 @@ export type {
   HostInput,
   HostMoveResult,
   HostMoveTarget,
+  HostLoginView,
+  LoginIdentityView,
+  HostTestView,
   HostView,
   HostsView,
   ImportKind,
   ImportResult,
+  KeyReplacementSpec,
+  LinkLimitsSpec,
   SettingsSpec,
+  SshConfigHost,
+  SshConfigImported,
+  SshConfigPreview,
+  SshConfigState,
 };
 
 /** Saved hosts. Every change returns the whole list. */
 export interface HostsClient {
   list(): Promise<HostsView>;
   saveHost(host: HostInput): Promise<HostsView>;
+  /**
+   * Signs in to `host` once, as it would be saved, and closes the
+   * connection; nothing is saved (spec 4.1-R5). Questions go to `ask`. A
+   * changed host key comes back as a result; `replace` names the key the
+   * user chose to replace it with.
+   */
+  test(
+    host: HostInput,
+    limits: LinkLimitsSpec | null,
+    replace: KeyReplacementSpec | null,
+    ask: PromptHandler,
+  ): Promise<HostTestView>;
+  /**
+   * Who `host` signs in as, resolved as it would be saved: its user, port
+   * and the vault identity that applies, without connecting. Nothing is
+   * saved.
+   */
+  login(host: HostInput): Promise<HostLoginView>;
   duplicateHost(id: string): Promise<HostsView>;
   deleteHost(id: string): Promise<HostsView>;
   moveHost(
@@ -64,7 +100,16 @@ export interface HostsClient {
   deleteGroup(id: string): Promise<HostsView>;
   /** How many hosts `~/.ssh/config` names. */
   configAliases(): Promise<number>;
-  importConfig(): Promise<ImportResult>;
+  /**
+   * Reads `~/.ssh/config` and says what importing each alias would do;
+   * nothing is saved.
+   */
+  sshConfigPreview(): Promise<SshConfigPreview>;
+  /**
+   * Imports the aliases at `chosen`, positions in the preview `token`
+   * showed; one a saved host now repeats is skipped and reported.
+   */
+  importSshConfig(token: number, chosen: readonly number[]): Promise<SshConfigImported>;
   /**
    * Hosts from another client: from the file or folder the user picks in
    * the system's dialog, or PuTTY's own sessions. `null` when nothing was
@@ -99,6 +144,9 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 export const tauriHosts: HostsClient = {
   list: () => unwrap(commands.hostsList()),
   saveHost: (host) => unwrap(commands.hostSave(host)),
+  test: (host, limits, replace, ask) =>
+    unwrap(commands.hostTest(host, limits, replace, promptChannel(ask))),
+  login: (host) => unwrap(commands.hostLogin(host)),
   duplicateHost: (id) => unwrap(commands.hostDuplicate(id)),
   deleteHost: (id) => unwrap(commands.hostDelete(id)),
   moveHost: (id, target, fallback) =>
@@ -106,7 +154,9 @@ export const tauriHosts: HostsClient = {
   saveGroup: (group) => unwrap(commands.groupSave(group)),
   deleteGroup: (id) => unwrap(commands.groupDelete(id)),
   configAliases: () => unwrap(commands.sshConfigAliases()),
-  importConfig: () => unwrap(commands.hostsImportSshConfig()),
+  sshConfigPreview: () => unwrap(commands.sshConfigPreview()),
+  importSshConfig: (token, chosen) =>
+    unwrap(commands.hostsImportSshConfigChosen(token, [...chosen])),
   importFrom: (kind) => unwrap(commands.hostsImportFrom(kind)),
   cloudPreview: (ask) => unwrap(commands.cloudPreview(ask)),
   cloudImport: (token) => unwrap(commands.cloudImport(token)),

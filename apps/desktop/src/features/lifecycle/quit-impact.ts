@@ -261,16 +261,6 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
         } else {
           plainSshCounts.set(spec.hostId, { hostName, count: 1 });
         }
-      } else if (spec.kind === "ssh") {
-        const host = spec.target.destination.host;
-        const savedId = tab.host ?? `adhoc:${host}`;
-        const hostName = (tab.host ? hostById.get(tab.host)?.label : undefined) ?? host;
-        const prev = plainSshCounts.get(savedId);
-        if (prev) {
-          prev.count += 1;
-        } else {
-          plainSshCounts.set(savedId, { hostName, count: 1 });
-        }
       } else if (spec.kind === "runtime" || spec.kind === "runtime-new") {
         hostsWithPersistentPanes.add(spec.hostId);
       }

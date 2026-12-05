@@ -52,7 +52,7 @@ pub mod vault;
 pub mod workspaces;
 
 pub use connections::{
-    AuthorizedTarget, Connections, DialPermit, LiveKey, Login, LoginError, LoginGate,
+    AuthorizedTarget, Connections, DialPermit, Draft, LiveKey, Login, LoginError, LoginGate,
 };
 pub use files::{
     Direction, Files, FilesError, MAX_QUEUED, MAX_SESSIONS, TransferEffect, TransferState,
@@ -67,7 +67,9 @@ pub use git_changes::{
     CachedGitStatus, CommitResult, GitChanges, GitError, ProjectScopeFence, ScopeFenceGuard,
 };
 pub use host_access::{BookLogins, HostLoginError, LoginSource, Routed, SshHosts};
-pub use hosts::{Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, Reading};
+pub use hosts::{
+    ConfigState, Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, Reading,
+};
 pub use local::{LocalShells, UnknownShell};
 pub use mosh::{MoshOpenError, MoshSessions};
 pub use preview::{

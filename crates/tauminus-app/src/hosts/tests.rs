@@ -226,6 +226,54 @@ fn sample(book: &HostBook, label: &str) -> Host {
 }
 
 #[tokio::test]
+async fn a_draft_resolves_with_its_groups_settings_and_saves_nothing() {
+    let (store, book) = book().await;
+    let group = Group {
+        id: book.new_group_id().unwrap(),
+        name: Label::parse("Prod").unwrap(),
+        parent: None,
+        settings: Settings {
+            user: Some(UserName::parse("deploy").unwrap()),
+            port: Some(2222),
+            ..Settings::default()
+        },
+    };
+    let group_id = group.id.clone();
+    book.edit(|i| i.put_group(group)).await.unwrap();
+    let saved = store.saved.lock().unwrap().clone();
+    let mut draft = sample(&book, "new");
+    draft.group = Some(group_id);
+    let me = UserName::parse("me").unwrap();
+
+    let resolved = crate::Login::draft(&book, &me, |inventory| {
+        let id = draft.id.clone();
+        inventory.put_host(draft)?;
+        Ok(id)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(resolved.target.destination.user.as_str(), "deploy");
+    assert_eq!(resolved.target.destination.port, 2222);
+    assert_eq!(resolved.identity, None);
+    assert!(book.snapshot().await.host(&resolved.host).is_none());
+    assert_eq!(*store.saved.lock().unwrap(), saved, "nothing was written");
+}
+
+#[tokio::test]
+async fn a_draft_the_placement_refuses_resolves_to_that_error() {
+    let (_, book) = book().await;
+    let me = UserName::parse("me").unwrap();
+    let result = crate::Login::draft(&book, &me, |_| {
+        Err(HostsError::Target(
+            "a ProxyCommand can only come from importing".into(),
+        ))
+    })
+    .await;
+    assert!(matches!(result, Err(HostsError::Target(_))), "{result:?}");
+}
+
+#[tokio::test]
 async fn an_unchanged_host_move_does_not_write_or_advance_the_revision() {
     let (store, book) = book().await;
     let host = sample(&book, "Alpha");
@@ -1250,4 +1298,110 @@ async fn after_a_failed_save_the_next_edit_saves() {
     set_deny(&a, &id, "a1").await.unwrap();
     assert_eq!(saved_deny(&file, &id), ["a1"]);
     assert_eq!(file.saved().policy_revision(&id).unwrap().get(), 2);
+}
+
+/// A saved host as Add host would make it: a name, an address, a user and
+/// a port.
+fn saved(book: &HostBook, label: &str, address: &str, user: &str, port: Option<u16>) -> Host {
+    let mut host = Host::new(
+        book.new_host_id().unwrap(),
+        Label::parse(label).unwrap(),
+        HostName::parse(address).unwrap(),
+    );
+    host.settings.user = Some(UserName::parse(user).unwrap());
+    host.settings.port = port;
+    host
+}
+
+fn reached(alias: &str, user: &str, hostname: &str, port: u16) -> ConfigHost {
+    ConfigHost {
+        user: Some(user.into()),
+        port: Some(port),
+        ..entry(alias, hostname)
+    }
+}
+
+#[tokio::test]
+async fn a_config_preview_marks_what_an_import_would_skip_and_saves_nothing() {
+    let (store, book) = book().await;
+    let db = saved(&book, "db", "db.internal", "vinh", Some(22));
+    book.edit(|i| i.put_host(db)).await.unwrap();
+    let ids = store.next.load(Ordering::Relaxed);
+    let mut jumped = reached("db-via-bastion", "vinh", "db.internal", 22);
+    jumped.proxy_jump = Some("bastion".into());
+    let mut refused = entry("broken", "broken.internal");
+    refused.problem = Some("ssh -G failed".into());
+    let entries = vec![
+        reached("db-alias", "vinh", "DB.internal", 22),
+        reached("db", "root", "other.internal", 22),
+        reached("db-root", "root", "db.internal", 22),
+        reached("db-2222", "vinh", "db.internal", 2222),
+        jumped,
+        refused,
+        entry("bad", "bad host"),
+    ];
+
+    let states = book.config_states(&entries).await;
+
+    assert_eq!(
+        [
+            // The same user, address and port: the host saved as db.
+            ConfigState::Added("db".into()),
+            // The name is taken.
+            ConfigState::Added("db".into()),
+            // Another user, another port, or another way there: new.
+            ConfigState::New,
+            ConfigState::New,
+            ConfigState::New,
+            ConfigState::Problem("ssh -G failed".into()),
+        ],
+        states[..6]
+    );
+    assert!(
+        matches!(&states[6], ConfigState::Problem(reason) if reason.contains("bad host")),
+        "{:?}",
+        states[6]
+    );
+    let saved = store.saved.lock().unwrap().clone().unwrap();
+    assert_eq!(saved.hosts().count(), 1, "a preview saves nothing");
+    assert_eq!(store.next.load(Ordering::Relaxed), ids, "nor makes an id");
+}
+
+#[tokio::test]
+async fn an_import_skips_a_host_saved_before_that_connects_the_same_way() {
+    let (_, book) = book().await;
+    let db = saved(&book, "db", "db.internal", "vinh", None);
+    book.edit(|i| i.put_host(db)).await.unwrap();
+    let config = Config(vec![
+        reached("db-alias", "vinh", "db.internal", 22),
+        reached("db-root", "root", "db.internal", 22),
+        // Two aliases alike in one config are both kept.
+        reached("pair-a", "vinh", "pair.internal", 22),
+        reached("pair-b", "vinh", "pair.internal", 22),
+    ]);
+
+    let (report, inventory) = book.import(&config).await.unwrap();
+
+    let added: Vec<_> = report
+        .added
+        .iter()
+        .map(|id| inventory.host(id).unwrap().label.as_str())
+        .collect();
+    assert_eq!(added, ["db-root", "pair-a", "pair-b"]);
+    assert_eq!(
+        report.skipped,
+        [("db-alias".to_owned(), "already added as db".to_owned())]
+    );
+    // What the import skipped, a preview now marks; the rest is saved.
+    let entries = config.0.clone();
+    let states = book.config_states(&entries).await;
+    assert_eq!(
+        states,
+        [
+            ConfigState::Added("db".into()),
+            ConfigState::Added("db-root".into()),
+            ConfigState::Added("pair-a".into()),
+            ConfigState::Added("pair-b".into()),
+        ]
+    );
 }
