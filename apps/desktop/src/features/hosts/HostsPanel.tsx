@@ -64,7 +64,13 @@ import {
   lostSessions,
   rescanReason,
 } from "./inventory-store.ts";
-import { type SessionRef, indexSessions } from "./session-rows.ts";
+import {
+  FIRST_PAGE,
+  type PageState,
+  type SessionList,
+  type SessionRef,
+  indexSessions,
+} from "./session-rows.ts";
 import { messageOf } from "./hosts-store.ts";
 import { ImportMenu } from "./ImportMenu.tsx";
 import { ProjectDialog, type ProjectDialogMode } from "./ProjectDialog.tsx";
@@ -273,9 +279,20 @@ export function HostsPanel({
 
   // Each discovered session, placed by the backend: proposed under its project,
   // or in the host's Unassigned list. Nothing shows before the projects are read.
+  // The pages of each list each host shows: view state, never stored. A page
+  // is 256 rows, and Show more rows ask for the next.
+  const [pages, setPages] = useState<PageState>(new Map());
+  const showMoreSessions = (host: HostNode, list: SessionList) => {
+    const id = host.id;
+    if (id === null) return;
+    setPages((before) => {
+      const now = before.get(id) ?? FIRST_PAGE;
+      return new Map(before).set(id, { ...now, [list]: now[list] + 1 });
+    });
+  };
   const sessionRows = useMemo(
-    () => indexSessions(inventory, projects.projects, openKeys ?? NO_KEYS, projectsReady),
-    [inventory, projects.projects, openKeys, projectsReady],
+    () => indexSessions(inventory, projects.projects, openKeys ?? NO_KEYS, projectsReady, pages),
+    [inventory, projects.projects, openKeys, projectsReady, pages],
   );
   const lostTabs = useMemo(() => {
     const lost = new Set<string>();
@@ -566,6 +583,7 @@ export function HostsPanel({
         sessions={sessionRows}
         lostTabs={lostTabs}
         onAttachSession={attachSession}
+        onShowMoreSessions={showMoreSessions}
         addProject={projectsReady}
         missingReason={
           projects.status === "ready"

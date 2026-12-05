@@ -146,6 +146,28 @@ function focus(row: { element(): Element }): void {
   const el = row.element();
   if (el instanceof HTMLElement) el.focus();
 }
+/** Sessions the host does not have, listed with `placement`, for what a page holds. */
+function fillers(
+  hostId: string,
+  count: number,
+  placement: Listed["placement"],
+  from = 0,
+): Listed[] {
+  const base = listed(hostId, "$1", placement);
+  return Array.from({ length: count }, (_, i) => ({
+    ...base,
+    id: `$f${from + i}`,
+    name: `filler ${from + i}`,
+  }));
+}
+const rowNames = (prefix: string) =>
+  page
+    .getByRole("treeitem")
+    .elements()
+    .map((el) => el.getAttribute("aria-label") ?? "")
+    .filter((label) => label.startsWith(prefix));
+const proposedRows = () => rowNames("tmux session").filter((l) => l.includes(", proposed for"));
+const waitingRows = () => rowNames("tmux session").filter((l) => l.includes(", waiting: "));
 const entry = (name: string) => page.getByRole("menuitem", { name });
 const item = (name: string | RegExp) => page.getByRole("treeitem", { name });
 const attach = (name: string) => page.getByRole("button", { name: `Attach tmux session ${name}` });
@@ -257,17 +279,73 @@ describe("the Unassigned list", () => {
     await expect.element(item("Unassigned, 1 session")).toBeInTheDocument();
   });
 
-  it("counts the sessions the cap left out", async () => {
-    const { app, host, inventory } = await setup();
-    const base = listed(host.id, "$1", { kind: "unassigned", reason: OUTSIDE });
-    inventory.sessions = Array.from({ length: 258 }, (_, i) => ({
-      ...base,
-      id: `$${100 + i}`,
-      name: `s${i}`,
-    }));
+  it("shows the group, its reason and a working Attach when 300 sessions match a project", async () => {
+    const { app, host, inventory, ops } = await setup();
+    // 300 sessions a project takes come first; the one that waits is the 301st.
+    inventory.sessions = [
+      ...fillers(host.id, 300, { kind: "project", projectId: ops.id, confirmed: false }),
+      listed(host.id, "$1", { kind: "unassigned", reason: OUTSIDE }),
+    ];
     await show(app, host);
-    await expect.element(item("2 more sessions not shown")).toBeInTheDocument();
-    expect(labels().filter((l) => l?.startsWith("tmux session"))).toHaveLength(256);
+    // The group is there with its true count, and its row has the reason.
+    await expect.element(item("Unassigned, 1 session")).toBeInTheDocument();
+    const row = item(`tmux session logs, 1 window, waiting: ${OUTSIDE}`);
+    await expect.element(row).toBeInTheDocument();
+    await expect.poll(reasons).toEqual([OUTSIDE]);
+    // The proposed rows are paged: the first 256 show, the rest are one row away.
+    await page.getByRole("button", { name: "Show tabs in ops" }).click();
+    expect(proposedRows()).toHaveLength(256);
+    await item("Show 44 more proposed sessions").click();
+    await expect.poll(() => proposedRows().length).toBe(300);
+    await expect.element(item(/^Show \d+ more/u)).not.toBeInTheDocument();
+    // Attach on the waiting row works.
+    const before = tabs(app).length;
+    await attach("logs").click();
+    await expect.poll(() => tabs(app).length).toBe(before + 1);
+    await expect
+      .poll(() => fakeRuntimeControls.commands().filter((c) => c.startsWith("attach")))
+      .toEqual(["attach $1"]);
+  });
+
+  it("shows more than a page of waiting sessions a page at a time and attaches one beyond the first", async () => {
+    const { app, host, inventory } = await setup();
+    inventory.sessions = [
+      ...fillers(host.id, 300, { kind: "unassigned", reason: SPAN }),
+      listed(host.id, "$1", { kind: "unassigned", reason: OUTSIDE }),
+    ];
+    await show(app, host);
+    // The count is the true one, the first page shows and logs is on the next.
+    await expect.element(item("Unassigned, 301 sessions")).toBeInTheDocument();
+    expect(waitingRows()).toHaveLength(256);
+    await expect.element(item(/tmux session logs/u)).not.toBeInTheDocument();
+    const more = item("Show 45 more unassigned sessions");
+    await expect.element(more).toHaveAttribute("aria-level", "3");
+    // It is the last child of the group, and Enter on it shows the next page.
+    focus(more);
+    await userEvent.keyboard("{Enter}");
+    await expect.poll(() => waitingRows().length).toBe(301);
+    await expect.element(more).not.toBeInTheDocument();
+    const before = tabs(app).length;
+    await attach("logs").click();
+    await expect.poll(() => tabs(app).length).toBe(before + 1);
+    await expect
+      .poll(() => fakeRuntimeControls.commands().filter((c) => c.startsWith("attach")))
+      .toEqual(["attach $1"]);
+  });
+
+  it("shows the next page of waiting sessions on a click, and pages each list apart", async () => {
+    const { app, host, inventory, ops } = await setup();
+    inventory.sessions = [
+      ...fillers(host.id, 260, { kind: "project", projectId: ops.id, confirmed: false }),
+      ...fillers(host.id, 260, { kind: "unassigned", reason: SPAN }, 1000),
+    ];
+    await show(app, host);
+    await expect.element(item("Show 4 more proposed sessions")).toBeInTheDocument();
+    await expect.element(item("Show 4 more unassigned sessions")).toBeInTheDocument();
+    // The second list's page does not move the first.
+    await item("Show 4 more unassigned sessions").click();
+    await expect.poll(() => waitingRows().length).toBe(260);
+    await expect.element(item("Show 4 more proposed sessions")).toBeInTheDocument();
   });
 });
 

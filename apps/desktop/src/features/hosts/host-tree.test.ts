@@ -351,7 +351,14 @@ function ref(id: string, name = id, reason?: string): SessionRef {
 }
 
 function found(extra: Partial<HostSessions>): SessionIndex {
-  return new Map([["web", { proposed: new Map(), unassigned: [], more: 0, ...extra }]]);
+  const base: HostSessions = {
+    proposed: new Map(),
+    unassigned: [],
+    moreProposed: 0,
+    moreUnassigned: 0,
+    waiting: extra.unassigned?.length ?? 0,
+  };
+  return new Map([["web", { ...base, ...extra }]]);
 }
 
 describe("sessions in the tree", () => {
@@ -416,9 +423,38 @@ describe("sessions in the tree", () => {
     }
   });
 
-  it("counts the sessions the cap left out in a row of its own", () => {
-    const rows = treeRows([WEB], index, opened(), { sessions: found({ more: 7 }) });
-    expect(rows.at(-1)).toMatchObject({ kind: "moreSessions", count: 7, level: 2 });
+  it("ends a list that has more than its pages show with a Show more row of its own", () => {
+    const proposed = treeRows([WEB], index, opened(), { sessions: found({ moreProposed: 7 }) });
+    expect(proposed.at(-1)).toMatchObject({
+      kind: "moreSessions",
+      list: "proposed",
+      count: 7,
+      level: 2,
+      parent: 0,
+    });
+    const sessions = found({ unassigned: [ref("$2"), ref("$3")], moreUnassigned: 5, waiting: 7 });
+    const rows = treeRows([WEB], index, opened(), { sessions });
+    const group = rows.findIndex((r) => r.kind === "unassigned");
+    // The group's count is the true one, and the row is the last child of the group.
+    expect(rows[group]).toMatchObject({ count: 7 });
+    expect(rows.at(-1)).toMatchObject({
+      kind: "moreSessions",
+      list: "unassigned",
+      count: 5,
+      level: 3,
+      parent: group,
+      pos: 3,
+      size: 3,
+    });
+    expect(rows.filter((r) => r.parent === group).map((r) => r.size)).toEqual([3, 3, 3]);
+  });
+
+  it("is a leaf Enter and Space act on, like any other row", () => {
+    const rows = treeRows([WEB], index, opened(), { sessions: found({ moreProposed: 7 }) });
+    const at = rows.findIndex((r) => r.kind === "moreSessions");
+    expect(keyAction(rows, at, "Enter")).toEqual({ kind: "activate", index: at });
+    expect(keyAction(rows, at, " ")).toEqual({ kind: "activate", index: at });
+    expect(keyAction(rows, at, "ArrowRight")).toBeUndefined();
   });
 
   it("is a branch that stays open and acts as nothing: Enter and Right do not select or close it", () => {

@@ -81,7 +81,7 @@ import {
 import { type MoveOutcome, reorderAnnouncement } from "./reorder.ts";
 import type { AvatarStore } from "./avatar-store.ts";
 import { ProjectIcon } from "./ProjectIcon.tsx";
-import type { SessionIndex, SessionRef } from "./session-rows.ts";
+import type { SessionIndex, SessionList, SessionRef } from "./session-rows.ts";
 import type { TreeState } from "./tree-state.ts";
 import { useTreeReorder } from "./use-tree-reorder.ts";
 
@@ -143,6 +143,8 @@ export interface HostTreeProps {
    * row, in the host's own tabs for one that waits. Nothing is stored.
    */
   onAttachSession?: (session: SessionRef, project: ProjectView | undefined) => void;
+  /** Shows the next page of a host's proposed sessions or of its Unassigned list. */
+  onShowMoreSessions?: (host: HostNode, list: SessionList) => void;
   /** Opens Add project with the host chosen. */
   onAddProject: (host: HostNode) => void;
   /** Scans the host's sessions again, from the note a failed scan leaves. */
@@ -235,6 +237,7 @@ export function HostTree({
   onActivateTab,
   onNewTerminal,
   onAttachSession,
+  onShowMoreSessions,
   onAddProject,
   onRetryScan,
   onRevealStart = noop,
@@ -460,10 +463,12 @@ export function HostTree({
       case "unassignedSession":
         onAttachSession?.(row.session, undefined);
         return;
-      // The Unassigned list is no project: it is never selected, and Enter on
-      // it does nothing. A row of the cap's count has nothing to do either.
-      case "unassigned":
       case "moreSessions":
+        onShowMoreSessions?.(row.host, row.list);
+        return;
+      // The Unassigned list is no project: it is never selected, and Enter on
+      // it does nothing.
+      case "unassigned":
       case "place":
         return;
     }
@@ -727,10 +732,19 @@ export function HostTree({
         break;
       }
       case "moreSessions": {
-        const text = `${row.count} more ${row.count === 1 ? "session" : "sessions"} not shown`;
+        const text = `Show ${row.count} more ${row.list === "unassigned" ? "unassigned" : "proposed"} ${
+          row.count === 1 ? "session" : "sessions"
+        }`;
         items.push(
-          <Item key={row.key} {...common} label={text} className="text-faint">
+          <Item
+            key={row.key}
+            {...common}
+            label={text}
+            onActivate={() => activate(row)}
+            className="text-muted"
+          >
             <span className="w-3.5 shrink-0" />
+            <Plus className="shrink-0 text-faint" size={14} />
             <span className="min-w-0 truncate">{text}</span>
           </Item>,
         );

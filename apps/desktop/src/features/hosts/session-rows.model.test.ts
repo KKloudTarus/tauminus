@@ -1,15 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Every order of up to five events over one host and two sessions: a rescan,
-// an Attach from the row as it shows, the host ending a session, and a tab
-// closing. The inventory store, `indexSessions` and `lostSessions` are the
-// real ones. The host, its verified-key attach and the tabs are a model of a
-// few lines, written apart from them, and every step is checked against it:
+// Every order of up to five events over one host and three sessions: a rescan,
+// an Attach from the row as it shows, the host ending a session, a tab
+// closing, and Show more of the Unassigned group. The inventory store,
+// `indexSessions` and `lostSessions` are the real ones. The host, its
+// verified-key attach and the tabs are a model of a few lines, written apart
+// from them, and every step is checked against it:
 //
 //   1. a key has at most one tab, and an open key has no row;
 //   2. a row is one of the sessions the last scan listed, once, in its own
-//      place (A in its project, B waiting), and never one the scan did not list;
+//      place ($0 in its project, $1 and $2 waiting), and never one the scan
+//      did not list. Each list shows its pages in scan order (a page is one
+//      row here) and counts the rest, the group counts every session that
+//      waits, and with pages enough every session shows;
 //   3. a row's Attach asks for its own key and creation time, and a session
 //      the host no longer has fails to attach, so a stale row opens a tab
 //      that says failed and never another session;
@@ -31,8 +35,10 @@ type Listed = SessionInventoryView["sessions"][number];
 
 const HOST = "dev";
 const INSTANCE = "tmux:1:2";
-const IDS = ["$0", "$1"] as const;
-const WITNESS: Record<string, number> = { $0: 100, $1: 101 };
+const IDS = ["$0", "$1", "$2"] as const;
+const WITNESS: Record<string, number> = { $0: 100, $1: 101, $2: 102 };
+/** A page of a list is one row, so a second session of a list is on its next page. */
+const PAGE = 1;
 const PROJECT: ProjectView = {
   id: "api",
   host: HOST,
@@ -50,10 +56,10 @@ function listed(id: string): Listed {
     instance: INSTANCE,
     id,
     witness: WITNESS[id] ?? null,
-    name: id === "$0" ? "build" : "logs",
+    name: `session ${id}`,
     attached: 0,
     windows: [],
-    // `$0` is in a project; `$1` waits.
+    // `$0` is in a project; `$1` and `$2` wait.
     placement:
       id === "$0"
         ? { kind: "project", projectId: "api", confirmed: false }
@@ -61,8 +67,16 @@ function listed(id: string): Listed {
   };
 }
 
-type Event = "rescan" | "attach$0" | "attach$1" | "end$0" | "close";
-const EVENTS: readonly Event[] = ["rescan", "attach$0", "attach$1", "end$0", "close"];
+type Event = "rescan" | "attach$0" | "attach$1" | "attach$2" | "end$0" | "close" | "more";
+const EVENTS: readonly Event[] = [
+  "rescan",
+  "attach$0",
+  "attach$1",
+  "attach$2",
+  "end$0",
+  "close",
+  "more",
+];
 
 type Tab = { state: "running" | "failed" };
 
@@ -73,6 +87,8 @@ class World {
   /** The sessions the last scan listed, and every one a scan ever listed. */
   last: Set<string> | undefined;
   everListed = new Set<string>();
+  /** Pages of the Unassigned list shown. */
+  pages = 1;
   /** The tabs by session key, in the order they opened. */
   tabs = new Map<string, Tab>();
   /** The keys a click was made on and what the host answered. */
@@ -108,7 +124,8 @@ class World {
   /** The rows the tree shows now, from the real code. */
   rows() {
     const open = new Set(this.tabs.keys());
-    const index = indexSessions(this.store.getSnapshot(), [PROJECT], open, true);
+    const pages = new Map([[HOST, { proposed: 1, unassigned: this.pages }]]);
+    const index = indexSessions(this.store.getSnapshot(), [PROJECT], open, true, pages, PAGE);
     return index.get(HOST);
   }
 
@@ -120,13 +137,16 @@ class World {
       case "end$0":
         this.host.delete("$0");
         return;
+      case "more":
+        this.pages += 1;
+        return;
       case "close": {
         const first = this.tabs.keys().next();
         if (!first.done) this.tabs.delete(first.value);
         return;
       }
       default: {
-        const id = event === "attach$0" ? "$0" : "$1";
+        const id = event.slice("attach".length);
         const rows = this.rows();
         const row = [...(rows?.proposed.get("api") ?? []), ...(rows?.unassigned ?? [])].find(
           (r) => r.id === id,
@@ -154,15 +174,26 @@ class World {
     const shown = [...proposed, ...(rows?.unassigned ?? [])];
     // 1. one tab per key, and an open key has no row.
     for (const row of shown) that(!this.tabs.has(row.key), `open ${row.id} has a row`);
-    // 2. rows are what the last scan listed and no tab holds, once, in their place.
-    const expected = IDS.filter(
+    // 2. rows are what the last scan listed and no tab holds, once, in their
+    // place, and each list shows its pages in scan order and counts the rest.
+    const eligible = IDS.filter(
       (id) => this.last?.has(id) && !this.tabs.has(sessionKey(HOST, INSTANCE, id)),
     );
+    const placed = eligible.filter((id) => id === "$0");
+    const waiting = eligible.filter((id) => id !== "$0");
+    const expected = [...placed.slice(0, PAGE), ...waiting.slice(0, PAGE * this.pages)];
     that(
-      JSON.stringify(shown.map((r) => r.id).toSorted()) ===
-        JSON.stringify([...expected].toSorted()),
+      JSON.stringify(shown.map((r) => r.id)) === JSON.stringify(expected),
       `rows ${shown.map((r) => r.id).join(",")} but the scan left ${expected.join(",")}`,
     );
+    that(
+      (rows?.moreUnassigned ?? 0) === Math.max(0, waiting.length - PAGE * this.pages),
+      `the count of the rest of the waiting list is ${rows?.moreUnassigned}`,
+    );
+    that((rows?.waiting ?? 0) === waiting.length, `the group counts ${rows?.waiting}`);
+    // Every session is reachable: with pages enough each one shows.
+    if (this.pages >= IDS.length)
+      that(shown.length === eligible.length, "a session is out of reach");
     for (const row of shown)
       that(proposed.includes(row) === (row.id === "$0"), `place of ${row.id}`);
     // 3. every click carried a key of the universe; a session the host lacked failed.
@@ -208,6 +239,6 @@ describe("every order of rescans, attaches, ended sessions and closed tabs", () 
       }
       frontier = next;
     }
-    expect(runs).toBe(5 + 25 + 125 + 625 + 3125);
+    expect(runs).toBe([1, 2, 3, 4, 5].reduce((sum, n) => sum + EVENTS.length ** n, 0));
   });
 });

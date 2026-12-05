@@ -16,7 +16,7 @@
 import type { HostView, ProjectView } from "@/ipc/index.ts";
 
 import type { Discovery } from "./inventory-store.ts";
-import type { SessionIndex, SessionRef } from "./session-rows.ts";
+import type { SessionIndex, SessionList, SessionRef } from "./session-rows.ts";
 import { type NodeKey, hostKey, projectKey } from "./tree-state.ts";
 
 /**
@@ -112,8 +112,17 @@ export type Row =
       readonly host: HostNode;
       readonly session: SessionRef;
     })
-  /** How many sessions the cap left out of the host's rows. */
-  | (RowBase & { readonly kind: "moreSessions"; readonly host: HostNode; readonly count: number })
+  /**
+   * The end of a list that has more sessions than its pages show: acting on it
+   * shows the next page. `proposed` is under the host, `unassigned` the last
+   * row of the Unassigned list.
+   */
+  | (RowBase & {
+      readonly kind: "moreSessions";
+      readonly host: HostNode;
+      readonly list: SessionList;
+      readonly count: number;
+    })
   | (RowBase & { readonly kind: "addProject"; readonly host: HostNode })
   | (RowBase & {
       readonly kind: "newTerminal";
@@ -271,7 +280,7 @@ export function treeRows(
     const found = sessions.get(host.id ?? "");
     const waiting = found?.unassigned ?? [];
     const groups = waiting.length > 0 ? 1 : 0;
-    const extra = found && found.more > 0 ? 1 : 0;
+    const extra = found && found.moreProposed > 0 ? 1 : 0;
     const size = notes + projects.length + adds + places.length + groups + extra;
     let pos = 0;
     const pushTabs = (
@@ -389,31 +398,47 @@ export function treeRows(
         parent: hostAt,
         host,
         open: true,
-        count: waiting.length,
+        count: found?.waiting ?? waiting.length,
       });
+      const rest = found?.moreUnassigned ?? 0;
+      const children = waiting.length + (rest > 0 ? 1 : 0);
       waiting.forEach((session, i) => {
         rows.push({
           kind: "unassignedSession",
           key: sessionRowKey(session),
           level: 3,
           pos: i + 1,
-          size: waiting.length,
+          size: children,
           parent: groupAt,
           host,
           session,
         });
       });
+      if (rest > 0) {
+        rows.push({
+          kind: "moreSessions",
+          key: `o:${host.id ?? ""}:unassigned`,
+          level: 3,
+          pos: children,
+          size: children,
+          parent: groupAt,
+          host,
+          list: "unassigned",
+          count: rest,
+        });
+      }
     }
-    if (found && found.more > 0) {
+    if (found && found.moreProposed > 0) {
       rows.push({
         kind: "moreSessions",
-        key: `o:${host.id ?? ""}`,
+        key: `o:${host.id ?? ""}:proposed`,
         level: 2,
         pos: ++pos,
         size,
         parent: hostAt,
         host,
-        count: found.more,
+        list: "proposed",
+        count: found.moreProposed,
       });
     }
   });

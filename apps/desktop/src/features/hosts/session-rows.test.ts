@@ -7,7 +7,13 @@ import type { ProjectView, SessionInventoryView } from "@/ipc/index.ts";
 
 import type { HostInventory, InventorySnapshot } from "./inventory-store.ts";
 import { sessionKey } from "./inventory-store.ts";
-import { MAX_SESSION_ROWS, PROJECT_GONE, hostSessions, indexSessions } from "./session-rows.ts";
+import {
+  FIRST_PAGE,
+  PAGE_SIZE,
+  PROJECT_GONE,
+  hostSessions,
+  indexSessions,
+} from "./session-rows.ts";
 
 type Session = SessionInventoryView["sessions"][number];
 
@@ -72,7 +78,9 @@ describe("hostSessions", () => {
       ["scratch", "Window 0 is outside every project"],
       ["docs", "Windows span 2 projects"],
     ]);
-    expect(rows?.more).toBe(0);
+    expect(rows?.moreProposed).toBe(0);
+    expect(rows?.moreUnassigned).toBe(0);
+    expect(rows?.waiting).toBe(2);
   });
 
   it("leaves a session that is open as a tab to the tab", () => {
@@ -102,18 +110,65 @@ describe("hostSessions", () => {
     expect(hostSessions("dev", view([]), PROJECTS, NONE)).toBeUndefined();
   });
 
-  it("cuts a long list at the cap and counts the rest", () => {
-    const many = Array.from({ length: MAX_SESSION_ROWS + 40 }, (_, i) =>
+  it("pages the proposed rows and the Unassigned group apart, with exact boundaries", () => {
+    for (const n of [PAGE_SIZE - 1, PAGE_SIZE, PAGE_SIZE + 1]) {
+      const list = (kind: "proposed" | "waiting") =>
+        Array.from({ length: n }, (_, i) =>
+          session(`$${kind}${i}`, `s${i}`, kind === "proposed" ? inProject("api") : waiting("why")),
+        );
+      for (const kind of ["proposed", "waiting"] as const) {
+        const rows = hostSessions("dev", view(list(kind)), PROJECTS, NONE);
+        const shown = kind === "proposed" ? (rows?.proposed.get("api") ?? []) : rows?.unassigned;
+        expect(shown, `${kind} ${n}`).toHaveLength(Math.min(n, PAGE_SIZE));
+        const rest = kind === "proposed" ? rows?.moreProposed : rows?.moreUnassigned;
+        expect(rest, `${kind} ${n} left out`).toBe(Math.max(0, n - PAGE_SIZE));
+        expect(rows?.waiting, `${kind} ${n} waiting`).toBe(kind === "waiting" ? n : 0);
+      }
+    }
+  });
+
+  it("shows a session that waits whatever the proposed rows come to", () => {
+    const placed = Array.from({ length: 300 }, (_, i) =>
+      session(`$p${i}`, `p${i}`, inProject("api")),
+    );
+    const rows = hostSessions(
+      "dev",
+      view([...placed, session("$w", "stray", waiting("Window 0 is outside every project"))]),
+      PROJECTS,
+      NONE,
+    );
+    expect(rows?.proposed.get("api")).toHaveLength(PAGE_SIZE);
+    expect(rows?.moreProposed).toBe(44);
+    expect(rows?.unassigned.map((s) => [s.id, s.reason])).toEqual([
+      ["$w", "Window 0 is outside every project"],
+    ]);
+    expect(rows?.waiting).toBe(1);
+  });
+
+  it("shows the next page of a list when its page count grows, in scan order", () => {
+    const many = Array.from({ length: PAGE_SIZE * 2 + 3 }, (_, i) =>
       session(`$${i}`, `s${i}`, waiting("why")),
     );
-    const rows = hostSessions("dev", view(many), PROJECTS, NONE);
-    expect(rows?.unassigned).toHaveLength(MAX_SESSION_ROWS);
-    expect(rows?.more).toBe(40);
-    // A session that is open takes no room under the cap.
+    const at = (unassigned: number) =>
+      hostSessions("dev", view(many), PROJECTS, NONE, { proposed: 1, unassigned });
+    expect(at(1)?.unassigned.at(-1)?.id).toBe(`$${PAGE_SIZE - 1}`);
+    expect(at(2)?.unassigned).toHaveLength(PAGE_SIZE * 2);
+    expect(at(2)?.moreUnassigned).toBe(3);
+    expect(at(3)?.unassigned.map((s) => s.id)).toEqual(many.map((s) => s.id));
+    expect(at(3)?.moreUnassigned).toBe(0);
+    // Another list's page changes nothing here.
+    expect(
+      hostSessions("dev", view(many), PROJECTS, NONE, { proposed: 5, unassigned: 1 })?.unassigned,
+    ).toHaveLength(PAGE_SIZE);
+  });
+
+  it("gives a session that is open no room in a page", () => {
+    const many = Array.from({ length: 20 }, (_, i) => session(`$${i}`, `s${i}`, waiting("why")));
     const open = new Set([sessionKey("dev", "tmux:1:2", "$0")]);
-    const some = hostSessions("dev", view(many), PROJECTS, open, 10);
-    expect(some?.unassigned).toHaveLength(10);
-    expect(some?.more).toBe(MAX_SESSION_ROWS + 40 - 1 - 10);
+    const rows = hostSessions("dev", view(many), PROJECTS, open, FIRST_PAGE, 10);
+    expect(rows?.unassigned.map((s) => s.id)).toEqual(many.slice(1, 11).map((s) => s.id));
+    expect(rows?.moreUnassigned).toBe(9);
+    expect(rows?.waiting).toBe(19);
   });
 
   it("shows control and bidi characters of a name as text and cuts a long one", () => {
