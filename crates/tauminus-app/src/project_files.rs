@@ -678,16 +678,21 @@ impl ProjectFiles {
             if cancel.has_changed().unwrap_or(true) {
                 return Err("Transfer stopped".to_owned());
             }
-            let destination = destination.to_owned();
-            tokio::task::spawn_blocking(move || stage.persist_noclobber(destination))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-            Ok(())
+            Ok(stage)
         }
         .await;
         let closed = handle.close().await;
-        result.and_then(|()| closed.map_err(|e| e.to_string()))
+        let stage = result?;
+        closed.map_err(|e| e.to_string())?;
+        if cancel.has_changed().unwrap_or(true) {
+            return Err("Transfer stopped".to_owned());
+        }
+        let destination = destination.to_owned();
+        tokio::task::spawn_blocking(move || stage.persist_noclobber(destination))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Writes text to a file inside the project root via a staged file beside
@@ -1137,7 +1142,15 @@ async fn classify_open_file(
         return Ok((entry, OpenContent::Metadata(MetadataReason::PrivateKey)));
     }
     if size > MAX_READ_ONLY_BYTES {
-        return Ok((entry, OpenContent::Metadata(MetadataReason::TooLarge)));
+        // Only the private-key header can affect this metadata-only result.
+        let mut prefix = handle.read_at(0, 512).await?;
+        let reason = if is_private_key(&entry.raw_name, &prefix) {
+            MetadataReason::PrivateKey
+        } else {
+            MetadataReason::TooLarge
+        };
+        prefix.zeroize();
+        return Ok((entry, OpenContent::Metadata(reason)));
     }
 
     // One read covers the complete sniff window and, for editable files, the

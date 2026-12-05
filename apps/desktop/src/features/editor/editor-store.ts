@@ -45,6 +45,9 @@ export type DocBody =
       readonly readOnly?: string;
       readonly rangeSize?: number;
       readonly rangeOffset?: number;
+      readonly rangeModified?: number | null;
+      readonly displayedFrom?: number;
+      readonly displayedTo?: number;
       readonly indent: Indent;
       /** Absent for a large file shown in part, whose bytes are not decoded by the backend. */
       readonly encoding?: string;
@@ -105,6 +108,87 @@ export type Answer = "kept" | "closed" | "replaced";
 
 /** The first range of a file over 10 MiB, which opens read-only. */
 const RANGE_BYTES = 1024 * 1024;
+
+type RangeEncoding = "utf-8" | "utf-16le" | "utf-16be";
+
+function rangeEncoding(bytes: Uint8Array): RangeEncoding {
+  if (bytes[0] === 255 && bytes[1] === 254) return "utf-16le";
+  if (bytes[0] === 254 && bytes[1] === 255) return "utf-16be";
+  return "utf-8";
+}
+
+/** Advance only when the cut is inside a valid scalar. Malformed source bytes remain visible. */
+function scalarBoundary(bytes: Uint8Array, cut: number, encoding: string, base: number): number {
+  if (cut <= 0 || cut >= bytes.length) return cut;
+  if (encoding !== "utf-8") {
+    const aligned = Math.min(bytes.length, cut + ((base + cut) % 2));
+    if (aligned < 2 || aligned + 1 >= bytes.length) return aligned;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const prev = view.getUint16(aligned - 2, encoding === "utf-16le");
+    const next = view.getUint16(aligned, encoding === "utf-16le");
+    return prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff
+      ? aligned + 2
+      : aligned;
+  }
+  if ((bytes[cut]! & 0xc0) !== 0x80) return cut;
+  let start = cut - 1;
+  while (start > 0 && cut - start <= 3 && (bytes[start]! & 0xc0) === 0x80) start--;
+  const lead = bytes[start]!;
+  const width =
+    lead >= 0xc2 && lead <= 0xdf
+      ? 2
+      : lead >= 0xe0 && lead <= 0xef
+        ? 3
+        : lead >= 0xf0 && lead <= 0xf4
+          ? 4
+          : 0;
+  if (start + width <= cut || start + width > bytes.length) return cut;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, start + width));
+    return start + width;
+  } catch {
+    return cut;
+  }
+}
+
+async function readWindow(
+  request: OpenRequest,
+  offset: number,
+  size: number,
+  modified: number | null,
+  knownEncoding?: string,
+) {
+  const read = async (start: number, length: number) => {
+    const range = await request.files.readRange(
+      request.projectId,
+      request.path,
+      start,
+      length,
+      request.scope,
+    );
+    if (
+      range.entry.size !== size ||
+      range.entry.modified !== modified ||
+      range.offset !== start ||
+      range.bytes.length !== length
+    )
+      throw new Error("The file changed. Reopen it to continue reading.");
+    return range.bytes;
+  };
+  const end = Math.min(size, offset + RANGE_BYTES);
+  const base = Math.max(0, offset - 4);
+  const bytes = new Uint8Array(Math.min(size, end + 4) - base);
+  const main = await read(offset, end - offset);
+  bytes.set(main, offset - base);
+  if (base < offset) bytes.set(await read(base, offset - base));
+  if (end < size) bytes.set(await read(end, Math.min(4, size - end)), end - base);
+  const encoding = knownEncoding ?? rangeEncoding(main);
+  const from = scalarBoundary(bytes, offset - base, encoding, base);
+  const to = scalarBoundary(bytes, end - base, encoding, base);
+  const data = bytes.subarray(from, to);
+  const decoder = new TextDecoder(encoding, { ignoreBOM: base + from !== 0 });
+  return { text: decoder.decode(data), from: base + from, to: base + to, data, encoding };
+}
 
 /** Why a file shows no text, by the backend's reason, for a project on `host`. */
 const NO_TEXT: Readonly<Record<MetadataReasonSpec, (host: string) => string>> = {
@@ -274,20 +358,19 @@ export class EditorStore {
         return;
       }
       if (file.kind === "readOnlyRange") {
-        const range = await files.readRange(projectId, path, 0, RANGE_BYTES, scope);
+        const size = file.entry.size;
+        if (size === null) throw new Error("Unknown file size.");
+        const range = await readWindow(request, 0, size, file.entry.modified);
         if (!current()) return;
-        const encoding =
-          range.bytes[0] === 255 && range.bytes[1] === 254
-            ? "utf-16le"
-            : range.bytes[0] === 254 && range.bytes[1] === 255
-              ? "utf-16be"
-              : "utf-8";
-        text = new TextDecoder(encoding).decode(range.bytes);
+        text = range.text;
         body = {
           kind: "text",
           readOnly: "Read-only: over 10 MiB. The file is shown in 1 MiB ranges.",
-          encoding,
-          rangeSize: file.entry.size ?? range.bytes.length,
+          encoding: range.encoding,
+          rangeSize: size,
+          rangeModified: file.entry.modified,
+          displayedFrom: range.from,
+          displayedTo: range.to,
           indent: detectIndent(text, language.id),
           bom: false,
           mixed: false,
@@ -444,22 +527,23 @@ export class EditorStore {
     const source = this.#sources.get(projectId);
     const view = this.#views.get(projectId);
     if (!doc || !source || !view || doc.body.kind !== "text" || !doc.body.rangeSize) return;
-    const range = await source.files.readRange(
-      projectId,
-      source.path,
+    const range = await readWindow(
+      source,
       offset,
-      RANGE_BYTES,
-      source.scope,
+      doc.body.rangeSize,
+      doc.body.rangeModified ?? null,
+      doc.body.encoding,
     );
     if (
       this.#snapshot.docs.get(projectId)?.generation !== doc.generation ||
       this.#views.get(projectId) !== view
     )
       return;
-    const decoder = new TextDecoder(doc.body.encoding, { ignoreBOM: offset !== 0 });
-    const text = decoder.decode(range.bytes);
+    const text = range.text;
     const from = match
-      ? decoder.decode(range.bytes.subarray(0, match.from - offset)).replace(/\r\n?/gu, "\n").length
+      ? new TextDecoder(range.encoding, { ignoreBOM: range.from !== 0 })
+          .decode(range.data.subarray(0, Math.max(0, match.from - range.from)))
+          .replace(/\r\n?/gu, "\n").length
       : 0;
     const cm = await this.#editorChunk();
     if (this.#views.get(projectId) !== view) return;
@@ -473,7 +557,18 @@ export class EditorStore {
     view.setState(state);
     this.#states.set(projectId, state);
     this.#saved.set(projectId, state.doc);
-    this.#doc(projectId, { body: { ...doc.body, rangeOffset: offset } }, doc.generation);
+    this.#doc(
+      projectId,
+      {
+        body: {
+          ...doc.body,
+          rangeOffset: offset,
+          displayedFrom: range.from,
+          displayedTo: range.to,
+        },
+      },
+      doc.generation,
+    );
     if (match)
       view.dispatch({
         selection: { anchor: from, head: Math.min(state.doc.length, from + match.length) },

@@ -12,6 +12,26 @@ function append(parent: ParentNode, token: Token): void {
     case "def":
     case "space":
       return;
+    case "table": {
+      const table = document.createElement("table");
+      const head = table.createTHead().insertRow();
+      for (const cell of token.header) {
+        const th = document.createElement("th");
+        th.scope = "col";
+        cell.tokens.forEach((child: Token) => append(th, child));
+        head.append(th);
+      }
+      const body = table.createTBody();
+      for (const cells of token.rows) {
+        const row = body.insertRow();
+        for (const cell of cells) {
+          const td = row.insertCell();
+          cell.tokens.forEach((child: Token) => append(td, child));
+        }
+      }
+      parent.append(table);
+      return;
+    }
     case "list": {
       const list = document.createElement(token.ordered ? "ol" : "ul");
       for (const item of token.items) {

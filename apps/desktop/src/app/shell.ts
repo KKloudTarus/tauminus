@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { filePagerCommand } from "./file-pager.ts";
 import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
 import { loadKeymap } from "@/features/keymap/editing.ts";
@@ -874,21 +875,7 @@ export class AppShell {
     // Encode filename bytes as data. The user's shell sees a fixed command
     // and an ASCII argument, even for quotes, dollar signs and spaces.
     const windows = /^(?:[a-z]:[\\/]|\\\\)/iu.test(project.path);
-    let command: string;
-    if (windows) {
-      const script =
-        "Get-Content -LiteralPath './" + path.replaceAll("'", "''") + "' | Out-Host -Paging";
-      const bytes = Array.from({ length: script.length }, (_, i) =>
-        String.fromCharCode(script.charCodeAt(i) & 255, script.charCodeAt(i) >> 8),
-      ).join("");
-      command = "powershell.exe -NoProfile -EncodedCommand " + btoa(bytes);
-    } else {
-      const octal = Array.from(
-        new TextEncoder().encode("./" + path),
-        (byte) => "\\0" + byte.toString(8).padStart(3, "0"),
-      ).join("");
-      command = `sh -c 'LESSSECURE=1 LESSOPEN= exec less -- "$(printf %b "$1")"' sh '${octal}'`;
-    }
+    const command = filePagerCommand(path, windows);
     const tab = this.workspace.activeTab;
     let cancelled = false;
     const stopFocus = this.workspace.subscribe(() => {

@@ -128,3 +128,38 @@ test("renders edited Markdown beside its source without loading remote images or
   await expect(preview).not.toContainText("unused markup");
   expect(imageRequests).toBe(0);
 });
+
+test("opens a PNG from project bytes without requesting an image over HTTP", async ({ page }) => {
+  const name = "pixel.png";
+  const bytes = Array.from(
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/S64AAAAASUVORK5CYII=",
+      "base64",
+    ),
+  );
+  await page.addInitScript(
+    (seed: Seed) => {
+      window.tauminusSeed = seed;
+    },
+    { groups: [], hosts: [], projects: [], files: [{ project: "home", name, bytes }] },
+  );
+  await page.goto("/");
+  const file = row(page, name);
+  await expect(file).toBeVisible();
+  const imageRequests: string[] = [];
+  page.on("request", (request) => {
+    if (request.resourceType() === "image" && /^https?:/u.test(request.url())) {
+      imageRequests.push(request.url());
+    }
+  });
+  await file.click();
+  const image = editor(page, name).getByRole("img", { name });
+  await expect(image).toHaveAttribute("src", /^blob:/u);
+  expect(
+    await image.evaluate(async (element: HTMLImageElement) => {
+      await element.decode();
+      return [element.naturalWidth, element.naturalHeight];
+    }),
+  ).toEqual([1, 1]);
+  expect(imageRequests).toEqual([]);
+});

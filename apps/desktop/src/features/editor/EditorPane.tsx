@@ -253,6 +253,8 @@ function DocumentView({
       {text?.rangeSize && (
         <RangeControls
           offset={text.rangeOffset ?? 0}
+          displayedFrom={text.displayedFrom ?? 0}
+          displayedTo={text.displayedTo ?? 0}
           size={text.rangeSize}
           source={body}
           projectId={projectId}

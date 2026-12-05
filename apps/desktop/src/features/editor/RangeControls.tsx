@@ -9,11 +9,15 @@ export function RangeControls({
   size,
   source,
   offset,
+  displayedFrom,
+  displayedTo,
   store,
   projectId,
 }: {
   size: number;
   offset: number;
+  displayedFrom: number;
+  displayedTo: number;
   source: RefObject<HTMLDivElement | null>;
   store: EditorStore;
   projectId: string;
@@ -90,7 +94,7 @@ export function RangeControls({
         Previous range
       </button>
       <output>
-        Bytes {offset + 1} to {Math.min(size, offset + PAGE)} of {size}
+        Bytes {displayedFrom + 1} to {displayedTo} of {size}
       </output>
       <button disabled={busy || offset + PAGE >= size} onClick={() => void move(offset + PAGE)}>
         Next range

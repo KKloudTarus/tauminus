@@ -562,6 +562,21 @@ it("a read-only file shows the Read-only pill and its reason, and takes no edit"
   expect(f.client.write).not.toHaveBeenCalled();
 });
 
+it("renders table cells as safe inline Markdown", async () => {
+  const f = await fixture();
+  await f.files.write(
+    "p",
+    "table.md",
+    "| Name | Detail |\n| --- | --- |\n| **A** | B ![remote](https://example.invalid/img) |",
+  );
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("table.md"));
+  const table = page.getByRole("table");
+  await expect.element(table.getByRole("columnheader", { name: "Name" })).toBeVisible();
+  await expect.element(table.getByRole("cell", { name: "A" })).toBeVisible();
+  expect(table.element().querySelector("strong")?.textContent).toBe("A");
+  expect(table.element().querySelector("img")).toBeNull();
+});
 it("renders a raster image from a local blob and releases the URL on close", async () => {
   const f = await fixture();
   const request = f.request("photo.png");
@@ -619,6 +634,13 @@ it.each(["utf-8", "utf-16le", "utf-16be"] as const)(
         )
       : new TextEncoder().encode(needle);
     const hit = size - pageSize - 2;
+    const crossing = wide
+      ? little
+        ? [0x3d, 0xd8, 0x42, 0xde]
+        : [0xd8, 0x3d, 0xde, 0x42]
+      : [0xf0, 0x9f, 0x99, 0x82];
+    const cut = pageSize - (wide ? 2 : 1);
+    let modified = entry.modified;
     vi.mocked(f.client.read).mockResolvedValueOnce({
       kind: "readOnlyRange",
       entry,
@@ -634,11 +656,20 @@ it.each(["utf-8", "utf-16le", "utf-16be"] as const)(
           words.setUint16(i, i % 160 === 158 ? 10 : 97, little);
         if (offset === 0) words.setUint16(0, 0xfeff, little);
       }
+      crossing.forEach((b, i) => {
+        if (cut + i >= offset && cut + i < offset + bytes.length) bytes[cut + i - offset] = b;
+      });
       encoded.forEach((b, index) => {
         if (hit + index >= offset && hit + index < offset + bytes.length)
           bytes[hit + index - offset] = b;
       });
-      return { entry, offset, length: bytes.length, eof: offset + bytes.length >= size, bytes };
+      return {
+        entry: { ...entry, modified },
+        offset,
+        length: bytes.length,
+        eof: offset + bytes.length >= size,
+        bytes,
+      };
     });
     const searchRange = vi.fn<NonNullable<InspectorClient["searchRange"]>>(
       async (_p, _path, offset, q) =>
@@ -647,9 +678,20 @@ it.each(["utf-8", "utf-16le", "utf-16be"] as const)(
     await render(<Mounted f={f} />);
     f.store.open({ ...request, files: { ...f.client, readRange, searchRange } });
     const view = await viewOf("large.log");
+    expect(view.state.doc.toString().endsWith("\u{1f642}")).toBe(true);
     view.scrollDOM.scrollTop = view.scrollDOM.scrollHeight;
     view.scrollDOM.dispatchEvent(new Event("scroll"));
     await expect.poll(() => readRange.mock.calls.map((call) => call[2])).toContain(pageSize);
+    await expect
+      .poll(() => f.store.getSnapshot().docs.get("p")?.body)
+      .toMatchObject({ rangeOffset: pageSize, displayedFrom: cut + 4 });
+    expect(view.state.doc.toString()).not.toMatch(/[\uFFFD\u{1f642}]/u);
+    await page.getByRole("button", { name: "Previous range" }).click();
+    await expect.poll(() => view.state.doc.toString().endsWith("\u{1f642}")).toBe(true);
+    await page.getByRole("button", { name: "Next range" }).click();
+    await expect
+      .poll(() => f.store.getSnapshot().docs.get("p")?.body)
+      .toMatchObject({ rangeOffset: pageSize });
     await page.getByLabelText("Search entire file").fill(needle);
     await page.getByRole("button", { name: "Find", exact: true }).click();
     await expect.element(page.getByText("1 matches", { exact: true })).toBeVisible();
@@ -657,6 +699,12 @@ it.each(["utf-8", "utf-16le", "utf-16be"] as const)(
     await expect
       .poll(() => view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to))
       .toBe(needle);
+    modified = (modified ?? 0) + 1;
+    await page.getByRole("button", { name: "Previous range" }).click();
+    await expect.element(page.getByRole("alert")).toMatchTextContent("The file changed.");
+    expect(view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)).toBe(
+      needle,
+    );
     expect(searchRange.mock.calls).toHaveLength(50);
     expect(readRange.mock.calls.every((call) => call[3] <= pageSize)).toBe(true);
   },

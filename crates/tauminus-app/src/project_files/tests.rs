@@ -48,6 +48,8 @@ enum ModeOnRead {
 
 #[derive(Default)]
 struct FakeFsState {
+    read_requests: Arc<Mutex<Vec<(u64, u64)>>>,
+    close_error: Option<&'static str>,
     entries: HashMap<String, (EntryKind, Vec<u8>, Option<u32>)>,
     /// Optional simulated reported size (for the 100 MiB boundary test
     /// without allocating 100 MiB in RAM).
@@ -306,6 +308,8 @@ impl ProjectFs for FakeFs {
             let stat = self.stat(path).await?;
             let state = self.state.lock().unwrap();
             Ok(Box::new(FakeRead {
+                read_requests: Arc::clone(&state.read_requests),
+                close_error: state.close_error,
                 stat: Mutex::new(stat),
                 data: state.entries[path].1.clone(),
                 modified_on_range_read: state.modified_on_range_read,
@@ -524,6 +528,8 @@ impl ProjectStage for FakeStage {
 }
 
 struct FakeRead {
+    read_requests: Arc<Mutex<Vec<(u64, u64)>>>,
+    close_error: Option<&'static str>,
     stat: Mutex<FsStat>,
     data: Vec<u8>,
     modified_on_range_read: Option<u64>,
@@ -532,12 +538,23 @@ struct FakeRead {
 }
 
 impl ProjectReadHandle for FakeRead {
+    fn close(self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
+        Box::pin(async move {
+            if let Some(message) = self.close_error {
+                Err(FsError::Io(message.into()))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     fn stat(&self) -> BoxFuture<'_, Result<FsStat, FsError>> {
         Box::pin(async { Ok(self.stat.lock().unwrap().clone()) })
     }
 
     fn read_at(&self, offset: u64, len: u64) -> BoxFuture<'_, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
+            self.read_requests.lock().unwrap().push((offset, len));
             if let ModeOnRead::Set(mode) = self.mode_on_read {
                 self.stat.lock().unwrap().entry.mode = mode;
             }
@@ -1461,6 +1478,39 @@ async fn listing_distinguishes_kinds_and_sanitizes_host_names() {
 }
 
 #[tokio::test]
+async fn oversized_neutral_names_read_only_the_private_key_prefix() {
+    let (fs, state) = FakeFs::new();
+    let requests = Arc::clone(&state.lock().unwrap().read_requests);
+    let files = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+    for (path, header, reason) in [
+        (
+            "report.bin",
+            "-----BEGIN TEST PRIVATE KEY-----",
+            MetadataReason::PrivateKey,
+        ),
+        ("log.bin", "ordinary log", MetadataReason::TooLarge),
+    ] {
+        {
+            let mut s = state.lock().unwrap();
+            s.entries
+                .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+            let full = format!("/srv/project/{path}");
+            let mut data = vec![b'x'; 4096];
+            data[..header.len()].copy_from_slice(header.as_bytes());
+            data[header.len()] = b'\n';
+            s.entries
+                .insert(full.clone(), (EntryKind::File, data, Some(0o600)));
+            s.reported_size.insert(full, MAX_READ_ONLY_BYTES + 1);
+        }
+        requests.lock().unwrap().clear();
+        assert!(
+            matches!(files.read(&scope(),path,None).await.unwrap(),ReadOutcome::MetadataOnly{reason:actual,..} if actual==reason)
+        );
+        assert_eq!(*requests.lock().unwrap(), [(0, 512)]);
+    }
+}
+
+#[tokio::test]
 async fn ranged_search_reports_utf16_byte_offsets_across_page_boundaries() {
     use super::RANGE_BYTES;
     let query = "caf\u{e9}\u{1f642}";
@@ -1539,6 +1589,40 @@ async fn project_downloads_use_the_transfer_queue_and_confined_handle() {
     let queue = Files::new(Arc::new(Connections::new(Arc::new(
         crate::fakes::FakeConnector::default(),
     ))));
+    let retry_dir = tempfile::tempdir().unwrap();
+    state.lock().unwrap().close_error = Some("source close failed");
+    let retry = queue
+        .download_project(files.clone(), scope(), "test.png", retry_dir.path())
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !queue
+            .transfers()
+            .iter()
+            .any(|r| r.id == retry && r.status == TransferStatus::Failed)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_dir(retry_dir.path()).unwrap().count(), 0);
+    state.lock().unwrap().close_error = None;
+    queue.retry(retry).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !queue
+            .transfers()
+            .iter()
+            .any(|r| r.id == retry && r.status == TransferStatus::Completed)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read(retry_dir.path().join("test.png")).unwrap(),
+        bytes
+    );
     for host in [
         HostRef::Local,
         HostRef::Saved(tauminus_domain::HostId::parse("test").unwrap()),

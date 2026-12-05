@@ -128,7 +128,7 @@ describe("This computer and the Home project", () => {
         </div>,
       );
       await vi.waitFor(() => expect(pane.status.kind).toBe("running"));
-      const pager = expect.stringMatching(/^sh -c .*LESSSECURE=1.*\r$/u);
+      const pager = expect.stringMatching(/^python3 -c .*\r$/u);
       expect(typed.mock.calls.map(([text]) => text)).toEqual(switched ? [] : [pager]);
     },
   );
