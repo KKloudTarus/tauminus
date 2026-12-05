@@ -124,6 +124,7 @@ const COMMANDS: &[&str] = &[
     "cloud_import",
     "update_check",
     "update_install",
+    "update_restart",
     "host_connect",
     "forward_start",
     "forward_stop",

@@ -10,24 +10,40 @@ const LAST_KEY = "tauminus.updates.last";
 /** At most one look a day at start. */
 const DAY = 24 * 60 * 60 * 1000;
 
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "up-to-date"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "offline"
+  | "failed";
+
 export interface UpdatesState {
-  readonly status: "idle" | "checking" | "current" | "available" | "installing" | "failed";
+  readonly phase: UpdatePhase;
+  /** Installed version of Tauminus on this device. */
+  readonly current: string;
   readonly update?: UpdateView | undefined;
   readonly error?: string | undefined;
-  /** How much of the download has come, while installing. */
-  readonly percent?: number | undefined;
-  /** What failed, when something did. */
+  /** How much of the download has arrived (0..100), while downloading. */
+  readonly progress: number;
+  /** What failed when `phase === "failed"`. */
   readonly failed?: "check" | "install" | undefined;
+  /** True after the user clicked Later on a Ready to restart update. */
+  readonly postponed: boolean;
   /** Whether to look when the app starts. */
   readonly auto: boolean;
   /** The user asked; a quiet check at start says nothing unless it finds a version. */
   readonly asked: boolean;
-  readonly dismissed: boolean;
 }
 
 /**
- * New versions, outside React. A check at start runs at most once a day
- * and only while `auto` is on; nothing installs until the user asks.
+ * Two-step app updates, outside React (spec 22.3, ADR 0033).
+ *
+ * A check at start runs at most once a day while `auto` is on. Downloading
+ * installs the verified bundle and stops at `ready` without restarting;
+ * `restart()` restarts only after the user confirms the restart impact list.
  */
 export class UpdatesStore {
   readonly #client: UpdatesClient;
@@ -36,15 +52,22 @@ export class UpdatesStore {
   readonly #listeners = new Set<() => void>();
   #state: UpdatesState;
 
-  constructor(client: UpdatesClient, storage: Storage | undefined, now: () => number = Date.now) {
+  constructor(
+    client: UpdatesClient,
+    storage: Storage | undefined,
+    now: () => number = Date.now,
+    currentVersion = "0.0.0",
+  ) {
     this.#client = client;
     this.#storage = storage;
     this.#now = now;
     this.#state = {
-      status: "idle",
+      phase: "idle",
+      current: currentVersion,
+      progress: 0,
+      postponed: false,
       auto: read(storage, AUTO_KEY) !== "0",
       asked: false,
-      dismissed: false,
     };
   }
 
@@ -67,40 +90,108 @@ export class UpdatesStore {
 
   /** Looks for a new version; `asked` when the user did, so the answer shows either way. */
   async check(asked = true): Promise<void> {
-    if (this.#state.status === "checking") {
+    if (this.#state.phase === "checking") {
       // The check running answers the user too.
       if (asked && !this.#state.asked) this.#set({ ...this.#state, asked: true });
       return;
     }
-    if (this.#state.status === "installing") return;
-    this.#set({ ...this.#state, status: "checking", asked, dismissed: false, error: undefined });
+    if (this.#state.phase === "downloading" || this.#state.phase === "ready") return;
+    this.#set({
+      ...this.#state,
+      phase: "checking",
+      asked,
+      error: undefined,
+      failed: undefined,
+    });
     try {
       const update = await this.#client.check();
       write(this.#storage, LAST_KEY, String(this.#now()));
+      if (update) {
+        this.#set({
+          ...this.#state,
+          phase: "available",
+          current: update.current || this.#state.current,
+          update,
+          progress: 0,
+          postponed: false,
+        });
+      } else {
+        this.#set({
+          ...this.#state,
+          phase: "up-to-date",
+          update: undefined,
+          progress: 0,
+          postponed: false,
+        });
+      }
+    } catch (error) {
+      const offline = isOfflineError(error);
       this.#set({
         ...this.#state,
-        status: update ? "available" : "current",
-        update: update ?? undefined,
+        phase: offline ? "offline" : "failed",
+        failed: "check",
+        error: messageOf(error),
       });
-    } catch (error) {
-      this.#set({ ...this.#state, status: "failed", failed: "check", error: messageOf(error) });
     }
   }
 
-  /** Installs what the last check found; the app restarts into it. */
-  async install(): Promise<void> {
-    if (this.#state.status !== "available") return;
-    this.#set({ ...this.#state, status: "installing", percent: undefined, error: undefined });
+  /**
+   * Downloads, verifies, and installs the update last found, then stops at
+   * `ready`. Nothing restarts until `restart()` is called.
+   */
+  async download(): Promise<void> {
+    const canDownload =
+      this.#state.phase === "available" ||
+      (this.#state.phase === "failed" &&
+        this.#state.failed === "install" &&
+        this.#state.update !== undefined);
+    if (!canDownload) return;
+    this.#set({
+      ...this.#state,
+      phase: "downloading",
+      progress: 0,
+      error: undefined,
+      failed: undefined,
+    });
     try {
       await this.#client.install((percent) => {
-        if (this.#state.status === "installing") this.#set({ ...this.#state, percent });
+        if (this.#state.phase === "downloading") {
+          this.#set({ ...this.#state, progress: Math.max(0, Math.min(100, percent)) });
+        }
+      });
+      this.#set({
+        ...this.#state,
+        phase: "ready",
+        progress: 100,
+        postponed: false,
+        error: undefined,
+        failed: undefined,
       });
     } catch (error) {
       this.#set({
         ...this.#state,
-        status: "failed",
+        phase: "failed",
         failed: "install",
         asked: true,
+        error: messageOf(error),
+      });
+    }
+  }
+
+  /** Keeps the installed update for the next start without restarting now. */
+  postpone(): void {
+    if (this.#state.phase !== "ready") return;
+    this.#set({ ...this.#state, postponed: true });
+  }
+
+  /** Restarts the app into the installed update. */
+  async restart(): Promise<void> {
+    if (this.#state.phase !== "ready") return;
+    try {
+      await this.#client.restart();
+    } catch (error) {
+      this.#set({
+        ...this.#state,
         error: messageOf(error),
       });
     }
@@ -111,40 +202,47 @@ export class UpdatesStore {
     this.#set({ ...this.#state, auto });
   }
 
-  dismiss(): void {
-    this.#set({ ...this.#state, dismissed: true });
-  }
-
   #set(state: UpdatesState): void {
     this.#state = state;
     for (const listener of this.#listeners) listener();
   }
 }
 
-/** What the banner says, or nothing to show. */
-export function updateNotice(state: UpdatesState): string | undefined {
-  if (state.dismissed) return undefined;
-  switch (state.status) {
+/** Label for the status bar mark when an update is available, downloading, or ready. */
+export function updateStatusLabel(state: UpdatesState): string | undefined {
+  switch (state.phase) {
     case "available":
+      return state.update ? `Update ${state.update.version} available` : undefined;
+    case "downloading":
       return state.update
-        ? `Tauminus ${state.update.version} is available; this is ${state.update.current}.`
-        : undefined;
-    case "installing":
-      return state.percent === undefined || state.percent >= 100
-        ? `Installing Tauminus ${state.update?.version ?? ""}; it restarts when done.`
-        : `Downloading Tauminus ${state.update?.version ?? ""}: ${state.percent}%`;
-    case "current":
-      return state.asked ? "This is the newest version of Tauminus." : undefined;
-    case "failed": {
-      if (!state.asked) return undefined;
-      const what = state.failed === "install" ? "install the update" : "check for updates";
-      return `Could not ${what}: ${state.error ?? "unknown error"}`;
-    }
-    case "checking":
-      return state.asked ? "Checking for updates…" : undefined;
+        ? `Downloading ${state.update.version} (${state.progress}%)`
+        : `Downloading update (${state.progress}%)`;
+    case "ready":
+      return state.update
+        ? `Update ${state.update.version} ready to restart`
+        : "Update ready to restart";
     default:
       return undefined;
   }
+}
+
+function isOfflineError(error: unknown): boolean {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "connect_failed"
+  ) {
+    return true;
+  }
+  if (
+    typeof navigator !== "undefined" &&
+    typeof navigator.onLine === "boolean" &&
+    !navigator.onLine
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function messageOf(error: unknown): string {

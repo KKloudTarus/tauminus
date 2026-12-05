@@ -13,10 +13,12 @@ export interface UpdatesClient {
   /** A newer version than this one, or `null`. */
   check(): Promise<UpdateView | null>;
   /**
-   * Downloads, checks and installs the version `check` last found, then
-   * restarts; `progress` hears each whole percent downloaded.
+   * Downloads, checks and installs the version `check` last found without
+   * restarting; `progress` hears each whole percent downloaded.
    */
   install(progress: (percent: number) => void): Promise<void>;
+  /** Restarts into the update that `install` finished installing. */
+  restart(): Promise<void>;
 }
 
 export const tauriUpdates: UpdatesClient = {
@@ -29,6 +31,10 @@ export const tauriUpdates: UpdatesClient = {
     const channel = new Channel<number>();
     channel.onmessage = progress;
     const result = await commands.updateInstall(channel);
+    if (result.status === "error") throw new SessionCommandError(result.error);
+  },
+  async restart() {
+    const result = await commands.updateRestart();
     if (result.status === "error") throw new SessionCommandError(result.error);
   },
 };

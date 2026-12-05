@@ -461,11 +461,15 @@ export const commands = {
 	notes: string,
 } | null, CommandError>(__TAURI_INVOKE("update_check")),
 	/**
-	 *  Downloads the update last found, checks its signature, installs it,
-	 *  and starts the new version. Windows' installer ends this process
-	 *  itself.
+	 *  Downloads the update last found, checks its signature, and installs it
+	 *  without restarting. Call [`update_restart`] once the user confirms.
 	 */
 	updateInstall: (onProgress: Channel<number>) => typedError<null, CommandError>(__TAURI_INVOKE("update_install", { onProgress })),
+	/**
+	 *  Restarts the app into the update installed by [`update_install`].
+	 *  Refuses to restart when no update is waiting in Ready to restart.
+	 */
+	updateRestart: () => typedError<null, CommandError>(__TAURI_INVOKE("update_restart")),
 	/**  Connects to a saved host, with its settings and its groups' applied. */
 	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, onOutput, onExit, onPrompt })),
 	/**
