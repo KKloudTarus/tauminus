@@ -169,7 +169,7 @@ function inventoryAnswer(sessionNames: string[], failure?: string): SessionInven
   return {
     scanning: false,
     scannedMs: sessionNames.length > 0 ? 1 : null,
-    runtimes: [{ kind: "tmux", state: "running", version: "3.4" }],
+    runtimes: [{ kind: "tmux", state: "running", version: "3.4", reason: null }],
     sessions: sessionNames.map((name, i) => ({
       runtime: "tmux",
       instance: "tmux:1:2",
@@ -177,12 +177,15 @@ function inventoryAnswer(sessionNames: string[], failure?: string): SessionInven
       witness: 1_700_000_000 + i,
       name,
       attached: 0,
+      space: null,
+      metadataUnavailable: false,
       windows: [],
       placement: { kind: "unassigned", reason: "Window 0 has no working directory" },
     })),
     skipped: 0,
     unassigned: sessionNames.length,
     new: sessionNames.length,
+    spaces: [],
     failure: failure === undefined ? null : { message: failure, atMs: 2 },
   };
 }

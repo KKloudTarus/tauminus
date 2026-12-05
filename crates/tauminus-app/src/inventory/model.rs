@@ -11,6 +11,11 @@
 //!    name, windows and panes (a rename updates in place). Keys the scan lists
 //!    for the first time go last, in scan order. A key the scan no longer
 //!    lists is dropped: the host said it is gone.
+//!
+//!    A merge replaces the sessions of the runtimes its read covers and no
+//!    others. The exec scan covers every runtime but Herdr, and a Herdr read
+//!    ([`HostSessions::apply_runtime`]) covers Herdr only, so neither read
+//!    drops what the other found.
 //! 2. A failed scan ([`HostSessions::apply_failure`]) changes the failure and
 //!    nothing else: the sessions, the runtimes, the skipped count and the
 //!    time of the last good scan stay as they were.
@@ -121,6 +126,9 @@ pub enum RuntimeState {
     /// Installed, no server. Not an error and not a failed scan.
     NotRunning,
     Absent,
+    /// Running, with a protocol or version outside the supported range
+    /// (ADR 0044). The fact's `version` says which.
+    NeedsUpdate,
 }
 
 impl RuntimeState {
@@ -130,14 +138,20 @@ impl RuntimeState {
             Self::Running => "running",
             Self::NotRunning => "not-running",
             Self::Absent => "absent",
+            Self::NeedsUpdate => "needs-update",
         }
     }
 
     #[must_use]
     pub fn from_code(code: &str) -> Option<Self> {
-        [Self::Running, Self::NotRunning, Self::Absent]
-            .into_iter()
-            .find(|state| state.code() == code)
+        [
+            Self::Running,
+            Self::NotRunning,
+            Self::Absent,
+            Self::NeedsUpdate,
+        ]
+        .into_iter()
+        .find(|state| state.code() == code)
     }
 }
 
@@ -172,6 +186,11 @@ pub struct SessionRecord {
     /// Clients attached to the session when it was scanned.
     pub attached: u32,
     pub panes: Vec<PaneRecord>,
+    /// The Herdr space of a Herdr terminal, from its `herdr.space` label.
+    pub space: Option<String>,
+    /// The runtime listed the session and nothing else about it could be
+    /// read. It is listed so it can still be attached by hand (6.4-R5).
+    pub metadata_unavailable: bool,
 }
 
 /// What one scan produced.
@@ -213,39 +232,84 @@ impl HostSessions {
         }
     }
 
-    /// Replaces the lists with the scan's, keeping the place of each key that
-    /// was there before. Returns how many keys are new. Invariant 1.
+    /// Replaces the lists of every runtime but Herdr with the exec scan's,
+    /// keeping the place of each key that was there before. Returns how many
+    /// keys are new. Invariant 1.
     ///
     /// A key that `facts` lists twice keeps its last record, so invariant 4
     /// holds for any input; the adapter refuses such a listing before.
     pub fn apply_success(&mut self, facts: ScanFacts, now_ms: i64) -> u32 {
-        let mut fresh: HashMap<SessionKey, SessionRecord> =
-            HashMap::with_capacity(facts.sessions.len());
-        let mut order: Vec<SessionKey> = Vec::with_capacity(facts.sessions.len());
-        for record in facts.sessions {
+        let exec = |kind: RuntimeKind| kind != RuntimeKind::Herdr;
+        let new = self.replace(exec, facts.sessions);
+        let mut runtimes: Vec<RuntimeFact> = facts
+            .runtimes
+            .into_iter()
+            .filter(|r| exec(r.kind))
+            .collect();
+        runtimes.extend(self.runtimes.drain(..).filter(|r| !exec(r.kind)));
+        self.runtimes = runtimes;
+        self.skipped = facts.skipped;
+        self.scanned_ms = Some(now_ms);
+        self.failure = None;
+        new
+    }
+
+    /// Records what one runtime's own read saw: its fact replaces the one of
+    /// its kind, and `sessions`, when the read listed them, replace that
+    /// kind's sessions as [`Self::apply_success`] does (invariant 1). `None`
+    /// keeps the sessions: a core that needs an update is not asked for its
+    /// terminals, and they are not gone. The scan time, skipped count and
+    /// failure of the exec scan are left alone. Returns how many keys are new.
+    pub fn apply_runtime(
+        &mut self,
+        fact: RuntimeFact,
+        sessions: Option<Vec<SessionRecord>>,
+    ) -> u32 {
+        let kind = fact.kind;
+        let new = sessions.map_or(0, |sessions| self.replace(|k| k == kind, sessions));
+        match self.runtimes.iter_mut().find(|r| r.kind == kind) {
+            Some(slot) => *slot = fact,
+            None => self.runtimes.push(fact),
+        }
+        new
+    }
+
+    /// Replaces the sessions whose runtime `covers` takes with `sessions`,
+    /// keeping the place of each key that was there before; sessions of other
+    /// runtimes stay where they are. A record `covers` does not take is left
+    /// out. Returns how many keys are new. O(P + S).
+    fn replace(
+        &mut self,
+        covers: impl Fn(RuntimeKind) -> bool,
+        sessions: Vec<SessionRecord>,
+    ) -> u32 {
+        let mut fresh: HashMap<SessionKey, SessionRecord> = HashMap::with_capacity(sessions.len());
+        let mut order: Vec<SessionKey> = Vec::with_capacity(sessions.len());
+        for record in sessions {
+            if !covers(record.session.key.kind()) {
+                continue;
+            }
             let key = record.session.key.clone();
             if fresh.insert(key.clone(), record).is_none() {
                 order.push(key);
             }
         }
-        let mut next = Vec::with_capacity(order.len());
-        for old in &self.sessions {
-            if let Some(record) = fresh.remove(&old.session.key) {
+        let mut next = Vec::with_capacity(self.sessions.len().max(order.len()));
+        for old in self.sessions.drain(..) {
+            if !covers(old.session.key.kind()) {
+                next.push(old);
+            } else if let Some(record) = fresh.remove(&old.session.key) {
                 next.push(record);
             }
         }
-        let kept = next.len();
+        let mut new = 0;
         for key in order {
             if let Some(record) = fresh.remove(&key) {
                 next.push(record);
+                new += 1;
             }
         }
-        let new = next.len() - kept;
         self.sessions = next;
-        self.runtimes = facts.runtimes;
-        self.skipped = facts.skipped;
-        self.scanned_ms = Some(now_ms);
-        self.failure = None;
         u32::try_from(new).unwrap_or(u32::MAX)
     }
 

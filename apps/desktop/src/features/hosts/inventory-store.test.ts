@@ -73,7 +73,7 @@ function view(scannedMs: number, names: string[] = []): SessionInventoryView {
   return {
     scanning: false,
     scannedMs,
-    runtimes: [{ kind: "tmux", state: "running", version: "3.4" }],
+    runtimes: [{ kind: "tmux", state: "running", version: "3.4", reason: null }],
     sessions: names.map((name, i) => ({
       runtime: "tmux",
       instance: "tmux:1:2",
@@ -81,12 +81,15 @@ function view(scannedMs: number, names: string[] = []): SessionInventoryView {
       witness: 1_700_000_000 + i,
       name,
       attached: 0,
+      space: null,
+      metadataUnavailable: false,
       windows: [],
       placement: { kind: "unassigned", reason: "Window 0 has no working directory" },
     })),
     skipped: 0,
     unassigned: null,
     new: 0,
+    spaces: [],
     failure: null,
   };
 }
@@ -400,7 +403,7 @@ describe("what the tree says", () => {
       scanSummary("web-1", {
         ...base,
         sessions: base.sessions.slice(0, 1),
-        runtimes: [{ kind: "tmux", state: "notRunning", version: "3.4" }],
+        runtimes: [{ kind: "tmux", state: "notRunning", version: "3.4", reason: null }],
         unassigned: 0,
       }),
     ).toBe("web-1: tmux 3.4 (no server), 1 session; 0 new, 0 unassigned");

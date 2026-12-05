@@ -636,5 +636,7 @@ fn record(key: SessionKey, family: OsFamily, s: Sess<'_>) -> SessionRecord {
         witness: s.witness,
         attached: s.attached,
         panes,
+        space: None,
+        metadata_unavailable: false,
     }
 }

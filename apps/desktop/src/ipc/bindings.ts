@@ -828,7 +828,12 @@ export type ActiveRecording = {
 };
 
 /**  How a project the user adds came to be. */
-export type AddOrigin = "manual" | "assignSession";
+export type AddOrigin = "manual" | "assignSession" | 
+/**
+ *  A Herdr space the tree showed, kept as a project when the user acts on
+ *  it (spec 5-R5). Needs `space`.
+ */
+"herdr";
 
 /**  A project just added. */
 export type AddedProjectView = {
@@ -2060,15 +2065,17 @@ export type PathCheckView =
 export type PathReason = "empty" | "notAbsolute" | "other";
 
 /**
- *  A project that takes the session, or why none does. The tree shows the
- *  first as a proposed row under the project and the second in the host's
- *  Unassigned group.
+ *  A project that takes the session, a Herdr space shown as a project, or
+ *  why none does. The tree shows the first two as proposed rows under the
+ *  project and the last in the host's Unassigned group.
  */
 export type PlacementView = { kind: "project"; 
 /**  The project's id on the session's host. */
 projectId: string; 
 /**  A mapping the user confirmed, or a match the app suggests. */
-confirmed: boolean } | { kind: "unassigned"; 
+confirmed: boolean } | { kind: "space"; 
+/**  The id of the space in the view's `spaces`. */
+spaceId: string } | { kind: "unassigned"; 
 /**  The words the group shows: from a fixed set, with a window number. */
 reason: string };
 
@@ -2163,6 +2170,8 @@ export type ProjectAddInput = {
 	name?: string | null,
 	/**  Absent: added manually. */
 	origin?: AddOrigin | null,
+	/**  The Herdr space of an `herdr` origin; ignored for the others. */
+	space?: string | null,
 };
 
 /**  The state of one project: whether its folder works, and its Git root. */
@@ -2368,9 +2377,11 @@ export type RuntimeCreateRequest = {
 export type RuntimeView = {
 	/**  `tmux` or `herdr`. */
 	kind: string,
-	/**  `running`, `notRunning` or `absent`. */
+	/**  `running`, `notRunning`, `absent` or `needsUpdate`. */
 	state: string,
 	version: string | null,
+	/**  Why the runtime needs an update; set with `needsUpdate` only. */
+	reason: string | null,
 };
 
 /**
@@ -2508,6 +2519,12 @@ export type SessionInventoryView = {
 	new: number,
 	/**  Why the last scan failed. The sessions above are from the scan before. */
 	failure: FailureView | null,
+	/**
+	 *  The live Herdr spaces whose shared folder no project holds, in the
+	 *  order their first session is listed. Each shows as a project of the
+	 *  host with origin Herdr; none is stored (spec 5-R4, 5-R5).
+	 */
+	spaces: SpaceView[],
 };
 
 /**
@@ -2535,6 +2552,13 @@ export type SessionView = {
 	windows: WindowView[],
 	/**  Where the project list puts the session (spec 6.2, 6.3). */
 	placement: PlacementView,
+	/**  The Herdr space of a Herdr terminal. */
+	space: string | null,
+	/**
+	 *  Only the session's identity could be read; it can still be attached by
+	 *  hand (spec 6.4-R5).
+	 */
+	metadataUnavailable: boolean,
 };
 
 /**  What a setting accepts. */
@@ -2660,6 +2684,27 @@ export type SnippetView = {
 	body: string,
 	/**  Its placeholders in first-use order, for the form that fills them. */
 	variables: VariableView[],
+};
+
+/**
+ *  A Herdr space shown as a project of its host. It is derived from the
+ *  sessions that run in it and lasts while they do.
+ */
+export type SpaceView = {
+	/**
+	 *  Stable while the space is live: the core and the space's id. Never a
+	 *  stored project's id.
+	 */
+	id: string,
+	/**
+	 *  The space's id, from the `herdr.space` label. Its display name is not
+	 *  in the core's API (ADR 0044, open item 5).
+	 */
+	space: string,
+	/**  The folder its terminals share, as the host wrote it. */
+	folder: string,
+	/**  What the row is called: the folder's last part. */
+	name: string,
 };
 
 export type SplitDirectionSpec = "row" | "column";
