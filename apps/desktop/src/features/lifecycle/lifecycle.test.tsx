@@ -1030,4 +1030,23 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       { hostId: "h-first-fail", hostName: "first-fail-tmux", runtime: "tmux" },
     ]);
   });
+
+  it("routes menu and palette Quit through native cancellation so a pending Close probe cannot hide the Quit dialog", async () => {
+    const { shell, lifecycle } = makeShell({ trayAvailable: true });
+    await shell.newLocalTerminal();
+    await render(<Root shell={shell} />);
+
+    // Native Close starts an async tray probe.
+    const probeToken = lifecycle.beginDeferredClose();
+    // Before the probe completes, the user invokes Quit from the app menu or command palette.
+    shell.commands.run("app.quit");
+    await expect.element(page.getByRole("dialog", { name: "Quit tauminus?" })).toBeVisible();
+    expect(lifecycle.quitRequestedCount).toBe(1);
+
+    // The earlier Close probe resolves (both success and fallback): it must be ignored.
+    expect(lifecycle.resolveDeferredClose(probeToken, true)).toBe(false);
+    expect(lifecycle.resolveDeferredClose(probeToken, false)).toBe(false);
+    expect(lifecycle.windowState).toBe("open");
+    await expect.element(page.getByRole("dialog", { name: "Quit tauminus?" })).toBeVisible();
+  });
 });

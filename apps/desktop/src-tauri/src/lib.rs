@@ -285,6 +285,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         lifecycle::app_window_toggle_maximize::<tauri::Wry>,
         lifecycle::app_window_close_request::<tauri::Wry>,
         lifecycle::app_window_restore::<tauri::Wry>,
+        lifecycle::app_quit_request::<tauri::Wry>,
         lifecycle::app_quit_confirm::<tauri::Wry>,
     ])
 }

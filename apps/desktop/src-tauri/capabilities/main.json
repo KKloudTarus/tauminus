@@ -221,6 +221,7 @@
     "allow-app-window-toggle-maximize",
     "allow-app-window-close-request",
     "allow-app-window-restore",
+    "allow-app-quit-request",
     "allow-app-quit-confirm"
   ]
 }

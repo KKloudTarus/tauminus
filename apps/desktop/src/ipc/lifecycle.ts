@@ -20,6 +20,7 @@ export interface LifecycleClient {
   toggleMaximize(): Promise<boolean>;
   requestClose(): Promise<void>;
   restore(): Promise<void>;
+  requestQuit(): Promise<void>;
   confirmQuit(): Promise<void>;
 }
 
@@ -59,6 +60,9 @@ export const tauriLifecycle: LifecycleClient = {
   },
   async restore() {
     await commands.appWindowRestore();
+  },
+  async requestQuit() {
+    await commands.appQuitRequest();
   },
   async confirmQuit() {
     await commands.appQuitConfirm();

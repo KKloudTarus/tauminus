@@ -3225,6 +3225,21 @@ export class AppShell {
       });
   }
 
+  /**
+   * Requests Quit through the native lifecycle cancellation path (same as tray
+   * Quit) so any pending Close probe is invalidated before opening the Quit
+   * confirmation dialog.
+   */
+  requestQuit(): void {
+    if (this.lifecycle) {
+      void this.lifecycle.requestQuit().catch(() => {
+        this.openQuitDialog();
+      });
+      return;
+    }
+    this.openQuitDialog();
+  }
+
   /** Opens the Quit impact confirmation dialog and refreshes active forwards and transfers. */
   openQuitDialog(): void {
     this.#stopQuitRefresh();

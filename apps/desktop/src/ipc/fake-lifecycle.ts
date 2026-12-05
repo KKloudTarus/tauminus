@@ -27,10 +27,13 @@ export class FakeLifecycle implements LifecycleClient {
   trayIconVisible: boolean;
   readonly trayMenu: readonly ("Show" | "Quit")[] = ["Show", "Quit"];
   quitConfirmedCount = 0;
+  quitRequestedCount = 0;
 
   readonly #closeSetting: () => "tray" | "quit";
   readonly #minimizeSetting: () => "taskbar" | "tray";
   readonly #listeners = new Set<(event: LifecycleEvent) => void>();
+  #hideProbeGeneration = 0;
+  #pendingHideProbe: number | undefined;
 
   constructor(options: FakeLifecycleOptions = {}) {
     this.trayAvailable = options.trayAvailable ?? true;
@@ -83,15 +86,46 @@ export class FakeLifecycle implements LifecycleClient {
   }
 
   async restore(): Promise<void> {
+    this.#hideProbeGeneration += 1;
+    this.#pendingHideProbe = undefined;
     const wasInTray = this.windowState === "tray";
     this.windowState = "open";
     if (wasInTray) this.#emit({ kind: "restoredFromTray" });
   }
 
+  async requestQuit(): Promise<void> {
+    this.quitRequestedCount += 1;
+    await this.restore();
+    this.#emit({ kind: "quitRequested" });
+  }
+
   async confirmQuit(): Promise<void> {
+    this.#hideProbeGeneration += 1;
+    this.#pendingHideProbe = undefined;
     this.quitConfirmedCount += 1;
     this.windowState = "quit";
     this.trayIconVisible = false;
+  }
+
+  /** Starts a deferred native Close tray probe (mirrors Linux async hide probe). */
+  beginDeferredClose(): number {
+    this.#hideProbeGeneration += 1;
+    this.#pendingHideProbe = this.#hideProbeGeneration;
+    return this.#hideProbeGeneration;
+  }
+
+  /** Completes a deferred Close probe unless invalidated by Show or Quit. */
+  resolveDeferredClose(token: number, trayOk: boolean): boolean {
+    if (this.#pendingHideProbe !== token || this.#hideProbeGeneration !== token) {
+      return false;
+    }
+    this.#pendingHideProbe = undefined;
+    if (trayOk) {
+      this.#hideToTray();
+    } else {
+      this.windowState = "minimized";
+    }
+    return true;
   }
 
   /** Simulates clicking `Show` in the tray menu (or clicking the tray icon). */
@@ -101,8 +135,7 @@ export class FakeLifecycle implements LifecycleClient {
 
   /** Simulates clicking `Quit` in the tray menu: restores and opens the Quit dialog. */
   triggerTrayQuit(): void {
-    void this.restore();
-    this.#emit({ kind: "quitRequested" });
+    void this.requestQuit();
   }
 
   /** Simulates a Linux tray host appearing or disappearing while the window is running. */

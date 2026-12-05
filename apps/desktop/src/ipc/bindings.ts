@@ -767,6 +767,7 @@ export const commands = {
 	appWindowToggleMaximize: () => typedError<boolean, CommandError>(__TAURI_INVOKE("app_window_toggle_maximize")),
 	appWindowCloseRequest: () => typedError<null, CommandError>(__TAURI_INVOKE("app_window_close_request")),
 	appWindowRestore: () => __TAURI_INVOKE<void>("app_window_restore"),
+	appQuitRequest: () => __TAURI_INVOKE<void>("app_quit_request"),
 	appQuitConfirm: () => __TAURI_INVOKE<void>("app_quit_confirm"),
 };
 
