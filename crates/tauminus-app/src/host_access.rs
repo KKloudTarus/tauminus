@@ -1502,23 +1502,31 @@ fn check_marker(stdout: &str) -> Option<&'static str> {
     })
 }
 
-/// The launchers every remote command goes through, absolute: the system's own `sh` and `env`,
-/// never names that an account's `PATH` resolves.
+/// The launchers of the install path, absolute: the system's own `sh` and `env`, never names that
+/// an account's `PATH` resolves.
 pub(crate) const SH_LAUNCHER: &str = "/bin/sh";
 pub(crate) const ENV_LAUNCHER: &str = "/usr/bin/env";
 
-/// `/bin/sh -c 'exec "$@" 2>/dev/null' sh /usr/bin/env [-u NAME] [NAME=value] argv...`:
+/// `sh -c 'exec "$@" 2>/dev/null' sh env [-u NAME] [NAME=value] argv...`:
 /// the login shell only has to read single-quoted words, and stderr (which
 /// an exec channel merges into the output) is dropped. A removal rule
 /// ending in `*` removes the bare prefix name; the remote environment is the
 /// account's own, so this is not a defence against its owner.
 ///
-/// The launchers are the absolute `/bin/sh` and `/usr/bin/env`, never names an account's `PATH`
-/// resolves.
+/// A request with `trusted_launch` (the install path) has the absolute `/bin/sh` and `/usr/bin/env`
+/// in place of `sh` and `env`. One with `forward_path` carries the account's `PATH` as the word
+/// `TAUMINUS_OLDPATH="$PATH"`, which the login shell expands.
 ///
 /// A word with a control character is refused: csh cannot quote a newline.
 pub(crate) fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
-    let mut words: Vec<String> = vec![ENV_LAUNCHER.to_owned()];
+    // Only the install path (the facts read, the steps and the stop check) asks for the absolute
+    // launchers. Every other command keeps the names, as it always had.
+    let (sh, env) = if request.trusted_launch {
+        (SH_LAUNCHER, ENV_LAUNCHER)
+    } else {
+        ("sh", "env")
+    };
+    let mut words: Vec<String> = vec![env.to_owned()];
     for name in &request.env_remove {
         words.push("-u".to_owned());
         words.push(name.trim_end_matches('*').to_owned());
@@ -1527,14 +1535,26 @@ pub(crate) fn remote_command(request: &ExecRequest) -> Result<String, ExecError>
         words.push(format!("{name}={value}"));
     }
     words.extend(request.argv.iter().cloned());
-    if !words.iter().all(|w| shell_safe(w)) {
+    let forwarded = |w: &String| request.forward_path && w == crate::ports::FORWARD_PATH_WORD;
+    if !words.iter().all(|w| forwarded(w) || shell_safe(w)) {
         return Err(ExecError::Spawn(
             "an argument holds a control character, which a login shell may misread".to_owned(),
         ));
     }
-    let quoted: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
+    // The one word the login shell expands is the account's `PATH`, in double quotes so that spaces
+    // and glob characters survive; the expansion is data and is never read as shell text again.
+    let quoted: Vec<String> = words
+        .iter()
+        .map(|w| {
+            if forwarded(w) {
+                "TAUMINUS_OLDPATH=\"$PATH\"".to_owned()
+            } else {
+                sh_quote(w)
+            }
+        })
+        .collect();
     Ok(format!(
-        "{SH_LAUNCHER} -c 'exec \"$@\" 2>/dev/null' sh {}",
+        "{sh} -c 'exec \"$@\" 2>/dev/null' sh {}",
         quoted.join(" ")
     ))
 }

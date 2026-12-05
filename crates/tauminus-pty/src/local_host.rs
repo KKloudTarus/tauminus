@@ -263,9 +263,18 @@ async fn run_local(
     if stop.as_ref().is_some_and(|(signal, _)| *signal.borrow()) {
         return Ok(Ended::Stopped(true));
     }
+    // The account's `PATH` as data, for a request that forwards it: the local dispatch has no login
+    // shell to expand it, so it is put in here.
+    let forwarded = |word: &String| -> String {
+        if request.forward_path && word == tauminus_app::ports::FORWARD_PATH_WORD {
+            tauminus_app::ports::forwarded_path_word(&std::env::var_os("PATH").unwrap_or_default())
+        } else {
+            word.clone()
+        }
+    };
     let mut command = Command::new(program);
     command
-        .args(args)
+        .args(args.iter().map(forwarded))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

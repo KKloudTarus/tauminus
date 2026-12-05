@@ -1017,7 +1017,7 @@ async fn a_command_runs_as_one_quoted_line_without_stderr() {
     let commands = r.conn.commands.lock().unwrap().clone();
     assert_eq!(
         commands.last().unwrap(),
-        r#"/bin/sh -c 'exec "$@" 2>/dev/null' sh '/usr/bin/env' '-u' 'GIT_DIR' '-u' 'GIT_CONFIG' 'GIT_TERMINAL_PROMPT=0' 'git' '-C' '/srv/it'"'"'s' 'rev-parse'"#
+        r#"sh -c 'exec "$@" 2>/dev/null' sh 'env' '-u' 'GIT_DIR' '-u' 'GIT_CONFIG' 'GIT_TERMINAL_PROMPT=0' 'git' '-C' '/srv/it'"'"'s' 'rev-parse'"#
     );
 }
 
@@ -3033,7 +3033,7 @@ async fn the_tmux_scan_script_passes_every_layer_to_the_wire() {
         !sent.chars().any(char::is_control),
         "a control character was sent"
     );
-    assert!(sent.starts_with("/bin/sh -c 'exec \"$@\" 2>/dev/null' sh "));
+    assert!(sent.starts_with("sh -c 'exec \"$@\" 2>/dev/null' sh "));
 
     #[cfg(unix)]
     {
@@ -3081,4 +3081,53 @@ async fn the_tmux_scan_script_passes_every_layer_to_the_wire() {
     let windows = w.hosts.preflight_lease(&w.web).await.unwrap();
     assert!(windows.run(&w.web, ExecRequest::new(argv)).await.is_err());
     assert!(w.conn.commands.lock().unwrap().is_empty());
+}
+
+/// Only the install path (the facts read, the steps and the stop check) gets the absolute
+/// launchers. Every other remote command, a git command, a preflight read and a tmux scan, keeps
+/// the wrapper it always had (`sh` and `env` as the login shell finds them), so a host that finds
+/// them through `PATH` and has no `/usr/bin/env` is served as before. The install path asks for
+/// the absolute ones, and on such a host its read fails closed (see the install tests).
+#[test]
+fn only_the_install_path_gets_the_absolute_launchers() {
+    let main_wrapper = "sh -c 'exec \"$@\" 2>/dev/null' sh 'env' ";
+    // A git command.
+    let mut git = ExecRequest::new(
+        ["git", "-C", "/srv/it's", "rev-parse"]
+            .map(str::to_owned)
+            .to_vec(),
+    );
+    git.env_remove = vec!["GIT_DIR".to_owned()];
+    git.env = vec![("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())];
+    // A preflight read, as the lease sends it (the script as one plain word).
+    let mut argv = crate::preflight::probe_argv(OsFamily::Posix, "os", None);
+    argv = crate::preflight::wire_argv(&argv);
+    let preflight = ExecRequest::new(argv);
+    // A tmux scan.
+    let tmux = tmux_scan::default_tmux_command(["list-sessions"]).unwrap();
+    for (name, command) in [
+        ("git", remote_command(&git).unwrap()),
+        ("preflight", remote_command(&preflight).unwrap()),
+        ("tmux scan", tmux),
+    ] {
+        assert!(command.starts_with(main_wrapper), "{name}: {command}");
+        for absolute in ["/usr/bin/env", "/bin/sh"] {
+            assert!(
+                !command.contains(absolute),
+                "{name} names {absolute}: {command}"
+            );
+        }
+    }
+    // The install path asks for the absolute launchers, and gets only them.
+    let mut install = ExecRequest::new(["/usr/bin/true".to_owned()].to_vec());
+    install.trusted_launch = true;
+    let command = remote_command(&install).unwrap();
+    assert!(
+        command.starts_with("/bin/sh -c 'exec \"$@\" 2>/dev/null' sh '/usr/bin/env' "),
+        "{command}"
+    );
+    assert!(
+        !command.contains(" 'env' ") && !command.contains(" sh 'sh'"),
+        "{command}"
+    );
 }

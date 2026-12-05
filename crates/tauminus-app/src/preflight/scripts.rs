@@ -23,14 +23,24 @@ pub(super) fn argv(family: OsFamily, group: &str) -> Vec<String> {
 /// host-derived argument with a control character is still refused by the command layer.
 pub(crate) fn wire_argv(argv: &[String]) -> Vec<String> {
     let mut wire = argv.to_vec();
-    // The script follows `sh -c`, or `/bin/sh -c` behind the launcher words of a request that
-    // starts under `env -i` (the facts read), within the first few words.
-    let at = argv
-        .windows(3)
-        .take(5)
-        .position(|w| matches!(w[0].as_str(), "sh" | "/bin/sh") && w[1] == "-c");
-    if let Some(at) = at {
-        wire[at + 2] = wire_script(&argv[at + 2]);
+    // The script follows `sh -c`, and for the facts read (`/usr/bin/env -i ... /bin/sh -c`, the
+    // launchers of the install path) `/bin/sh -c` behind the env words. Nothing else is touched.
+    let at = if argv.first().is_some_and(|w| w == "sh") {
+        Some(0)
+    } else if argv
+        .first()
+        .is_some_and(|w| w == crate::host_access::ENV_LAUNCHER)
+    {
+        argv.windows(2)
+            .position(|w| w[0] == crate::host_access::SH_LAUNCHER && w[1] == "-c")
+    } else {
+        None
+    };
+    if let Some(at) = at
+        && argv.get(at + 1).is_some_and(|flag| flag == "-c")
+        && let Some(script) = argv.get(at + 2)
+    {
+        wire[at + 2] = wire_script(script);
     }
     wire
 }

@@ -564,6 +564,7 @@ impl HostInstalls {
             truth: (privilege == Privilege::Sudo)
                 .then(|| facts.true_path.clone().map(Tool::plain))
                 .flatten(),
+            path: facts.priv_path.clone().ok_or(Refusal::UntrustedProgram)?,
         };
         let steps = tmux_steps_with(manager, &program, &tools);
         // The check that tells whether an interrupted install still runs needs every program it

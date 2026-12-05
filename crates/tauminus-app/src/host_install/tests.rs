@@ -23,7 +23,7 @@ mod records;
 mod runs;
 mod stopping;
 
-const FACTS_APT_USER: &str = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\ntool\tsudo\t/usr/bin/sudo\ntool\tenv\t/usr/bin/env\ntool\tsh\t/usr/bin/bash\ntool\tps\t/usr/bin/ps\ntool\tawk\t/usr/bin/mawk\ntool\tid\t/usr/bin/id\ntool\tmkfifo\t/usr/bin/mkfifo\ntool\trm\t/usr/bin/rm\ntool\ttrue\t/usr/bin/true\nsudo\tyes\t\n";
+const FACTS_APT_USER: &str = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\ntool\tsudo\t/usr/bin/sudo\ntool\tenv\t/usr/bin/env\ntool\tsh\t/usr/bin/bash\ntool\tps\t/usr/bin/ps\ntool\tawk\t/usr/bin/mawk\ntool\tid\t/usr/bin/id\ntool\tmkfifo\t/usr/bin/mkfifo\ntool\trm\t/usr/bin/rm\npathdirs\t/usr/bin:/bin:/usr/sbin:/sbin\t\ntool\ttrue\t/usr/bin/true\nsudo\tyes\t\n";
 const TMUX_34: &str = "found\ttmux\t/usr/bin/tmux\ttmux 3.4\u{1f}0\u{1f}\tunknown\tno\n";
 
 /// What a scripted step does.

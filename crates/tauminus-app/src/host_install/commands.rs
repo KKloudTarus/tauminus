@@ -56,7 +56,7 @@ pub(super) const STEP_TAIL: &str = r#"[ -z "$tm_t" ] || exit 143; tm_b=${TMPDIR:
 /// The first words of every step script: stderr joins the output, the stop function and the
 /// handler, and the marker that carries the token and the shell's pid. No program is named by a
 /// bare name.
-pub(super) const STEP_HEAD: &str = r#"exec 2>&1; tm_stop() { [ -z "$tm_c" ] || kill -TERM %1 2>/dev/null; }; trap 'tm_t=1; tm_h=$((tm_h+1)); tm_stop' TERM INT HUP; tm_h=0; echo "tauminus-marker ${0#tauminus-step-} $$""#;
+pub(super) const STEP_HEAD: &str = r#"set +m; set +o monitor; case $- in *m*) exit 125;; esac; exec 2>&1; tm_stop() { [ -z "$tm_c" ] || kill -TERM %1 2>/dev/null; }; trap 'tm_t=1; tm_h=$((tm_h+1)); tm_stop' TERM INT HUP; tm_h=0; echo "tauminus-marker ${0#tauminus-step-} $$""#;
 
 /// The variable that carries a script to the shell that runs it, as the text `printf %b` turns
 /// back into the script (see [`crate::preflight::payload`]).
@@ -73,7 +73,7 @@ pub(super) const STEP_NAME: &str = "tauminus-step-";
 
 /// The fixed script of a step that writes nothing: [`STEP_HEAD`], then [`STEP_TAIL`]. One line, no
 /// host text.
-pub(super) const STEP_SCRIPT: &str = r#"exec 2>&1; tm_stop() { [ -z "$tm_c" ] || kill -TERM %1 2>/dev/null; }; trap 'tm_t=1; tm_h=$((tm_h+1)); tm_stop' TERM INT HUP; tm_h=0; echo "tauminus-marker ${0#tauminus-step-} $$"; [ -z "$tm_t" ] || exit 143; tm_b=${TMPDIR:-/tmp}/tauminus-${0#tauminus-step-}; $TAUMINUS_MKFIFO -m 600 "$tm_b.go" "$tm_b.end" || exit 125; exec 7<>"$tm_b.go" 8<>"$tm_b.end" 6<"$tm_b.end"; $TAUMINUS_RM -f "$tm_b.go" "$tm_b.end"; ( exec 6<&-; echo ready >&8; read -r tm_g <&7; [ "$tm_g" = go ] || exit 143; exec 7<&- 8>&-; exec "$@" ) & tm_c=$!; exec 8>&-; tm_r=; while [ "$tm_r" != ready ]; do read -r tm_r <&6 || break; done; if [ -z "$tm_t" ]; then echo go >&7; else echo stop >&7; fi; tm_r=127; tm_w=; while :; do tm_h0=$tm_h; wait "$tm_c"; tm_s=$?; [ "$tm_s" = 127 ] && [ -n "$tm_w" ] || tm_r=$tm_s; tm_w=1; [ "$tm_s" -gt 128 ] && [ "$tm_h" != "$tm_h0" ] || break; done; exit "$tm_r""#;
+pub(super) const STEP_SCRIPT: &str = r#"set +m; set +o monitor; case $- in *m*) exit 125;; esac; exec 2>&1; tm_stop() { [ -z "$tm_c" ] || kill -TERM %1 2>/dev/null; }; trap 'tm_t=1; tm_h=$((tm_h+1)); tm_stop' TERM INT HUP; tm_h=0; echo "tauminus-marker ${0#tauminus-step-} $$"; [ -z "$tm_t" ] || exit 143; tm_b=${TMPDIR:-/tmp}/tauminus-${0#tauminus-step-}; $TAUMINUS_MKFIFO -m 600 "$tm_b.go" "$tm_b.end" || exit 125; exec 7<>"$tm_b.go" 8<>"$tm_b.end" 6<"$tm_b.end"; $TAUMINUS_RM -f "$tm_b.go" "$tm_b.end"; ( exec 6<&-; echo ready >&8; read -r tm_g <&7; [ "$tm_g" = go ] || exit 143; exec 7<&- 8>&-; exec "$@" ) & tm_c=$!; exec 8>&-; tm_r=; while [ "$tm_r" != ready ]; do read -r tm_r <&6 || break; done; if [ -z "$tm_t" ]; then echo go >&7; else echo stop >&7; fi; tm_r=127; tm_w=; while :; do tm_h0=$tm_h; wait "$tm_c"; tm_s=$?; [ "$tm_s" = 127 ] && [ -n "$tm_w" ] || tm_r=$tm_s; tm_w=1; [ "$tm_s" -gt 128 ] && [ "$tm_h" != "$tm_h0" ] || break; done; exit "$tm_r""#;
 
 /// The fixed script a step of `role` runs. A writing step looks for a manual tmux first, in the
 /// same remote action ([`super::facts::guarded_step_script`]).
@@ -110,6 +110,9 @@ pub(super) struct Tools {
     pub(super) sudo: Option<Tool>,
     /// `true`, the program of the sudo check. Needed when `sudo` is.
     pub(super) truth: Option<Tool>,
+    /// The `PATH` of every command: the canonical directories the read verified, joined by `:`.
+    /// Never the account's, and never the spelling of `/bin` and the rest.
+    pub(super) path: String,
 }
 
 impl Tools {
@@ -120,24 +123,22 @@ impl Tools {
             env: Tool::plain(ENV.to_owned()),
             sudo: sudo.then(|| Tool::plain(sudo_program(manager).to_owned())),
             truth: sudo.then(|| Tool::plain("/usr/bin/true".to_owned())),
+            path: super::facts::CHECK_PATH.to_owned(),
         }
     }
 }
 
 /// The steps for installing tmux with `manager` found at `program`, run through the given tools.
 /// Every command has one form: `[sudo -n] <env> -i PATH=<fixed> [VAR=value ...] <program> <args>`,
-/// each program by an absolute path the read checked and the `PATH` a constant of this crate
-/// ([`super::facts::CHECK_PATH`]), never the account's. With a `sudo`, a visible
+/// each program by an absolute path the read checked and the `PATH` the canonical directories the read
+/// verified (`Tools::path`), never the account's. With a `sudo`, a visible
 /// `sudo -n <env> -i PATH=<fixed> <true>` comes first, the same form, so the missing permission
 /// is its own step and never a guess from the manager's text. Alpine's `apk` has no steps: the
 /// plan for it is refused, and the way is manual (ADR 0043, amended), and so is FreeBSD's `pkg`.
 pub(super) fn tmux_steps_with(manager: PackageManager, program: &str, tools: &Tools) -> Vec<Step> {
     let env_words = |extra: &[&str]| -> Vec<String> {
         let mut words = tools.env.words();
-        words.extend([
-            "-i".to_owned(),
-            format!("PATH={}", super::facts::CHECK_PATH),
-        ]);
+        words.extend(["-i".to_owned(), format!("PATH={}", tools.path)]);
         words.extend(extra.iter().map(|w| (*w).to_owned()));
         words
     };
@@ -236,8 +237,14 @@ pub(super) fn request(
     token: &str,
     recovery: &Recovery,
 ) -> ExecRequest {
-    // The shell is the one the plan found with a checked chain (dash or bash), by its path.
-    let mut argv = recovery.sh.shell_words();
+    // The shell starts under `env` with the variables a bash reads at start removed: an exported
+    // `SHELLOPTS=monitor` would turn job control on, `BASH_ENV` would run a file. The script also
+    // turns job control off itself and stops if it is on. The shell is the recorded bash, by path.
+    let mut argv = recovery.env.words();
+    for name in SHELL_START_VARS {
+        argv.extend(["-u".to_owned(), name.to_owned()]);
+    }
+    argv.extend(recovery.sh.shell_words());
     argv.extend([
         "-c".to_owned(),
         LOADER.to_owned(),
@@ -252,8 +259,12 @@ pub(super) fn request(
     request.env.extend(recovery.step_env());
     request.timeout = timeout;
     request.live_only = true;
+    request.trusted_launch = true;
     request
 }
+
+/// The variables a bash reads at start that change how it runs: removed before the step shell starts.
+pub(super) const SHELL_START_VARS: [&str; 4] = ["SHELLOPTS", "BASHOPTS", "BASH_ENV", "ENV"];
 
 /// SHA-256 of the ordered words, as hex. Words are separated by NUL and steps by a newline,
 /// so no two plans share a digest by shifting a boundary.
@@ -443,7 +454,21 @@ mod tests {
         );
         // The shell is the plan's own, by its path: never the `sh` an account's `PATH` names.
         assert_eq!(
-            request.argv[..7],
+            request.argv[..9],
+            [
+                "/usr/bin/env",
+                "-u",
+                "SHELLOPTS",
+                "-u",
+                "BASHOPTS",
+                "-u",
+                "BASH_ENV",
+                "-u",
+                "ENV"
+            ]
+        );
+        assert_eq!(
+            request.argv[9..16],
             [
                 "/usr/bin/bash",
                 "--noprofile",
@@ -472,7 +497,7 @@ mod tests {
             line.find("tauminus-step-").unwrap() + 14 + 32 <= 256,
             "{line}"
         );
-        assert_eq!(request.argv[7..], step.words[..]);
+        assert_eq!(request.argv[16..], step.words[..]);
         assert!(!STEP_SCRIPT.contains('\n'));
         assert!(LOADER.len() < 64 && !LOADER.contains('\n'));
         // The sudo check carries no guard: it writes nothing.
@@ -482,7 +507,7 @@ mod tests {
             &"b".repeat(32),
             &Recovery::usual(true),
         );
-        assert_eq!(check.argv[5], LOADER);
+        assert_eq!(check.argv[14], LOADER);
         assert_eq!(check.env[0].1, crate::preflight::payload(STEP_SCRIPT));
         assert!(request.live_only);
         assert_eq!(request.timeout, Duration::from_secs(9));
@@ -700,6 +725,136 @@ mod tests {
         }
     }
 
+    /// Runs `script` in bash as a plan starts it (no start-up file, the POSIX mode), with the
+    /// hostile options of an app that exported them: `SHELLOPTS=monitor`, a `BASHOPTS`, and a
+    /// `BASH_ENV` file that logs when it is read. Answers the output, the exit code and the log.
+    #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test runs a fixed script on this machine, with no async runtime to block"
+    )]
+    fn under_hostile_options(script: &str) -> (String, Option<i32>, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "tauminus-shellopts-{}-{}",
+            std::process::id(),
+            script.len()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let startup = dir.join("startup");
+        let log = dir.join("log");
+        std::fs::write(&startup, format!("echo read >> {}\n", log.display())).unwrap();
+        let (_, shell) = shells().remove(0);
+        let words = Tool::plain(shell).shell_words();
+        let out = std::process::Command::new(&words[0])
+            .args(&words[1..])
+            .arg("-c")
+            .arg(script)
+            .arg("tauminus-step-shellopts")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("SHELLOPTS", "monitor")
+            .env("BASHOPTS", "extglob")
+            .env("BASH_ENV", &startup)
+            .env("ENV", &startup)
+            .output()
+            .unwrap();
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            out.status.code(),
+            logged,
+        )
+    }
+
+    /// An app started with an exported `SHELLOPTS=monitor` must not give the step shell job control:
+    /// with it on, `kill %1` can signal a process group id that is no longer the child's. The script
+    /// turns job control off in its first statements and stops with 125 if it is still on, and bash
+    /// keeps its job table with monitor off, so `kill %1` stays bound to the job.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_step_script_runs_with_job_control_off_whatever_shellopts_the_app_exported() {
+        // The hostile environment really turns monitor on where nothing turns it off.
+        let (out, _, _) = under_hostile_options("echo flags=$-");
+        assert!(
+            out.contains('m'),
+            "the control did not turn monitor on: {out}"
+        );
+        // The step script's head turns it off: no `m` in the flags, and BASH_ENV was never read.
+        let (out, code, logged) = under_hostile_options(&format!("{STEP_HEAD}; echo flags=$-"));
+        let flags = out
+            .lines()
+            .find_map(|l| l.strip_prefix("flags="))
+            .unwrap_or_else(|| panic!("no flags in {out}"));
+        assert!(!flags.contains('m'), "monitor is on in the script: {flags}");
+        assert_eq!(code, Some(0), "{out}");
+        assert_eq!(logged, "", "the BASH_ENV file was read");
+        // The self-check alone stops a script that still has it on: the same head without the two
+        // `set` statements ends at once with 125 and prints nothing of the step.
+        let bare = STEP_HEAD.replace("set +m; set +o monitor; ", "");
+        assert_ne!(bare, STEP_HEAD);
+        let (out, code, _) = under_hostile_options(&format!("{bare}; echo flags=$-"));
+        assert_eq!(code, Some(125), "{out}");
+        assert!(!out.contains("tauminus-marker"), "{out}");
+    }
+
+    /// The step the way a plan sends it: the start-up variables are removed by `env -u` before bash
+    /// starts, and a whole step (the sudo check, whose script has no guard) runs under an exported
+    /// `SHELLOPTS=monitor`, `BASHOPTS` and `BASH_ENV` without reading the file or enabling job control.
+    #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test runs a fixed script on this machine, with no async runtime to block"
+    )]
+    #[test]
+    fn a_step_started_as_a_plan_sends_it_ignores_exported_shell_options() {
+        let dir =
+            std::env::temp_dir().join(format!("tauminus-shellopts-step-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let startup = dir.join("startup");
+        std::fs::write(&startup, format!("echo read >> {}\n", log.display())).unwrap();
+        let (_, shell) = shells().remove(0);
+        let mut recovery = Recovery::usual(false);
+        recovery.sh = Tool::plain(shell);
+        recovery.env = Tool::plain(tool_path("env"));
+        recovery.mkfifo = Tool::plain(tool_path("mkfifo"));
+        recovery.rm = Tool::plain(tool_path("rm"));
+        let step = Step {
+            words: vec![tool_path("true")],
+            role: StepRole::SudoCheck,
+        };
+        let request = request(&step, Duration::from_secs(5), &"c".repeat(32), &recovery);
+        assert_eq!(request.argv[0], tool_path("env"));
+        for name in SHELL_START_VARS {
+            assert!(
+                request
+                    .argv
+                    .windows(2)
+                    .any(|w| w[0] == "-u" && w[1] == name),
+                "{name}"
+            );
+        }
+        let out = std::process::Command::new(&request.argv[0])
+            .args(&request.argv[1..])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("SHELLOPTS", "monitor")
+            .env("BASHOPTS", "extglob")
+            .env("BASH_ENV", &startup)
+            .env("ENV", &startup)
+            .envs(request.env.iter().map(|(k, v)| (k, v)))
+            .output()
+            .unwrap();
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("tauminus-marker "));
+        assert_eq!(logged, "", "the BASH_ENV file was read");
+    }
+
     /// The handler's own text, without the trap that installs it.
     fn handler() -> &'static str {
         let from = STEP_HEAD.find("tm_stop() {").unwrap();
@@ -877,6 +1032,7 @@ mod tests {
             env: Tool::plain(tool_path("env")),
             sudo: Some(Tool::plain(sudo.to_str().unwrap().to_owned())),
             truth: Some(Tool::plain(tool_path("true"))),
+            path: crate::host_install::facts::CHECK_PATH.to_owned(),
         };
         let steps = tmux_steps_with(PackageManager::Apt, manager.to_str().unwrap(), &tools);
         assert_eq!(steps.len(), 3);

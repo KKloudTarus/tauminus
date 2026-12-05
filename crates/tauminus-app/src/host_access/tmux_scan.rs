@@ -102,7 +102,9 @@ impl SshHosts {
     }
 }
 
-fn default_tmux_command<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<String, ExecError> {
+pub(super) fn default_tmux_command<'a>(
+    args: impl IntoIterator<Item = &'a str>,
+) -> Result<String, ExecError> {
     let mut request = ExecRequest::new(
         [
             "sh",

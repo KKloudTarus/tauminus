@@ -49,7 +49,11 @@ const TMUX_PLACES: &str = r#"/usr/bin/tmux /bin/tmux /usr/local/bin/tmux /opt/ho
 #[cfg(test)]
 pub(super) const BOOT_DIRS: &str = "BD='/usr/bin /bin /usr/sbin /sbin'";
 
-const BOOTSTRAP_SH: &str = r#"OLDPATH=$PATH
+const BOOTSTRAP_SH: &str = r#"# The account's own `PATH`, as data for finding a manual tmux (never to run or look up anything): the
+# facts read gets it as `TAUMINUS_OLDPATH`, a step's guard has it as `PATH`. It is unset at once, so
+# no child ever sees it.
+OLDPATH=${TAUMINUS_OLDPATH:-$PATH}
+unset TAUMINUS_OLDPATH
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 unset ENV BASH_ENV CDPATH IFS
 unalias -a 2>/dev/null
@@ -136,23 +140,50 @@ bootstrap_ok() {
   done
   pathdirs_ok
 }
-# Every directory of the `PATH` the privileged commands get (`CHECK_PATH`, the same four as `BD`), resolved
-# with `readlink -f`, must be root's and closed to a group and to anyone, and so must every
-# directory above it up to `/`. A manager and its maintainer scripts look programs up through that
-# `PATH` (an unqualified `ldconfig`), so one writable directory in it is a program run as root.
-# A directory that does not exist is not in the way. The check is part of `bootstrap_ok`, so the
-# facts read and the guard of every writing step make it.
+# Every directory of the `PATH` the privileged commands get is checked, and the `PATH` they get is the
+# result: `PRIV_PATH`, the canonical directories (`readlink -f` of each of `BD`, deduplicated) and
+# nothing else, never the spelling of `BD`. Each must be root's and closed to a group and to anyone,
+# and so must every directory above it up to `/`. A manager and its maintainer scripts look programs
+# up through that `PATH` (an unqualified `ldconfig`), so one writable directory in it is a program
+# run as root. A name that is there but that this account cannot follow (a link whose target it
+# cannot traverse, a `readlink -f` that fails or answers nothing) cannot be checked, and fails: it is
+# never skipped. Only a name that is not there at all is left out. A link on the way (`/bin` to a
+# directory reached through another link) must itself sit in a closed directory, so no alias can be
+# pointed elsewhere between the check and a root hook that resolves a helper. The check is part of
+# `bootstrap_ok`, so the facts read and the guard of every writing step make it.
+pathalias_ok() {
+  [ -n "$P_readlink" ] || return 0
+  _p=$1
+  _h=0
+  while [ -L "$_p" ]; do
+    _h=$((_h + 1))
+    [ "$_h" -le 8 ] || return 1
+    case "${_p%/*}" in "$T"|"") ;; *) chain "${_p%/*}" || return 1;; esac
+    _t=$(tl readlink -- "$_p" 2>/dev/null && printf x) || return 1
+    _t=${_t%x}
+    case "$_t" in *"$NL") _t=${_t%"$NL"};; esac
+    case "$_t" in ""|*[[:cntrl:]]*) return 1;; esac
+    case "$_t" in "$T"/*) _p=$_t;; /*) _p=$T$_t;; *) _p=${_p%/*}/$_t;; esac
+  done
+}
 pathdirs_ok() {
+  PRIV_PATH=''
   for _x in $BD; do
-    [ -e "$T$_x" ] || continue
+    if [ ! -e "$T$_x" ]; then
+      [ ! -L "$T$_x" ] || return 1
+      continue
+    fi
+    pathalias_ok "$T$_x" || return 1
     _r=$(tl readlink -f -- "$T$_x" 2>/dev/null && printf x) ||
       _r=$(tl realpath -- "$T$_x" 2>/dev/null && printf x) || return 1
     _r=${_r%x}
     case "$_r" in *"$NL") _r=${_r%"$NL"};; esac
-    case "$_r" in *[[:cntrl:]]*) return 1;; esac
+    case "$_r" in *[[:cntrl:]:]*) return 1;; esac
     case "$_r" in "$T"/*) _r=${_r#"$T"};; *) return 1;; esac
     [ -d "$T$_r" ] && chain "$T$_r" || return 1
+    case ":$PRIV_PATH:" in *":$_r:"*) ;; *) PRIV_PATH=${PRIV_PATH:+$PRIV_PATH:}$_r;; esac
   done
+  [ -n "$PRIV_PATH" ]
 }
 "#;
 
@@ -220,18 +251,17 @@ fn tmux_loop(each: &str, skipped: &str) -> String {
 n=0
 NL='
 '
-ct=$(PATH=$OLDPATH command -v tmux 2>/dev/null && printf x) || ct=''
-ct=${{ct%x}}
-case "$ct" in *"$NL") ct=${{ct%"$NL"}};; esac
-for q in "$ct" {TMUX_PLACES}; do
-  case "$q" in /*) ;; *) continue;; esac
-  # A path with a control character, a tab or a space could forge a record: it is never printed.
-  # It could also be a manual copy, so the read says it skipped one and the plan is refused.
-  case "$q" in *[[:cntrl:][:space:]]*) {skipped}; continue;; esac
+# `consider PATH` adds a candidate that exists. A path with a control character, a tab or a space
+# could forge a record: it is never printed. It could also be a manual copy, so the read says it
+# skipped one and the plan is refused.
+consider() {{
+  q=$1
+  case "$q" in /*) ;; *) return;; esac
+  case "$q" in *[[:cntrl:][:space:]]*) {skipped}; return;; esac
   # Whether the path exists needs no permission on the file: a copy this account cannot run or
   # read (mode 0700 owned by root) is still a copy that a package step would overwrite.
-  [ -e "$q" ] || [ -L "$q" ] || continue
-  [ -d "$q" ] && continue
+  [ -e "$q" ] || [ -L "$q" ] || return
+  [ -d "$q" ] && return
   i=1
   dupe=''
   while [ "$i" -le "$n" ]; do
@@ -239,9 +269,22 @@ for q in "$ct" {TMUX_PLACES}; do
     [ "$o" = "$q" ] && dupe=1
     i=$((i + 1))
   done
-  [ -z "$dupe" ] || continue
+  [ -z "$dupe" ] || return
   n=$((n + 1))
   eval "cand_$n=\$q"
+}}
+# Every directory of the account's own `PATH`, split on the colons by hand (no word splitting, so a
+# space, a glob character or a newline in a name stays in it), names a candidate `<dir>/tmux`. The
+# path is data here: nothing in it is looked up or run. An empty entry is not a place.
+rest=$OLDPATH
+while :; do
+  pd=${{rest%%:*}}
+  case "$rest" in *:*) rest=${{rest#*:}}; more=1;; *) rest=''; more='';; esac
+  [ -z "$pd" ] || consider "$pd/tmux"
+  [ -n "$more" ] || break
+done
+for q2 in {TMUX_PLACES}; do
+  consider "$q2"
 done
 # Sets `idx` to the number of the first candidate that is the file `$1` names: the same string,
 # or the same device and inode.
@@ -300,7 +343,9 @@ pub(super) fn guarded_step_script() -> String {
     )
 }
 
-/// The request of the facts read: `/usr/bin/env -i PATH=<fixed> /bin/sh -c <script> tauminus <token>`.
+/// The request of the facts read: `/usr/bin/env -i PATH=<fixed> TAUMINUS_OLDPATH=<the account's PATH>
+/// /bin/sh -c <script> tauminus <token>`. The account's `PATH` is data for the manual-tmux discovery
+/// only: the script names candidates from it and never looks up or runs anything through it.
 /// The environment is emptied and `PATH` fixed before the interpreter starts, so no `ENV`,
 /// `BASH_ENV`, `CDPATH` or `PATH` of the account reaches the script, and no word of the command is a
 /// bare name. A host without `/usr/bin/env` or `/bin/sh` fails the read closed (exit 126 or 127),
@@ -310,6 +355,7 @@ pub(super) fn probe_request(token: &str) -> crate::ports::ExecRequest {
         ENV_LAUNCHER.to_owned(),
         "-i".to_owned(),
         format!("PATH={CHECK_PATH}"),
+        crate::ports::FORWARD_PATH_WORD.to_owned(),
         SH_LAUNCHER.to_owned(),
         "-c".to_owned(),
         script(),
@@ -318,6 +364,8 @@ pub(super) fn probe_request(token: &str) -> crate::ports::ExecRequest {
     ]);
     request.max_output = FACTS_CAP;
     request.live_only = true;
+    request.trusted_launch = true;
+    request.forward_path = true;
     request
 }
 
@@ -437,6 +485,8 @@ TD='/bin /usr/bin'
 tool sh bash || :
 TD='/bin /usr/bin /usr/sbin /sbin'
 for n in env ps awk id mkfifo rm true; do tool "$n" || :; done
+# The `PATH` the privileged commands get: the canonical directories `bootstrap_ok` verified.
+rec pathdirs "$PRIV_PATH" ''
 S=/usr/bin/sudo
 # The check runs the form the steps run: `sudo -n <env> -i PATH=<fixed> <true>`, every program by the
 # absolute path found above, so the answer is about the commands the plan will send.
@@ -444,7 +494,7 @@ if [ "$(tl id -u)" = 0 ]; then rec sudo none ''
 elif [ -e "$T$S" ] && canon "$S"; then
   sc=$c
   rec tool sudo "$sc"
-  if [ -n "${{X_env:-}}" ] && [ -n "${{X_true:-}}" ] && "$T$sc" -n "$T$X_env" -i PATH={check_path} "$T$X_true" >/dev/null 2>&1; then rec sudo yes ''; else rec sudo no ''; fi
+  if [ -n "${{X_env:-}}" ] && [ -n "${{X_true:-}}" ] && "$T$sc" -n "$T$X_env" -i PATH=$PRIV_PATH "$T$X_true" >/dev/null 2>&1; then rec sudo yes ''; else rec sudo no ''; fi
 else rec sudo none ''; fi
 # The read starts under `env -i`, so `HOME` is not set: the account's home, where a manual tmux may be,
 # comes from the passwd file when the environment has none.
@@ -455,7 +505,6 @@ fi
 "#,
         bootstrap = BOOTSTRAP_SH,
         classify = CLASSIFY_SH,
-        check_path = CHECK_PATH,
         tmux_loop = tmux_loop(r#"rec tmux "$p" "$v""#, "rec bad '' ''"),
     )
 }
@@ -515,6 +564,9 @@ pub(super) struct HostFacts {
     pub(super) env_path: Option<String>,
     /// The canonical path of `true`, checked, when it was found: the program of the sudo check.
     pub(super) true_path: Option<String>,
+    /// The `PATH` the privileged commands get: the canonical directories the read verified, joined
+    /// by `:`. Never the spelling of `/bin` and the rest.
+    pub(super) priv_path: Option<String>,
     /// Some program the read needs is an applet of a multicall binary (`BusyBox`, toybox, uutils
     /// coreutils), or the host's basic tools are not separate files. Tauminus does not install on
     /// such a host: the plan names the manual way (ADR 0043, amended).
@@ -579,6 +631,8 @@ pub(super) struct Recovery {
     pub(super) id: Tool,
     pub(super) mkfifo: Tool,
     pub(super) rm: Tool,
+    /// The `PATH` of the check: the canonical directories the plan's read verified.
+    pub(super) path: String,
 }
 
 impl Recovery {
@@ -598,6 +652,7 @@ impl Recovery {
             id: get("id")?,
             mkfifo: get("mkfifo")?,
             rm: get("rm")?,
+            path: facts.priv_path.clone()?,
         })
     }
 
@@ -618,6 +673,7 @@ impl Recovery {
         ] {
             parts.push(format!("{name}={}", tool.encode()));
         }
+        parts.push(format!("path={}", self.path));
         parts.join("|")
     }
 
@@ -625,8 +681,16 @@ impl Recovery {
     /// that cannot run.
     pub(super) fn decode(text: &str) -> Option<Self> {
         let mut found: BTreeMap<&str, Tool> = BTreeMap::new();
+        let mut path = None;
         for part in text.split('|') {
             let (name, tool) = part.split_once('=')?;
+            if name == "path" {
+                if path.is_some() {
+                    return None;
+                }
+                path = Some(privileged_path(tool)?);
+                continue;
+            }
             if !(name == "sudo" || name == "env" || HELPERS.contains(&name))
                 || found.contains_key(name)
             {
@@ -649,6 +713,7 @@ impl Recovery {
             id: found.remove("id")?,
             mkfifo: found.remove("mkfifo")?,
             rm: found.remove("rm")?,
+            path: path?,
         })
     }
 
@@ -680,6 +745,7 @@ impl Recovery {
             id: helpers["id"].clone(),
             mkfifo: helpers["mkfifo"].clone(),
             rm: helpers["rm"].clone(),
+            path: CHECK_PATH.to_owned(),
         }
     }
 
@@ -714,6 +780,18 @@ fn program_path(text: &str) -> Option<String> {
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'+' | b'-'));
+    ok.then(|| text.to_owned())
+}
+
+/// The privileged `PATH`: one to four absolute directories of safe characters joined by `:`, no
+/// empty entry, no link spelling to resolve, 512 characters at most.
+fn privileged_path(text: &str) -> Option<String> {
+    let dirs: Vec<&str> = text.split(':').collect();
+    let ok = (1..=4).contains(&dirs.len())
+        && dirs
+            .iter()
+            .all(|d| d.len() > 1 && program_path(d).is_some())
+        && text.len() <= 512;
     ok.then(|| text.to_owned())
 }
 
@@ -761,6 +839,7 @@ struct Draft {
     sudo_path: Option<String>,
     env_path: Option<String>,
     true_path: Option<String>,
+    priv_path: Option<String>,
     multicall: bool,
     helpers: BTreeMap<String, Tool>,
     sudo: Option<Sudo>,
@@ -811,6 +890,9 @@ impl Draft {
                         self.helpers.insert(a.to_owned(), Tool::plain(path));
                     }
                 }
+            }
+            "pathdirs" if self.priv_path.is_none() && b.is_empty() => {
+                self.priv_path = Some(privileged_path(a)?);
             }
             "multicall" if label(a).is_some() && b.is_empty() => self.multicall = true,
             "manager" => {
@@ -914,6 +996,7 @@ pub(super) fn parse(bytes: &[u8], token: &str) -> Option<HostFacts> {
         sudo_path: draft.sudo_path,
         env_path: draft.env_path,
         true_path: draft.true_path,
+        priv_path: draft.priv_path,
         multicall: draft.multicall,
         helpers: draft.helpers,
         sudo: draft.sudo?,
@@ -987,7 +1070,10 @@ pub(super) fn decide(
     };
     // Every command runs as `env -i PATH=<fixed> <program>`, and the sudo check ends in `true`:
     // each by a path the read checked. A host without one is refused as untrusted.
-    if facts.env_path.is_none() || (privilege == Privilege::Sudo && facts.true_path.is_none()) {
+    if facts.env_path.is_none()
+        || (privilege == Privilege::Sudo && facts.true_path.is_none())
+        || facts.priv_path.is_none()
+    {
         return Err(Refusal::UntrustedProgram);
     }
     Ok((manager, path, privilege))
@@ -1106,9 +1192,11 @@ pub(super) enum Idle {
 pub(super) const TOKEN_REACH: usize = 256;
 
 /// The loader of the stop check: the only script text on its command line besides the encoded
-/// script. It fixes `PATH`, drops what a shell reads at start or uses to find a file, and runs the
-/// script, which names no program except through the absolute paths it is given.
-pub(super) const PROBE_LOADER: &str = r#"PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH; unset ENV BASH_ENV CDPATH IFS; s=$1; shift; eval "$(printf %b "$s")""#;
+/// script. The `PATH` is the one `env -i` gave (the plan's verified directories). It drops what a
+/// shell reads at start or uses to find a file, and runs the script, which names no program except
+/// through the absolute paths it is given.
+pub(super) const PROBE_LOADER: &str =
+    r#"unset ENV BASH_ENV CDPATH IFS; s=$1; shift; eval "$(printf %b "$s")""#;
 
 /// The `PATH` the check's environment holds: the one thing `env -i` leaves.
 pub(super) const CHECK_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -1286,7 +1374,7 @@ pub(super) fn idle_request(
         argv.push("-n".to_owned());
     }
     argv.extend(recovery.env.words());
-    argv.extend(["-i".to_owned(), format!("PATH={CHECK_PATH}")]);
+    argv.extend(["-i".to_owned(), format!("PATH={}", recovery.path)]);
     argv.extend(recovery.sh.shell_words());
     argv.extend([
         "-c".to_owned(),
@@ -1305,6 +1393,7 @@ pub(super) fn idle_request(
     let mut request = crate::ports::ExecRequest::new(argv);
     request.max_output = IDLE_REPLY_CAP;
     request.live_only = true;
+    request.trusted_launch = true;
     request
 }
 
@@ -1392,6 +1481,7 @@ mod tests {
             sudo_path: Some("/usr/bin/sudo".into()),
             env_path: Some("/usr/bin/env".into()),
             true_path: Some("/usr/bin/true".into()),
+            priv_path: Some(CHECK_PATH.into()),
             multicall: false,
             helpers: Recovery::usual_helpers(),
             sudo,
@@ -1422,9 +1512,7 @@ mod tests {
         // The one command that asks the host to act is the sudo check, in the form the steps run,
         // `sudo -n <env> -i PATH=<fixed> <true>`, which runs nothing.
         assert_eq!(text.matches("\"$T$X_true\"").count(), 1);
-        assert!(text.contains(&format!(
-            "\"$T$sc\" -n \"$T$X_env\" -i PATH={CHECK_PATH} \"$T$X_true\""
-        )));
+        assert!(text.contains("\"$T$sc\" -n \"$T$X_env\" -i PATH=$PRIV_PATH \"$T$X_true\""));
         assert!(!text.contains(" true >"), "a bare `true`");
     }
 
@@ -3235,6 +3323,7 @@ mod tests {
             env: find("env")?,
             mkfifo: find("mkfifo")?,
             rm: find("rm")?,
+            path: CHECK_PATH.to_owned(),
         })
     }
 
@@ -3684,6 +3773,8 @@ mod tests {
             "tm_id",
             "tm_stop",
             "pathdirs_ok",
+            "pathalias_ok",
+            "consider",
         ];
         let guard = guarded_step_script();
         for (name, text) in [
@@ -3939,6 +4030,7 @@ mod tests {
                 sudo: (privilege == Privilege::Sudo)
                     .then(|| Tool::plain("/usr/bin/sudo".to_owned())),
                 truth: Some(Tool::plain("/usr/bin/true".to_owned())),
+                path: facts.priv_path.clone().unwrap(),
             },
         );
         assert!(
@@ -4006,6 +4098,7 @@ mod tests {
                 env: Tool::plain(facts.env_path.clone().unwrap()),
                 sudo: None,
                 truth: None,
+                path: facts.priv_path.clone().unwrap(),
             },
         );
         assert!(
@@ -4080,7 +4173,7 @@ mod tests {
         let root = box_.dir.display();
         assert_eq!(
             std::fs::read_to_string(&args).unwrap(),
-            format!("-n {root}/usr/bin/env -i PATH={CHECK_PATH} {root}/usr/bin/true\n")
+            format!("-n {root}/usr/bin/env -i PATH=/bt/bin {root}/usr/bin/true\n")
         );
         assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "");
         // No trusted `true`, or no trusted `env`: the check does not run, sudo reads as not working
@@ -4274,19 +4367,21 @@ mod tests {
     fn the_facts_command_and_its_wrapper_name_no_program_by_a_bare_word() {
         let request = probe_request("tok");
         assert_eq!(
-            request.argv[..5],
+            request.argv[..6],
             [
                 "/usr/bin/env",
                 "-i",
                 "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                crate::ports::FORWARD_PATH_WORD,
                 "/bin/sh",
                 "-c"
             ]
         );
-        assert_eq!(request.argv[5], script());
+        assert!(request.trusted_launch && request.forward_path);
+        assert_eq!(request.argv[6], script());
         let wired = crate::preflight::wire_argv(&request.argv);
-        assert_eq!(wired[..5], request.argv[..5]);
-        assert!(wired[5].starts_with("eval \"$(printf %b '"));
+        assert_eq!(wired[..6], request.argv[..6]);
+        assert!(wired[6].starts_with("eval \"$(printf %b '"));
         let command = crate::host_access::remote_command(&ExecRequest {
             argv: wired,
             ..request
@@ -4303,6 +4398,13 @@ mod tests {
         for at in [0, 6, 7] {
             assert!(words[at].trim_matches('\'').starts_with('/'), "{words:?}");
         }
+        // The account's `PATH` is one word the login shell expands, in double quotes, as data.
+        assert!(
+            command.contains(
+                " 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' TAUMINUS_OLDPATH=\"$PATH\" '/bin/sh' "
+            ),
+            "{command}"
+        );
     }
 
     /// A hostile directory first on `PATH`, with a fake of `sh`, `env`, `ls`, `find`, `readlink` and
@@ -4339,8 +4441,19 @@ mod tests {
         let token = "launch-token";
         let request = probe_request(token);
         // Local: the argv is spawned as it is.
-        let local = std::process::Command::new(&request.argv[0])
-            .args(&request.argv[1..])
+        let argv: Vec<String> = request
+            .argv
+            .iter()
+            .map(|w| {
+                if w == crate::ports::FORWARD_PATH_WORD {
+                    crate::ports::forwarded_path_word(std::ffi::OsStr::new(&hostile))
+                } else {
+                    w.clone()
+                }
+            })
+            .collect();
+        let local = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
             .env_clear()
             .env("PATH", &hostile)
             .env("ENV", &startup)
@@ -4373,6 +4486,139 @@ mod tests {
         let ran = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(ran, "", "a program of the hostile directory ran");
+    }
+
+    /// Runs the facts command through both production dispatch shapes with `path` as the account's
+    /// `PATH`: the local one (the argv spawned as it is, the account's `PATH` put in the data word as
+    /// the local adapter does) and the SSH one (the wrapper's text run by a login shell). Answers
+    /// the parsed read of each.
+    #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test runs the read-only facts command on this machine, with no async runtime to block"
+    )]
+    fn facts_both_ways(path: &str, token: &str) -> Vec<(&'static str, Option<HostFacts>)> {
+        let request = probe_request(token);
+        let argv: Vec<String> = request
+            .argv
+            .iter()
+            .map(|w| {
+                if w == crate::ports::FORWARD_PATH_WORD {
+                    crate::ports::forwarded_path_word(std::ffi::OsStr::new(path))
+                } else {
+                    w.clone()
+                }
+            })
+            .collect();
+        let local = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let command = crate::host_access::remote_command(&ExecRequest {
+            argv: crate::preflight::wire_argv(&request.argv),
+            ..probe_request(token)
+        })
+        .unwrap();
+        let ssh = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .env_clear()
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        [("local", local), ("ssh", ssh)]
+            .into_iter()
+            .map(|(way, out)| (way, super::parse(&out.stdout, token)))
+            .collect()
+    }
+
+    /// An unowned tmux in a directory of the account's own `PATH`, added after the last inventory, is
+    /// found by the facts read (which gets the `PATH` as data), so the plan is refused as a manual
+    /// copy before the person is offered anything. A directory whose name has a space or a glob
+    /// character keeps it whole and is skipped with the `bad` record. A hostile directory first on
+    /// `PATH` is never used to run anything.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unowned_tmux_in_a_custom_path_directory_is_found_and_no_hostile_directory_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("tauminus-facts-oldpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("ran");
+        let make = |sub: &str, name: &str, body: &str| {
+            let d = dir.join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            let file = d.join(name);
+            std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for name in [
+            "sh", "env", "ls", "find", "readlink", "id", "uname", "awk", "tmux",
+        ] {
+            make("evil", name, &format!("echo {name} >> {}", log.display()));
+        }
+        make("custom", "tmux", "exit 0");
+        let hostile = format!(
+            "{}:{}:/usr/bin:/bin",
+            dir.join("evil").display(),
+            dir.join("custom").display()
+        );
+        for (way, facts) in facts_both_ways(&hostile, "oldpath-token") {
+            let facts = facts.unwrap_or_else(|| panic!("{way}: the read did not parse"));
+            assert!(facts.bootstrap_ok, "{way}");
+            let custom = dir.join("custom/tmux").display().to_string();
+            assert!(
+                facts.tmux.iter().any(|t| t.path == custom && !t.owned),
+                "{way}: {:?}",
+                facts.tmux
+            );
+            assert_eq!(
+                decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
+                Refusal::ManagedOutside,
+                "{way}"
+            );
+        }
+        // A name with a space and a glob character survives whole, and is skipped as a possible copy.
+        make("with space*", "tmux", "exit 0");
+        let odd = format!("{}:/usr/bin:/bin", dir.join("with space*").display());
+        for (way, facts) in facts_both_ways(&odd, "oldpath-odd") {
+            let facts = facts.unwrap_or_else(|| panic!("{way}: the read did not parse"));
+            assert!(facts.bad_path, "{way}");
+            assert_eq!(
+                decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
+                Refusal::ManagedOutside,
+                "{way}"
+            );
+        }
+        let ran = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ran, "", "a program of the hostile directory ran");
+    }
+
+    /// The account's `PATH` the read is given is used for naming candidates and for nothing else:
+    /// the script never exports it, and nothing in it looks a program up through it.
+    #[test]
+    fn the_forwarded_path_is_data_for_discovery_only() {
+        let text = script();
+        assert!(text.contains("OLDPATH=${TAUMINUS_OLDPATH:-$PATH}\nunset TAUMINUS_OLDPATH"));
+        assert!(!text.contains("export OLDPATH"));
+        // Every use of `OLDPATH` is the split into candidate names.
+        let uses: Vec<_> = text.match_indices("OLDPATH").collect();
+        for (at, _) in &uses {
+            let line = text[..*at].rsplit('\n').next().unwrap().to_owned()
+                + text[*at..].split('\n').next().unwrap();
+            assert!(
+                line.contains("TAUMINUS_OLDPATH")
+                    || line.contains("rest=$OLDPATH")
+                    || line.starts_with("OLDPATH=")
+                    || line.contains("OLDPATH` for")
+                    || line.trim_start().starts_with('#'),
+                "{line}"
+            );
+        }
+        assert!(!text.contains("PATH=$OLDPATH"));
     }
 
     /// Every directory of the `PATH` that privileged commands get is checked, with its resolved
@@ -4445,6 +4691,103 @@ mod tests {
         let (text, code) = guarded_run(&box_, "/bin/echo ran");
         assert_eq!(code, MANAGED_OUTSIDE_EXIT, "{text}");
         assert!(!text.contains("ran\n"), "{text}");
+    }
+
+    /// The `PATH` of the privileged commands is the verified canonical directories and nothing else,
+    /// never the spelling of `/bin` and the rest. An alias this account cannot follow, or one that
+    /// passes through a directory others can write (`/bin` to `/w/x` to `/usr/bin` with `/w`
+    /// writable, so the link could be pointed elsewhere), fails the check: refused as untrusted with
+    /// the manual way, never skipped. A merged `/usr` passes, with the two canonical directories.
+    #[cfg(unix)]
+    #[test]
+    fn the_privileged_path_is_the_canonical_verified_directories_and_an_alias_that_cannot_be_checked_refuses()
+     {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = |box_: &Sandbox, dir: &str, mode: u32| {
+            let path = box_.dir.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let tools_for = |facts: &HostFacts| super::super::commands::Tools {
+            env: Tool::plain("/usr/bin/env".into()),
+            sudo: Some(Tool::plain("/usr/bin/sudo".into())),
+            truth: Some(Tool::plain("/usr/bin/true".into())),
+            path: facts.priv_path.clone().unwrap(),
+        };
+        // Merged /usr: /bin and /sbin are root's links, and the canonical directories are two.
+        let merged = Sandbox::fixed("canon-merged");
+        place(&merged, "/usr/bin/apt-get", 0o755, 0o755);
+        mode(&merged, "usr/sbin", 0o755);
+        symlink(merged.dir.join("usr/bin"), merged.dir.join("bin")).unwrap();
+        symlink(merged.dir.join("usr/sbin"), merged.dir.join("sbin")).unwrap();
+        let facts = read_of(&merged);
+        assert!(facts.bootstrap_ok);
+        assert_eq!(facts.priv_path.as_deref(), Some("/usr/bin:/usr/sbin"));
+        // The words the privileged steps get carry that `PATH` and no other, in the sudo check and
+        // in every install step.
+        let steps = super::super::commands::tmux_steps_with(
+            PackageManager::Apt,
+            "/usr/bin/apt-get",
+            &tools_for(&facts),
+        );
+        assert_eq!(steps.len(), 3);
+        for step in &steps {
+            let paths: Vec<_> = step
+                .words
+                .iter()
+                .filter(|w| w.starts_with("PATH="))
+                .collect();
+            assert_eq!(paths, ["PATH=/usr/bin:/usr/sbin"], "{:?}", step.words);
+        }
+        // Four separate directories: all four, once each.
+        let plain = Sandbox::fixed("canon-plain");
+        place(&plain, "/usr/bin/apt-get", 0o755, 0o755);
+        for dir in ["usr/sbin", "sbin", "bin"] {
+            mode(&plain, dir, 0o755);
+        }
+        assert_eq!(
+            read_of(&plain).priv_path.as_deref(),
+            Some("/usr/bin:/bin:/usr/sbin:/sbin")
+        );
+        // /bin is a link to /w/x, which is a link to /usr/bin, with /w writable: the alias can be
+        // pointed elsewhere, so the host is refused even though the canonical target is protected.
+        let alias = Sandbox::fixed("canon-alias");
+        place(&alias, "/usr/bin/apt-get", 0o755, 0o755);
+        mode(&alias, "usr/sbin", 0o755);
+        mode(&alias, "w", 0o777);
+        symlink(alias.dir.join("usr/bin"), alias.dir.join("w/x")).unwrap();
+        symlink(alias.dir.join("w/x"), alias.dir.join("bin")).unwrap();
+        let facts = read_of(&alias);
+        assert!(!facts.bootstrap_ok);
+        assert_eq!(facts.priv_path, None);
+        assert_eq!(
+            decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
+            Refusal::UntrustedProgram
+        );
+        // /bin is a link into a directory this account cannot traverse: it cannot be followed, and
+        // the read fails closed, never skipping it.
+        let locked = Sandbox::fixed("canon-locked");
+        place(&locked, "/usr/bin/apt-get", 0o755, 0o755);
+        mode(&locked, "usr/sbin", 0o755);
+        mode(&locked, "hidden", 0o755);
+        mode(&locked, "hidden/usr", 0o755);
+        symlink(
+            locked.dir.join("usr/bin"),
+            locked.dir.join("hidden/usr/bin"),
+        )
+        .unwrap();
+        symlink(locked.dir.join("hidden/usr/bin"), locked.dir.join("bin")).unwrap();
+        mode(&locked, "hidden", 0o000);
+        // Where the account is not allowed to follow it (not root, which ignores the mode).
+        if std::fs::metadata(locked.dir.join("bin")).is_err() {
+            let facts = read_of(&locked);
+            assert!(!facts.bootstrap_ok);
+            assert_eq!(
+                decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
+                Refusal::UntrustedProgram
+            );
+        }
+        mode(&locked, "hidden", 0o755);
     }
 
     /// The directories of `CHECK_PATH` (what privileged commands get) are exactly the directories

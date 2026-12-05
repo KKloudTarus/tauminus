@@ -432,20 +432,32 @@ a manager (with Homebrew beside it, the two are still ambiguous), and Herdr Core
   to anyone, every directory above it closed. A program that is a separate file in more than one of
   the directories is accepted only when the copies are the same file (`-ef`, as on a merged
   `/usr`) or each passes the check. A host where one fails, or that lacks one the read cannot do
-  without, is refused as untrusted with the manual way. The privileged commands run with that same
-  four-directory `PATH`, so every one of the four, resolved with `readlink -f`, and every directory
-  above it up to `/`, must be root's and closed to a group and to anyone, not only the directories
-  of the selected tools: a manager's maintainer script that runs an unqualified `ldconfig` would
-  otherwise run a program a group supplied, as root. A merged `/usr` (`/bin` and `/sbin` as root's
-  links) passes. The facts read makes the check once and the guard of every writing step makes it
-  again; a host that fails is refused as untrusted with the manual way. The inherited `PATH` is kept
-  for one use, naming a tmux the account would run, which can only make the read more careful. A
+  without, is refused as untrusted with the manual way. The privileged commands get a `PATH` made
+  of the verified canonical directories and nothing else: each of the four, resolved with
+  `readlink -f`, deduplicated (a merged `/usr` gives `/usr/bin:/usr/sbin`), each root's and closed to
+  a group and to anyone with every directory above it up to `/`. The plan shows it in every command
+  (`env -i PATH=...`), the recovery check uses it, and it never carries the spelling of `/bin` and
+  the rest. A name that is there but that the account cannot follow (a link into a directory it
+  cannot traverse, a `readlink -f` that fails or answers nothing) fails the check, and so does a link
+  on the way that sits in a directory others can write (`/bin` to `/w/x` to `/usr/bin` with `/w`
+  writable): the host is refused as untrusted with the manual way, never skipped. Only a directory
+  that is not there at all is left out. A manager's maintainer script that runs an unqualified
+  `ldconfig` would otherwise run a program a group supplied, as root. The facts read makes the
+  check once and the guard of every writing step makes it again. The inherited `PATH` reaches the
+  facts script as data, `TAUMINUS_OLDPATH`, and the script uses it for one thing: naming a candidate
+  `<dir>/tmux` for each directory in it, split by hand so spaces, glob characters and newlines
+  stay in the name, so that an unowned tmux in a custom directory is found before anything is
+  offered. Nothing is looked up or run through it, and it is unset at once, so no child sees it. A
   test fails on any bare command name in any of these scripts.
-- The facts read itself starts under fixed launchers: `/usr/bin/env -i PATH=<fixed> /bin/sh -c
-  <script>`, absolute, so the account's environment and `PATH` are gone before the interpreter
-  starts. The SSH wrapper of every remote command is `/bin/sh -c 'exec "$@"' sh /usr/bin/env ...`,
-  also absolute, and the local dispatch spawns the argv as it is. A host that lacks `/usr/bin/env`
-  or `/bin/sh` fails the read closed (exit 126 or 127), reported as no supported method with the
+- The facts read itself starts under fixed launchers: `/usr/bin/env -i PATH=<fixed>
+  TAUMINUS_OLDPATH=<the account's PATH> /bin/sh -c <script>`, absolute, so the account's
+  environment and `PATH` are gone before the interpreter starts. Over SSH the account's `PATH` is
+  the one word the login shell expands, in double quotes; locally the adapter puts it in. The
+  install path (the facts read, the steps and the stop check) is the only one with the absolute SSH
+  wrapper `/bin/sh -c 'exec "$@"' sh /usr/bin/env ...`, asked for by the request. Every other remote
+  command (git, preflight, the tmux scan) keeps the wrapper it always had, `sh` and `env` as the
+  login shell finds them, so a host without `/usr/bin/env` is served for them as before. On such a
+  host the install read fails closed (exit 126 or 127), reported as no supported method with the
   manual way. The account's home, which `env -i` drops, is read from the passwd file when the
   environment has none, so a manual tmux under it is still seen.
 - Every program of the check, of the sudo check and of the step shell is found by the facts read
@@ -455,11 +467,15 @@ a manager (with Homebrew beside it, the two are still ambiguous), and Herdr Core
   `true`, the program of the sudo check, is found the same way and needs no record. The shell is
   bash from `/bin` or `/usr/bin` and no other: a host without one has no recovery and is refused,
   and a record of any other shell does not decode. It runs with `--noprofile --norc --posix`. Every command of
-  a plan has one form, `[sudo -n] <env> -i PATH=/usr/bin:/bin:/usr/sbin:/sbin [VAR=value ...]
+  a plan has one form, `[sudo -n] <env> -i PATH=<canonical directories> [VAR=value ...]
   <program> <args>`, each program by an absolute path, and the sudo check is the same form ending
   in `true` (`sudo -n <env> -i PATH=<fixed> <true>`), so the account's `PATH` reaches no program
   that runs as root and the check answers for the commands that will run. The step shell itself is
-  started by the recorded shell's absolute path. The check is `[sudo -n] <env> -i PATH=...
+  started as `<env> -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV <bash> --noprofile --norc --posix`,
+  by absolute paths, so an exported `SHELLOPTS=monitor` never reaches it, and its first statements
+  are `set +m; set +o monitor` and a self-check that ends with status 125 if `$-` still has `m`: with
+  job control on, `kill %1` could signal a process group id that is no longer the child's. bash
+  keeps its job table with monitor off, so `kill %1` stays bound to the job. The check is `[sudo -n] <env> -i PATH=...
   <sh> -c <loader> tauminus-probe <script> <ps> <awk> <id> ...`: `env -i` empties the environment
   before any shell starts, so a `BASH_ENV` or `ENV` that a `sudo` policy kept is never read by the
   shell that runs as root. The loader sets `PATH` again and unsets the same names, and the script

@@ -1500,6 +1500,24 @@ pub struct ExecRequest {
     /// For lookups nobody asked for, such as a tree row's avatar, so nothing
     /// happens on a host by itself.
     pub live_only: bool,
+    /// The install path's launchers: a remote command goes through the absolute `/bin/sh` and
+    /// `/usr/bin/env`, not the names an account's `PATH` resolves. Every other request keeps the
+    /// wrapper it always had, so a host that finds them through `PATH` is served as before.
+    pub trusted_launch: bool,
+    /// The account's own `PATH` is handed to the command as the plain data word
+    /// [`FORWARD_PATH_WORD`] stands for, never as the command's `PATH`.
+    pub forward_path: bool,
+}
+
+/// The argv word of a request with `forward_path`: the adapter replaces it with
+/// `TAUMINUS_OLDPATH=<the account's PATH>`, one word, quoted so that spaces and glob characters
+/// survive.
+pub const FORWARD_PATH_WORD: &str = "TAUMINUS_OLDPATH=<the account's PATH>";
+
+/// The word [`FORWARD_PATH_WORD`] stands for, with `path` as the account's `PATH`.
+#[must_use]
+pub fn forwarded_path_word(path: &std::ffi::OsStr) -> String {
+    format!("TAUMINUS_OLDPATH={}", path.to_string_lossy())
 }
 
 impl ExecRequest {
@@ -1513,6 +1531,8 @@ impl ExecRequest {
             env: Vec::new(),
             env_remove: Vec::new(),
             live_only: false,
+            trusted_launch: false,
+            forward_path: false,
         }
     }
 

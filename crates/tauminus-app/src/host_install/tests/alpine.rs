@@ -7,7 +7,7 @@
 
 use super::*;
 
-const ALPINE: &str = "uid\t0\t\nuser\troot\t\nos\tLinux\t\nmanager\tapk\t/sbin/apk\ntool\tenv\t/usr/bin/env\ntool\tsh\t/usr/bin/bash\ntool\tps\t/usr/bin/ps\ntool\tawk\t/usr/bin/mawk\ntool\tid\t/usr/bin/id\ntool\tmkfifo\t/usr/bin/mkfifo\ntool\trm\t/usr/bin/rm\nsudo\tnone\t\n";
+const ALPINE: &str = "uid\t0\t\nuser\troot\t\nos\tLinux\t\nmanager\tapk\t/sbin/apk\ntool\tenv\t/usr/bin/env\ntool\tsh\t/usr/bin/bash\ntool\tps\t/usr/bin/ps\ntool\tawk\t/usr/bin/mawk\ntool\tid\t/usr/bin/id\ntool\tmkfifo\t/usr/bin/mkfifo\ntool\trm\t/usr/bin/rm\npathdirs\t/usr/bin:/bin:/usr/sbin:/sbin\t\nsudo\tnone\t\n";
 
 /// The read of a host whose basic tools are applets of one binary: nothing but the account and
 /// the fact that the layout is multicall.
