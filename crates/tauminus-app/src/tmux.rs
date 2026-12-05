@@ -614,6 +614,9 @@ impl Pane {
         }
         drop(state);
         self.ready.notify_one();
+        // Whoever waits for the first guarded capture is released: an ended
+        // pane gets none, for whatever reason it ended.
+        self.confirmed.notify_waiters();
     }
 }
 
@@ -1895,7 +1898,6 @@ impl Reader {
         };
         let first = lock(&shared.state).ended.is_none();
         shared.end(TerminalEvent::Exited { code: None });
-        shared.confirmed.notify_waiters();
         control.log_stale(format!("{pane} is not in {window}: refused"));
         // One listing for the pane, however many commands were refused.
         if first {
@@ -2090,9 +2092,6 @@ async fn keys(
     bound: Binding,
 ) {
     while let Some(input) = inputs.recv().await {
-        let Some(control) = control.upgrade() else {
-            return;
-        };
         let mut bytes = match input {
             TerminalInput::Text(text) => text.into_bytes(),
             TerminalInput::Data(bytes) => bytes,
@@ -2100,6 +2099,9 @@ async fn keys(
             // encoded, and the line once written.
             TerminalInput::Secret(secret) => secret.as_bytes().to_vec(),
             TerminalInput::Resize(size) => {
+                let Some(control) = control.upgrade() else {
+                    return;
+                };
                 let _ = control
                     .outgoing
                     .send(Outgoing::Command(
@@ -2113,10 +2115,17 @@ async fn keys(
                 continue;
             }
         };
+        // The wait holds the bytes and no strong reference to the client, and
+        // ends with the pane: input of a showing that ended before it was
+        // confirmed is wiped, and the inputs behind it go with this task.
         if !confirmed(&shared, bound.epoch).await {
             bytes.zeroize();
             return;
         }
+        let Some(control) = control.upgrade() else {
+            bytes.zeroize();
+            return;
+        };
         let command = TmuxCommand::Guarded {
             window: bound.window,
             pane: bound.pane,

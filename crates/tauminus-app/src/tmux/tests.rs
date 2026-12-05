@@ -4038,3 +4038,90 @@ async fn every_ordering_of_a_swap_its_delayed_layout_and_what_is_queued_runs_not
 }
 
 const GUARD_LENGTH: u32 = 6;
+
+/// Tasks of the runtime that have not finished.
+fn alive_tasks() -> usize {
+    tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EndsBefore {
+    /// The SSH link goes.
+    Disconnect,
+    /// Another client swapped the panes, and the first capture is refused.
+    Refusal,
+}
+
+/// A showing with input queued whose first capture is never answered, ended
+/// by `how`: every task it started finishes, and the client's strong count is
+/// what it was. The runtime of a test is its own, so its tasks are counted.
+async fn input_waits_then_the_showing_ends(how: EndsBefore) {
+    let before = alive_tasks();
+    let world = two_windows();
+    let opened = world.open().await.unwrap();
+    let client = Arc::clone(&lock(&world.tmuxes.controls)[&opened.control]);
+    let strong = Arc::strong_count(&client);
+    let waiting = alive_tasks();
+    // The first capture is read by tmux and its reply is held.
+    world.tmux.state().hold_capture = true;
+    if matches!(how, EndsBefore::Refusal) {
+        swap_host_panes(&world, 1, 2);
+    }
+    let sink = Sink::default();
+    let id = world
+        .tmuxes
+        .attach_window(
+            opened.control,
+            WindowId(1),
+            PaneId(1),
+            TerminalSize::default(),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    world.sessions.write(id, "typed\r".into()).await.unwrap();
+    if matches!(how, EndsBefore::Disconnect) {
+        // The input waits for a confirmation that has not come.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(alive_tasks() > waiting);
+        world.tmux.state().to_app = None;
+    }
+    until(&format!("{how:?}: the showing ends"), || {
+        !lock(&sink.exits).is_empty()
+    })
+    .await;
+    // The held reply is let go, so the fake's own task ends too.
+    world.tmux.state().release.notify_one();
+    until(&format!("{how:?}: the tasks finish"), || {
+        Arc::strong_count(&client) <= strong && alive_tasks() <= waiting
+    })
+    .await;
+    // Nothing typed reached any pane.
+    assert!(world.tmux.state().keys.is_empty());
+    assert_eq!(executed(&world, "keys"), vec![]);
+    drop(client);
+    drop(world);
+    until(&format!("{how:?}: nothing is left"), || {
+        alive_tasks() <= before
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn input_queued_before_the_first_capture_is_dropped_when_the_link_goes() {
+    input_waits_then_the_showing_ends(EndsBefore::Disconnect).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn input_queued_before_the_first_capture_is_dropped_when_the_guard_refuses() {
+    input_waits_then_the_showing_ends(EndsBefore::Refusal).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifty_reconnects_with_input_waiting_leave_no_task_behind() {
+    for _ in 0..50 {
+        input_waits_then_the_showing_ends(EndsBefore::Disconnect).await;
+    }
+}
