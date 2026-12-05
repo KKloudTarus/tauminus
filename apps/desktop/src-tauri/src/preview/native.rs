@@ -27,7 +27,18 @@
 //!    clipboard read end in a denial.
 //! 5. Closing the view removes the webview and its data directory.
 //!
-//! One test: the engine starts once per process.
+//! One test: the engine starts once per process. It makes a private 0700
+//! directory with `mkdir` (never a predictable name, never a removal first),
+//! refuses a symlink or a directory another user owns, and runs itself again
+//! as a child whose HOME and XDG directories are inside it.
+//!
+//! Where the engine keeps its profile, as checked on Linux: with the child's
+//! `XDG_DATA_HOME` set, the shipped identifier's profile appears as
+//! `xdg/data/io.github.kkloudtarus.tauminus` in that directory, and the
+//! `GStreamer`, `Mesa` and `dconf` caches appear under `xdg/cache`; a search of the
+//! real `~/.local/share`, `~/.cache` and `~/.config` for entries newer than
+//! the run found none of the app's or the engine's. The test prints the
+//! entries it found at the end.
 //!
 //! What it cannot show: the page here has an `http://` origin, which Tauri
 //! treats as remote, so the origin check alone already denies every
@@ -45,7 +56,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -366,13 +377,141 @@ fn bounds() -> Bounds {
     }
 }
 
+/// Set in the child process: the private directory it works in.
+const CHILD_DIR: &str = "TAURINUS_NATIVE_DIR";
+
+/// A new directory that only this user can enter, made by `mkdir` with mode
+/// 0700, which fails if anything of that name exists, a symlink included.
+/// Nothing is removed first and no predictable name is trusted: the name
+/// holds the pid, the clock and a counter. The result is checked again by
+/// [`verify_private`].
+fn private_dir() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "tauminus-native-{}-{nanos:x}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&dir)
+        .unwrap_or_else(|e| panic!("{} was not created fresh: {e}", dir.display()));
+    verify_private(&dir);
+    dir
+}
+
+/// Refuses to go on unless `dir` is a real directory, not a symlink, that
+/// this user owns and nobody else can enter. Every write of the test is
+/// below it, so a swapped or pre-made path cannot send one into another
+/// user's files.
+fn verify_private(dir: &Path) {
+    let meta = std::fs::symlink_metadata(dir)
+        .unwrap_or_else(|e| panic!("{} cannot be read: {e}", dir.display()));
+    assert!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "{} is not a plain directory",
+        dir.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            meta.mode() & 0o777,
+            0o700,
+            "{} is not private",
+            dir.display()
+        );
+        // The owner of this process, from a file it just made.
+        let probe = dir.join(".owner");
+        std::fs::write(&probe, b"").unwrap();
+        let mine = std::fs::symlink_metadata(&probe).unwrap().uid();
+        std::fs::remove_file(&probe).unwrap();
+        assert_eq!(
+            meta.uid(),
+            mine,
+            "{} is not owned by this user",
+            dir.display()
+        );
+    }
+}
+
+/// The parent: makes the private directory and runs this same test in a
+/// child process whose HOME and XDG directories are inside it. A child,
+/// because the workspace forbids `unsafe` and so `set_var`, and because
+/// the engine reads those variables when it starts. The profile the engine
+/// keeps for the shipped identifier then lands in the directory and not
+/// in the developer's home (the check is in the module docs).
 #[test]
 #[ignore = "needs a display and a native engine: run under xvfb-run, see the module docs"]
 fn the_native_engine_keeps_the_preview_apart_from_the_app() {
-    let dir: PathBuf = std::env::temp_dir().join(format!("tauminus-native-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
-    std::fs::write(dir.join("home/.ssh/config"), " empty\n").unwrap();
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let dir = PathBuf::from(dir);
+        verify_private(&dir);
+        run_native(&dir);
+        return;
+    }
+    let dir = private_dir();
+    let (home, xdg) = (dir.join("home"), dir.join("xdg"));
+    for path in [
+        home.join(".ssh"),
+        xdg.join("config"),
+        xdg.join("data"),
+        xdg.join("cache"),
+    ] {
+        std::fs::create_dir_all(&path).unwrap();
+    }
+    std::fs::write(home.join(".ssh/config"), "# empty\n").unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "preview::native::the_native_engine_keeps_the_preview_apart_from_the_app",
+            "--exact",
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(CHILD_DIR, &dir)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", xdg.join("config"))
+        .env("XDG_DATA_HOME", xdg.join("data"))
+        .env("XDG_CACHE_HOME", xdg.join("cache"))
+        .status()
+        .expect("the child test process starts");
+    // What the engine wrote stays inside the directory it was given.
+    println!("engine: profile files {:?}", profile_files(&dir));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        status.success(),
+        "the native test failed in its child: {status}"
+    );
+}
+
+/// The first entries under the engine's XDG directories, for the report.
+fn profile_files(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for sub in [
+        "xdg/data",
+        "xdg/cache",
+        "xdg/config",
+        "home/.local",
+        "home/.cache",
+    ] {
+        if let Ok(entries) = std::fs::read_dir(dir.join(sub)) {
+            for entry in entries.flatten().take(6) {
+                found.push(format!("{sub}/{}", entry.file_name().to_string_lossy()));
+            }
+        }
+    }
+    found
+}
+
+/// The checks, in the child, below `dir`.
+fn run_native(dir: &Path) {
     let mut names: Vec<&'static str> = COMMANDS.to_vec();
     names.extend(PLUGIN_COMMANDS);
     let fixture = Fixture::start(names.clone());
@@ -609,5 +748,59 @@ fn the_native_engine_keeps_the_preview_apart_from_the_app() {
         0,
         "its data directory is gone"
     );
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+mod private {
+    //! The directory rules of the native test, which need no display.
+
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+
+    use super::*;
+
+    #[test]
+    fn a_fresh_directory_is_private_and_two_are_never_the_same() {
+        let (a, b) = (private_dir(), private_dir());
+        assert_ne!(a, b);
+        for dir in [&a, &b] {
+            let meta = std::fs::symlink_metadata(dir).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a plain directory")]
+    fn a_symlink_in_place_of_the_directory_is_refused() {
+        let target = private_dir();
+        let link = std::env::temp_dir().join(format!("tauminus-link-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        symlink(&target, &link).unwrap();
+        let guard = Cleanup(vec![link.clone(), target]);
+        verify_private(&link);
+        drop(guard);
+    }
+
+    #[test]
+    #[should_panic(expected = "is not private")]
+    fn a_directory_others_can_enter_is_refused() {
+        let dir = std::env::temp_dir().join(format!("tauminus-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir(&dir);
+        std::fs::DirBuilder::new().mode(0o755).create(&dir).unwrap();
+        let guard = Cleanup(vec![dir.clone()]);
+        verify_private(&dir);
+        drop(guard);
+    }
+
+    /// Removes what a test made, also when it panics.
+    struct Cleanup(Vec<PathBuf>);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_dir(path);
+            }
+        }
+    }
 }
