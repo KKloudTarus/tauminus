@@ -74,6 +74,12 @@ const LOGIN_DELAY_MS = 150;
 type Changed = Extract<HostTestView, { kind: "hostKeyChanged" }>;
 type NewKey = Extract<PromptKind, { kind: "unknownHostKey" }>;
 
+/** The backend's answer to who the form signs in as, and the form it read. */
+interface LoginLookup {
+  readonly draft: HostInput;
+  readonly login: HostLoginView | undefined;
+}
+
 /** What Verify identity shows: a first key to trust, or a changed one. */
 type Verify =
   | { kind: "new"; prompt: NewKey; answer: (answer: AnswerSpec) => void }
@@ -107,14 +113,18 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
   const draft = useMemo(() => toInput(form, saved), [form, saved]);
   // Who the form signs in as, read from the backend a moment after each
   // change: an identity a group or the Connections settings give applies too.
-  const [login, setLogin] = useState<HostLoginView>();
+  // Kept with the form it was read for: until the form as it shows has its
+  // answer, what an empty identity inherits is not known.
+  const [lookup, setLookup] = useState<LoginLookup>();
+  const login = lookup?.login;
+  const loginKnown = lookup?.draft === draft && login !== undefined;
   useEffect(() => {
     let current = true;
     const timer = setTimeout(() => {
       shell.hosts.login(draft).then(
-        (read) => current && setLogin(read),
+        (read) => current && setLookup({ draft, login: read }),
         // A form the backend cannot read yet says nothing of its login.
-        () => current && setLogin(undefined),
+        () => current && setLookup({ draft, login: undefined }),
       );
     }, LOGIN_DELAY_MS);
     return () => {
@@ -192,7 +202,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     if (Object.keys(errors).length > 0) return undefined;
     setBusy("Checking who signs in…");
     const read = await shell.hosts.login(draft).catch(() => undefined);
-    setLogin(read);
+    setLookup({ draft, login: read });
     const found = validate(form, identities, { saved, login: read });
     if (Object.keys(found).length > 0) {
       if (insideAdvanced(found)) setAdvanced(true);
@@ -396,6 +406,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
         failure={failure}
         identities={identities}
         login={login}
+        loginKnown={loginKnown}
         saved={host}
         imported={importedCommand(host)}
         advanced={advanced}
@@ -635,6 +646,8 @@ interface ConnectionStepProps {
   identities: readonly IdentityView[];
   /** Who the form signs in as, from the backend. */
   login: HostLoginView | undefined;
+  /** Whether {@link login} is the backend's answer for the form as it shows. */
+  loginKnown: boolean;
   /** The saved host being checked, whose inherited fields may stay empty. */
   saved: HostView | undefined;
   imported: string | undefined;
@@ -656,6 +669,7 @@ function ConnectionStep({
   failure,
   identities,
   login,
+  loginKnown,
   saved,
   imported,
   advanced,
@@ -670,6 +684,8 @@ function ConnectionStep({
   const advancedId = useId();
   const usable = identitiesFor(form.auth, identities);
   const inheritsPassword = inheritedPassword(form, login, identities);
+  // Only the backend's answer for this form says that no identity applies.
+  const asksOnly = !inheritsPassword && form.identity === "" && loginKnown;
   const identityOptions: SelectOption[] = [
     ...usable.map((i) => ({ value: i.id, label: i.name })),
     // A locked vault lists nothing: an identity already chosen stays shown.
@@ -684,7 +700,9 @@ function ConnectionStep({
           // With none chosen, an identity the host inherits signs in first.
           label: inheritsPassword
             ? `${inheritsPassword.name} (inherited)`
-            : "None: ask when connecting",
+            : asksOnly
+              ? "None: ask when connecting"
+              : "Inherited identity, else ask when connecting",
         }
       : { value: KEY_FILE, label: "Key file on this computer" },
   ];
@@ -906,12 +924,16 @@ function ConnectionStep({
                 ? `${inheritsPassword.name}'s password, from the vault: this host inherits ${inheritsPassword.name} from its group or the Connections settings. Choose another identity to sign in with its password instead.`
                 : inheritsPassword
                   ? `${inheritsPassword.name}, which this host inherits, signs in with its vault password if it holds one. Unlock the vault to see.`
-                  : "Asked when you connect. Tauminus keeps no password in the host."}
+                  : asksOnly || form.identity !== ""
+                    ? "Asked when you connect. Tauminus keeps no password in the host."
+                    : "An identity this host inherits from its group or the Connections settings signs in with its vault password, if it has one; else it is asked when you connect."}
           </p>
         )}
         {form.auth === "agent" && !shown("auth") && (
           <p className="mt-2 mb-0 text-xs text-muted">
-            {first ? keyFirstHint(first) : "Uses keys loaded in the SSH agent on This computer."}
+            {first
+              ? keyFirstHint(first)
+              : "Uses keys loaded in the SSH agent on This computer."}
           </p>
         )}
       </Fieldset>

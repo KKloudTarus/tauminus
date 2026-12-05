@@ -801,6 +801,90 @@ describe("Add host, Connection", () => {
     await expect.element(page.getByText(/^Asked when you connect/)).toBeVisible();
   });
 
+  it("says an empty identity may inherit until the backend read the form, and a try sends what it said", async () => {
+    const deploy: IdentityView = {
+      ...WORK,
+      id: "deploy",
+      name: "Deploy",
+      hasKey: false,
+      publicKey: null,
+      hasPassword: true,
+    };
+    // Each read of who signs in waits for the test while the gate is shut.
+    let gate = Promise.resolve();
+    let release: (() => void) | undefined;
+    const shut = () => {
+      gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    };
+    let inherited = false;
+    const answered: HostInput[] = [];
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        // The Connections settings give Deploy, once `inherited`, unless the host sets one.
+        login: async (host) => {
+          await gate;
+          answered.push(host);
+          const id = host.settings?.identity ?? (inherited ? "deploy" : undefined);
+          return {
+            user: "vinh",
+            port: 22,
+            methods: DEFAULT_LOGIN_METHODS,
+            identity: id
+              ? {
+                  id,
+                  inherited: !host.settings?.identity,
+                  name: "Deploy",
+                  user: null,
+                  locked: false,
+                }
+              : null,
+          };
+        },
+      }),
+    });
+    await open(made, { identities: [deploy] });
+    await quick("vinh@offline.test");
+    await page.getByRole("button", { name: "Method" }).click();
+    await page.getByRole("option", { name: "Password", exact: true }).click();
+    const choice = page.getByRole("button", { name: "Identity" });
+    await expect.element(choice).toHaveTextContent("None: ask when connecting");
+
+    // Deploy is inherited from now, and the form changes: until its read
+    // lands, the empty choice is not said to ask.
+    shut();
+    inherited = true;
+    await field("User name").fill("ops");
+    await expect.element(choice).toHaveTextContent("Inherited identity, else ask when connecting");
+    await expect
+      .element(page.getByText(/^An identity this host inherits from its group/))
+      .toBeVisible();
+    await expect.element(page.getByText(/^Asked when you connect/)).not.toBeInTheDocument();
+
+    // Connect before the read lands: the try inherits, as the choice said.
+    await connectButton().click();
+    release?.();
+    await expect.poll(() => made.tried.length).toBe(1);
+    expect(made.tried[0]?.settings?.identity ?? null).toBeNull();
+    await expect.element(choice).toHaveTextContent("Deploy (inherited)");
+
+    // With another identity chosen, what the empty one inherits is not read.
+    await choice.click();
+    await page.getByRole("option", { name: "Deploy", exact: true }).click();
+    // Read for Deploy, which says nothing of what the empty choice inherits.
+    await expect.poll(() => answered.at(-1)?.settings?.identity).toBe("deploy");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await choice.click();
+    await expect
+      .element(page.getByRole("option", { name: "Inherited identity, else ask when connecting" }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("option", { name: "None: ask when connecting" }))
+      .not.toBeInTheDocument();
+  });
+
   it("sends the connect timeout Advanced sets with the try", async () => {
     const made = await setup();
     await open(made);
