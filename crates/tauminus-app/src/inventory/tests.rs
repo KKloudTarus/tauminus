@@ -30,6 +30,7 @@ fn record(instance_pid: u32, id: &str, name: &str, dir: &str) -> SessionRecord {
             home: None,
             windows: vec![Window {
                 index: 0,
+                id: Some(0),
                 name: "sh".to_owned(),
                 start_dir: Some(dir.to_owned()),
                 current_dir: Some(dir.to_owned()),
@@ -775,6 +776,7 @@ fn herdr_terminal(address: &str, cwd: &str, space: &str) -> crate::host_links::H
         created_ms: Some(7),
         name: Some(address.to_owned()),
         cwd: Some(cwd.to_owned()),
+        current_dir: None,
         labels: std::collections::BTreeMap::from([(
             crate::host_links::HERDR_SPACE_LABEL.to_owned(),
             space.to_owned(),
@@ -1275,6 +1277,7 @@ fn two_windows(id: &str, first: Option<&str>, second: Option<&str>) -> SessionRe
     let mut one = record(1, id, id, "/unused");
     let window = |index: u32, dir: Option<&str>| Window {
         index,
+        id: Some(index),
         name: "sh".to_owned(),
         start_dir: dir.map(str::to_owned),
         current_dir: None,
