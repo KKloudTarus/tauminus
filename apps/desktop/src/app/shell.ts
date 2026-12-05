@@ -860,7 +860,6 @@ export class AppShell {
 
   openFileInTerminal(project: ProjectView, path: string): Opened {
     // No control sequence or command separator may come from a filename.
-    // The initial command is offered as typed text for the user to run.
     if (/[\p{Cc}\p{Cf}]/u.test(path))
       return this.#say({ ok: false, reason: "This path contains terminal control characters." });
     if (project.host !== null) {
@@ -874,8 +873,6 @@ export class AppShell {
     if (!opened.ok || !pane) return opened;
     // Encode filename bytes as data. The user's shell sees a fixed command
     // and an ASCII argument, even for quotes, dollar signs and spaces.
-    const windows = /^(?:[a-z]:[\\/]|\\\\)/iu.test(project.path);
-    const command = filePagerCommand(path, windows);
     const tab = this.workspace.activeTab;
     let cancelled = false;
     const stopFocus = this.workspace.subscribe(() => {
@@ -886,7 +883,7 @@ export class AppShell {
       }
     });
     let stopStatus: (() => void) | undefined;
-    const send = () => {
+    const send = (text: string) => {
       stopFocus();
       stopStatus?.();
       const current = this.projects?.getSnapshot().projects.find((p) => p.id === project.id);
@@ -900,26 +897,36 @@ export class AppShell {
         !pane.used &&
         !pane.atSecretPrompt
       )
-        pane.type(command + "\r");
+        pane.type(text + "\r");
     };
     const ready = this.#ready.get(pane);
+    let preparing = false;
+    const whenRunning = () => {
+      if (preparing || cancelled) return;
+      preparing = true;
+      void filePagerCommand(project.path, path).then(send, () => {
+        stopFocus();
+        stopStatus?.();
+        this.toast("Could not prepare the file pager.");
+      });
+    };
     stopStatus = pane.subscribe(() => {
       const status = pane.getStatus().kind;
       if (status === "failed" || status === "exited" || status === "cached") {
         cancelled = true;
         stopFocus();
         stopStatus?.();
-      } else if (!ready && status === "running") send();
+      } else if (!ready && status === "running") whenRunning();
     });
     if (ready)
       void ready.promise.then((up) => {
-        if (up) send();
+        if (up) whenRunning();
         else {
           stopFocus();
           stopStatus?.();
         }
       });
-    else if (pane.getStatus().kind === "running") send();
+    else if (pane.getStatus().kind === "running") whenRunning();
     return opened;
   }
 

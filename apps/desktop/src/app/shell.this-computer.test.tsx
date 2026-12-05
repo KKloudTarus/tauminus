@@ -14,6 +14,7 @@ import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 
+import { filePagerCommand } from "./file-pager.ts";
 import { AppShell } from "./shell.ts";
 
 /** This computer's home folder, declared to exist. */
@@ -128,8 +129,10 @@ describe("This computer and the Home project", () => {
         </div>,
       );
       await vi.waitFor(() => expect(pane.status.kind).toBe("running"));
-      const pager = expect.stringMatching(/^python3 -c .*\r$/u);
-      expect(typed.mock.calls.map(([text]) => text)).toEqual(switched ? [] : [pager]);
+      const pager = (await filePagerCommand(added.path, "odd ' name.log")) + "\r";
+      await vi.waitFor(() =>
+        expect(typed.mock.calls.map(([text]) => text)).toEqual(switched ? [] : [pager]),
+      );
     },
   );
 
