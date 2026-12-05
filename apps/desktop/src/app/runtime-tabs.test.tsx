@@ -363,12 +363,12 @@ describe("a session of many windows", () => {
     await waitFor(() => expect(screen(focused())).toContain("kept-in-editor"));
     expect(app.runtimeTabs.getBars().get(tabId)?.active).toBe(0);
 
-    app.runtimeTabs.switchWindow(tabId, 3);
+    await app.runtimeTabs.switchWindow(tabId, 3);
     await waitFor(() => expect(screen(focused())).toContain("window 3: build"));
     expect(app.runtimeTabs.getBars().get(tabId)?.active).toBe(3);
     expect(screen(focused())).not.toContain("kept-in-editor");
     // The window that was left is gone from the tab, and tmux still has it.
-    app.runtimeTabs.switchWindow(tabId, 0);
+    await app.runtimeTabs.switchWindow(tabId, 0);
     await waitFor(() => expect(screen(focused())).toContain("kept-in-editor"));
     // Windows switch without the client ever having no pane to show.
     expect(fakeRuntimeControls.commands().filter((c) => c.startsWith("detach"))).toEqual([]);
@@ -390,9 +390,9 @@ describe("a session of six windows, after the bar switched windows", () => {
     );
     expect(bar()?.windows).toHaveLength(6);
     // The pane that opened the session is replaced here.
-    app.runtimeTabs.switchWindow(tabId, 3);
+    await app.runtimeTabs.switchWindow(tabId, 3);
     await waitFor(() => expect(bar()?.active).toBe(3));
-    app.runtimeTabs.switchWindow(tabId, 4);
+    await app.runtimeTabs.switchWindow(tabId, 4);
     await waitFor(() => expect(bar()?.active).toBe(4));
 
     await fakeRuntimeClient.newWindow(control);
@@ -705,6 +705,103 @@ const openList = async () => {
   await waitFor(() => expect(row(10)).not.toBeNull());
 };
 
+const shows = () => fakeRuntimeControls.commands().filter((c) => c.startsWith("show "));
+const barButton = (window: number) =>
+  document.querySelector<HTMLButtonElement>(
+    `[data-testid=window-bar] button[data-window='${window}']`,
+  );
+
+describe("a window whose pane another client replaced", () => {
+  it("is attached by the pane the host answers with, from the bar", async () => {
+    const { app, host } = await setup();
+    app.attachRuntimeSession(host.id, keyOf(host.id, "$2"), witness("$2"));
+    await waitFor(() => expect(app.runtimeTabs.getBars().size).toBe(1));
+    const tabId = app.workspace.activeTab!.id;
+    const bar = () => app.runtimeTabs.getBars().get(tabId);
+    const control = Number(
+      fakeRuntimeControls
+        .commands()
+        .find((c) => c.startsWith("pane "))!
+        .split(" ")[1],
+    );
+    await app.runtimeTabs.switchWindow(tabId, 5);
+    await waitFor(() => expect(bar()?.active).toBe(5));
+    await app.runtimeTabs.switchWindow(tabId, 1);
+    await waitFor(() => expect(bar()?.active).toBe(1));
+    await waitFor(() => expect(shows().some((c) => c.endsWith(" 1 %2"))).toBe(true));
+    // Another client replaces window 5's pane (6) with 905; the view is not told.
+    const before = shows().length;
+    fakeRuntimeControls.replacePane(control, 5, 905);
+    barButton(5)!.click();
+    await waitFor(() => expect(bar()?.active).toBe(5));
+    const focused = () => app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    await waitFor(() => expect(focused().getStatus().kind).toBe("running"));
+    await waitFor(() => expect(screen(focused())).toContain("window 5"));
+    // The new pane was asked for, and the retired one never again.
+    const asked = shows().slice(before);
+    expect(asked.some((c) => c.endsWith("5 %905"))).toBe(true);
+    expect(asked.some((c) => c.endsWith("5 %6"))).toBe(false);
+    // It is the window shown now, replaced again by yet another pane: clicking
+    // its entry shows the newest.
+    fakeRuntimeControls.replacePane(control, 5, 906);
+    barButton(5)!.click();
+    await waitFor(() => expect(shows().some((c) => c.endsWith("5 %906"))).toBe(true));
+    await waitFor(() => expect(focused().getStatus().kind).toBe("running"));
+  });
+
+  it("is attached by the pane the host answers with, from the overflow list and a search", async () => {
+    const { app, tabId, bar, control } = await attachedWith(300);
+    const pick = async (window: number) => {
+      document.querySelector<HTMLButtonElement>("[data-testid=window-overflow]")!.click();
+      await waitFor(() => expect(row(10)).not.toBeNull());
+      const search = document.querySelector<HTMLInputElement>("[aria-label='Search windows']")!;
+      await userEvent.fill(search, `w${window}`);
+      await waitFor(() => expect(row(window)).not.toBeNull());
+      row(window)!.click();
+      await waitFor(() => expect(bar()?.active).toBe(window));
+      await waitFor(() => expect(document.querySelector("[data-testid=window-list]")).toBeNull());
+    };
+    await pick(280);
+    await app.runtimeTabs.switchWindow(tabId, 1);
+    await waitFor(() => expect(bar()?.active).toBe(1));
+    await waitFor(() => expect(shows().some((c) => c.endsWith(" 280 %281"))).toBe(true));
+    await waitFor(() => expect(shows().some((c) => c.endsWith(" 1 %2"))).toBe(true));
+    // Its entry is in the bar now, with pane 281. Another client replaces it.
+    const before = shows().length;
+    fakeRuntimeControls.replacePane(control, 280, 981);
+    await pick(280);
+    const focused = app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    await waitFor(() => expect(focused.getStatus().kind).toBe("running"));
+    await waitFor(() => expect(screen(focused)).toContain("window 280"));
+    const asked = shows().slice(before);
+    expect(asked.some((c) => c.endsWith("280 %981"))).toBe(true);
+    expect(asked.some((c) => c.endsWith("280 %281"))).toBe(false);
+  });
+
+  it("that really closed is gone, and its entry leaves the bar", async () => {
+    const { app, host } = await setup();
+    app.attachRuntimeSession(host.id, keyOf(host.id, "$2"), witness("$2"));
+    await waitFor(() => expect(app.runtimeTabs.getBars().size).toBe(1));
+    const tabId = app.workspace.activeTab!.id;
+    const control = Number(
+      fakeRuntimeControls
+        .commands()
+        .find((c) => c.startsWith("pane "))!
+        .split(" ")[1],
+    );
+    fakeRuntimeControls.vanish(control, 3);
+    expect(barButton(3)).not.toBeNull();
+    barButton(3)!.click();
+    await waitFor(() => expect(barButton(3)).toBeNull());
+    expect(
+      app.runtimeTabs
+        .getBars()
+        .get(tabId)
+        ?.windows.some((w) => w.window === 3),
+    ).toBe(false);
+  });
+});
+
 describe("the window list of one tab never acts on another", () => {
   it.each([
     ["the first tab, then the second", 0],
@@ -879,7 +976,7 @@ describe("a session whose SSH link was lost", () => {
     const kind = () => app.workspace.terminal(app.workspace.activeTab!.focused)?.getStatus().kind;
     await waitFor(() => expect(kind()).toBe("running"));
     // The pane that opened the client is replaced by the switch.
-    app.runtimeTabs.switchWindow(tabId, 3);
+    await app.runtimeTabs.switchWindow(tabId, 3);
     await waitFor(() => expect(bar()?.active).toBe(3));
     await waitFor(() => expect(kind()).toBe("running"));
     const before = attaches().length;
@@ -903,7 +1000,7 @@ describe("a session whose SSH link was lost", () => {
     const bar = () => app.runtimeTabs.getBars().get(tabId);
     const kind = () => app.workspace.terminal(app.workspace.activeTab!.focused)?.getStatus().kind;
     await waitFor(() => expect(kind()).toBe("running"));
-    app.runtimeTabs.switchWindow(tabId, 3);
+    await app.runtimeTabs.switchWindow(tabId, 3);
     await waitFor(() => expect(bar()?.active).toBe(3));
     await waitFor(() => expect(kind()).toBe("running"));
     const before = attaches().length;
@@ -1081,13 +1178,13 @@ const expectedPanes = (windows: number, free: number) =>
 describe("a session of six windows at the pane limit", () => {
   it("switches windows one for one, keeping the client", async () => {
     const { app, tabId, kind, bar } = await atTheLimit();
-    app.runtimeTabs.switchWindow(tabId, 3);
+    await app.runtimeTabs.switchWindow(tabId, 3);
     await waitFor(() => expect(bar()?.active).toBe(3));
     await waitFor(() => expect(kind()).toBe("running"));
     expect(app.workspace.paneCount).toBe(MAX_PANES);
     const focused = app.workspace.terminal(app.workspace.activeTab!.focused)!;
     await waitFor(() => expect(screen(focused)).toContain("window 3: build"));
-    app.runtimeTabs.switchWindow(tabId, 0);
+    await app.runtimeTabs.switchWindow(tabId, 0);
     await waitFor(() => expect(bar()?.active).toBe(0));
     await waitFor(() => expect(kind()).toBe("running"));
     expect(app.workspace.paneCount).toBe(MAX_PANES);
@@ -1111,7 +1208,7 @@ describe("a session of six windows at the pane limit", () => {
     await waitFor(() => expect(kind()).toBe("running"));
     // A window of the bar can still be reached.
     const other = bar()!.windows.find((w) => w.window !== bar()!.active)!.window;
-    app.runtimeTabs.switchWindow(tabId, other);
+    await app.runtimeTabs.switchWindow(tabId, other);
     await waitFor(() => expect(bar()?.active).toBe(other));
     await waitFor(() => expect(kind()).toBe("running"));
 

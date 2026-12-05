@@ -646,15 +646,19 @@ export class RuntimeTabs {
     return record.reattaching !== undefined;
   }
 
-  /** Shows `window` under a window bar, keeping the other windows' output in tmux. */
-  switchWindow(tabId: string, window: number): void {
-    const tab = this.#host.workspace.tab(tabId);
-    if (!tab) return;
-    const inTab = new Set(paneIds(tab.root));
-    const record = [...this.#byKey.values()].find((r) =>
-      [...r.shown.values()].some((pane) => inTab.has(pane)),
-    );
-    if (!record || !this.#bar(record)) return;
+  /**
+   * Shows `window` under a window bar, keeping the other windows' output in
+   * tmux. The window is looked up by its id on the host first, and the pane
+   * that answers is the one shown: the pane id a bar entry holds is a copy
+   * that another client may have made stale, and is never used to attach.
+   */
+  switchWindow(tabId: string, window: number): Promise<"shown" | "gone" | "unavailable"> {
+    return this.showWindow(tabId, { window });
+  }
+
+  /** Puts `window`, whose entry holds the pane as it is now, in the place of the one shown. O(w). */
+  #show(record: Record, window: number): void {
+    if (!this.#bar(record)) return;
     const view = record.windows.find((w) => w.window === window);
     const was = record.active;
     if (!view || was === undefined || was === window) return;
@@ -727,7 +731,7 @@ export class RuntimeTabs {
    */
   async showWindow(
     tabId: string,
-    offered: TabWindowView,
+    offered: { window: number },
     from?: string,
   ): Promise<"shown" | "gone" | "unavailable"> {
     const record = this.#recordOfTab(tabId);
@@ -741,12 +745,29 @@ export class RuntimeTabs {
     try {
       view = await client.resolveWindow(control, offered.window);
     } catch (error) {
-      if (error instanceof SessionCommandError && error.code === "window_gone") return "gone";
+      if (error instanceof SessionCommandError && error.code === "window_gone") {
+        // Closed on the host: its entry goes, and the count with it.
+        const listed = record.windows.length;
+        record.windows = record.windows.filter((w) => w.window !== offered.window);
+        if (record.windows.length < listed) {
+          record.total = Math.max(record.windows.length, record.total - 1);
+        }
+        this.#publish();
+        return "gone";
+      }
       throw error;
     }
     // The client may have ended or been replaced while the host answered.
     if (record.control !== control || !this.#owns(record)) return "unavailable";
-    if (!record.windows.some((w) => w.window === view.window)) {
+    // The entry takes the pane and the name the host answered with, whether it
+    // was there or not: a copy made earlier may be of a pane that is retired.
+    const known = record.windows.findIndex((w) => w.window === view.window);
+    const fresh = cleaned(view);
+    let replaced = false;
+    if (known >= 0) {
+      replaced = record.windows[known]?.pane !== fresh.pane;
+      record.windows[known] = fresh;
+    } else {
       if (record.windows.length >= MAX_WINDOWS) {
         const at = record.windows.findLastIndex(
           (w) => w.window !== record.active && !record.shown.has(w.window),
@@ -754,10 +775,17 @@ export class RuntimeTabs {
         if (at < 0) return "unavailable";
         record.windows.splice(at, 1);
       }
-      record.windows.push(cleaned(view));
-      this.#publish();
+      record.windows.push(fresh);
     }
-    this.switchWindow(tabId, view.window);
+    this.#publish();
+    // The window is the one shown, under a pane that was replaced: it shows the
+    // new pane in its place.
+    const shownPane = record.shown.get(view.window);
+    if (replaced && shownPane !== undefined) {
+      this.#showAgain(record, view.window, shownPane);
+      return "shown";
+    }
+    this.#show(record, view.window);
     return "shown";
   }
 

@@ -27,7 +27,12 @@ export interface FakeWindow {
   index: number;
   name: string;
   panes: number;
+  /** The pane the window shows, when another client replaced the first one. */
+  pane?: number;
 }
+
+/** The pane a window shows now: its first, or the one that replaced it. */
+const paneOf = (w: FakeWindow): number => w.pane ?? w.index + 1;
 
 export interface FakeSession {
   id: string;
@@ -165,7 +170,7 @@ function trackExtra(client: Client, index: number) {
 function windowViews(session: FakeSession): TabWindowView[] {
   return session.windows
     .slice(0, MAX_WINDOWS)
-    .map((w) => ({ window: w.index, pane: w.index + 1, name: w.name }));
+    .map((w) => ({ window: w.index, pane: paneOf(w), name: w.name }));
 }
 
 /** What tests may change in, or read from, the fake tmux. */
@@ -251,6 +256,34 @@ export const fakeRuntimeControls = {
     if (session) session.windows = session.windows.filter((w) => w.index !== window);
     client.topology?.({ kind: "closed", window });
     client.topology?.({ kind: "total", total: session?.windows.length ?? 0 });
+  },
+  /** A window closes on the host and the view is not told, as for one the backend does not track. */
+  vanish(control: number, window: number) {
+    const client = controls.get(control);
+    const session = client
+      ? host(client.host).sessions.find((s) => s.id === client.session)
+      : undefined;
+    if (session) session.windows = session.windows.filter((w) => w.index !== window);
+  },
+  /**
+   * Another tmux client replaces the pane of a window and keeps the window. The
+   * view is told only when `announce` is set, as for a window the backend does
+   * not track: otherwise it holds the pane it had.
+   */
+  replacePane(control: number, window: number, pane: number, announce = false) {
+    const client = controls.get(control);
+    if (!client?.alive) return;
+    const found = host(client.host)
+      .sessions.find((s) => s.id === client.session)
+      ?.windows.find((w) => w.index === window);
+    if (!found) return;
+    found.pane = pane;
+    // The backend ends the session of the retired pane, so the new one does not
+    // wait for it to close.
+    client.shown.delete(window);
+    for (const free of client.waiting.get(window) ?? []) free();
+    client.waiting.delete(window);
+    if (announce) client.topology?.({ kind: "window", window, pane, name: found.name });
   },
   /**
    * Gives a session of the host `count` windows in all, named `w<index>`:
@@ -349,11 +382,21 @@ async function showWindow(
   hostId: string,
   clientId: number,
   window: number,
+  pane: number | undefined,
   newShell: NewShell,
   events: SessionEvents,
 ): Promise<TerminalSession> {
   const client = controls.get(clientId);
   if (!client || !client.alive) throw fail("not_found", "the tmux session ended");
+  // A pane another client replaced is retired: it cannot be shown. The log
+  // names every pane asked for, so a test sees which was.
+  const current = host(hostId)
+    .sessions.find((s) => s.id === client.session)
+    ?.windows.find((w) => w.index === window);
+  log.push(`show ${clientId} ${window} %${pane ?? "?"}`);
+  if (current && pane !== undefined && pane !== paneOf(current)) {
+    throw fail("not_found", "no such tmux pane");
+  }
   if (window >= MAX_WINDOWS && !client.extras.includes(window)) {
     throw fail("not_found", "no such tmux pane");
   }
@@ -435,7 +478,7 @@ export const fakeRuntime = {
     void size;
     const state = host(spec.hostId);
     if (spec.kind === "runtime" && spec.control !== undefined && spec.window !== undefined) {
-      return await showWindow(spec.hostId, spec.control, spec.window, newShell, events);
+      return await showWindow(spec.hostId, spec.control, spec.window, spec.pane, newShell, events);
     }
     // The backend answers after a round trip.
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -568,7 +611,14 @@ export const fakeRuntime = {
     const total = session.windows.length;
     const [first] = session.windows;
     if (!first) throw fail("not_found", "the tmux session has no window");
-    const shell = await showWindow(spec.hostId, control, first.index, newShell, events);
+    const shell = await showWindow(
+      spec.hostId,
+      control,
+      first.index,
+      paneOf(first),
+      newShell,
+      events,
+    );
     events.runtime?.attached({
       path: "control",
       ...info,
@@ -605,7 +655,7 @@ export const fakeRuntimeClient: RuntimeClient = {
     const found = session?.windows.find((w) => w.index === window);
     if (!found) throw fail("window_gone", "that tmux window no longer exists");
     trackExtra(client, found.index);
-    return { window: found.index, pane: found.index + 1, name: found.name };
+    return { window: found.index, pane: paneOf(found), name: found.name };
   },
   async windowsPage(control, query, offset, limit) {
     const client = controls.get(control);
@@ -625,7 +675,7 @@ export const fakeRuntimeClient: RuntimeClient = {
     return {
       total: all.length,
       matched: matching.length,
-      windows: page.map((w) => ({ window: w.index, pane: w.index + 1, name: w.name })),
+      windows: page.map((w) => ({ window: w.index, pane: paneOf(w), name: w.name })),
     };
   },
   async detach(control) {

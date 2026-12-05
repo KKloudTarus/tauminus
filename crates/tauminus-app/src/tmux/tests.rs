@@ -2074,6 +2074,33 @@ async fn a_pane_whose_attach_failed_or_was_cancelled_stays_paused() {
     }
 }
 
+#[tokio::test]
+async fn a_window_tracked_again_with_a_new_pane_drops_the_retired_one() {
+    let lines = many_windows(400);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    let opened = full_with_the_oldest_extra(&world).await;
+    let control = Arc::clone(&lock(&world.tmuxes.controls)[&opened.control]);
+    drop(control.track(&target_window(), true).ok().flatten());
+    assert!(lock(&control.panes).contains_key(&PaneId(300)));
+    // Another client replaced the pane and kept the window.
+    let replaced = TabWindow {
+        window: WindowId(300),
+        pane: PaneId(900),
+        name: "w300".into(),
+    };
+    let pin = control.track(&replaced, true).ok().flatten();
+    assert!(pin.is_some());
+    assert!(
+        !lock(&control.panes).contains_key(&PaneId(300)),
+        "retired pane kept"
+    );
+    assert_eq!(
+        lock(&control.windows).get(&WindowId(300)),
+        Some(&PaneId(900))
+    );
+}
+
 fn target_window() -> TabWindow {
     TabWindow {
         window: WindowId(300),

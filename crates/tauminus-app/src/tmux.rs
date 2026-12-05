@@ -1206,7 +1206,20 @@ impl Control {
                 in_use,
             )
         };
-        lock(&self.windows).insert(window.window, window.pane);
+        let previous = lock(&self.windows).insert(window.window, window.pane);
+        // The window had another pane, which another client replaced: its
+        // entry goes, when no attach holds it and no session shows it, so it
+        // is not kept for a pane that is retired.
+        if let Some(old) = previous.filter(|old| *old != window.pane) {
+            let mut panes = lock(&self.panes);
+            let retired = panes.get(&old).is_some_and(|shared| {
+                let state = lock(&shared.state);
+                state.pins == 0 && state.life.life == Life::Hidden
+            });
+            if retired {
+                panes.remove(&old);
+            }
+        }
         if let Some(generation) = pause {
             self.queue(window.pane, generation, PaneCommand::Pause);
         }

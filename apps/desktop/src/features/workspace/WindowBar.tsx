@@ -47,7 +47,11 @@ function Switcher({ shell, tabId, bar }: { shell: AppShell; tabId: string; bar: 
                 : "text-muted hover:bg-hover hover:text-foreground",
             )}
             onClick={() => {
-              shell.runtimeTabs.switchWindow(tabId, w.window);
+              // The host is asked for the window's pane first: the entry's own
+              // pane id is a copy, never used to attach.
+              shell.runtimeTabs.switchWindow(tabId, w.window).catch((error: unknown) => {
+                console.warn("could not show the window", error);
+              });
               shell.focusActivePane();
             }}
           >
