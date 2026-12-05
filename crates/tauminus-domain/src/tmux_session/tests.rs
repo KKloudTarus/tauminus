@@ -379,27 +379,41 @@ fn a_created_session_is_read_from_exactly_one_line() {
 fn a_created_session_with_its_pane_is_read_from_one_line_and_nothing_else() {
     let name = SessionName::parse("work").unwrap();
     let (instance, id, created, pane) =
-        read_created_with_pane(&name, Some(0), "P 4242 1700000000 $7 1700000009 %12\n").unwrap();
+        read_created_with_pane(&name, Some(0), "P 4242 1700000000 $7 1700000009 %12 3301\n")
+            .unwrap();
     assert_eq!(instance, RuntimeInstance::tmux(4242, 1_700_000_000));
-    assert_eq!((id.as_str(), created, pane), ("$7", 1_700_000_009, 12));
+    assert_eq!((id.as_str(), created), ("$7", 1_700_000_009));
+    assert_eq!(
+        pane,
+        LaunchPane {
+            id: PaneId(12),
+            pid: 3301
+        }
+    );
     assert_eq!(
         read_created_with_pane(&name, Some(1), "duplicate session: work\n"),
         Err(CreateError::Duplicate)
     );
     for (code, text) in [
         (Some(0), "P 4242 1700000000 $7 1700000009\n"),
-        (Some(0), "P 4242 1700000000 $7 1700000009 12\n"),
-        (Some(0), "P 4242 1700000000 $7 1700000009 %\n"),
-        (Some(0), "P 4242 1700000000 $7 1700000009 %012\n"),
-        (Some(0), "P 4242 1700000000 $7 1700000009 %-1\n"),
-        (Some(0), "P 4242 1700000000 $7 1700000009 %1 %2\n"),
-        (Some(0), "P 4242 1700000000 $7 1700000009 %12"),
+        // The pane without its pid.
+        (Some(0), "P 4242 1700000000 $7 1700000009 %12\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 12 3301\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 % 3301\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %012 3301\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %-1 3301\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %1 %2 3301\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %12 0\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %12 03301\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %12 -5\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %12 x\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %12 3301"),
         (
             Some(0),
-            "P 4242 1700000000 $7 1700000009 %12\nP 1 2 $3 4 %5\n",
+            "P 4242 1700000000 $7 1700000009 %12 3301\nP 1 2 $3 4 %5 6\n",
         ),
-        (Some(1), "P 4242 1700000000 $7 1700000009 %12\n"),
-        (None, "P 4242 1700000000 $7 1700000009 %12\n"),
+        (Some(1), "P 4242 1700000000 $7 1700000009 %12 3301\n"),
+        (None, "P 4242 1700000000 $7 1700000009 %12 3301\n"),
     ] {
         assert_eq!(
             read_created_with_pane(&name, code, text),

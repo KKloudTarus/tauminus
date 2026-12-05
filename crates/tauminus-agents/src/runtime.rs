@@ -40,7 +40,7 @@ use tauminus_app::ports::{
     AgentTmuxStart, BoxFuture, CancelKey, Reconciled,
 };
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
-use tauminus_domain::{AgentRef, HostRef, OsFamily, PaneId, SessionKey, SessionName};
+use tauminus_domain::{AgentRef, HostRef, LaunchPane, OsFamily, SessionKey, SessionName};
 
 use crate::launch::{LaunchError, LaunchRequest, Launcher, is_conversation_uuid};
 
@@ -530,7 +530,7 @@ impl AgentRuntime for TmuxAgentRuntime {
         &'a self,
         key: &'a SessionKey,
         cli: Option<AgentCli>,
-        pane: Option<PaneId>,
+        pane: Option<LaunchPane>,
         launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         Box::pin(async move {
@@ -549,7 +549,7 @@ impl AgentRuntime for TmuxAgentRuntime {
         &'a self,
         key: &'a SessionKey,
         launch: Option<&'a LaunchToken>,
-    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+    ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
         Box::pin(async move {
             match launch {
                 Some(launch) => self.tmux.pane_of(key, launch).await,

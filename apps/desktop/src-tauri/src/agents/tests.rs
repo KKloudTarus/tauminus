@@ -251,12 +251,19 @@ mod runtime {
     use tauminus_app::{SessionConfig, SessionManager};
     use tauminus_domain::agent_launch::LaunchToken;
     use tauminus_domain::preflight::{CheckStatus, Discovery, HostInventory, ProbeResult, SignIn};
-    use tauminus_domain::{Host, HostName, Label, SessionId, SessionKey, Tag};
+    use tauminus_domain::{Host, HostName, Label, PaneId, SessionId, SessionKey, Tag};
     use tauri::ipc::{CallbackFn, InvokeResponseBody};
     use tauri::test::mock_builder;
 
     use super::super::*;
     use crate::ipc_tests::{app_with_builder, call};
+    /// The pane an agent was launched in, with a pid that follows its id.
+    fn launch_pane(id: u32) -> LaunchPane {
+        LaunchPane {
+            id: PaneId(id),
+            pid: 5000 + id,
+        }
+    }
 
     /// The agents a host has: Claude Code, Codex and a custom command's
     /// absent from the check.
@@ -295,14 +302,14 @@ mod runtime {
     struct Tmux {
         next: AtomicU8,
         starts: Mutex<Vec<(HostRef, AgentTmuxStart)>>,
-        keys: Mutex<Vec<(SessionKey, Option<PaneId>, CancelKey)>>,
+        keys: Mutex<Vec<(SessionKey, Option<LaunchPane>, CancelKey)>>,
         /// The session is made and the reply is lost.
         lose_replies: std::sync::atomic::AtomicBool,
         /// The reply of a start does not name the pane.
         no_pane: std::sync::atomic::AtomicBool,
         /// The pane that carries the launch tag, as the host reads it: `None`
         /// when the agent's pane ended and only a shell is left.
-        tagged: Mutex<Option<PaneId>>,
+        tagged: Mutex<Option<LaunchPane>>,
         /// The launch keys the host was asked a pane or a key for.
         asked: Mutex<Vec<LaunchToken>>,
     }
@@ -332,7 +339,7 @@ mod runtime {
                     witness: 1_700_000_100,
                     // Each session has a pane of its own: `%10`, `%20`, ...
                     pane: (!self.no_pane.load(Ordering::Relaxed))
-                        .then_some(PaneId(u32::from(id) * 10)),
+                        .then_some(launch_pane(u32::from(id) * 10)),
                 })
             })
         }
@@ -340,7 +347,7 @@ mod runtime {
         fn send_key<'a>(
             &'a self,
             session: &'a SessionKey,
-            pane: Option<PaneId>,
+            pane: Option<LaunchPane>,
             key: CancelKey,
             launch: &'a LaunchToken,
         ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
@@ -371,7 +378,7 @@ mod runtime {
             &'a self,
             _session: &'a SessionKey,
             launch: &'a LaunchToken,
-        ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+        ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
             self.asked.lock().unwrap().push(launch.clone());
             let tagged = *self.tagged.lock().unwrap();
             Box::pin(async move { Ok(tagged) })
@@ -725,7 +732,7 @@ mod runtime {
                 &'a self,
                 _: &'a SessionKey,
                 _: Option<AgentCli>,
-                _: Option<PaneId>,
+                _: Option<LaunchPane>,
                 launch: Option<&'a LaunchToken>,
             ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
                 self.0.lock().unwrap().push(if launch.is_some() {
@@ -749,13 +756,13 @@ mod runtime {
                 &'a self,
                 _: &'a SessionKey,
                 launch: Option<&'a LaunchToken>,
-            ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+            ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
                 self.0.lock().unwrap().push(if launch.is_some() {
                     "locate_pane+launch"
                 } else {
                     "locate_pane"
                 });
-                Box::pin(async { Ok(Some(PaneId(5))) })
+                Box::pin(async { Ok(Some(launch_pane(5))) })
             }
         }
         struct Gate(bool);
@@ -794,7 +801,7 @@ mod runtime {
             assert_eq!(wrapper.reconcile_one(&host).await, Ok(None));
             assert_eq!(
                 wrapper.locate_pane(&key, Some(&launch)).await,
-                Ok(Some(PaneId(5)))
+                Ok(Some(launch_pane(5)))
             );
             wrapper.host_removed(&host);
             let seen = inner.0.lock().unwrap().clone();
@@ -1356,8 +1363,8 @@ mod runtime {
             assert_eq!(
                 sent,
                 [
-                    ("$1".to_owned(), Some(PaneId(10)), CancelKey::Escape),
-                    ("$2".to_owned(), Some(PaneId(20)), CancelKey::Escape),
+                    ("$1".to_owned(), Some(launch_pane(10)), CancelKey::Escape),
+                    ("$2".to_owned(), Some(launch_pane(20)), CancelKey::Escape),
                 ]
             );
         }
@@ -1384,7 +1391,7 @@ mod runtime {
         tmux.no_pane.store(true, Ordering::Relaxed);
         let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
         let launch = tmux.starts.lock().unwrap()[0].1.agent.clone();
-        *tmux.tagged.lock().unwrap() = Some(PaneId(33));
+        *tmux.tagged.lock().unwrap() = Some(launch_pane(33));
 
         call(&app, "agent_cancel", json!({ "key": started })).unwrap();
         {
@@ -1395,7 +1402,7 @@ mod runtime {
                 .collect();
             assert_eq!(
                 sent,
-                [("$1".to_owned(), Some(PaneId(33)), CancelKey::Escape)]
+                [("$1".to_owned(), Some(launch_pane(33)), CancelKey::Escape)]
             );
         }
         // The host was asked for this agent's launch key twice: for the pane,

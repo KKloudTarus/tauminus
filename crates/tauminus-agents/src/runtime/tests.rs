@@ -7,9 +7,17 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use tauminus_app::agents::AgentError;
 use tauminus_app::ports::{AgentTmuxCreated, FoundAgent, InventoryError};
-use tauminus_domain::{HostId, PaneId, RuntimeId, RuntimeInstance};
+use tauminus_domain::{HostId, LaunchPane, PaneId, RuntimeId, RuntimeInstance};
 
 use super::*;
+
+/// The pane an agent was launched in, with a pid that follows its id.
+fn launch_pane(id: u32) -> LaunchPane {
+    LaunchPane {
+        id: PaneId(id),
+        pid: 5000 + id,
+    }
+}
 
 /// An inventory that answers from a table.
 #[derive(Default)]
@@ -44,7 +52,7 @@ impl AgentInventory for Inventory {
 struct Tmux {
     next: AtomicU8,
     starts: Mutex<Vec<(HostRef, AgentTmuxStart)>>,
-    keys: Mutex<Vec<(SessionKey, Option<PaneId>, CancelKey)>>,
+    keys: Mutex<Vec<(SessionKey, Option<LaunchPane>, CancelKey)>>,
     /// The launch key each cancel and each pane lookup carried.
     launches: Mutex<Vec<LaunchToken>>,
     pane_asks: Mutex<Vec<LaunchToken>>,
@@ -102,7 +110,7 @@ impl AgentTmux for Tmux {
                     RuntimeId::parse(&format!("${id}")).unwrap(),
                 ),
                 witness: 1_700_000_100,
-                pane: Some(PaneId(7)),
+                pane: Some(launch_pane(7)),
             };
             self.made.lock().unwrap().push((session, created.clone()));
             if *self.hold_starts.lock().unwrap() {
@@ -155,7 +163,7 @@ impl AgentTmux for Tmux {
     fn send_key<'a>(
         &'a self,
         session: &'a SessionKey,
-        pane: Option<PaneId>,
+        pane: Option<LaunchPane>,
         key: CancelKey,
         launch: &'a LaunchToken,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
@@ -169,9 +177,9 @@ impl AgentTmux for Tmux {
         &'a self,
         _session: &'a SessionKey,
         launch: &'a LaunchToken,
-    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+    ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
         self.pane_asks.lock().unwrap().push(launch.clone());
-        Box::pin(async { Ok(Some(PaneId(7))) })
+        Box::pin(async { Ok(Some(launch_pane(7))) })
     }
 }
 
@@ -267,7 +275,7 @@ async fn a_start_passes_the_plan_as_words_and_answers_with_the_key_the_host_gave
     // The key is the host's: its server and the id it gave, not the name.
     assert_eq!(started.agent, sent.agent);
     // The pane the host made the agent's is kept for the cancel.
-    assert_eq!(started.pane, Some(PaneId(7)));
+    assert_eq!(started.pane, Some(launch_pane(7)));
     assert_eq!(started.key.runtime_id.as_str(), "$1");
     assert_eq!(started.key.instance.as_str(), "tmux:4242:1700000000");
     assert_eq!(started.key.host, web());
@@ -524,7 +532,7 @@ async fn a_cancel_sends_escape_by_the_key_to_the_agents_that_stop_on_it() {
     ] {
         world
             .runtime
-            .cancel(&key(), Some(cli), Some(PaneId(7)), Some(&token_of(1)))
+            .cancel(&key(), Some(cli), Some(launch_pane(7)), Some(&token_of(1)))
             .await
             .unwrap();
     }
@@ -534,7 +542,7 @@ async fn a_cancel_sends_escape_by_the_key_to_the_agents_that_stop_on_it() {
     assert!(
         keys.iter()
             .all(|(session, pane, key)| session == &self::key()
-                && *pane == Some(PaneId(7))
+                && *pane == Some(launch_pane(7))
                 && *key == CancelKey::Escape)
     );
 }
@@ -546,7 +554,7 @@ async fn a_cancel_of_an_agent_with_no_known_cancel_key_sends_nothing() {
         assert!(matches!(
             world
                 .runtime
-                .cancel(&key(), cli, Some(PaneId(7)), Some(&token_of(1)))
+                .cancel(&key(), cli, Some(launch_pane(7)), Some(&token_of(1)))
                 .await,
             Err(AgentRuntimeError::Unavailable(_))
         ));
@@ -564,7 +572,7 @@ async fn a_cancel_of_a_session_the_host_no_longer_holds_is_not_found() {
             .cancel(
                 &key(),
                 Some(AgentCli::ClaudeCode),
-                Some(PaneId(7)),
+                Some(launch_pane(7)),
                 Some(&token_of(1)),
             )
             .await,
@@ -609,7 +617,7 @@ async fn a_lost_reply_with_a_failed_lookup_is_settled_by_the_retry_and_starts_on
         assert_eq!(adopted.agent, starts[0].1.agent);
     }
     assert_eq!(adopted.key.runtime_id.as_str(), "$1");
-    assert_eq!(adopted.pane, Some(PaneId(7)));
+    assert_eq!(adopted.pane, Some(launch_pane(7)));
 
     // The attempt is settled: the next start is a new one.
     let next = world
@@ -1278,7 +1286,7 @@ async fn the_runtime_asks_the_host_for_the_pane_that_carries_the_launch_key() {
     let launch = token_of(9);
     assert_eq!(
         world.runtime.locate_pane(&key(), Some(&launch)).await,
-        Ok(Some(PaneId(7)))
+        Ok(Some(launch_pane(7)))
     );
     assert_eq!(*world.tmux.pane_asks.lock().unwrap(), [launch]);
 }
@@ -1292,7 +1300,12 @@ async fn a_pane_and_a_cancel_need_the_launch_key_and_without_it_nothing_is_asked
     assert!(world.tmux.pane_asks.lock().unwrap().is_empty());
     let refused = world
         .runtime
-        .cancel(&key(), Some(AgentCli::ClaudeCode), Some(PaneId(7)), None)
+        .cancel(
+            &key(),
+            Some(AgentCli::ClaudeCode),
+            Some(launch_pane(7)),
+            None,
+        )
         .await;
     assert!(
         matches!(refused, Err(AgentRuntimeError::Unavailable(_))),
@@ -1306,7 +1319,7 @@ async fn a_pane_and_a_cancel_need_the_launch_key_and_without_it_nothing_is_asked
         .cancel(
             &key(),
             Some(AgentCli::ClaudeCode),
-            Some(PaneId(7)),
+            Some(launch_pane(7)),
             Some(&launch),
         )
         .await

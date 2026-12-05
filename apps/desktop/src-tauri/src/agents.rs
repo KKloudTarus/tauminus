@@ -23,7 +23,7 @@ use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
 use tauminus_domain::preflight::{CheckStatus, HostInventory};
 use tauminus_domain::{
-    HostId, HostRef, OsFamily, PaneId, ProjectId, RuntimeId, RuntimeInstance, SessionId,
+    HostId, HostRef, LaunchPane, OsFamily, ProjectId, RuntimeId, RuntimeInstance, SessionId,
     SessionKey, TerminalSize,
 };
 use tauri::State;
@@ -383,7 +383,7 @@ impl AgentRuntime for GuardedHostGate {
         &'a self,
         key: &'a SessionKey,
         cli: Option<AgentCli>,
-        pane: Option<PaneId>,
+        pane: Option<LaunchPane>,
         launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         self.inner.cancel(key, cli, pane, launch)
@@ -396,7 +396,7 @@ impl AgentRuntime for GuardedHostGate {
         &'a self,
         key: &'a SessionKey,
         launch: Option<&'a LaunchToken>,
-    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+    ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
         self.inner.locate_pane(key, launch)
     }
 
@@ -433,7 +433,7 @@ impl AgentRuntime for Offline {
         &'a self,
         _key: &'a SessionKey,
         _cli: Option<AgentCli>,
-        _pane: Option<PaneId>,
+        _pane: Option<LaunchPane>,
         _launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         Box::pin(async { Err(AgentRuntimeError::Unavailable(self.0.clone())) })
@@ -443,7 +443,7 @@ impl AgentRuntime for Offline {
         &'a self,
         _key: &'a SessionKey,
         _launch: Option<&'a LaunchToken>,
-    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+    ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
         Box::pin(async { Err(AgentRuntimeError::Unavailable(self.0.clone())) })
     }
 

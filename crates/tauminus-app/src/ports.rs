@@ -2556,10 +2556,12 @@ pub struct AgentStarted {
     /// resume names. `None` for an agent whose reference cannot be known at
     /// launch.
     pub conversation: Option<tauminus_domain::AgentRef>,
-    /// The pane the agent runs in, `None` when the host could not say. A
-    /// cancel goes to this pane and no other: the session's active pane may
+    /// The pane the agent runs in and the pid of its process, `None` when the
+    /// host could not say or could not verify the pane. A cancel goes to this
+    /// pane and no other, and only while the pane's process is that pid: the
+    /// session's active pane may
     /// be another window's.
-    pub pane: Option<tauminus_domain::PaneId>,
+    pub pane: Option<tauminus_domain::LaunchPane>,
 }
 
 /// Starts agent CLIs in runtime sessions and reaches them by key (ADR 0044).
@@ -2580,13 +2582,13 @@ pub trait AgentRuntime: Send + Sync + 'static {
     /// to stop the turn. Not a send the gate checks: the user gave it for
     /// this session. `cli` is the agent the record names, `None` for a
     /// session found without a launch of Tauminus. `launch` is the record's
-    /// launch key: the key goes only to a pane that carries it, so a record
-    /// without one sends nothing.
+    /// launch key: the key goes only to a pane that carries it, with the id
+    /// and pid `pane` holds, so a record without one sends nothing.
     fn cancel<'a>(
         &'a self,
         key: &'a tauminus_domain::SessionKey,
         cli: Option<tauminus_domain::agent_launch::AgentCli>,
-        pane: Option<tauminus_domain::PaneId>,
+        pane: Option<tauminus_domain::LaunchPane>,
         launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
 
@@ -2608,15 +2610,18 @@ pub trait AgentRuntime: Send + Sync + 'static {
 
     /// The pane the session's agent runs in, asked of the host when a start
     /// could not say: the one pane of the session that carries `launch`, the
-    /// launch key the start tagged its pane with. `None` when no pane does (the
-    /// agent's pane ended and a shell is what is left) or when `launch` is
-    /// `None`, since the pane cannot then be proven to be the agent's. A cancel
-    /// is never sent to "the active pane" or to "the only pane".
+    /// launch key the start tagged its pane with, with the pid of the process
+    /// in it. `None` when no pane does (the agent's pane ended and a shell is
+    /// what is left) or when `launch` is `None`. The binding of a cancel is the
+    /// server's identity, the pane's id and the pane's pid; the tag defends
+    /// against mistakes only, since the launch key is in the session's
+    /// environment. A cancel is never sent to "the active pane" or to "the
+    /// only pane".
     fn locate_pane<'a>(
         &'a self,
         key: &'a tauminus_domain::SessionKey,
         launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
-    ) -> BoxFuture<'a, Result<Option<tauminus_domain::PaneId>, AgentRuntimeError>>;
+    ) -> BoxFuture<'a, Result<Option<tauminus_domain::LaunchPane>, AgentRuntimeError>>;
 }
 
 /// A key an agent CLI stops its turn on.
@@ -2661,8 +2666,10 @@ pub struct AgentTmuxStart {
 pub struct AgentTmuxCreated {
     pub key: tauminus_domain::SessionKey,
     pub witness: u64,
-    /// The one pane the new session has.
-    pub pane: Option<tauminus_domain::PaneId>,
+    /// The pane the new session's program runs in, with the pid of its
+    /// process, once the host tagged it and read the tag back. `None` when it
+    /// could not.
+    pub pane: Option<tauminus_domain::LaunchPane>,
 }
 
 /// What decides whether an agent may start on a saved host, and for how long
@@ -2760,12 +2767,12 @@ pub trait AgentTmux: Send + Sync + 'static {
     /// [`AgentRuntimeError::NotFound`] when the session or the pane is gone or
     /// another server holds that id: nothing is sent. Without a pane nothing is
     /// sent either, since the session's active pane may be another's, and the
-    /// server sends only to a pane that carries the `launch` key the start
-    /// tagged it with.
+    /// server sends only to a pane with that id and pid that carries the
+    /// `launch` key the start tagged it with.
     fn send_key<'a>(
         &'a self,
         session: &'a tauminus_domain::SessionKey,
-        pane: Option<tauminus_domain::PaneId>,
+        pane: Option<tauminus_domain::LaunchPane>,
         key: CancelKey,
         launch: &'a tauminus_domain::agent_launch::LaunchToken,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
@@ -2790,5 +2797,5 @@ pub trait AgentTmux: Send + Sync + 'static {
         &'a self,
         session: &'a tauminus_domain::SessionKey,
         launch: &'a tauminus_domain::agent_launch::LaunchToken,
-    ) -> BoxFuture<'a, Result<Option<tauminus_domain::PaneId>, AgentRuntimeError>>;
+    ) -> BoxFuture<'a, Result<Option<tauminus_domain::LaunchPane>, AgentRuntimeError>>;
 }

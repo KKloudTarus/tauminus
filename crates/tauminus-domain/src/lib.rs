@@ -119,7 +119,7 @@ pub use ssh::{
 pub use telnet::{TELNET_PORT, TelnetTarget};
 pub use terminal::{TerminalSize, TerminalSizeError};
 pub use tmux_control::{
-    Command as TmuxCommand, ControlError, ControlEvent, ControlParser, GuardRefusal,
+    Command as TmuxCommand, ControlError, ControlEvent, ControlParser, GuardRefusal, LaunchPane,
     MAX_CONTROL_LINE, MAX_NAME_CHARS, MAX_REPLY_LINES, MAX_WINDOWS, PaneCursor, PaneId,
     TmuxVersion, WindowId, WindowInfo, layout_panes, shown_text,
 };

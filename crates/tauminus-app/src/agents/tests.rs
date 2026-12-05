@@ -5,15 +5,25 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use tauminus_domain::agent_journal::Position;
 use tauminus_domain::agent_status::{Activity, HookReport, InputKind, Stamp};
-use tauminus_domain::{HostId, PaneId, RuntimeId, RuntimeInstance, SessionKind, SessionMeta};
+use tauminus_domain::{
+    HostId, LaunchPane, PaneId, RuntimeId, RuntimeInstance, SessionKind, SessionMeta,
+};
 use tokio::sync::mpsc;
 
 use super::*;
 use crate::SessionConfig;
 use crate::ports::{BoxFuture, OutputSink, SinkClosed, TerminalStream, Terminator};
 
+/// The pane an agent was launched in, with a pid that follows its id.
+fn launch_pane(id: u32) -> LaunchPane {
+    LaunchPane {
+        id: PaneId(id),
+        pid: 5000 + id,
+    }
+}
+
 /// A cancel as the runtime got it: the key, the agent and the pane.
-type Cancel = (SessionKey, Option<AgentCli>, Option<PaneId>);
+type Cancel = (SessionKey, Option<AgentCli>, Option<LaunchPane>);
 
 /// Starts sessions `$1`, `$2`, … on the host asked, with launch keys that
 /// count up too, and records every start and cancel.
@@ -63,7 +73,8 @@ impl AgentRuntime for FakeRuntime {
                 conversation: (start.cli == AgentCli::ClaudeCode && start.resume.is_none()).then(
                     || AgentRef::parse(&format!("00000000-0000-4000-8000-{n:012x}")).unwrap(),
                 ),
-                pane: (!self.no_pane.load(Ordering::Relaxed)).then_some(PaneId(u32::from(n) * 10)),
+                pane: (!self.no_pane.load(Ordering::Relaxed))
+                    .then_some(launch_pane(u32::from(n) * 10)),
             })
         })
     }
@@ -72,7 +83,7 @@ impl AgentRuntime for FakeRuntime {
         &'a self,
         key: &'a SessionKey,
         cli: Option<AgentCli>,
-        pane: Option<PaneId>,
+        pane: Option<LaunchPane>,
         launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         self.launches.lock().unwrap().push(launch.cloned());
@@ -84,10 +95,10 @@ impl AgentRuntime for FakeRuntime {
         &'a self,
         key: &'a SessionKey,
         launch: Option<&'a LaunchToken>,
-    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+    ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
         self.located.lock().unwrap().push(key.clone());
         self.located_for.lock().unwrap().push(launch.cloned());
-        Box::pin(async { Ok(Some(PaneId(77))) })
+        Box::pin(async { Ok(Some(launch_pane(77))) })
     }
 
     fn reconcile_one<'a>(
@@ -276,7 +287,7 @@ async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
                 key: found.clone(),
                 agent: token(50),
                 conversation: None,
-                pane: Some(PaneId(5)),
+                pane: Some(launch_pane(5)),
             },
         });
     let started = world.agents.start(request(&web)).await.unwrap();
@@ -331,7 +342,11 @@ async fn adopting_a_session_that_has_a_bare_row_fills_it_and_keeps_one_row() {
     world.agents.cancel(&key).await.unwrap();
     assert_eq!(
         world.runtime.cancels.lock().unwrap()[0],
-        (key.clone(), Some(AgentCli::ClaudeCode), Some(PaneId(10)))
+        (
+            key.clone(),
+            Some(AgentCli::ClaudeCode),
+            Some(launch_pane(10))
+        )
     );
     assert!(world.runtime.located.lock().unwrap().is_empty());
     // And the conversation can be resumed.
@@ -974,7 +989,7 @@ async fn cancel_goes_to_the_runtime_for_a_known_session_only() {
     assert_eq!(
         *world.runtime.cancels.lock().unwrap(),
         [
-            (key, Some(AgentCli::ClaudeCode), Some(PaneId(10))),
+            (key, Some(AgentCli::ClaudeCode), Some(launch_pane(10))),
             // A session found without a launch has no launch key, so no pane
             // can be proven the agent's: none is asked for and none is sent to.
             (found, None, None)
@@ -1063,7 +1078,7 @@ impl AgentRuntime for FakeRuntimeAnswer {
         &'a self,
         _key: &'a SessionKey,
         _cli: Option<AgentCli>,
-        _pane: Option<PaneId>,
+        _pane: Option<LaunchPane>,
         _launch: Option<&'a LaunchToken>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         Box::pin(async { Ok(()) })
@@ -1073,7 +1088,7 @@ impl AgentRuntime for FakeRuntimeAnswer {
         &'a self,
         _key: &'a SessionKey,
         _launch: Option<&'a LaunchToken>,
-    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+    ) -> BoxFuture<'a, Result<Option<LaunchPane>, AgentRuntimeError>> {
         Box::pin(async { Ok(None) })
     }
 
@@ -1113,7 +1128,11 @@ async fn a_cancel_finds_the_pane_a_start_could_not_say_and_does_not_keep_it() {
     );
     let cancels = world.runtime.cancels.lock().unwrap();
     assert_eq!(cancels.len(), 2);
-    assert!(cancels.iter().all(|(_, _, pane)| *pane == Some(PaneId(77))));
+    assert!(
+        cancels
+            .iter()
+            .all(|(_, _, pane)| *pane == Some(launch_pane(77)))
+    );
 }
 
 /// A pane the start named is used as it is, and not asked for again.

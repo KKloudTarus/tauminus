@@ -14,7 +14,7 @@
 use thiserror::Error;
 
 use crate::runtime::{RuntimeId, RuntimeInstance};
-use crate::tmux_control::TmuxVersion;
+use crate::tmux_control::{LaunchPane, PaneId, TmuxVersion};
 
 /// Longest session name Tauminus writes.
 pub const MAX_SESSION_NAME: usize = 64;
@@ -292,19 +292,19 @@ pub fn read_created(
 }
 
 /// As [`read_created`], for `new-session -d -P -F 'P #{pid} #{start_time}
-/// #{session_id} #{session_created} #{pane_id}'`: the same line with the
-/// pane the new session's one program runs in, `%N`, as its last field, so the
-/// pane's identity comes in the reply that made the session and needs no
-/// second look. O(n) in the text.
+/// #{session_id} #{session_created} #{pane_id} #{pane_pid}'`: the same line
+/// with the pane the new session's one program runs in, `%N`, and the pid of
+/// its process, as the last two fields, so the pane's identity comes in the
+/// reply that made the session and needs no second look. O(n) in the text.
 ///
 /// # Errors
-/// As [`read_created`]; a last field that is not `%` and a canonical decimal
-/// is [`CreateError::Refused`].
+/// As [`read_created`]; a pane that is not `%` and a canonical decimal, or a
+/// pid that is not a canonical positive decimal, is [`CreateError::Refused`].
 pub fn read_created_with_pane(
     name: &SessionName,
     code: Option<i32>,
     text: &str,
-) -> Result<(RuntimeInstance, RuntimeId, u64, u32), CreateError> {
+) -> Result<(RuntimeInstance, RuntimeId, u64, LaunchPane), CreateError> {
     if code != Some(0) {
         return Err(read_created(name, code, text)
             .err()
@@ -314,10 +314,22 @@ pub fn read_created_with_pane(
         .strip_suffix('\n')
         .filter(|line| !line.contains('\n'))
         .ok_or(CreateError::Refused)?;
-    let (head, pane) = line.rsplit_once(" %").ok_or(CreateError::Refused)?;
+    let (rest, pid) = line.rsplit_once(' ').ok_or(CreateError::Refused)?;
+    let pid: u32 = number(pid)
+        .filter(|pid| *pid > 0)
+        .ok_or(CreateError::Refused)?;
+    let (head, pane) = rest.rsplit_once(" %").ok_or(CreateError::Refused)?;
     let pane: u32 = number(pane).ok_or(CreateError::Refused)?;
     let (instance, id, created) = read_created(name, code, &format!("{head}\n"))?;
-    Ok((instance, id, created, pane))
+    Ok((
+        instance,
+        id,
+        created,
+        LaunchPane {
+            id: PaneId(pane),
+            pid,
+        },
+    ))
 }
 
 /// The most sessions a reconcile reads. A reply with more is hostile or

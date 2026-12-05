@@ -74,7 +74,7 @@ use tauminus_domain::agent_gate::{self, Refusal};
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::agent_status::{AgentState, Evidence, HostTime, Source};
 use tauminus_domain::{
-    AgentRef, HostId, HostRef, PaneId, ProjectId, SessionId, SessionKey, TerminalSize,
+    AgentRef, HostId, HostRef, LaunchPane, ProjectId, SessionId, SessionKey, TerminalSize,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
@@ -210,8 +210,9 @@ pub struct StartRequest {
 #[derive(Debug, Clone)]
 struct Record {
     agent: Option<LaunchToken>,
-    /// The pane the agent runs in, where a cancel goes.
-    pane: Option<PaneId>,
+    /// The pane the agent runs in and the pid of its process, where a cancel
+    /// goes.
+    pane: Option<LaunchPane>,
     cli: Option<AgentCli>,
     project: Option<ProjectId>,
     folder: Option<String>,
@@ -1001,11 +1002,13 @@ impl AgentSessions {
         };
         // A start that could not say which pane is the agent's left it
         // unknown. The host is asked now, after the key is verified, for the
-        // pane that carries the launch key the start tagged its pane with. A
-        // record with no launch key cannot be proven a pane and has none
+        // pane that carries the launch key the start tagged its pane with,
+        // and the pid of its process. A record with no launch key has no pane
         // asked. A cancel is never sent to "the active pane" or to "the only
         // pane": the answer serves this cancel and is not kept, and the key
-        // goes through the same tag check at the host.
+        // goes through the host's check of the server, the pane's id and pid
+        // and the tag. The tag only guards against mistakes: code running as
+        // the same user in the session can read the launch key and set it.
         if pane.is_none()
             && launch.is_some()
             && let Ok(Some(found)) = self.runtime.locate_pane(key, launch.as_ref()).await

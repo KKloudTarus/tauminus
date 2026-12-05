@@ -1704,7 +1704,7 @@ impl crate::ports::AgentRuntime for Sessions {
         &'a self,
         _key: &'a SessionKey,
         _cli: Option<tauminus_domain::agent_launch::AgentCli>,
-        _pane: Option<tauminus_domain::PaneId>,
+        _pane: Option<tauminus_domain::LaunchPane>,
         _launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
     ) -> BoxFuture<'a, Result<(), crate::ports::AgentRuntimeError>> {
         Box::pin(async { Ok(()) })
@@ -1714,7 +1714,7 @@ impl crate::ports::AgentRuntime for Sessions {
         &'a self,
         _key: &'a SessionKey,
         _launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
-    ) -> BoxFuture<'a, Result<Option<tauminus_domain::PaneId>, crate::ports::AgentRuntimeError>>
+    ) -> BoxFuture<'a, Result<Option<tauminus_domain::LaunchPane>, crate::ports::AgentRuntimeError>>
     {
         Box::pin(async { Ok(None) })
     }
