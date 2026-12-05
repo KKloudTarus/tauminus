@@ -1602,27 +1602,66 @@ async fn range_detects_late_windows1252_and_searches_byte_offsets() {
             .entries
             .insert("/srv/project/log".into(), (EntryKind::File, bytes, None));
     }
+    let requests = Arc::clone(&state.lock().unwrap().read_requests);
     let files = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
     assert!(matches!(
         files.read(&scope(), "log", None).await.unwrap(),
         ReadOutcome::ReadOnlyRange {
-            encoding: FileEncoding::Windows1252,
+            encoding: FileEncoding::Utf8,
+            encoding_provisional: true,
             ..
         }
     ));
+    assert_eq!(*requests.lock().unwrap(), [(0, BINARY_WINDOW as u64)]);
+    let last_page = u64::try_from(len).unwrap() - super::RANGE_BYTES;
+    files
+        .read_range(&scope(), "log", last_page, super::RANGE_BYTES)
+        .await
+        .unwrap();
     assert_eq!(
-        files
+        requests.lock().unwrap().last(),
+        Some(&(last_page, super::RANGE_BYTES))
+    );
+    let page = files
+        .search_range(
+            &scope(),
+            "log",
+            u32::try_from(len - 1024 * 1024).unwrap(),
+            "caf\u{e9}",
+            None,
+            (len as u64, Some(1_700_000_000)),
+        )
+        .await
+        .unwrap();
+    assert!(page.invalid_utf8);
+    assert_eq!(page.matches, [] as [u32; 0]);
+    assert_eq!(page.windows1252_matches, [u32::try_from(hit).unwrap()]);
+}
+
+#[tokio::test]
+async fn range_search_refuses_stale_size_or_timestamp_including_missing_timestamp() {
+    let (files, state) = disconnecting_project_files();
+    let size = state.lock().unwrap().entries["/srv/project/target.txt"]
+        .1
+        .len() as u64;
+    for expected in [
+        (size + 1, Some(1_700_000_000)),
+        (size, None),
+        (size, Some(1_700_000_001)),
+    ] {
+        let error = files
             .search_range(
                 &scope(),
-                "log",
-                u32::try_from(len - 1024 * 1024).unwrap(),
-                "caf\u{e9}",
-                FileEncoding::Windows1252
+                "target.txt",
+                0,
+                "text",
+                Some(FileEncoding::Utf8),
+                expected,
             )
             .await
-            .unwrap(),
-        [u32::try_from(hit).unwrap()]
-    );
+            .unwrap_err();
+        assert!(error.to_string().contains("Reopen"), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -1662,14 +1701,16 @@ async fn ranged_search_reports_utf16_byte_offsets_across_page_boundaries() {
                     "log",
                     0,
                     query,
-                    if little {
+                    Some(if little {
                         FileEncoding::Utf16Le
                     } else {
                         FileEncoding::Utf16Be
-                    }
+                    }),
+                    (MAX_EDIT_BYTES + 2, Some(1_700_000_000))
                 )
                 .await
-                .unwrap(),
+                .unwrap()
+                .matches,
             vec![u32::try_from(hit).unwrap()]
         );
         assert_eq!(
@@ -1679,14 +1720,16 @@ async fn ranged_search_reports_utf16_byte_offsets_across_page_boundaries() {
                     "log",
                     u32::try_from(RANGE_BYTES).unwrap(),
                     query,
-                    if little {
+                    Some(if little {
                         FileEncoding::Utf16Le
                     } else {
                         FileEncoding::Utf16Be
-                    }
+                    }),
+                    (MAX_EDIT_BYTES + 2, Some(1_700_000_000))
                 )
                 .await
-                .unwrap(),
+                .unwrap()
+                .matches,
             Vec::<u32>::new()
         );
     }

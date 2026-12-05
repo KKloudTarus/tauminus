@@ -899,7 +899,15 @@ function Preview({
           if (file.kind === "readOnlyRange") {
             const range = await tree.client.readRange(tree.project.id, path, 0, 1024 * 1024, scope);
             if (active && document) {
-              document.value = new TextDecoder().decode(range.bytes);
+              // A range may end midway through a character. Only a malformed
+              // sequence within the range confirms the BOM-less fallback.
+              const decoder = new TextDecoder(file.encoding, { fatal: file.encodingProvisional });
+              try {
+                document.value = decoder.decode(range.bytes, { stream: !range.eof });
+              } catch (error) {
+                if (!file.encodingProvisional) throw error;
+                document.value = new TextDecoder("windows-1252").decode(range.bytes);
+              }
               setStatus(`Read-only first ${range.length ?? 0} bytes of ${file.entry.size ?? 0}.`);
             }
             return;

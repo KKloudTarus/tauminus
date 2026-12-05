@@ -674,7 +674,7 @@ export const commands = {
 	 *  Scan one bounded range on the backend. The caller can stop between ranges.
 	 *  A short overlap counts matches starting in this range but ending in the next.
 	 */
-	inspectorSearchRange: (projectId: string, scope: InspectorReadScope, path: string, offset: number, query: string, encoding: string) => typedError<number[], CommandError>(__TAURI_INVOKE("inspector_search_range", { projectId, scope, path, offset, query, encoding })),
+	inspectorSearchRange: (projectId: string, scope: InspectorReadScope, path: string, offset: number, query: string, version: SearchVersion) => typedError<SearchPageView, CommandError>(__TAURI_INVOKE("inspector_search_range", { projectId, scope, path, offset, query, version })),
 	/**
 	 *  Queue a scoped project file into the selected local folder. The target
 	 *  is never overwritten, including when two jobs select the same name.
@@ -1266,7 +1266,7 @@ export type FsReadView = { kind: "image"; entry: FsEntryView; mime: string; byte
  */
 byteLength: number | null } | 
 /**  Over 10 MiB and up to 100 MiB: fetch ranges via `fs_read_range`. */
-{ kind: "readOnlyRange"; entry: FsEntryView; rangeSize: number | null; encoding: string } | 
+{ kind: "readOnlyRange"; entry: FsEntryView; rangeSize: number | null; encoding: string; encodingProvisional: boolean } | 
 /**  Over 100 MiB, binary, private key, or non-regular file: metadata only. */
 { kind: "metadataOnly"; entry: FsEntryView; reason: MetadataReasonSpec };
 
@@ -1997,6 +1997,18 @@ export type SavedTabSpec = {
 	kind: TabKindSpec,
 	folder?: string | null,
 	tree: PaneTreeSpec,
+};
+
+export type SearchPageView = {
+	matches: number[],
+	windows1252Matches: number[],
+	invalidUtf8: boolean,
+};
+
+export type SearchVersion = {
+	encoding: string,
+	size: number,
+	modified: number | null,
 };
 
 /**  Where a password manager holds one secret. */

@@ -364,6 +364,21 @@ pub(crate) async fn inspector_read_range<R: tauri::Runtime>(
         .await
 }
 
+#[derive(Deserialize, Type)]
+pub(crate) struct SearchVersion {
+    encoding: String,
+    size: u32,
+    modified: Option<f64>,
+}
+
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SearchPageView {
+    matches: Vec<u32>,
+    windows1252_matches: Vec<u32>,
+    invalid_utf8: bool,
+}
+
 /// Scan one bounded range on the backend. The caller can stop between ranges.
 /// A short overlap counts matches starting in this range but ending in the next.
 #[tauri::command]
@@ -374,9 +389,9 @@ pub(crate) async fn inspector_search_range<R: tauri::Runtime>(
     path: String,
     offset: u32,
     query: String,
-    encoding: String,
+    version: SearchVersion,
     app: tauri::AppHandle<R>,
-) -> Result<Vec<u32>, CommandError> {
+) -> Result<SearchPageView, CommandError> {
     let current = resolve_preview(&app, &project_id, RECONNECT_TO_PREVIEW).await?;
     scope.check(&current.scope, &current.context)?;
     current
@@ -386,10 +401,28 @@ pub(crate) async fn inspector_search_range<R: tauri::Runtime>(
             &path,
             offset,
             &query,
-            tauminus_domain::project_files::FileEncoding::parse(&encoding)
-                .ok_or_else(|| unavailable("Invalid range encoding"))?,
+            if version.encoding == "auto" {
+                None
+            } else {
+                Some(
+                    tauminus_domain::project_files::FileEncoding::parse(&version.encoding)
+                        .ok_or_else(|| unavailable("Invalid range encoding"))?,
+                )
+            },
+            (
+                u64::from(version.size),
+                version
+                    .modified
+                    .map(|value| fs::parse_u64(value, "modified"))
+                    .transpose()?,
+            ),
         )
         .await
+        .map(|page| SearchPageView {
+            matches: page.matches,
+            windows1252_matches: page.windows1252_matches,
+            invalid_utf8: page.invalid_utf8,
+        })
         .map_err(fs::fs_error)
 }
 

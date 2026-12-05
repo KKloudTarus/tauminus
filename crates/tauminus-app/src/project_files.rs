@@ -159,6 +159,7 @@ pub enum ReadOutcome {
         entry: FsEntry,
         range_size: u64,
         encoding: FileEncoding,
+        encoding_provisional: bool,
     },
     /// Over 100 MiB, binary, private key, or non-regular file: metadata only.
     MetadataOnly {
@@ -479,9 +480,11 @@ impl ProjectFiles {
                 return Ok(ReadOutcome::MetadataOnly { entry, reason });
             }
             OpenContent::Range(prefix) => {
-                let encoding = range_encoding(handle, &entry, prefix).await?;
+                let (encoding, encoding_provisional) =
+                    range_encoding(&prefix, prefix.len() as u64 == entry.size);
                 return Ok(ReadOutcome::ReadOnlyRange {
                     encoding,
+                    encoding_provisional,
                     entry,
                     range_size: RANGE_BYTES,
                 });
@@ -548,8 +551,9 @@ impl ProjectFiles {
         path: &str,
         offset: u32,
         query: &str,
-        encoding: FileEncoding,
-    ) -> Result<Vec<u32>, ProjectFilesError> {
+        encoding: Option<FileEncoding>,
+        expected: (u64, Option<u64>),
+    ) -> Result<SearchPage, ProjectFilesError> {
         if query.is_empty() || query.len() > 1024 {
             return Err(
                 FsError::Unsupported("Use a search term of 1 to 1024 bytes.".into()).into(),
@@ -558,43 +562,94 @@ impl ProjectFiles {
         let range = self
             .read_range(scope, path, u64::from(offset), RANGE_BYTES)
             .await?;
-        let (needle, alignment): (Vec<u8>, usize) = match encoding {
-            FileEncoding::Utf16Le => (query.encode_utf16().flat_map(u16::to_le_bytes).collect(), 2),
-            FileEncoding::Utf16Be => (query.encode_utf16().flat_map(u16::to_be_bytes).collect(), 2),
-            FileEncoding::Windows1252 => match self.codec.encode(query, encoding, false) {
-                Ok(bytes) => (bytes, 1),
-                Err(_) => return Ok(Vec::new()),
-            },
-            FileEncoding::Utf8 => (query.as_bytes().to_vec(), 1),
+        if (range.entry.size, range.entry.modified) != expected {
+            return Err(
+                FsError::Io("The file changed. Reopen it to continue searching.".into()).into(),
+            );
+        }
+        let legacy = if encoding.is_none() || encoding == Some(FileEncoding::Windows1252) {
+            self.codec
+                .encode(query, FileEncoding::Windows1252, false)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let (needle, alignment) = match encoding {
+            None | Some(FileEncoding::Utf8) => (query.as_bytes().to_vec(), 1),
+            Some(FileEncoding::Windows1252) => (legacy.clone(), 1),
+            Some(FileEncoding::Utf16Le) => {
+                (query.encode_utf16().flat_map(u16::to_le_bytes).collect(), 2)
+            }
+            Some(FileEncoding::Utf16Be) => {
+                (query.encode_utf16().flat_map(u16::to_be_bytes).collect(), 2)
+            }
             _ => return Err(FsError::Unsupported("Unsupported range encoding".into()).into()),
         };
         let length = range.bytes.len();
         let mut bytes = range.bytes;
-        if !range.eof && needle.len() > 1 {
+        let overlap = needle
+            .len()
+            .max(legacy.len())
+            .saturating_sub(1)
+            .max(if encoding.is_none() { 3 } else { 0 });
+        if !range.eof && overlap > 0 {
             let tail = self
                 .read_range(
                     scope,
                     path,
                     u64::from(offset) + length as u64,
-                    (needle.len() - 1) as u64,
+                    overlap as u64,
                 )
                 .await?;
             if tail.entry != range.entry {
-                return Err(FsError::Io("File changed during search".into()).into());
+                return Err(FsError::Io(
+                    "The file changed. Reopen it to continue searching.".into(),
+                )
+                .into());
             }
             bytes.extend(tail.bytes);
         }
-        let skip = usize::try_from(offset % 2).unwrap_or(0) % alignment;
-        Ok(bytes
-            .windows(needle.len())
-            .take(length)
-            .enumerate()
-            .skip(skip)
-            .step_by(alignment)
-            .filter(|(_, value)| *value == needle.as_slice())
-            .filter_map(|(at, _)| offset.checked_add(u32::try_from(at).ok()?))
-            .take(1000)
-            .collect())
+        let matches = page_hits(&bytes, length, offset, &needle, alignment);
+        let (windows1252_matches, invalid_utf8) = if encoding.is_none() {
+            let hits = page_hits(&bytes, length, offset, &legacy, 1);
+            let mut start = 0;
+            // A page may begin within a scalar. Verify its leading fragment
+            // using at most three preceding bytes from the same file version.
+            if offset > 0 && bytes.first().is_some_and(|b| b & 0xc0 == 0x80) {
+                let left = offset.min(3);
+                let head = self
+                    .read_range(scope, path, u64::from(offset - left), u64::from(left))
+                    .await?;
+                if head.entry != range.entry {
+                    return Err(FsError::Io(
+                        "The file changed. Reopen it to continue searching.".into(),
+                    )
+                    .into());
+                }
+                if let Some(lead) = head.bytes.iter().rposition(|b| b & 0xc0 != 0x80) {
+                    let mut scalar = head.bytes[lead..].to_vec();
+                    let trailing = bytes
+                        .iter()
+                        .take(3)
+                        .take_while(|b| **b & 0xc0 == 0x80)
+                        .count();
+                    scalar.extend_from_slice(&bytes[..trailing]);
+                    if std::str::from_utf8(&scalar).is_ok() {
+                        start = trailing;
+                    }
+                }
+            }
+            let invalid = std::str::from_utf8(&bytes[start..])
+                .is_err_and(|e| start + e.valid_up_to() < length);
+            (hits, invalid)
+        } else {
+            (Vec::new(), false)
+        };
+        Ok(SearchPage {
+            matches,
+            windows1252_matches,
+            invalid_utf8,
+        })
     }
 
     /// Downloads one confined regular file into a new local destination. Inspect
@@ -1249,48 +1304,51 @@ async fn classify_open_file(
 }
 
 // A late invalid UTF-8 byte determines the encoding of earlier ASCII pages too.
-async fn range_encoding(
-    handle: &dyn ProjectReadHandle,
-    entry: &FsEntry,
-    mut block: Vec<u8>,
-) -> Result<FileEncoding, FsError> {
-    if block.starts_with(&[0xff, 0xfe]) {
-        return Ok(FileEncoding::Utf16Le);
+fn range_encoding(bytes: &[u8], eof: bool) -> (FileEncoding, bool) {
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        return (FileEncoding::Utf16Le, false);
     }
-    if block.starts_with(&[0xfe, 0xff]) {
-        return Ok(FileEncoding::Utf16Be);
+    if bytes.starts_with(&[0xfe, 0xff]) {
+        return (FileEncoding::Utf16Be, false);
     }
-    if block.starts_with(&[0xef, 0xbb, 0xbf]) {
-        return Ok(FileEncoding::Utf8);
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        return (FileEncoding::Utf8, false);
     }
-    let mut offset = block.len() as u64;
-    let encoding = loop {
-        let incomplete = match std::str::from_utf8(&block) {
-            Ok(_) => block.len(),
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(_) => break FileEncoding::Windows1252,
-        };
-        if offset == entry.size {
-            break if incomplete == block.len() {
-                FileEncoding::Utf8
-            } else {
-                FileEncoding::Windows1252
-            };
-        }
-        let count = (entry.size - offset).min(RANGE_BYTES);
-        let next = handle.read_at(offset, count).await?;
-        if next.is_empty() || next.len() as u64 > count {
-            return Err(FsError::Io("File changed during encoding detection".into()));
-        }
-        offset += next.len() as u64;
-        block.drain(..incomplete);
-        block.extend(next);
-    };
-    let after = handle.stat().await?;
-    if after.known_size != Some(entry.size) || after.entry.modified != entry.modified {
-        return Err(FsError::Io("File changed during encoding detection".into()));
+    if std::str::from_utf8(bytes).is_err_and(|e| eof || e.error_len().is_some()) {
+        return (FileEncoding::Windows1252, false);
     }
-    Ok(encoding)
+    (FileEncoding::Utf8, !eof)
+}
+
+/// Byte offsets whose first byte belongs to this page.
+#[derive(Debug)]
+pub struct SearchPage {
+    pub matches: Vec<u32>,
+    pub windows1252_matches: Vec<u32>,
+    pub invalid_utf8: bool,
+}
+
+fn page_hits(
+    bytes: &[u8],
+    length: usize,
+    offset: u32,
+    needle: &[u8],
+    alignment: usize,
+) -> Vec<u32> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let skip = usize::try_from(offset % 2).unwrap_or(0) % alignment;
+    bytes
+        .windows(needle.len())
+        .take(length)
+        .enumerate()
+        .skip(skip)
+        .step_by(alignment)
+        .filter(|(_, window)| *window == needle)
+        .filter_map(|(pos, _)| offset.checked_add(u32::try_from(pos).ok()?))
+        .take(1000)
+        .collect()
 }
 
 async fn range_open(

@@ -821,6 +821,7 @@ it.each(["unchanged", "root", "close", "switch", "hide", "unmount"])(
             resolve({
               kind: "readOnlyRange",
               encoding: "utf-8",
+              encodingProvisional: true,
               entry: listed("a.txt", "file"),
               rangeSize: 1024 * 1024,
             });

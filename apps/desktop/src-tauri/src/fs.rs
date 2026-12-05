@@ -213,6 +213,7 @@ pub(crate) enum FsReadView {
         entry: FsEntryView,
         range_size: f64,
         encoding: String,
+        encoding_provisional: bool,
     },
     /// Over 100 MiB, binary, private key, or non-regular file: metadata only.
     MetadataOnly {
@@ -365,7 +366,9 @@ pub(crate) async fn read_in_scope(
             entry,
             range_size,
             encoding,
+            encoding_provisional,
         } => Ok(FsReadView::ReadOnlyRange {
+            encoding_provisional,
             encoding: encoding.label().to_owned(),
             entry: entry.into(),
             range_size: as_number(range_size),
@@ -611,7 +614,7 @@ fn parse_encoding(label: Option<&str>) -> Result<Option<FileEncoding>, CommandEr
     clippy::cast_sign_loss,
     reason = "range-checked non-negative finite integer before cast"
 )]
-fn parse_u64(value: f64, field: &str) -> Result<u64, CommandError> {
+pub(crate) fn parse_u64(value: f64, field: &str) -> Result<u64, CommandError> {
     if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > 9_007_199_254_740_991.0
     {
         return Err(CommandError::new(

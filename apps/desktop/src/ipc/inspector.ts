@@ -6,6 +6,7 @@ import {
   type BranchSnapshot,
   type InspectorAction,
   type InspectorReadScope,
+  type SearchPageView,
 } from "./bindings.ts";
 export type { BranchSnapshot, InspectorReadScope } from "./bindings.ts";
 import {
@@ -57,7 +58,8 @@ export interface InspectorClient {
     query: string,
     scope: InspectorReadScope,
     encoding: string,
-  ): Promise<number[]>;
+    version: { size: number; modified: number | null },
+  ): Promise<SearchPageView>;
   /** Saves text in the scope the file was read in; refused once that scope changed. */
   write(
     this: void,
@@ -131,8 +133,10 @@ export const tauriInspector: InspectorClient = {
     }
   },
   download: (project, path, scope) => unwrap(commands.inspectorDownload(project, scope, path)),
-  searchRange: (project, path, offset, query, scope, encoding) =>
-    unwrap(commands.inspectorSearchRange(project, scope, path, offset, query, encoding)),
+  searchRange: (project, path, offset, query, scope, encoding, version) =>
+    unwrap(
+      commands.inspectorSearchRange(project, scope, path, offset, query, { ...version, encoding }),
+    ),
   write: (project, scope, path, text, options) =>
     rawWrite("inspector_write", { projectId: project, scope, path, ...options }, text),
   status: (project) => unwrap(commands.inspectorGitStatus(project)),

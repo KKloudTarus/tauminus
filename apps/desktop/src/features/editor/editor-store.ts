@@ -46,6 +46,7 @@ export type DocBody =
       readonly rangeSize?: number;
       readonly rangeOffset?: number;
       readonly rangeModified?: number | null;
+      readonly encodingProvisional?: boolean;
       readonly displayedFrom?: number;
       readonly displayedTo?: number;
       readonly indent: Indent;
@@ -109,14 +110,6 @@ export type Answer = "kept" | "closed" | "replaced";
 /** The first range of a file over 10 MiB, which opens read-only. */
 const RANGE_BYTES = 1024 * 1024;
 
-type RangeEncoding = "utf-8" | "utf-16le" | "utf-16be";
-
-function rangeEncoding(bytes: Uint8Array): RangeEncoding {
-  if (bytes[0] === 255 && bytes[1] === 254) return "utf-16le";
-  if (bytes[0] === 254 && bytes[1] === 255) return "utf-16be";
-  return "utf-8";
-}
-
 /** Advance only when the cut is inside a valid scalar. Malformed source bytes remain visible. */
 function scalarBoundary(bytes: Uint8Array, cut: number, encoding: string, base: number): number {
   if (cut <= 0 || cut >= bytes.length) return cut;
@@ -157,7 +150,7 @@ async function readWindow(
   offset: number,
   size: number,
   modified: number | null,
-  knownEncoding?: string,
+  encoding: string,
 ) {
   const read = async (start: number, length: number) => {
     const range = await request.files.readRange(
@@ -177,18 +170,53 @@ async function readWindow(
     return range.bytes;
   };
   const end = Math.min(size, offset + RANGE_BYTES);
-  const base = Math.max(0, offset - 4);
-  const bytes = new Uint8Array(Math.min(size, end + 4) - base);
   const main = await read(offset, end - offset);
+  const wide = encoding.startsWith("utf-16");
+  const utf8 = encoding === "utf-8";
+  const left = wide || (utf8 && ((main[0] ?? 0) & 0xc0) === 0x80);
+  const right = wide || (utf8 && (main.at(-1) ?? 0) >= 0x80);
+  const base = left ? Math.max(0, offset - 4) : offset;
+  const stop = right ? Math.min(size, end + 4) : end;
+  if (base === offset && stop === end) return { bytes: main, base, offset, end };
+  const bytes = new Uint8Array(stop - base);
   bytes.set(main, offset - base);
   if (base < offset) bytes.set(await read(base, offset - base));
-  if (end < size) bytes.set(await read(end, Math.min(4, size - end)), end - base);
-  const encoding = knownEncoding ?? rangeEncoding(main);
+  if (end < stop) bytes.set(await read(end, stop - end), end - base);
+  return { bytes, base, offset, end };
+}
+
+type RangeWindow = Awaited<ReturnType<typeof readWindow>>;
+
+function decodeWindow(
+  { bytes, base, offset, end }: RangeWindow,
+  encoding: string,
+  provisional: boolean,
+): {
+  text: string;
+  from: number;
+  to: number;
+  data: Uint8Array;
+  encoding: string;
+  provisional: boolean;
+} {
   const from = scalarBoundary(bytes, offset - base, encoding, base);
   const to = scalarBoundary(bytes, end - base, encoding, base);
   const data = bytes.subarray(from, to);
-  const decoder = new TextDecoder(encoding, { ignoreBOM: base + from !== 0 });
-  return { text: decoder.decode(data), from: base + from, to: base + to, data, encoding };
+  try {
+    const decoder = new TextDecoder(encoding, { ignoreBOM: base + from !== 0, fatal: provisional });
+    return {
+      text: decoder.decode(data),
+      from: base + from,
+      to: base + to,
+      data,
+      encoding,
+      provisional,
+    };
+  } catch (error) {
+    if (!provisional) throw error;
+    // In a single-byte encoding the page also owns its original boundary bytes.
+    return decodeWindow({ bytes, base, offset, end }, "windows-1252", false);
+  }
 }
 
 /** Why a file shows no text, by the backend's reason, for a project on `host`. */
@@ -218,6 +246,9 @@ export class EditorStore {
   // Private per project: none of it reaches a snapshot.
   readonly #states = new Map<string, EditorState>();
   readonly #saved = new Map<string, Text>();
+  // Keep just the visible provisional page for reinterpretation if search
+  // establishes Windows-1252 elsewhere in this document.
+  readonly #provisionalWindows = new Map<string, RangeWindow>();
   readonly #views = new Map<string, EditorView>();
   readonly #sources = new Map<string, OpenRequest>();
   readonly #next = new Map<string, OpenRequest>();
@@ -361,19 +392,17 @@ export class EditorStore {
       if (file.kind === "readOnlyRange") {
         const size = file.entry.size;
         if (size === null) throw new Error("Unknown file size.");
-        const range = await readWindow(
-          request,
-          0,
-          size,
-          file.entry.modified,
-          file.encoding.toLowerCase(),
-        );
+        const encoding = file.encoding.toLowerCase();
+        const window = await readWindow(request, 0, size, file.entry.modified, encoding);
         if (!current()) return;
+        const range = decodeWindow(window, encoding, file.encodingProvisional);
+        if (range.provisional) this.#provisionalWindows.set(projectId, window);
         text = range.text;
         body = {
           kind: "text",
           readOnly: "Read-only: over 10 MiB. The file is shown in 1 MiB ranges.",
           encoding: range.encoding,
+          encodingProvisional: range.provisional,
           rangeSize: size,
           rangeModified: file.entry.modified,
           displayedFrom: range.from,
@@ -534,34 +563,59 @@ export class EditorStore {
     const source = this.#sources.get(projectId);
     const view = this.#views.get(projectId);
     if (!doc || !source || !view || doc.body.kind !== "text" || !doc.body.rangeSize) return;
-    const range = await readWindow(
+    const window = await readWindow(
       source,
       offset,
       doc.body.rangeSize,
       doc.body.rangeModified ?? null,
-      doc.body.encoding,
+      doc.body.encoding ?? "utf-8",
     );
+    const cm = await this.#editorChunk();
+    const current = this.#snapshot.docs.get(projectId);
     if (
-      this.#snapshot.docs.get(projectId)?.generation !== doc.generation ||
+      current?.generation !== doc.generation ||
+      current.body.kind !== "text" ||
       this.#views.get(projectId) !== view
     )
       return;
+    this.#displayWindow(
+      current,
+      window,
+      current.body.encoding ?? "utf-8",
+      !!current.body.encodingProvisional,
+      cm,
+      match,
+    );
+  }
+
+  #displayWindow(
+    doc: EditorDoc,
+    window: RangeWindow,
+    encoding: string,
+    provisional: boolean,
+    cm: Editor,
+    match?: { from: number; length: number },
+  ) {
+    if (doc.body.kind !== "text") return;
+    const { projectId } = doc;
+    const view = this.#views.get(projectId);
+    const range = decodeWindow(window, encoding, provisional);
+    if (range.provisional) this.#provisionalWindows.set(projectId, window);
+    else this.#provisionalWindows.delete(projectId);
     const text = range.text;
     const from = match
       ? new TextDecoder(range.encoding, { ignoreBOM: range.from !== 0 })
           .decode(range.data.subarray(0, Math.max(0, match.from - range.from)))
           .replace(/\r\n?/gu, "\n").length
       : 0;
-    const cm = await this.#editorChunk();
-    if (this.#views.get(projectId) !== view) return;
     const state = cm.createDocument({
       text,
-      label: "Edit " + source.path,
+      label: "Edit " + doc.path,
       readOnly: true,
       indent: doc.body.indent,
       save: () => {},
     });
-    view.setState(state);
+    view?.setState(state);
     this.#states.set(projectId, state);
     this.#saved.set(projectId, state.doc);
     this.#doc(
@@ -569,13 +623,16 @@ export class EditorStore {
       {
         body: {
           ...doc.body,
-          rangeOffset: offset,
+          rangeOffset: window.offset,
+          encoding: range.encoding,
+          encodingProvisional: range.provisional,
           displayedFrom: range.from,
           displayedTo: range.to,
         },
       },
       doc.generation,
     );
+    if (!view) return;
     if (match)
       view.dispatch({
         selection: { anchor: from, head: Math.min(state.doc.length, from + match.length) },
@@ -589,7 +646,9 @@ export class EditorStore {
     const source = this.#sources.get(projectId);
     if (!source || doc?.body.kind !== "text" || !doc.body.rangeSize) return [];
     if (!source.files.searchRange) throw new Error("File search is unavailable.");
-    const hits: number[] = [];
+    let hits: number[] = [];
+    const fallbackHits: number[] = [];
+    let encoding = doc.body.encodingProvisional ? "auto" : (doc.body.encoding ?? "utf-8");
     for (let offset = 0; offset < doc.body.rangeSize && !signal.aborted; offset += RANGE_BYTES) {
       // oxlint-disable-next-line no-await-in-loop -- one bounded range in flight; cancellation stops the scan
       const next = await source.files.searchRange(
@@ -598,11 +657,37 @@ export class EditorStore {
         offset,
         query,
         source.scope,
-        doc.body.encoding ?? "utf-8",
+        encoding,
+        { size: doc.body.rangeSize, modified: doc.body.rangeModified ?? null },
       );
       if (signal.aborted || this.#sources.get(projectId) !== source) return [];
-      hits.push(...next.slice(0, 1000 - hits.length));
-      if (hits.length === 1000) break;
+      hits.push(...next.matches.slice(0, 1000 - hits.length));
+      if (encoding === "auto") {
+        fallbackHits.push(...next.windows1252Matches.slice(0, 1000 - fallbackHits.length));
+        if (next.invalidUtf8) {
+          encoding = "windows-1252";
+          hits = fallbackHits;
+        }
+      }
+      // A later page can still invalidate provisional UTF-8 matches, including
+      // after the result limit is reached.
+      if (encoding !== "auto" && hits.length === 1000) break;
+    }
+    if (signal.aborted || this.#sources.get(projectId) !== source) return [];
+    const cm = await this.#editorChunk();
+    if (signal.aborted || this.#sources.get(projectId) !== source) return [];
+    const current = this.#snapshot.docs.get(projectId);
+    const window = this.#provisionalWindows.get(projectId);
+    if (current && window) {
+      if (encoding === "windows-1252") this.#displayWindow(current, window, encoding, false, cm);
+      else if (current.body.kind === "text") {
+        this.#provisionalWindows.delete(projectId);
+        this.#doc(
+          projectId,
+          { body: { ...current.body, encodingProvisional: false } },
+          current.generation,
+        );
+      }
     }
     return hits;
   }
@@ -724,6 +809,7 @@ export class EditorStore {
   }
 
   #drop(projectId: string): void {
+    this.#provisionalWindows.delete(projectId);
     this.#waiting.delete(projectId);
     this.#views.get(projectId)?.destroy();
     this.#views.delete(projectId);
