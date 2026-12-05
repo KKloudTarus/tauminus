@@ -305,30 +305,20 @@ fn judge(head: &[u8], policy: HeadPolicy) -> Result<HeadInfo, Refusal> {
             // Also a space before the colon.
             return Err(Refusal::new(C::Syntax, 400));
         }
-        if name.contains(&b'_') {
-            overrides |= underscore_override(name)?;
-        }
-        if name.eq_ignore_ascii_case(b"host") {
-            hosts.push(value);
-        } else if name.eq_ignore_ascii_case(b"content-length") {
-            lengths.push(value);
-        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            encodings.push(value);
-        } else if name.eq_ignore_ascii_case(b"upgrade") {
-            upgrades.push(value);
-        } else if name.eq_ignore_ascii_case(b"sec-fetch-site") {
-            fetch_sites.push(value);
-        } else if name.eq_ignore_ascii_case(b"origin") {
-            origins.push(value);
-        } else if [
-            &b"x-http-method-override"[..],
-            b"x-method-override",
-            b"x-http-method",
-        ]
-        .iter()
-        .any(|n| name.eq_ignore_ascii_case(n))
-        {
-            overrides = true;
+        match classify(name) {
+            None => {}
+            // Spelled with an underscore: a parser that folds `_` to `-`
+            // reads it as the header it aliases, and this check would not.
+            Some(known) if name.contains(&b'_') && known != Known::Override => {
+                return Err(Refusal::new(C::Syntax, 400));
+            }
+            Some(Known::Host) => hosts.push(value),
+            Some(Known::Length) => lengths.push(value),
+            Some(Known::Encoding) => encodings.push(value),
+            Some(Known::Upgrade) => upgrades.push(value),
+            Some(Known::FetchSite) => fetch_sites.push(value),
+            Some(Known::Origin) => origins.push(value),
+            Some(Known::Override) => overrides = true,
         }
     }
 
@@ -351,36 +341,69 @@ fn judge(head: &[u8], policy: HeadPolicy) -> Result<HeadInfo, Refusal> {
     Ok(HeadInfo { body, upgrade })
 }
 
-/// How an underscore in a header name is judged. A parser that treats `_`
-/// as `-` and ignores case (CGI and Rack style environments) reads
-/// `Content_Length` as `Content-Length`. This check does not, so a name
-/// that differs from a framing header or Sec-Fetch-Site only by that is
-/// refused, and one that spells a method override header still counts as an
-/// override. `Ok(true)` is an override, `Ok(false)` is any other name.
-/// Host, Upgrade and Origin have no hyphen, so no underscore spelling can
-/// alias them. O(name length).
-fn underscore_override(name: &[u8]) -> Result<bool, Refusal> {
-    const WATCHED: [&[u8]; 3] = [b"content-length", b"transfer-encoding", b"sec-fetch-site"];
-    const OVERRIDES: [&[u8]; 3] = [
-        b"x-http-method-override",
-        b"x-method-override",
-        b"x-http-method",
-    ];
-    let dashed: Vec<u8> = name
-        .iter()
-        .map(|b| {
-            if *b == b'_' {
-                b'-'
-            } else {
-                b.to_ascii_lowercase()
-            }
-        })
-        .collect();
-    if WATCHED.contains(&dashed.as_slice()) {
-        Err(Refusal::new(RefusalClass::Syntax, 400))
+/// The headers this module reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    Host,
+    Length,
+    Encoding,
+    Upgrade,
+    FetchSite,
+    Origin,
+    /// A method override header: `GET` that a framework reads as a write.
+    Override,
+}
+
+/// The header names this module reads, in their folded spelling (see
+/// [`fold`]).
+const KNOWN: [(&[u8], Known); 6] = [
+    (b"host", Known::Host),
+    (b"content-length", Known::Length),
+    (b"transfer-encoding", Known::Encoding),
+    (b"upgrade", Known::Upgrade),
+    (b"sec-fetch-site", Known::FetchSite),
+    (b"origin", Known::Origin),
+];
+
+/// The method override header names, folded. The one list: the head check
+/// reads it for `GET`s and nothing else spells them.
+const OVERRIDE_HEADERS: [&[u8]; 3] = [
+    b"x-http-method-override",
+    b"x-method-override",
+    b"x-http-method",
+];
+
+/// The one fold of a header name byte: `_` to `-`, ASCII lowercase. A
+/// parser that maps `_` to `-` (CGI and Rack style environments) reads
+/// `Content_Length` as `Content-Length`, so every check compares names
+/// through this fold, and a name that needed the `_` to match is refused
+/// unless it only names an override header.
+const fn fold(b: u8) -> u8 {
+    if b == b'_' {
+        b'-'
     } else {
-        Ok(OVERRIDES.contains(&dashed.as_slice()))
+        b.to_ascii_lowercase()
     }
+}
+
+/// Whether `name`, folded, is `folded_want`. O(name length), no allocation.
+fn folds_to(name: &[u8], folded_want: &[u8]) -> bool {
+    name.len() == folded_want.len() && name.iter().zip(folded_want).all(|(a, b)| fold(*a) == *b)
+}
+
+/// Which header `name` is, by its fold. O(1): nine comparisons, each ending
+/// at the first byte that differs.
+fn classify(name: &[u8]) -> Option<Known> {
+    KNOWN
+        .iter()
+        .find(|(want, _)| folds_to(name, want))
+        .map(|(_, known)| *known)
+        .or_else(|| {
+            OVERRIDE_HEADERS
+                .iter()
+                .any(|want| folds_to(name, want))
+                .then_some(Known::Override)
+        })
 }
 
 /// Exactly one Host header, naming this listener.

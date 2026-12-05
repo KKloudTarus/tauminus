@@ -124,6 +124,73 @@ fn a_host_that_only_looks_like_the_previews_is_421() {
     assert_eq!(status(split.as_bytes()), Some(400));
 }
 
+/// Every spelling of `folded` with each `-` kept or turned into `_`, in
+/// lower, upper and title case.
+fn spellings(folded: &str) -> Vec<String> {
+    let dashes: Vec<usize> = folded.match_indices('-').map(|(i, _)| i).collect();
+    let mut out = Vec::new();
+    for mask in 0..(1_u32 << dashes.len()) {
+        let mut name: Vec<char> = folded.chars().collect();
+        for (bit, at) in dashes.iter().enumerate() {
+            if mask >> bit & 1 == 1 {
+                name[*at] = '_';
+            }
+        }
+        let lower: String = name.iter().collect();
+        let mut titled = String::new();
+        for c in lower.chars() {
+            if titled.is_empty() || titled.ends_with(['-', '_']) {
+                titled.push(c.to_ascii_uppercase());
+            } else {
+                titled.push(c);
+            }
+        }
+        out.extend([lower.clone(), lower.to_ascii_uppercase(), titled]);
+    }
+    out
+}
+
+#[test]
+fn every_spelling_of_an_override_header_is_one_header() {
+    for want in OVERRIDE_HEADERS {
+        let want = std::str::from_utf8(want).unwrap();
+        let all = spellings(want);
+        assert!(all.len() >= 3, "{want}");
+        for name in &all {
+            // A prod host refuses the read that carries it, with writes
+            // allowed it passes, and the fold names it an override.
+            let head = request("GET", &format!("{name}: DELETE\r\n"));
+            let r = refusal(&head, prod());
+            assert_eq!(
+                (r.class, r.status),
+                (RefusalClass::ReadOnly, Some(405)),
+                "{name}"
+            );
+            passes(&head, policy());
+            assert_eq!(classify(name.as_bytes()), Some(Known::Override), "{name}");
+        }
+    }
+    // The framing names fold the same way: the hyphen spelling is read, and
+    // every underscore spelling is refused.
+    for (want, known) in KNOWN {
+        let want = std::str::from_utf8(want).unwrap();
+        for name in spellings(want) {
+            assert_eq!(classify(name.as_bytes()), Some(known), "{name}");
+            let head = request("GET", &format!("{name}: 1\r\n"));
+            if name.contains('_') {
+                let r = refusal(&head, policy());
+                assert_eq!(
+                    (r.class, r.status),
+                    (RefusalClass::Syntax, Some(400)),
+                    "{name}"
+                );
+            }
+        }
+    }
+    assert_eq!(classify(b"x-http-methods"), None);
+    assert_eq!(classify(b"X_Request_Id"), None);
+}
+
 #[test]
 fn an_underscore_spelling_of_a_watched_header_is_refused() {
     // CGI and Rack style parsers read `Content_Length` as `Content-Length`.
