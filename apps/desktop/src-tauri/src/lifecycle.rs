@@ -31,9 +31,20 @@ pub(crate) const TRAY_ID: &str = "main-tray";
 pub(crate) const TRAY_MENU_SHOW: &str = "tray.show";
 /// Tray menu item that opens the Quit confirmation dialog.
 pub(crate) const TRAY_MENU_QUIT: &str = "tray.quit";
-/// Maximum wait for an off-thread Linux tray probe before falling back to minimize.
-#[cfg(target_os = "linux")]
+/// Maximum wait for an individual Linux tray probe step (D-Bus, `KScreen`, or X11)
+/// and for a Close-triggered tray check before falling back to minimize.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux tray probe step timeout")
+)]
 pub(crate) const TRAY_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Overall deadline for the background Linux tray monitor, large enough to cover
+/// sequential D-Bus + `KScreen` phases without discarding a slower working tray.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux background tray monitor timeout")
+)]
+pub(crate) const TRAY_MONITOR_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Chosen `workspace.closeButton` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,16 +192,6 @@ fn connector_matches(mapped: &str, connected: &str) -> bool {
     // XRandR names `HDMI-1` while kernel DRM / Wayland names `HDMI-A-1`.
     let normalize = |name: &str| name.to_ascii_lowercase().replace("hdmi-a-", "hdmi-");
     normalize(mapped) == normalize(connected)
-}
-
-/// Returns `true` only when a DRM connector is both physically connected and
-/// actively enabled (excluding plugged-in monitors disabled in Display Configuration).
-#[cfg_attr(
-    not(any(target_os = "linux", test)),
-    allow(dead_code, reason = "Linux DRM enabled-output check")
-)]
-pub(crate) fn parse_drm_connector_active(status: &str, enabled: Option<&str>) -> bool {
-    status.trim() == "connected" && enabled.is_some_and(|state| state.trim() == "enabled")
 }
 
 /// Parses `kscreen-doctor -j` JSON output into the set of currently active
@@ -621,9 +622,53 @@ async fn plasma_widget_confirmed() -> bool {
         .unwrap_or(false)
 }
 
+/// Keeps a blocking probe (such as an X11 `x11rb` query) strictly single-flight
+/// across timed-out ticks so an unresponsive Xwayland socket can never accumulate
+/// blocked workers in Tokio's shared blocking pool.
+#[derive(Default)]
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux single-flight blocking X11 probe guard")
+)]
+pub(crate) struct SingleFlightBlockingProbe {
+    in_flight: std::sync::Arc<AtomicBool>,
+}
+
+impl SingleFlightBlockingProbe {
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        allow(dead_code, reason = "Linux single-flight blocking X11 probe guard")
+    )]
+    pub(crate) async fn run<T, F>(&self, probe: F, fallback: T, timeout: Duration) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        if self.in_flight.swap(true, Ordering::SeqCst) {
+            return fallback;
+        }
+        let flag = std::sync::Arc::clone(&self.in_flight);
+        let handle = tokio::task::spawn_blocking(move || {
+            struct ClearOnDrop(std::sync::Arc<AtomicBool>);
+            impl Drop for ClearOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _guard = ClearOnDrop(flag);
+            probe()
+        });
+        tokio::time::timeout(timeout, handle)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(fallback)
+    }
+}
+
 /// Probes asynchronously whether the current Linux session provides a usable tray host.
 #[cfg(target_os = "linux")]
-async fn probe_tray_host_async() -> bool {
+async fn probe_tray_host_async(xembed_guard: std::sync::Arc<SingleFlightBlockingProbe>) -> bool {
     let sni = if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
         match probe_sni_watcher("org.kde.StatusNotifierWatcher").await {
             SniWatcherState::Absent => {
@@ -635,14 +680,9 @@ async fn probe_tray_host_async() -> bool {
         SniWatcherState::Absent
     };
     let xembed = if matches!(sni, SniWatcherState::Absent) {
-        tokio::time::timeout(
-            TRAY_PROBE_TIMEOUT,
-            tokio::task::spawn_blocking(xembed_tray_status),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(XEmbedTray::Absent)
+        xembed_guard
+            .run(xembed_tray_status, XEmbedTray::Absent, TRAY_PROBE_TIMEOUT)
+            .await
     } else {
         XEmbedTray::Absent
     };
@@ -815,6 +855,12 @@ pub(crate) struct LifecycleState {
         allow(dead_code, reason = "Linux single-flight blocking tray probe runner")
     )]
     probe_runner: BoundedProbeRunner,
+    /// Keeps any blocking X11 `XEmbed` probe strictly single-flight even across timed-out ticks.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        allow(dead_code, reason = "Linux single-flight blocking X11 probe guard")
+    )]
+    xembed_guard: std::sync::Arc<SingleFlightBlockingProbe>,
     /// Serializes hide-probe invalidation (Show / Quit) with final window transitions
     /// so a stale probe can never hide or minimize a freshly restored window or Quit dialog.
     transition_lock: Mutex<()>,
@@ -946,6 +992,14 @@ impl LifecycleState {
         Fut: Future<Output = bool> + Send + 'static,
     {
         self.probe_runner.run_shared(make_probe, timeout).await
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        allow(dead_code, reason = "Linux single-flight blocking X11 probe guard")
+    )]
+    pub(crate) fn xembed_guard(&self) -> std::sync::Arc<SingleFlightBlockingProbe> {
+        std::sync::Arc::clone(&self.xembed_guard)
     }
 
     /// Completes a hide-to-tray probe atomically with its final window transition.
@@ -1158,8 +1212,12 @@ fn spawn_linux_tray_monitor<R: Runtime>(app: AppHandle<R>) {
             if lifecycle.is_quitting() {
                 break;
             }
+            let xembed_guard = lifecycle.xembed_guard();
             let host_available = lifecycle
-                .run_shared_probe(probe_tray_host_async, TRAY_PROBE_TIMEOUT)
+                .run_shared_probe(
+                    move || probe_tray_host_async(xembed_guard),
+                    TRAY_MONITOR_TIMEOUT,
+                )
                 .await;
             let app_main = app.clone();
             if let Err(error) = app.run_on_main_thread(move || {
@@ -1245,9 +1303,13 @@ fn hide_to_tray_or_minimize<R: Runtime>(app: &AppHandle<R>, window: &WebviewWind
         let app = app.clone();
         let window = window.clone();
         tauri::async_runtime::spawn(async move {
-            let available = app
-                .state::<LifecycleState>()
-                .run_shared_probe(probe_tray_host_async, TRAY_PROBE_TIMEOUT)
+            let lifecycle = app.state::<LifecycleState>();
+            let xembed_guard = lifecycle.xembed_guard();
+            let available = lifecycle
+                .run_shared_probe(
+                    move || probe_tray_host_async(xembed_guard),
+                    TRAY_PROBE_TIMEOUT,
+                )
                 .await;
             let app_main = app.clone();
             if let Err(error) = app.run_on_main_thread(move || {
@@ -1698,17 +1760,6 @@ plugin=org.kde.plasma.digitalclock
             &active_from_replica
         ));
 
-        assert!(parse_drm_connector_active("connected\n", Some("enabled\n")));
-        assert!(!parse_drm_connector_active(
-            "connected\n",
-            Some("disabled\n")
-        ));
-        assert!(!parse_drm_connector_active("connected\n", None));
-        assert!(!parse_drm_connector_active(
-            "disconnected\n",
-            Some("enabled\n")
-        ));
-
         assert!(is_xembed_proxy_window("xembedsniproxy\0xembedsniproxy\0"));
         assert!(is_xembed_proxy_window("XEmbedSNIProxy"));
         assert!(!is_xembed_proxy_window("trayer\0panel\0"));
@@ -2100,6 +2151,109 @@ plugin=org.kde.plasma.digitalclock
                     .await;
             assert!(stalled_child.is_none());
         }
+
+        // Two sequential successful phases (e.g. D-Bus 100ms + KScreen 450ms = 550ms > 500ms)
+        // complete within TRAY_MONITOR_TIMEOUT instead of timing out at 500ms.
+        assert!(TRAY_MONITOR_TIMEOUT > TRAY_PROBE_TIMEOUT * 2);
+        let multi_phase = state
+            .run_shared_probe(
+                || async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    true
+                },
+                TRAY_MONITOR_TIMEOUT,
+            )
+            .await;
+        assert!(multi_phase);
+
+        // Repeated monitor polls with an inner blocking X11 worker that outlives the inner timeout:
+        // the outer shared-probe slot finishes and releases, yet the inner SingleFlightBlockingProbe
+        // keeps the blocking X11 worker single-flight (never accumulating blocked workers).
+        let (x11_tx, x11_rx) = std::sync::mpsc::channel::<()>();
+        let (x11_done_tx, x11_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let x11_spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // First poll starts the inner blocking worker and times out its inner wait at 30ms.
+        let guard1 = state.xembed_guard();
+        let spawns1 = Arc::clone(&x11_spawns);
+        let first_x11 = state
+            .run_shared_probe(
+                move || async move {
+                    let res = guard1
+                        .run(
+                            move || {
+                                spawns1.fetch_add(1, Ordering::SeqCst);
+                                let _ = x11_rx.recv();
+                                let _ = x11_done_tx.send(());
+                                XEmbedTray::Standalone
+                            },
+                            XEmbedTray::Absent,
+                            Duration::from_millis(30),
+                        )
+                        .await;
+                    matches!(res, XEmbedTray::Standalone)
+                },
+                TRAY_MONITOR_TIMEOUT,
+            )
+            .await;
+        assert!(!first_x11);
+        assert_eq!(x11_spawns.load(Ordering::SeqCst), 1);
+
+        // Subsequent monitor ticks while that X11 worker is still stuck must NOT spawn new workers.
+        for _ in 0..3 {
+            let guard = state.xembed_guard();
+            let spawns = Arc::clone(&x11_spawns);
+            let tick = state
+                .run_shared_probe(
+                    move || async move {
+                        let res = guard
+                            .run(
+                                move || {
+                                    spawns.fetch_add(1, Ordering::SeqCst);
+                                    XEmbedTray::Standalone
+                                },
+                                XEmbedTray::Absent,
+                                Duration::from_millis(30),
+                            )
+                            .await;
+                        matches!(res, XEmbedTray::Standalone)
+                    },
+                    TRAY_MONITOR_TIMEOUT,
+                )
+                .await;
+            assert!(!tick);
+        }
+        assert_eq!(x11_spawns.load(Ordering::SeqCst), 1);
+
+        // Once the hung X11 worker exits, the next poll runs normally and succeeds.
+        drop(x11_tx);
+        let _ = x11_done_rx.await;
+        let mut x11_recovered = false;
+        for _ in 0..20 {
+            let guard = state.xembed_guard();
+            let res = state
+                .run_shared_probe(
+                    move || async move {
+                        let out = guard
+                            .run(
+                                || XEmbedTray::Standalone,
+                                XEmbedTray::Absent,
+                                Duration::from_millis(100),
+                            )
+                            .await;
+                        matches!(out, XEmbedTray::Standalone)
+                    },
+                    TRAY_MONITOR_TIMEOUT,
+                )
+                .await;
+            if res {
+                x11_recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(x11_recovered);
     }
 
     #[test]
