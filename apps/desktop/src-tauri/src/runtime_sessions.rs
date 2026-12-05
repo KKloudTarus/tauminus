@@ -428,7 +428,20 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
     let gate = app.state::<crate::sync::Gate>();
     let links = app.state::<Arc<crate::host_links::SavedLinks>>();
     let agents = app.state::<crate::agents::AgentsState>();
+    // A session the app holds a record of is an agent's: its stream is
+    // reserved against the cap before any stream opens, and joins the record's
+    // lifecycle once attached. The sink tells the record when the stream ends.
+    let slot = if agents.sessions.is_agent(&key) {
+        Some(agents.sessions.reserve(&key)?)
+    } else {
+        None
+    };
+    let (sink, stream_id) = agents.sessions.sink(ChannelSink {
+        output: on_output,
+        exit: on_exit,
+    });
     let monitor = crate::host_links::start_after_open(&hosts, &links, &host).await;
+    let record_key = key.clone();
     let attached = opening
         .run(
             async {
@@ -439,10 +452,6 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
                     .map_err(SshOpenError::from)?;
                 let login = login(&hosts, &vault, &gate, &id).await?;
                 let access = ssh_hosts(&app)?;
-                let sink = ChannelSink {
-                    output: on_output,
-                    exit: on_exit,
-                };
                 Ok(tmux
                     .attach(
                         dial,
@@ -460,6 +469,13 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
         .await?;
     if let Some(monitor) = monitor {
         let _ = monitor.await;
+    }
+    if let AttachedHow::Pty(session) = &attached.how {
+        let _ = stream_id.set(*session);
+        if let Err(error) = agents.enroll_stream(&sessions, &record_key, slot, *session, size) {
+            close_attached(&tmux, &sessions, &attached);
+            return Err(error);
+        }
     }
     attached_view(attached)
 }

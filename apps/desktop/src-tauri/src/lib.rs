@@ -744,9 +744,20 @@ fn manage_agents<R: tauri::Runtime>(
         )),
         hosts::Hosts::Unavailable(_) => runtime,
     };
-    app.manage(agents::AgentsState::new(Arc::new(
-        tauminus_app::agents::AgentSessions::new(runtime, Arc::clone(sessions), agents::now),
-    )));
+    // What an agent pane shows becomes its status: the screen rules, over the
+    // built-in rule sets.
+    let screens = Arc::new(tauminus_agents::AgentScreens::new(
+        tauminus_agents::rules::RuleBook::built_in(),
+        tauri::async_runtime::handle().inner().clone(),
+    ));
+    app.manage(agents::AgentsState::new(
+        Arc::new(tauminus_app::agents::AgentSessions::new(
+            runtime,
+            Arc::clone(sessions),
+            agents::now,
+        )),
+        screens,
+    ));
 }
 
 fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<SessionManager>) {

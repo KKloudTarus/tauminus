@@ -726,7 +726,7 @@ mod runtime {
         let key =
             SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
                 .unwrap();
-        let size = tauminus_domain::TerminalSize::new(80, 24).unwrap();
+        let size = TerminalSize::new(80, 24).unwrap();
 
         let request =
             crate::runtime_sessions::attach_request(&state.sessions, key.clone(), None, size);
@@ -794,6 +794,153 @@ mod runtime {
             "{error}"
         );
         assert_eq!(tmux.starts.lock().unwrap().len(), 1);
+    }
+
+    struct Quiet;
+
+    impl tauminus_app::ports::OutputSink for Quiet {
+        fn send_output(&self, _batch: Vec<u8>) -> Result<(), tauminus_app::ports::SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _code: Option<u32>) {}
+    }
+
+    struct Nothing;
+
+    impl tauminus_app::ports::Terminator for Nothing {
+        fn terminate(&self) {}
+    }
+
+    /// The lifecycle an attach of an agent session gives its record, as the
+    /// attach command wires it: the row shows the stream attached, what the
+    /// pane shows (a supported screen rule) becomes its status, and when the
+    /// stream ends the row stays, detached and stale. The agent's output goes
+    /// through the real session pump and the real screen model.
+    #[test]
+    fn an_attached_agent_stream_sets_status_from_its_screen_and_keeps_the_row_when_it_ends() {
+        use tauminus_app::ports::{TerminalEvent, TerminalStream};
+        let (app, _scratch, _tmux, events) = app("agent-stream");
+        // The session pump runs on the app's own runtime.
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        let row = |event: &Value| event["kind"] == "row" && event["row"]["key"] == started;
+        assert_eq!(seen[0]["rows"][0]["activity"], "unknown");
+        assert_eq!(seen[0]["rows"][0]["attached"], false);
+
+        // The attach: a stream of the session manager, flagged as an agent's,
+        // with the sink the attach command gives it.
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let (to_app, from_host) = tokio::sync::mpsc::channel(64);
+        let (input, _input) = tokio::sync::mpsc::channel(8);
+        let (sink, stream_id) = state.sessions.sink(Quiet);
+        let session = manager.attach(
+            manager.reserve().unwrap(),
+            TerminalStream {
+                input,
+                events: from_host,
+                terminator: Box::new(Nothing),
+            },
+            sink,
+            tauminus_domain::SessionMeta {
+                agent: true,
+                ..tauminus_domain::SessionMeta::local()
+            },
+        );
+        let slot = state.sessions.reserve(&key).unwrap();
+        stream_id.set(session).unwrap();
+        state
+            .enroll_stream(
+                &manager,
+                &key,
+                Some(slot),
+                session,
+                TerminalSize::new(100, 30).unwrap(),
+            )
+            .unwrap();
+        let seen = wait_for(&events, |seen| {
+            seen.iter().any(|e| row(e) && e["row"]["attached"] == true)
+        });
+        assert!(seen.iter().any(|e| row(e) && e["row"]["attached"] == true));
+
+        // The pane shows what a screen rule of the agent matches: working.
+        to_app
+            .try_send(TerminalEvent::Output(
+                "\u{2733} Thinking\u{2026} (esc to interrupt)\r\n"
+                    .as_bytes()
+                    .to_vec(),
+            ))
+            .unwrap();
+        let seen = wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["activity"] == "working")
+        });
+        let working = seen
+            .iter()
+            .rfind(|e| row(e) && e["row"]["activity"] == "working")
+            .unwrap();
+        assert_eq!(working["row"]["source"], "screen");
+        assert_eq!(working["row"]["attached"], true);
+
+        // The stream ends: the row stays, detached and not fresh.
+        manager.close(session).unwrap();
+        let seen = wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["attached"] == false && e["row"]["stale"] == true)
+        });
+        assert!(!seen.iter().any(|e| e["kind"] == "removed"));
+        assert_eq!(state.sessions.rows().len(), 1);
+    }
+
+    /// A session that is not an agent's is no business of the records, and an
+    /// agent session found by its marker without a record gets one.
+    #[test]
+    fn a_plain_stream_joins_nothing_and_a_marked_one_without_a_record_gets_a_row() {
+        use tauminus_app::ports::TerminalStream;
+        let (app, _scratch, _tmux, _events) = app("agent-stream-marked");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let size = TerminalSize::new(100, 30).unwrap();
+        let open = |agent: bool| {
+            let (to_app, from_host) = tokio::sync::mpsc::channel(8);
+            let (input, drain) = tokio::sync::mpsc::channel(8);
+            std::mem::forget((to_app, drain));
+            manager.attach(
+                manager.reserve().unwrap(),
+                TerminalStream {
+                    input,
+                    events: from_host,
+                    terminator: Box::new(Nothing),
+                },
+                Quiet,
+                tauminus_domain::SessionMeta {
+                    agent,
+                    ..tauminus_domain::SessionMeta::local()
+                },
+            )
+        };
+        let key = SessionKey::new(
+            HostRef::Saved(HostId::parse("web").unwrap()),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$9").unwrap(),
+        );
+        state
+            .enroll_stream(&manager, &key, None, open(false), size)
+            .unwrap();
+        assert_eq!(state.sessions.rows(), []);
+        state
+            .enroll_stream(&manager, &key, None, open(true), size)
+            .unwrap();
+        let rows = state.sessions.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, key);
+        assert!(rows[0].attached.is_some());
     }
 
     #[test]

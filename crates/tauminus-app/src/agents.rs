@@ -41,6 +41,12 @@
 //! attach past it is refused with [`AgentError::Cap`] before any stream
 //! opens. Detached records are not capped.
 //!
+//! A stream joins the record through [`AgentSessions::stream_started`]: the
+//! row shows it attached and the pane's screen model feeds its status. The
+//! end of the stream, through [`AgentSessions::sink`], leaves the row
+//! detached and stale. The hook journal and the process check are sources
+//! with no production reader yet, so a status comes from the screen alone.
+//!
 //! # Cost
 //!
 //! Records are in maps keyed by session key, launch key and stream id, so
@@ -57,13 +63,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tauminus_domain::agent_gate::{self, Refusal};
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::agent_status::{AgentState, Evidence, HostTime, Source};
-use tauminus_domain::{AgentRef, HostId, HostRef, PaneId, ProjectId, SessionId, SessionKey};
+use tauminus_domain::{
+    AgentRef, HostId, HostRef, PaneId, ProjectId, SessionId, SessionKey, TerminalSize,
+};
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
 
 use crate::host_links::LinkStatus;
-use crate::ports::{AgentRuntime, AgentRuntimeError, AgentStart, JournalItem, PaneSignal};
-use crate::session::SessionManager;
+use crate::ports::{
+    AgentRuntime, AgentRuntimeError, AgentStart, JournalItem, OutputSink, PaneSignal, ScreenModel,
+    SinkClosed,
+};
+use crate::session::{SessionManager, TapKind};
 
 /// Agent sessions attached at once (plan D52: 52 MiB in the worst case).
 pub const MAX_ATTACHED: usize = 64;
@@ -197,6 +208,12 @@ struct Book {
     by_agent: HashMap<LaunchToken, SessionKey>,
     by_stream: HashMap<SessionId, SessionKey>,
     tracking: HashMap<HostRef, Tracking>,
+    /// The hosts whose link is down now. A row made while its host is here is
+    /// stale from the start, and `watch_link` is what keeps this set: it is
+    /// read in the same step as the insert, so a loss that is processed
+    /// between a session being made and its row being made cannot leave the
+    /// row fresh.
+    lost: HashSet<HostRef>,
     /// Sessions the user confirmed for one send.
     confirmed: HashSet<SessionKey>,
     /// Streams attached, and attaches under way.
@@ -434,6 +451,13 @@ impl AgentSessions {
         } else {
             AgentState::discovered(at)
         };
+        // The invariant of staleness: a row is stale if its host's link was
+        // down when the row was made or has been down since, and it stays so
+        // until evidence says otherwise. The link is read here, under the
+        // lock of the insert.
+        if book.lost.contains(&key.host) {
+            record.state = record.state.mark_stale();
+        }
         if let Some(agent) = &record.agent {
             book.by_agent.insert(agent.clone(), key.clone());
         }
@@ -560,7 +584,14 @@ impl AgentSessions {
     /// is removed, finished or cancelled (9.2-R13).
     pub fn link_lost(&self, host: &HostRef) {
         let mut book = self.book();
+        book.lost.insert(host.clone());
         self.mark_host(&mut book, host, AgentState::mark_stale);
+    }
+
+    /// The link to `host` is usable again. The records stay stale: staleness
+    /// ends by evidence, not by a connection. A row made from now on is fresh.
+    pub fn link_regained(&self, host: &HostRef) {
+        self.book().lost.remove(host);
     }
 
     fn mark_host(&self, book: &mut Book, host: &HostRef, mark: impl Fn(AgentState) -> AgentState) {
@@ -770,17 +801,100 @@ impl AgentSessions {
                 };
                 if lost && !was_lost {
                     sessions.link_lost(&HostRef::Saved(host.clone()));
+                } else if !lost && was_lost {
+                    sessions.link_regained(&HostRef::Saved(host.clone()));
                 }
                 was_lost = lost;
                 drop(sessions);
                 if status.changed().await.is_err() {
                     if let Some(sessions) = weak.upgrade() {
-                        sessions.runtime.host_removed(&HostRef::Saved(host.clone()));
+                        let host = HostRef::Saved(host.clone());
+                        sessions.link_regained(&host);
+                        sessions.runtime.host_removed(&host);
                     }
                     return;
                 }
             }
         })
+    }
+
+    /// A stream of an agent session is attached: the record shows it
+    /// attached, and the pane's screen model starts reporting on it. `slot`
+    /// was reserved before the stream opened, so the cap held before any
+    /// stream opened; `session` is the stream. The screen model's signals
+    /// feed [`Self::pane`] until the stream ends. A pane's status comes from
+    /// its screen; the host's hook journal and the process check are other
+    /// sources, which have no production reader yet and so are not fed here.
+    ///
+    /// # Errors
+    /// [`AgentError::NotFound`] when the record went or the session ended
+    /// meanwhile, and [`AgentError::Cap`]; nothing stays attached then.
+    pub fn stream_started(
+        self: &Arc<Self>,
+        slot: AttachSlot,
+        session: SessionId,
+        screens: &dyn ScreenModel,
+        size: TerminalSize,
+    ) -> Result<(), AgentError> {
+        let key = slot.key.clone();
+        self.attach(slot, session)?;
+        let agent = self
+            .book()
+            .records
+            .get(&key)
+            .and_then(|record| record.cli)
+            .map_or("unknown", AgentCli::id);
+        let (signals, mut heard) = tokio::sync::mpsc::channel(64);
+        let tap = screens.watch(&key.host, agent, size, signals);
+        if self
+            .sessions
+            .set_tap(session, TapKind::Agent, Some(tap))
+            .is_err()
+        {
+            self.stream_ended(session);
+            return Err(AgentError::NotFound);
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(signal) = heard.recv().await {
+                let Some(sessions) = weak.upgrade() else {
+                    return;
+                };
+                if sessions.pane(&key, &signal).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// The stream `session` ended or the connection of it was lost: its
+    /// record stays, detached and stale, since its pane no longer reports
+    /// (9.2-R13). A stream that is not the record's current one, replaced by
+    /// a later attach, changes nothing.
+    pub fn stream_ended(&self, session: SessionId) {
+        let key = self.book().by_stream.get(&session).cloned();
+        if let Some(key) = key {
+            let _ = self.detach(&key);
+        }
+    }
+
+    /// `inner` as the sink of a stream the lifecycle follows: the output and
+    /// the end pass through, and the end detaches the record. The handle is
+    /// where the stream's id goes once the session is attached.
+    pub fn sink<S: OutputSink>(
+        self: &Arc<Self>,
+        inner: S,
+    ) -> (StreamSink<S>, Arc<std::sync::OnceLock<SessionId>>) {
+        let session = Arc::new(std::sync::OnceLock::new());
+        (
+            StreamSink {
+                inner,
+                sessions: Arc::downgrade(self),
+                session: Arc::clone(&session),
+            },
+            session,
+        )
     }
 
     /// Every row now.
@@ -796,6 +910,39 @@ impl AgentSessions {
             changes: self.changes.subscribe(),
             book: Arc::clone(&self.book),
         }
+    }
+}
+
+/// A stream's sink that tells the use case when the stream ends. See
+/// [`AgentSessions::sink`].
+#[derive(Debug)]
+pub struct StreamSink<S> {
+    inner: S,
+    sessions: std::sync::Weak<AgentSessions>,
+    session: Arc<std::sync::OnceLock<SessionId>>,
+}
+
+impl<S> StreamSink<S> {
+    fn ended(&self) {
+        if let (Some(sessions), Some(session)) = (self.sessions.upgrade(), self.session.get()) {
+            sessions.stream_ended(*session);
+        }
+    }
+}
+
+impl<S: OutputSink> OutputSink for StreamSink<S> {
+    fn send_output(&self, batch: Vec<u8>) -> Result<(), SinkClosed> {
+        self.inner.send_output(batch)
+    }
+
+    fn send_exit(&self, code: Option<u32>) {
+        self.inner.send_exit(code);
+        self.ended();
+    }
+
+    fn send_lost(&self) {
+        self.inner.send_lost();
+        self.ended();
     }
 }
 

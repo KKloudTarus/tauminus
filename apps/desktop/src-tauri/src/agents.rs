@@ -12,18 +12,19 @@ use specta::Type;
 use tauminus_agents::{Capabilities, Support, matrix};
 use tauminus_app::HostBook;
 use tauminus_app::agents::{
-    AgentChange, AgentError, AgentRow, AgentSessions, ListEvent, StartRequest,
+    AgentChange, AgentError, AgentRow, AgentSessions, AttachSlot, ListEvent, StartRequest,
 };
 use tauminus_app::ports::{
     AgentInventory, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, BoxFuture,
-    FoundAgent, InventoryError,
+    FoundAgent, InventoryError, ScreenModel,
 };
 use tauminus_app::preflight::Preflight;
 use tauminus_domain::agent_launch::AgentCli;
 use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
 use tauminus_domain::preflight::{CheckStatus, HostInventory};
 use tauminus_domain::{
-    HostId, HostRef, OsFamily, PaneId, ProjectId, RuntimeId, RuntimeInstance, SessionKey,
+    HostId, HostRef, OsFamily, PaneId, ProjectId, RuntimeId, RuntimeInstance, SessionId,
+    SessionKey, TerminalSize,
 };
 use tauri::State;
 use tauri::ipc::Channel;
@@ -155,6 +156,8 @@ pub(crate) fn agent_capabilities(family: Option<HostFamilyView>) -> Vec<AgentCap
 /// The agent sessions of every host, and the subscriptions to their list.
 pub(crate) struct AgentsState {
     pub(crate) sessions: Arc<AgentSessions>,
+    /// The screen model of agent panes: what a pane shows becomes status.
+    screens: Arc<dyn ScreenModel>,
     streams: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     /// The hosts whose link the records follow, one task each.
     watching: Mutex<std::collections::HashMap<HostId, tokio::task::JoinHandle<()>>>,
@@ -164,12 +167,45 @@ pub(crate) struct AgentsState {
 const MAX_LIST_STREAMS: usize = 16;
 
 impl AgentsState {
-    pub(crate) fn new(sessions: Arc<AgentSessions>) -> Self {
+    pub(crate) fn new(sessions: Arc<AgentSessions>, screens: Arc<dyn ScreenModel>) -> Self {
         Self {
             sessions,
+            screens,
             streams: Mutex::default(),
             watching: Mutex::default(),
         }
+    }
+
+    /// An attached stream of an agent session joins the record's lifecycle:
+    /// the row shows it attached, the pane's screen reports its status, and
+    /// when the stream ends the row stays, detached and stale. A session that
+    /// is not an agent's is no business of the records. An agent session the
+    /// app has no record of (found by its marker after a restart) gets one,
+    /// with no agent known. `slot` is the stream reserved before it opened;
+    /// the cap was enforced then.
+    pub(crate) fn enroll_stream(
+        &self,
+        manager: &tauminus_app::SessionManager,
+        key: &SessionKey,
+        slot: Option<AttachSlot>,
+        session: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CommandError> {
+        if !manager.meta(session).is_ok_and(|meta| meta.agent) {
+            return Ok(());
+        }
+        let slot = if let Some(slot) = slot {
+            slot
+        } else {
+            match self.sessions.discovered(key.clone(), None, None, None) {
+                Ok(()) | Err(AgentError::Duplicate) => {}
+                Err(error) => return Err(error.into()),
+            }
+            self.sessions.reserve(key)?
+        };
+        self.sessions
+            .stream_started(slot, session, &*self.screens, size)?;
+        Ok(())
     }
 
     /// Makes the records of `host` follow its link. An agent starts over the

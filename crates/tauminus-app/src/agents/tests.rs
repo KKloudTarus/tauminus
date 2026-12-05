@@ -114,7 +114,7 @@ const HOOKS: Tracking = Tracking {
 };
 
 struct World {
-    agents: AgentSessions,
+    agents: Arc<AgentSessions>,
     runtime: Arc<FakeRuntime>,
     sessions: Arc<SessionManager>,
 }
@@ -122,11 +122,11 @@ struct World {
 fn world() -> World {
     let runtime = Arc::new(FakeRuntime::default());
     let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
-    let agents = AgentSessions::new(
+    let agents = Arc::new(AgentSessions::new(
         Arc::clone(&runtime) as Arc<dyn AgentRuntime>,
         Arc::clone(&sessions),
         || HostTime(7),
-    );
+    ));
     World {
         agents,
         runtime,
@@ -777,4 +777,304 @@ async fn a_cancel_of_a_known_pane_asks_the_host_nothing() {
     let key = world.agents.start(request(&web)).await.unwrap();
     world.agents.cancel(&key).await.unwrap();
     assert_eq!(*world.runtime.located.lock().unwrap(), []);
+}
+
+// The staleness of a row. The invariant: a row is stale if its host's link
+// was down when the row was made or has been down since, and it stays so
+// until evidence says otherwise; a row made while the link is up and never
+// followed by a loss is fresh. These tests run every ordering of a row being
+// made, a loss and a regain, up to six events.
+
+#[derive(Clone, Copy, Debug)]
+enum LinkEvent {
+    /// A session is started and its row made.
+    Row,
+    Lost,
+    Regained,
+}
+
+#[tokio::test]
+async fn every_ordering_of_rows_losses_and_regains_leaves_each_row_as_stale_as_its_history() {
+    const EVENTS: [LinkEvent; 3] = [LinkEvent::Row, LinkEvent::Lost, LinkEvent::Regained];
+    let mut sequences: Vec<Vec<LinkEvent>> = vec![Vec::new()];
+    let mut layer: Vec<Vec<LinkEvent>> = vec![Vec::new()];
+    for _ in 0..6 {
+        let mut next = Vec::new();
+        for sequence in &layer {
+            for event in EVENTS {
+                let mut longer = sequence.clone();
+                longer.push(event);
+                next.push(longer);
+            }
+        }
+        sequences.extend(next.iter().cloned());
+        layer = next;
+    }
+    assert_eq!(sequences.len(), 1 + 3 + 9 + 27 + 81 + 243 + 729);
+    let web = host("web");
+    for sequence in sequences {
+        let world = world();
+        let mut down = false;
+        // For each row, whether it should be stale.
+        let mut expected: Vec<(SessionKey, bool)> = Vec::new();
+        for (at, event) in sequence.iter().enumerate() {
+            match event {
+                LinkEvent::Row => {
+                    let key = world.agents.start(request(&web)).await.unwrap();
+                    expected.push((key, down));
+                }
+                LinkEvent::Lost => {
+                    world.agents.link_lost(&web);
+                    down = true;
+                    for (_, stale) in &mut expected {
+                        *stale = true;
+                    }
+                }
+                LinkEvent::Regained => {
+                    world.agents.link_regained(&web);
+                    down = false;
+                }
+            }
+            for (key, stale) in &expected {
+                assert_eq!(
+                    row(&world.agents, key).state.is_stale(),
+                    *stale,
+                    "{sequence:?} at {at}"
+                );
+            }
+            assert_eq!(world.agents.rows().len(), expected.len());
+        }
+    }
+}
+
+mod streams {
+    use std::sync::Mutex;
+
+    use tauminus_domain::TerminalSize;
+    use tauminus_domain::agent_status::{ScreenReport, Stamp};
+
+    use super::*;
+    use crate::ports::{OutputTap, PaneSignal, ScreenModel};
+
+    struct Quiet;
+
+    impl OutputSink for Quiet {
+        fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _code: Option<u32>) {}
+    }
+
+    impl Terminator for Quiet {
+        fn terminate(&self) {}
+    }
+
+    /// A screen model that keeps what it was asked and the way to its signals.
+    #[derive(Default)]
+    struct Screens {
+        watched: Mutex<Vec<(HostRef, String)>>,
+        signals: Mutex<Vec<mpsc::Sender<PaneSignal>>>,
+    }
+
+    struct NoTap;
+
+    impl OutputTap for NoTap {
+        fn output(&self, _: &[u8]) {}
+        fn resize(&self, _: TerminalSize) {}
+        fn end(&self) {}
+    }
+
+    impl ScreenModel for Screens {
+        fn watch(
+            &self,
+            host: &HostRef,
+            agent: &str,
+            _size: TerminalSize,
+            signals: mpsc::Sender<PaneSignal>,
+        ) -> Arc<dyn OutputTap> {
+            self.watched
+                .lock()
+                .unwrap()
+                .push((host.clone(), agent.to_owned()));
+            self.signals.lock().unwrap().push(signals);
+            Arc::new(NoTap)
+        }
+    }
+
+    fn size() -> TerminalSize {
+        TerminalSize::new(100, 30).unwrap()
+    }
+
+    /// A made-up session of the manager, flagged as an agent's.
+    fn open(world: &World) -> SessionId {
+        let (events_tx, events) = mpsc::channel(8);
+        let (input, input_rx) = mpsc::channel(8);
+        let stream = TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Quiet),
+        };
+        let meta = SessionMeta {
+            agent: true,
+            ..SessionMeta::local()
+        };
+        // The stream stays open for the whole test: its ends are not dropped.
+        std::mem::forget(events_tx);
+        std::mem::forget(input_rx);
+        world
+            .sessions
+            .attach(world.sessions.reserve().unwrap(), stream, Quiet, meta)
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("{what}");
+    }
+
+    #[tokio::test]
+    async fn an_attached_agent_shows_attached_and_its_screen_sets_its_status() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        assert_eq!(row(&world.agents, &key).attached, None);
+        assert_eq!(row(&world.agents, &key).state.activity(), Activity::Unknown);
+
+        let session = open(&world);
+        let slot = world.agents.reserve(&key).unwrap();
+        world
+            .agents
+            .stream_started(slot, session, &screens, size())
+            .unwrap();
+        // The row is attached, and the model watches the pane of that agent on
+        // that host.
+        assert_eq!(row(&world.agents, &key).attached, Some(session));
+        assert_eq!(
+            *screens.watched.lock().unwrap(),
+            [(web.clone(), "claude-code".to_owned())]
+        );
+
+        // What the screen shows reaches the row: the status is not Unknown.
+        let signals = screens.signals.lock().unwrap()[0].clone();
+        signals
+            .send(PaneSignal::Evidence {
+                evidence: Evidence::Screen(
+                    Stamp {
+                        seq: 1,
+                        at: HostTime(100),
+                    },
+                    ScreenReport::Working,
+                ),
+                rule: None,
+            })
+            .await
+            .unwrap();
+        until("the status", || {
+            row(&world.agents, &key).state.activity() == Activity::Working
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_stream_keeps_the_row_detached_and_stale() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let session = open(&world);
+        let (sink, id) = world.agents.sink(Quiet);
+        let slot = world.agents.reserve(&key).unwrap();
+        world
+            .agents
+            .stream_started(slot, session, &screens, size())
+            .unwrap();
+        id.set(session).unwrap();
+        assert!(!row(&world.agents, &key).state.is_stale());
+
+        sink.send_exit(Some(0));
+
+        let ended = row(&world.agents, &key);
+        assert_eq!(ended.attached, None);
+        assert!(ended.state.is_stale());
+        assert_eq!(world.agents.rows().len(), 1, "the row is retained");
+        // The cap's count went with it: the stream can be attached again.
+        let again = open(&world);
+        let slot = world.agents.reserve(&key).unwrap();
+        world
+            .agents
+            .stream_started(slot, again, &screens, size())
+            .unwrap();
+        // The old stream's late end does not detach the new one.
+        sink.send_lost();
+        assert_eq!(row(&world.agents, &key).attached, Some(again));
+    }
+
+    /// The end of a stream that is not the record's current one changes
+    /// nothing, and one that is detaches it, whichever way it ends.
+    #[tokio::test]
+    async fn only_the_current_stream_s_end_detaches_the_row() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let (first, second) = (open(&world), open(&world));
+        for session in [first, second] {
+            let slot = world.agents.reserve(&key).unwrap();
+            world
+                .agents
+                .stream_started(slot, session, &screens, size())
+                .unwrap();
+        }
+        world.agents.stream_ended(first);
+        assert_eq!(row(&world.agents, &key).attached, Some(second));
+        world.agents.stream_ended(second);
+        assert_eq!(row(&world.agents, &key).attached, None);
+        world.agents.stream_ended(SessionId::new(999));
+    }
+
+    #[tokio::test]
+    async fn the_cap_holds_for_streams_started_through_the_lifecycle() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let mut keys = Vec::new();
+        for _ in 0..=MAX_ATTACHED {
+            keys.push(world.agents.start(request(&web)).await.unwrap());
+        }
+        for key in &keys[..MAX_ATTACHED] {
+            let session = open(&world);
+            let slot = world.agents.reserve(key).unwrap();
+            world
+                .agents
+                .stream_started(slot, session, &screens, size())
+                .unwrap();
+        }
+        assert!(matches!(
+            world.agents.reserve(&keys[MAX_ATTACHED]),
+            Err(AgentError::Cap)
+        ));
+    }
+}
+
+/// A row made after the loss was processed, and before the watcher saw the
+/// link back, is stale: the watcher's loss and the insert are ordered by the
+/// one lock.
+#[tokio::test]
+async fn a_row_made_while_the_link_is_down_is_stale_and_one_made_after_it_returns_is_fresh() {
+    let world = world();
+    let web = host("web");
+    let first = world.agents.start(request(&web)).await.unwrap();
+    world.agents.link_lost(&web);
+    let second = world.agents.start(request(&web)).await.unwrap();
+    assert!(row(&world.agents, &first).state.is_stale());
+    assert!(row(&world.agents, &second).state.is_stale());
+    world.agents.link_regained(&web);
+    let third = world.agents.start(request(&web)).await.unwrap();
+    assert!(!row(&world.agents, &third).state.is_stale());
+    assert!(row(&world.agents, &second).state.is_stale());
 }
