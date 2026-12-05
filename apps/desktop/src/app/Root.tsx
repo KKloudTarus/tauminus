@@ -267,18 +267,18 @@ export function Root({
             {/* Under an open file the sessions keep running, out of reach of focus. */}
             <div className="contents" inert={editing}>
               {active?.diff && inspector?.git ? (
-              diffProject?.path === active.diff.root && diffProject.host === active.host ? (
-                <GitDiffTab
-                  key={JSON.stringify([active.id, active.diff.revision])}
-                  git={inspector.git}
-                  project={active.project}
-                  path={active.diff.path}
-                  scope={active.diff.scope}
-                />
-              ) : (
-                <p>The project folder changed. Reopen the diff from Changes.</p>
-              )
-            ) : active ? (
+                diffProject?.path === active.diff.root && diffProject.host === active.host ? (
+                  <GitDiffTab
+                    key={JSON.stringify([active.id, active.diff.revision])}
+                    git={inspector.git}
+                    project={active.project}
+                    path={active.diff.path}
+                    scope={active.diff.scope}
+                  />
+                ) : (
+                  <p>The project folder changed. Reopen the diff from Changes.</p>
+                )
+              ) : active ? (
                 <div className="flex h-full min-h-0 flex-col">
                   <SplitBanner shell={shell} tabId={active.id} />
                   <WindowBar shell={shell} tabId={active.id} />
