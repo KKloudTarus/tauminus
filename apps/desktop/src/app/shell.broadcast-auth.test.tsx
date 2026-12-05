@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Broadcast at authentication prompts, against the fake shell's real screens:
 // no getter is mocked, so each test proves one rule of ADR 0012 on its own.
+import "@/app/styles.css";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
@@ -118,6 +119,63 @@ describe("broadcast at authentication prompts", () => {
     await app.vault.lock();
     await vi.waitFor(() => expect(ghost()).toBeUndefined());
   });
+
+  it.each(["terminal", "agent"] as const)(
+    "checks eligible history at marked %s and password prompts",
+    async (kind) => {
+      const recentCommands = vi.fn<(host: string) => Promise<string[]>>(async () => [
+        "Password: example",
+      ]);
+      const app = new AppShell({
+        sessions: fakeSessions,
+        hosts: fakeHosts(),
+        vault: fakeVault(),
+        history: { ...fakeHistory(), recentCommands },
+        userAgent: "test",
+        storage: localStorage,
+        root: document.documentElement,
+        clipboard: undefined,
+      });
+      shells.push(app);
+      await app.vault.create("correct horse");
+      app.workspace.newTab(
+        { ...HOME_TERMINAL, kind },
+        { kind: "local", project: "home", shell: "/bin/bash" },
+      );
+      const tab = app.workspace.activeTab!;
+      const pane = app.activeController()!;
+      await render(
+        <div style={{ width: 1000, height: 800 }}>
+          <PaneTree workspace={app.workspace} tab={tab} broadcast={app.broadcast} />
+        </div>,
+      );
+      await vi.waitFor(() => expect(pane.status.kind).toBe("running"));
+      // Running means open returned. Wait for xterm to parse the fake shell's
+      // initial prompt before injecting a marked command line into its buffer.
+      const buffer = pane.terminal.buffer.active;
+      const currentLine = () =>
+        buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true);
+      await vi.waitFor(() => expect(currentLine()?.trimEnd()).toBe("$"), { timeout: 5000 });
+      const screen = pane.terminal.element!.querySelector(".xterm-screen")!;
+      await vi.waitFor(() => {
+        expect(screen.getBoundingClientRect().height).toBeGreaterThan(100);
+        expect(screen.getBoundingClientRect().width).toBeGreaterThan(200);
+      });
+      const decorated = vi.spyOn(pane.terminal, "registerDecoration");
+      const suffix = () => screen.querySelector(".terminal-history-suggestion")?.textContent;
+      await write(pane, "\r\n\x1b]133;A\x07$ \x1b]133;B\x07Pass");
+      expect(currentLine()).toBe("$ Pass");
+      expect(pane.atSecretPrompt).toBe(false);
+      await vi.waitFor(() => expect(decorated.mock.calls.length > 0).toBe(kind === "terminal"));
+      await vi.waitFor(() =>
+        expect(suffix()).toBe(kind === "terminal" ? "word: example" : undefined),
+      );
+      expect(recentCommands.mock.calls.length > 0).toBe(kind === "terminal");
+      await write(pane, "word:");
+      expect(pane.atSecretPrompt).toBe(true);
+      await vi.waitFor(() => expect(suffix()).toBeUndefined());
+    },
+  );
 
   it("keeps a skipped source's list, then names a skipped authentication peer on accept", async () => {
     const { app, one, two } = await twoPanes();

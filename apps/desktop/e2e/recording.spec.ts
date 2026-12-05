@@ -201,7 +201,8 @@ test("records terminal output while a history decoration is visible and accepts 
   await expect(page.getByTestId("recording-status")).toBeVisible();
   await palette(page, "Broadcast input to every pane in this tab");
   await page.keyboard.type("echo sug");
-  await expect(page.locator(".terminal-history-suggestion")).toHaveText("gestion-needle");
+  await expect(panes.nth(1).locator(".terminal-history-suggestion")).toHaveText("gestion-needle");
+  await expect(panes.nth(0).locator(".terminal-history-suggestion")).toHaveCount(0);
   await expect(panes.nth(1).locator(".xterm-rows")).not.toContainText("suggestion-needle");
   await palette(page, "Record this pane, or stop recording it");
   await expect(page.getByTestId("recording-status")).toHaveCount(0);

@@ -21,6 +21,7 @@ import type { ZmodemClient, ZmodemView } from "@/ipc/zmodem.ts";
 // them a pane takes its size from the terminal inside it.
 import "@/app/styles.css";
 
+import { loadKeymap } from "@/features/keymap/editing.ts";
 import { ENTER_GUARD_MS } from "@/design/focus.ts";
 
 import { ACK_THRESHOLD_BYTES } from "./ack-batcher.ts";
@@ -199,6 +200,75 @@ describe("TerminalController with TerminalView", () => {
     echo("\x1b[?1049h");
     await vi.waitFor(() => expect(suffix()).toBeUndefined());
   });
+
+  it.each([
+    ["other", "ctrl+arrowright", "{Control>}{ArrowRight}{/Control}", "\x1b[1;5C"],
+    ["mac", "alt+arrowright", "{Alt>}{ArrowRight}{/Alt}", "\x1b[1;3C"],
+  ] as const)(
+    "keeps the %s word chord in the terminal with a saved app override",
+    async (platform, chord, keys, shellKey) => {
+      const { keymap, problems } = loadKeymap(
+        JSON.stringify({ [platform]: { "vault.open": [chord] } }),
+        platform,
+      );
+      expect(problems).toContainEqual({
+        action: "vault.open",
+        binding: chord,
+        reason: "passed to the terminal",
+      });
+      const { sessions, controller } = setup({
+        mac: platform === "mac",
+        suggestions: {
+          current: () => "db",
+          read: async () => ({ history: ["git status --short"], snippets: [] }),
+          subscribe: () => () => {},
+        },
+      });
+      controller.setKeyHandler((event) => keymap.match(event) !== undefined);
+      await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      controller.focus();
+      await userEvent.keyboard(keys);
+      await vi.waitFor(() => expect(sessions.session.write.mock.calls.flat()).toContain(shellKey));
+      sessions.events.onOutput(new TextEncoder().encode("\x1b]133;A\x07$ \x1b]133;B\x07git"));
+      await vi.waitFor(() =>
+        expect(document.querySelector(".terminal-history-suggestion")?.textContent).toBe(
+          " status --short",
+        ),
+      );
+      await userEvent.keyboard(keys);
+      await vi.waitFor(() => expect(sessions.session.write.mock.calls.flat()).toContain(" status"));
+    },
+  );
+
+  it.each(["prefix", "prompt"])(
+    "rejects an already visible suffix after its %s changes",
+    async (change) => {
+      const read = vi
+        .fn<() => Promise<{ history: string[]; snippets: string[] }>>()
+        .mockResolvedValueOnce({ history: ["git status"], snippets: [] })
+        .mockResolvedValue({ history: [], snippets: [] });
+      const { sessions, controller } = setup({
+        suggestions: { current: () => "host", read, subscribe: () => () => {} },
+      });
+      await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      const prompt = "\x1b]133;A\x07$ \x1b]133;B\x07git";
+      const write = (text: string) =>
+        new Promise<void>((resolve) => controller.terminal.write(text, resolve));
+      await write(prompt);
+      await vi.waitFor(() =>
+        expect(document.querySelector(".terminal-history-suggestion")?.textContent).toBe(" status"),
+      );
+      await write(change === "prefix" ? "x" : "\r\n" + prompt);
+      controller.focus();
+      await userEvent.keyboard("{End}");
+      await vi.waitFor(() => expect(sessions.session.write.mock.calls.flat()).toContain("\x1b[F"));
+      expect(sessions.session.write.mock.calls.flat()).not.toContain(" status");
+    },
+  );
 
   it("ignores delayed history after a new prompt even when the same prefix is echoed", async () => {
     let finish!: (data: { history: string[]; snippets: string[] }) => void;
