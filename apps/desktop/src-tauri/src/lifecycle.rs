@@ -88,21 +88,50 @@ pub(crate) const fn decide_minimize(
     }
 }
 
+/// State of the legacy X11 `XEmbed` system tray selection on Linux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux XEmbed tray variants")
+)]
+pub(crate) enum XEmbedTray {
+    /// No window owns `_NET_SYSTEM_TRAY_S<screen>`.
+    Absent,
+    /// Owned by an XEmbed-to-SNI proxy (such as KDE's `xembedsniproxy`), which
+    /// cannot display icons on its own without a registered SNI host.
+    SniProxy,
+    /// Owned by a standalone legacy system tray.
+    Standalone,
+}
+
 /// Pure decision for whether the desktop environment offers a usable system tray.
 ///
 /// On macOS and Windows a tray is part of the OS shell. On Linux, constructing
 /// an appindicator icon can succeed even when a `StatusNotifier` watcher has no
-/// registered display host and no legacy `XEmbed` tray selection owner exists,
-/// so we require affirmative host presence before hiding into the tray.
+/// registered display host and only KDE's `xembedsniproxy` owns the `XEmbed`
+/// selection. Require either a registered SNI host or a standalone `XEmbed` tray.
 pub(crate) const fn detect_tray_host_available(
     is_linux: bool,
     has_sni_host: bool,
-    has_xembed_tray: bool,
+    xembed: XEmbedTray,
 ) -> bool {
     if !is_linux {
         return true;
     }
-    has_sni_host || has_xembed_tray
+    has_sni_host || matches!(xembed, XEmbedTray::Standalone)
+}
+
+/// Returns `true` when an `XEmbed` selection owner's `WM_CLASS` or `WM_NAME`
+/// identifies an XEmbed-to-SNI proxy (such as KDE's `xembedsniproxy`), which
+/// cannot display tray icons on its own without a registered SNI host.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux tray probe")
+)]
+pub(crate) fn is_xembed_proxy_window(class_or_name: &str) -> bool {
+    class_or_name
+        .to_ascii_lowercase()
+        .contains("xembedsniproxy")
 }
 
 /// Parses a D-Bus boolean property reply (`IsStatusNotifierHostRegistered`)
@@ -177,32 +206,56 @@ fn sni_host_registered(bus_name: &str) -> bool {
 }
 
 /// Checks whether a legacy X11 `XEmbed` system tray owns the
-/// `_NET_SYSTEM_TRAY_S<screen>` selection.
+/// `_NET_SYSTEM_TRAY_S<screen>` selection, and whether that owner is an
+/// XEmbed-to-SNI proxy rather than a standalone tray display.
 #[cfg(target_os = "linux")]
-fn xembed_tray_present() -> bool {
+fn xembed_tray_status() -> XEmbedTray {
     use x11rb::connection::Connection as _;
-    use x11rb::protocol::xproto::ConnectionExt as _;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
 
     if std::env::var_os("DISPLAY").is_none() {
-        return false;
+        return XEmbedTray::Absent;
     }
     let Ok((conn, screen_num)) = x11rb::connect(None) else {
-        return false;
+        return XEmbedTray::Absent;
     };
     let atom_name = format!("_NET_SYSTEM_TRAY_S{screen_num}");
     let Ok(cookie) = conn.intern_atom(true, atom_name.as_bytes()) else {
-        return false;
+        return XEmbedTray::Absent;
     };
     let Ok(reply) = cookie.reply() else {
-        return false;
+        return XEmbedTray::Absent;
     };
     if reply.atom == x11rb::NONE {
-        return false;
+        return XEmbedTray::Absent;
     }
-    conn.get_selection_owner(reply.atom)
+    let Some(owner) = conn
+        .get_selection_owner(reply.atom)
         .ok()
         .and_then(|cookie| cookie.reply().ok())
-        .is_some_and(|owner| owner.owner != x11rb::NONE)
+        .map(|reply| reply.owner)
+        .filter(|&id| id != x11rb::NONE)
+    else {
+        return XEmbedTray::Absent;
+    };
+
+    let wm_class = conn
+        .get_property(false, owner, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| String::from_utf8_lossy(&reply.value).into_owned())
+        .unwrap_or_default();
+    let wm_name = conn
+        .get_property(false, owner, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 256)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| String::from_utf8_lossy(&reply.value).into_owned())
+        .unwrap_or_default();
+    if is_xembed_proxy_window(&wm_class) || is_xembed_proxy_window(&wm_name) {
+        XEmbedTray::SniProxy
+    } else {
+        XEmbedTray::Standalone
+    }
 }
 
 /// Probes whether the current OS session provides a usable tray host.
@@ -212,12 +265,16 @@ pub(crate) fn probe_tray_host() -> bool {
         let has_sni_host = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
             && (sni_host_registered("org.kde.StatusNotifierWatcher")
                 || sni_host_registered("org.freedesktop.StatusNotifierWatcher"));
-        let has_xembed = !has_sni_host && xembed_tray_present();
-        detect_tray_host_available(true, has_sni_host, has_xembed)
+        let xembed = if has_sni_host {
+            XEmbedTray::Absent
+        } else {
+            xembed_tray_status()
+        };
+        detect_tray_host_available(true, has_sni_host, xembed)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        detect_tray_host_available(false, false, false)
+        detect_tray_host_available(false, false, XEmbedTray::Absent)
     }
 }
 
@@ -468,6 +525,8 @@ pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
     match builder.build(app) {
         Ok(_tray) => {
             app.state::<LifecycleState>().set_tray_status(true, false);
+            #[cfg(target_os = "linux")]
+            spawn_linux_tray_monitor(app.handle().clone());
         }
         Err(error) => {
             tracing::warn!(%error, "system tray is unavailable; falling back to minimize");
@@ -475,6 +534,28 @@ pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
                 .set_tray_status(false, cfg!(target_os = "linux"));
         }
     }
+}
+
+/// Polls Linux tray host availability periodically while the app runs so
+/// tooltips and Settings update promptly if the desktop tray disappears.
+#[cfg(target_os = "linux")]
+fn spawn_linux_tray_monitor<R: Runtime>(app: AppHandle<R>) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+        // Skip the immediate tick; setup_tray just probed.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let lifecycle = app.state::<LifecycleState>();
+            if lifecycle.is_quitting() {
+                break;
+            }
+            let available = tokio::task::spawn_blocking(probe_tray_host)
+                .await
+                .unwrap_or(false);
+            lifecycle.set_tray_status(available, !available);
+        }
+    });
 }
 
 /// Restores, unminimizes, and focuses the main window without touching sessions.
@@ -740,15 +821,30 @@ mod tests {
     }
 
     #[test]
-    fn linux_tray_availability_distinguishes_registered_host_xembed_and_watcher_without_host() {
+    fn linux_tray_availability_distinguishes_registered_host_xembed_proxy_and_no_host() {
         // Non-Linux OSes provide a native shell tray.
-        assert!(detect_tray_host_available(false, false, false));
+        assert!(detect_tray_host_available(false, false, XEmbedTray::Absent));
         // Linux with a registered StatusNotifier host.
-        assert!(detect_tray_host_available(true, true, false));
-        // Linux with an XEmbed selection owner only (no SNI host).
-        assert!(detect_tray_host_available(true, false, true));
+        assert!(detect_tray_host_available(true, true, XEmbedTray::Absent));
+        // Linux with a standalone XEmbed tray (not a proxy).
+        assert!(detect_tray_host_available(
+            true,
+            false,
+            XEmbedTray::Standalone
+        ));
+        // Linux where KDE's xembedsniproxy owns the selection, but no SNI host is registered.
+        assert!(!detect_tray_host_available(
+            true,
+            false,
+            XEmbedTray::SniProxy
+        ));
         // Linux with a watcher running but no registered host and no XEmbed owner.
-        assert!(!detect_tray_host_available(true, false, false));
+        assert!(!detect_tray_host_available(true, false, XEmbedTray::Absent));
+
+        assert!(is_xembed_proxy_window("xembedsniproxy\0xembedsniproxy\0"));
+        assert!(is_xembed_proxy_window("XEmbedSNIProxy"));
+        assert!(!is_xembed_proxy_window("trayer\0panel\0"));
+        assert!(!is_xembed_proxy_window(""));
     }
 
     #[test]

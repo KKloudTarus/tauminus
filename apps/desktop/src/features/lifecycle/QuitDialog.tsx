@@ -25,6 +25,7 @@ export interface QuitDialogProps {
  * initial focus and "Quit tauminus" is the danger button.
  */
 export function QuitDialog({ impact, onKeepRunning, onConfirmQuit }: QuitDialogProps) {
+  const transfersLoading = impact.transfersStatus.kind === "loading";
   return (
     <Dialog
       size="sm"
@@ -33,7 +34,13 @@ export function QuitDialog({ impact, onKeepRunning, onConfirmQuit }: QuitDialogP
       onClose={onKeepRunning}
       footer={
         <>
-          <Button variant="danger" icon={<Power />} onClick={onConfirmQuit}>
+          <Button
+            variant="danger"
+            icon={<Power />}
+            disabled={transfersLoading}
+            {...(transfersLoading ? { reason: "Waiting for active SFTP transfers to load" } : {})}
+            onClick={onConfirmQuit}
+          >
             Quit tauminus
           </Button>
           <Button variant="primary" data-autofocus onClick={onKeepRunning}>
@@ -67,7 +74,10 @@ export function QuitDialog({ impact, onKeepRunning, onConfirmQuit }: QuitDialogP
             {impact.transfersStatus.kind === "error" && (
               <li className="flex items-center gap-2">
                 <WarningCircle className="shrink-0 text-danger" />
-                <span>Could not check active SFTP transfers: {impact.transfersStatus.message}</span>
+                <span>
+                  Could not check active SFTP transfers: {impact.transfersStatus.message}. Quitting
+                  may stop active transfers.
+                </span>
               </li>
             )}
             {impact.transfersStatus.kind === "ready" && impact.activeTransfers > 0 && (

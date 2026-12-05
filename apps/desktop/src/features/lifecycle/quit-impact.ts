@@ -6,8 +6,8 @@
 // Computes what stops on This computer (local terminal and agent tabs, active
 // port forwards, active transfers, plain SSH sessions per host) and what
 // happens on remote hosts with tmux or Herdr (kept only when connected and
-// confirmed by current per-connection runtime evidence; offline or rescanning
-// hosts always state last seen and unknown state).
+// confirmed by current per-runtime evidence; offline or rescanning hosts
+// retain their last confirmed runtime and state last seen / unknown).
 
 import type { HostInventory } from "@/features/hosts/inventory-store.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
@@ -15,6 +15,11 @@ import type { Tab } from "@/features/workspace/workspace.ts";
 import type { HostView, LinkView, SessionSpec, TransferView } from "@/ipc/index.ts";
 
 export type PersistentRuntime = "tmux" | "herdr";
+
+export interface LastConfirmedRuntime {
+  readonly runtime: PersistentRuntime;
+  readonly observedMs: number;
+}
 
 export type QuitTransfersState =
   | { readonly kind: "loading" }
@@ -60,6 +65,8 @@ export interface QuitImpactInput {
   readonly hosts: readonly HostView[];
   readonly links: ReadonlyMap<string, LinkView>;
   readonly inventory: ReadonlyMap<string, HostInventory>;
+  /** Last confirmed persistent runtime per host (for offline Herdr/tmux retention). */
+  readonly lastConfirmed?: ReadonlyMap<string, LastConfirmedRuntime>;
   readonly activeForwards: number;
   readonly transfers: readonly TransferView[] | QuitTransfersState;
   /** Custom formatter for `last seen <time>` timestamps (defaults to local HH:MM). */
@@ -100,13 +107,24 @@ function activeTransferCount(transfers: readonly TransferView[]): number {
   return count;
 }
 
+function hasSettledCleanInventory(inventory: HostInventory | undefined): boolean {
+  return Boolean(
+    inventory &&
+    !inventory.scanning &&
+    !inventory.error &&
+    inventory.view &&
+    !inventory.view.failure,
+  );
+}
+
 /**
- * Affirmative current runtime evidence for a connected host:
- * 1. First checks the live connection's verified `HostSnapshot` (`link.runtimes`),
- *    which covers both Herdr and tmux immediately on connect.
- * 2. Otherwise checks a fresh, non-scanning, error-free `SessionInventoryView`.
- *    While `inventory.scanning` is true (e.g. right after reconnect), stale
- *    pre-disconnect inventory is never treated as confirmed.
+ * Affirmative current runtime evidence for a connected host, evaluated per runtime:
+ * - **Herdr:** confirmed by the live connection's `HostSnapshot` (`link.runtimes`)
+ *   or by a settled clean inventory scan reporting Herdr running.
+ * - **tmux:** when a settled clean inventory scan exists, it is authoritative
+ *   (so a newer no-server rescan overrides an older connection snapshot). While
+ *   a rescan is in flight (`inventory.scanning === true`), stale pre-disconnect
+ *   inventory is never treated as confirmed.
  */
 function confirmedRunningRuntime(
   link: LinkView | undefined,
@@ -115,22 +133,33 @@ function confirmedRunningRuntime(
   if (link?.kind !== "connected") return undefined;
 
   const linkRuntimes = link.runtimes ?? [];
-  if (linkRuntimes.includes("herdr")) return "herdr";
-  if (linkRuntimes.includes("tmux")) return "tmux";
+  const settledClean = hasSettledCleanInventory(inventory);
+  const view = settledClean ? inventory?.view : undefined;
+  const hasSessions = (view?.sessions.length ?? 0) > 0;
 
+  // Herdr: verified from the live connection snapshot or settled clean inventory.
+  if (
+    linkRuntimes.includes("herdr") ||
+    view?.runtimes.some(
+      (r) => r.kind === "herdr" && (r.state === "running" || (r.state !== "absent" && hasSessions)),
+    )
+  ) {
+    return "herdr";
+  }
+
+  // tmux: a settled clean inventory scan is the freshest authority and overrides
+  // any earlier connection snapshot if tmux stopped while SSH stayed up.
+  if (view) {
+    const tmuxRunning = view.runtimes.some(
+      (r) => r.kind === "tmux" && (r.state === "running" || (r.state !== "absent" && hasSessions)),
+    );
+    return tmuxRunning ? "tmux" : undefined;
+  }
+
+  // While a rescan is running after reconnect, wait for it rather than claiming confirmed.
   if (inventory?.scanning) return undefined;
-  if (inventory?.error) return undefined;
-  const view = inventory?.view;
-  if (!view || view.failure) return undefined;
-  const hasSessions = view.sessions.length > 0;
-  const herdr = view.runtimes.find(
-    (r) => r.kind === "herdr" && (r.state === "running" || (r.state !== "absent" && hasSessions)),
-  );
-  if (herdr) return "herdr";
-  const tmux = view.runtimes.find(
-    (r) => r.kind === "tmux" && (r.state === "running" || (r.state !== "absent" && hasSessions)),
-  );
-  if (tmux) return "tmux";
+
+  if (linkRuntimes.includes("tmux")) return "tmux";
   return undefined;
 }
 
@@ -142,6 +171,7 @@ function knownPersistentRuntime(
   host: HostView,
   inventory: HostInventory | undefined,
   hasPersistentPane: boolean,
+  lastConfirmed: LastConfirmedRuntime | undefined,
 ): PersistentRuntime | undefined {
   const runtimes = inventory?.view?.runtimes ?? [];
   const hasKnownSessions = (inventory?.view?.sessions.length ?? 0) > 0;
@@ -155,6 +185,7 @@ function knownPersistentRuntime(
       r.kind === "tmux" && (r.state === "running" || (r.state !== "absent" && hasKnownSessions)),
   );
   if (tmux) return "tmux";
+  if (lastConfirmed) return lastConfirmed.runtime;
   if (hasPersistentPane || host.joinsTmux) return "tmux";
   return undefined;
 }
@@ -165,12 +196,10 @@ function confirmedNoRunningServer(
   inventory: HostInventory | undefined,
 ): boolean {
   if (link?.kind !== "connected") return false;
-  if ((link.runtimes ?? []).length > 0) return false;
-  if (inventory?.scanning) return false;
-  if (inventory?.error) return false;
+  if ((link.runtimes ?? []).includes("herdr")) return false;
+  if (!hasSettledCleanInventory(inventory)) return false;
   const view = inventory?.view;
-  if (!view || view.failure) return false;
-  if (view.sessions.length > 0) return false;
+  if (!view || view.sessions.length > 0) return false;
   return !view.runtimes.some(
     (r) => (r.kind === "tmux" || r.kind === "herdr") && r.state === "running",
   );
@@ -192,10 +221,6 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
       if (!spec) continue;
       if (spec.kind === "host") {
         const saved = hostById.get(spec.hostId);
-        // Honor the mode established when the pane opened:
-        // - `plain === true`: explicitly opened as plain SSH (or host had joinsTmux off at launch).
-        // - `plain === false`: launched into tmux.
-        // - `plain === undefined`: fall back to host.joinsTmux for legacy specs.
         const isPlainSsh = spec.plain === true || (spec.plain === undefined && !saved?.joinsTmux);
         if (isPlainSsh) {
           const hostName = saved?.label ?? spec.label;
@@ -239,6 +264,7 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
     const inv = input.inventory.get(host.id);
     const link = input.links.get(host.id);
     const hasPersistentPane = hostsWithPersistentPanes.has(host.id);
+    const lastConfirmed = input.lastConfirmed?.get(host.id);
 
     const confirmed = confirmedRunningRuntime(link, inv);
     if (confirmed) {
@@ -252,11 +278,11 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
       continue;
     }
 
-    const runtime = knownPersistentRuntime(host, inv, hasPersistentPane);
+    const runtime = knownPersistentRuntime(host, inv, hasPersistentPane, lastConfirmed);
     if (!runtime) continue;
 
     const sinceMs = link?.kind === "unreachable" ? link.sinceMs : null;
-    const lastSeenMs = sinceMs ?? inv?.view?.scannedMs ?? null;
+    const lastSeenMs = sinceMs ?? inv?.view?.scannedMs ?? lastConfirmed?.observedMs ?? null;
     unknown.push({
       hostId: host.id,
       hostName: host.label,

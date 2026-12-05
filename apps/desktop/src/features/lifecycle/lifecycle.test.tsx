@@ -473,23 +473,32 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
     await shell.settings.load();
     await render(<Root shell={shell} />);
 
-    // Delayed lookup: shows loading state instead of silently omitting transfers.
+    // Delayed lookup: shows loading state and disables Quit until transfers are known.
     shell.openQuitDialog();
     await expect.element(page.getByText("Checking active SFTP transfers…")).toBeVisible();
+    const quitWhileLoading = page.getByRole("button", { name: "Quit tauminus" });
+    await expect.element(quitWhileLoading).toHaveAttribute("aria-disabled", "true");
 
     resolveFirst?.([activeTransfer]);
     await expect.element(page.getByText("1 running SFTP transfer")).toBeVisible();
+    await expect.element(quitWhileLoading).not.toHaveAttribute("aria-disabled", "true");
 
     // Live refresh while dialog remains open: completed transfer drops the count.
     await expect.poll(() => call, { timeout: 2500 }).toBeGreaterThanOrEqual(2);
     await expect.poll(() => shell.quitImpact().activeTransfers).toBe(0);
 
-    // Re-opening resets state and reports lookup errors honestly.
+    // Re-opening resets state, reports lookup errors with warning, and allows deliberate Quit.
     shell.closeQuitDialog();
     shell.openQuitDialog();
     await expect
-      .element(page.getByText("Could not check active SFTP transfers: SFTP queue offline"))
+      .element(
+        page.getByText(
+          "Could not check active SFTP transfers: SFTP queue offline. Quitting may stop active transfers.",
+        ),
+      )
       .toBeVisible();
+    const quitOnError = page.getByRole("button", { name: "Quit tauminus" });
+    await expect.element(quitOnError).not.toHaveAttribute("aria-disabled", "true");
   });
 
   it("classifies joinsTmux hosts vs explicit plain SSH and requires confirmed runtime evidence", async () => {
@@ -815,5 +824,84 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
     expect(impact.keeping.some((h) => h.hostId === "h-reconn")).toBe(false);
     // Connected Herdr-only host is listed as keeping its Herdr session running.
     await expect.element(page.getByText("herdr-box: herdr session keeps running")).toBeVisible();
+  });
+
+  it("overrides older connection tmux snapshot after a no-server rescan and keeps offline Herdr hosts visible", async () => {
+    const stoppedTmuxHost: HostView = { ...makeHost("h-stopped", "stopped-tmux"), joinsTmux: true };
+    const offlineHerdrHost: HostView = makeHost("h-herdr-off", "herdr-offline");
+
+    const impact = computeQuitImpact({
+      tabs: [],
+      specOf: () => undefined,
+      hosts: [stoppedTmuxHost, offlineHerdrHost],
+      links: new Map<string, LinkView>([
+        // Initial connection snapshot had tmux, but a newer settled scan says tmux stopped.
+        ["h-stopped", { kind: "connected", runtimes: ["tmux"] }],
+        // Previously confirmed Herdr-only host is now unreachable.
+        [
+          "h-herdr-off",
+          { kind: "unreachable", sinceMs: 1_700_000_000_000, reason: "network down" },
+        ],
+      ]),
+      inventory: new Map([
+        [
+          "h-stopped",
+          {
+            scanning: false,
+            error: undefined,
+            view: {
+              scanning: false,
+              scannedMs: 1_700_000_005_000,
+              runtimes: [{ kind: "tmux", state: "notRunning", version: "3.4" }],
+              sessions: [],
+              skipped: 0,
+              unassigned: 0,
+              new: 0,
+              failure: null,
+            },
+          },
+        ],
+      ]),
+      lastConfirmed: new Map([
+        ["h-herdr-off", { runtime: "herdr", observedMs: 1_700_000_000_000 }],
+      ]),
+      activeForwards: 0,
+      transfers: [],
+      formatTime: () => "16:45",
+    });
+
+    await render(<QuitDialog impact={impact} onKeepRunning={() => {}} onConfirmQuit={() => {}} />);
+    // Newer no-server rescan overrides the older connection tmux snapshot.
+    expect(impact.keeping.some((h) => h.hostId === "h-stopped")).toBe(false);
+    // Offline Herdr-only host retains its last confirmed runtime and shows last seen / unknown.
+    await expect
+      .element(page.getByText("herdr-offline: last seen 16:45, state unknown until reconnect"))
+      .toBeVisible();
+  });
+
+  it("preserves live window maximize state across tray availability changes and Quit cancellation", async () => {
+    const { shell, lifecycle, settings } = makeShell({
+      trayAvailable: true,
+      linuxTrayFallback: false,
+    });
+    await shell.settings.load();
+    const updated = await settings.set("workspace.closeButton", "quit");
+    shell.settings.take(updated);
+
+    await render(<Root shell={shell} />);
+    // Start unmaximized -> maximize the window.
+    await userEvent.click(page.getByRole("button", { name: "Maximize" }));
+    await expect.element(page.getByRole("button", { name: "Restore down" })).toBeVisible();
+
+    // Lose the tray while maximized.
+    lifecycle.setTrayAvailable(false, true);
+    await expect.poll(() => shell.getState().lifecycleStatus.trayAvailable).toBe(false);
+
+    // Close with Quit configured -> Keep running: maximize state must remain "Restore down".
+    await userEvent.click(page.getByRole("button", { name: "Quit Tauminus" }));
+    await expect.element(page.getByRole("dialog", { name: "Quit tauminus?" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Keep running" }));
+
+    await expect.element(page.getByRole("button", { name: "Restore down" })).toBeVisible();
   });
 });

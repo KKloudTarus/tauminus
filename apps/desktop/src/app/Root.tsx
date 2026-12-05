@@ -79,6 +79,7 @@ export function Root({
     quitDialogOpen,
     quitTransfers,
     hostLinks,
+    lastConfirmedRuntimes,
     windowMaximized,
     lifecycleStatus,
     closeBehavior,
@@ -360,6 +361,7 @@ export function Root({
             hosts: hostSnapshot.view.hosts,
             links: hostLinks,
             inventory: inventorySnapshot ?? new Map(),
+            lastConfirmed: lastConfirmedRuntimes,
             activeForwards: forwardsSnapshot
               ? Array.from(forwardsSnapshot.running.values()).filter((f) => f.port !== null).length
               : 0,

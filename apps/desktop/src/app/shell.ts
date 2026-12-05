@@ -122,6 +122,7 @@ import {
   effectiveMinimizeBehavior,
 } from "@/features/settings-dialog/readers.ts";
 import {
+  type LastConfirmedRuntime,
   type QuitImpact,
   type QuitTransfersState,
   computeQuitImpact,
@@ -224,6 +225,8 @@ interface ShellState {
   minimizeBehavior: MinimizeBehavior;
   /** Latest host link statuses by host id, for the Quit impact list. */
   hostLinks: ReadonlyMap<string, LinkView>;
+  /** Last confirmed persistent runtime per host, kept so offline Herdr/tmux hosts show last seen. */
+  lastConfirmedRuntimes: ReadonlyMap<string, LastConfirmedRuntime>;
   /** Current transfer lookup state while the Quit dialog is open. */
   quitTransfers: QuitTransfersState;
 }
@@ -493,6 +496,7 @@ export class AppShell {
       closeBehavior: "tray",
       minimizeBehavior: "taskbar",
       hostLinks: new Map(),
+      lastConfirmedRuntimes: new Map(),
       quitTransfers: { kind: "ready", transfers: [] },
     };
     this.settings = new SettingsHub(
@@ -511,14 +515,17 @@ export class AppShell {
           this.openQuitDialog();
         } else if (event.kind === "maximizedChanged") {
           if (this.#state.windowMaximized !== event.maximized) {
-            this.#set({ ...this.#state, windowMaximized: event.maximized });
+            this.#set({
+              ...this.#state,
+              windowMaximized: event.maximized,
+              lifecycleStatus: {
+                ...this.#state.lifecycleStatus,
+                maximized: event.maximized,
+              },
+            });
           }
         } else if (event.kind === "trayAvailabilityChanged") {
-          this.#applyLifecycleStatus({
-            ...this.#state.lifecycleStatus,
-            trayAvailable: event.trayAvailable,
-            linuxTrayFallback: event.linuxTrayFallback,
-          });
+          this.#applyTrayAvailability(event.trayAvailable, event.linuxTrayFallback);
         }
       });
       void options.lifecycle.status().then(
@@ -2912,6 +2919,23 @@ export class AppShell {
     });
   }
 
+  /** Updates tray availability without overwriting live window maximize state. */
+  #applyTrayAvailability(trayAvailable: boolean, linuxTrayFallback: boolean): void {
+    const closeBehavior = effectiveCloseBehavior(this.settings.views, trayAvailable);
+    const minimizeBehavior = effectiveMinimizeBehavior(this.settings.views, trayAvailable);
+    this.#set({
+      ...this.#state,
+      lifecycleStatus: {
+        ...this.#state.lifecycleStatus,
+        trayAvailable,
+        linuxTrayFallback,
+        maximized: this.#state.windowMaximized,
+      },
+      closeBehavior,
+      minimizeBehavior,
+    });
+  }
+
   #syncWindowBehaviors(): void {
     const trayAvailable = this.#state.lifecycleStatus.trayAvailable;
     const closeBehavior = effectiveCloseBehavior(this.settings.views, trayAvailable);
@@ -2946,7 +2970,20 @@ export class AppShell {
         (link) => {
           const next = new Map(this.#state.hostLinks);
           next.set(id, link);
-          this.#set({ ...this.#state, hostLinks: next });
+          let lastConfirmedRuntimes = this.#state.lastConfirmedRuntimes;
+          if (link.kind === "connected" && link.runtimes && link.runtimes.length > 0) {
+            const runtime = link.runtimes.includes("herdr")
+              ? "herdr"
+              : link.runtimes.includes("tmux")
+                ? "tmux"
+                : undefined;
+            if (runtime) {
+              const updated = new Map(lastConfirmedRuntimes);
+              updated.set(id, { runtime, observedMs: Date.now() });
+              lastConfirmedRuntimes = updated;
+            }
+          }
+          this.#set({ ...this.#state, hostLinks: next, lastConfirmedRuntimes });
         },
         () => {},
       );
@@ -3045,7 +3082,15 @@ export class AppShell {
   toggleWindowMaximize(): void {
     if (!this.lifecycle) return;
     void this.lifecycle.toggleMaximize().then(
-      (windowMaximized) => this.#set({ ...this.#state, windowMaximized }),
+      (windowMaximized) =>
+        this.#set({
+          ...this.#state,
+          windowMaximized,
+          lifecycleStatus: {
+            ...this.#state.lifecycleStatus,
+            maximized: windowMaximized,
+          },
+        }),
       (error: unknown) => console.warn("window maximize failed", error),
     );
   }
@@ -3076,6 +3121,7 @@ export class AppShell {
       hosts: this.hosts.getSnapshot().view.hosts,
       links: this.#state.hostLinks,
       inventory: this.inventory?.getSnapshot() ?? new Map(),
+      lastConfirmed: this.#state.lastConfirmedRuntimes,
       activeForwards,
       transfers: this.#state.quitTransfers,
       ...(formatTime ? { formatTime } : {}),
