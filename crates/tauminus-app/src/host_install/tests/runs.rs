@@ -565,6 +565,39 @@ async fn nothing_changed_while_the_channel_opens_sends_the_command() {
     assert_eq!(r.host.refused.load(Ordering::SeqCst), 0);
 }
 
+/// The guard of the second writing step finds the system directories changed since the plan (an
+/// admin retargeted `/sbin` during `apt-get update`): it exits with its fixed status, the step
+/// does not run, and the run ends with the fixed message that says to build the plan again.
+#[tokio::test]
+async fn system_directories_that_changed_during_the_index_refresh_stop_the_write_with_a_fixed_message()
+ {
+    let r = rig(FACTS_APT_USER).checked().await;
+    let plan = r.plan().await.unwrap();
+    let changed = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&changed);
+    r.host.on_step(move |words| {
+        if words.iter().any(|w| w == "update") {
+            flag.store(true, Ordering::SeqCst);
+            Reply::Exit(0, "")
+        } else if words.iter().any(|w| w == "install") && flag.load(Ordering::SeqCst) {
+            Reply::Exit(98, "tauminus-path-changed\n")
+        } else {
+            Reply::Exit(0, "")
+        }
+    });
+    let status = r.run(&plan.id).await.unwrap();
+    assert_eq!(
+        outcome_of(&status),
+        Outcome::Failed {
+            cause: FailCause::PathChanged,
+            exit: Some(98)
+        }
+    );
+    assert!(!status.ready);
+    let shown = status.outcome.unwrap().message;
+    assert!(shown.contains("Build the plan again"), "{shown}");
+}
+
 #[tokio::test]
 async fn a_tmux_that_appears_during_the_index_refresh_stops_the_write_with_a_fixed_message() {
     let r = rig(FACTS_APT_USER).checked().await;

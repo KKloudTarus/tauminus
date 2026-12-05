@@ -696,6 +696,12 @@ fn after_call(
         {
             Step::Failed((FailCause::ManagedOutside, output.code))
         }
+        // The guard found the system directories or the programs of the approved command changed.
+        Ok(Ok(Run::Finished(output)))
+            if step.role == StepRole::Install && output.code == Some(facts::PATH_CHANGED_EXIT) =>
+        {
+            Step::Failed((FailCause::PathChanged, output.code))
+        }
         Ok(Ok(Run::Finished(output))) => {
             let cause = if step.role == StepRole::SudoCheck {
                 FailCause::NeedsRoot

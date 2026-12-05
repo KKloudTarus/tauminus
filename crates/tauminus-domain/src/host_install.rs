@@ -376,6 +376,9 @@ pub enum FailCause {
     /// A tmux that no package manager owns was on the host when a writing step was about to
     /// run. The step did not run.
     ManagedOutside,
+    /// The guard of a writing step found the host's system directories, or a program of the
+    /// approved command, different from what the plan approved. The step did not run.
+    PathChanged,
 }
 
 impl FailCause {
@@ -387,6 +390,9 @@ impl FailCause {
             Self::NotFoundAfter => "The install finished but tmux is not on the host's PATH.",
             Self::ManagedOutside => {
                 "A tmux that no package manager owns was found just before the install wrote a package, so that step did not run."
+            }
+            Self::PathChanged => {
+                "The host's system directories changed since the plan, so that step did not run. Build the plan again."
             }
         }
     }

@@ -251,17 +251,19 @@ fn tmux_loop(each: &str, skipped: &str) -> String {
 n=0
 NL='
 '
-# `consider PATH` adds a candidate that exists. A path with a control character, a tab or a space
-# could forge a record: it is never printed. It could also be a manual copy, so the read says it
-# skipped one and the plan is refused.
+# `consider PATH` adds a candidate that exists. Whether it exists comes first, quoted: a `PATH` entry
+# with a space or a control character where there is no tmux is not a copy and is ignored. A copy
+# that does exist at a path with a control character, a tab or a space could forge a record: it is
+# never printed, and since it could be a manual copy the read says it skipped one and the plan is
+# refused.
 consider() {{
   q=$1
   case "$q" in /*) ;; *) return;; esac
-  case "$q" in *[[:cntrl:][:space:]]*) {skipped}; return;; esac
   # Whether the path exists needs no permission on the file: a copy this account cannot run or
   # read (mode 0700 owned by root) is still a copy that a package step would overwrite.
   [ -e "$q" ] || [ -L "$q" ] || return
   [ -d "$q" ] && return
+  case "$q" in *[[:cntrl:][:space:]]*) {skipped}; return;; esac
   i=1
   dupe=''
   while [ "$i" -le "$n" ]; do
@@ -326,6 +328,57 @@ done
 /// The exit status of a writing step that found a tmux no package manager owns.
 pub(super) const MANAGED_OUTSIDE_EXIT: i32 = 97;
 
+/// The exit status of a writing step whose guard found the host's system directories or the
+/// programs of the approved command different from what the plan approved.
+pub(super) const PATH_CHANGED_EXIT: i32 = 98;
+
+/// The guard's check that the host is what the approved command was built from. The words of the
+/// step are `[sudo -n] <env> -i PATH=<approved> [VAR=value ...] <program> <args>`. The guard
+/// validates exactly what those words will use, and stops before the write otherwise:
+///
+/// - the `PATH` it derives now (`PRIV_PATH`, the canonical verified directories) must be IDENTICAL
+///   to the approved one, same directories in the same order, and each approved directory must
+///   resolve with `readlink -f` to itself. A retarget of `/sbin` during an earlier step of the plan
+///   changes it, and the old target (which the approved `PATH` names and a root hook would search)
+///   is never judged by looking at the new one;
+/// - `sudo`, `env` and the manager are each a regular file at the canonical path the words name,
+///   root's and closed with every directory above it.
+const GUARD_SH: &str = r#"approved_ok() {
+  _progs=''
+  case "${1:-}" in */sudo) _progs=$1; [ "${2:-}" = -n ] || return 1; shift 2;; esac
+  [ -n "${1:-}" ] || return 1
+  _progs="$_progs $1"
+  shift
+  [ "${1:-}" = -i ] || return 1
+  shift
+  case "${1:-}" in PATH=*) _ap=${1#PATH=};; *) return 1;; esac
+  shift
+  while :; do case "${1:-}" in [A-Za-z_]*=*) shift;; *) break;; esac; done
+  [ -n "${1:-}" ] || return 1
+  _progs="$_progs $1"
+  [ "$PRIV_PATH" = "$_ap" ] || return 1
+  _rest=$_ap
+  while :; do
+    _dir=${_rest%%:*}
+    case "$_rest" in *:*) _rest=${_rest#*:}; _more=1;; *) _rest=''; _more='';; esac
+    _res=$(tl readlink -f -- "$T$_dir" 2>/dev/null && printf x) || return 1
+    _res=${_res%x}
+    case "$_res" in *"$NL") _res=${_res%"$NL"};; esac
+    [ "$_res" = "$T$_dir" ] || return 1
+    [ -n "$_more" ] || break
+  done
+  set -f
+  for _p in $_progs; do
+    case "$_p" in "$T"/*) _rel=${_p#"$T"};; *) return 1;; esac
+    _res=$(tl readlink -f -- "$T$_rel" 2>/dev/null && printf x) || return 1
+    _res=${_res%x}
+    case "$_res" in *"$NL") _res=${_res%"$NL"};; esac
+    [ "$_res" = "$T$_rel" ] && [ -f "$T$_rel" ] && chain "$T$_rel" || return 1
+  done
+  set +f
+}
+"#;
+
 /// The script of a writing step. It looks at every tmux the host has, with the same check as the
 /// facts read, and runs the step only if none is a manual copy: the check and the act are one
 /// remote action, so a binary that appeared since the plan was built (during an index refresh)
@@ -336,7 +389,7 @@ pub(super) fn guarded_step_script() -> String {
     );
     let refused = format!("echo tauminus-managed-outside; exit {MANAGED_OUTSIDE_EXIT}");
     format!(
-        "{head}\n{BOOTSTRAP_SH}if ! bootstrap_ok; then {refused}; fi\n{CLASSIFY_SH}\n{}{tail}",
+        "{head}\n{BOOTSTRAP_SH}if ! bootstrap_ok; then {refused}; fi\n{GUARD_SH}if ! approved_ok \"$@\"; then echo tauminus-path-changed; exit {PATH_CHANGED_EXIT}; fi\n{CLASSIFY_SH}\n{}{tail}",
         tmux_loop(&each, &refused),
         head = super::commands::STEP_HEAD,
         tail = super::commands::STEP_TAIL,
@@ -1764,6 +1817,7 @@ mod tests {
                 "ls",
                 "mkfifo",
                 "rm",
+                "env",
             ] {
                 let found = ["/usr/bin", "/bin"]
                     .iter()
@@ -1807,7 +1861,10 @@ mod tests {
 
         fn stub(&self, name: &str, body: &str) -> String {
             use std::os::unix::fs::PermissionsExt;
-            let path = self.dir.join("bt/bin").join(name);
+            let path = self
+                .dir
+                .join(if self.fixed { "usr/bin" } else { "bt/bin" })
+                .join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path.to_str().unwrap().to_owned()
@@ -2246,6 +2303,27 @@ mod tests {
     /// printed and its exit status.
     #[cfg(unix)]
     fn guarded_run(box_: &Sandbox, words: &str) -> (String, i32) {
+        guarded_run_with(box_, words, None, None)
+    }
+
+    /// The `PATH` the sandbox's plan would approve: what the bootstrap derives from its host now.
+    #[cfg(unix)]
+    fn approved_path(box_: &Sandbox) -> String {
+        box_.run(&format!(
+            "{BOOTSTRAP_SH}\nbootstrap_ok >/dev/null 2>&1; printf '%s' \"$PRIV_PATH\""
+        ))
+    }
+
+    /// As [`guarded_run`], with the account's `PATH` the guard discovers copies through
+    /// (`oldpath`) and the `PATH` the approved words carry (`approved`, else the host's now). The
+    /// words are the approved command's: `<env> -i PATH=<approved> <words>`.
+    #[cfg(unix)]
+    fn guarded_run_with(
+        box_: &Sandbox,
+        words: &str,
+        oldpath: Option<&str>,
+        approved: Option<&str>,
+    ) -> (String, i32) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let script = sandboxed(&guarded_step_script());
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2268,10 +2346,15 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(" ");
+        let approved = approved.map_or_else(|| approved_path(box_), str::to_owned);
+        let old = oldpath.map_or(String::new(), |p| {
+            format!("TAUMINUS_OLDPATH='{p}'; export TAUMINUS_OLDPATH; ")
+        });
         let text = format!(
-            "TAUMINUS_MKFIFO={m}; TAUMINUS_RM={r}; export TAUMINUS_MKFIFO TAUMINUS_RM; ( set -- {words}; {script} ); echo rc=$?",
+            "{old}TAUMINUS_MKFIFO={m}; TAUMINUS_RM={r}; export TAUMINUS_MKFIFO TAUMINUS_RM; ( set -- {env} -i PATH={approved} {words}; {script} ); echo rc=$?",
             m = tools.join("mkfifo").display(),
-            r = tools.join("rm").display()
+            r = tools.join("rm").display(),
+            env = tools.join("env").display()
         );
         let token = format!("tauminus-step-sbx{}-{n}", std::process::id());
         let out = box_.run_with(&text, &[token.as_str()]);
@@ -2598,8 +2681,14 @@ mod tests {
             let quoted = format!("'{}'", manual.replace('\'', "'\\''"));
             let guard =
                 sandboxed(&guarded_step_script()).replacen("/usr/local/bin/tmux", &quoted, 1);
+            let words = format!(
+                "{}/bt/bin/env -i PATH={} {}/bt/bin/ran",
+                b.dir.display(),
+                approved_path(&b),
+                b.dir.display()
+            );
             let out = b.run(&format!(
-                "PATH=\"$PATH:{dir}\"; ( set -- ran; {guard} ); echo rc=$?"
+                "PATH=\"$PATH:{dir}\"; ( set -- {words}; {guard} ); echo rc=$?"
             ));
             let (text, rc) = out.rsplit_once("rc=").unwrap();
             assert_eq!(
@@ -2612,8 +2701,14 @@ mod tests {
             // forge a record is never printed or compared, and the host is refused as for a copy
             // no manager owns, for the packaged file and the manual one alike.
             std::fs::remove_file(&manual).unwrap();
+            let words = format!(
+                "{}/bt/bin/env -i PATH={} {}/bt/bin/ran",
+                b.dir.display(),
+                approved_path(&b),
+                b.dir.display()
+            );
             let out = b.run(&format!(
-                "PATH=\"$PATH:{dir}\"; ( set -- ran; {guard} ); echo rc=$?"
+                "PATH=\"$PATH:{dir}\"; ( set -- {words}; {guard} ); echo rc=$?"
             ));
             let (text, rc) = out.rsplit_once("rc=").unwrap();
             assert_eq!(
@@ -3773,6 +3868,7 @@ mod tests {
             "tm_id",
             "tm_stop",
             "pathdirs_ok",
+            "approved_ok",
             "pathalias_ok",
             "consider",
         ];
@@ -4597,6 +4693,73 @@ mod tests {
         assert_eq!(ran, "", "a program of the hostile directory ran");
     }
 
+    /// A `PATH` entry with a space or a control character is not a manual tmux by itself: only a
+    /// candidate that exists is. `/mnt/c/Program Files/Tools` with no tmux in it, and an entry with
+    /// a newline and no tmux, plan as before, in the facts read and in the guard of a write. The
+    /// same directory WITH a tmux file is a manual copy that cannot be vouched for through the wire,
+    /// and refuses with the manual way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_path_entry_with_a_space_or_newline_is_a_copy_only_when_a_tmux_is_there() {
+        let dir =
+            std::env::temp_dir().join(format!("tauminus-facts-oddpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spaced = dir.join("mnt/c/Program Files/Tools");
+        let newline = dir.join("with\nnewline");
+        for d in [&spaced, &newline] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let path = format!("{}:{}:/usr/bin:/bin", spaced.display(), newline.display());
+        for (way, facts) in facts_both_ways(&path, "oddpath-none") {
+            let facts = facts.unwrap_or_else(|| panic!("{way}: the read did not parse"));
+            assert!(facts.bootstrap_ok, "{way}");
+            assert!(
+                !facts.bad_path,
+                "{way}: an empty directory was taken for a copy"
+            );
+            assert!(
+                facts.tmux.iter().all(|t| !t.path.contains("oddpath")),
+                "{way}: {:?}",
+                facts.tmux
+            );
+        }
+        // The same directory with a tmux in it: a copy that cannot be vouched for, refused.
+        std::fs::write(spaced.join("tmux"), "#!/bin/sh\nexit 0\n").unwrap();
+        for (way, facts) in facts_both_ways(&path, "oddpath-tmux") {
+            let facts = facts.unwrap_or_else(|| panic!("{way}: the read did not parse"));
+            assert!(facts.bad_path, "{way}");
+            assert_eq!(
+                decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
+                Refusal::ManagedOutside,
+                "{way}"
+            );
+        }
+        std::fs::write(newline.join("tmux"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::remove_file(spaced.join("tmux")).unwrap();
+        for (way, facts) in facts_both_ways(&path, "oddpath-newline") {
+            assert!(facts.unwrap().bad_path, "{way}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // The guard of a write, with the entry on the account's `PATH`.
+        let box_ = Sandbox::fixed("oddpath-guard");
+        place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+        box_.stub("ran", "echo ran");
+        let odd = box_.dir.join("mnt/c/Program Files/Tools");
+        let nl = box_.dir.join("with\nnewline");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::create_dir_all(&nl).unwrap();
+        let oldpath = format!("{}:{}", odd.display(), nl.display());
+        assert_eq!(
+            guarded_run_with(&box_, "ran", Some(&oldpath), None),
+            ("ran\n".to_owned(), 0),
+            "no tmux there: the write goes on"
+        );
+        std::fs::write(odd.join("tmux"), "#!/bin/sh\nexit 0\n").unwrap();
+        let (text, code) = guarded_run_with(&box_, "ran", Some(&oldpath), None);
+        assert_eq!(code, MANAGED_OUTSIDE_EXIT, "{text}");
+        assert!(!text.contains("ran\n"), "{text}");
+    }
+
     /// The account's `PATH` the read is given is used for naming candidates and for nothing else:
     /// the script never exports it, and nothing in it looks a program up through it.
     #[test]
@@ -4685,12 +4848,95 @@ mod tests {
         // after the plan stops the step, and the step does not run.
         let box_ = Sandbox::fixed("pathdirs-guard");
         place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+        box_.stub("ran", "echo ran");
         mode(&box_, "usr/sbin", 0o755);
-        assert_eq!(guarded_run(&box_, "/bin/echo ran").1, 0);
+        let approved = approved_path(&box_);
+        assert_eq!(
+            guarded_run_with(&box_, "ran", None, Some(&approved)),
+            ("ran\n".to_owned(), 0)
+        );
         mode(&box_, "usr/sbin", 0o775);
-        let (text, code) = guarded_run(&box_, "/bin/echo ran");
+        let (text, code) = guarded_run_with(&box_, "ran", None, Some(&approved));
         assert_eq!(code, MANAGED_OUTSIDE_EXIT, "{text}");
         assert!(!text.contains("ran\n"), "{text}");
+    }
+
+    /// The guard validates exactly what the approved command will use. The words carry the `PATH`
+    /// the plan approved; the guard derives the canonical `PATH` again and stops before the write,
+    /// with the fixed `path_changed` refusal, unless it is identical (same directories, same
+    /// order), and the same for `env` and the manager. A retarget of `/sbin`, `/bin` or `/usr/sbin`
+    /// during an earlier step of the plan, with the old target made group-writable and the new one
+    /// protected, must not be judged by the new target alone: the root install and its hooks still
+    /// search the old one. An unchanged host passes.
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_stops_before_the_write_when_the_host_differs_from_the_approved_command() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = |box_: &Sandbox, dir: &str, mode: u32| {
+            let path = box_.dir.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // Each of the three names is a link to its own directory at plan time, and is retargeted.
+        for name in ["sbin", "bin", "usr/sbin"] {
+            let box_ = Sandbox::fixed(&format!("changed-{}", name.replace('/', "-")));
+            place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+            box_.stub("ran", "echo ran");
+            for dir in ["usr/sbin", "sbin", "bin"] {
+                if dir != name {
+                    mode(&box_, dir, 0o755);
+                }
+            }
+            mode(&box_, "old", 0o755);
+            mode(&box_, "new", 0o755);
+            let link = box_.dir.join(name);
+            let _ = std::fs::remove_dir(&link);
+            symlink(box_.dir.join("old"), &link).unwrap();
+            let approved = approved_path(&box_);
+            assert!(approved.contains("/old"), "{name}: {approved}");
+            // Unchanged: passes and runs.
+            assert_eq!(
+                guarded_run_with(&box_, "ran", None, Some(&approved)),
+                ("ran\n".to_owned(), 0),
+                "{name}"
+            );
+            // Retargeted: the old target becomes group-writable and the link points at a protected
+            // directory. The fresh PATH alone would pass; the approved one names the old target.
+            mode(&box_, "old", 0o775);
+            std::fs::remove_file(&link).unwrap();
+            symlink(box_.dir.join("new"), &link).unwrap();
+            let fresh = approved_path(&box_);
+            assert!(
+                fresh.contains("/new") && !fresh.contains("/old"),
+                "{name}: {fresh}"
+            );
+            let (text, code) = guarded_run_with(&box_, "ran", None, Some(&approved));
+            assert_eq!(code, PATH_CHANGED_EXIT, "{name}: {text}");
+            assert!(text.contains("tauminus-path-changed"), "{name}: {text}");
+            assert!(!text.contains("ran\n"), "{name}: {text}");
+            // With the plan built again (the fresh PATH approved) the same host passes.
+            assert_eq!(
+                guarded_run_with(&box_, "ran", None, Some(&fresh)),
+                ("ran\n".to_owned(), 0),
+                "{name}"
+            );
+        }
+        // The programs of the command: a manager that is now a link to another file is not the
+        // canonical file the words name.
+        let box_ = Sandbox::fixed("changed-program");
+        place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+        box_.stub("ran", "echo ran");
+        box_.stub("other", "echo other");
+        let approved = approved_path(&box_);
+        let ran = box_.dir.join("usr/bin/ran");
+        std::fs::remove_file(&ran).unwrap();
+        symlink(box_.dir.join("usr/bin/other"), &ran).unwrap();
+        let (text, code) = guarded_run_with(&box_, "ran", None, Some(&approved));
+        assert_eq!(code, PATH_CHANGED_EXIT, "{text}");
+        assert!(
+            !text.contains("other\n") && !text.contains("ran\n"),
+            "{text}"
+        );
     }
 
     /// The `PATH` of the privileged commands is the verified canonical directories and nothing else,

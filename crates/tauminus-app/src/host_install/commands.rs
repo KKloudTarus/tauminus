@@ -554,10 +554,7 @@ mod tests {
     )]
     fn run_step(shell: &str, token: &str, words: &[&str]) -> (String, Option<i32>) {
         let out = shell_command(shell)
-            .env(
-                SCRIPT_VAR,
-                crate::preflight::payload(&step_script(StepRole::Install)),
-            )
+            .env(SCRIPT_VAR, crate::preflight::payload(STEP_SCRIPT))
             .arg(format!("{STEP_NAME}{token}"))
             .args(words)
             .env("TAUMINUS_MKFIFO", tool_path("mkfifo"))
@@ -613,7 +610,7 @@ mod tests {
             .env("PATH", "/usr/bin:/bin")
             .env(
                 SCRIPT_VAR,
-                crate::preflight::payload(&format!("{before}{}", step_script(StepRole::Install))),
+                crate::preflight::payload(&format!("{before}{STEP_SCRIPT}")),
             )
             .env("TAUMINUS_MKFIFO", tool_path("mkfifo"))
             .env("TAUMINUS_RM", tool_path("rm"))
@@ -1048,10 +1045,7 @@ mod tests {
                     .args(&step.words)
                     .env_clear()
                     .env("PATH", &hostile)
-                    .env(
-                        SCRIPT_VAR,
-                        crate::preflight::payload(&step_script(step.role)),
-                    )
+                    .env(SCRIPT_VAR, crate::preflight::payload(STEP_SCRIPT))
                     .env("TAUMINUS_MKFIFO", tool_path("mkfifo"))
                     .env("TAUMINUS_RM", tool_path("rm"))
                     .output()

@@ -443,12 +443,23 @@ a manager (with Homebrew beside it, the two are still ambiguous), and Herdr Core
   writable): the host is refused as untrusted with the manual way, never skipped. Only a directory
   that is not there at all is left out. A manager's maintainer script that runs an unqualified
   `ldconfig` would otherwise run a program a group supplied, as root. The facts read makes the
-  check once and the guard of every writing step makes it again. The inherited `PATH` reaches the
+  check once. The guard of every writing step validates exactly what the approved command will
+  use: it reads the approved `PATH` from the command's own words, derives the canonical `PATH`
+  again, and requires it identical (same directories, same order) with each approved directory
+  resolving to itself, and requires `sudo`, `env` and the manager to be the canonical, root's,
+  closed files the words name. If anything differs (an administrator retargeted `/sbin` during
+  `apt-get update` and made its old target group-writable, which the root install would still
+  search) the step stops before the write with a fixed message, "build the plan again", and
+  nothing is run. The inherited `PATH` reaches the
   facts script as data, `TAUMINUS_OLDPATH`, and the script uses it for one thing: naming a candidate
   `<dir>/tmux` for each directory in it, split by hand so spaces, glob characters and newlines
   stay in the name, so that an unowned tmux in a custom directory is found before anything is
-  offered. Nothing is looked up or run through it, and it is unset at once, so no child sees it. A
-  test fails on any bare command name in any of these scripts.
+  offered. A `PATH` entry with a space or a control character is a copy only when a tmux exists
+  there (the existence test comes first, quoted): an empty `/mnt/c/Program Files/Tools` does not
+  stop an install, and a tmux that does exist at such a path is refused with the manual way, the
+  read and the guard alike. Nothing is looked up or run through the account's `PATH`, and it is
+  unset at once, so no child sees it. A test fails on any bare command name in any of these
+  scripts.
 - The facts read itself starts under fixed launchers: `/usr/bin/env -i PATH=<fixed>
   TAUMINUS_OLDPATH=<the account's PATH> /bin/sh -c <script>`, absolute, so the account's
   environment and `PATH` are gone before the interpreter starts. Over SSH the account's `PATH` is
