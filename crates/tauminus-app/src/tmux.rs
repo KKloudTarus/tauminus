@@ -1531,6 +1531,11 @@ impl Control {
         let mut changed: Vec<(&WindowInfo, PaneId)> = Vec::new();
         let mut fresh: Vec<&WindowInfo> = Vec::new();
         let mut splits: Vec<WindowInfo> = Vec::new();
+        // Who owns each pane the listing names, before any window is
+        // classified: a window whose pane is listed under another window has
+        // lost that pane, split or not, and its showing ends with the rest.
+        let owners: HashMap<PaneId, WindowId> =
+            infos.iter().map(|info| (info.pane, info.window)).collect();
         for info in infos {
             let known = lock(&self.windows).get(&info.window).copied();
             #[cfg(test)]
@@ -1546,7 +1551,12 @@ impl Control {
                 // A tracked window with several panes is no replacement of its
                 // pane: another client split it. Whether the pane the view
                 // shows is still in it is asked of tmux.
-                Some(_) if info.panes > 1 => splits.push(info.clone()),
+                Some(pane)
+                    if info.panes > 1
+                        && owners.get(&pane).is_none_or(|owner| *owner == info.window) =>
+                {
+                    splits.push(info.clone());
+                }
                 Some(pane) if pane != info.pane || self.is_ended(pane) => {
                     changed.push((info, pane));
                 }

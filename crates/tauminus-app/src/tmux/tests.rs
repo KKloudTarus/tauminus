@@ -4737,14 +4737,18 @@ enum Life3 {
     Relist,
     /// tmux announces the close of window 1.
     LateClose,
+    /// The host splits window 1 into panes 5 and 6 and moves its pane to
+    /// window 3, which it creates if need be.
+    SplitMove,
 }
 
-const LIFE3: [Life3; 5] = [
+const LIFE3: [Life3; 6] = [
     Life3::Create,
     Life3::Swap,
     Life3::CloseOne,
     Life3::Relist,
     Life3::LateClose,
+    Life3::SplitMove,
 ];
 
 fn host_has(world: &World, window: u32) -> bool {
@@ -4756,6 +4760,29 @@ fn host_has(world: &World, window: u32) -> bool {
         .any(|w| w.starts_with(&format!("@{window} ")))
 }
 
+/// The host splits window 1 into panes 5 and 6 and gives its old pane to window
+/// 3, which it creates if need be.
+fn split_and_move(world: &World) {
+    if !host_has(world, 1) || world.tmux.state().split.contains_key(&1) {
+        return;
+    }
+    let old = host_pane_of(world, 1).0;
+    {
+        let mut state = world.tmux.state();
+        for pane in [3, 5, 6] {
+            state
+                .screens
+                .insert(pane, vec![format!("screen of {pane}")]);
+        }
+    }
+    if host_has(world, 3) {
+        assign_host_panes(world, &[(3, old)]);
+    } else {
+        world.tmux.state().windows.push(format!("@3 %{old} 1 w3"));
+    }
+    set_host_panes(world, 1, &[5, 6], 5);
+}
+
 /// One ordering of creating window 3, swapping its pane with window 1's,
 /// closing window 1, listings and the late announcement of the close, over
 /// windows 1 and 2 shown. The rule: once every announcement has come and the
@@ -4764,7 +4791,7 @@ fn host_has(world: &World, window: u32) -> bool {
 async fn run_life3(moves: &[Life3]) {
     let world = windows_world(2);
     let control = world.open().await.unwrap().control;
-    let _shown = visible(&world, control, 2).await;
+    let shown = visible(&world, control, 2).await;
     let mut closed_announced = false;
     for mv in moves {
         match mv {
@@ -4776,12 +4803,18 @@ async fn run_life3(moves: &[Life3]) {
                 }
             }
             Life3::Swap => {
-                if host_has(&world, 3) && host_has(&world, 1) {
+                let split = world.tmux.state().split.contains_key(&1);
+                if host_has(&world, 3) && host_has(&world, 1) && !split {
                     let (a, c) = (host_pane_of(&world, 1).0, host_pane_of(&world, 3).0);
                     assign_host_panes(&world, &[(1, c), (3, a)]);
                 }
             }
-            Life3::CloseOne => world.tmux.state().windows.retain(|w| !w.starts_with("@1 ")),
+            Life3::CloseOne => {
+                let mut state = world.tmux.state();
+                state.windows.retain(|w| !w.starts_with("@1 "));
+                state.split.remove(&1);
+            }
+            Life3::SplitMove => split_and_move(&world),
             Life3::Relist => world.tmux.emit(b"%window-add @2\n").await,
             Life3::LateClose => {
                 if !host_has(&world, 1) && !closed_announced {
@@ -4798,7 +4831,7 @@ async fn run_life3(moves: &[Life3]) {
     world.tmux.emit(b"%window-add @2\n").await;
     announce_layout(&world, &[2]).await;
     let existing: Vec<u32> = (1..=3).filter(|w| host_has(&world, *w)).collect();
-    until(&format!("{moves:?}: every window is tracked"), || {
+    patiently(&format!("{moves:?}: every window is tracked"), || {
         let client = Arc::clone(&lock(&world.tmuxes.controls)[&control]);
         let windows = lock(&client.windows);
         (1..=3).all(|w| {
@@ -4811,9 +4844,23 @@ async fn run_life3(moves: &[Life3]) {
     })
     .await;
     for window in &existing {
-        until(&format!("{moves:?}: window {window} told"), || {
+        patiently(&format!("{moves:?}: window {window} told"), || {
             *window == 2 || told_pane(&world, *window) == host_pane_of(&world, *window)
         })
+        .await;
+    }
+    // No window shows a pane another window owns: a session whose pane the
+    // host has in another window has ended.
+    for (window, (_, sink)) in [1u32, 2].into_iter().zip(&shown) {
+        // A session ends when its pane's end reaches it through tasks the
+        // model does not wait on: patient, as the machine may be loaded.
+        patiently(
+            &format!("{moves:?}: window {window} shows only its own pane"),
+            || {
+                !lock(&sink.exits).is_empty()
+                    || window_of_pane(&world.tmux.state(), window) == format!("@{window}")
+            },
+        )
         .await;
     }
     // Told once for each pane it had in a row, never twice.
@@ -5008,4 +5055,70 @@ async fn an_attach_resuming_after_the_client_was_retired_registers_nothing() {
     drop(client);
     drop(world);
     until("no task is left", || alive_tasks() <= before).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_split_window_whose_old_pane_moved_to_a_new_window_ends_that_showing_first() {
+    let world = windows_world(2);
+    let control = world.open().await.unwrap().control;
+    let shown = visible(&world, control, 2).await;
+    {
+        let mut state = world.tmux.state();
+        state.screens.insert(5, vec!["screen of 5".to_owned()]);
+        state.screens.insert(6, vec!["screen of 6".to_owned()]);
+    }
+    // Window 1 is split into panes 5 and 6, and its old pane 1 moved to the new
+    // window 3, before any listing is answered.
+    set_host_panes(&world, 1, &[5, 6], 5);
+    world.tmux.state().windows.push("@3 %1 1 w3".to_owned());
+    world.tmux.emit(b"%window-add @3\n").await;
+    until("window 3 is told pane 1", || told_times(&world, 3, 1) == 1).await;
+    // Window 1's showing of pane 1 ended, and it was told the pane it has.
+    until("window 1's old showing ends", || {
+        !lock(&shown[0].1.exits).is_empty()
+    })
+    .await;
+    until("window 1 is told pane 5", || told_times(&world, 1, 5) == 1).await;
+    // Nothing of pane 1 is shown under window 1: its output goes to window 3.
+    world.tmux.emit(b"%output %1 owned-by-3\n").await;
+    let (id, sink) = attach_told(&world, control, 3, PaneId(1)).await.unwrap();
+    until("window 3 shows pane 1", || {
+        sink.text().contains("screen of 1")
+    })
+    .await;
+    world.tmux.emit(b"%output %1 more-for-3\n").await;
+    until("its output flows", || sink.text().contains("more-for-3")).await;
+    assert!(!shown[0].1.text().contains("more-for-3"));
+    world.sessions.write(id, "in3".into()).await.unwrap();
+    until("its keys reach pane 1", || {
+        world
+            .tmux
+            .state()
+            .keys
+            .get(&1)
+            .is_some_and(|k| k.ends_with(b"in3"))
+    })
+    .await;
+    // Window 1 shows its own pane now, and its guarded keys pass.
+    let (first, again) = attach_told(&world, control, 1, PaneId(5)).await.unwrap();
+    until("window 1 shows pane 5", || {
+        again.text().contains("screen of 5")
+    })
+    .await;
+    world.sessions.write(first, "in1".into()).await.unwrap();
+    until("its keys reach pane 5", || {
+        world
+            .tmux
+            .state()
+            .keys
+            .get(&5)
+            .is_some_and(|k| k.ends_with(b"in1"))
+    })
+    .await;
+    assert!(lock(&sink.exits).is_empty());
+    assert!(
+        executed(&world, "keys")
+            .iter()
+            .all(|(_, w)| w == "@3" || w == "@1")
+    );
 }
