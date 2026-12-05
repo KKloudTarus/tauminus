@@ -105,6 +105,18 @@ export class FakeLifecycle implements LifecycleClient {
     this.#emit({ kind: "quitRequested" });
   }
 
+  /** Simulates a Linux tray host appearing or disappearing while the window is running. */
+  setTrayAvailable(available: boolean, linuxTrayFallback = !available): void {
+    this.trayAvailable = available;
+    this.linuxTrayFallback = linuxTrayFallback;
+    if (!available) this.trayIconVisible = false;
+    this.#emit({
+      kind: "trayAvailabilityChanged",
+      trayAvailable: available,
+      linuxTrayFallback,
+    });
+  }
+
   #hideToTray(): void {
     this.windowState = "tray";
     this.trayIconVisible = true;

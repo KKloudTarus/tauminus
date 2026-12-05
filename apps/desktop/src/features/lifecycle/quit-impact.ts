@@ -6,8 +6,8 @@
 // Computes what stops on This computer (local terminal and agent tabs, active
 // port forwards, active transfers, plain SSH sessions per host) and what
 // happens on remote hosts with tmux or Herdr (kept only when connected and
-// confirmed by current runtime evidence; offline hosts always state last seen
-// and unknown state).
+// confirmed by current per-connection runtime evidence; offline or rescanning
+// hosts always state last seen and unknown state).
 
 import type { HostInventory } from "@/features/hosts/inventory-store.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
@@ -101,15 +101,24 @@ function activeTransferCount(transfers: readonly TransferView[]): number {
 }
 
 /**
- * Affirmative current runtime evidence from a clean inventory scan: returns
- * the persistent runtime only when the host is connected, the scan succeeded,
- * and a tmux/Herdr server is confirmed running (or reports live sessions).
+ * Affirmative current runtime evidence for a connected host:
+ * 1. First checks the live connection's verified `HostSnapshot` (`link.runtimes`),
+ *    which covers both Herdr and tmux immediately on connect.
+ * 2. Otherwise checks a fresh, non-scanning, error-free `SessionInventoryView`.
+ *    While `inventory.scanning` is true (e.g. right after reconnect), stale
+ *    pre-disconnect inventory is never treated as confirmed.
  */
 function confirmedRunningRuntime(
   link: LinkView | undefined,
   inventory: HostInventory | undefined,
 ): PersistentRuntime | undefined {
   if (link?.kind !== "connected") return undefined;
+
+  const linkRuntimes = link.runtimes ?? [];
+  if (linkRuntimes.includes("herdr")) return "herdr";
+  if (linkRuntimes.includes("tmux")) return "tmux";
+
+  if (inventory?.scanning) return undefined;
   if (inventory?.error) return undefined;
   const view = inventory?.view;
   if (!view || view.failure) return undefined;
@@ -127,7 +136,7 @@ function confirmedRunningRuntime(
 
 /**
  * Whether a host has a persistent runtime that could hold sessions while
- * offline or unverified (used only for the honest "state unknown" row).
+ * offline or rescanning (used only for the honest "state unknown" row).
  */
 function knownPersistentRuntime(
   host: HostView,
@@ -150,12 +159,14 @@ function knownPersistentRuntime(
   return undefined;
 }
 
-/** Whether a clean connected scan affirmatively ruled out any running persistent server. */
+/** Whether a clean, settled connected scan affirmatively ruled out any running persistent server. */
 function confirmedNoRunningServer(
   link: LinkView | undefined,
   inventory: HostInventory | undefined,
 ): boolean {
   if (link?.kind !== "connected") return false;
+  if ((link.runtimes ?? []).length > 0) return false;
+  if (inventory?.scanning) return false;
   if (inventory?.error) return false;
   const view = inventory?.view;
   if (!view || view.failure) return false;
@@ -181,9 +192,11 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
       if (!spec) continue;
       if (spec.kind === "host") {
         const saved = hostById.get(spec.hostId);
-        // A saved host configured with joinsTmux launches into tmux unless the
-        // user explicitly opened a plain SSH shell (`spec.plain === true`).
-        const isPlainSsh = spec.plain === true || !saved?.joinsTmux;
+        // Honor the mode established when the pane opened:
+        // - `plain === true`: explicitly opened as plain SSH (or host had joinsTmux off at launch).
+        // - `plain === false`: launched into tmux.
+        // - `plain === undefined`: fall back to host.joinsTmux for legacy specs.
+        const isPlainSsh = spec.plain === true || (spec.plain === undefined && !saved?.joinsTmux);
         if (isPlainSsh) {
           const hostName = saved?.label ?? spec.label;
           const prev = plainSshCounts.get(spec.hostId);
@@ -233,7 +246,7 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
       continue;
     }
 
-    // If a clean connected scan confirmed no tmux/Herdr server is running,
+    // If a clean settled connected scan confirmed no tmux/Herdr server is running,
     // never claim a restored placeholder pane keeps a session alive.
     if (confirmedNoRunningServer(link, inv)) {
       continue;

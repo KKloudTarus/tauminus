@@ -98,7 +98,7 @@ export const commands = {
 	hostOpenBegin: (hostId: string, kind: HostOpenKind) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId, kind })),
 	hostOpenCancel: (attempt: number) => __TAURI_INVOKE<boolean>("host_open_cancel", { attempt }),
 	hostsList: () => typedError<HostsView, CommandError>(__TAURI_INVOKE("hosts_list")),
-	linkStatus: (id: string, onStatus: Channel<LinkView>) => typedError<number, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
+	linkStatus: (id: string, onStatus: Channel<LinkView_Deserialize>) => typedError<number, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
 	linkStatusRelease: (id: string, subscription: number) => typedError<null, CommandError>(__TAURI_INVOKE("link_status_release", { id, subscription })),
 	linkReconnect: (id: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("link_reconnect", { id, onPrompt })),
 	linkCancel: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("link_cancel", { id })),
@@ -1619,7 +1619,9 @@ export type LifecycleEvent =
 /**  The main window was restored from the tray. */
 { kind: "restoredFromTray" } | 
 /**  The window maximized state changed. */
-{ kind: "maximizedChanged"; maximized: boolean };
+{ kind: "maximizedChanged"; maximized: boolean } | 
+/**  System tray availability changed while the window was running. */
+{ kind: "trayAvailabilityChanged"; trayAvailable: boolean; linuxTrayFallback: boolean };
 
 /**  Current tray and window lifecycle capabilities reported to the webview. */
 export type LifecycleStatus = {
@@ -1641,7 +1643,21 @@ export type LinkTargetView = {
 	directory: boolean,
 };
 
-export type LinkView = { kind: "idle" } | { kind: "connecting" } | { kind: "syncing" } | { kind: "connected" } | { kind: "stateUnavailable"; reason: string } | { kind: "reconnecting"; attempt: number; retryAtMs: number | null } | { kind: "needsAttention"; reason: string; retryAtMs: number | null } | { kind: "unreachable"; sinceMs: number | null; reason: string } | { kind: "disabled" } | { kind: "removed" };
+export type LinkView = LinkView_Serialize | LinkView_Deserialize;
+
+export type LinkView_Deserialize = ({ kind: "idle" }) & { attempt?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connecting" }) & { attempt?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "syncing" }) & { attempt?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connected"; 
+/**
+ *  Persistent runtimes (`"tmux"`, `"herdr"`) confirmed running by this
+ *  connection's host snapshot.
+ */
+runtimes?: string[] }) & { attempt?: never; reason?: never; retryAtMs?: never; sinceMs?: never } | ({ kind: "stateUnavailable"; reason: string }) & { attempt?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "reconnecting"; attempt: number; retryAtMs: number | null }) & { reason?: never; runtimes?: never; sinceMs?: never } | ({ kind: "needsAttention"; reason: string; retryAtMs: number | null }) & { attempt?: never; runtimes?: never; sinceMs?: never } | ({ kind: "unreachable"; sinceMs: number | null; reason: string }) & { attempt?: never; retryAtMs?: never; runtimes?: never } | ({ kind: "disabled" }) & { attempt?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "removed" }) & { attempt?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never };
+
+export type LinkView_Serialize = ({ kind: "idle" }) & { attempt?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connecting" }) & { attempt?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "syncing" }) & { attempt?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connected"; 
+/**
+ *  Persistent runtimes (`"tmux"`, `"herdr"`) confirmed running by this
+ *  connection's host snapshot.
+ */
+runtimes?: string[] }) & { attempt?: never; reason?: never; retryAtMs?: never; sinceMs?: never } | ({ kind: "stateUnavailable"; reason: string }) & { attempt?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "reconnecting"; attempt: number; retryAtMs: number | null }) & { reason?: never; runtimes?: never; sinceMs?: never } | ({ kind: "needsAttention"; reason: string; retryAtMs: number | null }) & { attempt?: never; runtimes?: never; sinceMs?: never } | ({ kind: "unreachable"; sinceMs: number | null; reason: string }) & { attempt?: never; retryAtMs?: never; runtimes?: never } | ({ kind: "disabled" }) & { attempt?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "removed" }) & { attempt?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never };
 
 /**  A folder's entries and where it is, so the view can go up. */
 export type Listing = {

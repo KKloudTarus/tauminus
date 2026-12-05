@@ -343,7 +343,13 @@ pub(crate) enum LinkView {
     Idle,
     Connecting,
     Syncing,
-    Connected,
+    Connected {
+        /// Persistent runtimes (`"tmux"`, `"herdr"`) confirmed running by this
+        /// connection's host snapshot.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[specta(optional)]
+        runtimes: Vec<String>,
+    },
     StateUnavailable {
         reason: String,
     },
@@ -377,7 +383,16 @@ impl From<LinkStatus> for LinkView {
             LinkStatus::Idle => Self::Idle,
             LinkStatus::Connecting => Self::Connecting,
             LinkStatus::Syncing => Self::Syncing,
-            LinkStatus::Connected(_) => Self::Connected,
+            LinkStatus::Connected(snapshot) => {
+                let mut runtimes = Vec::new();
+                if matches!(snapshot.herdr, HerdrScan::Running { .. }) {
+                    runtimes.push("herdr".into());
+                }
+                if matches!(snapshot.tmux, TmuxSessionScan::Sessions(_)) {
+                    runtimes.push("tmux".into());
+                }
+                Self::Connected { runtimes }
+            }
             LinkStatus::StateUnavailable(state) => Self::StateUnavailable {
                 reason: state.reason,
             },

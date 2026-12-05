@@ -513,6 +513,12 @@ export class AppShell {
           if (this.#state.windowMaximized !== event.maximized) {
             this.#set({ ...this.#state, windowMaximized: event.maximized });
           }
+        } else if (event.kind === "trayAvailabilityChanged") {
+          this.#applyLifecycleStatus({
+            ...this.#state.lifecycleStatus,
+            trayAvailable: event.trayAvailable,
+            linuxTrayFallback: event.linuxTrayFallback,
+          });
         }
       });
       void options.lifecycle.status().then(
@@ -848,7 +854,8 @@ export class AppShell {
   #stopScheme: (() => void) | undefined;
   #stopLifecycle: (() => void) | undefined;
   #quitRefreshTimer: ReturnType<typeof setInterval> | undefined;
-  #quitTransferSeq = 0;
+  #quitDialogEpoch = 0;
+  #quitTransferInFlight = false;
   readonly #linkUnsubs = new Map<string, () => void>();
   readonly #clipboard: TextClipboard | undefined;
   readonly #history: HistoryClient | undefined;
@@ -2948,7 +2955,8 @@ export class AppShell {
   }
 
   #stopQuitRefresh(): void {
-    this.#quitTransferSeq += 1;
+    this.#quitDialogEpoch += 1;
+    this.#quitTransferInFlight = false;
     if (this.#quitRefreshTimer !== undefined) {
       clearInterval(this.#quitRefreshTimer);
       this.#quitRefreshTimer = undefined;
@@ -2956,21 +2964,27 @@ export class AppShell {
   }
 
   #refreshQuitTransfers(): void {
-    if (!this.files) return;
-    const seq = ++this.#quitTransferSeq;
-    void this.files.transfers().then(
-      (transfers) => {
-        if (seq !== this.#quitTransferSeq || !this.#state.quitDialogOpen) return;
-        this.#set({ ...this.#state, quitTransfers: { kind: "ready", transfers } });
-      },
-      (error: unknown) => {
-        if (seq !== this.#quitTransferSeq || !this.#state.quitDialogOpen) return;
-        this.#set({
-          ...this.#state,
-          quitTransfers: { kind: "error", message: messageOf(error) },
-        });
-      },
-    );
+    if (!this.files || this.#quitTransferInFlight) return;
+    const epoch = this.#quitDialogEpoch;
+    this.#quitTransferInFlight = true;
+    void this.files
+      .transfers()
+      .then(
+        (transfers) => {
+          if (epoch !== this.#quitDialogEpoch || !this.#state.quitDialogOpen) return;
+          this.#set({ ...this.#state, quitTransfers: { kind: "ready", transfers } });
+        },
+        (error: unknown) => {
+          if (epoch !== this.#quitDialogEpoch || !this.#state.quitDialogOpen) return;
+          this.#set({
+            ...this.#state,
+            quitTransfers: { kind: "error", message: messageOf(error) },
+          });
+        },
+      )
+      .finally(() => {
+        if (epoch === this.#quitDialogEpoch) this.#quitTransferInFlight = false;
+      });
   }
 
   /** Opens the Quit impact confirmation dialog and refreshes active forwards and transfers. */
@@ -3302,6 +3316,9 @@ export function specFor(host: HostView): SessionSpec | string {
     hostId: host.id,
     label: host.label,
     target: host.target,
+    // Record the launch-time session mode so editing host.joinsTmux later never
+    // reclassifies an already-open plain SSH pane.
+    plain: !host.joinsTmux,
   };
 }
 

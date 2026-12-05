@@ -8,7 +8,7 @@ import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Root } from "@/app/Root.tsx";
-import { AppShell } from "@/app/shell.ts";
+import { AppShell, specFor } from "@/app/shell.ts";
 import { tooltipText } from "@/design/Tooltip.tsx";
 import { resetTheme } from "@/design/test-support.tsx";
 import { SettingsDialog } from "@/features/settings-dialog/SettingsDialog.tsx";
@@ -660,5 +660,160 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
     const { shell } = makeShell({ forwards });
     await shell.forwards?.refresh();
     expect(shell.quitImpact().activeForwards).toBe(1);
+  });
+
+  it("updates Close tooltip and Settings live when a Linux tray host disappears", async () => {
+    const { shell, lifecycle } = makeShell({ trayAvailable: true, linuxTrayFallback: false });
+    await shell.settings.load();
+
+    await render(<Root shell={shell} />);
+    expect(tooltipText(asHtml(page.getByRole("button", { name: "Close to tray" }).element()))).toBe(
+      "Close to tray",
+    );
+
+    // Tray host disappears while the window is visible.
+    lifecycle.setTrayAvailable(false, true);
+
+    await expect.poll(() => shell.getState().lifecycleStatus.trayAvailable).toBe(false);
+    const group = page.getByRole("group", { name: "Window" }).element();
+    const closeBtn = group.querySelectorAll("button")[2]!;
+    expect(tooltipText(closeBtn)).toBe("Minimize");
+
+    // Opening Settings now explains the Linux minimize fallback.
+    shell.settings.open({ group: "workspace" });
+    await expect.element(page.getByText(new RegExp(NO_TRAY_CLOSE_REASON))).toBeVisible();
+  });
+
+  it("keeps one transfer lookup in flight so slow (>1s) lookups are never discarded by polling", async () => {
+    const activeTransfer: TransferView = {
+      id: 9,
+      session: 1,
+      direction: "download",
+      name: "backup.sql",
+      source: "/srv/backup.sql",
+      destination: "/tmp/backup.sql",
+      done: 10,
+      total: 100,
+      resumedFrom: null,
+      status: { kind: "transferring" },
+      note: null,
+      stopping: false,
+      resume: null,
+      speed: 10,
+      secondsLeft: 9,
+      leftover: null,
+      cleaning: false,
+      revision: 1,
+    };
+
+    let calls = 0;
+    let resolveFirst: ((list: TransferView[]) => void) | undefined;
+    let resolveSecond: ((list: TransferView[]) => void) | undefined;
+    const files: FilesClient = {
+      ...fakeFiles(),
+      transfers: () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise<TransferView[]>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return new Promise<TransferView[]>((resolve) => {
+          resolveSecond = resolve;
+        });
+      },
+    };
+
+    const { shell } = makeShell({ files });
+    await shell.settings.load();
+    await render(<Root shell={shell} />);
+
+    shell.openQuitDialog();
+    await expect.element(page.getByText("Checking active SFTP transfers…")).toBeVisible();
+
+    // Wait past the 1s poll tick while the first lookup is still in flight.
+    await new Promise((r) => setTimeout(r, 1150));
+    expect(calls).toBe(1);
+
+    // First slow response lands instead of being discarded.
+    resolveFirst?.([activeTransfer]);
+    await expect.element(page.getByText("1 running SFTP transfer")).toBeVisible();
+
+    // Next poll starts a second lookup; when it finishes with 0 active transfers, count updates.
+    await expect.poll(() => calls, { timeout: 2000 }).toBe(2);
+    resolveSecond?.([{ ...activeTransfer, status: { kind: "completed" }, revision: 2 }]);
+    await expect.poll(() => shell.quitImpact().activeTransfers).toBe(0);
+  });
+
+  it("preserves launch-time plain SSH mode, rejects stale rescanning inventory, and lists Herdr-only hosts", async () => {
+    const baseHost: HostView = {
+      ...makeHost("h-edited", "edited-box"),
+      joinsTmux: false,
+      target: {
+        destination: { host: "edited-box.example", port: 22, user: "dev" },
+        route: { kind: "direct" },
+      },
+    };
+    const openedSpec = specFor(baseHost);
+    if (typeof openedSpec === "string") throw new Error("expected SessionSpec");
+
+    // User edits host.joinsTmux to true AFTER the plain SSH pane was already opened.
+    const editedHost: HostView = { ...baseHost, joinsTmux: true };
+    const reconnectingHost: HostView = { ...makeHost("h-reconn", "reconn-box"), joinsTmux: true };
+    const herdrHost: HostView = makeHost("h-herdr", "herdr-box");
+
+    const impact = computeQuitImpact({
+      tabs: [
+        {
+          id: "t-edited",
+          host: "h-edited",
+          project: "api",
+          kind: "terminal",
+          root: { kind: "pane", id: "p-edited" },
+          focused: "p-edited",
+        },
+      ],
+      specOf: (paneId) => (paneId === "p-edited" ? openedSpec : undefined),
+      hosts: [editedHost, reconnectingHost, herdrHost],
+      links: new Map<string, LinkView>([
+        ["h-edited", { kind: "idle" }],
+        ["h-reconn", { kind: "connected" }],
+        ["h-herdr", { kind: "connected", runtimes: ["herdr"] }],
+      ]),
+      inventory: new Map([
+        [
+          "h-reconn",
+          {
+            // Reconnected, new scan still running: old view must NOT be treated as confirmed.
+            scanning: true,
+            error: undefined,
+            view: {
+              scanning: true,
+              scannedMs: 1_700_000_000_000,
+              runtimes: [{ kind: "tmux", state: "running", version: "3.4" }],
+              sessions: [],
+              skipped: 0,
+              unassigned: 0,
+              new: 0,
+              failure: null,
+            },
+          },
+        ],
+      ]),
+      activeForwards: 0,
+      transfers: [],
+      formatTime: () => "15:10",
+    });
+
+    await render(<QuitDialog impact={impact} onKeepRunning={() => {}} onConfirmQuit={() => {}} />);
+    // Already-open plain SSH pane stays counted as stopping even after host.joinsTmux was edited.
+    await expect.element(page.getByText("1 plain SSH session on edited-box")).toBeVisible();
+    // Reconnecting host whose new scan is still running is shown as state unknown, not keeping.
+    await expect
+      .element(page.getByText("reconn-box: last seen 15:10, state unknown until reconnect"))
+      .toBeVisible();
+    expect(impact.keeping.some((h) => h.hostId === "h-reconn")).toBe(false);
+    // Connected Herdr-only host is listed as keeping its Herdr session running.
+    await expect.element(page.getByText("herdr-box: herdr session keeps running")).toBeVisible();
   });
 });
