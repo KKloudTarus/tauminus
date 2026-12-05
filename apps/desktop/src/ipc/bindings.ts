@@ -167,7 +167,7 @@ export const commands = {
 	hostOpenBegin: (hostId: string, kind: HostOpenKind) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId, kind })),
 	hostOpenCancel: (attempt: number) => __TAURI_INVOKE<boolean>("host_open_cancel", { attempt }),
 	hostsList: () => typedError<HostsView, CommandError>(__TAURI_INVOKE("hosts_list")),
-	linkStatus: (id: string, onStatus: Channel<LinkView>) => typedError<number, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
+	linkStatus: (id: string, onStatus: Channel<LinkView_Deserialize>) => typedError<number, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
 	linkStatusRelease: (id: string, subscription: number) => typedError<null, CommandError>(__TAURI_INVOKE("link_status_release", { id, subscription })),
 	linkReconnect: (id: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("link_reconnect", { id, onPrompt })),
 	linkCancel: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("link_cancel", { id })),
@@ -806,6 +806,19 @@ export const commands = {
 	fsRename: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_rename", { projectId, from, to, replace })),
 	/**  Copies a regular file inside a project root via staged atomic rename. */
 	fsCopy: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_copy", { projectId, from, to, replace })),
+	gitStatus: (projectId: string, trigger: GitRefreshTriggerSpec) => typedError<GitStatusView, CommandError>(__TAURI_INVOKE("git_status", { projectId, trigger })),
+	gitDiff: (projectId: string, path: string, scope: "head" | "staged" | "unstaged" | null) => typedError<GitDiffView, CommandError>(__TAURI_INVOKE("git_diff", { projectId, path, scope })),
+	gitStage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { projectId, paths })),
+	gitUnstage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths })),
+	gitCommit: (projectId: string, message: string) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message })),
+	appLifecycleStatus: () => __TAURI_INVOKE<LifecycleStatus>("app_lifecycle_status"),
+	appLifecycleWatch: (events: Channel<LifecycleEvent>) => __TAURI_INVOKE<void>("app_lifecycle_watch", { events }),
+	appWindowMinimize: () => typedError<null, CommandError>(__TAURI_INVOKE("app_window_minimize")),
+	appWindowToggleMaximize: () => typedError<boolean, CommandError>(__TAURI_INVOKE("app_window_toggle_maximize")),
+	appWindowCloseRequest: () => typedError<null, CommandError>(__TAURI_INVOKE("app_window_close_request")),
+	appWindowRestore: () => __TAURI_INVOKE<void>("app_window_restore"),
+	appQuitRequest: () => __TAURI_INVOKE<void>("app_quit_request"),
+	appQuitConfirm: () => __TAURI_INVOKE<void>("app_quit_confirm"),
 };
 
 /* Types */
@@ -1254,7 +1267,7 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  A request was sent and its result is not known. It is never repeated
  *  by itself.
  */
-"unconfirmed" | "internal";
+"unconfirmed" | "internal" | "not_a_repository";
 
 /**
  *  The source of the latest report that changed or confirmed the status.
@@ -1469,6 +1482,74 @@ export type FsWriteView = {
 	entry: FsEntryView,
 	sha256: string,
 	bytesWritten: number | null,
+};
+
+export type GitBranchView = {
+	name: string | null,
+	oid: string | null,
+	detached: boolean,
+	upstream: string | null,
+	ahead: number,
+	behind: number,
+};
+
+export type GitCommitView = {
+	summary: string,
+};
+
+export type GitDiffContentView = { kind: "empty" } | { kind: "conflicted" } | { kind: "patch"; hunks: GitDiffHunkView[]; stats: GitDiffStatsView } | { kind: "binary"; stats: GitDiffStatsView } | { kind: "tooLarge"; limitBytes: number; stats: GitDiffStatsView | null };
+
+export type GitDiffHunkView = {
+	header: string,
+	oldStart: number,
+	oldCount: number,
+	newStart: number,
+	newCount: number,
+	lines: GitDiffLineView[],
+};
+
+export type GitDiffLineKindSpec = "context" | "addition" | "deletion";
+
+export type GitDiffLineView = {
+	kind: GitDiffLineKindSpec,
+	oldLine: number | null,
+	newLine: number | null,
+	text: string,
+	noNewline: boolean,
+};
+
+export type GitDiffScopeSpec = "head" | "staged" | "unstaged";
+
+export type GitDiffStatsView = {
+	additions: number,
+	deletions: number,
+	binary: boolean,
+};
+
+export type GitDiffView = {
+	path: string,
+	origPath: string | null,
+	content: GitDiffContentView,
+};
+
+export type GitFileStateSpec = "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflicted";
+
+export type GitRefreshTriggerSpec = "openChanges" | "editorSaved" | "commandEnded" | "agentTurnEnded" | "manual";
+
+export type GitStatusEntryView = {
+	path: string,
+	origPath: string | null,
+	state: GitFileStateSpec,
+	staged: boolean,
+	exactPath: boolean,
+};
+
+export type GitStatusView = {
+	repoRoot: string,
+	branch: GitBranchView,
+	entries: GitStatusEntryView[],
+	truncated: boolean,
+	stale: boolean,
 };
 
 export type GitView = {
@@ -1863,6 +1944,32 @@ export type LegacySkipView = {
 	why: string,
 };
 
+/**  Events pushed from Rust to the main webview over `app_lifecycle_watch`. */
+export type LifecycleEvent = 
+/**  Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit). */
+{ kind: "quitRequested" } | 
+/**  The main window was hidden into the tray. */
+{ kind: "hiddenToTray" } | 
+/**  The main window was restored from the tray. */
+{ kind: "restoredFromTray" } | 
+/**  The window maximized state changed. */
+{ kind: "maximizedChanged"; maximized: boolean } | 
+/**  System tray availability changed while the window was running. */
+{ kind: "trayAvailabilityChanged"; trayAvailable: boolean; linuxTrayFallback: boolean };
+
+/**  Current tray and window lifecycle capabilities reported to the webview. */
+export type LifecycleStatus = {
+	/**  Whether the OS desktop provides a usable system tray icon. */
+	trayAvailable: boolean,
+	/**
+	 *  True on Linux when no system tray host is available, so Close falls back
+	 *  to minimizing and Settings explains why.
+	 */
+	linuxTrayFallback: boolean,
+	/**  Whether the main window is currently maximized. */
+	maximized: boolean,
+};
+
 export type LineEndingSpec = "lf" | "crlf" | "cr";
 
 export type LinkTargetView = {
@@ -1870,7 +1977,25 @@ export type LinkTargetView = {
 	directory: boolean,
 };
 
-export type LinkView = { kind: "idle" } | { kind: "connecting" } | { kind: "syncing" } | { kind: "connected" } | { kind: "stateUnavailable"; reason: string } | { kind: "reconnecting"; attempt: number; retryAtMs: number | null } | { kind: "needsAttention"; reason: string; retryAtMs: number | null } | { kind: "unreachable"; sinceMs: number | null; reason: string } | { kind: "disabled" } | { kind: "removed" };
+export type LinkView = LinkView_Serialize | LinkView_Deserialize;
+
+export type LinkView_Deserialize = ({ kind: "idle" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connecting" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "syncing" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connected"; 
+/**
+ *  Persistent runtimes (`"tmux"`, `"herdr"`) confirmed running by this
+ *  connection's host snapshot.
+ */
+runtimes?: string[]; 
+/**  Unix millisecond timestamp when this connection snapshot was observed. */
+observedMs?: number | null }) & { attempt?: never; reason?: never; retryAtMs?: never; sinceMs?: never } | ({ kind: "stateUnavailable"; reason: string }) & { attempt?: never; observedMs?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "reconnecting"; attempt: number; retryAtMs: number | null }) & { observedMs?: never; reason?: never; runtimes?: never; sinceMs?: never } | ({ kind: "needsAttention"; reason: string; retryAtMs: number | null }) & { attempt?: never; observedMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "unreachable"; sinceMs: number | null; reason: string }) & { attempt?: never; observedMs?: never; retryAtMs?: never; runtimes?: never } | ({ kind: "disabled" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "removed" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never };
+
+export type LinkView_Serialize = ({ kind: "idle" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connecting" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "syncing" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connected"; 
+/**
+ *  Persistent runtimes (`"tmux"`, `"herdr"`) confirmed running by this
+ *  connection's host snapshot.
+ */
+runtimes?: string[]; 
+/**  Unix millisecond timestamp when this connection snapshot was observed. */
+observedMs?: number | null }) & { attempt?: never; reason?: never; retryAtMs?: never; sinceMs?: never } | ({ kind: "stateUnavailable"; reason: string }) & { attempt?: never; observedMs?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "reconnecting"; attempt: number; retryAtMs: number | null }) & { observedMs?: never; reason?: never; runtimes?: never; sinceMs?: never } | ({ kind: "needsAttention"; reason: string; retryAtMs: number | null }) & { attempt?: never; observedMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "unreachable"; sinceMs: number | null; reason: string }) & { attempt?: never; observedMs?: never; retryAtMs?: never; runtimes?: never } | ({ kind: "disabled" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "removed" }) & { attempt?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never };
 
 /**  A folder's entries and where it is, so the view can go up. */
 export type Listing = {
