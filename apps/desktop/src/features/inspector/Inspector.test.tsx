@@ -16,9 +16,11 @@ import { FakeGitClient } from "@/ipc/fake-git.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import type { InspectorClient, BranchSnapshot } from "@/ipc/inspector.ts";
+import { EditorPane } from "@/features/editor/EditorPane.tsx";
 import { EditorStore } from "@/features/editor/editor-store.ts";
 import { InspectorStore } from "./inspector-store.ts";
 import { Inspector } from "./Inspector.tsx";
+import { PaneTree } from "@/features/workspace/PaneTree.tsx";
 
 const branches = (paths: readonly string[] = []): BranchSnapshot => ({
   paths: [...paths],
@@ -431,6 +433,89 @@ it("opens verified directory-link targets without alias recursion and shows inac
   expect(row("denied").querySelector('[aria-label="Permission denied"]')).not.toBeNull();
   expect(vi.mocked(f.client.list).mock.calls.filter(([, p]) => p === "alias")).toHaveLength(0);
   await view.unmount();
+});
+
+it("shows the saved editor file in Changes after its contents change on disk", async () => {
+  const f = await fixture();
+  const editor = new EditorStore();
+  const path = "src/a.txt";
+  const baseline = await f.git.status(project.id, "manual");
+  const entry = baseline.entries.find((file) => file.path === path)!;
+  f.gitStatus.mockImplementation(async () => {
+    const file = await f.files.read(project.id, path);
+    const changed =
+      file.kind === "text" && new TextDecoder().decode(file.bytes).includes("saved edit");
+    return { ...baseline, entries: changed ? [entry] : [] };
+  });
+  const view = await render(
+    <>
+      <div style={{ position: "relative", width: 640, height: 300 }}>
+        <EditorPane store={editor} projectId={project.id} shell={f.shell} />
+      </div>
+      <Inspector {...f} project={project} visible editor={editor} />
+    </>,
+  );
+  editor.open({
+    projectId: project.id,
+    projectName: project.name,
+    host: "This computer",
+    scope: { host: null, root: project.path, context: "test" },
+    files: f.client,
+    path,
+  });
+  const content = view.getByRole("textbox", { name: "Edit " + path });
+  await expect.element(content).toBeVisible();
+  await view.getByRole("tab", { name: "Changes", exact: true }).click();
+  await expect.element(view.getByText("Working tree clean")).toBeVisible();
+  await content.click();
+  await userEvent.keyboard("saved edit");
+  await vi.waitFor(() => expect(editor.getSnapshot().docs.get(project.id)?.dirty).toBe(true));
+  expect(await editor.save(project.id)).toBe(true);
+  await expect.element(view.getByTitle(path, { exact: true })).toBeVisible();
+});
+
+it("refreshes only the owning project's Changes list when a pane command ends", async () => {
+  const f = await fixture();
+  f.gitStatus.mockRestore();
+  const { workspace } = f.shell;
+  const openPane = (id: string) => {
+    workspace.newTab({ host: null, project: id, kind: "terminal" }, { kind: "local", project: id });
+    return workspace.activeTab!;
+  };
+  const first = openPane(project.id);
+  const second = openPane("other");
+  const owner = workspace.terminal(first.focused)!;
+  const other = workspace.terminal(second.focused)!;
+  const view = await render(
+    <>
+      {[first, second].map((tab) => (
+        <section key={tab.id} aria-label={tab.project}>
+          <PaneTree workspace={workspace} tab={tab} broadcast={f.shell.broadcast} />
+          <Inspector {...f} project={{ ...project, id: tab.project }} visible />
+        </section>
+      ))}
+    </>,
+  );
+  await vi.waitFor(() => {
+    expect(owner.getStatus().kind).toBe("running");
+    expect(other.getStatus().kind).toBe("running");
+  });
+  const left = view.getByRole("region", { name: project.id, exact: true });
+  const right = view.getByRole("region", { name: "other", exact: true });
+  const staged = { name: "Unstage new notes.txt", exact: true };
+  const unstaged = { name: "Stage new notes.txt", exact: true };
+  await left.getByRole("tab", { name: "Changes", exact: true }).click();
+  await right.getByRole("tab", { name: "Changes", exact: true }).click();
+  await expect.element(left.getByRole("checkbox", unstaged)).toBeVisible();
+  await expect.element(right.getByRole("checkbox", unstaged)).toBeVisible();
+  await f.git.stage(project.id, ["new notes.txt"]);
+  await f.git.stage("other", ["new notes.txt"]);
+  // FakeShell's fail command emits the shell integration completion marker.
+  other.type("fail other\r");
+  await expect.element(right.getByRole("checkbox", staged)).toBeChecked();
+  await expect.element(left.getByRole("checkbox", unstaged)).not.toBeChecked();
+  owner.type("fail owner\r");
+  await expect.element(left.getByRole("checkbox", staged)).toBeChecked();
 });
 
 it("opens Changes without a Files refresh and supports explicit refresh and Reveal in tree", async () => {

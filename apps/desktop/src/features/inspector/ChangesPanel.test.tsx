@@ -41,6 +41,13 @@ it("groups real status entries, identifies conflicts, and moves an unversioned r
   await expect
     .element(view.getByRole("checkbox", { name: "Unstage new notes.txt", exact: true }))
     .toBeChecked();
+  await view.getByRole("checkbox", { name: "Stage large untracked.txt", exact: true }).click();
+  await expect
+    .element(view.getByRole("checkbox", { name: "Unstage large untracked.txt", exact: true }))
+    .toBeChecked();
+  expect(
+    view.getByRole("region", { name: "Unversioned files", exact: true }).elements(),
+  ).toHaveLength(0);
   await view.getByTitle("new notes.txt", { exact: true }).click();
   expect(open).toHaveBeenCalledWith("new notes.txt", "staged");
   expect(document.querySelector(".changes-panel")?.textContent).not.toMatch(/discard|revert/iu);
@@ -61,10 +68,20 @@ it("requires staged files and a message, then commits with Ctrl+Enter", async ()
       reveal={stable}
     />,
   );
+  const message = view.getByRole("textbox");
+  await message.fill("Ready before staging");
   await expect.element(view.getByText("Stage at least one file")).toBeVisible();
+  await expect
+    .element(view.getByRole("button", { name: "Commit (0)", exact: true }))
+    .toBeDisabled();
+  await message.fill("");
   await view.getByRole("checkbox", { name: "Stage new notes.txt", exact: true }).click();
   await expect.element(view.getByText("Write a commit message")).toBeVisible();
-  await view.getByRole("textbox").fill("First line\nDetails");
+  await expect
+    .element(view.getByRole("button", { name: "Commit (1)", exact: true }))
+    .toBeDisabled();
+  await message.fill("First line\nDetails");
+  await expect.element(view.getByRole("button", { name: "Commit (1)", exact: true })).toBeEnabled();
   await userEvent.keyboard("{Control>}{Enter}{/Control}");
   await vi.waitFor(() =>
     expect(toast).toHaveBeenCalledWith("Committed 1 file to main: First line"),
