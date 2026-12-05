@@ -3656,9 +3656,18 @@ fn git_ipc_refuses_resolved_conflicts_until_their_operation_finishes() {
     }
 }
 
-#[test]
-fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
-    let (app, dir) = app_with_builder("inspector-write", |_| {}, mock_builder());
+/// A project on This computer whose `notes.txt` holds `one`, `two` with CRLF
+/// endings, and the Inspector scope it is read in.
+fn editor_project(
+    name: &str,
+) -> (
+    App<tauri::test::MockRuntime>,
+    Scratch,
+    std::path::PathBuf,
+    String,
+    Value,
+) {
+    let (app, dir) = app_with_builder(name, |_| {}, mock_builder());
     let root = dir.0.join("project");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("notes.txt"), b"one\r\ntwo\r\n").unwrap();
@@ -3687,6 +3696,21 @@ fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
             .unwrap()
             .root;
     let scope = json!({ "host": null, "root": resolved.as_str(), "context": context });
+    (app, dir, root, project_id, scope)
+}
+
+#[test]
+fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
+    let (app, _dir, root, project_id, scope) = editor_project("inspector-write");
+    let context = scope["context"].clone();
+    let resolved = scope["root"].as_str().unwrap().to_owned();
+    // What the read reported: its size and hash; no time, so only those count.
+    let opened = json!({
+        "kind": "baseline",
+        "size": 10,
+        "modified": null,
+        "sha256": "6f4792b265fe72790b344fd3ef5294701d9d087bed9fce815c0f4bbad6d2ed87"
+    });
     let meta = |scope: &Value| {
         json!({
             "projectId": project_id,
@@ -3694,7 +3718,8 @@ fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
             "path": "notes.txt",
             "encoding": "UTF-8",
             "bom": false,
-            "lineEnding": "crlf"
+            "lineEnding": "crlf",
+            "expected": opened
         })
     };
 
@@ -3725,6 +3750,7 @@ fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
         InvokeBody::Raw(b"one\ntwo\nthree\n".to_vec()),
     )
     .unwrap();
+    assert_eq!(written["kind"], "saved", "{written}");
     assert_eq!(written["bytesWritten"], json!(17.0));
     assert_eq!(
         std::fs::read(root.join("notes.txt")).unwrap(),
@@ -3738,4 +3764,166 @@ fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
     )
     .unwrap_err();
     assert_eq!(json_body["code"], "invalid_argument");
+}
+
+#[test]
+fn an_automatic_save_runs_only_on_a_host_whose_policy_allows_it() {
+    let (app, _dir) = app_with_builder("auto-save-gate", |_| {}, mock_builder());
+    let save = |host: Value| {
+        let saved = call(&app, "host_save", json!({ "host": host })).unwrap();
+        let label = host["label"].as_str().unwrap().to_owned();
+        saved["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["label"] == label.as_str())
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let plain = save(json!({ "label": "plain", "address": "plain.internal" }));
+    let web = save(json!({ "label": "web", "address": "web.internal", "tags": ["prod"] }));
+    let db = save(json!({
+        "label": "db",
+        "address": "db.internal",
+        "settings": { "guard": { "enabled": true } }
+    }));
+    let gate = |id: &str| {
+        crate::inspector::AutoSaveGate::new(
+            app.handle().clone(),
+            tauminus_domain::HostRef::Saved(tauminus_domain::HostId::parse(id).unwrap()),
+        )
+    };
+    let check = |gate: &crate::inspector::AutoSaveGate<tauri::test::MockRuntime>| {
+        tauri::async_runtime::block_on(tauminus_app::SaveGate::check(gate))
+    };
+
+    assert_eq!(
+        check(&gate(&web)).unwrap_err(),
+        "Auto save is off on a production host. Save by hand"
+    );
+    assert_eq!(
+        check(&gate(&db)).unwrap_err(),
+        "Auto save is off on a guarded host. Save by hand"
+    );
+    let local =
+        crate::inspector::AutoSaveGate::new(app.handle().clone(), tauminus_domain::HostRef::Local);
+    assert_eq!(check(&local), Ok(()));
+
+    // Allowed at the first check; the policy changes before the second.
+    let pending = gate(&plain);
+    assert_eq!(check(&pending), Ok(()));
+    assert_eq!(check(&pending), Ok(()), "an unchanged policy passes again");
+    save(json!({
+        "id": plain,
+        "label": "plain",
+        "address": "plain.internal",
+        "settings": { "guard": { "allow": ["ls *"] } }
+    }));
+    assert_eq!(
+        check(&pending).unwrap_err(),
+        "The host's policy changed during the save, so it did not finish. Save by hand"
+    );
+    // The host turns guarded: a new save is refused from its first check.
+    save(json!({
+        "id": plain,
+        "label": "plain",
+        "address": "plain.internal",
+        "settings": { "guard": { "enabled": true } }
+    }));
+    assert_eq!(
+        check(&gate(&plain)).unwrap_err(),
+        "Auto save is off on a guarded host. Save by hand"
+    );
+}
+
+#[test]
+fn an_editor_save_meets_a_conflict_a_gone_file_and_save_as() {
+    let (app, _dir, root, project_id, scope) = editor_project("inspector-save-checks");
+    let opened = json!({
+        "kind": "baseline",
+        "size": 10,
+        "modified": null,
+        "sha256": "6f4792b265fe72790b344fd3ef5294701d9d087bed9fce815c0f4bbad6d2ed87"
+    });
+    let meta = |scope: &Value| {
+        json!({
+            "projectId": project_id,
+            "scope": scope,
+            "path": "notes.txt",
+            "encoding": "UTF-8",
+            "bom": false,
+            "lineEnding": "crlf",
+            "expected": opened
+        })
+    };
+    let write = |meta: &Value, text: &[u8]| {
+        call_raw_write(
+            &app,
+            "inspector_write",
+            meta,
+            InvokeBody::Raw(text.to_vec()),
+        )
+    };
+    let written = write(&meta(&scope), b"one\ntwo\nthree\n").unwrap();
+
+    // Against the opened baseline again, the file now differs: a conflict
+    // that names what it holds, and nothing written.
+    let conflict = write(&meta(&scope), b"mine\n").unwrap();
+    assert_eq!(conflict["kind"], "conflict", "{conflict}");
+    assert_eq!(conflict["observed"]["size"], json!(17.0));
+    assert_eq!(conflict["observed"]["sha256"], written["sha256"]);
+    assert_eq!(
+        std::fs::read(root.join("notes.txt")).unwrap(),
+        b"one\r\ntwo\r\nthree\r\n"
+    );
+
+    // Save as names a new file and never replaces one.
+    let save_as = |path: &str, expected: Value| {
+        let mut meta = meta(&scope);
+        meta["path"] = json!(path);
+        meta["expected"] = expected;
+        meta
+    };
+    let copy = write(&save_as("copy.txt", Value::Null), b"copy\n").unwrap();
+    assert_eq!(copy["kind"], "saved", "{copy}");
+    assert_eq!(std::fs::read(root.join("copy.txt")).unwrap(), b"copy\r\n");
+    let taken = write(&save_as("copy.txt", Value::Null), b"again\n").unwrap_err();
+    assert_eq!(taken["code"], "already_exists", "{taken}");
+    assert_eq!(std::fs::read(root.join("copy.txt")).unwrap(), b"copy\r\n");
+
+    // A file deleted since: gone, not recreated, until Recreate asks.
+    std::fs::remove_file(root.join("copy.txt")).unwrap();
+    let copied = json!({
+        "kind": "baseline",
+        "size": copy["entry"]["size"],
+        "modified": copy["entry"]["modified"],
+        "sha256": copy["sha256"]
+    });
+    let gone = write(&save_as("copy.txt", copied), b"kept\n").unwrap();
+    assert_eq!(gone["kind"], "gone", "{gone}");
+    assert!(!root.join("copy.txt").exists());
+    let recreated = write(
+        &save_as("copy.txt", json!({ "kind": "missing" })),
+        b"kept\n",
+    )
+    .unwrap();
+    assert_eq!(recreated["kind"], "saved", "{recreated}");
+    assert_eq!(std::fs::read(root.join("copy.txt")).unwrap(), b"kept\r\n");
+
+    // This computer has no host policy: an automatic save runs.
+    let baseline = |saved: &Value| {
+        json!({
+            "kind": "baseline",
+            "size": saved["entry"]["size"],
+            "modified": saved["entry"]["modified"],
+            "sha256": saved["sha256"]
+        })
+    };
+    let mut auto = save_as("copy.txt", baseline(&recreated));
+    auto["auto"] = json!(true);
+    let automatic = write(&auto, b"auto\n").unwrap();
+    assert_eq!(automatic["kind"], "saved", "{automatic}");
+    assert_eq!(std::fs::read(root.join("copy.txt")).unwrap(), b"auto\r\n");
 }

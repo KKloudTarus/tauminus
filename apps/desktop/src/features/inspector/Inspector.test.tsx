@@ -56,7 +56,9 @@ async function fixture() {
     read: vi.fn<InspectorClient["read"]>((p, path) => files.read(p, path)),
     mutate: (p, scope, action) => files.mutate(p, scope, action),
     readRange: (p, path, offset, length) => files.readRange(p, path, offset, length),
-    write: vi.fn<InspectorClient["write"]>((p, _scope, path, text) => files.write(p, path, text)),
+    write: vi.fn<InspectorClient["write"]>((p, _scope, path, text, options) =>
+      files.save(p, path, text, options.expected),
+    ),
     status: vi.fn<InspectorClient["status"]>(async () => ({
       branch: "main",
       skipped: 0,
@@ -459,6 +461,7 @@ it("shows the saved editor file in Changes after its contents change on disk", a
     projectId: project.id,
     projectName: project.name,
     host: "This computer",
+    hostId: null,
     scope: { host: null, root: project.path, context: "test" },
     files: f.client,
     path,
