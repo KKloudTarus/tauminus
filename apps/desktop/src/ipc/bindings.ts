@@ -29,6 +29,7 @@ export const commands = {
 	inventoryGet: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("inventory_get", { hostId })),
 	inventoryScan: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_scan", { hostId })),
 	inventorySessionsGet: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_sessions_get", { hostId })),
+	inventorySetMapping: (hostId: string, key: SessionKeyView, projectId: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("inventory_set_mapping", { hostId, key, projectId })),
 	hostDefaultShellSet: (hostId: string | null, path: string) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("host_default_shell_set", { hostId, path })),
 	/**  Reads the host and offers one plan. Nothing on the host changes. */
 	runtimeInstallPlan: (hostId: string | null, runtime: string) => typedError<PlanReply, CommandError>(__TAURI_INVOKE("runtime_install_plan", { hostId, runtime })),
@@ -2033,6 +2034,12 @@ export type OverrideView = {
 	value: SettingValueSpec,
 };
 
+export type PaneDirectoryView = {
+	id: string,
+	startDir: string | null,
+	currentDir: string | null,
+};
+
 /**
  *  What a pane opens when the workspace is restored. Never a command line,
  *  an endpoint, a jump host, or a proxy command.
@@ -2615,6 +2622,7 @@ export type SessionView = {
 	name: string,
 	attached: number,
 	windows: WindowView[],
+	paneDirectories: PaneDirectoryView[],
 	/**  Where the project list puts the session (spec 6.2, 6.3). */
 	placement: PlacementView,
 	/**  The Herdr space of a Herdr terminal. */
@@ -2988,6 +2996,8 @@ export type WindowPageView = {
 
 export type WindowView = {
 	index: number,
+	/**  The runtime's stable window id. Null when unknown. Never the index. */
+	id: number | null,
 	name: string,
 	panes: number,
 	startDir: string | null,
