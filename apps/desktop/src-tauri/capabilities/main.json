@@ -117,6 +117,7 @@
     "allow-cloud-import",
     "allow-update-check",
     "allow-update-install",
+    "allow-update-restart",
     "allow-host-connect",
     "allow-link-status",
     "allow-link-status-release",
