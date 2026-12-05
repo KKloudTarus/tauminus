@@ -531,7 +531,13 @@ impl HostInstalls {
         if inventory.probe("runtimes").is_none() {
             return Err(Refusal::NeedsCheck.into());
         }
-        let facts = self.read_facts(host, lease).await?;
+        let facts = self
+            .read_facts(host, lease)
+            .await
+            .map_err(|refusal| Refused {
+                manual: (refusal == Refusal::NoMethod).then(|| MANUAL_GENERIC.to_owned()),
+                refusal,
+            })?;
         let (manager, program, privilege) =
             decide(&facts, runtime, has_tmux(&inventory)).map_err(|refusal| Refused {
                 refusal,
@@ -612,22 +618,18 @@ impl HostInstalls {
     async fn read_facts(&self, host: &HostRef, lease: &InstallLease) -> Result<HostFacts, Refusal> {
         // The lease puts the script on the wire as one plain word, as for a preflight.
         let token = self.new_id().to_string();
-        let mut probe = crate::ports::ExecRequest::new(vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            facts::script(),
-            "tauminus".to_owned(),
-            token.clone(),
-        ]);
-        probe.max_output = facts::FACTS_CAP;
+        let mut probe = facts::probe_request(&token);
         probe.timeout = FACTS_TIMEOUT;
-        probe.live_only = true;
         let output: ExecOutput =
             match tokio::time::timeout(FACTS_TIMEOUT, lease.exec.run(host, probe)).await {
                 Ok(Ok(output)) => output,
                 Ok(Err(ExecError::Unreachable(_))) | Err(_) => return Err(Refusal::NoLiveLink),
                 Ok(Err(_)) => return Err(Refusal::ProbeFailed),
             };
+        // No `/usr/bin/env` or no `/bin/sh` (126, 127): the host is not one the read can serve.
+        if matches!(output.code, Some(126 | 127)) {
+            return Err(Refusal::NoMethod);
+        }
         if output.truncated || output.code != Some(0) {
             return Err(Refusal::ProbeFailed);
         }

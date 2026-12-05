@@ -335,7 +335,9 @@ impl Sim {
             if self.tool_missing && name == "ps" {
                 continue;
             }
-            let _ = writeln!(facts, "tool\t{name}\t/usr/bin/{name}");
+            // The recovery shell is bash, and a record of any other shell does not decode.
+            let program = if name == "sh" { "bash" } else { name };
+            let _ = writeln!(facts, "tool\t{name}\t/usr/bin/{program}");
         }
         facts
     }

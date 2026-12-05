@@ -1713,12 +1713,15 @@ async fn a_restart_asks_the_stop_check_with_the_programs_and_the_step_token_of_t
         // The check runs by absolute paths from the record, in an empty environment: `env -i`
         // first, then the shell, the loader.
         assert_eq!(
-            argv[..4],
+            argv[..7],
             [
                 "/usr/bin/env",
                 "-i",
                 "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
-                "/usr/bin/dash"
+                "/usr/bin/bash",
+                "--noprofile",
+                "--norc",
+                "--posix"
             ],
             "{argv:?}"
         );
@@ -2013,20 +2016,23 @@ async fn a_root_installer_the_account_cannot_see_holds_the_slot_and_the_check_go
         // The same `sudo` the steps went through, then the trusted `env -i` that empties the
         // environment before any shell starts, then the trusted shell and the loader.
         assert_eq!(
-            argv[..8],
+            argv[..11],
             [
                 "/usr/bin/sudo",
                 "-n",
                 "/usr/bin/env",
                 "-i",
                 "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
-                "/usr/bin/dash",
+                "/usr/bin/bash",
+                "--noprofile",
+                "--norc",
+                "--posix",
                 "-c",
                 facts::PROBE_LOADER
             ],
             "{argv:?}"
         );
-        assert_eq!(argv[8], "tauminus-probe", "{argv:?}");
+        assert_eq!(argv[11], "tauminus-probe", "{argv:?}");
     }
     // After a restart the record gives the same two paths.
     let after = restarted(&r);

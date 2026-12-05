@@ -45,7 +45,12 @@ async fn no_install_command_runs_from_preflight_rescan_or_reconnect() {
         .collect();
     for request in locked(&r.host.requests).iter() {
         assert!(
-            request.argv[3..].iter().all(|w| !install_words.contains(w)),
+            request
+                .argv
+                .iter()
+                .filter(|w| **w != facts::script())
+                .skip(3)
+                .all(|w| !install_words.contains(w)),
             "{:?}",
             request.argv
         );
@@ -347,13 +352,13 @@ async fn no_input_ever_reaches_the_host_and_no_secret_path_exists() {
                 commands::SCRIPT_VAR | "TAUMINUS_MKFIFO" | "TAUMINUS_RM"
             )) && request.env_remove.is_empty()
         );
-        if request.argv.get(2).map(String::as_str) == Some(commands::LOADER)
+        if request.argv.iter().any(|w| w == commands::LOADER)
             && request
                 .argv
-                .get(3)
-                .is_some_and(|w| w.starts_with(commands::STEP_NAME))
+                .iter()
+                .any(|w| w.starts_with(commands::STEP_NAME))
         {
-            let text = request.argv[4..].join(" ");
+            let text = step_words(request).join(" ");
             assert!(
                 !text.contains("--stdin") && !text.contains(" -S "),
                 "{text}"
@@ -383,7 +388,7 @@ async fn the_request_the_host_gets_carries_the_words_the_dialog_showed() {
         .collect();
     assert_eq!(steps.len(), plan.commands.len());
     for (request, shown) in steps.iter().zip(&plan.commands) {
-        let executed = request.argv[4..]
+        let executed = step_words(request)
             .iter()
             .map(|w| crate::host_access::sh_quote(w))
             .collect::<Vec<_>>()

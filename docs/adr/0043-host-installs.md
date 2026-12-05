@@ -1,6 +1,6 @@
 # ADR 0043: Installing tmux and Herdr Core on a host
 
-- Status: accepted, amended 2026-12-04 (the Homebrew path is manual only, accepted by the repository owner on 2026-12-04) and 2026-12-05 (Alpine and multicall layouts are manual only, accepted by the repository owner on 2026-12-05), see the last sections
+- Status: accepted, amended 2026-12-04 (the Homebrew path is manual only, accepted by the repository owner on 2026-12-04) and 2026-12-05 (Alpine, multicall layouts and FreeBSD are manual only, accepted by the repository owner on 2026-12-05), see the last sections
 - Date: 2026-12-01
 
 ## Context
@@ -89,7 +89,7 @@ from source and change other formulae, so its scope is spelled out below.
 | SUSE | `zypper --non-interactive install tmux` | `zypper --non-interactive update tmux` | root |
 | Alpine | manual only (see the amendment of 2026-12-05) | manual only | root |
 | Arch | `pacman -S --noconfirm --needed tmux` | refused | root |
-| FreeBSD | `pkg install -y tmux` | `pkg upgrade -y tmux` | root |
+| FreeBSD | manual only (see the amendment of 2026-12-05) | manual only | root |
 | macOS with Homebrew | `brew install --force-bottle tmux` | `brew upgrade --force-bottle tmux` | the user who owns the prefix, never root |
 | macOS with MacPorts | `port install tmux` | `port upgrade tmux` | root |
 
@@ -175,6 +175,7 @@ ways forward of spec 4.5: retry, another runtime, or a plain terminal.
 |---|---|
 | Windows host, or an OS not in the table (NixOS, Gentoo, Void, OpenBSD, unknown) | no supported method on this OS |
 | Alpine, or a host whose basic tools are BusyBox, toybox or another multicall binary | install tmux yourself (manual only) |
+| FreeBSD | install tmux yourself (manual only) |
 | Not root and `sudo -n` fails | needs root, `sudo` asks for a password |
 | Homebrew absent, or the prefix is not writable by the user, or the user is root | no usable Homebrew |
 | Homebrew dry run lists a formula other than tmux and its missing dependencies | Homebrew would change other packages |
@@ -392,29 +393,22 @@ a manager (with Homebrew beside it, the two are still ambiguous), and Herdr Core
   `tauminus-marker <token> <pid>` first. Only the line that carries this step's own token is the
   marker: any other line, whatever its shape, is log text. The marker says the step started
   (`dispatched_ms`) and decides nothing else.
-- The shell of the step is dash, or bash when the host has no dash, and no other (see below). It
-  runs the program as a child and blocks in `wait` on that child, so it leaves when the program
-  does, whatever a descendant of the program holds: the program inherits none of the shell's
-  fifos. A stop the shell gets is passed to the program by the shell, once per signal, and only
-  while the child is certain to be the shell's own and unreaped, so a number the shell signals is
-  never one the kernel has given to anything else. How that is certain depends on the shell:
-  - bash signals with `kill -TERM %1`, through its job table. bash looks the job up and signals
-    its processes in a section where `SIGCHLD` is blocked, and skips a process it has already
-    reaped (`kill_pid` in `jobs.c`, "avoid pid recycling problem"), so the lookup and the signal
-    are one step against reaping.
-  - dash reaps a child only inside `wait` or a foreground command, and between the launch and the
-    final `wait` the script runs builtins only. The handler runs `jobs -l`, which collects a child
-    that has exited before it prints, and signals only when the line for the child's own pid says
-    `Running`. The handler runs between two commands and never inside `wait`, so nothing reaps
-    between the reading and the `kill`, and a number that is not the job's is never signalled.
-    `jobs` prints nothing in a subshell, so its output goes through a fifo that the shell reads
-    back; a stop that arrives while the handler runs sets its flags and returns.
-  A signal that lands between the child's fork and the point where the child runs the shell's own
-  code would be lost, so nothing starts until the child says `ready` and the shell answers `go` on a
-  second fifo; a stop that came before `go` answers `stop` and the child ends without the program.
-  An interrupted `wait` is repeated until the child's own status is read. There is no helper
-  process, no delay, no replay and no look at `/proc`. `mkfifo` and `rm` are tools the plan
-  records.
+- The shell of the step is bash, found in `/bin` or `/usr/bin`, and no other. It runs the program
+  as a child and blocks in `wait` on that child, so it leaves when the program does, whatever a
+  descendant of the program holds: the program inherits none of the shell's fifos. A stop the
+  shell gets is passed to the program by the shell, once per signal, as `kill -TERM %1`, a job
+  specification and never a pid. bash looks the job up and signals its processes in a section
+  where `SIGCHLD` is blocked, and skips a process it has already reaped (`kill_pid` in `jobs.c`,
+  "avoid pid recycling problem"). A reaped job no longer exists, so the `kill` fails instead of
+  reaching a pid the kernel gave to something else. dash is not supported: its `kill %1` does not
+  reach a child without job control, and reading a pid from `jobs` leaves a window between the
+  listing and the `kill` in which the child can be reaped and the number reused. A signal that
+  lands between the child's fork and the point where the child runs the shell's own code would be
+  lost, so nothing starts until the child says `ready` and the shell answers `go` on a second
+  fifo; a stop that came before `go` answers `stop` and the child ends without the program. An
+  interrupted `wait` is repeated until the child's own status is read. There is no helper process,
+  no delay, no replay and no look at `/proc`. `mkfifo` and `rm` are tools the plan records. A host
+  with no trusted bash has no recovery: the plan is refused with the manual way.
 - The stop of a run is confirmed by looking for `tauminus-step-<token>` in the first 256 bytes of
   each line of `ps -A -ww -o pid= -o ppid= -o args=` (the plain `ps -o pid,ppid,args` where that
   is all there is). The check believes the listing only when its own pid is in the pid column,
@@ -438,16 +432,29 @@ a manager (with Homebrew beside it, the two are still ambiguous), and Herdr Core
   to anyone, every directory above it closed. A program that is a separate file in more than one of
   the directories is accepted only when the copies are the same file (`-ef`, as on a merged
   `/usr`) or each passes the check. A host where one fails, or that lacks one the read cannot do
-  without, is refused as untrusted with the manual way. The inherited `PATH` is kept for one use,
-  naming a tmux the account would run, which can only make the read more careful. A test fails on
-  any bare command name in any of these scripts.
+  without, is refused as untrusted with the manual way. The privileged commands run with that same
+  four-directory `PATH`, so every one of the four, resolved with `readlink -f`, and every directory
+  above it up to `/`, must be root's and closed to a group and to anyone, not only the directories
+  of the selected tools: a manager's maintainer script that runs an unqualified `ldconfig` would
+  otherwise run a program a group supplied, as root. A merged `/usr` (`/bin` and `/sbin` as root's
+  links) passes. The facts read makes the check once and the guard of every writing step makes it
+  again; a host that fails is refused as untrusted with the manual way. The inherited `PATH` is kept
+  for one use, naming a tmux the account would run, which can only make the read more careful. A
+  test fails on any bare command name in any of these scripts.
+- The facts read itself starts under fixed launchers: `/usr/bin/env -i PATH=<fixed> /bin/sh -c
+  <script>`, absolute, so the account's environment and `PATH` are gone before the interpreter
+  starts. The SSH wrapper of every remote command is `/bin/sh -c 'exec "$@"' sh /usr/bin/env ...`,
+  also absolute, and the local dispatch spawns the argv as it is. A host that lacks `/usr/bin/env`
+  or `/bin/sh` fails the read closed (exit 126 or 127), reported as no supported method with the
+  manual way. The account's home, which `env -i` drops, is read from the passwd file when the
+  environment has none, so a manual tmux under it is still seen.
 - Every program of the check, of the sudo check and of the step shell is found by the facts read
   at one of the fixed locations with the rules of the package manager (canonical file root's and
   closed, every directory above it). The plan records them (`env`, `sh`, `ps`, `awk`, `id`,
   `mkfifo`, `rm`, and `sudo` when the plan uses it) in the run's record, so a restart has them;
   `true`, the program of the sudo check, is found the same way and needs no record. The shell is
-  dash when the host has one, bash when it does not, and no other: a host with only some other
-  shell has no recovery and is refused. bash runs with `--noprofile --norc --posix`. Every command of
+  bash from `/bin` or `/usr/bin` and no other: a host without one has no recovery and is refused,
+  and a record of any other shell does not decode. It runs with `--noprofile --norc --posix`. Every command of
   a plan has one form, `[sudo -n] <env> -i PATH=/usr/bin:/bin:/usr/sbin:/sbin [VAR=value ...]
   <program> <args>`, each program by an absolute path, and the sudo check is the same form ending
   in `true` (`sudo -n <env> -i PATH=<fixed> <true>`), so the account's `PATH` reaches no program
@@ -502,3 +509,23 @@ recorded applets, the applet words of the stop check and the install steps of `a
 
 Unchanged: the other managers of the table, the refusal for a manual or unowned tmux (a tmux
 that is already there is still reported as installed on an Alpine host), and Herdr Core.
+
+## Amendment: FreeBSD is manual only
+
+2026-12-05, proposed in PR 316 and accepted by the repository owner on 2026-12-05. Issue 127
+records the same scope decision. This replaces the FreeBSD row of "Methods per OS family".
+
+The step shell and the recovery shell are bash, because only bash binds a stop to the child
+through its job table (`kill %1` fails on a reaped job instead of reaching a reused pid). FreeBSD's
+base shell is not bash and not dash, and the safe stop path rests on job-table semantics that
+are proven on bash only. Supporting FreeBSD is separate work.
+
+So Tauminus does not install on FreeBSD. A host whose manager is `pkg` gets an Unsupported entry
+for tmux with the reason and the manual command `sudo pkg install tmux`, to run in a terminal tab.
+Nothing is sent to the host but the read-only read of it. The `pkg install` steps and the FreeBSD
+special cases of the read (the `sudo` location, the shell and the process listing) are removed. The
+read keeps the `pkg` record, also when it stops at its bootstrap, so the refusal shows the exact
+command.
+
+Unchanged: the other managers of the table, the refusal for a manual or unowned tmux, MacPorts on
+macOS (whose process listing is the BSD one), and Herdr Core.

@@ -58,11 +58,13 @@ async fn the_command_the_channel_gets_ends_with_the_text_the_dialog_showed() {
                     "{sent}"
                 );
                 // The wire quotes the `!` of `$!`, so the check stops before it.
-                assert!(sent.contains(r#""$@" & tm_c=$"#), "{sent}");
+                assert!(sent.contains(r#""$@" ) & tm_c=$"#), "{sent}");
                 // The script travels in the environment, so the command line is `env` with that
                 // variable and then the loader.
                 assert!(
-                    sent.starts_with("sh -c 'exec \"$@\" 2>/dev/null' sh 'env' 'TAUMINUS_SCRIPT="),
+                    sent.starts_with(
+                        "/bin/sh -c 'exec \"$@\" 2>/dev/null' sh '/usr/bin/env' 'TAUMINUS_SCRIPT="
+                    ),
                     "{sent}"
                 );
             }
@@ -98,7 +100,7 @@ async fn a_streamed_install_is_not_cut_at_the_output_cap_but_a_plain_call_is() {
     // More than the 1 MiB cap, delivered by the fake as one chunk.
     let big: &'static str = Box::leak("x".repeat(2 * 1024 * 1024).into_boxed_str());
     r.conn.reply_with("tauminus", Reply::Out(big, 0));
-    let (_, request) = sample_requests(PackageManager::Apk, "/sbin/apk", false)
+    let (_, request) = sample_requests(PackageManager::Apt, "/usr/bin/apt-get", false)
         .into_iter()
         .next()
         .unwrap();
@@ -119,7 +121,7 @@ async fn a_streamed_install_is_not_cut_at_the_output_cap_but_a_plain_call_is() {
 async fn a_streamed_call_has_its_deadline_and_a_lost_link_is_reported() {
     let r = connected().await;
     let lease = r.hosts.install_lease(&r.web).await.unwrap();
-    let (_, mut request) = sample_requests(PackageManager::Apk, "/sbin/apk", false)
+    let (_, mut request) = sample_requests(PackageManager::Apt, "/usr/bin/apt-get", false)
         .into_iter()
         .next()
         .unwrap();
@@ -138,7 +140,7 @@ async fn a_streamed_call_has_its_deadline_and_a_lost_link_is_reported() {
 async fn stopped_call(r: &Rig, reply: Reply) -> crate::ports::Run {
     let lease = r.hosts.install_lease(&r.web).await.unwrap();
     r.conn.reply_with("tauminus", reply);
-    let (_, mut request) = sample_requests(PackageManager::Apk, "/sbin/apk", false)
+    let (_, mut request) = sample_requests(PackageManager::Apt, "/usr/bin/apt-get", false)
         .into_iter()
         .next()
         .unwrap();
@@ -185,7 +187,7 @@ async fn a_channel_that_closes_with_no_exit_report_is_never_a_finished_command()
     let r = connected().await;
     let lease = r.hosts.install_lease(&r.web).await.unwrap();
     r.conn.reply_with("tauminus", Reply::ClosesAtOnce);
-    let (_, request) = sample_requests(PackageManager::Apk, "/sbin/apk", false)
+    let (_, request) = sample_requests(PackageManager::Apt, "/usr/bin/apt-get", false)
         .into_iter()
         .next()
         .unwrap();
@@ -224,7 +226,7 @@ async fn call_held_at_the_open(
     let lease = r.hosts.install_lease(&r.web).await.unwrap();
     r.conn.set_mode(OpenMode::Late(OPEN_AFTER));
     r.conn.reply_with("tauminus", Reply::Out("done\n", 0));
-    let (_, mut request) = sample_requests(PackageManager::Apk, "/sbin/apk", false)
+    let (_, mut request) = sample_requests(PackageManager::Apt, "/usr/bin/apt-get", false)
         .into_iter()
         .next()
         .unwrap();
@@ -302,7 +304,7 @@ async fn call_with_a_full_send_queue(
     let gate = Arc::new(tokio::sync::Notify::new());
     *r.conn.send_gate.lock().unwrap() = Some(Arc::clone(&gate));
     r.conn.reply_with("tauminus", Reply::Out("done\n", 0));
-    let (_, mut request) = sample_requests(PackageManager::Apk, "/sbin/apk", false)
+    let (_, mut request) = sample_requests(PackageManager::Apt, "/usr/bin/apt-get", false)
         .into_iter()
         .next()
         .unwrap();

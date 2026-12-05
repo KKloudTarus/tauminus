@@ -169,6 +169,10 @@ pub enum Refusal {
     /// is manual only. Their layouts multiply the trust surface of the privileged recovery, and
     /// supporting them is a separate piece of work (ADR 0043, amended).
     AlpineManual,
+    /// A FreeBSD host: manual only. Its base shell is not dash or bash, and the safe stop path
+    /// binds signals to the child through job-table semantics proven on those two shells only.
+    /// Support is separate work (ADR 0043, amended).
+    FreebsdManual,
     /// Herdr Core has no package-manager source.
     HerdrUnsupported,
     /// Not root, and `sudo -n` does not run without a password.
@@ -225,6 +229,7 @@ impl Refusal {
             Self::AmbiguousManager => "ambiguous-manager",
             Self::HomebrewManual => "homebrew-manual",
             Self::AlpineManual => "alpine-manual",
+            Self::FreebsdManual => "freebsd-manual",
             Self::HerdrUnsupported => "herdr-unsupported",
             Self::NeedsRoot => "needs-root",
             Self::ManagedOutside => "managed-outside",
@@ -261,6 +266,9 @@ impl Refusal {
             }
             Self::AlpineManual => {
                 "Tauminus does not install on Alpine Linux, or on a host whose basic tools are BusyBox or other multicall applets. Install tmux yourself in a terminal tab."
+            }
+            Self::FreebsdManual => {
+                "Tauminus does not install on FreeBSD: its base shell is not one the safe stop path supports. Install tmux yourself in a terminal tab."
             }
             Self::HerdrUnsupported => "Herdr Core has no package-manager source to install from.",
             Self::NeedsRoot => {
@@ -307,6 +315,7 @@ impl Refusal {
                 | Self::AmbiguousManager
                 | Self::HomebrewManual
                 | Self::AlpineManual
+                | Self::FreebsdManual
                 | Self::HerdrUnsupported
                 | Self::NeedsRoot
                 | Self::ManagedOutside

@@ -23,7 +23,7 @@ mod records;
 mod runs;
 mod stopping;
 
-const FACTS_APT_USER: &str = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\ntool\tsudo\t/usr/bin/sudo\ntool\tenv\t/usr/bin/env\ntool\tsh\t/usr/bin/dash\ntool\tps\t/usr/bin/ps\ntool\tawk\t/usr/bin/mawk\ntool\tid\t/usr/bin/id\ntool\tmkfifo\t/usr/bin/mkfifo\ntool\trm\t/usr/bin/rm\ntool\ttrue\t/usr/bin/true\nsudo\tyes\t\n";
+const FACTS_APT_USER: &str = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\ntool\tsudo\t/usr/bin/sudo\ntool\tenv\t/usr/bin/env\ntool\tsh\t/usr/bin/bash\ntool\tps\t/usr/bin/ps\ntool\tawk\t/usr/bin/mawk\ntool\tid\t/usr/bin/id\ntool\tmkfifo\t/usr/bin/mkfifo\ntool\trm\t/usr/bin/rm\ntool\ttrue\t/usr/bin/true\nsudo\tyes\t\n";
 const TMUX_34: &str = "found\ttmux\t/usr/bin/tmux\ttmux 3.4\u{1f}0\u{1f}\tunknown\tno\n";
 
 /// What a scripted step does.
@@ -135,6 +135,15 @@ fn carried_script(request: &ExecRequest) -> Option<String> {
             let at = request.argv.iter().position(|w| w == "tauminus-probe")?;
             request.argv.get(at + 1).cloned()
         })
+}
+
+/// The words of a step request after its `$0` (`tauminus-step-<token>`): the plan's own words.
+pub(super) fn step_words(request: &ExecRequest) -> &[String] {
+    request
+        .argv
+        .iter()
+        .position(|w| w.starts_with(commands::STEP_NAME))
+        .map_or(&[][..], |at| &request.argv[at + 1..])
 }
 
 /// Whether a request is a check for a running installer.
@@ -304,7 +313,7 @@ impl Host {
 
     fn classify(request: &ExecRequest) -> Seen {
         let script = request.argv.get(2).map_or("", String::as_str);
-        if script == facts::script() {
+        if request.argv.iter().any(|w| *w == facts::script()) {
             return Seen::Facts;
         }
         if let Some(carried) = carried_script(request) {
@@ -316,7 +325,7 @@ impl Host {
             if carried == crate::preflight::payload(commands::STEP_SCRIPT)
                 || carried == crate::preflight::payload(&commands::step_script(StepRole::Install))
             {
-                return Seen::Step(request.argv[4..].to_vec());
+                return Seen::Step(step_words(request).to_vec());
             }
         }
         for group in crate::preflight::probe_groups() {
@@ -346,7 +355,8 @@ impl Host {
         let word = |n: usize| at.and_then(|at| request.argv.get(at + n)).cloned();
         let token = match Self::classify_quiet(&request) {
             Some(Seen::Idle | Seen::Dry) => word(5).unwrap_or_default(),
-            _ => request.argv.get(4).cloned().unwrap_or_default(),
+            Some(_) => step_words(&request).first().cloned().unwrap_or_default(),
+            None => request.argv.last().cloned().unwrap_or_default(),
         };
         // The step token of an idle check, joined from its two halves as the script does.
         let step_looked_for = format!(
@@ -361,8 +371,8 @@ impl Host {
         // The token of a step is the `$0` of its shell.
         let step_token = request
             .argv
-            .get(3)
-            .and_then(|name| name.strip_prefix(commands::STEP_NAME))
+            .iter()
+            .find_map(|name| name.strip_prefix(commands::STEP_NAME))
             .unwrap_or_default()
             .to_owned();
         locked(&self.seen).push(seen.clone());
@@ -390,6 +400,10 @@ impl Host {
                 }
                 // A login banner before and after, outside the frame the script prints.
                 let facts = locked(&self.facts).clone();
+                // A host with no `/usr/bin/env` or `/bin/sh`: the launcher itself fails.
+                if let Some(code) = facts.strip_prefix("exit:") {
+                    return Ok(done(code.parse().unwrap(), ""));
+                }
                 let framed = format!("tauminus-begin {token}\n{facts}tauminus-end {token}\n");
                 let body = format!("Last login: Mon Dec  4 09:30 from 10.0.0.2\n{framed}logout\n");
                 Ok(done(0, &body))

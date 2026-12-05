@@ -32,42 +32,31 @@ pub(super) struct Step {
 /// the program runs, whatever the program makes of its own arguments. The shell blocks in `wait`
 /// on that child, so it leaves when the program does, whatever a descendant of the program holds.
 ///
-/// The shell is dash or bash (the plan refuses a host with neither). A stop the shell gets (`TERM`,
-/// `INT`, `HUP`) is passed to the program once per signal, and only while the program is certain to
-/// be the shell's own, unreaped child: a number the shell signals is never one the kernel has given
-/// to anything else. How that is certain depends on the shell, and the handler is chosen by
-/// `BASH_VERSION`:
+/// The shell is bash, and only bash. A stop the shell gets (`TERM`, `INT`, `HUP`) is passed to the
+/// program once per signal, as `kill -TERM %1`: a job specification, never a pid. bash looks the
+/// job up and signals its processes in a section where it blocks `SIGCHLD`, and skips a process it
+/// has already reaped (`kill_pid` in `jobs.c`, "avoid pid recycling problem"). A reaped job no
+/// longer exists, so the `kill` fails instead of reaching a pid the kernel gave to something else.
+/// The lookup and the signal are one step against reaping. dash is not supported: it cannot bind
+/// a signal to a job (its `kill %1` does not reach a child without job control, and reading a pid
+/// from `jobs` leaves a window between the listing and the `kill`).
 ///
-/// - bash: `kill -TERM %1`. bash signals through its job table, in a section where it blocks
-///   `SIGCHLD`, and skips a process it has already reaped (its source says so: "avoid pid
-///   recycling problem"). Looking up and signalling are one step against reaping.
-/// - dash: the shell reaps a child only inside a `wait` or a foreground command, and between the
-///   launch and the final `wait` this script runs builtins only. The handler asks `jobs -l`, which
-///   collects any child that has exited before it prints, and signals only when the line for the
-///   child's own pid says `Running`: the state it prints and the table the reaping changes are one
-///   table in one process, and the handler never runs inside `wait`, so nothing reaps between the
-///   reading and the `kill`, and a number that is not that job's is never signalled. `jobs` has no subshell form (it prints nothing in one), so its output goes
-///   through a fifo (fd 5) that the shell reads back. A signal that arrives while the handler
-///   runs sets the flags and returns, so the fifo is never left holding a line another handler
-///   would read as its own.
-///
-/// A signal that lands between the child's fork and the point where the child runs the shell's
-/// own code is lost, so nothing is started until the child says `ready` over a fifo and the shell
-/// answers `go` on a second one. A stop that arrived before `go` answers `stop`, and the child
-/// ends without starting the program. The program inherits none of the fifos, so a descendant of
-/// it holds nothing the shell waits for. The `wait` that returns because a stop interrupted it is
-/// repeated until the child's own status is read; when the child was already collected (dash's
-/// `jobs` collects it), the status the interrupted `wait` gave stands. There is no helper
-/// process, no delay and no signal replay. The fifos are created exclusively (`mkfifo`, under the
-/// step's token), opened, and removed before the program starts. The programs `mkfifo` and `rm`
-/// come from the variables `TAUMINUS_MKFIFO` and `TAUMINUS_RM`, absolute paths the plan found. A
-/// stop that came before anything started ends the shell at once.
-pub(super) const STEP_TAIL: &str = r#"[ -z "$tm_t" ] || exit 143; tm_b=${TMPDIR:-/tmp}/tauminus-${0#tauminus-step-}; $TAUMINUS_MKFIFO -m 600 "$tm_b.go" "$tm_b.end" "$tm_b.jb" || exit 125; exec 7<>"$tm_b.go" 8<>"$tm_b.end" 6<"$tm_b.end" 5<>"$tm_b.jb"; $TAUMINUS_RM -f "$tm_b.go" "$tm_b.end" "$tm_b.jb"; ( exec 5<&- 6<&-; echo ready >&8; read -r tm_g <&7; [ "$tm_g" = go ] || exit 143; exec 7<&- 8>&-; exec "$@" ) & tm_c=$!; exec 8>&-; tm_r=; while [ "$tm_r" != ready ]; do read -r tm_r <&6 || break; done; if [ -z "$tm_t" ]; then echo go >&7; else echo stop >&7; fi; tm_r=127; tm_w=; while :; do tm_h0=$tm_h; wait "$tm_c"; tm_s=$?; [ "$tm_s" = 127 ] && [ -n "$tm_w" ] || tm_r=$tm_s; tm_w=1; [ "$tm_s" -gt 128 ] && [ "$tm_h" != "$tm_h0" ] || break; done; exit "$tm_r""#;
+/// A signal that lands between the child's fork and the point where the child runs the shell's own
+/// code would be lost, so nothing is started until the child says `ready` over a fifo and the shell
+/// answers `go` on a second one. A stop that arrived before `go` answers `stop`, and the child ends
+/// without starting the program. The program inherits neither fifo, so a descendant of it holds
+/// nothing the shell waits for. The `wait` that returns because a stop interrupted it is repeated
+/// until the child's own status is read. There is no helper process, no delay and no signal replay.
+/// The fifos are created exclusively (`mkfifo`, under the step's token), opened, and removed
+/// before the program starts. The programs `mkfifo` and `rm` come from the variables
+/// `TAUMINUS_MKFIFO` and `TAUMINUS_RM`, absolute paths the plan found. A stop that came before
+/// anything started ends the shell at once.
+pub(super) const STEP_TAIL: &str = r#"[ -z "$tm_t" ] || exit 143; tm_b=${TMPDIR:-/tmp}/tauminus-${0#tauminus-step-}; $TAUMINUS_MKFIFO -m 600 "$tm_b.go" "$tm_b.end" || exit 125; exec 7<>"$tm_b.go" 8<>"$tm_b.end" 6<"$tm_b.end"; $TAUMINUS_RM -f "$tm_b.go" "$tm_b.end"; ( exec 6<&-; echo ready >&8; read -r tm_g <&7; [ "$tm_g" = go ] || exit 143; exec 7<&- 8>&-; exec "$@" ) & tm_c=$!; exec 8>&-; tm_r=; while [ "$tm_r" != ready ]; do read -r tm_r <&6 || break; done; if [ -z "$tm_t" ]; then echo go >&7; else echo stop >&7; fi; tm_r=127; tm_w=; while :; do tm_h0=$tm_h; wait "$tm_c"; tm_s=$?; [ "$tm_s" = 127 ] && [ -n "$tm_w" ] || tm_r=$tm_s; tm_w=1; [ "$tm_s" -gt 128 ] && [ "$tm_h" != "$tm_h0" ] || break; done; exit "$tm_r""#;
 
 /// The first words of every step script: stderr joins the output, the stop function and the
 /// handler, and the marker that carries the token and the shell's pid. No program is named by a
 /// bare name.
-pub(super) const STEP_HEAD: &str = r#"exec 2>&1; if [ -n "${BASH_VERSION:-}" ]; then tm_stop() { [ -z "$tm_c" ] || kill -TERM %1 2>/dev/null; }; else tm_stop() { if [ -n "$tm_c" ] && [ -z "$tm_in" ]; then tm_in=1; { jobs -l; echo .; } >&5; tm_j=; until [ "$tm_j" = . ]; do read -r tm_j <&5 || tm_j=; case $tm_j in *" $tm_c Running"*) kill -TERM "$tm_c" 2>/dev/null;; esac; done; tm_in=; fi; }; fi; trap 'tm_t=1; tm_h=$((tm_h+1)); tm_stop' TERM INT HUP; tm_h=0; echo "tauminus-marker ${0#tauminus-step-} $$""#;
+pub(super) const STEP_HEAD: &str = r#"exec 2>&1; tm_stop() { [ -z "$tm_c" ] || kill -TERM %1 2>/dev/null; }; trap 'tm_t=1; tm_h=$((tm_h+1)); tm_stop' TERM INT HUP; tm_h=0; echo "tauminus-marker ${0#tauminus-step-} $$""#;
 
 /// The variable that carries a script to the shell that runs it, as the text `printf %b` turns
 /// back into the script (see [`crate::preflight::payload`]).
@@ -84,7 +73,7 @@ pub(super) const STEP_NAME: &str = "tauminus-step-";
 
 /// The fixed script of a step that writes nothing: [`STEP_HEAD`], then [`STEP_TAIL`]. One line, no
 /// host text.
-pub(super) const STEP_SCRIPT: &str = r#"exec 2>&1; if [ -n "${BASH_VERSION:-}" ]; then tm_stop() { [ -z "$tm_c" ] || kill -TERM %1 2>/dev/null; }; else tm_stop() { if [ -n "$tm_c" ] && [ -z "$tm_in" ]; then tm_in=1; { jobs -l; echo .; } >&5; tm_j=; until [ "$tm_j" = . ]; do read -r tm_j <&5 || tm_j=; case $tm_j in *" $tm_c Running"*) kill -TERM "$tm_c" 2>/dev/null;; esac; done; tm_in=; fi; }; fi; trap 'tm_t=1; tm_h=$((tm_h+1)); tm_stop' TERM INT HUP; tm_h=0; echo "tauminus-marker ${0#tauminus-step-} $$"; [ -z "$tm_t" ] || exit 143; tm_b=${TMPDIR:-/tmp}/tauminus-${0#tauminus-step-}; $TAUMINUS_MKFIFO -m 600 "$tm_b.go" "$tm_b.end" "$tm_b.jb" || exit 125; exec 7<>"$tm_b.go" 8<>"$tm_b.end" 6<"$tm_b.end" 5<>"$tm_b.jb"; $TAUMINUS_RM -f "$tm_b.go" "$tm_b.end" "$tm_b.jb"; ( exec 5<&- 6<&-; echo ready >&8; read -r tm_g <&7; [ "$tm_g" = go ] || exit 143; exec 7<&- 8>&-; exec "$@" ) & tm_c=$!; exec 8>&-; tm_r=; while [ "$tm_r" != ready ]; do read -r tm_r <&6 || break; done; if [ -z "$tm_t" ]; then echo go >&7; else echo stop >&7; fi; tm_r=127; tm_w=; while :; do tm_h0=$tm_h; wait "$tm_c"; tm_s=$?; [ "$tm_s" = 127 ] && [ -n "$tm_w" ] || tm_r=$tm_s; tm_w=1; [ "$tm_s" -gt 128 ] && [ "$tm_h" != "$tm_h0" ] || break; done; exit "$tm_r""#;
+pub(super) const STEP_SCRIPT: &str = r#"exec 2>&1; tm_stop() { [ -z "$tm_c" ] || kill -TERM %1 2>/dev/null; }; trap 'tm_t=1; tm_h=$((tm_h+1)); tm_stop' TERM INT HUP; tm_h=0; echo "tauminus-marker ${0#tauminus-step-} $$"; [ -z "$tm_t" ] || exit 143; tm_b=${TMPDIR:-/tmp}/tauminus-${0#tauminus-step-}; $TAUMINUS_MKFIFO -m 600 "$tm_b.go" "$tm_b.end" || exit 125; exec 7<>"$tm_b.go" 8<>"$tm_b.end" 6<"$tm_b.end"; $TAUMINUS_RM -f "$tm_b.go" "$tm_b.end"; ( exec 6<&-; echo ready >&8; read -r tm_g <&7; [ "$tm_g" = go ] || exit 143; exec 7<&- 8>&-; exec "$@" ) & tm_c=$!; exec 8>&-; tm_r=; while [ "$tm_r" != ready ]; do read -r tm_r <&6 || break; done; if [ -z "$tm_t" ]; then echo go >&7; else echo stop >&7; fi; tm_r=127; tm_w=; while :; do tm_h0=$tm_h; wait "$tm_c"; tm_s=$?; [ "$tm_s" = 127 ] && [ -n "$tm_w" ] || tm_r=$tm_s; tm_w=1; [ "$tm_s" -gt 128 ] && [ "$tm_h" != "$tm_h0" ] || break; done; exit "$tm_r""#;
 
 /// The fixed script a step of `role` runs. A writing step looks for a manual tmux first, in the
 /// same remote action ([`super::facts::guarded_step_script`]).
@@ -107,12 +96,8 @@ const NEEDRESTART_SUSPEND: &str = "NEEDRESTART_SUSPEND=1";
 
 /// Where sudo is, which is the same place the facts read checked.
 #[cfg(test)]
-fn sudo_program(manager: PackageManager) -> &'static str {
-    if manager == PackageManager::Pkg {
-        "/usr/local/bin/sudo"
-    } else {
-        "/usr/bin/sudo"
-    }
+fn sudo_program(_manager: PackageManager) -> &'static str {
+    "/usr/bin/sudo"
 }
 
 /// The programs that run as root around the manager, by the canonical path the read checked.
@@ -145,7 +130,7 @@ impl Tools {
 /// ([`super::facts::CHECK_PATH`]), never the account's. With a `sudo`, a visible
 /// `sudo -n <env> -i PATH=<fixed> <true>` comes first, the same form, so the missing permission
 /// is its own step and never a guess from the manager's text. Alpine's `apk` has no steps: the
-/// plan for it is refused, and the way is manual (ADR 0043, amended).
+/// plan for it is refused, and the way is manual (ADR 0043, amended), and so is FreeBSD's `pkg`.
 pub(super) fn tmux_steps_with(manager: PackageManager, program: &str, tools: &Tools) -> Vec<Step> {
     let env_words = |extra: &[&str]| -> Vec<String> {
         let mut words = tools.env.words();
@@ -186,7 +171,9 @@ pub(super) fn tmux_steps_with(manager: PackageManager, program: &str, tools: &To
                 "tmux",
             ])]
         }
-        PackageManager::Apk => Vec::new(),
+        // Alpine's `apk` and FreeBSD's `pkg` have no steps: the plan for either is refused, and the
+        // way is manual.
+        PackageManager::Apk | PackageManager::Pkg => Vec::new(),
         PackageManager::Pacman => {
             vec![env_words(&[
                 program,
@@ -196,7 +183,6 @@ pub(super) fn tmux_steps_with(manager: PackageManager, program: &str, tools: &To
                 "tmux",
             ])]
         }
-        PackageManager::Pkg => vec![env_words(&[program, "install", "-y", "tmux"])],
         PackageManager::Port => vec![env_words(&[program, "install", "tmux"])],
     };
     let mut steps = Vec::new();
@@ -293,11 +279,12 @@ pub(super) fn digest(steps: &[Step]) -> String {
 mod tests {
     use super::*;
 
-    /// Every manager a plan can use: Alpine's `apk` is manual only and has no steps.
+    /// Every manager a plan can use: Alpine's `apk` and FreeBSD's `pkg` are manual only and have no
+    /// steps.
     fn planned() -> impl Iterator<Item = PackageManager> {
         PackageManager::ALL
             .into_iter()
-            .filter(|m| *m != PackageManager::Apk)
+            .filter(|m| !matches!(m, PackageManager::Apk | PackageManager::Pkg))
     }
 
     #[test]
@@ -353,13 +340,15 @@ mod tests {
     }
 
     #[test]
-    fn alpines_apk_has_no_install_step() {
-        for sudo in [false, true] {
-            let steps = tmux_steps(PackageManager::Apk, "/sbin/apk", sudo);
-            assert!(
-                steps.iter().all(|s| s.role != StepRole::Install),
-                "{steps:?}"
-            );
+    fn the_manual_only_managers_have_no_install_step() {
+        for manager in [PackageManager::Apk, PackageManager::Pkg] {
+            for sudo in [false, true] {
+                let steps = tmux_steps(manager, "/x/pm", sudo);
+                assert!(
+                    steps.iter().all(|s| s.role != StepRole::Install),
+                    "{manager:?} {steps:?}"
+                );
+            }
         }
     }
 
@@ -454,9 +443,12 @@ mod tests {
         );
         // The shell is the plan's own, by its path: never the `sh` an account's `PATH` names.
         assert_eq!(
-            request.argv[..4],
+            request.argv[..7],
             [
-                "/usr/bin/dash",
+                "/usr/bin/bash",
+                "--noprofile",
+                "--norc",
+                "--posix",
                 "-c",
                 LOADER,
                 &format!("tauminus-step-{}", "a".repeat(32))
@@ -480,7 +472,7 @@ mod tests {
             line.find("tauminus-step-").unwrap() + 14 + 32 <= 256,
             "{line}"
         );
-        assert_eq!(request.argv[4..], step.words[..]);
+        assert_eq!(request.argv[7..], step.words[..]);
         assert!(!STEP_SCRIPT.contains('\n'));
         assert!(LOADER.len() < 64 && !LOADER.contains('\n'));
         // The sudo check carries no guard: it writes nothing.
@@ -490,27 +482,12 @@ mod tests {
             &"b".repeat(32),
             &Recovery::usual(true),
         );
-        assert_eq!(check.argv[2], LOADER);
+        assert_eq!(check.argv[5], LOADER);
         assert_eq!(check.env[0].1, crate::preflight::payload(STEP_SCRIPT));
         assert!(request.live_only);
         assert_eq!(request.timeout, Duration::from_secs(9));
         assert_eq!(request.env.len(), 3);
         assert_eq!(request.env_remove.len(), 0);
-        // A bash recovery shell starts as the check's does: no start-up file, the POSIX mode.
-        let mut bash = Recovery::usual(false);
-        bash.sh = Tool::plain("/usr/bin/bash".to_owned());
-        let request = super::request(step, Duration::from_secs(9), &"a".repeat(32), &bash);
-        assert_eq!(
-            request.argv[..6],
-            [
-                "/usr/bin/bash",
-                "--noprofile",
-                "--norc",
-                "--posix",
-                "-c",
-                LOADER
-            ]
-        );
     }
 
     #[test]
@@ -522,23 +499,16 @@ mod tests {
         assert!(STEP_SCRIPT.contains("wait \"$tm_c\""));
     }
 
-    /// The shells a step may run in on this machine: dash first, then bash.
+    /// The shell a step runs in on this machine: bash, the only one the plan accepts.
     #[cfg(target_os = "linux")]
     fn shells() -> Vec<(&'static str, String)> {
-        let found: Vec<_> = ["dash", "bash"]
+        let found: Vec<_> = ["/usr/bin/bash", "/bin/bash"]
             .into_iter()
-            .filter_map(|name| {
-                ["/usr/bin", "/bin"]
-                    .iter()
-                    .map(|d| format!("{d}/{name}"))
-                    .find(|p| std::path::Path::new(p).exists())
-                    .map(|p| (name, p))
-            })
+            .filter(|p| std::path::Path::new(p).exists())
+            .map(|p| ("bash", p.to_owned()))
+            .take(1)
             .collect();
-        assert!(
-            found.iter().any(|(n, _)| *n == "dash") && found.iter().any(|(n, _)| *n == "bash"),
-            "the tests need both dash and bash on this machine: {found:?}"
-        );
+        assert!(!found.is_empty(), "the tests need bash on this machine");
         found
     }
 
@@ -693,7 +663,7 @@ mod tests {
                 "{name}: {status:?}"
             );
             let base = format!("{}/tauminus-{token}", std::env::temp_dir().display());
-            for end in [".go", ".end", ".jb"] {
+            for end in [".go", ".end"] {
                 assert!(
                     !std::path::Path::new(&format!("{base}{end}")).exists(),
                     "{name}: {end} left behind"
@@ -732,33 +702,19 @@ mod tests {
 
     /// The handler's own text, without the trap that installs it.
     fn handler() -> &'static str {
-        let from = STEP_HEAD.find("if [ -n \"${BASH_VERSION").unwrap();
+        let from = STEP_HEAD.find("tm_stop() {").unwrap();
         let to = STEP_HEAD.find("; trap ").unwrap();
         &STEP_HEAD[from..to]
     }
 
-    /// Runs `body` in `shell` with the handler defined and the fifo of the dash handler open on
-    /// fd 5. Answers what it printed.
+    /// Runs `body` in the step shell with the handler defined. Answers what it printed.
     #[cfg(target_os = "linux")]
     #[expect(
         clippy::disallowed_methods,
         reason = "a test runs a fixed script on this machine, with no async runtime to block"
     )]
     fn with_handler(shell: &str, body: &str) -> String {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let fifo = std::env::temp_dir().join(format!(
-            "tauminus-handler-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
-        assert!(
-            std::process::Command::new(tool_path("mkfifo"))
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let script = format!("{}; tm_in=; exec 5<>{}; {body}", handler(), fifo.display());
+        let script = format!("{}; {body}", handler());
         let words = Tool::plain(shell.to_owned()).shell_words();
         let out = std::process::Command::new(&words[0])
             .args(&words[1..])
@@ -768,7 +724,6 @@ mod tests {
             .env("PATH", "/usr/bin:/bin")
             .output()
             .unwrap();
-        let _ = std::fs::remove_file(&fifo);
         String::from_utf8(out.stdout).unwrap()
     }
 
@@ -791,10 +746,6 @@ mod tests {
             for (case, setup) in [
                 ("never a job", ""),
                 ("a reaped job", "( exit 3 ) & wait $!;"),
-                (
-                    "a job that exited and was collected by jobs",
-                    "( exit 4 ) & :;",
-                ),
             ] {
                 let mut sleeper = Command::new("/bin/sleep").arg("30").spawn().unwrap();
                 let body = format!(
@@ -810,46 +761,60 @@ mod tests {
         }
     }
 
-    /// dash's handler does not run inside itself: a stop that arrives while it runs returns at
-    /// once, so the fifo it reads back never holds a line another handler would take for its own.
-    #[cfg(target_os = "linux")]
     #[test]
-    fn dashs_handler_returns_at_once_when_it_is_already_running() {
-        let (_, dash) = shells().into_iter().find(|(n, _)| *n == "dash").unwrap();
-        let out = with_handler(
-            &dash,
-            "/bin/sleep 30 & tm_c=$!; tm_in=1; tm_stop; kill -0 \"$tm_c\" && echo alive; tm_in=; tm_stop; wait \"$tm_c\"; echo rc=$?",
-        );
-        assert_eq!(out.lines().collect::<Vec<_>>(), ["alive", "rc=143"]);
-    }
-
-    #[test]
-    fn the_step_shell_starts_no_helper_and_reaps_only_in_its_one_wait() {
+    fn the_step_shell_starts_no_helper_and_waits_in_its_one_wait() {
         // The only background job is the program's own subshell; nothing sleeps or signals after.
         assert_eq!(STEP_SCRIPT.matches(") & ").count(), 1, "{STEP_SCRIPT}");
         assert!(!STEP_HEAD.contains(") &") && !STEP_HEAD.contains(" & "));
         assert!(!STEP_SCRIPT.contains("sleep"));
-        // From the launch to the end the shell runs builtins only: nothing in it can reap the child
-        // outside the `wait` that is meant to (dash reaps in any foreground command).
+        // From the launch to the end the shell runs builtins only.
         let from = STEP_TAIL.find("tm_c=$!").unwrap();
         assert!(!STEP_TAIL[from..].contains("$TAUMINUS_"), "{STEP_TAIL}");
         assert!(!STEP_TAIL[from..].contains("$("), "{STEP_TAIL}");
         assert!(!STEP_TAIL[from..].contains('`'), "{STEP_TAIL}");
-        // The handler is the shell's own builtins too (`jobs`, `read`, `kill`, `echo`).
-        assert!(!handler().contains("$("), "{}", handler());
         // One `wait`, on the child, repeated until the child's own status is read; the script
         // ends with the exit.
         assert_eq!(STEP_TAIL.matches("wait \"").count(), 1);
         assert!(STEP_TAIL.ends_with("break; done; exit \"$tm_r\""));
         // The program waits for the shell's word before it starts, and holds no fifo when it does.
         assert!(STEP_TAIL.contains("[ \"$tm_g\" = go ] || exit 143; exec 7<&- 8>&-; exec \"$@\""));
-        assert!(STEP_TAIL.contains("( exec 5<&- 6<&-;"));
+        assert!(STEP_TAIL.contains("( exec 6<&-;"));
         // A stop before anything started does not start it.
         assert!(STEP_TAIL.starts_with("[ -z \"$tm_t\" ] || exit 143;"));
-        // bash signals through its job table, which skips what it has reaped; dash asks `jobs`.
-        assert!(handler().contains("kill -TERM %1"));
-        assert!(handler().contains("jobs -l; echo ."));
-        assert!(handler().contains("*\" $tm_c Running\"*) kill -TERM \"$tm_c\""));
+        // The one handler is bash's job-table kill, and nothing of dash's: no `jobs`, no fifo of its own.
+        assert_eq!(
+            handler(),
+            "tm_stop() { [ -z \"$tm_c\" ] || kill -TERM %1 2>/dev/null; }"
+        );
+        assert!(!STEP_SCRIPT.contains("jobs") && !STEP_SCRIPT.contains(".jb"));
+    }
+
+    /// No signal in any step script goes to a number: every `kill` of the head, the tail and the
+    /// guard of a writing step names a job (`%1`, `%%`, `%+`), never a pid or a variable.
+    #[test]
+    fn no_step_script_signals_a_pid_only_a_job_specification() {
+        for role in [StepRole::SudoCheck, StepRole::Install] {
+            let script = step_script(role);
+            let words: Vec<&str> = script
+                .split(|c: char| c.is_whitespace() || c == ';')
+                .collect();
+            let mut kills = 0;
+            for (i, word) in words.iter().enumerate() {
+                if *word != "kill" {
+                    continue;
+                }
+                kills += 1;
+                // `kill -TERM %1`: the option, then a job specification.
+                assert_eq!(words[i + 1], "-TERM", "{role:?}");
+                let target = words[i + 2];
+                assert!(
+                    matches!(target, "%1" | "%%" | "%+" | "%-"),
+                    "{role:?}: a kill of {target}"
+                );
+            }
+            assert_eq!(kills, 1, "{role:?}");
+            assert!(!script.contains("kill -0") && !script.contains("kill -9"));
+        }
     }
 
     #[test]
@@ -862,8 +827,7 @@ mod tests {
             .and_then(|rest| rest.strip_suffix(STEP_TAIL))
             .unwrap();
         for name in [
-            "tm_c", "tm_t", "tm_r", "tm_b", "tm_g", "tm_h", "tm_h0", "tm_in", "tm_j", "tm_s",
-            "tm_w", "tm_stop",
+            "tm_c", "tm_t", "tm_r", "tm_b", "tm_g", "tm_h", "tm_h0", "tm_s", "tm_w", "tm_stop",
         ] {
             assert!(!body.contains(name), "{name}");
         }

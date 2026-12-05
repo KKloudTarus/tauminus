@@ -23,11 +23,14 @@ pub(super) fn argv(family: OsFamily, group: &str) -> Vec<String> {
 /// host-derived argument with a control character is still refused by the command layer.
 pub(crate) fn wire_argv(argv: &[String]) -> Vec<String> {
     let mut wire = argv.to_vec();
-    if let [shell, flag, script, ..] = argv
-        && shell == "sh"
-        && flag == "-c"
-    {
-        wire[2] = wire_script(script);
+    // The script follows `sh -c`, or `/bin/sh -c` behind the launcher words of a request that
+    // starts under `env -i` (the facts read), within the first few words.
+    let at = argv
+        .windows(3)
+        .take(5)
+        .position(|w| matches!(w[0].as_str(), "sh" | "/bin/sh") && w[1] == "-c");
+    if let Some(at) = at {
+        wire[at + 2] = wire_script(&argv[at + 2]);
     }
     wire
 }

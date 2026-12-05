@@ -2878,7 +2878,7 @@ fn a_version_13_file_swaps_elevate_for_recovery_and_old_rows_read_it_empty() {
     assert_eq!(rows[0].recovery, "");
     assert_eq!(rows[0].step_token, "0123456789abcdef0123456789abcdef");
     let mut new = run_row("new", "held");
-    new.recovery = "sudo=/usr/bin/sudo|sh=/bin/dash|ps=/usr/bin/ps|awk=/usr/bin/awk|id=/usr/bin/id|sleep=/bin/sleep".into();
+    new.recovery = "sudo=/usr/bin/sudo|sh=/bin/bash|ps=/usr/bin/ps|awk=/usr/bin/awk|id=/usr/bin/id|sleep=/bin/sleep".into();
     futures_block(opened.store.put_install_run(new.clone())).unwrap();
     drop(opened);
     let again = open(&dir);

@@ -1017,7 +1017,7 @@ async fn a_command_runs_as_one_quoted_line_without_stderr() {
     let commands = r.conn.commands.lock().unwrap().clone();
     assert_eq!(
         commands.last().unwrap(),
-        r#"sh -c 'exec "$@" 2>/dev/null' sh 'env' '-u' 'GIT_DIR' '-u' 'GIT_CONFIG' 'GIT_TERMINAL_PROMPT=0' 'git' '-C' '/srv/it'"'"'s' 'rev-parse'"#
+        r#"/bin/sh -c 'exec "$@" 2>/dev/null' sh '/usr/bin/env' '-u' 'GIT_DIR' '-u' 'GIT_CONFIG' 'GIT_TERMINAL_PROMPT=0' 'git' '-C' '/srv/it'"'"'s' 'rev-parse'"#
     );
 }
 
@@ -3033,7 +3033,7 @@ async fn the_tmux_scan_script_passes_every_layer_to_the_wire() {
         !sent.chars().any(char::is_control),
         "a control character was sent"
     );
-    assert!(sent.starts_with("sh -c 'exec \"$@\" 2>/dev/null' sh "));
+    assert!(sent.starts_with("/bin/sh -c 'exec \"$@\" 2>/dev/null' sh "));
 
     #[cfg(unix)]
     {

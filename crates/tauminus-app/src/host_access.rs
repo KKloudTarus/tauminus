@@ -1502,15 +1502,23 @@ fn check_marker(stdout: &str) -> Option<&'static str> {
     })
 }
 
-/// `sh -c 'exec "$@" 2>/dev/null' sh env [-u NAME] [NAME=value] argv...`:
+/// The launchers every remote command goes through, absolute: the system's own `sh` and `env`,
+/// never names that an account's `PATH` resolves.
+pub(crate) const SH_LAUNCHER: &str = "/bin/sh";
+pub(crate) const ENV_LAUNCHER: &str = "/usr/bin/env";
+
+/// `/bin/sh -c 'exec "$@" 2>/dev/null' sh /usr/bin/env [-u NAME] [NAME=value] argv...`:
 /// the login shell only has to read single-quoted words, and stderr (which
 /// an exec channel merges into the output) is dropped. A removal rule
 /// ending in `*` removes the bare prefix name; the remote environment is the
 /// account's own, so this is not a defence against its owner.
 ///
+/// The launchers are the absolute `/bin/sh` and `/usr/bin/env`, never names an account's `PATH`
+/// resolves.
+///
 /// A word with a control character is refused: csh cannot quote a newline.
-fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
-    let mut words: Vec<String> = vec!["env".to_owned()];
+pub(crate) fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
+    let mut words: Vec<String> = vec![ENV_LAUNCHER.to_owned()];
     for name in &request.env_remove {
         words.push("-u".to_owned());
         words.push(name.trim_end_matches('*').to_owned());
@@ -1526,7 +1534,7 @@ fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
     }
     let quoted: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
     Ok(format!(
-        "sh -c 'exec \"$@\" 2>/dev/null' sh {}",
+        "{SH_LAUNCHER} -c 'exec \"$@\" 2>/dev/null' sh {}",
         quoted.join(" ")
     ))
 }
