@@ -205,10 +205,17 @@ export class UpdatesStore {
     }
   }
 
-  /** Keeps the installed update for the next start without restarting now. */
-  postpone(): void {
-    if (this.#state.phase !== "ready") return;
-    this.#set({ ...this.#state, postponed: true });
+  /** Keeps the prepared update for the next start without restarting now. */
+  async postpone(): Promise<boolean> {
+    if (this.#state.phase !== "ready") return false;
+    try {
+      await this.#client.postpone();
+      this.#set({ ...this.#state, postponed: true, error: undefined });
+      return true;
+    } catch (error) {
+      this.#set({ ...this.#state, error: messageOf(error) });
+      return false;
+    }
   }
 
   /** Restarts the app into the installed update. */

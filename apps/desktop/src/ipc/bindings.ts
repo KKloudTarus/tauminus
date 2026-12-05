@@ -461,9 +461,15 @@ export const commands = {
 	/**
 	 *  Downloads the update last found, verifies its signature, and prepares it
 	 *  for restart without restarting the app. Call [`update_restart`] once the
-	 *  user confirms the restart impact list.
+	 *  user confirms the restart impact list, or [`update_postpone`] for Later.
 	 */
 	updateInstall: (onProgress: Channel<number>) => typedError<null, CommandError>(__TAURI_INVOKE("update_install", { onProgress })),
+	/**
+	 *  Marks the prepared update to be applied on the next start (Later).
+	 *  Persists the postponed flag alongside the staged bundle so quitting and
+	 *  reopening offline still applies the verified update.
+	 */
+	updatePostpone: () => typedError<null, CommandError>(__TAURI_INVOKE("update_postpone")),
 	/**
 	 *  Restarts the app into the update prepared by [`update_install`].
 	 *  On Windows, launches the staged verified installer here rather than during

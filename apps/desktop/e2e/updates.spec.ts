@@ -35,11 +35,14 @@ test("downloads in Settings, stops at Ready to restart, supports Later and Resta
     null,
   );
 
-  // Later postpones without restarting and says so.
+  // Later postpones in the backend without restarting and says so.
   await section.getByRole("button", { name: "Later" }).click();
   await expect(section).toContainText("Ready to restart, postponed.");
   await expect(section).toContainText(
     "Tauminus 9.9.9 will be used on next start. Nothing restarts now.",
+  );
+  expect(await page.evaluate(() => window.localStorage.getItem("tauminus.e2e.postponed"))).toBe(
+    "9.9.9",
   );
   expect(await page.evaluate(() => window.localStorage.getItem("tauminus.e2e.restarted"))).toBe(
     null,
