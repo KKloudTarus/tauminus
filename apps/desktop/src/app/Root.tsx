@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { EditorPane } from "@/features/editor/EditorPane.tsx";
+import type { EditorStore } from "@/features/editor/editor-store.ts";
 import { Inspector } from "@/features/inspector/Inspector.tsx";
 import type { InspectorStore } from "@/features/inspector/inspector-store.ts";
 
@@ -41,7 +43,15 @@ import { type AppShell, paneProjectPath, sessionHost } from "./shell.ts";
  * live outside React, so mounting this twice, as StrictMode does, opens and
  * closes no session.
  */
-export function Root({ shell, inspector }: { shell: AppShell; inspector?: InspectorStore }) {
+export function Root({
+  shell,
+  inspector,
+  editor,
+}: {
+  shell: AppShell;
+  inspector?: InspectorStore;
+  editor?: EditorStore;
+}) {
   const { workspace } = shell;
   const { tabs, activeTabId } = useSyncExternalStore(workspace.subscribe, workspace.getSnapshot);
   const active = tabs.find((tab) => tab.id === activeTabId);
@@ -65,6 +75,14 @@ export function Root({ shell, inspector }: { shell: AppShell; inspector?: Inspec
     () => shell.start.getSnapshot().open,
   );
   const picked = projects.projects.find((p) => p.id === pickedProject);
+  // The project the Inspector shows, and whose open file covers the work area.
+  const project =
+    picked ??
+    projects.projects.find((p) => p.id === (active ? shell.tabPlace(active).project : undefined));
+  const editing = useSyncExternalStore(
+    editor?.subscribe ?? noSubscribe,
+    () => project !== undefined && editor?.getSnapshot().docs.has(project.id) === true,
+  );
   // Typing and clicking keep an open vault from locking. Capture phase: the
   // terminal handles its keys before they would bubble here.
   useEffect(() => {
@@ -199,14 +217,10 @@ export function Root({ shell, inspector }: { shell: AppShell; inspector?: Inspec
           inspector ? (
             <Inspector
               store={inspector}
-              project={
-                picked ??
-                projects.projects.find(
-                  (p) => p.id === (active ? shell.tabPlace(active).project : undefined),
-                )
-              }
+              project={project}
               shell={shell}
               visible={!startOpen}
+              {...(editor ? { editor } : {})}
             />
           ) : undefined
         }
@@ -245,54 +259,58 @@ export function Root({ shell, inspector }: { shell: AppShell; inspector?: Inspec
           )}
           <TabStrip shell={shell} />
           <FirstLaunchHint shell={shell} />
-          <div data-work-area className="min-h-0 min-w-0 flex-1 overflow-hidden p-2">
-            {active ? (
-              <div className="flex h-full min-h-0 flex-col">
-                <WindowBar shell={shell} tabId={active.id} />
-                <div className="min-h-0 flex-1">
-                  <PaneTree
-                    key={active.id}
-                    workspace={workspace}
-                    broadcast={shell.broadcast}
-                    tab={active}
-                    maximized={maximized === active.id}
-                    onRestore={() => shell.toggleMaximize(active.id)}
-                    onSpace={shell.setWorkArea}
-                    projectOf={projectOf}
-                    onUnlockVault={(retry) => shell.unlockVaultThen(retry)}
-                    {...(shell.sync
-                      ? {
-                          onReview: (retry: () => void, host: string | undefined) =>
-                            shell.reviewSyncThen(retry, host),
-                        }
-                      : {})}
-                  />
+          <div data-work-area className="relative min-h-0 min-w-0 flex-1 overflow-hidden p-2">
+            {/* Under an open file the sessions keep running, out of reach of focus. */}
+            <div className="contents" inert={editing}>
+              {active ? (
+                <div className="flex h-full min-h-0 flex-col">
+                  <WindowBar shell={shell} tabId={active.id} />
+                  <div className="min-h-0 flex-1">
+                    <PaneTree
+                      key={active.id}
+                      workspace={workspace}
+                      broadcast={shell.broadcast}
+                      tab={active}
+                      maximized={maximized === active.id}
+                      onRestore={() => shell.toggleMaximize(active.id)}
+                      onSpace={shell.setWorkArea}
+                      projectOf={projectOf}
+                      onUnlockVault={(retry) => shell.unlockVaultThen(retry)}
+                      {...(shell.sync
+                        ? {
+                            onReview: (retry: () => void, host: string | undefined) =>
+                              shell.reviewSyncThen(retry, host),
+                          }
+                        : {})}
+                    />
+                  </div>
                 </div>
-              </div>
-            ) : picked ? (
-              <ProjectEmpty
-                message={`No open tabs in ${picked.name}`}
-                place={`${picked.path} on ${
-                  picked.host === null
-                    ? "This computer"
-                    : (hostSnapshot.view.hosts.find((h) => h.id === picked.host)?.label ??
-                      "a deleted host")
-                }`}
-                onOpen={() => void shell.newTerminalIn(picked)}
-                onNewTab={() => void shell.newTabHere()}
-              />
-            ) : pickedHost ? (
-              <ProjectEmpty
-                message={`No open tabs on ${
-                  hostSnapshot.view.hosts.find((h) => h.id === pickedHost.id)?.label ??
-                  pickedHost.label ??
-                  "Saved host"
-                }`}
-                onOpen={() => void shell.newTabHere()}
-              />
-            ) : (
-              <EmptyState shell={shell} chord={chord} />
-            )}
+              ) : picked ? (
+                <ProjectEmpty
+                  message={`No open tabs in ${picked.name}`}
+                  place={`${picked.path} on ${
+                    picked.host === null
+                      ? "This computer"
+                      : (hostSnapshot.view.hosts.find((h) => h.id === picked.host)?.label ??
+                        "a deleted host")
+                  }`}
+                  onOpen={() => void shell.newTerminalIn(picked)}
+                  onNewTab={() => void shell.newTabHere()}
+                />
+              ) : pickedHost ? (
+                <ProjectEmpty
+                  message={`No open tabs on ${
+                    hostSnapshot.view.hosts.find((h) => h.id === pickedHost.id)?.label ??
+                    pickedHost.label ??
+                    "Saved host"
+                  }`}
+                  onOpen={() => void shell.newTabHere()}
+                />
+              ) : (
+                <EmptyState shell={shell} chord={chord} />
+              )}
+            </div>
+            {editor && <EditorPane store={editor} projectId={project?.id} shell={shell} />}
           </div>
         </div>
       </Frame>
