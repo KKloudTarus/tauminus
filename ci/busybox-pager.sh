@@ -15,9 +15,10 @@ for applet in sh realpath uname base64 sha256sum dd od awk tr less cat mktemp rm
     ln -s "$box" "$scratch/bin/$applet"
 done
 case "$(uname -m)" in
-    x86_64) arch=x86_64 ;;
-    aarch64) arch=aarch64 ;;
-    armv7l) arch=armv7 ;;
+    x86_64|aarch64|riscv64|ppc64le|s390x|loongarch64) arch=$(uname -m) ;;
+    i[3-6]86) arch=x86 ;;
+    armv7l|armv8l) arch=armv7 ;;
+    armv6l) arch=armhf ;;
     *) echo 'Unsupported test architecture' >&2; exit 1 ;;
 esac
 asset="$src/pager-native/linux-$arch.bin"

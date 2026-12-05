@@ -610,7 +610,7 @@ it("renders a raster image from a local blob and releases the URL on close", asy
   await expect.poll(() => revoke.mock.calls.map(([value]) => value)).toContain(url);
 });
 
-it.each(["utf-8", "utf-16le", "utf-16be"] as const)(
+it.each(["utf-8", "utf-16le", "utf-16be", "windows-1252"] as const)(
   "scrolls a 50 MiB %s file and selects a match crossing the last page",
   async (encoding) => {
     const f = await fixture();
@@ -620,7 +620,8 @@ it.each(["utf-8", "utf-16le", "utf-16be"] as const)(
       pageSize = 1024 * 1024;
     const entry = { ...meta.entry, size };
     const needle = "caf\u00e9!";
-    const wide = encoding !== "utf-8";
+    const wide = encoding.startsWith("utf-16");
+    const legacy = encoding === "windows-1252";
     const little = encoding === "utf-16le";
     const encoded = wide
       ? Uint8Array.from(
@@ -632,17 +633,22 @@ it.each(["utf-8", "utf-16le", "utf-16be"] as const)(
                 : [c.charCodeAt(0) >> 8, c.charCodeAt(0) & 255],
             ),
         )
-      : new TextEncoder().encode(needle);
+      : legacy
+        ? Uint8Array.from(needle, (char) => char.charCodeAt(0))
+        : new TextEncoder().encode(needle);
     const hit = size - pageSize - 2;
     const crossing = wide
       ? little
         ? [0x3d, 0xd8, 0x42, 0xde]
         : [0xd8, 0x3d, 0xde, 0x42]
-      : [0xf0, 0x9f, 0x99, 0x82];
+      : legacy
+        ? [97]
+        : [0xf0, 0x9f, 0x99, 0x82];
     const cut = pageSize - (wide ? 2 : 1);
     let modified = entry.modified;
     vi.mocked(f.client.read).mockResolvedValueOnce({
       kind: "readOnlyRange",
+      encoding,
       entry,
       rangeSize: pageSize,
     });
@@ -678,16 +684,18 @@ it.each(["utf-8", "utf-16le", "utf-16be"] as const)(
     await render(<Mounted f={f} />);
     f.store.open({ ...request, files: { ...f.client, readRange, searchRange } });
     const view = await viewOf("large.log");
-    expect(view.state.doc.toString().endsWith("\u{1f642}")).toBe(true);
+    expect(view.state.doc.toString().endsWith(legacy ? "a" : "\u{1f642}")).toBe(true);
     view.scrollDOM.scrollTop = view.scrollDOM.scrollHeight;
     view.scrollDOM.dispatchEvent(new Event("scroll"));
     await expect.poll(() => readRange.mock.calls.map((call) => call[2])).toContain(pageSize);
     await expect
       .poll(() => f.store.getSnapshot().docs.get("p")?.body)
-      .toMatchObject({ rangeOffset: pageSize, displayedFrom: cut + 4 });
+      .toMatchObject({ rangeOffset: pageSize, displayedFrom: legacy ? pageSize : cut + 4 });
     expect(view.state.doc.toString()).not.toMatch(/[\uFFFD\u{1f642}]/u);
     await page.getByRole("button", { name: "Previous range" }).click();
-    await expect.poll(() => view.state.doc.toString().endsWith("\u{1f642}")).toBe(true);
+    await expect
+      .poll(() => view.state.doc.toString().endsWith(legacy ? "a" : "\u{1f642}"))
+      .toBe(true);
     await page.getByRole("button", { name: "Next range" }).click();
     await expect
       .poll(() => f.store.getSnapshot().docs.get("p")?.body)

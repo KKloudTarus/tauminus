@@ -44,7 +44,12 @@ name=./${target##*/}
 # Keep separate read and write descriptors on a private, unlinked snapshot.
 # Only the snapshot is classified and paged. It cannot change with the source.
 umask 077
-scratch=$(mktemp -d /tmp/tauminus-pager.XXXXXXXX)
+tmp=/tmp
+if [ "$platform" = Linux ] && [ -n "${3:-}" ]; then
+    checked=$(physical_dir "$tmp") || fail 'Cannot verify the temporary directory'
+    tmp=${checked%.}
+fi
+scratch=$(mktemp -d "$tmp/tauminus-pager.XXXXXXXX")
 trap 'rm -f "$scratch/snapshot" "$scratch/extract-status"; rmdir "$scratch" 2>/dev/null || :' EXIT
 trap 'exit 1' HUP INT TERM
 exec 4>"$scratch/snapshot"

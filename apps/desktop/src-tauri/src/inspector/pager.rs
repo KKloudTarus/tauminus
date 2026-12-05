@@ -12,19 +12,29 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 const PROBE: &str = r#"case "$(uname -s)" in Darwin) printf native;; Linux) case "$(tar --version 2>/dev/null)" in *"GNU tar"*) printf native;; *) uname -m;; esac;; *) exit 1;; esac"#;
 const LOCATIONS: &str = include_str!("../../../src/app/pager-location.sh");
 const INSTALL: &str = include_str!("pager-install.sh");
-const AMD: (&str, &[u8]) = (
-    "ab83351370d55d73c8326fdac9e97dedb56f6cd93c43d6c9f045ed3bdf75eeca",
-    include_bytes!("../../../src/app/pager-native/linux-x86_64.bin"),
-);
-const ARM: (&str, &[u8]) = (
-    "613b1a80a1b3b68b24e711c4bac148f73b6e83e012cbf3d4eedc77b92f8273a3",
-    include_bytes!("../../../src/app/pager-native/linux-aarch64.bin"),
-);
-
-const ARMV7: (&str, &[u8]) = (
-    "ee4587b62879f3d5d51cb25107a257362f5c82647eed36af32a6e64eb010a887",
-    include_bytes!("../../../src/app/pager-native/linux-armv7.bin"),
-);
+fn packaged_reader(arch: &str) -> Option<&'static [u8]> {
+    macro_rules! reader {
+        ($arch:literal) => {
+            include_bytes!(concat!(
+                "../../../src/app/pager-native/linux-",
+                $arch,
+                ".bin"
+            ))
+        };
+    }
+    Some(match arch {
+        "x86_64" => reader!("x86_64"),
+        "i386" | "i486" | "i586" | "i686" => reader!("x86"),
+        "aarch64" => reader!("aarch64"),
+        "armv7l" | "armv8l" => reader!("armv7"),
+        "armv6l" => reader!("armhf"),
+        "riscv64" => reader!("riscv64"),
+        "ppc64le" => reader!("ppc64le"),
+        "s390x" => reader!("s390x"),
+        "loongarch64" => reader!("loongarch64"),
+        _ => return None,
+    })
+}
 
 struct ProbeStream(TerminalStream);
 
@@ -162,19 +172,15 @@ pub(crate) async fn inspector_prepare_pager<R: tauri::Runtime>(
     {
         return Ok(None);
     }
-    let (digest, bytes) = match probe(&current, PROBE).await?.trim() {
-        "native" => return Ok(None),
-        "aarch64" => ARM,
-        "armv7l" => ARMV7,
-        "x86_64" => AMD,
-        _ => {
-            return Err(unavailable(
-                "This host architecture has no packaged pager reader.",
-            ));
-        }
-    };
-    if verify(&current, digest).await? {
-        return Ok(Some(digest.into()));
+    let arch = probe(&current, PROBE).await?;
+    if arch.trim() == "native" {
+        return Ok(None);
+    }
+    let bytes = packaged_reader(arch.trim())
+        .ok_or_else(|| unavailable("This host architecture has no packaged pager reader."))?;
+    let digest = tauminus_app::project_files::sha256_hex(bytes);
+    if verify(&current, &digest).await? {
+        return Ok(Some(digest));
     }
     let target = scope.host.as_deref().unwrap_or("this computer");
     let question = format!(
@@ -206,12 +212,12 @@ pub(crate) async fn inspector_prepare_pager<R: tauri::Runtime>(
     {
         return Err(unavailable("The SSH connection changed."));
     }
-    let script = install_script(digest, bytes.len());
+    let script = install_script(&digest, bytes.len());
     exchange(&latest, &script, Some(bytes)).await?;
-    if !verify(&latest, digest).await? {
+    if !verify(&latest, &digest).await? {
         return Err(unavailable("The pager reader was not published."));
     }
-    Ok(Some(digest.into()))
+    Ok(Some(digest))
 }
 
 // Both preparation and execution use the same directory and digest checks.

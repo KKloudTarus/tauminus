@@ -120,6 +120,7 @@ function rangeEncoding(bytes: Uint8Array): RangeEncoding {
 /** Advance only when the cut is inside a valid scalar. Malformed source bytes remain visible. */
 function scalarBoundary(bytes: Uint8Array, cut: number, encoding: string, base: number): number {
   if (cut <= 0 || cut >= bytes.length) return cut;
+  if (encoding === "windows-1252") return cut;
   if (encoding !== "utf-8") {
     const aligned = Math.min(bytes.length, cut + ((base + cut) % 2));
     if (aligned < 2 || aligned + 1 >= bytes.length) return aligned;
@@ -360,7 +361,13 @@ export class EditorStore {
       if (file.kind === "readOnlyRange") {
         const size = file.entry.size;
         if (size === null) throw new Error("Unknown file size.");
-        const range = await readWindow(request, 0, size, file.entry.modified);
+        const range = await readWindow(
+          request,
+          0,
+          size,
+          file.entry.modified,
+          file.encoding.toLowerCase(),
+        );
         if (!current()) return;
         text = range.text;
         body = {
@@ -591,6 +598,7 @@ export class EditorStore {
         offset,
         query,
         source.scope,
+        doc.body.encoding ?? "utf-8",
       );
       if (signal.aborted || this.#sources.get(projectId) !== source) return [];
       hits.push(...next.slice(0, 1000 - hits.length));

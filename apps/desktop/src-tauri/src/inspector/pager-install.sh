@@ -10,8 +10,8 @@ filename=".tauminus-pager-$digest"
 
 # Read the fixed payload once, even if two preparations run concurrently.
 # /tmp already holds the pager snapshot. This file contains only bundled code.
-protected_dir /tmp || exit 1
-stage=$(mktemp -d /tmp/tauminus-install.XXXXXXXX)
+tmp=$(physical_dir /tmp) || exit 1
+stage=$(mktemp -d "${tmp%.}/tauminus-install.XXXXXXXX")
 trap 'rm -f "$stage/payload"; rmdir "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 head -c "$size" > "$stage/payload"
@@ -44,8 +44,8 @@ for parent in home /tmp /var/tmp; do
         dir=${HOME:-}
         case "$dir" in /*) ;; *) continue ;; esac
     else
-        protected_dir "$parent" || continue
-        dir="$parent/.tauminus-pager-$uid"
+        path=$(physical_dir "$parent") || continue
+        dir="${path%.}/.tauminus-pager-$uid"
         mkdir -m 700 "$dir" 2>/dev/null || :
         [ ! -L "$dir" ] && [ -d "$dir" ] || continue
     fi

@@ -374,13 +374,21 @@ pub(crate) async fn inspector_search_range<R: tauri::Runtime>(
     path: String,
     offset: u32,
     query: String,
+    encoding: String,
     app: tauri::AppHandle<R>,
 ) -> Result<Vec<u32>, CommandError> {
     let current = resolve_preview(&app, &project_id, RECONNECT_TO_PREVIEW).await?;
     scope.check(&current.scope, &current.context)?;
     current
         .files
-        .search_range(&current.scope, &path, offset, &query)
+        .search_range(
+            &current.scope,
+            &path,
+            offset,
+            &query,
+            tauminus_domain::project_files::FileEncoding::parse(&encoding)
+                .ok_or_else(|| unavailable("Invalid range encoding"))?,
+        )
         .await
         .map_err(fs::fs_error)
 }

@@ -23,12 +23,18 @@ protected_dir() (
     done
 )
 
-reader_dir() (
+physical_dir() (
     case "$1" in /*) ;; *) exit 1 ;; esac
     # Preserve trailing newlines in the physical directory name.
     path=$(CDPATH= cd -P "$1" && pwd -P && printf .) || exit 1
     dir=${path%??}
     protected_dir "$dir" || exit 1
+    printf '%s.' "$dir"
+)
+
+reader_dir() (
+    path=$(physical_dir "$1") || exit 1
+    dir=${path%.}
     attrs=$(stat -c '%u:%a' "$dir") || exit 1
     [ "${attrs%:*}" = "$(id -u)" ] && [ "$((0${attrs#*:} & 022))" -eq 0 ] || exit 1
     printf '%s.' "$dir"

@@ -56,6 +56,7 @@ export interface InspectorClient {
     offset: number,
     query: string,
     scope: InspectorReadScope,
+    encoding: string,
   ): Promise<number[]>;
   /** Saves text in the scope the file was read in; refused once that scope changed. */
   write(
@@ -130,8 +131,8 @@ export const tauriInspector: InspectorClient = {
     }
   },
   download: (project, path, scope) => unwrap(commands.inspectorDownload(project, scope, path)),
-  searchRange: (project, path, offset, query, scope) =>
-    unwrap(commands.inspectorSearchRange(project, scope, path, offset, query)),
+  searchRange: (project, path, offset, query, scope, encoding) =>
+    unwrap(commands.inspectorSearchRange(project, scope, path, offset, query, encoding)),
   write: (project, scope, path, text, options) =>
     rawWrite("inspector_write", { projectId: project, scope, path, ...options }, text),
   status: (project) => unwrap(commands.inspectorGitStatus(project)),

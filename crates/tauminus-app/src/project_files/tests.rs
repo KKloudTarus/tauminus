@@ -36,7 +36,13 @@ impl FileCodec for TestCodec {
         })
     }
 
-    fn encode(&self, text: &str, _encoding: FileEncoding, _bom: bool) -> Result<Vec<u8>, String> {
+    fn encode(&self, text: &str, encoding: FileEncoding, _bom: bool) -> Result<Vec<u8>, String> {
+        if encoding == FileEncoding::Windows1252 {
+            return text
+                .chars()
+                .map(|c| u8::try_from(u32::from(c)).map_err(|e| e.to_string()))
+                .collect();
+        }
         Ok(text.as_bytes().to_vec())
     }
 }
@@ -1581,6 +1587,45 @@ async fn oversized_neutral_names_read_only_the_private_key_prefix() {
 }
 
 #[tokio::test]
+async fn range_detects_late_windows1252_and_searches_byte_offsets() {
+    let (fs, state) = FakeFs::new();
+    let len = 50 * 1024 * 1024;
+    let hit = len - 4;
+    let mut bytes = vec![b'a'; len];
+    bytes[hit..].copy_from_slice(b"caf\xe9");
+    {
+        let mut state = state.lock().unwrap();
+        state
+            .entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        state
+            .entries
+            .insert("/srv/project/log".into(), (EntryKind::File, bytes, None));
+    }
+    let files = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+    assert!(matches!(
+        files.read(&scope(), "log", None).await.unwrap(),
+        ReadOutcome::ReadOnlyRange {
+            encoding: FileEncoding::Windows1252,
+            ..
+        }
+    ));
+    assert_eq!(
+        files
+            .search_range(
+                &scope(),
+                "log",
+                u32::try_from(len - 1024 * 1024).unwrap(),
+                "caf\u{e9}",
+                FileEncoding::Windows1252
+            )
+            .await
+            .unwrap(),
+        [u32::try_from(hit).unwrap()]
+    );
+}
+
+#[tokio::test]
 async fn ranged_search_reports_utf16_byte_offsets_across_page_boundaries() {
     use super::RANGE_BYTES;
     let query = "caf\u{e9}\u{1f642}";
@@ -1611,12 +1656,35 @@ async fn ranged_search_reports_utf16_byte_offsets_across_page_boundaries() {
         }
         let files = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
         assert_eq!(
-            files.search_range(&scope(), "log", 0, query).await.unwrap(),
+            files
+                .search_range(
+                    &scope(),
+                    "log",
+                    0,
+                    query,
+                    if little {
+                        FileEncoding::Utf16Le
+                    } else {
+                        FileEncoding::Utf16Be
+                    }
+                )
+                .await
+                .unwrap(),
             vec![u32::try_from(hit).unwrap()]
         );
         assert_eq!(
             files
-                .search_range(&scope(), "log", u32::try_from(RANGE_BYTES).unwrap(), query)
+                .search_range(
+                    &scope(),
+                    "log",
+                    u32::try_from(RANGE_BYTES).unwrap(),
+                    query,
+                    if little {
+                        FileEncoding::Utf16Le
+                    } else {
+                        FileEncoding::Utf16Be
+                    }
+                )
                 .await
                 .unwrap(),
             Vec::<u32>::new()

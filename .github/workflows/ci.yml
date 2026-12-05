@@ -135,6 +135,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sh ci/busybox-pager.sh
+          sudo sh ci/busybox-pager-symlink.sh
           sudo unshare --mount --propagation private sh -ec '
             mount -t tmpfs -o mode=1777 tmpfs /tmp
             mount -t tmpfs -o mode=1777,noexec tmpfs /var/tmp

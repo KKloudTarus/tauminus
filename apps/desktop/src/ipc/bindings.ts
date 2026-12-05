@@ -674,7 +674,7 @@ export const commands = {
 	 *  Scan one bounded range on the backend. The caller can stop between ranges.
 	 *  A short overlap counts matches starting in this range but ending in the next.
 	 */
-	inspectorSearchRange: (projectId: string, scope: InspectorReadScope, path: string, offset: number, query: string) => typedError<number[], CommandError>(__TAURI_INVOKE("inspector_search_range", { projectId, scope, path, offset, query })),
+	inspectorSearchRange: (projectId: string, scope: InspectorReadScope, path: string, offset: number, query: string, encoding: string) => typedError<number[], CommandError>(__TAURI_INVOKE("inspector_search_range", { projectId, scope, path, offset, query, encoding })),
 	/**
 	 *  Queue a scoped project file into the selected local folder. The target
 	 *  is never overwritten, including when two jobs select the same name.
@@ -1266,7 +1266,7 @@ export type FsReadView = { kind: "image"; entry: FsEntryView; mime: string; byte
  */
 byteLength: number | null } | 
 /**  Over 10 MiB and up to 100 MiB: fetch ranges via `fs_read_range`. */
-{ kind: "readOnlyRange"; entry: FsEntryView; rangeSize: number | null } | 
+{ kind: "readOnlyRange"; entry: FsEntryView; rangeSize: number | null; encoding: string } | 
 /**  Over 100 MiB, binary, private key, or non-regular file: metadata only. */
 { kind: "metadataOnly"; entry: FsEntryView; reason: MetadataReasonSpec };
 

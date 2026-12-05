@@ -205,7 +205,7 @@ export class FakeProjectFilesClient implements ProjectFilesClient {
     }
     if (reason) return { kind: "metadataOnly", entry, reason };
     if (entry.sizeClass === "readOnlyRange") {
-      return { kind: "readOnlyRange", entry, rangeSize: RANGE_BYTES };
+      return { kind: "readOnlyRange", encoding: "utf-8", entry, rangeSize: RANGE_BYTES };
     }
     return {
       kind: "text",

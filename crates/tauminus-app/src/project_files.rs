@@ -155,7 +155,11 @@ pub enum ReadOutcome {
         sha256: String,
     },
     /// Over 10 MiB and up to 100 MiB: open read-only by 1 MiB ranges.
-    ReadOnlyRange { entry: FsEntry, range_size: u64 },
+    ReadOnlyRange {
+        entry: FsEntry,
+        range_size: u64,
+        encoding: FileEncoding,
+    },
     /// Over 100 MiB, binary, private key, or non-regular file: metadata only.
     MetadataOnly {
         entry: FsEntry,
@@ -474,8 +478,10 @@ impl ProjectFiles {
             OpenContent::Metadata(reason) => {
                 return Ok(ReadOutcome::MetadataOnly { entry, reason });
             }
-            OpenContent::Range(_) => {
+            OpenContent::Range(prefix) => {
+                let encoding = range_encoding(handle, &entry, prefix).await?;
                 return Ok(ReadOutcome::ReadOnlyRange {
+                    encoding,
                     entry,
                     range_size: RANGE_BYTES,
                 });
@@ -542,6 +548,7 @@ impl ProjectFiles {
         path: &str,
         offset: u32,
         query: &str,
+        encoding: FileEncoding,
     ) -> Result<Vec<u32>, ProjectFilesError> {
         if query.is_empty() || query.len() > 1024 {
             return Err(
@@ -551,19 +558,15 @@ impl ProjectFiles {
         let range = self
             .read_range(scope, path, u64::from(offset), RANGE_BYTES)
             .await?;
-        let header = if offset == 0 {
-            range.bytes.iter().take(2).copied().collect()
-        } else {
-            let header = self.read_range(scope, path, 0, 2).await?;
-            if header.entry != range.entry {
-                return Err(FsError::Io("File changed during search".into()).into());
-            }
-            header.bytes
-        };
-        let (needle, alignment): (Vec<u8>, usize) = match header.as_slice() {
-            [0xff, 0xfe] => (query.encode_utf16().flat_map(u16::to_le_bytes).collect(), 2),
-            [0xfe, 0xff] => (query.encode_utf16().flat_map(u16::to_be_bytes).collect(), 2),
-            _ => (query.as_bytes().to_vec(), 1),
+        let (needle, alignment): (Vec<u8>, usize) = match encoding {
+            FileEncoding::Utf16Le => (query.encode_utf16().flat_map(u16::to_le_bytes).collect(), 2),
+            FileEncoding::Utf16Be => (query.encode_utf16().flat_map(u16::to_be_bytes).collect(), 2),
+            FileEncoding::Windows1252 => match self.codec.encode(query, encoding, false) {
+                Ok(bytes) => (bytes, 1),
+                Err(_) => return Ok(Vec::new()),
+            },
+            FileEncoding::Utf8 => (query.as_bytes().to_vec(), 1),
+            _ => return Err(FsError::Unsupported("Unsupported range encoding".into()).into()),
         };
         let length = range.bytes.len();
         let mut bytes = range.bytes;
@@ -1245,6 +1248,51 @@ async fn classify_open_file(
     Ok((entry, OpenContent::Range(bytes)))
 }
 
+// A late invalid UTF-8 byte determines the encoding of earlier ASCII pages too.
+async fn range_encoding(
+    handle: &dyn ProjectReadHandle,
+    entry: &FsEntry,
+    mut block: Vec<u8>,
+) -> Result<FileEncoding, FsError> {
+    if block.starts_with(&[0xff, 0xfe]) {
+        return Ok(FileEncoding::Utf16Le);
+    }
+    if block.starts_with(&[0xfe, 0xff]) {
+        return Ok(FileEncoding::Utf16Be);
+    }
+    if block.starts_with(&[0xef, 0xbb, 0xbf]) {
+        return Ok(FileEncoding::Utf8);
+    }
+    let mut offset = block.len() as u64;
+    let encoding = loop {
+        let incomplete = match std::str::from_utf8(&block) {
+            Ok(_) => block.len(),
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(_) => break FileEncoding::Windows1252,
+        };
+        if offset == entry.size {
+            break if incomplete == block.len() {
+                FileEncoding::Utf8
+            } else {
+                FileEncoding::Windows1252
+            };
+        }
+        let count = (entry.size - offset).min(RANGE_BYTES);
+        let next = handle.read_at(offset, count).await?;
+        if next.is_empty() || next.len() as u64 > count {
+            return Err(FsError::Io("File changed during encoding detection".into()));
+        }
+        offset += next.len() as u64;
+        block.drain(..incomplete);
+        block.extend(next);
+    };
+    let after = handle.stat().await?;
+    if after.known_size != Some(entry.size) || after.entry.modified != entry.modified {
+        return Err(FsError::Io("File changed during encoding detection".into()));
+    }
+    Ok(encoding)
+}
+
 async fn range_open(
     handle: &dyn ProjectReadHandle,
     original: Option<&str>,
@@ -1428,7 +1476,8 @@ fn join_child(parent: &HostPath, child: &str) -> String {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+/// SHA-256 as lowercase hexadecimal for file content verification.
+pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for byte in digest {

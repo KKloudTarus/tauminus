@@ -209,7 +209,11 @@ pub(crate) enum FsReadView {
         byte_length: f64,
     },
     /// Over 10 MiB and up to 100 MiB: fetch ranges via `fs_read_range`.
-    ReadOnlyRange { entry: FsEntryView, range_size: f64 },
+    ReadOnlyRange {
+        entry: FsEntryView,
+        range_size: f64,
+        encoding: String,
+    },
     /// Over 100 MiB, binary, private key, or non-regular file: metadata only.
     MetadataOnly {
         entry: FsEntryView,
@@ -357,7 +361,12 @@ pub(crate) async fn read_in_scope(
                 byte_length,
             })
         }
-        ReadOutcome::ReadOnlyRange { entry, range_size } => Ok(FsReadView::ReadOnlyRange {
+        ReadOutcome::ReadOnlyRange {
+            entry,
+            range_size,
+            encoding,
+        } => Ok(FsReadView::ReadOnlyRange {
+            encoding: encoding.label().to_owned(),
             entry: entry.into(),
             range_size: as_number(range_size),
         }),
