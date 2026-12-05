@@ -3163,9 +3163,17 @@ mod agent {
         };
         assert!(rig.sessions.meta(session).unwrap().agent);
         assert_eq!(rig.host.state().shell_forwards, [false]);
-        // The fill's own rule: no password goes into a session so flagged.
-        let meta = rig.sessions.meta(session).unwrap();
-        assert!(meta.agent && meta.host.is_some());
+        // The fill's own rule: no password is offered to a session so
+        // flagged, and none is typed when the command is called directly.
+        let fill = crate::fill::tests::fill_over(Arc::clone(&rig.sessions)).await;
+        assert!(matches!(
+            fill.offer(session).await,
+            Err(crate::FillError::AgentPane)
+        ));
+        assert!(matches!(
+            fill.type_password(session, 0).await,
+            Err(crate::FillError::AgentPane)
+        ));
         rig.sessions.close(session).unwrap();
 
         // A value that looks like "off", like a format, or like a command is

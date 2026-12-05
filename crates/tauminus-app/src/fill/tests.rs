@@ -141,6 +141,35 @@ async fn world(password: Option<&str>) -> World {
     }
 }
 
+/// A fill for the sessions of `sessions`, over a host `db` whose login
+/// identity holds a password: what a real attach would be offered to type.
+pub(crate) async fn fill_over(sessions: Arc<SessionManager>) -> Fill {
+    let (_, vault) = vault();
+    vault.create(secret("correct horse")).await.unwrap();
+    let identity = vault
+        .save_identity(IdentityInput {
+            name: "deploy".into(),
+            user: Some("deploy".into()),
+            password: Some(secret("s3cret")),
+            ..IdentityInput::default()
+        })
+        .await
+        .unwrap();
+    let hosts = Arc::new(
+        HostBook::open(Arc::new(MemoryHosts::default()) as Arc<dyn HostStore>)
+            .await
+            .unwrap(),
+    );
+    let mut saved = Host::new(
+        HostId::parse("db").unwrap(),
+        Label::parse("db").unwrap(),
+        HostName::parse("db.example").unwrap(),
+    );
+    saved.settings.identity = Some(IdentityId::parse(&identity).unwrap());
+    hosts.edit(|i| i.put_host(saved)).await.unwrap();
+    Fill::new(sessions, hosts, vault)
+}
+
 impl World {
     /// The session meta a saved host's session gets: as it logged in.
     fn saved(&self, kind: SessionKind) -> SessionMeta {

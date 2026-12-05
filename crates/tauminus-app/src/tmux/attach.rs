@@ -508,7 +508,7 @@ impl TmuxSessions {
                 .await
                 .map_err(|_| TmuxError::CheckFailed("The host did not answer.".into()))??;
             match self
-                .open_client(login, request.size, topology, stream, true)
+                .open_client(login, request.size, topology, stream, true, request.agent)
                 .await
             {
                 Ok(opened) => return Ok(attached(AttachedHow::Control(opened))),
