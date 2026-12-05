@@ -277,6 +277,11 @@ export function HostsPanel({
     [tabs, shell],
   );
 
+  // A tab's session is remembered as long as the tab is open, so it stays lost
+  // however many scans follow.
+  useEffect(() => {
+    shell.inventory?.pin(openKeys ?? NO_KEYS);
+  }, [shell, openKeys]);
   // Each discovered session, placed by the backend: proposed under its project,
   // or in the host's Unassigned list. Nothing shows before the projects are read.
   // The pages of each list each host shows: view state, never stored. A page

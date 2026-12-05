@@ -57,7 +57,10 @@ class ScriptedInventory implements SessionInventoryClient {
 
 const shells: AppShell[] = [];
 beforeEach(() => fakeRuntimeControls.reset());
-afterEach(() => {
+afterEach(async () => {
+  // An attach the fake host is still answering would log into the next test:
+  // let every one finish before the shell goes.
+  await new Promise((resolve) => setTimeout(resolve, 60));
   for (const made of shells.splice(0)) made.dispose();
 });
 
@@ -153,7 +156,7 @@ function fillers(
   placement: Listed["placement"],
   from = 0,
 ): Listed[] {
-  const base = listed(hostId, "$1", placement);
+  const base = listed(hostId, "$2", placement);
   return Array.from({ length: count }, (_, i) => ({
     ...base,
     id: `$f${from + i}`,
@@ -432,6 +435,27 @@ describe("a session that is stale or gone", () => {
     await expect.element(item(/tmux session build/u)).not.toBeInTheDocument();
     await expect.element(item("Unassigned, 1 session")).not.toBeInTheDocument();
     expect(tabs(app).map((t) => t.id)).toContain(tab.id);
+    await expect.element(item(/, session lost$/u)).toBeInTheDocument();
+  });
+
+  it("keeps a tab marked lost through later scans that list more than a thousand other sessions", async () => {
+    const { app, host, inventory } = await setup();
+    await show(app, host);
+    await attach("logs").click();
+    await expect.poll(() => app.workspace.activeTab).toBeDefined();
+    fakeRuntimeControls.endSession(host.id, "$1");
+    inventory.sessions = inventory.sessions.filter((s) => s.id === "$2");
+    await app.inventory?.scan(host.id);
+    await expect.element(item(/, session lost$/u)).toBeInTheDocument();
+    // Twelve scans, each with a hundred sessions none of the earlier ones had:
+    // more distinct keys than the history holds. The tab is still lost.
+    for (let round = 0; round < 12; round++) {
+      inventory.sessions = fillers(host.id, 100, { kind: "unassigned", reason: SPAN }, round * 100);
+      // oxlint-disable-next-line no-await-in-loop -- one scan after another
+      await app.inventory?.scan(host.id);
+    }
+    // The history is full, so keys were forgotten; the tab's was not.
+    expect(app.inventory?.state(host.id).seen.size).toBeGreaterThanOrEqual(1024);
     await expect.element(item(/, session lost$/u)).toBeInTheDocument();
   });
 

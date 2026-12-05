@@ -60,6 +60,15 @@ async function settle(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+/** A good scan that lists the sessions with these ids, whatever their order. */
+function listing(scannedMs: number, ...ids: string[]): SessionInventoryView {
+  const base = view(scannedMs, ids);
+  return {
+    ...base,
+    sessions: base.sessions.map((s, i) => Object.assign({}, s, { id: ids[i] ?? s.id })),
+  };
+}
+
 function view(scannedMs: number, names: string[] = []): SessionInventoryView {
   return {
     scanning: false,
@@ -409,6 +418,13 @@ function scripted(...views: SessionInventoryView[]): SessionInventoryClient {
 }
 const key = (i: number) => sessionKey("web", "tmux:1:2", `$${i}`);
 
+/** Scan answers over `base` and 100 sessions no earlier scan listed, `rounds` times. */
+function churn(rounds: number): SessionInventoryView[] {
+  return Array.from({ length: rounds }, (_unused, round) =>
+    listing(10 + round, "b", ...Array.from({ length: 100 }, (_also, i) => `n${round}-${i}`)),
+  );
+}
+
 const NOTHING = () => {};
 
 describe("sessions that left the host", () => {
@@ -459,14 +475,63 @@ describe("sessions that left the host", () => {
     expect(lostSessions(store.state("web"))).toEqual(new Set([key(1)]));
   });
 
-  it("remembers at most SEEN_MAX keys, the newest", async () => {
+  it("keeps every key of the last good scan and drops the oldest of the others beyond SEEN_MAX", async () => {
     const names = Array.from({ length: SEEN_MAX + 5 }, (_, i) => `s${i}`);
-    const store = new InventoryStore(scripted(view(1, names)));
+    const store = new InventoryStore(scripted(view(1, names), listing(2, "fresh")));
+    await store.scan("web");
+    // A scan that listed more than the history holds loses none of them.
+    expect(store.state("web").seen.size).toBe(SEEN_MAX + 5);
+    // The next scan lists one: the history is cut to SEEN_MAX, the oldest first.
     await store.scan("web");
     const seen = store.state("web").seen;
     expect(seen.size).toBe(SEEN_MAX);
-    expect(seen.has(key(SEEN_MAX + 4))).toBe(true);
+    expect(seen.has(sessionKey("web", "tmux:1:2", "fresh"))).toBe(true);
     expect(seen.has(key(0))).toBe(false);
+    expect(seen.has(key(SEEN_MAX + 4))).toBe(true);
+  });
+
+  it("keeps an open tab's session lost through 3000 later keys, and forgets it once the tab closed", async () => {
+    const tab = sessionKey("web", "tmux:1:2", "a");
+    const store = new InventoryStore(scripted(listing(1, "a", "b"), listing(2, "b"), ...churn(31)));
+    store.pin(new Set([tab]));
+    await store.scan("web");
+    await store.scan("web");
+    expect(lostSessions(store.state("web"))).toEqual(new Set([tab]));
+    for (let round = 0; round < 30; round++) {
+      // oxlint-disable-next-line no-await-in-loop -- each scan is one event
+      await store.scan("web");
+      const seen = store.state("web").seen;
+      expect(lostSessions(store.state("web")).has(tab)).toBe(true);
+      // The memory is bounded: the history, the pinned key and the last scan.
+      expect(seen.size).toBeLessThanOrEqual(SEEN_MAX + 1 + 101);
+    }
+    // The tab closes: its key is the oldest and nothing holds it, so the next
+    // scan forgets it.
+    store.pin(new Set());
+    await store.scan("web");
+    expect(store.state("web").seen.has(tab)).toBe(false);
+    expect(lostSessions(store.state("web")).has(tab)).toBe(false);
+  });
+
+  it("forgets a lost key beyond the history when no tab holds it, which is why a tab pins it", async () => {
+    const tab = sessionKey("web", "tmux:1:2", "a");
+    const store = new InventoryStore(scripted(listing(1, "a", "b"), listing(2, "b"), ...churn(12)));
+    await store.scan("web");
+    await store.scan("web");
+    expect(lostSessions(store.state("web")).has(tab)).toBe(true);
+    for (let round = 0; round < 12; round++) {
+      // oxlint-disable-next-line no-await-in-loop -- one scan after another
+      await store.scan("web");
+    }
+    expect(lostSessions(store.state("web")).has(tab)).toBe(false);
+  });
+
+  it("does not make a pinned key seen: a session no scan listed is never lost", async () => {
+    const store = new InventoryStore(scripted(listing(1, "b")));
+    store.pin(new Set([sessionKey("web", "tmux:1:2", "ghost")]));
+    await store.scan("web");
+    expect(lostSessions(store.state("web"))).toEqual(new Set());
+    expect(store.state("web").seen.has(sessionKey("web", "tmux:1:2", "ghost"))).toBe(false);
   });
 
   it("forgets what a host that left the tree had listed", async () => {

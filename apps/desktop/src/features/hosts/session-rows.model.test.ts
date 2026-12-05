@@ -18,7 +18,8 @@
 //      the host no longer has fails to attach, so a stale row opens a tab
 //      that says failed and never another session;
 //   4. a tab is lost exactly when a scan listed its session once and the
-//      last scan does not.
+//      last scan does not, with a history of one key, since a tab's key is
+//      pinned in the store as the panel does.
 //
 // The Attach here is the contract of `attachRuntimeSession` (the key is
 // checked on the host, an open key is selected), not its code: the real path
@@ -105,7 +106,8 @@ class World {
         return Promise.resolve(answer);
       },
     };
-    this.store = new InventoryStore(client);
+    // A history of one key: only what a scan lists and what a tab holds is kept.
+    this.store = new InventoryStore(client, undefined, undefined, { seenMax: 1 });
   }
 
   #answer(): SessionInventoryView {
@@ -130,6 +132,12 @@ class World {
   }
 
   async apply(event: Event): Promise<void> {
+    await this.#step(event);
+    // The panel tells the store the open keys after each change.
+    this.store.pin(new Set(this.tabs.keys()));
+  }
+
+  async #step(event: Event): Promise<void> {
     switch (event) {
       case "rescan":
         await this.store.scan(HOST);
@@ -204,10 +212,12 @@ class World {
       that(asked !== undefined, "a tab without a click");
       that(tab.state === (asked?.ok ? "running" : "failed"), `tab state of ${key}`);
     }
-    // 4. lost: listed once, and not in the last scan.
+    // 4. a tab is lost exactly when a scan listed its session once and the
+    // last scan does not, however small the history is: the tabs' keys are pinned.
     const lost = lostSessions(this.store.state(HOST));
     for (const id of IDS) {
       const key = sessionKey(HOST, INSTANCE, id);
+      if (!this.tabs.has(key)) continue;
       const model = this.everListed.has(id) && this.last !== undefined && !this.last.has(id);
       that(lost.has(key) === model, `lost ${id}: system ${lost.has(key)}, model ${model}`);
     }
