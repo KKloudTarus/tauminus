@@ -594,3 +594,145 @@ it("refreshes an open staged deletion after an external commit and keeps connect
     .toBeVisible();
   await restored.unmount();
 });
+
+function textNode(el: Element) {
+  return document.createTreeWalker(el, NodeFilter.SHOW_TEXT).nextNode()!;
+}
+
+it.each(
+  ["unified", "split"].flatMap((layout) =>
+    [
+      "heading forward",
+      "heading backward",
+      "metadata forward",
+      "metadata backward",
+      "pointer",
+      "focused pointer",
+    ].map((scenario) => ({ layout, scenario })),
+  ),
+)("copies a virtualized $layout patch from a $scenario selection", async ({ layout, scenario }) => {
+  const git = new FakeGitClient();
+  const rows = Array.from({ length: 240 }, (_, i) => "selected row " + i);
+  const hunks: GitDiffHunkView[] = [
+    {
+      header: "@@ -0,0 +1,240 @@",
+      oldStart: 0,
+      newStart: 1,
+      oldCount: 0,
+      newCount: rows.length,
+      lines: rows.map((text, i) => ({
+        kind: "addition",
+        oldLine: null,
+        newLine: i + 1,
+        text,
+        noNewline: false,
+      })),
+    },
+    {
+      header: "@@ -500,0 +501 @@",
+      oldStart: 500,
+      newStart: 501,
+      oldCount: 0,
+      newCount: 1,
+      lines: [
+        {
+          kind: "addition",
+          oldLine: null,
+          newLine: 501,
+          text: "last selected line",
+          noNewline: false,
+        },
+      ],
+    },
+  ];
+  vi.spyOn(git, "diff").mockResolvedValue({
+    path: "focus.txt",
+    origPath: null,
+    metadata: ["old mode 100644", "new mode 100755"],
+    content: { kind: "patch", hunks, stats: { binary: false, additions: 241, deletions: 0 } },
+  });
+  const view = await render(
+    <div style={{ height: 320, width: layout === "split" ? 840 : 640 }}>
+      <GitDiffTab git={git} project="p" path="focus.txt" />
+      <textarea aria-label="Paste target" />
+    </div>,
+  );
+  const panel = view.getByRole("region", { name: "Diff for focus.txt" }).element();
+  const selection = document.getSelection()!;
+  const line = (label: string, bottom: boolean) =>
+    vi.waitFor(() => {
+      panel.scrollTop = bottom ? panel.scrollHeight : 0;
+      const element = [...panel.querySelectorAll<HTMLElement>(".cm-line")].find(
+        (el) => el.textContent === label,
+      );
+      expect(element).toBeDefined();
+      return element!;
+    });
+  const patch = [hunks[0]!.header, ...rows, hunks[1]!.header, "last selected line"].join("\n");
+  let expectedPatch: string;
+  let expectedPrefix: string[] = [];
+  let pointerFocusInEditor = false;
+  const contentFocus = vi.fn<() => void>();
+  if (scenario.endsWith("pointer")) {
+    // Aim at a character boundary using the actual glyph positions in Chromium.
+    const clickColumn = async (el: HTMLElement, column: number, shift: boolean) => {
+      el.scrollIntoView({ block: "nearest", inline: "start" });
+      // Exercise content focus as well as the default scroller hit target.
+      if (scenario === "focused pointer")
+        el.closest<HTMLElement>(".cm-content")!.style.pointerEvents = "auto";
+      const range = document.createRange();
+      range.setStart(textNode(el), column);
+      range.collapse(true);
+      const rect = range.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.left, rect.top + rect.height / 2)!;
+      const box = hit.getBoundingClientRect();
+      await userEvent.click(hit, {
+        position: { x: rect.left - box.left, y: rect.top + rect.height / 2 - box.top },
+        modifiers: shift ? ["Shift"] : [],
+      });
+    };
+    await clickColumn(await line(rows[0]!, false), 3, false);
+    const end = await line("last selected line", true);
+    end.closest(".cm-content")!.addEventListener("focus", contentFocus, { once: true });
+    await clickColumn(end, 4, true);
+    pointerFocusInEditor = end.closest(".cm-editor")!.contains(document.activeElement);
+    expectedPatch = patch.slice(
+      patch.indexOf(rows[0]!) + 3,
+      patch.lastIndexOf("last selected line") + 4,
+    );
+  } else {
+    const heading = scenario.startsWith("heading");
+    const prefix = panel.querySelector(
+      heading ? ".git-diff-head strong" : 'pre[aria-label="File changes"]',
+    )!.firstChild!;
+    if (scenario.endsWith("forward")) {
+      selection.collapse(prefix, 3);
+      selection.extend(textNode(await line("last selected line", true)), 4);
+    } else {
+      selection.collapse(textNode(await line("last selected line", true)), 4);
+      selection.extend(prefix, 3);
+    }
+    expectedPrefix = heading
+      ? ["us.txt", "Working tree ↔ HEAD", "+241 −0", "old mode 100644", "new mode 100755"]
+      : [" mode 100644", "new mode 100755"];
+    expectedPatch = patch.slice(0, patch.lastIndexOf("last selected line") + 4);
+  }
+  await new Promise<void>((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+  );
+  expect([...panel.querySelectorAll(".cm-line")].some((el) => el.textContent === rows[120])).toBe(
+    false,
+  );
+  await userEvent.keyboard("{Control>}c{/Control}");
+  const paste = view.getByRole("textbox", { name: "Paste target" });
+  await paste.click();
+  await userEvent.keyboard("{Control>}v{/Control}");
+  expect(pointerFocusInEditor).toBe(scenario.endsWith("pointer"));
+  expect(contentFocus).toHaveBeenCalledTimes(scenario === "focused pointer" ? 1 : 0);
+  const target = paste.element();
+  if (!(target instanceof HTMLTextAreaElement)) throw new Error("Expected the paste textarea");
+  const copied = target.value;
+  expect(copied.endsWith(expectedPatch)).toBe(true);
+  const prefix = copied.slice(0, copied.length - expectedPatch.length);
+  expect(prefix.trimEnd().replace(/\s+/g, " ")).toBe(expectedPrefix.join(" "));
+});

@@ -78,6 +78,7 @@ export async function mountDiff(
     parent.append(style);
   }
   const documents = new Map<Element, GitDiffHunkView>();
+  const tab = parent.closest<HTMLElement>(".git-diff-tab")!;
   const mounted = new Map<Element, { destroy(): void }>();
   const nearby = new Set<Element>();
 
@@ -163,10 +164,30 @@ export async function mountDiff(
   // CodeMirror also virtualizes lines inside a single large hunk. The source
   // records, including unified deletions, are authoritative between endpoints.
   function selectedCode(range: Range) {
-    const from = endpoint(range.startContainer, range.startOffset);
-    const to = endpoint(range.endContainer, range.endOffset);
+    if (!hunks.length || !range.intersectsNode(parent)) return undefined;
+    const from =
+      range.comparePoint(parent, 0) === 0
+        ? { hunk: hunks[0]!, row: -1, column: 0 }
+        : endpoint(range.startContainer, range.startOffset);
+    const lastHunk = hunks[hunks.length - 1]!;
+    const to =
+      range.comparePoint(parent, parent.childNodes.length) === 0
+        ? { hunk: lastHunk, row: records(lastHunk).length - 1, column: Infinity }
+        : endpoint(range.endContainer, range.endOffset);
     if (!from || !to) return undefined;
     const result: string[] = [];
+    // The heading fields and file metadata precede the virtualized patch.
+    // Clip each field to the native range so a partial filename stays partial.
+    for (const field of tab.querySelectorAll(":scope > header > *, :scope > pre")) {
+      if (!range.intersectsNode(field)) continue;
+      const part = document.createRange();
+      part.selectNodeContents(field);
+      if (part.compareBoundaryPoints(Range.START_TO_START, range) < 0)
+        part.setStart(range.startContainer, range.startOffset);
+      if (part.compareBoundaryPoints(Range.END_TO_END, range) > 0)
+        part.setEnd(range.endContainer, range.endOffset);
+      if (!part.collapsed) result.push(part.toString());
+    }
     for (const hunk of hunks.slice(hunks.indexOf(from.hunk), hunks.indexOf(to.hunk) + 1)) {
       const rows = records(hunk);
       const first = hunk === from.hunk ? from.row : -1;
@@ -234,16 +255,15 @@ export async function mountDiff(
       if (
         !selection ||
         selection.isCollapsed ||
-        !parent.contains(selection.anchorNode) ||
-        !parent.contains(selection.focusNode)
+        !tab.contains(selection.anchorNode) ||
+        !tab.contains(selection.focusNode)
       )
         return;
+      const text = selectedCode(selection.getRangeAt(0));
+      if (text === undefined || !e.clipboardData) return;
       // A focused CodeMirror instance otherwise writes only its local selection.
       e.stopPropagation();
-      e.clipboardData?.setData(
-        "text/plain",
-        selectedCode(selection.getRangeAt(0)) ?? selection.toString(),
-      );
+      e.clipboardData.setData("text/plain", text);
       e.preventDefault();
     },
     { capture: true, signal },
@@ -260,7 +280,14 @@ export async function mountDiff(
   );
   function pinSelectionEndpoints() {
     const selection = document.getSelection();
-    if (!selection || !parent.contains(selection.anchorNode)) return;
+    if (
+      !selection?.anchorNode ||
+      !selection.focusNode ||
+      !tab.contains(selection.anchorNode) ||
+      !tab.contains(selection.focusNode)
+    )
+      return;
+    const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
     // CodeMirror retains the lines at both ends of its own selection while
     // scrolling. A browser selection can span two editors or two rows in one.
     const pinned = new Map<EditorView, { anchor: number; head: number }>();
@@ -280,12 +307,31 @@ export async function mountDiff(
       else pinned.set(editor, { anchor: pos, head: pos });
     }
     for (const [editor, range] of pinned) {
+      // A focused contentDOM writes its local selection back to the document
+      // on dispatch and redraw. Let its scroller own focus for native ranges
+      // that include another editor, a heading or a deletion widget.
+      if (
+        editor.hasFocus &&
+        (!editor.contentDOM.contains(anchorNode) ||
+          !editor.contentDOM.contains(focusNode) ||
+          anchorNode.parentElement?.closest(".cm-deletedChunk") ||
+          focusNode.parentElement?.closest(".cm-deletedChunk"))
+      ) {
+        editor.scrollDOM.focus({ preventScroll: true });
+        if (
+          selection.anchorNode !== anchorNode ||
+          selection.anchorOffset !== anchorOffset ||
+          selection.focusNode !== focusNode ||
+          selection.focusOffset !== focusOffset
+        )
+          selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+      }
       const { anchor, head } = editor.state.selection.main;
       if (anchor !== range.anchor || head !== range.head) editor.dispatch({ selection: range });
     }
   }
   document.addEventListener("selectionchange", pinSelectionEndpoints, { signal });
-  parent.closest(".git-diff-tab")?.addEventListener("scroll", pinSelectionEndpoints, { signal });
+  tab.addEventListener("scroll", pinSelectionEndpoints, { signal });
   const observer = new IntersectionObserver(
     (entries) => {
       for (const { target, isIntersecting } of entries) {
@@ -295,7 +341,7 @@ export async function mountDiff(
         updateBody(target);
       }
     },
-    { root: parent.closest(".git-diff-tab"), rootMargin: "320px 0px" },
+    { root: tab, rootMargin: "320px 0px" },
   );
   signal.addEventListener(
     "abort",
