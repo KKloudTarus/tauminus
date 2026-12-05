@@ -243,28 +243,34 @@ it.each(["unified", "split"])(
         oldCount: 1,
         newCount: 1,
         lines: [
-          { kind: "deletion" as const, oldLine: 7, newLine: null, text: "last", noNewline: true },
+          {
+            kind: "deletion" as const,
+            oldLine: 7,
+            newLine: null,
+            text: "const oldValue = 1;",
+            noNewline: true,
+          },
           {
             kind: "addition" as const,
             oldLine: null,
             newLine: 7,
-            text: "replaced",
+            text: "const newValue = 2;",
             noNewline: false,
           },
         ],
       },
     ];
     vi.spyOn(git, "diff").mockResolvedValue({
-      path: "a",
+      path: "a.ts",
       origPath: null,
       content: { kind: "patch", hunks, stats: { binary: false, additions: 2, deletions: 2 } },
     });
     const view = await render(
       <div style={{ width: mode === "split" ? 820 : 640, height: 500 }}>
-        <GitDiffTab git={git} project="p" path="a" />
+        <GitDiffTab git={git} project="p" path="a.ts" />
       </div>,
     );
-    const panel = view.getByRole("region", { name: "Diff for a" }).element();
+    const panel = view.getByRole("region", { name: "Diff for a.ts" }).element();
     await vi.waitFor(() =>
       expect(
         panel.querySelectorAll(mode === "split" ? ".diff-exact.split" : ".diff-exact:not(.split)"),
@@ -279,9 +285,14 @@ it.each(["unified", "split"])(
     ).toEqual([
       ["diff-record addition", mode === "split" ? "1" : "\t1", ""],
       ["diff-record deletion", mode === "split" ? "4" : "4\t", ""],
-      ["diff-record deletion", mode === "split" ? "7" : "7\t", "last"],
-      ["diff-record addition", mode === "split" ? "7" : "\t7", "replaced"],
+      ["diff-record deletion", mode === "split" ? "7" : "7\t", "const oldValue = 1;"],
+      ["diff-record addition", mode === "split" ? "7" : "\t7", "const newValue = 2;"],
     ]);
+    expect(
+      [...panel.querySelectorAll(".diff-record code span")].filter(
+        (el) => el.textContent === "const",
+      ),
+    ).toHaveLength(2);
     expect(panel.querySelectorAll("small")).toHaveLength(1);
     expect(
       panel.querySelector("small")?.previousElementSibling?.classList.contains("deletion"),
@@ -340,4 +351,13 @@ it("refreshes an open staged deletion after an external commit and keeps connect
   projectRemoved = true;
   await view.getByRole("button", { name: "Refresh" }).click();
   await expect.element(view.getByRole("alert")).toHaveTextContent("Project removed");
+  await view.unmount();
+  projectRemoved = false;
+  // The backend has verified literal absence in status, the index and the worktree.
+  // A saved diff may first mount after another tab has committed the deletion.
+  const restored = await render(<GitDiffTab git={git} project="p" path={path} scope="staged" />);
+  await expect
+    .element(restored.getByText("No staged changes. The index matches HEAD."))
+    .toBeVisible();
+  await restored.unmount();
 });

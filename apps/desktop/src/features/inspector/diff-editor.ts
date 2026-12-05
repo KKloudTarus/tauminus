@@ -4,7 +4,8 @@
 import { MergeView, unifiedMergeView, getChunks } from "@codemirror/merge";
 import { EditorState, Text } from "@codemirror/state";
 import { EditorView, gutter, GutterMarker, lineNumbers } from "@codemirror/view";
-import { syntaxHighlighting } from "@codemirror/language";
+import { language as activeLanguage, syntaxHighlighting } from "@codemirror/language";
+import { highlightCode } from "@lezer/highlight";
 import type { GitDiffHunkView } from "@/ipc/git.ts";
 import { languageOf } from "@/features/editor/languages.ts";
 import { editorTheme, highlightStyle } from "@/features/editor/theme.ts";
@@ -29,6 +30,7 @@ function appendDiffRecord(
   parent: HTMLElement,
   line: GitDiffHunkView["lines"][number],
   coordinates: string,
+  tokens: DocumentFragment | undefined,
 ) {
   const row = document.createElement("div");
   row.className = "diff-record " + line.kind;
@@ -38,7 +40,7 @@ function appendDiffRecord(
   const sign = document.createElement("span");
   sign.textContent = line.kind === "addition" ? "+" : line.kind === "deletion" ? "\u2212" : " ";
   const code = document.createElement("code");
-  code.textContent = line.text;
+  code.append(tokens ?? line.text);
   row.append(number, sign, code);
   parent.append(row);
   if (line.noNewline) {
@@ -67,6 +69,11 @@ export async function mountDiff(
     EditorState.readOnly.of(true),
     EditorView.editable.of(false),
   ];
+  if (highlightStyle.module) {
+    const style = document.createElement("style");
+    style.textContent = highlightStyle.module.getRules();
+    parent.append(style);
+  }
   const documents = new Map<Element, GitDiffHunkView>();
   const mounted = new Map<Element, { destroy(): void }>();
   const observer = new IntersectionObserver(
@@ -106,6 +113,34 @@ export async function mountDiff(
     observer.observe(body);
   }
 
+  function highlightLines(doc: Text): DocumentFragment[] {
+    const parser = EditorState.create({ extensions: language }).facet(activeLanguage)?.parser;
+    if (!parser) return [];
+    const source = doc.toString();
+    let row = document.createDocumentFragment();
+    const rows = [row];
+    highlightCode(
+      source,
+      parser.parse(source),
+      highlightStyle,
+      (text, classes) => {
+        if (classes) {
+          const token = document.createElement("span");
+          token.className = classes;
+          token.textContent = text;
+          row.append(token);
+        } else {
+          row.append(text);
+        }
+      },
+      () => {
+        row = document.createDocumentFragment();
+        rows.push(row);
+      },
+    );
+    return rows;
+  }
+
   function mountHunk(section: HTMLElement, hunk: GitDiffHunkView) {
     section.style.minHeight = "";
     const old = hunk.lines.filter((l) => l.oldLine !== null);
@@ -123,11 +158,15 @@ export async function mountDiff(
     ) {
       const grid = document.createElement("div");
       grid.className = wide ? "diff-exact split" : "diff-exact";
+      const beforeTokens = highlightLines(original);
+      const afterTokens = highlightLines(modified);
       if (wide) {
         const before = document.createElement("div"),
           after = document.createElement("div");
-        for (const line of old) appendDiffRecord(before, line, String(line.oldLine));
-        for (const line of next) appendDiffRecord(after, line, String(line.newLine));
+        for (const [i, line] of old.entries())
+          appendDiffRecord(before, line, String(line.oldLine), beforeTokens[i]);
+        for (const [i, line] of next.entries())
+          appendDiffRecord(after, line, String(line.newLine), afterTokens[i]);
         grid.append(before, after);
       } else {
         for (const line of hunk.lines)
@@ -135,6 +174,9 @@ export async function mountDiff(
             grid,
             line,
             String(line.oldLine ?? "") + "\t" + String(line.newLine ?? ""),
+            line.newLine === null
+              ? beforeTokens[line.oldLine! - hunk.oldStart]
+              : afterTokens[line.newLine - hunk.newStart],
           );
       }
       section.append(grid);

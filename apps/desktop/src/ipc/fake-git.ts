@@ -115,6 +115,7 @@ export class FakeGitClient implements GitClient {
         (candidate) =>
           candidate.path === path &&
           (scope === "head" ||
+            scope === "tabHead" ||
             candidate.state === "conflicted" ||
             candidate.staged === (scope === "staged")),
       );

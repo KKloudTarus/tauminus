@@ -44,6 +44,7 @@ impl From<GitRefreshTriggerSpec> for RefreshTrigger {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum GitDiffScopeSpec {
     Head,
+    TabHead,
     Staged,
     Unstaged,
 }
@@ -52,6 +53,7 @@ impl From<GitDiffScopeSpec> for DiffScope {
     fn from(scope: GitDiffScopeSpec) -> Self {
         match scope {
             GitDiffScopeSpec::Head => Self::Head,
+            GitDiffScopeSpec::TabHead => Self::TabHead,
             GitDiffScopeSpec::Staged => Self::Staged,
             GitDiffScopeSpec::Unstaged => Self::Unstaged,
         }

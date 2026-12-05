@@ -16,6 +16,8 @@ pub const EMPTY_TREE_SHA256: &str =
 pub enum DiffScope {
     #[default]
     Head,
+    /// HEAD comparison for a view that shows an unresolved file as a conflict.
+    TabHead,
     Staged,
     Unstaged,
 }
@@ -385,6 +387,16 @@ pub fn diff_snapshot_headers(
     } else {
         output
     };
+    // A bounded context request need not cover both ends of a very large file.
+    // Only a single hunk starting at the beginning can establish a full snapshot.
+    if all_context
+        && patch_lines(complete)
+            .filter_map(hunk_ranges)
+            .nth(1)
+            .is_some()
+    {
+        return None;
+    }
     let mut lines = patch_lines(complete);
     let (mut old, mut new) = lines.find_map(hunk_ranges)?;
     if old.line > 1 || new.line > 1 {
@@ -398,7 +410,7 @@ pub fn diff_snapshot_headers(
             }
             continue;
         }
-        let (&prefix, body) = line.split_first()?;
+        let (prefix, body) = diff_record(line);
         if !matches!(prefix, b'-' | b'+' | b' ') {
             return None;
         }
@@ -431,7 +443,7 @@ pub fn diff_snapshot_headers(
             ids[start..start + width].iter().all(|b| *b == b'0')
         });
         let complete = absent
-            || (all_context && !truncated)
+            || (all_context && !truncated && old.remaining == 0 && new.remaining == 0)
             || crate::project_files::key_header_complete(header);
         if !complete {
             return None;
@@ -589,13 +601,19 @@ pub fn parse_unified_diff(path: &str, bytes: &[u8]) -> Result<FileDiff, GitParse
     Ok(diff)
 }
 
+// With diff.suppressBlankEmpty, Git omits the indicator on a blank context line.
+fn diff_record(line: &[u8]) -> (u8, &[u8]) {
+    line.split_first()
+        .map_or((b' ', &[][..]), |(prefix, body)| (*prefix, body))
+}
+
 fn parse_diff_line(
     line: &[u8],
     old: &mut Range,
     new: &mut Range,
     stats: &mut DiffStats,
 ) -> Result<DiffLine, GitParseError> {
-    let (prefix, body) = line.split_first().map_or((b' ', &[][..]), |(p, b)| (*p, b));
+    let (prefix, body) = diff_record(line);
     let (kind, old_line, new_line) = match prefix {
         b' ' => (DiffLineKind::Context, Some(old.take()?), Some(new.take()?)),
         b'+' => {

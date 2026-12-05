@@ -1592,6 +1592,20 @@ impl<'a> GitHost<'a> {
                 content: DiffContent::Conflicted,
             });
         }
+        let scope = if scope == DiffScope::TabHead {
+            DiffScope::Head
+        } else {
+            scope
+        };
+        self.compare_file(path, scope, path_status).await
+    }
+
+    async fn compare_file(
+        &self,
+        path: &str,
+        scope: DiffScope,
+        path_status: GitStatus,
+    ) -> Result<FileDiff, GitError> {
         let status = self.status_for(&[], true).await?;
         let entries = path_status
             .entries
@@ -1691,7 +1705,9 @@ impl<'a> GitHost<'a> {
         let mut args = diff_args();
         args.push("--numstat");
         match scope {
-            DiffScope::Head => args.push(head.unwrap_or(self.repo().empty_tree)),
+            DiffScope::Head | DiffScope::TabHead => {
+                args.push(head.unwrap_or(self.repo().empty_tree));
+            }
             DiffScope::Staged => args.push("--cached"),
             DiffScope::Unstaged => (),
         }
@@ -1757,14 +1773,13 @@ impl<'a> GitHost<'a> {
                 // identical operands and conversion policy. Full blob IDs tie this read to
                 // the patch even if an external process changes the worktree or index.
                 let pair = diff_blob_pair(&out.stdout).ok_or_else(protected)?;
-                let patch = request
+                // Avoid signed context arithmetic overflow in older Git versions.
+                let context = request
                     .argv
-                    .iter()
-                    .position(|arg| arg == "--patch")
+                    .iter_mut()
+                    .find(|arg| arg.as_str() == "--unified=3")
                     .ok_or_else(protected)?;
-                request
-                    .argv
-                    .insert(patch + 1, "--unified=2147483647".into());
+                *context = "--unified=1048576".into();
                 let full = check(self.runner.read_request(request).await?, no_index)?;
                 if diff_blob_pair(&full.stdout) != Some(pair) {
                     return Err(GitError::ScopeChanged(
@@ -3348,6 +3363,7 @@ fn diff_args() -> Vec<&'static str> {
         "--ignore-submodules=dirty",
         "-M",
         "--patch",
+        "--unified=3",
         "--full-index",
         "--output-indicator-new=+",
         "--output-indicator-old=-",

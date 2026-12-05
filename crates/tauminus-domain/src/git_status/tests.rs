@@ -306,3 +306,18 @@ fn preserves_metadata_from_a_mode_only_patch() {
     assert_eq!(diff.metadata, ["old mode 100644", "new mode 100755"]);
     assert!(matches!(diff.content, DiffContent::Patch { hunks, .. } if hunks.is_empty()));
 }
+
+#[test]
+fn snapshot_headers_accept_suppressed_blank_context_and_reject_split_fallbacks() {
+    let bytes = b"@@ -1,2 +1,2 @@\n\n-old\n+new\n";
+    assert_eq!(
+        diff_snapshot_headers(bytes, true, false),
+        Some([b"\nold\n".to_vec(), b"\nnew\n".to_vec()])
+    );
+    let repeated = [bytes.as_slice(), bytes.as_slice()].concat();
+    assert_eq!(diff_snapshot_headers(&repeated, true, false), None);
+    assert_eq!(
+        diff_snapshot_headers(b"@@ -1,4 +1,4 @@\n # comment\n", true, false),
+        None
+    );
+}

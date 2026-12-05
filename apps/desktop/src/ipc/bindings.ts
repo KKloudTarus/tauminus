@@ -783,7 +783,7 @@ export const commands = {
 	/**  Copies a regular file inside a project root via staged atomic rename. */
 	fsCopy: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_copy", { projectId, from, to, replace })),
 	gitStatus: (projectId: string, trigger: GitRefreshTriggerSpec, withCounts: boolean | null) => typedError<GitStatusView_Serialize, CommandError>(__TAURI_INVOKE("git_status", { projectId, trigger, withCounts })),
-	gitDiff: (projectId: string, path: string, scope: "head" | "staged" | "unstaged" | null) => typedError<GitDiffView_Serialize, CommandError>(__TAURI_INVOKE("git_diff", { projectId, path, scope })),
+	gitDiff: (projectId: string, path: string, scope: "head" | "tabHead" | "staged" | "unstaged" | null) => typedError<GitDiffView_Serialize, CommandError>(__TAURI_INVOKE("git_diff", { projectId, path, scope })),
 	gitStage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { projectId, paths })),
 	gitUnstage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths })),
 	gitCommit: (projectId: string, message: string) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message })),
@@ -1431,7 +1431,7 @@ export type GitDiffLineView = {
 	noNewline: boolean,
 };
 
-export type GitDiffScopeSpec = "head" | "staged" | "unstaged";
+export type GitDiffScopeSpec = "head" | "tabHead" | "staged" | "unstaged";
 
 export type GitDiffStatsView = {
 	additions: number,

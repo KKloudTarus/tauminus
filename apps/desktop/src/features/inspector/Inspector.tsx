@@ -491,10 +491,7 @@ function TreePane({
       return;
     }
     const repoPath = full.slice(prefix.length);
-    const conflict = repository?.entries.find(
-      (entry) => entry.exactPath && entry.path === repoPath && entry.state === "conflicted",
-    );
-    shell.workspace.openDiff(tree.project, repoPath, conflict ? "unstaged" : "head", file);
+    shell.workspace.openDiff(tree.project, repoPath, "head", file);
   };
   const navigate = useRef({ reveal: revealTree, diff: (_file: string) => {} });
   useEffect(() => {

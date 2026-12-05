@@ -111,7 +111,7 @@ it("unstages both sides of a rename without touching an unrelated staged file", 
 it("reports a conflict for index diffs and conflict markers for the HEAD diff", async () => {
   const git = new FakeGitClient();
   await Promise.all(
-    (["staged", "unstaged"] as const).map((scope) =>
+    (["staged", "unstaged", "tabHead"] as const).map((scope) =>
       expect(git.diff("demo", "conflict.txt", scope)).resolves.toMatchObject({
         content: { kind: "conflicted" },
       }),

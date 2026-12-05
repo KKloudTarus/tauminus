@@ -542,6 +542,26 @@ async fn diff_propagates_connection_loss_and_timeout() {
 }
 
 #[tokio::test]
+async fn a_tab_head_read_reports_an_unmerged_index_before_requesting_any_patch() {
+    let (exec, git, id, scope) = setup([(
+        "status",
+        ok(b"u UU N... 100644 100644 100644 100644 a b c file\0"),
+    )]);
+    let result = git
+        .diff(&id, &scope, "file", DiffScope::TabHead)
+        .await
+        .unwrap();
+    assert_eq!(result.content, DiffContent::Conflicted);
+    assert!(
+        exec.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| command(r).1 != "diff")
+    );
+}
+
+#[tokio::test]
 async fn diff_rejects_a_different_snapshot_when_reading_omitted_context() {
     let patch = |new_oid: &str, at: u32| {
         ok(format!(

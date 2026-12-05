@@ -1177,7 +1177,7 @@ it.each([" M", "M "])("opens a read-only mode-only diff tab for %s changes", asy
   expect(
     document.getByRole("region", { name: "Diff for src/a.txt" }).getByRole("textbox").elements(),
   ).toHaveLength(0);
-  expect(read).toHaveBeenCalledWith("p", "src/a.txt", "head");
+  expect(read).toHaveBeenCalledWith("p", "src/a.txt", "tabHead");
   for (const write of writes) expect(write).not.toHaveBeenCalled();
   await view.unmount();
 });
@@ -1902,14 +1902,17 @@ it("keeps the dirty editor and its selection when inspecting a conflicted POSIX 
     ...status,
     repoRoot: "/repo",
     entries: [
-      { path: literal, origPath: null, exactPath: true, staged: false, state: "conflicted" },
+      { path: literal, origPath: null, exactPath: true, staged: false, state: "modified" },
       { path: sibling, origPath: null, exactPath: true, staged: false, state: "modified" },
     ],
   });
   const diff = vi.spyOn(f.git, "diff").mockImplementation(async (_project, path, scope) => ({
     path,
     origPath: null,
-    content: { kind: path === literal && scope === "unstaged" ? "conflicted" : "empty" },
+    content: {
+      kind:
+        path === literal && (scope === "tabHead" || scope === "unstaged") ? "conflicted" : "empty",
+    },
   }));
   const place = { host: null, project: local.id, kind: "terminal" } as const;
   f.shell.workspace.newTab(place);
@@ -1984,6 +1987,7 @@ it("keeps the dirty editor and its selection when inspecting a conflicted POSIX 
   expect(
     diff.mock.calls
       .filter(([, path]) => path === literal)
-      .every(([, , scope]) => scope === "unstaged"),
+      .map(([, , scope]) => scope)
+      .includes("tabHead"),
   ).toBe(true);
 });
