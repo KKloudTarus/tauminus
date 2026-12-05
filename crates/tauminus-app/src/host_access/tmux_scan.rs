@@ -136,6 +136,10 @@ fn check_launch(launch: &Launch<'_>) -> Result<(), TmuxError> {
     Ok(())
 }
 
+/// The variables through which a program reaches an SSH agent: the agent's
+/// socket and its process. An agent session gets both empty (27-R8).
+const AGENT_FORWARDING_VARIABLES: [&str; 2] = ["SSH_AUTH_SOCK", "SSH_AGENT_PID"];
+
 /// The arguments of the `new-session` a create sends. `folder` has its `#`
 /// doubled already.
 fn new_session_args(
@@ -159,6 +163,14 @@ fn new_session_args(
     args.push(format!("TAUMINUS_SESSION={token}"));
     if let Some(launch) = launch {
         args.extend(["-e".to_owned(), format!("TAUMINUS_AGENT={}", launch.agent)]);
+        // The agent reaches no forwarded agent, whatever the tmux server holds:
+        // a server started from a login with a live `SSH_AUTH_SOCK` keeps it in
+        // its global environment, and a new session inherits it unless the
+        // server's `update-environment` list clears it. An empty value in the
+        // session's own environment wins over the global one (tmux 3.4).
+        for name in AGENT_FORWARDING_VARIABLES {
+            args.extend(["-e".to_owned(), format!("{name}=")]);
+        }
     }
     if let Some(folder) = folder {
         args.extend(["-c".to_owned(), folder.to_owned()]);
@@ -1925,6 +1937,101 @@ mod tests {
         ] {
             assert_eq!(read_agent_pane(code, text), None, "{text:?}");
         }
+    }
+
+    /// A tmux server that holds a live forwarded agent in its own environment,
+    /// with an `update-environment` that keeps it: a session made the plain
+    /// way inherits the socket, and an agent session made by the app does not.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_real_tmux_server_with_a_forwarded_socket_gives_an_agent_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(real) = RealTmux::new("forward").await else {
+            return;
+        };
+        let dump = real.dir.join("dump.sh");
+        std::fs::write(
+            &dump,
+            "#!/bin/sh\nprintf 'AUTH=[%s] PID=[%s]' \"$SSH_AUTH_SOCK\" \"$SSH_AGENT_PID\" > \"$1\"\nsleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&dump, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = dump.to_string_lossy().into_owned();
+        let forwarded = [
+            ("SSH_AUTH_SOCK", std::ffi::OsStr::new("/tmp/forwarded.sock")),
+            ("SSH_AGENT_PID", std::ffi::OsStr::new("4242")),
+        ];
+        // The server starts from a login whose agent is forwarded.
+        let keeper = created_tmux_command([
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            FORMAT_CREATED,
+            "-s",
+            "keeper",
+            "--",
+            "/bin/sleep",
+            "60",
+        ])
+        .unwrap();
+        real.identity(
+            &SessionName::parse("keeper").unwrap(),
+            real.sh(&keeper, &forwarded).await,
+        );
+        // The user's configuration keeps the variables.
+        real.tmux(&["set-option", "-g", "update-environment", "DISPLAY"]);
+
+        // The scenario is real: a session made the plain way gets the socket.
+        let plain_out = real.dir.join("plain.out");
+        let plain = created_tmux_command([
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            FORMAT_CREATED,
+            "-s",
+            "plain",
+            "--",
+            &program,
+            &plain_out.to_string_lossy(),
+        ])
+        .unwrap();
+        real.identity(
+            &SessionName::parse("plain").unwrap(),
+            real.sh(&plain, &[]).await,
+        );
+        // The agent session made by the app does not.
+        let agent_out = real.dir.join("agent.out");
+        let name = SessionName::parse("agent").unwrap();
+        let words = [program.clone(), agent_out.to_string_lossy().into_owned()];
+        let launch = Launch {
+            agent: "fedcba9876543210fedcba9876543210",
+            argv: &words,
+        };
+        check_launch(&launch).unwrap();
+        let args = new_session_args(
+            &name,
+            "0123456789abcdef0123456789abcdef",
+            None,
+            Some(&launch),
+        );
+        let command = created_tmux_command(args.iter().map(String::as_str)).unwrap();
+        real.identity(&name, real.sh(&command, &[]).await);
+        for _ in 0..60 {
+            if plain_out.exists() && agent_out.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&plain_out).unwrap(),
+            "AUTH=[/tmp/forwarded.sock] PID=[4242]"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&agent_out).unwrap(),
+            "AUTH=[] PID=[]"
+        );
     }
 
     #[test]

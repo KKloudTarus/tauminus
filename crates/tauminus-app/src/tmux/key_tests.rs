@@ -3055,6 +3055,11 @@ mod agent {
             &format!("TAUMINUS_SESSION={SESSION}"),
             "-e",
             &format!("TAUMINUS_AGENT={AGENT}"),
+            // No forwarded agent reaches the program, whatever the server has.
+            "-e",
+            "SSH_AUTH_SOCK=",
+            "-e",
+            "SSH_AGENT_PID=",
             "-c",
             "/srv/web",
             "--",
