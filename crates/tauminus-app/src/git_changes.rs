@@ -2045,6 +2045,8 @@ impl<'a> GitHost<'a> {
         let staged = operation == IndexOp::Unstage;
         let selected: HashSet<&str> = paths.iter().map(String::as_str).collect();
         let mut unique = selected.clone();
+        let mut nested_rename = HashSet::new();
+        let mut nested_destinations = HashSet::new();
         for entry in status
             .entries
             .iter()
@@ -2058,6 +2060,12 @@ impl<'a> GitHost<'a> {
                 }
                 validate_repo_path(self.repo().identity.toplevel.family(), source)?;
                 validate_repo_path(self.repo().identity.toplevel.family(), &entry.path)?;
+                if staged && is_nested_rename(source, &entry.path) {
+                    // Porcelain identified both endpoints as files, even though one
+                    // is a directory on the opposite side of this staged rename.
+                    nested_rename.extend([entry.path.as_str(), source]);
+                    nested_destinations.insert(entry.path.as_str());
+                }
                 unique.extend([entry.path.as_str(), source]);
             }
         }
@@ -2075,7 +2083,12 @@ impl<'a> GitHost<'a> {
                 std::iter::once(entry.path.as_str()).chain(entry.orig_path.as_deref())
             })
             .collect();
-        self.verify_paths(&paths, |path| {
+        let to_verify: Vec<_> = paths
+            .iter()
+            .copied()
+            .filter(|path| !nested_rename.contains(path))
+            .collect();
+        self.verify_paths(&to_verify, |path| {
             operation == IndexOp::Stage && !lossy_paths.contains(path)
         })
         .await?;
@@ -2093,7 +2106,12 @@ impl<'a> GitHost<'a> {
             }
             IndexOp::Unstage => {
                 dispatch = self
-                    .unstage_dispatch(&paths, status.branch.oid.as_deref(), &mut input)
+                    .unstage_dispatch(
+                        &paths,
+                        &nested_destinations,
+                        status.branch.oid.as_deref(),
+                        &mut input,
+                    )
                     .await?;
                 &["update-index", "-z", "--index-info"]
             }
@@ -2118,6 +2136,7 @@ impl<'a> GitHost<'a> {
     async fn unstage_dispatch(
         &self,
         paths: &[&str],
+        nested_destinations: &HashSet<&str>,
         status_head: Option<&str>,
         input: &mut Vec<u8>,
     ) -> Result<GitWriteDispatch, GitError> {
@@ -2127,7 +2146,7 @@ impl<'a> GitHost<'a> {
                 "Git HEAD changed while preparing to unstage; refresh and retry".into(),
             ));
         }
-        self.unstage_input(paths, expected_head.as_deref(), input)
+        self.unstage_input(paths, nested_destinations, expected_head.as_deref(), input)
             .await?;
         let pins = self.head_pins(&target, expected_head.as_deref()).await?;
         let identity = &self.repo().identity;
@@ -2168,17 +2187,29 @@ impl<'a> GitHost<'a> {
     async fn unstage_input(
         &self,
         mut paths: &[&str],
+        nested_destinations: &HashSet<&str>,
         head: Option<&str>,
         input: &mut Vec<u8>,
     ) -> Result<(), GitError> {
         let zero = format!("0 {}", "0".repeat(self.repo().empty_tree.len()));
+        let mut restorations = Vec::new();
         while !paths.is_empty() {
             let (batch, remaining) = next_batch(paths);
             paths = remaining;
             let mut entries = HashMap::new();
-            if let Some(head) = head {
+            if let Some(head) = head
+                && batch.iter().any(|p| !nested_destinations.contains(p))
+            {
                 let mut args = vec!["ls-tree", "-z", head, "--"];
-                args.extend(batch);
+                // HEAD contains the rename source. A nested destination is
+                // therefore absent as a file: querying it as a tree pathspec
+                // would also enumerate unrelated siblings.
+                args.extend(
+                    batch
+                        .iter()
+                        .copied()
+                        .filter(|p| !nested_destinations.contains(p)),
+                );
                 let out = check(self.runner.read(&args, SMALL_OUTPUT * 2).await?, false)?;
                 for record in nul_records(&out).ok_or(GitPathError)? {
                     let mut fields = record.splitn(2, |byte| *byte == b'\t');
@@ -2204,12 +2235,18 @@ impl<'a> GitHost<'a> {
             }
             for path in batch {
                 let mode_oid = entries.get(*path).unwrap_or(&zero);
-                input.extend_from_slice(mode_oid.as_bytes());
-                input.push(b'\t');
-                input.extend_from_slice(path.as_bytes());
-                input.push(0);
+                let records = if mode_oid == &zero {
+                    &mut *input
+                } else {
+                    &mut restorations
+                };
+                records.extend_from_slice(mode_oid.as_bytes());
+                records.push(b'\t');
+                records.extend_from_slice(path.as_bytes());
+                records.push(0);
             }
         }
+        input.extend(restorations);
         Ok(())
     }
 
@@ -3080,6 +3117,14 @@ fn comparison_tree_entry<'a>(
         "100644 blob "
     })?;
     valid_oid(oid, oid_len).then_some((executable, oid))
+}
+
+fn is_nested_rename(source: &str, destination: &str) -> bool {
+    let below = |path: &str, parent: &str| {
+        path.strip_prefix(parent)
+            .is_some_and(|tail| tail.starts_with('/'))
+    };
+    below(source, destination) || below(destination, source)
 }
 
 fn verify_file(

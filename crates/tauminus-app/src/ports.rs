@@ -1836,6 +1836,19 @@ impl ExecRequest {
         }
     }
 
+    /// For a mixed unstage, split the exact removals from the restorations.
+    /// The producer writes all removal records first, across all path batches.
+    #[must_use]
+    pub fn mixed_index_removal_bytes(&self) -> Option<usize> {
+        let input = self.stdin.as_deref()?;
+        let removed: usize = input
+            .split_inclusive(|b| *b == 0)
+            .take_while(|record| record.starts_with(b"0 "))
+            .map(<[u8]>::len)
+            .sum();
+        (removed > 0 && removed < input.len()).then_some(removed)
+    }
+
     #[must_use]
     pub fn limited(mut self, max_output: usize, timeout: std::time::Duration) -> Self {
         self.max_output = max_output;

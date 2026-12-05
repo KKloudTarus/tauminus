@@ -2289,8 +2289,25 @@ fn append_remote_index_transaction(
     append_git_file_copy(script);
     let _ = write!(
         script,
+        r#"run_index() {{ shift {pins}; GIT_INDEX_FILE=$ti/index "$@" 3<&-; }}; "#
+    );
+    script.push_str(r#"copy_git_file "$gi" "$ti/index"; had_index=; if test -f "$ti/index"; then had_index=1; fi; "#);
+    if let Some(removed) = request.mixed_index_removal_bytes() {
+        let size = request.stdin.as_ref().expect("mixed index input").len() - removed;
+        let _ = write!(
+            script,
+            concat!(
+                r#"cat <&3 >"$ti/input" && head -c {removed} "$ti/input" >"$ti/remove" && "#,
+                r#"tail -c {size} "$ti/input" >"$ti/restore" || exit 125; "#,
+                r#"run_index "$@" <"$ti/remove" || exit $?; exec 3<"$ti/restore" || exit 125; "#,
+            ),
+            removed = removed,
+            size = size
+        );
+    }
+    let _ = write!(
+        script,
         concat!(
-            r#"copy_git_file "$gi" "$ti/index"; had_index=; if test -f "$ti/index"; then had_index=1; fi; "#,
             // Git's --index-info permits D/F replacements. Restore the same entries
             // first using --cacheinfo, which refuses such conflicts by default.
             // Pass the same env executable, removals, and overrides to the guard as
@@ -2300,8 +2317,7 @@ fn append_remote_index_transaction(
             "tab=$(printf \"\\t\"); ",
             r#"while test "$count" -gt 0; do record=$1; shift; count=$((count-1)); case "$record" in "0 "*) continue;; esac; header=${{record%%"$tab"*}}; path=${{record#*"$tab"}}; mode=${{header%% *}}; oid=${{header#* }}; set -- "$@" --cacheinfo "$mode,$oid,$path"; changed=1; done; test -z "$changed" || "$@"' sh "$gd" <&4; }}; "#,
             r#"GIT_INDEX_FILE=$ti/index guard_index "$@" || exit 125; exec 4<&-; "#,
-            r#"run_index() {{ shift {pins}; GIT_INDEX_FILE=$ti/index "$@" <&3 3<&-; }}; "#,
-            r#"run_index "$@" || exit $?; check_pins "$@"; "#,
+            r#"run_index "$@" <&3 || exit $?; check_pins "$@"; "#,
             r#"if test -f "$ti/index" && ! test -L "$ti/index"; then "#,
             r#"! test -L "$gi" && {{ ! test -e "$gi" || test -f "$gi"; }} && mv -f -- "$ti/index" "$gi" || exit 125; "#,
             r#"else test -z "$had_index" && ! test -e "$gi" && ! test -L "$gi" || exit 125; fi; exit 0"#,

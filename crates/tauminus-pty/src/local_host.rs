@@ -419,6 +419,19 @@ async fn run_local(
             .env
             .push(("GIT_INDEX_FILE".into(), index.to_owned()));
     }
+    if transaction.is_some()
+        && let Some(removed) = request.mixed_index_removal_bytes()
+    {
+        let mut removals = request.stdin.take().expect("mixed index input");
+        let restorations = removals.split_off(removed);
+        let mut first = request.clone();
+        first.stdin = Some(removals);
+        let output = run_local_process(first, deadline, cancellation.as_mut(), None).await?;
+        if output.code != Some(0) || output.post_pin_error.is_some() {
+            return Ok(output);
+        }
+        request.stdin = Some(restorations);
+    }
     if let Some(metadata) = &request.git_index_transaction
         && let Some(failed) =
             guard_index_restores(&request, metadata, deadline, cancellation.as_mut()).await?
@@ -5268,6 +5281,86 @@ exec git "$@"
                 assert!(outcome.is_err(), "{tag}: {outcome:?}");
                 assert_eq!(before, after, "{tag}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn unstage_nested_rename_from_parent_to_child() {
+        assert_nested_rename_unstages("target", "target/child").await;
+    }
+
+    #[tokio::test]
+    async fn unstage_nested_rename_from_child_to_parent() {
+        assert_nested_rename_unstages("target/child", "target").await;
+    }
+
+    async fn assert_nested_rename_unstages(source: &str, dest: &str) {
+        let repo = GitTestRepo::new(&format!("unstage-rename-{}", source.replace('/', "-"))).await;
+        let root = &repo.0;
+        if source.contains('/') {
+            std::fs::create_dir(root.join("target")).unwrap();
+        }
+        std::fs::write(root.join(source), b"committed bytes").unwrap();
+        repo.git(&["add", "--", source]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        std::fs::create_dir(root.join("other")).unwrap();
+        std::fs::write(root.join("other/keep"), b"independent staged bytes").unwrap();
+        repo.git(&["add", "--", "other/keep"]).await;
+        let expected_tree = repo.git(&["write-tree"]).await;
+        std::fs::remove_file(root.join(source)).unwrap();
+        if dest.contains('/') {
+            std::fs::create_dir(root.join("target")).unwrap();
+        } else {
+            std::fs::remove_dir(root.join("target")).unwrap();
+        }
+        let git = tauminus_app::GitChanges::new(Arc::new(LocalHost::new()));
+        for selected in [dest, source] {
+            std::fs::write(root.join(dest), b"committed bytes").unwrap();
+            repo.git(&["add", "-A", "--", "target"]).await;
+            let staged = repo.git(&["diff", "--cached", "--name-status", "-M"]).await;
+            assert!(
+                String::from_utf8(staged)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == format!("R100\t{source}\t{dest}"))
+            );
+            std::fs::write(root.join(dest), b"newer working copy").unwrap();
+            let before = repo.git(&["write-tree"]).await;
+            let id = tauminus_domain::ProjectId::home();
+            assert!(
+                git.unstage(&id, &repo.scope(), &["other".into()])
+                    .await
+                    .is_err()
+            );
+            assert_eq!(repo.git(&["write-tree"]).await, before);
+            if dest.contains('/') {
+                let sibling = "target/sibling";
+                std::fs::write(root.join(sibling), b"separately staged sibling").unwrap();
+                repo.git(&["add", "--", sibling]).await;
+                let with_sibling = repo.git(&["write-tree"]).await;
+                std::fs::write(root.join(sibling), b"newer sibling edit").unwrap();
+                assert!(
+                    git.unstage(&id, &repo.scope(), &[selected.into()])
+                        .await
+                        .is_err()
+                );
+                assert_eq!(repo.git(&["write-tree"]).await, with_sibling);
+                assert_eq!(
+                    std::fs::read(root.join(sibling)).unwrap(),
+                    b"newer sibling edit"
+                );
+                repo.git(&["restore", "--staged", "--", sibling]).await;
+                std::fs::remove_file(root.join(sibling)).unwrap();
+            }
+            git.unstage(&id, &repo.scope(), &[selected.into()])
+                .await
+                .unwrap();
+            assert_eq!(repo.git(&["write-tree"]).await, expected_tree, "{selected}");
+            assert_eq!(
+                std::fs::read(root.join(dest)).unwrap(),
+                b"newer working copy"
+            );
+            assert!(!root.join(".git/index.lock").exists());
         }
     }
 
