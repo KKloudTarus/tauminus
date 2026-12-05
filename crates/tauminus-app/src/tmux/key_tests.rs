@@ -307,6 +307,15 @@ impl Server {
         if then.contains("attach-session") {
             return Outcome::Attach(session);
         }
+        // The agent marker read: only the length of the value is printed.
+        if let Some(rest) = then.strip_prefix("display-message -p -t ") {
+            assert!(
+                rest.starts_with(&format!("'${}' ", session.id)),
+                "the read names the session itself: {then}"
+            );
+            let length = session.agent.as_deref().map_or(0, str::len);
+            return Outcome::exit(0, format!("A {length}\n"));
+        }
         if let Some(rest) = then.strip_prefix("rename-session -t ") {
             let name = rest.split('\'').nth(3).expect("the new name, quoted");
             self.sessions
@@ -426,6 +435,8 @@ struct HostState {
     garble_after_create: Option<(Option<u32>, String)>,
     /// Whether each shell channel opened asked for agent forwarding.
     shell_forwards: Vec<bool>,
+    /// Becomes the next exec's answer once a probe (`display-message`) ran.
+    garble_after_probe: Option<(Option<u32>, String)>,
     /// The next `new-session` runs and its reply is lost.
     lose_create_reply: bool,
     /// The next `new-session` runs and the host answers this instead.
@@ -468,6 +479,7 @@ impl Host {
             pty_stream: PtyStream::Plain,
             pty_echoes_command: false,
             garble_after_create: None,
+            garble_after_probe: None,
             shell_forwards: Vec::new(),
             lose_create_reply: false,
             create_says: None,
@@ -657,6 +669,9 @@ impl ControlChannel for ExecChannel {
                         answer
                     }
                 };
+                if args.first().is_some_and(|a| a == "display-message") {
+                    state.garble = state.garble_after_probe.take();
+                }
                 if args.first().is_some_and(|a| a == "new-session") {
                     state.garble = state.garble_after_create.take();
                     if std::mem::take(&mut state.stall_after_create) {
@@ -1149,10 +1164,12 @@ async fn a_session_whose_windows_hold_one_pane_attaches_through_control_mode() {
         (key.clone(), witness)
     );
     assert!(rig.tmuxes.is_open(&key));
-    // One probe, then one control client whose command carries the guard.
+    // One probe, one read of the agent marker, then one control client
+    // whose command carries the guard.
     let seen = rig.host.seen();
     assert!(matches!(&seen[0], Seen::Exec(a) if a[0] == "display-message"));
-    let Seen::Control(args) = &seen[1] else {
+    assert!(matches!(&seen[1], Seen::Exec(a) if a[0] == "if-shell"));
+    let Seen::Control(args) = &seen[2] else {
         panic!("{seen:?}");
     };
     assert_eq!(&args[..2], ["-u", "-C"]);
@@ -2930,14 +2947,7 @@ mod agent {
         // Starting opened no shell channel, so asked for no forwarding.
         assert_eq!(rig.host.state().shell_forwards, Vec::<bool>::new());
 
-        // One pane in one window: a plain attach takes control mode. An
-        // agent's goes by tmux's own client on a PTY.
-        let plain = rig
-            .attach(&made.key, Some(made.created_seconds))
-            .await
-            .unwrap();
-        assert!(is_control(&plain));
-        rig.close(&plain);
+        // The backend's own record says so: the request carries the flag.
         let agent = rig
             .attach_agent(&made.key, made.created_seconds)
             .await
@@ -2950,20 +2960,99 @@ mod agent {
         // although the host's setting is on.
         assert_eq!(rig.host.state().shell_forwards, [false]);
         assert!(rig.login.target.session.forward_agent);
-
-        // A plain PTY session of the same host still forwards.
         rig.sessions.close(session).unwrap();
+
+        // A plain session of the same host, one pane in one window, takes
+        // control mode, and a split one a PTY that still forwards.
+        let mut plain_server = Server::new("3.4");
+        let plain_session = plain_server.add("plain", &[1]);
+        let (plain_key, witness) = plain_server.key(&plain_session);
+        rig.host.state().server = plain_server;
+        let plain = rig.attach(&plain_key, Some(witness)).await.unwrap();
+        assert!(is_control(&plain));
+        rig.close(&plain);
         rig.host.state().server.sessions[0].windows = vec![1, 2];
-        let plain = rig
+        let plain = rig.attach(&plain_key, Some(witness)).await.unwrap();
+        assert_eq!(rig.host.state().shell_forwards, [false, true]);
+        let AttachedHow::Pty(session) = plain.how else {
+            panic!("{plain:?}");
+        };
+        assert!(!rig.sessions.meta(session).unwrap().agent);
+    }
+
+    /// After a restart the app has no record of the agent sessions that
+    /// kept running on the host: the session's own marker says what it is.
+    #[tokio::test]
+    async fn a_session_that_carries_the_agent_marker_is_an_agent_s_without_any_record() {
+        let mut rig = rig(Server::new("3.4"));
+        rig.login.target.session.forward_agent = true;
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        // A fresh run: the request is the plain one the view makes.
+        let attached = rig
             .attach(&made.key, Some(made.created_seconds))
             .await
             .unwrap();
-        assert!(!is_control(&plain));
-        assert_eq!(rig.host.state().shell_forwards, [false, true]);
-        let AttachedHow::Pty(session) = plain.how else {
-            panic!();
+        let AttachedHow::Pty(session) = attached.how else {
+            panic!("a marked session attaches on a PTY, never in control mode: {attached:?}");
         };
-        assert!(!rig.sessions.meta(session).unwrap().agent);
+        assert!(rig.sessions.meta(session).unwrap().agent);
+        assert_eq!(rig.host.state().shell_forwards, [false]);
+        // The fill's own rule: no password goes into a session so flagged.
+        let meta = rig.sessions.meta(session).unwrap();
+        assert!(meta.agent && meta.host.is_some());
+        rig.sessions.close(session).unwrap();
+
+        // A value that looks like "off", like a format, or like a command is
+        // still the marker: only its being there counts.
+        for value in ["0", "", "#(touch x)", "#{pid}", "two\nlines", "x,y}"] {
+            rig.host.state().server.sessions[0].agent = Some(value.to_owned());
+            let attached = rig
+                .attach(&made.key, Some(made.created_seconds))
+                .await
+                .unwrap();
+            let marked = !value.is_empty();
+            assert_eq!(
+                matches!(attached.how, AttachedHow::Pty(_)),
+                marked,
+                "{value:?}"
+            );
+            rig.close(&attached);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_without_the_marker_stays_a_normal_attach() {
+        let rig = rig(Server::new("3.4"));
+        let mut server = rig.server();
+        let session = server.add("plain", &[1]);
+        let (key, witness) = server.key(&session);
+        rig.host.state().server = server;
+        let attached = rig.attach(&key, Some(witness)).await.unwrap();
+        assert!(is_control(&attached));
+        rig.close(&attached);
+    }
+
+    #[tokio::test]
+    async fn a_marker_read_that_the_host_cannot_settle_attaches_nothing() {
+        let rig = rig(Server::new("3.4"));
+        let mut server = rig.server();
+        let session = server.add("plain", &[1]);
+        let (key, witness) = server.key(&session);
+        rig.host.state().server = server;
+        // The probe answers, and the marker read after it is nonsense.
+        {
+            let mut state = rig.host.state();
+            state.garble_after_probe = Some((Some(0), "A banana\n".to_owned()));
+        }
+        let failed = rig.attach(&key, Some(witness)).await;
+        assert!(
+            matches!(failed, Err(TmuxError::CheckFailed(_))),
+            "{failed:?}"
+        );
+        assert_eq!(rig.host.clients(), 0);
     }
 
     #[tokio::test]

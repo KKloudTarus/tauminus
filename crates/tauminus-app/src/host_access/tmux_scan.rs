@@ -367,6 +367,31 @@ impl SshHosts {
         }
     }
 
+    /// Whether the session carries `TAUMINUS_AGENT` in its environment: it
+    /// was started as an agent's, by this app or by an earlier run of it. The
+    /// reply is one tmux invocation guarded by the identity, so only the
+    /// verified session answers. Only the length of the value is read, as a
+    /// number: a value that is `0`, holds format text, `#(command)` or line
+    /// feeds counts as present, and nothing in it reaches the reply or runs.
+    /// An absent or empty variable is not an agent's session. Nothing here
+    /// can turn the flag off for a session that carries the variable.
+    pub(crate) async fn agent_marked(
+        &self,
+        host: &HostId,
+        connection: &Arc<dyn SshConnection>,
+        identity: &TmuxSessionIdentity,
+    ) -> Result<bool, TmuxError> {
+        let command = agent_marker_command(identity)?;
+        let output = self.exec_tmux(host, connection, &command).await?;
+        if output.truncated {
+            return Err(unreadable());
+        }
+        read_agent_marker(
+            output.code,
+            std::str::from_utf8(&output.stdout).unwrap_or("\u{fffd}"),
+        )
+    }
+
     /// Runs `action` on the session in one tmux invocation that carries the
     /// server's and the session's identity, so the server that executes it
     /// evaluates them: a restart between the check and this call leaves a
@@ -620,6 +645,46 @@ impl AgentTmux for SshHosts {
                 .await
                 .map_err(agent_error)
         })
+    }
+}
+
+/// The command that prints how long the session's `TAUMINUS_AGENT` is, as
+/// `A <digits>`, when the identity holds in the server's own queue.
+fn agent_marker_command(identity: &TmuxSessionIdentity) -> Result<String, TmuxError> {
+    let (id, guard) = identity_guard(identity)
+        .ok_or_else(|| TmuxError::CheckFailed("The session identity is not a tmux one.".into()))?;
+    // The command names the session itself: `if-shell` runs it for the
+    // client's current session otherwise, which may be another one.
+    let then = format!("display-message -p -t '{id}' 'A #{{n:#{{TAUMINUS_AGENT}}}}'");
+    default_tmux_command([
+        "if-shell",
+        "-F",
+        "-t",
+        &format!("{id}:"),
+        &guard,
+        &then,
+        "display-message -p MISMATCH",
+    ])
+    .map_err(|e| exec_failure(&e))
+}
+
+/// Reads the reply of [`agent_marker_command`]: the marker is there when its
+/// length is above zero. Anything but the documented shapes is a failed
+/// check, never "not an agent's".
+fn read_agent_marker(code: Option<i32>, text: &str) -> Result<bool, TmuxError> {
+    match (code, text) {
+        (Some(0), "MISMATCH\n") => Err(TmuxError::Changed(Change::Mismatch)),
+        (Some(0), text) => text
+            .strip_prefix("A ")
+            .and_then(|n| n.strip_suffix('\n'))
+            .filter(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u64>().ok())
+            .map(|n| n > 0)
+            .ok_or_else(unreadable),
+        (Some(1), text) if no_server(text.trim_end_matches('\n')) => {
+            Err(TmuxError::Changed(Change::NotRunning))
+        }
+        _ => Err(unreadable()),
     }
 }
 
@@ -914,6 +979,209 @@ mod tests {
             stdout: text.as_bytes().to_vec(),
             truncated: false,
         }
+    }
+
+    /// A tmux server of its own for a test: its sockets live under a
+    /// temporary `TMUX_TMPDIR`, no other server is reached, and the sessions
+    /// it holds are killed one by one when the value drops, which ends it
+    /// (a server with no session exits). `None` where tmux 3.2 or later is
+    /// not installed.
+    #[cfg(unix)]
+    struct RealTmux {
+        dir: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl RealTmux {
+        async fn new(tag: &str) -> Option<Self> {
+            let version = tokio::process::Command::new("tmux")
+                .arg("-V")
+                .output()
+                .await
+                .ok()?;
+            let text = String::from_utf8_lossy(&version.stdout).into_owned();
+            let usable = text
+                .strip_prefix("tmux ")
+                .and_then(|v| TmuxVersion::parse(v.trim_end()))
+                .is_some_and(|v| v >= TmuxVersion::MIN);
+            if !usable {
+                return None;
+            }
+            let dir =
+                std::env::temp_dir().join(format!("tauminus-rt-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Some(Self { dir })
+        }
+
+        /// Runs a command line the app built, through `sh`, here.
+        async fn sh(
+            &self,
+            command: &str,
+            env: &[(&str, &std::ffi::OsStr)],
+        ) -> (Option<i32>, String) {
+            let mut run = tokio::process::Command::new("sh");
+            run.args(["-c", command])
+                .env("TMUX_TMPDIR", &self.dir)
+                .env_remove("TMUX")
+                .current_dir(&self.dir);
+            for (name, value) in env {
+                run.env(name, value);
+            }
+            let out = run.output().await.unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        }
+
+        /// The identity of the session a create printed.
+        fn identity(
+            &self,
+            name: &SessionName,
+            reply: (Option<i32>, String),
+        ) -> TmuxSessionIdentity {
+            let (instance, id, created_seconds) = read_created(name, reply.0, &reply.1)
+                .unwrap_or_else(|e| panic!("{e}: {:?}", reply.1));
+            TmuxSessionIdentity {
+                key: SessionKey::new(HostRef::Saved(HostId::parse("web").unwrap()), instance, id),
+                created_seconds,
+            }
+        }
+
+        /// A plain tmux command on this server, outside the app's builders.
+        fn tmux(&self, args: &[&str]) -> (Option<i32>, String) {
+            let out = std::process::Command::new("tmux")
+                .args(["-L", "default"])
+                .args(args)
+                .env("TMUX_TMPDIR", &self.dir)
+                .env_remove("TMUX")
+                .output()
+                .unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for RealTmux {
+        fn drop(&mut self) {
+            for id in self
+                .tmux(&["list-sessions", "-F", "#{session_id}"])
+                .1
+                .lines()
+            {
+                self.tmux(&["kill-session", "-t", id]);
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The agent marker on the real tmux: only its being there counts, a
+    /// value that looks like "off", a format or a command is still the
+    /// marker, and nothing in it runs or reaches the reply.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn the_agent_marker_is_read_on_a_real_tmux_whatever_the_value() {
+        let Some(real) = RealTmux::new("marker").await else {
+            return;
+        };
+        let cases: [(&str, Option<&str>, bool); 8] = [
+            ("absent", None, false),
+            ("empty", Some(""), false),
+            ("token", Some("fedcba9876543210fedcba9876543210"), true),
+            ("zero", Some("0"), true),
+            ("command", Some("#(touch HACKED)"), true),
+            ("format", Some("#{pid}#{session_id}"), true),
+            ("comma", Some("x,y}"), true),
+            ("unicode", Some("agent\u{1f916}"), true),
+        ];
+        for (name, value, expected) in cases {
+            let session = SessionName::parse(name).unwrap();
+            let environment = value.map(|v| format!("TAUMINUS_AGENT={v}"));
+            let mut args = vec!["new-session", "-d", "-P", "-F", FORMAT_CREATED, "-s", name];
+            if let Some(environment) = &environment {
+                args.extend(["-e", environment]);
+            }
+            args.extend(["--", "/bin/sleep", "30"]);
+            let command = created_tmux_command(args).unwrap();
+            let identity = real.identity(&session, real.sh(&command, &[]).await);
+            let reply = real
+                .sh(&agent_marker_command(&identity).unwrap(), &[])
+                .await;
+            assert_eq!(
+                read_agent_marker(reply.0, &reply.1).unwrap(),
+                expected,
+                "{name}: {reply:?}"
+            );
+            // The reply holds a number and nothing of the value.
+            assert!(
+                reply.1.starts_with("A ") && reply.1.trim_end().len() <= 5,
+                "{reply:?}"
+            );
+        }
+        assert!(!real.dir.join("HACKED").exists());
+
+        // A guard that fails prints MISMATCH and reads nothing: the id of
+        // another creation second.
+        let session = SessionName::parse("stale").unwrap();
+        let command = created_tmux_command([
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            FORMAT_CREATED,
+            "-s",
+            "stale",
+            "--",
+            "/bin/sleep",
+            "30",
+        ])
+        .unwrap();
+        let mut identity = real.identity(&session, real.sh(&command, &[]).await);
+        identity.created_seconds += 1;
+        let reply = real
+            .sh(&agent_marker_command(&identity).unwrap(), &[])
+            .await;
+        assert!(matches!(
+            read_agent_marker(reply.0, &reply.1),
+            Err(TmuxError::Changed(Change::Mismatch))
+        ));
+    }
+
+    #[test]
+    fn the_agent_marker_reply_is_read_in_its_documented_shapes_only() {
+        assert!(read_agent_marker(Some(0), "A 32\n").unwrap());
+        assert!(!read_agent_marker(Some(0), "A 0\n").unwrap());
+        assert!(matches!(
+            read_agent_marker(Some(0), "MISMATCH\n"),
+            Err(TmuxError::Changed(Change::Mismatch))
+        ));
+        assert!(matches!(
+            read_agent_marker(Some(1), "no server running on /tmp/tmux-1000/default\n"),
+            Err(TmuxError::Changed(Change::NotRunning))
+        ));
+        for text in [
+            "",
+            "A \n",
+            "A x\n",
+            "A 3",
+            "A 3\nA 4\n",
+            "A -1\n",
+            "B 3\n",
+            "A 3 \n",
+        ] {
+            assert!(
+                matches!(
+                    read_agent_marker(Some(0), text),
+                    Err(TmuxError::CheckFailed(_))
+                ),
+                "{text:?}"
+            );
+        }
+        assert!(read_agent_marker(Some(127), "A 3\n").is_err());
     }
 
     #[test]

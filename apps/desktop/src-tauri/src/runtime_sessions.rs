@@ -370,6 +370,25 @@ fn close_attached(
     }
 }
 
+/// The attach of `key`. A session the backend holds a record of is an agent's:
+/// the flag comes from the backend's records, never from the view, so no
+/// password is filled into it and no agent is forwarded to it. A session that
+/// is an agent's without a record here, after a restart, is found by the
+/// marker it carries, which the attach reads on the host.
+pub(crate) fn attach_request(
+    agents: &tauminus_app::agents::AgentSessions,
+    key: SessionKey,
+    witness: Option<u64>,
+    size: tauminus_domain::TerminalSize,
+) -> AttachRequest {
+    AttachRequest {
+        agent: agents.is_agent(&key),
+        key,
+        witness,
+        size,
+    }
+}
+
 /// Attaches the session `key` names on saved host `id`, after the host's
 /// server confirmed the key and `witness`. Control mode when the session
 /// allows it, else tmux's own client, which streams to `on_output`. The
@@ -396,13 +415,6 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
     use tauri::Manager as _;
     let host = parse_host(&id)?;
     let key = key_of(&host, &key)?;
-    // An agent session is flagged by what the backend knows of the key, never
-    // by what the view says: no password is filled into it and no agent is
-    // forwarded to it.
-    let agent = app
-        .state::<crate::agents::AgentsState>()
-        .sessions
-        .is_agent(&key);
     let witness = witness.map(witness_of).transpose()?;
     let opens = app.state::<PendingOpens>();
     let opening = opens.claim(attempt, &host, HostOpenKind::Runtime)?;
@@ -415,6 +427,7 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
     let vault = app.state::<Arc<tauminus_app::vault::Vault>>();
     let gate = app.state::<crate::sync::Gate>();
     let links = app.state::<Arc<crate::host_links::SavedLinks>>();
+    let agents = app.state::<crate::agents::AgentsState>();
     let monitor = crate::host_links::start_after_open(&hosts, &links, &host).await;
     let attached = opening
         .run(
@@ -434,12 +447,7 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
                     .attach(
                         dial,
                         &login,
-                        AttachRequest {
-                            key,
-                            witness,
-                            size,
-                            agent,
-                        },
+                        attach_request(&agents.sessions, key, witness, size),
                         prompter(&broker, on_prompt),
                         ChannelTopology(on_topology),
                         sink,

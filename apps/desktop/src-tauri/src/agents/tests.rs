@@ -551,6 +551,33 @@ mod runtime {
         assert_eq!(sessions.rows().len(), 1);
     }
 
+    /// The request `runtime_attach` makes for a key a start gave: flagged as
+    /// an agent's, by the backend's records and not by anything the view sent.
+    #[test]
+    fn the_attach_of_a_started_session_is_flagged_as_an_agent_s() {
+        let (app, _scratch, _tmux, _events) = app("agent-attach-flag");
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        let size = tauminus_domain::TerminalSize::new(80, 24).unwrap();
+
+        let request =
+            crate::runtime_sessions::attach_request(&state.sessions, key.clone(), None, size);
+        assert!(request.agent);
+        assert_eq!(request.key, key);
+        // A key the backend holds no record of is a plain session's here:
+        // after a restart the marker the session carries decides on the host.
+        let other = SessionKey::new(
+            key.host.clone(),
+            key.instance.clone(),
+            RuntimeId::parse("$77").unwrap(),
+        );
+        let request = crate::runtime_sessions::attach_request(&state.sessions, other, None, size);
+        assert!(!request.agent);
+    }
+
     #[test]
     fn a_cancel_by_key_sends_the_agents_cancel_key_to_that_session_only() {
         let (app, _scratch, tmux, _events) = app("agent-cancel");

@@ -430,6 +430,20 @@ impl TmuxSessions {
             .probe_tmux_session(&login.host, connection, &request.key, request.witness)
             .await?;
         let (key, created) = (request.key.clone(), probe.created);
+        // A session that carries the agent marker is an agent's, whether or
+        // not this run started it: the backend's records are in memory and a
+        // restart empties them.
+        let identity = TmuxSessionIdentity {
+            key: request.key.clone(),
+            created_seconds: probe.created,
+        };
+        let marked = access
+            .agent_marked(&login.host, connection, &identity)
+            .await?;
+        let request = AttachRequest {
+            agent: request.agent || marked,
+            ..request
+        };
         match self
             .attach_probed(connection, login, request, probe, topology, sink)
             .await
