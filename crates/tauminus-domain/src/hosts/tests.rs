@@ -219,8 +219,23 @@ fn only_a_host_s_own_vault_key_under_identities_only_keeps_default_files_out() {
     // Its own identity, IdentitiesOnly from its group.
     let mut grouped = host("grouped", Some("strict"));
     grouped.settings.identity = ops();
-    let inventory =
-        Inventory::new(vec![root, strict], vec![imported, chosen, listed, grouped]).unwrap();
+    // Imported with IdentitiesOnly, then given its own vault identity: its
+    // file list is unset, not chosen empty, so the default file still
+    // stands in when the vault key is refused.
+    let mut adopted = host("adopted", None);
+    adopted.settings.identity = ops();
+    adopted.settings.identities_only = Some(true);
+    // An empty list from a group is not the host's own choice either.
+    let mut empty = group("empty", None);
+    empty.settings.identity_files = Some(vec![]);
+    let mut beneath = host("beneath", Some("empty"));
+    beneath.settings.identity = ops();
+    beneath.settings.identities_only = Some(true);
+    let inventory = Inventory::new(
+        vec![root, strict, empty],
+        vec![imported, chosen, listed, grouped, adopted, beneath],
+    )
+    .unwrap();
     let only = |id: &str| {
         let auth = inventory.resolve(&hid(id), &user("me")).unwrap().auth;
         (auth.identities_only, auth.vault_key_only)
@@ -233,6 +248,12 @@ fn only_a_host_s_own_vault_key_under_identities_only_keeps_default_files_out() {
     );
     assert_eq!(only("listed"), (true, false));
     assert_eq!(only("grouped"), (true, false));
+    assert_eq!(
+        only("adopted"),
+        (true, false),
+        "an unset file list is not a choice of the vault key alone"
+    );
+    assert_eq!(only("beneath"), (true, false));
 }
 
 #[test]

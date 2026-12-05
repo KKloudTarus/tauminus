@@ -46,7 +46,8 @@ function port(text: string): number | null | undefined {
 /**
  * The form's fields over `base`, keeping settings the form does not edit,
  * such as a route or auth methods. `direct` means no jump hosts, even if a
- * group has some.
+ * group has some. A blank file list inherits, except over one `base` set
+ * empty: that is Add host's choice of the vault key alone, kept as it is.
  */
 export function withEdits(
   base: SettingsSpec,
@@ -64,7 +65,8 @@ export function withEdits(
   settings.port = port(fields.port) ?? null;
   settings.jumps = fields.direct ? [] : (list(fields.jumps) ?? null);
   if (fields.identityFiles !== undefined)
-    settings.identityFiles = list(fields.identityFiles) ?? null;
+    settings.identityFiles =
+      list(fields.identityFiles) ?? (base.identityFiles?.length === 0 ? [] : null);
   if (fields.identityAgent !== undefined)
     settings.identityAgent = fields.identityAgent.trim() || null;
   return settings;
