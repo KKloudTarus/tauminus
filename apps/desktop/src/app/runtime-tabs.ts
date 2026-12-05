@@ -395,6 +395,9 @@ export class RuntimeTabs {
       this.#host.notify(
         `${record.label}: window ${event.window} now has several panes. Still showing the pane you were in. Open full tmux view shows all of them.`,
       );
+    } else if (event.kind === "windowUnsplit") {
+      // One pane again: the notice of that split goes, and the next one is new.
+      if (record.split === event.window) record.split = undefined;
     } else if (event.kind === "total") {
       const hadMore = record.total > record.windows.length;
       record.total = Math.max(event.total, record.windows.length);

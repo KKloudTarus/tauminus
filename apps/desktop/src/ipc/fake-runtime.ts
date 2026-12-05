@@ -289,6 +289,17 @@ export const fakeRuntimeControls = {
     found.panes = 2;
     client.topology?.({ kind: "windowSplit", window, panes: [shown, newPane], shown });
   },
+  /** The other client closes the added pane: the window holds one pane again. */
+  collapseWindow(control: number, window: number) {
+    const client = controls.get(control);
+    if (!client?.alive) return;
+    const found = host(client.host)
+      .sessions.find((s) => s.id === client.session)
+      ?.windows.find((w) => w.index === window);
+    if (!found) return;
+    found.panes = 1;
+    client.topology?.({ kind: "windowUnsplit", window });
+  },
   /**
    * Another tmux client replaces the pane of a window and keeps the window. The
    * view is told only when `announce` is set, as for a window the backend does

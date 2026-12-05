@@ -191,6 +191,11 @@ pub enum TopologyEvent {
         panes: Vec<PaneId>,
         shown: PaneId,
     },
+    /// A window the view was told is split holds one pane again: its notice
+    /// goes, and a later split is told anew.
+    WindowUnsplit {
+        window: WindowId,
+    },
     /// The client ended: detached, the session gone, or the link lost.
     Ended {
         reason: Option<String>,
@@ -439,6 +444,9 @@ struct Control {
     /// Windows the view was told are split, so it is told once until the
     /// window holds one pane again.
     split: StdMutex<HashSet<WindowId>>,
+    /// How many panes the last layout notice of each window named: a listing
+    /// of panes that raced it and says more is out of date.
+    layouts: StdMutex<HashMap<WindowId, usize>>,
     /// The client was retired or ended, its panes ended with it: nothing is
     /// tracked after, whatever an attach that was waiting on tmux does next.
     /// Set and read under the `extras` lock.
@@ -477,6 +485,7 @@ impl Control {
             total: AtomicUsize::new(0),
             extras: StdMutex::default(),
             split: StdMutex::default(),
+            layouts: StdMutex::default(),
             retired: AtomicBool::new(false),
             dropped: StdMutex::default(),
             track_hook: StdMutex::default(),
@@ -684,6 +693,7 @@ impl TmuxSessions {
             total: AtomicUsize::new(0),
             extras: StdMutex::default(),
             split: StdMutex::default(),
+            layouts: StdMutex::default(),
             retired: AtomicBool::new(false),
             dropped: StdMutex::default(),
             #[cfg(test)]
@@ -1215,6 +1225,8 @@ struct Followed {
     told: Vec<TabWindow>,
     /// Tracked windows that hold several panes: each is asked which panes.
     splits: Vec<WindowInfo>,
+    /// Windows the view was told are split that hold one pane again.
+    unsplit: Vec<WindowId>,
 }
 
 impl Control {
@@ -1530,11 +1542,13 @@ impl Control {
             return Followed {
                 told: Vec::new(),
                 splits: Vec::new(),
+                unsplit: Vec::new(),
             };
         }
         let mut changed: Vec<(&WindowInfo, PaneId)> = Vec::new();
         let mut fresh: Vec<&WindowInfo> = Vec::new();
         let mut splits: Vec<WindowInfo> = Vec::new();
+        let mut unsplit: Vec<WindowId> = Vec::new();
         // Who owns each pane the listing names, before any window is
         // classified: a window whose pane is listed under another window has
         // lost that pane, split or not, and its showing ends with the rest.
@@ -1546,9 +1560,9 @@ impl Control {
             if let Some(hook) = lock(&self.follow_hook).clone() {
                 hook(self, info.window);
             }
-            if info.panes <= 1 {
+            if info.panes <= 1 && lock(&self.split).remove(&info.window) {
                 // A window that holds one pane again can be told split again.
-                lock(&self.split).remove(&info.window);
+                unsplit.push(info.window);
             }
             match known {
                 None => fresh.push(info),
@@ -1616,7 +1630,11 @@ impl Control {
             // retired.
             told.push(window);
         }
-        Followed { told, splits }
+        Followed {
+            told,
+            splits,
+            unsplit,
+        }
     }
 
     /// Ends the entry of the window that holds `info`'s pane while it is not
@@ -1944,6 +1962,7 @@ impl Reader {
                     shared.end(TerminalEvent::Exited { code: None });
                 }
                 lock(&control.split).remove(&window);
+                lock(&control.layouts).remove(&window);
                 let _ = self.topology.send(TopologyEvent::Closed { window });
                 let total = control
                     .total
@@ -1993,15 +2012,23 @@ impl Reader {
     /// A window's layout changed. Without the pane the view shows, the window
     /// is listed again. With it and others, another client split the window:
     /// tmux is asked for the panes at once, with no listing of windows to
-    /// wait for, and the answer tells the view once.
+    /// wait for, and the answer tells the view once for each split. With it
+    /// alone, a window that was split is whole again.
     fn layout_changed(&mut self, control: &Control, window: WindowId, layout: &str) {
         let Some(pane) = lock(&control.windows).get(&window).copied() else {
             return;
         };
         let in_layout = layout_panes(layout);
+        lock(&control.layouts).insert(window, in_layout.len());
         if !in_layout.contains(&pane) {
             self.list_windows(true);
-        } else if in_layout.len() > 1 && !lock(&control.split).contains(&window) {
+        } else if in_layout.len() <= 1 {
+            // One pane again: the notice of an earlier split goes, and the next
+            // split is a new one.
+            if lock(&control.split).remove(&window) {
+                let _ = self.topology.send(TopologyEvent::WindowUnsplit { window });
+            }
+        } else if !lock(&control.split).contains(&window) {
             for line in (TmuxCommand::ListPanes { window }).encode() {
                 self.line(
                     line,
@@ -2116,6 +2143,9 @@ impl Reader {
         }
         let infos: Vec<WindowInfo> = lines.iter().filter_map(|l| WindowInfo::parse(l)).collect();
         let followed = control.follow_windows(&infos, true);
+        for window in followed.unsplit {
+            let _ = self.topology.send(TopologyEvent::WindowUnsplit { window });
+        }
         for window in followed.told {
             let _ = self.topology.send(TopologyEvent::Window(window));
         }
@@ -2152,9 +2182,20 @@ impl Reader {
             .filter_map(|l| l.strip_prefix('%')?.parse().ok().map(PaneId))
             .collect();
         let shown = lock(&control.windows).get(&window).copied();
+        // The split is told when tmux confirms several panes and the last
+        // layout notice agrees: a listing that raced a collapse is out of date.
+        let several = panes.len() > 1
+            && (listed.is_some()
+                || lock(&control.layouts)
+                    .get(&window)
+                    .is_none_or(|leaves| *leaves > 1));
         match shown {
             Some(shown) if panes.contains(&shown) => {
-                if lock(&control.split).insert(window) {
+                if !several {
+                    if panes.len() <= 1 && lock(&control.split).remove(&window) {
+                        let _ = self.topology.send(TopologyEvent::WindowUnsplit { window });
+                    }
+                } else if lock(&control.split).insert(window) {
                     let _ = self.topology.send(TopologyEvent::WindowSplit {
                         window,
                         panes,

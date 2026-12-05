@@ -2495,6 +2495,8 @@ export type TopologyView = {
  *  one the view has, which stays attached.
  */
 ({ kind: "windowSplit"; window: number; panes: number[]; shown: number }) & { lost?: never; name?: never; reason?: never; total?: never } | 
+/**  A window that was split holds one pane again: its notice goes. */
+({ kind: "windowUnsplit"; window: number }) & { lost?: never; name?: never; panes?: never; reason?: never; shown?: never; total?: never } | 
 /**  Detached, the session gone, or the link lost. */
 ({ kind: "ended"; reason: string | null; lost: boolean }) & { name?: never; panes?: never; shown?: never; total?: never; window?: never };
 

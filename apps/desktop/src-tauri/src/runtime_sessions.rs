@@ -193,6 +193,10 @@ pub(crate) enum TopologyView {
         panes: Vec<u32>,
         shown: u32,
     },
+    /// A window that was split holds one pane again: its notice goes.
+    WindowUnsplit {
+        window: u32,
+    },
     /// Detached, the session gone, or the link lost.
     Ended {
         reason: Option<String>,
@@ -223,6 +227,9 @@ impl TopologySink for ChannelTopology {
                 panes: panes.into_iter().map(|p| p.0).collect(),
                 shown: shown.0,
             },
+            TopologyEvent::WindowUnsplit { window } => {
+                TopologyView::WindowUnsplit { window: window.0 }
+            }
             TopologyEvent::Ended { reason, lost } => TopologyView::Ended { reason, lost },
         };
         self.0.send(view).map_err(|_| SinkClosed)

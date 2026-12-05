@@ -57,6 +57,10 @@ const GUARD_HEAD: &str = "\u{0}guard";
 
 /// What the fake tmux holds, and what it was sent.
 #[derive(Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one switch of the fake"
+)]
 pub(super) struct State {
     pub(super) version: String,
     /// `@W %P PANES NAME`.
@@ -80,6 +84,8 @@ pub(super) struct State {
     /// The next capture is answered as it was asked, and its reply, and every
     /// reply after it, wait for `release`: tmux answers in order.
     pub(super) hold_capture: bool,
+    /// The reply to the next `list-panes` waits for `release` too.
+    pub(super) hold_list_panes: bool,
     pub(super) release: Arc<Notify>,
     /// Each capture and each key tmux executed: the command, the pane, and the
     /// window the host had the pane in at that moment.
@@ -153,8 +159,10 @@ impl FakeTmux {
                 let line = line.as_str();
                 number += 1;
                 let (lines, ok, after) = self.answer(line);
-                let held = line.starts_with("capture-pane")
-                    && std::mem::take(&mut self.state().hold_capture);
+                let held = (line.starts_with("capture-pane")
+                    && std::mem::take(&mut self.state().hold_capture))
+                    || (line.starts_with("list-panes")
+                        && std::mem::take(&mut self.state().hold_list_panes));
                 if held {
                     let release = Arc::clone(&self.state().release);
                     release.notified().await;
@@ -5150,4 +5158,90 @@ async fn a_split_is_told_from_its_layout_change_alone() {
         .await;
     let _ = world.tmuxes.resolve_window(control, WindowId(2)).await;
     assert_eq!(splits_told(&world, 2), vec![]);
+}
+
+fn unsplits_told(world: &World, window: u32) -> usize {
+    world
+        .topology
+        .events()
+        .iter()
+        .filter(
+            |e| matches!(e, TopologyEvent::WindowUnsplit { window: w } if *w == WindowId(window)),
+        )
+        .count()
+}
+
+/// The layout notice of window 1 with two panes (`1` and `5`) or with one.
+fn layout_of_one(panes: u32) -> Vec<u8> {
+    if panes > 1 {
+        b"%layout-change @1 b25f,100x30,0,0{50x30,0,0,1,49x30,51,0,5} b25f,100x30,0,0{50x30,0,0,1,49x30,51,0,5} *\n".to_vec()
+    } else {
+        b"%layout-change @1 b25f,100x30,0,0,1 b25f,100x30,0,0,1 *\n".to_vec()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_split_is_told_after_the_window_held_one_pane_again_by_layouts_alone() {
+    for count in [1u32, 3] {
+        let world = windows_world(count);
+        let control = world.open().await.unwrap().control;
+        let _shown = visible(&world, control, count).await;
+        for round in 1..=3usize {
+            // Split, then collapse, with the layout notices alone.
+            set_host_panes(&world, 1, &[1, 5], 1);
+            world.tmux.emit(&layout_of_one(2)).await;
+            until(&format!("{count} windows: split {round} told"), || {
+                splits_told(&world, 1).len() == round
+            })
+            .await;
+            set_host_panes(&world, 1, &[1], 1);
+            world.tmux.emit(&layout_of_one(1)).await;
+            until(&format!("{count} windows: collapse {round} told"), || {
+                unsplits_told(&world, 1) == round
+            })
+            .await;
+        }
+        // A collapse of a window never told split tells nothing.
+        world.tmux.emit(&layout_of_one(1)).await;
+        let _ = world.tmuxes.resolve_window(control, WindowId(1)).await;
+        assert_eq!(unsplits_told(&world, 1), 3);
+        assert_eq!(told_times(&world, 1, 5), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pane_listing_that_raced_a_collapse_does_not_tell_a_split() {
+    let world = windows_world(1);
+    let control = world.open().await.unwrap().control;
+    let _shown = visible(&world, control, 1).await;
+    // The split's listing of panes waits, and the window collapses meanwhile.
+    set_host_panes(&world, 1, &[1, 5], 1);
+    world.tmux.state().hold_list_panes = true;
+    world.tmux.emit(&layout_of_one(2)).await;
+    until("the listing is asked for", || {
+        world
+            .tmux
+            .state()
+            .commands
+            .iter()
+            .any(|c| c.starts_with("list-panes"))
+    })
+    .await;
+    world.tmux.emit(&layout_of_one(1)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Its late answer still names two panes: out of date, so nothing is told.
+    world.tmux.state().release.notify_one();
+    let _ = world.tmuxes.resolve_window(control, WindowId(1)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(splits_told(&world, 1), vec![]);
+    // A real split after it is told, once, and a collapse clears it.
+    set_host_panes(&world, 1, &[1, 5], 1);
+    world.tmux.emit(&layout_of_one(2)).await;
+    until("the second split is told", || {
+        splits_told(&world, 1).len() == 1
+    })
+    .await;
+    set_host_panes(&world, 1, &[1], 1);
+    world.tmux.emit(&layout_of_one(1)).await;
+    until("and cleared", || unsplits_told(&world, 1) == 1).await;
 }

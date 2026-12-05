@@ -2077,6 +2077,29 @@ describe("a window another client split, in a tab with no window bar", () => {
     await waitFor(() => expect(notice()).toBeNull());
   });
 
+  it.each([1, 3])(
+    "shows the banner again for a second split of the tab of %i windows after one pane",
+    async (count) => {
+      const { app, tabId, control } = await fewWindows(count);
+      const split = async (pane: number) => {
+        fakeRuntimeControls.splitWindow(control, 0, pane);
+        await waitFor(() => expect(notice()).not.toBeNull());
+      };
+      const collapse = async () => {
+        fakeRuntimeControls.collapseWindow(control, 0);
+        await waitFor(() => expect(app.runtimeTabs.getSplits().get(tabId)).toBeUndefined());
+      };
+      await split(71);
+      // Dismissed, the first split does not hold the second back.
+      [...document.querySelectorAll("button")].find((b) => b.textContent === "Dismiss")!.click();
+      await waitFor(() => expect(notice()).toBeNull());
+      await collapse();
+      await split(72);
+      await collapse();
+      expect(notice()).toBeNull();
+    },
+  );
+
   it("opens tmux's own view from the banner of a one-window tab", async () => {
     const { app, control } = await fewWindows(1);
     fakeRuntimeControls.splitWindow(control, 0, 77);
