@@ -1815,14 +1815,14 @@ async fn a_capture_reply_of_an_entry_that_was_evicted_and_tracked_again_is_not_t
     // other windows, drop the hidden pane, and then offer it again.
     world.sessions.close(first).unwrap();
     for n in (260..400).filter(|n| *n != 300) {
-        control.track_extra(&TabWindow {
+        let _ = control.track_extra(&TabWindow {
             window: WindowId(n),
             pane: PaneId(n),
             name: format!("w{n}"),
         });
     }
     assert!(!lock(&control.panes).contains_key(&target.pane), "dropped");
-    assert!(control.track_extra(&target));
+    assert!(control.track_extra(&target).is_ok());
     // Another attachment, with another identity, though the pane id is the
     // same and the entry is new.
     let second_generation = {
@@ -2259,7 +2259,7 @@ async fn the_check_and_the_pin_of_a_tracked_window_are_one_step_against_eviction
             let (control, done_tx) = (Arc::clone(&control), done_tx.clone());
             std::thread::spawn(move || {
                 for n in (260..400).filter(|n| *n != 300) {
-                    control.track_extra(&TabWindow {
+                    let _ = control.track_extra(&TabWindow {
                         window: WindowId(n),
                         pane: PaneId(n),
                         name: format!("w{n}"),
@@ -4962,4 +4962,50 @@ async fn a_window_whose_pane_is_gone_from_a_split_is_replaced_as_before() {
     })
     .await;
     assert_eq!(splits_told(&world, 1), vec![]);
+}
+
+/// An attach of a window the tracking dropped waits for tmux's answer about
+/// the window, and the client is retired before it resumes: it registers no
+/// pane, takes no slot, and fails as the client's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attach_resuming_after_the_client_was_retired_registers_nothing() {
+    let before = alive_tasks();
+    let lines = many_windows(400);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = Arc::new(world("3.4", &refs));
+    let opened = full_with_the_oldest_extra(&world).await;
+    let control = opened.control;
+    page_load(&world, control).await;
+    let client = Arc::clone(&lock(&world.tmuxes.controls)[&control]);
+    assert!(!lock(&client.windows).contains_key(&WindowId(300)));
+    let slots = world.sessions.open_count();
+    let weak = Arc::downgrade(&world);
+    install_hook(&world, move |step| {
+        let weak = weak.clone();
+        Box::pin(async move {
+            // The lookup answered; the user detaches before the attach goes on.
+            if step == HandoffStep::AfterList
+                && let Some(world) = weak.upgrade()
+            {
+                world.tmuxes.retire(control);
+            }
+        })
+    });
+    let result = world
+        .tmuxes
+        .attach_pane(
+            control,
+            PaneId(300),
+            TerminalSize::default(),
+            Sink::default(),
+        )
+        .await;
+    assert!(matches!(result, Err(TmuxError::Ended)), "{result:?}");
+    assert!(!lock(&client.panes).contains_key(&PaneId(300)));
+    assert!(!lock(&client.windows).contains_key(&WindowId(300)));
+    assert_eq!(world.sessions.open_count(), slots);
+    *lock(&world.tmuxes.handoff_hook) = None;
+    drop(client);
+    drop(world);
+    until("no task is left", || alive_tasks() <= before).await;
 }

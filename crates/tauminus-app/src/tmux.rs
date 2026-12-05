@@ -435,6 +435,10 @@ struct Control {
     /// Windows the view was told are split, so it is told once until the
     /// window holds one pane again.
     split: StdMutex<HashSet<WindowId>>,
+    /// The client was retired or ended, its panes ended with it: nothing is
+    /// tracked after, whatever an attach that was waiting on tmux does next.
+    /// Set and read under the `extras` lock.
+    retired: AtomicBool,
     /// A test acts between the check and the pin of [`Control::track`].
     #[cfg(test)]
     track_hook: StdMutex<Option<TrackHook>>,
@@ -469,6 +473,7 @@ impl Control {
             total: AtomicUsize::new(0),
             extras: StdMutex::default(),
             split: StdMutex::default(),
+            retired: AtomicBool::new(false),
             dropped: StdMutex::default(),
             track_hook: StdMutex::default(),
             follow_hook: StdMutex::default(),
@@ -506,8 +511,12 @@ type FollowHook = Arc<dyn Fn(&Control, WindowId) + Send + Sync>;
 #[cfg(test)]
 type TrackHook = Arc<dyn Fn(&Control) + Send + Sync>;
 
-/// No tracked extra can be dropped to make room.
-struct NoRoom;
+/// Why a window could not be tracked.
+enum Untracked {
+    NoRoom,
+    /// The client was retired or ended: nothing is tracked for it any more.
+    Retired,
+}
 
 /// A hold on a tracked pane, taken in the same step as the lookup and kept
 /// until the attach is registered with the reader or fails: while it lasts the
@@ -671,6 +680,7 @@ impl TmuxSessions {
             total: AtomicUsize::new(0),
             extras: StdMutex::default(),
             split: StdMutex::default(),
+            retired: AtomicBool::new(false),
             dropped: StdMutex::default(),
             #[cfg(test)]
             track_hook: StdMutex::default(),
@@ -1070,7 +1080,8 @@ impl TmuxSessions {
             })
             .collect();
         for item in &items {
-            control.track_extra(item);
+            // A window past the room is only listed, and a retired client tracks none.
+            let _ = control.track_extra(item);
         }
         Ok(WindowPage {
             total: listed.len(),
@@ -1108,10 +1119,11 @@ impl TmuxSessions {
             pane: found.pane,
             name: found.name,
         };
-        if !control.track_extra(&shown) {
-            return Err(TmuxError::AttachUnavailable(NO_ROOM.to_owned()));
+        match control.track_extra(&shown) {
+            Ok(()) => Ok(shown),
+            Err(Untracked::NoRoom) => Err(TmuxError::AttachUnavailable(NO_ROOM.to_owned())),
+            Err(Untracked::Retired) => Err(TmuxError::Ended),
         }
-        Ok(shown)
     }
 
     /// Tracks `window`, looked up by its id in tmux's list now, and pins its
@@ -1150,7 +1162,10 @@ impl TmuxSessions {
             match control.track(&shown, true) {
                 Ok(Some(pin)) => return Ok(pin),
                 Ok(None) => self.handoff(HandoffStep::AfterTrack).await,
-                Err(NoRoom) => return Err(TmuxError::AttachUnavailable(NO_ROOM.to_owned())),
+                Err(Untracked::NoRoom) => {
+                    return Err(TmuxError::AttachUnavailable(NO_ROOM.to_owned()));
+                }
+                Err(Untracked::Retired) => return Err(TmuxError::Ended),
             }
         }
         Err(TmuxError::AttachUnavailable(KEPT_CHANGING.to_owned()))
@@ -1204,6 +1219,8 @@ impl Control {
     /// lock, so no attach pins a pane between the ending and the next one.
     fn end_panes(&self, event: &TerminalEvent) {
         let _tracking = lock(&self.extras);
+        // From here nothing is tracked: see `track`.
+        self.retired.store(true, Ordering::SeqCst);
         for (_, pane) in lock(&self.panes).drain() {
             pane.end(event.clone());
         }
@@ -1239,8 +1256,8 @@ impl Control {
     /// Tracks a window of a page when it is not tracked, making room by
     /// dropping the oldest tracked extra that no session shows. `false` when
     /// there is no room. O(E) for E extras.
-    fn track_extra(&self, window: &TabWindow) -> bool {
-        self.track(window, false).is_ok()
+    fn track_extra(&self, window: &TabWindow) -> Result<(), Untracked> {
+        self.track(window, false).map(|_| ())
     }
 
     /// Tracks `window`, `pin`ned when asked: the pin is taken in the step that
@@ -1253,8 +1270,13 @@ impl Control {
     /// are one step with respect to eviction, with no lock released between.
     /// With `pin` the answer is always a pin: a tracked window whose pane is
     /// missing from the map is tracked again in the same step.
-    fn track(&self, window: &TabWindow, pin: bool) -> Result<Option<PanePin>, NoRoom> {
+    fn track(&self, window: &TabWindow, pin: bool) -> Result<Option<PanePin>, Untracked> {
         let mut extras = lock(&self.extras);
+        // Checked under the lock the retirement takes to end the panes: a pane
+        // registered after that would never hear of its end.
+        if self.retired.load(Ordering::SeqCst) {
+            return Err(Untracked::Retired);
+        }
         if lock(&self.windows).contains_key(&window.window) {
             #[cfg(test)]
             if let Some(hook) = lock(&self.track_hook).clone() {
@@ -1279,7 +1301,7 @@ impl Control {
             }
         }
         if extras.len() >= EXTRA_TRACKED {
-            return Err(NoRoom);
+            return Err(Untracked::NoRoom);
         }
         let (held, _) = self.add(window, pin);
         if !extras.contains(&window.window) {
@@ -1294,6 +1316,9 @@ impl Control {
     /// [`TmuxError::WindowChanged`] when the window is tracked with another.
     fn pin_bound(&self, window: WindowId, pane: PaneId) -> Result<Option<PanePin>, TmuxError> {
         let _tracking = lock(&self.extras);
+        if self.retired.load(Ordering::SeqCst) {
+            return Err(TmuxError::Ended);
+        }
         match lock(&self.windows).get(&window).copied() {
             Some(bound) if bound == pane => Ok(self.pin(pane)),
             Some(_) => Err(TmuxError::WindowChanged),
@@ -1322,6 +1347,10 @@ impl Control {
     /// decision was made for. A pane an attach holds or shows is left as it
     /// is. The answer says whether the pane was in use already.
     fn add(&self, window: &TabWindow, pin: bool) -> (Option<PanePin>, bool) {
+        // Called under the tracking lock: after a retirement nothing is added.
+        if self.retired.load(Ordering::SeqCst) {
+            return (None, false);
+        }
         // The pane first, so a window that can be seen in the map has its
         // pane there too.
         let (held, pause, in_use) = {
@@ -1493,6 +1522,12 @@ impl Control {
     /// tracking unless an attach holds its pane already. O(n) for n listed.
     fn follow_windows(&self, infos: &[WindowInfo], complete: bool) -> Followed {
         let _tracking = lock(&self.extras);
+        if self.retired.load(Ordering::SeqCst) {
+            return Followed {
+                told: Vec::new(),
+                splits: Vec::new(),
+            };
+        }
         let mut changed: Vec<(&WindowInfo, PaneId)> = Vec::new();
         let mut fresh: Vec<&WindowInfo> = Vec::new();
         let mut splits: Vec<WindowInfo> = Vec::new();
