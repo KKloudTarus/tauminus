@@ -183,7 +183,7 @@ it("Enter keeps the indent and adds a level after an opener, by the file's langu
   await userEvent.keyboard("{Enter}z");
   await expect.poll(() => py.state.doc.toString()).toBe("def f():\n    z");
 
-  f.store.close("p");
+  void f.store.close("p");
   await page.getByRole("button", { name: "Discard" }).click();
   // Plain text has no grammar: a bracket at the end of the line opens a level.
   f.store.open(f.request("notes.txt"));
