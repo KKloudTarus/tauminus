@@ -119,7 +119,11 @@ describe("the fake preview", () => {
     }
     expect(client.views()[0]?.path).toBe("/c");
     expect(events).toHaveLength(outside.length);
-    expect(events[0]).toEqual({ kind: "blocked", url: "http://internal.example/" });
+    expect(events[0]).toEqual({
+      kind: "blocked",
+      url: "http://internal.example/",
+      suppressed: 0,
+    });
   });
 
   it("reports each failure class to its tab", async () => {
@@ -216,5 +220,17 @@ describe("reportUrl", () => {
     expect(new TextEncoder().encode(shown).length).toBeLessThanOrEqual(200);
     expect(shown.includes(rlo)).toBe(false);
     expect(shown.includes(nul)).toBe(false);
+  });
+
+  it("keeps scheme, host, port and path only", () => {
+    expect(reportUrl("http://localhost:3000/a/b?token=s3cret#frag")).toBe(
+      "http://localhost:3000/a/b",
+    );
+    expect(reportUrl("http://user:pw@host:80/p")).toBe("http://host:80/p");
+    expect(reportUrl("https://a@b@host/p?q")).toBe("https://host/p");
+    expect(reportUrl("http://host/p@q")).toBe("http://host/p@q");
+    expect(reportUrl("about:blank")).toBe("about:blank");
+    // A query that starts after the cut is never looked at.
+    expect(reportUrl(`http://x/${"p".repeat(300)}?secret=1`)).toBe(`http://x/${"p".repeat(191)}`);
   });
 });

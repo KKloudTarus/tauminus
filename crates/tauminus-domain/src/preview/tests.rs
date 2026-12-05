@@ -803,6 +803,47 @@ fn a_reported_url_is_clean_and_short() {
 }
 
 #[test]
+fn a_reported_url_keeps_scheme_host_port_and_path_only() {
+    for (url, shown) in [
+        (
+            "http://localhost:3000/a/b?token=s3cret#frag",
+            "http://localhost:3000/a/b",
+        ),
+        ("http://x/?a=1", "http://x/"),
+        ("http://x#frag", "http://x"),
+        ("http://user:pw@host:80/p", "http://host:80/p"),
+        ("http://user@host/p?q", "http://host/p"),
+        ("https://a@b@host/p", "https://host/p"),
+        // An `@` after the authority is part of the path.
+        ("http://host/p@q", "http://host/p@q"),
+        ("tauri://localhost/", "tauri://localhost/"),
+        ("file:///etc/passwd", "file:///etc/passwd"),
+        ("about:blank", "about:blank"),
+        ("", ""),
+    ] {
+        assert_eq!(report_url(url), shown, "{url}");
+    }
+}
+
+#[test]
+fn a_huge_url_is_cut_before_it_is_copied() {
+    // 8 MiB, and a char that straddles the 200 byte mark.
+    let data = format!(
+        "data:text/html,{}{}",
+        "x".repeat(184),
+        "é".repeat(4_000_000)
+    );
+    let part = reported_part(&data);
+    assert!(part.len() <= MAX_REPORTED);
+    // A borrow of the start of the input, not a copy of it.
+    assert_eq!(part.as_ptr(), data.as_ptr());
+    assert!(report_url(&data).len() <= MAX_REPORTED);
+    // A query that starts after the cut is never looked at.
+    let late = format!("http://x/{}?secret=1", "p".repeat(300));
+    assert_eq!(report_url(&late), format!("http://x/{}", "p".repeat(191)));
+}
+
+#[test]
 fn only_this_origins_own_requests_and_address_bar_loads_pass() {
     for site in ["same-site", "cross-site", "Same-Site"] {
         let head = request("GET", &format!("Sec-Fetch-Site: {site}\r\n"));

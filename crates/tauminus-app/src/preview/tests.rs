@@ -416,7 +416,8 @@ async fn navigation_stays_inside_the_preview_and_the_rest_is_reported() {
     assert_eq!(
         events[0],
         PreviewEvent::Blocked {
-            url: "http://internal.example/".into()
+            url: "http://internal.example/".into(),
+            suppressed: 0
         }
     );
 }

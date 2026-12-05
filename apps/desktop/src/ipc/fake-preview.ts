@@ -68,17 +68,32 @@ const message: Record<PreviewFailureClass, string> = {
 const fail = (code: SessionCommandError["code"], text: string) =>
   Promise.reject(new SessionCommandError({ code, message: text }));
 
-/** `text` cut to `limit` bytes of UTF-8, without control or invisible characters. */
+/**
+ * What the backend shows of a blocked URL: `text` cut to `limit` bytes of
+ * UTF-8 before anything else, then without its query, fragment and
+ * `user:password@`, and without control or invisible characters.
+ */
 export function reportUrl(text: string, limit = 200): string {
-  // eslint-disable-next-line no-control-regex
-  const clean = text.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g, "");
   const encoder = new TextEncoder();
-  let out = "";
-  for (const ch of clean) {
-    if (encoder.encode(out + ch).length > limit) break;
-    out += ch;
+  let cut = "";
+  let bytes = 0;
+  for (const ch of text) {
+    bytes += encoder.encode(ch).length;
+    if (bytes > limit) break;
+    cut += ch;
   }
-  return out;
+  const end = cut.search(/[?#]/);
+  let shown = end < 0 ? cut : cut.slice(0, end);
+  const scheme = shown.indexOf("://");
+  if (scheme >= 0) {
+    const start = scheme + 3;
+    const slash = shown.indexOf("/", start);
+    const authority = shown.slice(start, slash < 0 ? shown.length : slash);
+    const at = authority.lastIndexOf("@");
+    if (at >= 0) shown = shown.slice(0, start) + shown.slice(start + at + 1);
+  }
+  // eslint-disable-next-line no-control-regex
+  return shown.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g, "");
 }
 
 /**
@@ -177,7 +192,7 @@ export function fakePreview(
       const found = view(id);
       const path = addressPath(found.origin, found.destination, address);
       if (path === null) {
-        sinks.get(id)?.({ kind: "blocked", url: reportUrl(address) });
+        sinks.get(id)?.({ kind: "blocked", url: reportUrl(address), suppressed: 0 });
         return fail("invalid_argument", "outside this preview");
       }
       found.path = path;

@@ -401,7 +401,8 @@ fn the_native_engine_keeps_the_preview_apart_from_the_app() {
 
     let events: Arc<Mutex<Vec<PreviewEvent>>> = Arc::default();
     let sink = Arc::clone(&events);
-    let host = TauriPreviewHost::new(app.handle().clone(), dir.join("local/preview"));
+    let host = TauriPreviewHost::new(app.handle().clone(), dir.join("local/preview"))
+        .reporting_every(Duration::ZERO);
     host.create(
         "preview-1",
         fixture.port,
@@ -519,7 +520,7 @@ fn the_native_engine_keeps_the_preview_apart_from_the_app() {
         .unwrap()
         .iter()
         .filter_map(|e| match e {
-            PreviewEvent::Blocked { url } => Some(url.clone()),
+            PreviewEvent::Blocked { url, .. } => Some(url.clone()),
             PreviewEvent::Failed(_) => None,
         })
         .collect();

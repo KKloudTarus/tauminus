@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tauminus_app::{Bounds, PreviewEvent, PreviewHost};
@@ -723,4 +724,59 @@ fn a_popup_and_a_download_are_always_refused_and_reported() {
             "http://127.0.0.1:41000/report.pdf"
         ]
     );
+}
+
+#[test]
+fn a_flood_of_blocked_reports_is_one_per_interval_with_the_count() {
+    let start = Instant::now();
+    let coalescer = Coalescer::new(Duration::from_secs(1));
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let url = "http://evil.test/a?token=s3cret";
+    let blocked = |event: Option<PreviewEvent>| match event {
+        Some(PreviewEvent::Blocked { url, suppressed }) => Some((url, suppressed)),
+        other => {
+            assert!(other.is_none(), "{other:?}");
+            None
+        }
+    };
+    // The first report passes at once, with the query left out.
+    assert_eq!(
+        blocked(coalescer.report(url, at(0))),
+        Some(("http://evil.test/a".to_owned(), 0))
+    );
+    // 1000 more inside the interval send nothing.
+    for i in 1..=1000 {
+        assert_eq!(blocked(coalescer.report(url, at(i % 999))), None, "{i}");
+    }
+    // The next one after the interval carries the count, then it restarts.
+    assert_eq!(
+        blocked(coalescer.report(url, at(1000))),
+        Some(("http://evil.test/a".to_owned(), 1000))
+    );
+    assert_eq!(blocked(coalescer.report(url, at(1500))), None);
+    assert_eq!(
+        blocked(coalescer.report(url, at(2000))),
+        Some(("http://evil.test/a".to_owned(), 1))
+    );
+    // A clock that steps back drops the report and does not panic.
+    assert_eq!(blocked(coalescer.report(url, start)), None);
+}
+
+#[test]
+fn the_view_hears_one_blocked_report_per_second_however_often_the_page_navigates() {
+    // Through the guard, as the view wires it.
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&sent);
+    let coalescer = Coalescer::new(REPORT_EVERY);
+    let guard = Guard::new(41_000, move |url| {
+        if let Some(event) = coalescer.report(url, Instant::now()) {
+            sink.lock().unwrap().push(event);
+        }
+    });
+    for i in 0..500 {
+        assert!(!guard.navigation(&url(&format!("http://evil.test/{i}"))));
+    }
+    let sent = sent.lock().unwrap();
+    // The test runs well inside one second.
+    assert_eq!(sent.len(), 1, "{sent:?}");
 }

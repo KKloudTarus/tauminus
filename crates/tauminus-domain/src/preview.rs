@@ -1144,18 +1144,35 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
         .then(|| &text[prefix.len()..])
 }
 
-/// A URL the view blocked, safe to show: no control or invisible
-/// character, cut to 200 bytes.
-pub fn report_url(url: &str) -> String {
-    let mut cleaned = clean_text(url, usize::MAX);
-    if cleaned.len() > 200 {
-        let mut end = 200;
-        while !cleaned.is_char_boundary(end) {
-            end -= 1;
-        }
-        cleaned.truncate(end);
+/// The most bytes of a blocked URL that are ever shown or copied.
+const MAX_REPORTED: usize = 200;
+
+/// The part of `url` worth showing: at most [`MAX_REPORTED`] bytes, cut at
+/// a char boundary before anything is copied, and cut again at the first
+/// `?` or `#`, since a query and a fragment can carry a token. Borrows from
+/// `url`; looks at no more than 200 bytes of it.
+fn reported_part(url: &str) -> &str {
+    let mut end = url.len().min(MAX_REPORTED);
+    while !url.is_char_boundary(end) {
+        end -= 1;
     }
-    cleaned
+    let shown = &url[..end];
+    shown.find(['?', '#']).map_or(shown, |at| &shown[..at])
+}
+
+/// A URL the view blocked, safe to show: scheme, host, port and path only
+/// (no query, fragment or `user:password@`), with no control or invisible
+/// character, cut to 200 bytes before it is copied. The cost is O(200).
+pub fn report_url(url: &str) -> String {
+    let shown = reported_part(url);
+    // `scheme://user:pw@host/path`: drop through the last `@` of the
+    // authority.
+    let without_user = shown.find("://").map(|i| i + 3).and_then(|start| {
+        let authority_end = shown[start..].find('/').map_or(shown.len(), |i| start + i);
+        let at = shown[start..authority_end].rfind('@')?;
+        Some(format!("{}{}", &shown[..start], &shown[start + at + 1..]))
+    });
+    clean_text(without_user.as_deref().unwrap_or(shown), MAX_REPORTED)
 }
 
 #[cfg(test)]

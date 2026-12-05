@@ -25,6 +25,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -157,7 +158,7 @@ pub(crate) fn remove_data_dir(path: &Path) {
     }
     let path = path.to_owned();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         if let Err(error) = std::fs::remove_dir_all(&path)
             && !missing(&error)
         {
@@ -174,6 +175,55 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// At most one blocked report per view in this long.
+pub(crate) const REPORT_EVERY: Duration = Duration::from_secs(1);
+
+/// Lets one `Blocked` report of a view through per interval and counts the
+/// rest, so a page that navigates, opens popups or starts downloads in a
+/// loop cannot flood the tab with events. The count of dropped reports
+/// goes out with the next one that passes. A flood that stops leaves its
+/// last count unsent until the next report: no timer runs. The state is one
+/// instant and one counter, and a report costs O(200) for its URL.
+pub(crate) struct Coalescer {
+    every: Duration,
+    state: Mutex<CoalescerState>,
+}
+
+struct CoalescerState {
+    last: Option<Instant>,
+    suppressed: u32,
+}
+
+impl Coalescer {
+    pub(crate) fn new(every: Duration) -> Self {
+        Self {
+            every,
+            state: Mutex::new(CoalescerState {
+                last: None,
+                suppressed: 0,
+            }),
+        }
+    }
+
+    /// The event to send for a blocked `url` at `now`, or `None` when this
+    /// report is dropped and counted.
+    pub(crate) fn report(&self, url: &str, now: Instant) -> Option<PreviewEvent> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = state
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.every);
+        if !due {
+            state.suppressed = state.suppressed.saturating_add(1);
+            return None;
+        }
+        state.last = Some(now);
+        Some(PreviewEvent::Blocked {
+            url: report_url(url),
+            suppressed: std::mem::take(&mut state.suppressed),
+        })
+    }
 }
 
 /// What the engine asks of a preview view, decided without the engine so
@@ -231,6 +281,8 @@ struct View {
 pub(crate) struct TauriPreviewHost<R: Runtime> {
     app: AppHandle<R>,
     root: PathBuf,
+    /// The interval of [`Coalescer`] for each view.
+    report_every: Duration,
     views: Mutex<HashMap<String, View>>,
 }
 
@@ -239,8 +291,17 @@ impl<R: Runtime> TauriPreviewHost<R> {
         Self {
             app,
             root,
+            report_every: REPORT_EVERY,
             views: Mutex::default(),
         }
+    }
+
+    /// A host whose views report every blocked navigation, for a test that
+    /// counts them.
+    #[cfg(test)]
+    pub(crate) fn reporting_every(mut self, every: Duration) -> Self {
+        self.report_every = every;
+        self
     }
 
     fn views(&self) -> std::sync::MutexGuard<'_, HashMap<String, View>> {
@@ -290,10 +351,11 @@ impl<R: Runtime> PreviewHost for TauriPreviewHost<R> {
         create_private_dir(&config.data_directory).map_err(host_error)?;
         let guard = Arc::new(Guard::new(port, {
             let events = Arc::clone(&events);
+            let coalescer = Coalescer::new(self.report_every);
             move |url| {
-                events(PreviewEvent::Blocked {
-                    url: report_url(url),
-                });
+                if let Some(event) = coalescer.report(url, Instant::now()) {
+                    events(event);
+                }
             }
         }));
         let (on_navigation, on_window, on_download) =
@@ -422,9 +484,10 @@ pub(crate) enum PreviewFailureClass {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum PreviewEventSpec {
-    /// A navigation, popup or download the view refused. `url` is cleaned
-    /// and cut to 200 bytes.
-    Blocked { url: String },
+    /// A navigation, popup or download the view refused. `url` is cleaned,
+    /// has no query, fragment or user part, and is cut to 200 bytes.
+    /// `suppressed` counts the reports dropped since the last one sent.
+    Blocked { url: String, suppressed: u32 },
     /// A load failed, by class.
     Failed {
         class: PreviewFailureClass,
@@ -435,7 +498,7 @@ pub(crate) enum PreviewEventSpec {
 impl From<PreviewEvent> for PreviewEventSpec {
     fn from(event: PreviewEvent) -> Self {
         match event {
-            PreviewEvent::Blocked { url } => Self::Blocked { url },
+            PreviewEvent::Blocked { url, suppressed } => Self::Blocked { url, suppressed },
             PreviewEvent::Failed(failure) => {
                 let (class, message) = match failure {
                     PreviewFailure::TunnelNotRunning => (
