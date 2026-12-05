@@ -515,6 +515,9 @@ struct FakeCheck {
     asks: Mutex<Vec<Vec<ProcessTarget>>>,
     /// The host cannot be asked.
     fails: std::sync::atomic::AtomicBool,
+    /// Runs once while the host is being asked: what happens on the link
+    /// between the question and the answer.
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ProcessCheck for FakeCheck {
@@ -524,6 +527,9 @@ impl ProcessCheck for FakeCheck {
         targets: &'a [ProcessTarget],
     ) -> BoxFuture<'a, Result<Vec<(SessionKey, ProcessVerdict)>, AgentRuntimeError>> {
         self.asks.lock().unwrap().push(targets.to_vec());
+        if let Some(during) = self.during.lock().unwrap().take() {
+            during();
+        }
         let failed = self.fails.load(Ordering::Relaxed);
         let answers = self.answers.lock().unwrap().clone();
         let found: Vec<_> = targets
@@ -606,6 +612,75 @@ async fn the_process_check_ends_a_detached_row_whose_pane_is_gone() {
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert_eq!(check.asks.lock().unwrap().len(), asks, "{asks}");
     follower.abort();
+}
+
+/// The link drops between the host's answer and its being applied: the report
+/// is dropped, and the row is not told it was taken. After the link is back the
+/// next check asks again, and the end reaches the row.
+#[tokio::test]
+async fn an_end_dropped_for_a_link_loss_is_not_latched_and_is_found_after_the_link_is_back() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let check = Arc::new(FakeCheck::default());
+    check.answers.lock().unwrap().insert(
+        key.clone(),
+        ProcessVerdict::Ended {
+            code: Some(2),
+            signal: None,
+        },
+    );
+    {
+        let agents = Arc::clone(&world.agents);
+        let web = web.clone();
+        *check.during.lock().unwrap() = Some(Box::new(move || agents.link_lost(&web)));
+    }
+    let follower = world
+        .agents
+        .follow_processes(web.clone(), Arc::clone(&check) as _, EVERY);
+    eventually(|| !check.asks.lock().unwrap().is_empty()).await;
+    // The end was answered and dropped: the row is not ended, and nothing is
+    // asked while the link is down.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!row(&world.agents, &key).state.has_exited());
+    assert_eq!(check.asks.lock().unwrap().len(), 1);
+
+    world.agents.link_regained(&web);
+    eventually(|| row(&world.agents, &key).state.has_exited()).await;
+    assert_eq!(
+        check.asks.lock().unwrap().len(),
+        2,
+        "asked again, not latched"
+    );
+    follower.abort();
+}
+
+/// What `process` says of a report it dropped for the link, and one it took.
+#[tokio::test]
+async fn process_says_whether_it_took_the_report_or_dropped_it() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let stamp = |seq| Stamp {
+        seq,
+        at: HostTime(seq),
+    };
+    world.agents.link_lost(&web);
+    assert_eq!(
+        world
+            .agents
+            .process(&key, stamp(1), ProcessReport::Running)
+            .unwrap(),
+        Applied::Dropped
+    );
+    world.agents.link_regained(&web);
+    assert_eq!(
+        world
+            .agents
+            .process(&key, stamp(2), ProcessReport::Running)
+            .unwrap(),
+        Applied::Taken
+    );
 }
 
 /// A status the host kept (a dead pane the user keeps) is the cause: a status

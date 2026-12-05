@@ -81,6 +81,19 @@ impl fmt::Display for AgentCli {
     }
 }
 
+/// Whether `word` is a path that no shell and no command line splits or
+/// expands: absolute, and only letters, digits and `/ . _ + @ : , = -`. The
+/// executable of an agent and the program of a hook must be one, so neither is
+/// resolved through a `PATH` (which may hold the project's own folder) or
+/// through `~`, and nothing in it needs quoting. O(n).
+#[must_use]
+pub fn is_plain_path(word: &str) -> bool {
+    word.starts_with('/')
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._+@:,=-".contains(&b))
+}
+
 /// Hex digits in a [`LaunchToken`]: 128 bits.
 pub const TOKEN_DIGITS: usize = 32;
 

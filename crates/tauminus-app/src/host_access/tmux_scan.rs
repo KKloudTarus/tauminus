@@ -93,10 +93,7 @@ pub(crate) struct Launch<'a> {
 /// and only characters that no shell, `default-shell` included, treats
 /// specially.
 fn plain_path(word: &str) -> bool {
-    word.starts_with('/')
-        && word
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._+@:,=-".contains(&b))
+    tauminus_domain::agent_launch::is_plain_path(word)
 }
 
 /// What an agent launch must hold before anything is sent. The argv goes to
@@ -172,8 +169,10 @@ const AGENT_FORWARDING_VARIABLES: [&str; 5] = [
 ///    after the host was asked leaves no agent in the home folder, which is
 ///    where `new-session -c` falls back to.
 /// 2. It writes `<launch key>:<its own pid>` as the pane's `@tauminus_launch`
-///    on the server it runs in (`$TMUX` names the socket) and on its own pane
-///    (`$TMUX_PANE`), or exits 98.
+///    on the server it runs in and on its own pane (`$TMUX_PANE`), or exits 98.
+///    `$TMUX` is `<socket>,<server pid>,<session index>`: the socket is what is
+///    left when the last two fields are cut, so a comma in the socket's folder
+///    (`TMUX_TMPDIR=/run/u,1`) does no harm.
 /// 3. It `exec`s the agent. The pid does not change, so the pid in the tag is
 ///    the agent's `#{pane_pid}` for as long as the pane runs that process. The
 ///    identity is thus made by the launch itself: no later write can be lost,
@@ -182,10 +181,13 @@ const AGENT_FORWARDING_VARIABLES: [&str; 5] = [
 /// The tag is no defence against the agent itself or any code of the same
 /// user: they can run `tmux set-option -p` too. It binds a cancel to the pane
 /// and process the launch made, against a pane that was replaced or reused.
-pub(crate) const LAUNCH_WRAPPER: &str = r#"t=$1; d=$2; k=$3; shift 3; [ -n "$TMUX" ] && [ -n "$TMUX_PANE" ] || exit 98; [ -z "$d" ] || cd -- "$d" || exit 97; "$t" -S "${TMUX%%,*}" set-option -p -t "$TMUX_PANE" @tauminus_launch "$k:$$" || exit 98; exec "$@""#;
+pub(crate) const LAUNCH_WRAPPER: &str = r#"t=$1; d=$2; k=$3; shift 3; [ -n "$TMUX" ] && [ -n "$TMUX_PANE" ] || exit 98; s=${TMUX%,*}; s=${s%,*}; [ -z "$d" ] || cd -- "$d" || exit 97; "$t" -S "$s" set-option -p -t "$TMUX_PANE" @tauminus_launch "$k:$$" || exit 98; exec "$@""#;
 
 /// The exit status of the wrapper when it cannot enter the folder, and when it
-/// cannot write the tag.
+/// cannot write the tag. The pane ends with the wrapper, and so does its session
+/// when the pane is its only one, unless the user keeps dead panes
+/// (`remain-on-exit on` or `failed`): then a dead pane and its
+/// `tauminus-agent-*` session stay with no row, and nothing here ends them.
 const EXIT_FOLDER: u32 = 97;
 const EXIT_TAG: u32 = 98;
 
@@ -685,7 +687,7 @@ async fn stale_before_send(fence: AdmissionFence, sent: &AtomicBool) {
 /// up. This is an early, friendly refusal. The wrapper's own `cd` and `exec`
 /// are the authority, since the host can change after this runs. Only the two
 /// validated words reach `sh`, as arguments.
-const LAUNCH_PRECHECK: &str = r#"[ -f "$1" ] && [ -x "$1" ] || exit 3; [ -z "$2" ] || cd -- "$2" 2>/dev/null || exit 4; t=$(command -v tmux) && case $t in /*) [ -x "$t" ] || exit 5;; *) exit 5;; esac; printf 'T %s\n' "$t""#;
+const LAUNCH_PRECHECK: &str = r#"[ -f "$1" ] && [ -x "$1" ] || exit 3; [ -z "$2" ] || cd -- "$2" 2>/dev/null || exit 4; t=$(command -v tmux) || exit 5; case $t in /*) [ -x "$t" ] || exit 5;; *) exit 5;; esac; printf 'T %s\n' "$t""#;
 
 impl SshHosts {
     /// Checks the agent's executable and folder on the host, before anything
@@ -710,7 +712,10 @@ impl SshHosts {
                     .strip_suffix('\n')
                     .and_then(|line| line.strip_prefix("T "))
                     .ok_or_else(unreadable)?;
-                if plain_path(path) {
+                if path.is_empty() {
+                    // An answer with no path is no tmux.
+                    Err(TmuxError::NotInstalled)
+                } else if plain_path(path) {
                     Ok(path.to_owned())
                 } else {
                     Err(TmuxError::Refused(
@@ -719,9 +724,8 @@ impl SshHosts {
                     ))
                 }
             }
-            Some(5) => Err(TmuxError::Refused(
-                "tmux is not an executable with an absolute path on the host's login shell".into(),
-            )),
+            // No `tmux` to run, or none with an absolute path.
+            Some(5) => Err(TmuxError::NotInstalled),
             Some(3) => Err(TmuxError::Refused(format!(
                 "{executable} does not exist or cannot be run on the host"
             ))),
@@ -874,7 +878,11 @@ impl SshHosts {
     /// token) the one tagged pane is the launch pane. A pane that is gone,
     /// dead, or no longer in the session means the launch failed: the wrapper
     /// exits 97 when it cannot enter the folder, and 98 when it cannot write
-    /// the tag, and the session ends with its pane, so nothing is left to end.
+    /// the tag. The session ends with its only pane, unless the user keeps dead
+    /// panes (`remain-on-exit on` or `failed`): then the dead pane the create
+    /// named stays in its `tauminus-agent-*` session with no row. Nothing here
+    /// ends a session, since only the user may, so the refusal says that a dead
+    /// pane was kept and that the user can clear it.
     /// A host that cannot be asked, or a tag that does not come in time, leaves
     /// the pane unknown, which a cancel settles by asking again.
     async fn await_launch_pane(
@@ -893,7 +901,7 @@ impl SshHosts {
                 .list_launch_panes(host, connection, identity, launch)
                 .await
             {
-                PaneList::Gone => return Err(launch_failed(None)),
+                PaneList::Gone => return Err(launch_failed(None, false)),
                 PaneList::Unreadable => return Ok(None),
                 PaneList::Panes(lines) => {
                     if let Some(found) = launch_pane(&lines) {
@@ -901,11 +909,12 @@ impl SshHosts {
                     }
                     if let Some(named) = named {
                         match lines.iter().find(|line| line.id == named.id) {
-                            None => return Err(launch_failed(None)),
+                            None => return Err(launch_failed(None, false)),
+                            // The pane the create named, dead and kept.
                             Some(PaneLine {
                                 state: PaneState::Dead(status),
                                 ..
-                            }) => return Err(launch_failed(*status)),
+                            }) => return Err(launch_failed(*status, true)),
                             Some(_) => {}
                         }
                     }
@@ -1627,17 +1636,21 @@ fn read_agent_pane(code: Option<i32>, text: &str) -> Option<LaunchPane> {
 /// wrapper's own exit statuses are known only when the user keeps dead panes
 /// (`remain-on-exit`), which is never changed here: otherwise the session ends
 /// with its pane and the words are the general ones.
-fn launch_failed(status: Option<u32>) -> TmuxError {
-    TmuxError::Refused(
-        match status {
-            Some(EXIT_FOLDER) => {
-                "the agent exited at once: it could not enter its folder on the host"
-            }
-            Some(EXIT_TAG) => "the agent exited at once: its launch could not tag its pane",
-            _ => "the agent exited at once",
-        }
-        .into(),
-    )
+fn launch_failed(status: Option<u32>, kept: bool) -> TmuxError {
+    let why = match status {
+        Some(EXIT_FOLDER) => "the agent exited at once: it could not enter its folder on the host",
+        Some(EXIT_TAG) => "the agent exited at once: its launch could not tag its pane",
+        _ => "the agent exited at once",
+    };
+    TmuxError::Refused(if kept {
+        // Fixed words, never the pane's text. Nothing ends the session: it is
+        // the user's to clear.
+        format!(
+            "{why}. Your tmux settings (remain-on-exit) kept its dead pane in a tauminus-agent session: close that pane or session in tmux to clear it"
+        )
+    } else {
+        why.to_owned()
+    })
 }
 
 /// The command that prints how long the session's `TAUMINUS_AGENT` is, as
@@ -3335,7 +3348,7 @@ mod tests {
             "the child exits with the cd status"
         );
         assert!(
-            matches!(launch_failed(Some(EXIT_FOLDER)), TmuxError::Refused(why) if why.contains("folder"))
+            matches!(launch_failed(Some(EXIT_FOLDER), false), TmuxError::Refused(why) if why.contains("folder"))
         );
         // The agent did not run, in the home folder or anywhere.
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -3371,6 +3384,67 @@ mod tests {
         }
         assert!(gone, "the session ended with its pane");
         assert!(!ran.exists());
+    }
+
+    /// `$TMUX` is `<socket>,<server pid>,<session index>`. A socket in a folder
+    /// whose name holds a comma (`TMUX_TMPDIR=/run/u,1`) must still be reached:
+    /// the wrapper cuts the last two fields and not the text at the first
+    /// comma. The launch succeeds, the tag is written, the recovery names the
+    /// pane and a cancel reaches the agent.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_real_tmux_socket_folder_with_a_comma_still_gets_its_launch_tag() {
+        const KEY: &str = "fedcba9876543210fedcba9876543210";
+        let Some(real) = RealTmux::new("comma,dir").await else {
+            return;
+        };
+        assert!(real.dir.to_string_lossy().contains(','));
+        let program = real.catcher();
+        let out = real.dir.join("agent.out");
+        let words = [program, out.to_string_lossy().into_owned()];
+        let launch = Launch {
+            agent: KEY,
+            argv: &words,
+            tmux: &tmux_path(),
+        };
+        let name = SessionName::parse("agent").unwrap();
+        let (identity, named, tagged) = real
+            .launch(&name, &launch, "0123456789abcdef0123456789abcdef")
+            .await;
+        assert_eq!(tagged, Some(named), "the wrapper wrote the tag");
+        assert_eq!(escape(&real, &identity, named, KEY).await, Acted::Done);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(std::fs::read(&out).unwrap_or_default(), [0x1b]);
+    }
+
+    /// With no `tmux` to find, the host check exits 5 and prints no path (it used
+    /// to print `T ` and exit 0), which the start reads as "not installed".
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_real_host_check_with_no_tmux_exits_5_and_prints_no_path() {
+        let Some(real) = RealTmux::new("no-tmux").await else {
+            return;
+        };
+        // A PATH with the shell and `env` the command line needs, and no tmux.
+        let bin = real.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in ["env", "sh"] {
+            let found = std::env::var_os("PATH")
+                .and_then(|path| {
+                    std::env::split_paths(&path)
+                        .map(|dir| dir.join(tool))
+                        .find(|file| file.is_file())
+                })
+                .unwrap();
+            std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
+        }
+        let command = launch_precheck_command("/bin/sh", None).unwrap();
+        let said = real.sh(&command, &[("PATH", bin.as_os_str())]).await;
+        assert_eq!(said, (Some(5), String::new()));
+        // And with it, the same command prints the path.
+        let said = real.sh(&command, &[]).await;
+        assert_eq!(said.0, Some(0));
+        assert!(said.1.starts_with("T /"), "{said:?}");
     }
 
     /// The create must not leave `LC_ALL=C` in the server's environment: the
@@ -3568,14 +3642,18 @@ mod tests {
             }])
         );
         // The wrapper's own statuses are named, the others are general.
-        let why = |status| match launch_failed(status) {
+        let why = |status, kept| match launch_failed(status, kept) {
             TmuxError::Refused(why) => why,
             other => panic!("{other:?}"),
         };
-        assert!(why(Some(97)).contains("folder"));
-        assert!(why(Some(98)).contains("tag"));
-        assert_eq!(why(Some(1)), "the agent exited at once");
-        assert_eq!(why(None), "the agent exited at once");
+        assert!(why(Some(97), false).contains("folder"));
+        assert!(why(Some(98), false).contains("tag"));
+        assert_eq!(why(Some(1), false), "the agent exited at once");
+        assert_eq!(why(None, false), "the agent exited at once");
+        // A dead pane that was kept is said, from fixed words, with the reason.
+        let kept = why(Some(97), true);
+        assert!(kept.contains("folder") && kept.contains("kept"), "{kept}");
+        assert!(why(None, true).contains("remain-on-exit"));
     }
 
     /// A tmux server that holds a live forwarded agent in its own environment,

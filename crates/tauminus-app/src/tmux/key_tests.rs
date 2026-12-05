@@ -49,10 +49,16 @@ struct Sess {
     pane_ids: Vec<u32>,
     /// The pane tagged `@tauminus_launch` and the value it holds.
     launch_tag: Option<(u32, String)>,
+    /// A pane that ended and was kept (`remain-on-exit`), with its status.
+    dead: Option<(u32, u32)>,
 }
 
 /// The host's tmux server, as far as the app can see it.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one independent behaviour of the fake server"
+)]
 struct Server {
     running: bool,
     pid: u32,
@@ -78,6 +84,9 @@ struct Server {
     /// The pid of the process in a pane, where it is not the default one:
     /// what `respawn-pane -k` changes while the pane keeps its id and tag.
     pane_pids: Vec<(u32, u32)>,
+    /// The user keeps dead panes (`remain-on-exit on`): a pane that ends stays,
+    /// dead, in its session.
+    keep_dead: bool,
     /// Folders that were there when the host was asked and are gone when the
     /// launch wrapper runs: it exits 97 and the session ends with its pane.
     missing_folders: Vec<String>,
@@ -108,6 +117,7 @@ impl Server {
             refuse_create: false,
             pane_pids: Vec::new(),
             missing_folders: Vec::new(),
+            keep_dead: false,
             hook_split: false,
         }
     }
@@ -139,6 +149,7 @@ impl Server {
                 .map(|n| self.next_pane + n)
                 .collect(),
             launch_tag: None,
+            dead: None,
         };
         self.next_pane += windows.iter().sum::<u32>();
         self.next_id += 1;
@@ -410,11 +421,21 @@ impl Server {
                 .first()
                 .is_some_and(|program| self.dying.contains(program))
         {
-            // The line was printed, then the program ended and took the
-            // session, and the server with its last session.
-            self.sessions.retain(|s| s.id != session.id);
-            if self.sessions.is_empty() {
-                self.running = false;
+            if self.keep_dead {
+                // The line was printed, then the program ended, and the user's
+                // setting keeps the pane: dead, with the wrapper's status or
+                // the program's.
+                let status = wrapper_exit.unwrap_or(1);
+                if let Some(made) = self.sessions.iter_mut().find(|s| s.id == session.id) {
+                    made.dead = Some((session.pane_ids[0], status));
+                }
+            } else {
+                // The line was printed, then the program ended and took the
+                // session, and the server with its last session.
+                self.sessions.retain(|s| s.id != session.id);
+                if self.sessions.is_empty() {
+                    self.running = false;
+                }
             }
         }
         Outcome::exit(0, reply)
@@ -481,7 +502,11 @@ impl Server {
                     .launch_tag
                     .as_ref()
                     .is_some_and(|(pane, tag)| pane == n && *tag == format!("{wanted}:{pid}"));
-                writeln!(lines, "K %{n} {pid} - {}", u8::from(tagged)).unwrap();
+                let state = match session.dead {
+                    Some((pane, status)) if pane == *n => format!("x{status}"),
+                    _ => "-".to_owned(),
+                };
+                writeln!(lines, "K %{n} {pid} {state} {}", u8::from(tagged)).unwrap();
             }
             return Outcome::exit(0, lines);
         }
@@ -629,6 +654,8 @@ struct HostState {
     garble_after_probe: Option<(Option<u32>, String)>,
     /// The check of the program finds no `tmux` with an absolute path.
     no_tmux_path: bool,
+    /// The check of the program prints `T ` with no path and exits 0.
+    empty_tmux_answer: bool,
     /// The next `new-session` runs and its reply is lost.
     lose_create_reply: bool,
     /// The next `new-session` runs and the host answers this instead.
@@ -687,6 +714,7 @@ impl Host {
             absent_paths: Vec::new(),
             lose_create_reply: false,
             no_tmux_path: false,
+            empty_tmux_answer: false,
             create_says: None,
             hold_action_reply: false,
             stall_open_session: false,
@@ -1199,13 +1227,19 @@ impl Host {
         } else {
             0
         };
+        let empty_answer = state.empty_tmux_answer;
         drop(state);
         let (to_app, events) = mpsc::channel(8);
         let (input, _inputs) = mpsc::channel(1);
         // The check prints the absolute path of the host's tmux.
         if code == 0 {
+            let said: &[u8] = if empty_answer {
+                b"T \n"
+            } else {
+                b"T /usr/bin/tmux\n"
+            };
             to_app
-                .try_send(TerminalEvent::Output(b"T /usr/bin/tmux\n".to_vec()))
+                .try_send(TerminalEvent::Output(said.to_vec()))
                 .unwrap();
         }
         to_app
@@ -2573,6 +2607,7 @@ async fn a_stale_key_attaches_nothing_and_says_why() {
                     command: Vec::new(),
                     pane_ids: vec![900],
                     launch_tag: None,
+                    dead: None,
                 });
             },
             Change::WitnessChanged,
@@ -4548,6 +4583,69 @@ mod agent {
                 .await
                 .is_ok()
         );
+    }
+
+    /// The user keeps dead panes (`remain-on-exit`): a wrapper that exits 97 or a
+    /// program that exits at once leaves a dead pane in its session with no row.
+    /// The start is refused, the reason is the wrapper's, the message says a dead
+    /// pane was kept and how to clear it, and nothing ends the session.
+    #[tokio::test]
+    async fn a_dead_pane_the_user_keeps_is_said_in_the_refusal_and_never_ended() {
+        for (setup, reason) in [("folder", "folder"), ("program", "exited at once")] {
+            let rig = rig(Server::new("3.4"));
+            rig.host.state().server.keep_dead = true;
+            let mut start = start_of(&["/usr/bin/claude"]);
+            if setup == "folder" {
+                let host = rig.host.clone();
+                rig.host.state().before_enqueue = Some(Box::new(move || {
+                    host.state()
+                        .server
+                        .missing_folders
+                        .push("/srv/web".to_owned());
+                }));
+            } else {
+                rig.host.state().server.dying = vec!["/usr/bin/stale".to_owned()];
+                start = start_of(&["/usr/bin/stale"]);
+            }
+            let failed = rig.start_agent(&start).await;
+            let Err(TmuxError::Refused(why)) = &failed else {
+                panic!("{setup}: {failed:?}");
+            };
+            assert!(why.contains(reason), "{why}");
+            assert!(
+                why.contains("kept") && why.contains("remain-on-exit") && why.contains("close"),
+                "{why}"
+            );
+            // Fixed words: nothing the pane or the host printed is in it.
+            assert!(!why.contains("/srv") && !why.contains('%'), "{why}");
+            // The session is the user's to clear: it is still there, and no
+            // command of ours ended it.
+            assert_eq!(rig.server().sessions.len(), 1, "{setup}");
+            assert!(
+                rig.host
+                    .seen()
+                    .iter()
+                    .all(|s| s.args().iter().all(|a| !a.contains("kill-"))),
+                "{setup}"
+            );
+        }
+    }
+
+    /// With no tmux on the host the answer is that it is not installed, and
+    /// not a complaint about its path; nothing is created.
+    #[tokio::test]
+    async fn a_host_check_that_finds_no_tmux_says_it_is_not_installed() {
+        for empty in [false, true] {
+            let rig = rig(Server::new("3.4"));
+            {
+                let mut state = rig.host.state();
+                state.no_tmux_path = !empty;
+                state.empty_tmux_answer = empty;
+            }
+            let failed = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+            assert!(matches!(failed, Err(TmuxError::NotInstalled)), "{failed:?}");
+            assert!(!rig.host.created_any());
+        }
     }
 
     /// Nothing chooses the wrapper but the constant: a launch with every

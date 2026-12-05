@@ -311,6 +311,42 @@ async fn a_status_hook_is_planned_only_where_the_helper_is_known() {
     assert!(!watched.contains(&keys[0]), "a failed start is not watched");
 }
 
+/// A helper path that is not absolute and plain is refused before anything is
+/// planned or sent: no hook found through a PATH, nothing watched, no session.
+#[tokio::test]
+async fn a_helper_path_that_is_not_absolute_and_plain_plans_no_hook_and_starts_nothing() {
+    let helper = Arc::new(Helpers(Mutex::new(None)));
+    let watched = Watched::default();
+    let world = world();
+    let world = World {
+        runtime: world.runtime.with_journal(
+            Arc::clone(&helper) as Arc<dyn HelperLocator>,
+            watched.clone(),
+        ),
+        ..world
+    };
+    for bad in [
+        "tauminus-guard",
+        "./tauminus-guard",
+        "~/bin/tauminus-guard",
+        "/opt/my tools/tauminus-guard",
+        "/opt/guard;",
+        "/opt/a\nb/guard",
+        "",
+    ] {
+        *helper.0.lock().unwrap() = Some(bad.to_owned());
+        let refused = world.runtime.start(&start(AgentCli::ClaudeCode, &[])).await;
+        assert!(
+            matches!(refused, Err(AgentRuntimeError::Failed(_))),
+            "{bad:?}: {refused:?}"
+        );
+    }
+    assert!(
+        world.tmux.starts.lock().unwrap().is_empty(),
+        "nothing was sent"
+    );
+}
+
 #[tokio::test]
 async fn a_start_passes_the_plan_as_words_and_answers_with_the_key_the_host_gave() {
     let world = world();

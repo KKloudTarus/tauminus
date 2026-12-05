@@ -39,7 +39,7 @@ use tauminus_app::ports::{
     AgentInventory, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, AgentTmux,
     AgentTmuxStart, BoxFuture, CancelKey, HelperLocator, Reconciled,
 };
-use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken, is_plain_path};
 use tauminus_domain::{
     AgentRef, HostRef, LaunchPane, OsFamily, ProjectId, SessionKey, SessionName,
 };
@@ -266,6 +266,15 @@ impl TmuxAgentRuntime {
         let Some(path) = journal.helper.path(host).await else {
             return Ok(None);
         };
+        // The helper runs by an absolute plain path or not at all: a name or
+        // `~/x` would be found through a PATH that may hold the project's own
+        // folder, and the agent would run what a repository put there.
+        if !is_plain_path(&path) {
+            return Err(AgentRuntimeError::Failed(
+                "the guard helper's path is not an absolute path of letters, digits and / . _ + @ : , = -: no hook is planned"
+                    .into(),
+            ));
+        }
         let hook = HookCommand::new(&path, &["status"]).map_err(launch_error)?;
         journal.watched.watch(agent.clone());
         Ok(Some(hook))

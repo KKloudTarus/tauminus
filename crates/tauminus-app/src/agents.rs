@@ -183,6 +183,16 @@ impl Tracking {
     }
 }
 
+/// What became of a report handed to [`AgentSessions::process`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    /// The record took it (and may have changed, or not, by the rules).
+    Taken,
+    /// It was dropped because the host's link is down: evidence is not kept or
+    /// replayed, and the caller reports again after the link is back.
+    Dropped,
+}
+
 /// One agent session as the list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRow {
@@ -802,7 +812,8 @@ impl AgentSessions {
     /// record is found and changed in one step, and a report is dropped while
     /// the host's link is down, and is not replayed here: the process check
     /// ([`Self::follow_processes`]) reads the host again after the reconnect.
-    /// A row is published only when the report changed it.
+    /// A row is published only when the report changed it. The answer says
+    /// whether the record took the report or it was dropped for the link.
     ///
     /// # Errors
     /// [`AgentError::NotFound`].
@@ -811,13 +822,13 @@ impl AgentSessions {
         key: &SessionKey,
         stamp: Stamp,
         report: ProcessReport,
-    ) -> Result<(), AgentError> {
+    ) -> Result<Applied, AgentError> {
         let mut book = self.book();
         if !book.records.contains_key(key) {
             return Err(AgentError::NotFound);
         }
         if book.lost.contains(&key.host) {
-            return Ok(());
+            return Ok(Applied::Dropped);
         }
         let mut changed = false;
         if let Some(record) = book.records.get_mut(key) {
@@ -828,7 +839,7 @@ impl AgentSessions {
         if changed {
             self.publish(&book, key);
         }
-        Ok(())
+        Ok(Applied::Taken)
     }
 
     /// The process check of `host`: one task that, every `every`, asks `check`
@@ -942,7 +953,10 @@ impl AgentSessions {
             seq,
             at: (self.clock)(),
         };
-        if self.process(key, stamp, report).is_ok() {
+        // Only a report the record took is told. One dropped because the link
+        // went down since the host answered is asked about again, so a row
+        // never misses that its agent ended.
+        if matches!(self.process(key, stamp, report), Ok(Applied::Taken)) {
             told.insert(key.clone(), ended);
         }
     }

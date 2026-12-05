@@ -42,7 +42,7 @@
 use std::sync::Arc;
 
 use tauminus_app::ports::{AgentInventory, FoundAgent, InventoryError};
-use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken, is_plain_path};
 use tauminus_domain::agent_status::Source;
 use tauminus_domain::{HostRef, OsFamily};
 use thiserror::Error;
@@ -84,7 +84,7 @@ pub enum LaunchError {
     Nul,
     #[error("{flag} is set by Tauminus for {cli} and cannot be passed")]
     Reserved { cli: AgentCli, flag: String },
-    #[error("the hook command is empty, too long or holds a NUL character")]
+    #[error("the hook command is not an absolute plain path, or is too long or holds a NUL")]
     BadHook,
     #[error("the conversation id is not one this agent takes at launch")]
     BadConversation,
@@ -103,10 +103,12 @@ impl HookCommand {
     /// O(n).
     ///
     /// # Errors
-    /// [`LaunchError::BadHook`] for an empty program, a NUL, or a command
-    /// over [`MAX_HOOK_BYTES`] as the hook runs it, quotes included.
+    /// [`LaunchError::BadHook`] for a program that is not an absolute plain
+    /// path (a relative name or `~/x` would be found through the `PATH` or the
+    /// project's folder; see [`is_plain_path`]), a NUL, or a command over
+    /// [`MAX_HOOK_BYTES`] as the hook runs it, quotes included.
     pub fn new(program: &str, args: &[&str]) -> Result<Self, LaunchError> {
-        if program.is_empty()
+        if !is_plain_path(program)
             || std::iter::once(program)
                 .chain(args.iter().copied())
                 .any(|w| w.contains('\0'))
