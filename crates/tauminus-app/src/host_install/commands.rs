@@ -488,6 +488,7 @@ mod tests {
                 ),
                 ("TAUMINUS_MKFIFO".to_owned(), "/usr/bin/mkfifo".to_owned()),
                 ("TAUMINUS_RM".to_owned(), "/usr/bin/rm".to_owned()),
+                ("TAUMINUS_ELEVATE".to_owned(), "none".to_owned()),
             ]
         );
         // The token is in the first 256 bytes of the command line a `ps` shows, however long the
@@ -511,7 +512,7 @@ mod tests {
         assert_eq!(check.env[0].1, crate::preflight::payload(STEP_SCRIPT));
         assert!(request.live_only);
         assert_eq!(request.timeout, Duration::from_secs(9));
-        assert_eq!(request.env.len(), 3);
+        assert_eq!(request.env.len(), 4);
         assert_eq!(request.env_remove.len(), 0);
     }
 

@@ -447,7 +447,12 @@ a manager (with Homebrew beside it, the two are still ambiguous), and Herdr Core
   use: it reads the approved `PATH` from the command's own words, derives the canonical `PATH`
   again, and requires it identical (same directories, same order) with each approved directory
   resolving to itself, and requires `sudo`, `env` and the manager to be the canonical, root's,
-  closed files the words name. If anything differs (an administrator retargeted `/sbin` during
+  closed files the words name. Every resolution, in the read and in each guard, is the one
+  resolver, `readlink -f` and `realpath` when there is no `readlink -f`, so a host that has only
+  `realpath` answers the same at the plan and at the write. The privilege prefix is what the plan
+  approved and sent to the guard (`TAUMINUS_ELEVATE`, the canonical path of `sudo` or `none`), not
+  what a name says: a `sudo` that resolves to an executable called `sudo.ws` is the prefix, and
+  words that start with a prefix nobody approved stop the step. If anything differs (an administrator retargeted `/sbin` during
   `apt-get update` and made its old target group-writable, which the root install would still
   search) the step stops before the write with a fixed message, "build the plan again", and
   nothing is run. The inherited `PATH` reaches the

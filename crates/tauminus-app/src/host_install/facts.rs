@@ -88,6 +88,18 @@ tl() {
   [ -n "$_p" ] || return 127
   "$_p" "$@"
 }
+# `resolve PATH` sets `RES` to the canonical path of PATH, with no link left in it: `readlink -f`, and
+# `realpath` when there is no `readlink -f`. It is the one resolver of the facts read and of every
+# guard (the privileged `PATH`, the tools, the manager), so a host with only `realpath` answers the
+# same at the plan and at each write. It fails when neither answers. Only one newline, the one the
+# tool adds, is taken off the end.
+resolve() {
+  _rv=$(tl readlink -f -- "$1" 2>/dev/null && printf x) ||
+    _rv=$(tl realpath -- "$1" 2>/dev/null && printf x) || return 1
+  _rv=${_rv%x}
+  case "$_rv" in *"$NL") _rv=${_rv%"$NL"};; esac
+  RES=$_rv
+}
 # `closed` and `lsclosed` succeed when `$1` is `$U`'s and closed to a group and to anyone: the first
 # asks `find`, the second `ls`. `chain` and `lschain` ask the same of every directory above it.
 closed() {
@@ -174,10 +186,8 @@ pathdirs_ok() {
       continue
     fi
     pathalias_ok "$T$_x" || return 1
-    _r=$(tl readlink -f -- "$T$_x" 2>/dev/null && printf x) ||
-      _r=$(tl realpath -- "$T$_x" 2>/dev/null && printf x) || return 1
-    _r=${_r%x}
-    case "$_r" in *"$NL") _r=${_r%"$NL"};; esac
+    resolve "$T$_x" || return 1
+    _r=$RES
     case "$_r" in *[[:cntrl:]:]*) return 1;; esac
     case "$_r" in "$T"/*) _r=${_r#"$T"};; *) return 1;; esac
     [ -d "$T$_r" ] && chain "$T$_r" || return 1
@@ -345,7 +355,14 @@ pub(super) const PATH_CHANGED_EXIT: i32 = 98;
 ///   root's and closed with every directory above it.
 const GUARD_SH: &str = r#"approved_ok() {
   _progs=''
-  case "${1:-}" in */sudo) _progs=$1; [ "${2:-}" = -n ] || return 1; shift 2;; esac
+  # The privilege prefix is what the plan approved (`TAUMINUS_ELEVATE`, the canonical path of
+  # `sudo`, or `none`), never read from a name: the words start with that path and `-n`, or with
+  # `env`. Any other prefix is not approved.
+  case "${TAUMINUS_ELEVATE:-}" in
+    none) ;;
+    /*) [ "${1:-}" = "$TAUMINUS_ELEVATE" ] && [ "${2:-}" = -n ] || return 1; _progs=$1; shift 2;;
+    *) return 1;;
+  esac
   [ -n "${1:-}" ] || return 1
   _progs="$_progs $1"
   shift
@@ -361,19 +378,15 @@ const GUARD_SH: &str = r#"approved_ok() {
   while :; do
     _dir=${_rest%%:*}
     case "$_rest" in *:*) _rest=${_rest#*:}; _more=1;; *) _rest=''; _more='';; esac
-    _res=$(tl readlink -f -- "$T$_dir" 2>/dev/null && printf x) || return 1
-    _res=${_res%x}
-    case "$_res" in *"$NL") _res=${_res%"$NL"};; esac
-    [ "$_res" = "$T$_dir" ] || return 1
+    resolve "$T$_dir" || return 1
+    [ "$RES" = "$T$_dir" ] || return 1
     [ -n "$_more" ] || break
   done
   set -f
   for _p in $_progs; do
     case "$_p" in "$T"/*) _rel=${_p#"$T"};; *) return 1;; esac
-    _res=$(tl readlink -f -- "$T$_rel" 2>/dev/null && printf x) || return 1
-    _res=${_res%x}
-    case "$_res" in *"$NL") _res=${_res%"$NL"};; esac
-    [ "$_res" = "$T$_rel" ] && [ -f "$T$_rel" ] && chain "$T$_rel" || return 1
+    resolve "$T$_rel" || return 1
+    [ "$RES" = "$T$_rel" ] && [ -f "$T$_rel" ] && chain "$T$_rel" || return 1
   done
   set +f
 }
@@ -472,10 +485,8 @@ fi
 # newline the resolver itself adds is removed. A path with any control character (a newline, a tab,
 # an escape, a delete) is refused before it is checked or run.
 canon() {{
-  r=$(tl readlink -f -- "$T$1" 2>/dev/null && printf x) ||
-    r=$(tl realpath -- "$T$1" 2>/dev/null && printf x) || return 1
-  r=${{r%x}}
-  case "$r" in *"$NL") r=${{r%"$NL"}};; esac
+  resolve "$T$1" || return 1
+  r=$RES
   case "$r" in *[[:cntrl:]]*) return 1;; esac
   case "$r" in "$T"/*) c=${{r#"$T"}};; *) return 1;; esac
   [ -f "$T$c" ] && [ ! -L "$T$c" ] && chain "$T$c"
@@ -802,11 +813,20 @@ impl Recovery {
         }
     }
 
-    /// The `PATH`-free words of the step shell's helpers: what the shell runs for `mkfifo` and `rm`.
+    /// The variables of the step shell: its helpers (`mkfifo` and `rm`, by path) and the approved
+    /// privilege prefix.
     pub(super) fn step_env(&self) -> Vec<(String, String)> {
         vec![
             ("TAUMINUS_MKFIFO".to_owned(), self.mkfifo.words().join(" ")),
             ("TAUMINUS_RM".to_owned(), self.rm.words().join(" ")),
+            // The privilege prefix the plan approved: the canonical path of `sudo`, or `none`. The
+            // guard of a writing step takes it from here, not from the name of a program.
+            (
+                "TAUMINUS_ELEVATE".to_owned(),
+                self.sudo
+                    .as_ref()
+                    .map_or_else(|| "none".to_owned(), |sudo| sudo.path.clone()),
+            ),
         ]
     }
 }
@@ -2324,6 +2344,34 @@ mod tests {
         oldpath: Option<&str>,
         approved: Option<&str>,
     ) -> (String, i32) {
+        guarded_run_full(box_, words, oldpath, approved, None)
+    }
+
+    /// As [`guarded_run_with`], with the privilege prefix: `sudo` is the name of a stub of the
+    /// sandbox that the plan approved as its `sudo` (whatever it is called), and the words begin
+    /// with its path and `-n`. `None` is a plan with no prefix (an account that is root).
+    #[cfg(unix)]
+    fn guarded_run_full(
+        box_: &Sandbox,
+        words: &str,
+        oldpath: Option<&str>,
+        approved: Option<&str>,
+        sudo: Option<&str>,
+    ) -> (String, i32) {
+        guarded_run_declared(box_, words, oldpath, approved, sudo, None)
+    }
+
+    /// As [`guarded_run_full`], with `declared` as the approved prefix the guard is told
+    /// (`TAUMINUS_ELEVATE`) when it differs from what the words carry.
+    #[cfg(unix)]
+    fn guarded_run_declared(
+        box_: &Sandbox,
+        words: &str,
+        oldpath: Option<&str>,
+        approved: Option<&str>,
+        sudo: Option<&str>,
+        declared: Option<&str>,
+    ) -> (String, i32) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let script = sandboxed(&guarded_step_script());
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2350,8 +2398,16 @@ mod tests {
         let old = oldpath.map_or(String::new(), |p| {
             format!("TAUMINUS_OLDPATH='{p}'; export TAUMINUS_OLDPATH; ")
         });
+        let (elevate, prefix) = sudo.map_or_else(
+            || ("none".to_owned(), String::new()),
+            |name| {
+                let path = tools.join(name).display().to_string();
+                (path.clone(), format!("{path} -n "))
+            },
+        );
+        let elevate = declared.map_or(elevate, str::to_owned);
         let text = format!(
-            "{old}TAUMINUS_MKFIFO={m}; TAUMINUS_RM={r}; export TAUMINUS_MKFIFO TAUMINUS_RM; ( set -- {env} -i PATH={approved} {words}; {script} ); echo rc=$?",
+            "{old}TAUMINUS_MKFIFO={m}; TAUMINUS_RM={r}; TAUMINUS_ELEVATE={elevate}; export TAUMINUS_MKFIFO TAUMINUS_RM TAUMINUS_ELEVATE; ( set -- {prefix}{env} -i PATH={approved} {words}; {script} ); echo rc=$?",
             m = tools.join("mkfifo").display(),
             r = tools.join("rm").display(),
             env = tools.join("env").display()
@@ -2688,7 +2744,7 @@ mod tests {
                 b.dir.display()
             );
             let out = b.run(&format!(
-                "PATH=\"$PATH:{dir}\"; ( set -- {words}; {guard} ); echo rc=$?"
+                "PATH=\"$PATH:{dir}\"; TAUMINUS_ELEVATE=none; export TAUMINUS_ELEVATE; ( set -- {words}; {guard} ); echo rc=$?"
             ));
             let (text, rc) = out.rsplit_once("rc=").unwrap();
             assert_eq!(
@@ -2708,7 +2764,7 @@ mod tests {
                 b.dir.display()
             );
             let out = b.run(&format!(
-                "PATH=\"$PATH:{dir}\"; ( set -- {words}; {guard} ); echo rc=$?"
+                "PATH=\"$PATH:{dir}\"; TAUMINUS_ELEVATE=none; export TAUMINUS_ELEVATE; ( set -- {words}; {guard} ); echo rc=$?"
             ));
             let (text, rc) = out.rsplit_once("rc=").unwrap();
             assert_eq!(
@@ -3869,6 +3925,7 @@ mod tests {
             "tm_stop",
             "pathdirs_ok",
             "approved_ok",
+            "resolve",
             "pathalias_ok",
             "consider",
         ];
@@ -5034,6 +5091,83 @@ mod tests {
             );
         }
         mode(&locked, "hidden", 0o755);
+    }
+
+    /// The facts read and every guard resolve paths with the one resolver (`readlink -f`, else
+    /// `realpath`). On a host with a trusted `realpath` and no `readlink`, with `readlink` only, and
+    /// with both, the plan succeeds, the guard passes, and the writing step runs: the guard never
+    /// reports changed paths that did not change.
+    #[cfg(unix)]
+    #[test]
+    fn the_plan_and_the_guard_resolve_with_the_same_tool_whichever_the_host_has() {
+        for (name, readlink, realpath) in [
+            ("realpath-only", false, true),
+            ("readlink-only", true, false),
+            ("both", true, true),
+        ] {
+            let box_ = Sandbox::new(&format!("resolver-{name}"));
+            place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+            box_.stub("ran", "echo ran");
+            let tools = box_.dir.join("bt/bin");
+            if !readlink {
+                std::fs::remove_file(tools.join("readlink")).unwrap();
+            }
+            if realpath {
+                std::fs::copy("/usr/bin/realpath", tools.join("realpath")).unwrap();
+            }
+            let facts = read_of(&box_);
+            assert!(facts.bootstrap_ok, "{name}");
+            assert_eq!(
+                facts.managers,
+                vec![(PackageManager::Apt, "/usr/bin/apt-get".to_owned())],
+                "{name}"
+            );
+            let approved = facts
+                .priv_path
+                .clone()
+                .unwrap_or_else(|| panic!("{name}: no privileged PATH"));
+            // The guard, given that approved PATH, passes and the step runs.
+            assert_eq!(
+                guarded_run_with(&box_, "ran", None, Some(&approved)),
+                ("ran\n".to_owned(), 0),
+                "{name}"
+            );
+        }
+    }
+
+    /// The privilege prefix is what the plan approved, not what a name says. A `sudo` that resolves
+    /// to a trusted executable called `sudo.ws` (the sudo alternative on Ubuntu) is the prefix and
+    /// the step runs. An approved prefix that the words do not start with, words that start with a
+    /// prefix nobody approved, and an approved value that is not a path all stop before the write.
+    /// A plan with no prefix (an account that is root) still runs.
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_takes_the_privilege_prefix_from_the_approval_and_not_from_a_name() {
+        let box_ = Sandbox::new("elevate");
+        place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+        box_.stub("ran", "echo ran");
+        box_.stub("sudo.ws", "shift\nexec \"$@\"");
+        let approved = approved_path(&box_);
+        let run = |sudo, declared| {
+            guarded_run_declared(&box_, "ran", None, Some(&approved), sudo, declared)
+        };
+        // Approved as the prefix, whatever it is called: the guard checks its path and owner and
+        // the step runs through it.
+        assert_eq!(run(Some("sudo.ws"), None), ("ran\n".to_owned(), 0));
+        // The words carry that prefix but the plan approved none: not approved.
+        let (text, code) = run(Some("sudo.ws"), Some("none"));
+        assert_eq!(code, PATH_CHANGED_EXIT, "{text}");
+        assert!(!text.contains("ran\n"), "{text}");
+        // The plan approved a prefix the words do not start with.
+        let named = box_.dir.join("bt/bin/sudo.ws").display().to_string();
+        let (text, code) = run(None, Some(&named));
+        assert_eq!(code, PATH_CHANGED_EXIT, "{text}");
+        // An approved value that is not a path.
+        let (text, code) = run(Some("sudo.ws"), Some("doas"));
+        assert_eq!(code, PATH_CHANGED_EXIT, "{text}");
+        assert!(!text.contains("ran\n"), "{text}");
+        // No prefix at all: the plan of an account that is root.
+        assert_eq!(run(None, None), ("ran\n".to_owned(), 0));
     }
 
     /// The directories of `CHECK_PATH` (what privileged commands get) are exactly the directories
