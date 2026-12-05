@@ -68,32 +68,65 @@ const message: Record<PreviewFailureClass, string> = {
 const fail = (code: SessionCommandError["code"], text: string) =>
   Promise.reject(new SessionCommandError({ code, message: text }));
 
-/**
- * What the backend shows of a blocked URL: `text` cut to `limit` bytes of
- * UTF-8 before anything else, then without its query, fragment and
- * `user:password@`, and without control or invisible characters.
- */
-export function reportUrl(text: string, limit = 200): string {
-  const encoder = new TextEncoder();
-  let cut = "";
+/** The most code units of a URL looked at to find where its authority ends. */
+const MAX_SCAN = 8 * 1024;
+/** Shown in place of an authority whose end was not found within `MAX_SCAN`. */
+const OMITTED = "[omitted]";
+
+const encoder = new TextEncoder();
+
+/** The first `limit` UTF-8 bytes of `text`, cut at a character. */
+function cutBytes(text: string, limit: number): string {
+  let out = "";
   let bytes = 0;
   for (const ch of text) {
     bytes += encoder.encode(ch).length;
     if (bytes > limit) break;
-    cut += ch;
+    out += ch;
   }
-  const end = cut.search(/[?#]/);
-  let shown = end < 0 ? cut : cut.slice(0, end);
-  const scheme = shown.indexOf("://");
-  if (scheme >= 0) {
-    const start = scheme + 3;
-    const slash = shown.indexOf("/", start);
-    const authority = shown.slice(start, slash < 0 ? shown.length : slash);
-    const at = authority.lastIndexOf("@");
-    if (at >= 0) shown = shown.slice(0, start) + shown.slice(start + at + 1);
-  }
+  return out;
+}
+
+/**
+ * What the backend shows of a blocked URL, by the same algorithm as
+ * `report_url` in the domain crate: scheme, host, port and path, never the
+ * query, the fragment or the userinfo, at most `limit` bytes of UTF-8, and
+ * no control or invisible character.
+ *
+ * The end of the authority is found in the whole string before the limit is
+ * applied, so the limit never cuts inside it and leaves part of a userinfo
+ * behind. The authority runs from after `scheme://` (or `//`, or the start)
+ * to the first of `/`, `?`, `#` or `\`; everything in it up to the last `@`
+ * is dropped. If its end is not found within `MAX_SCAN` code units it is
+ * replaced by a marker.
+ */
+export function reportUrl(text: string, limit = 200): string {
+  const scheme = /^[A-Za-z][A-Za-z0-9+.-]{0,31}:/.exec(text.slice(0, 40))?.[0].length ?? 0;
+  const keep = text.startsWith("//", scheme) ? scheme + 2 : 0;
+  const window = text.slice(keep, keep + MAX_SCAN);
+  const found = window.search(/[/?#\\]/);
+  let end: number;
+  if (found >= 0) end = keep + found;
+  else if (keep + MAX_SCAN >= text.length) end = text.length;
+  else return clean(`${text.slice(0, keep === 0 ? scheme : keep)}${OMITTED}`, limit);
+  const at = text.slice(keep, end).lastIndexOf("@");
+  const hostFrom = at >= 0 ? keep + at + 1 : keep;
+  let shown = cutBytes(text.slice(0, keep), limit);
+  shown += cutBytes(text.slice(hostFrom, end), limit - byteLength(shown));
+  const tail = cutBytes(text.slice(end), limit - byteLength(shown));
+  const query = tail.search(/[?#]/);
+  shown += query >= 0 ? tail.slice(0, query) : tail;
+  return clean(shown, limit);
+}
+
+function byteLength(text: string): number {
+  return encoder.encode(text).length;
+}
+
+function clean(text: string, limit: number): string {
   // eslint-disable-next-line no-control-regex
-  return shown.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g, "");
+  const kept = text.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g, "");
+  return cutBytes(kept, limit);
 }
 
 /**

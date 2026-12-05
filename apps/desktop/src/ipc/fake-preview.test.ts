@@ -233,4 +233,90 @@ describe("reportUrl", () => {
     // A query that starts after the cut is never looked at.
     expect(reportUrl(`http://x/${"p".repeat(300)}?secret=1`)).toBe(`http://x/${"p".repeat(191)}`);
   });
+
+  it("drops a userinfo of any length, around the display limit and past the scan cap", () => {
+    for (const len of [1, 150, 198, 199, 200, 201, 202, 250, 1000, 8000, 8189, 8190, 9000]) {
+      const secret = "Q9".repeat(len).slice(0, len);
+      const shown = reportUrl(`http://${secret}@host.test:8080/p/a-t-h?x=1#f`);
+      expect(new TextEncoder().encode(shown).length).toBeLessThanOrEqual(200);
+      expect(shown).not.toContain("Q9Q9");
+      expect(shown).toBe(
+        len + "http://@host.test:8080/p/a-t-h".length < 8192
+          ? "http://host.test:8080/p/a-t-h"
+          : "http://[omitted]",
+      );
+    }
+  });
+
+  it("treats an @ as userinfo only inside the authority", () => {
+    const table: [string, string][] = [
+      ["http://host/a@b@c", "http://host/a@b@c"],
+      ["http://host?u=a@b", "http://host"],
+      ["http://host#a@b", "http://host"],
+      ["http://a@b@c@host/p", "http://host/p"],
+      ["http://a%40b/p", "http://a%40b/p"],
+      ["http://a%40b@host/p", "http://host/p"],
+      ["http://good\\@evil/p", "http://good\\@evil/p"],
+      ["http://u@good\\p@q", "http://good\\p@q"],
+      ["http://[::1]:3000/x", "http://[::1]:3000/x"],
+      ["http://u:p@[2001:db8::1]:80/x?q", "http://[2001:db8::1]:80/x"],
+      ["http://@host/p", "http://host/p"],
+      ["data:text/html,<a>x@y</a>", "data:text/html,<a>x@y</a>"],
+      ["javascript:alert(1)//@x", "javascript:alert(1)//@x"],
+      ["/just/a/path?q=1", "/just/a/path"],
+      ["host:3000/x", "host:3000/x"],
+      ["user:pw@host/x", "host/x"],
+      ["//u:pw@host/x", "//host/x"],
+      ["mailto:a@b.test", "b.test"],
+    ];
+    for (const [url, shown] of table) expect(reportUrl(url)).toBe(shown);
+  });
+
+  it("omits an authority whose end is not found, and cuts a multibyte char whole", () => {
+    const blob = "a".repeat(1 << 20);
+    expect(reportUrl(`http://${blob}`)).toBe("http://[omitted]");
+    expect(reportUrl(`data:${blob}`)).toBe("data:[omitted]");
+    expect(reportUrl(blob)).toBe("[omitted]");
+    for (const ch of ["é", "€", "😀"]) {
+      for (let pad = 0; pad < 4; pad++) {
+        const shown = reportUrl(`http://h/${"p".repeat(190 + pad)}${ch.repeat(40)}`);
+        expect(new TextEncoder().encode(shown).length).toBeLessThanOrEqual(200);
+        expect(shown).not.toContain("\uFFFD");
+      }
+    }
+  });
+
+  it("never lets a 4 character piece of a generated userinfo through", () => {
+    let seed = 0x9e3779b9;
+    const below = (n: number) => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return (seed >>> 0) % n;
+    };
+    const alphabet = "QXZ0189WKJV";
+    const lens = [1, 4, 5, 50, 195, 199, 200, 201, 260, 3000, 8200];
+    const befores = ["http://", "https://", "//", "", "x-app+v1://", "ws://"];
+    for (let i = 0; i < 600; i++) {
+      const len = lens[below(lens.length)] ?? 1;
+      let secret = "";
+      for (let k = 0; k < len; k++) secret += alphabet[below(alphabet.length)];
+      const before = befores[below(befores.length)] ?? "";
+      const host = "h".repeat([1, 20, 190, 400][below(4)] ?? 1);
+      const path = `/${"p".repeat([0, 10, 190, 400][below(4)] ?? 0)}`;
+      const tail = ["", "?q=1", "#f", "?q=1#f"][below(4)] ?? "";
+      const half = Math.floor(len / 2);
+      for (const url of [
+        `${before}${secret}@${host}:80${path}${tail}`,
+        `${before}${secret.slice(0, half)}:${secret.slice(half)}@${host}/x`,
+      ]) {
+        const shown = reportUrl(url);
+        let leaked = "";
+        for (let at = 0; at + 4 <= secret.length && !leaked; at++) {
+          if (shown.includes(secret.slice(at, at + 4))) leaked = secret.slice(at, at + 4);
+        }
+        expect(leaked).toBe("");
+      }
+    }
+  });
 });

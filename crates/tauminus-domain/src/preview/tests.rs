@@ -826,21 +826,163 @@ fn a_reported_url_keeps_scheme_host_port_and_path_only() {
 }
 
 #[test]
-fn a_huge_url_is_cut_before_it_is_copied() {
-    // 8 MiB, and a char that straddles the 200 byte mark.
+fn a_huge_url_is_bounded_in_what_it_is_scanned_and_what_it_is_copied() {
+    let started = std::time::Instant::now();
+    // 1 MiB with no terminator: the authority end is not found within the
+    // scan cap, so no prefix of it is shown.
+    let blob = "a".repeat(1 << 20);
+    assert_eq!(report_url(&format!("http://{blob}")), "http://[omitted]");
+    assert_eq!(report_url(&format!("data:{blob}")), "data:[omitted]");
+    assert_eq!(report_url(&blob), "[omitted]");
+    assert_eq!(report_url(&format!("//{blob}")), "//[omitted]");
+    // 8 MiB of multibyte text after a path: cut at a char boundary.
     let data = format!(
         "data:text/html,{}{}",
         "x".repeat(184),
         "é".repeat(4_000_000)
     );
-    let part = reported_part(&data);
-    assert!(part.len() <= MAX_REPORTED);
-    // A borrow of the start of the input, not a copy of it.
-    assert_eq!(part.as_ptr(), data.as_ptr());
-    assert!(report_url(&data).len() <= MAX_REPORTED);
+    let shown = report_url(&data);
+    assert!(shown.len() <= MAX_REPORTED && shown.starts_with("data:text/html,xxx"));
     // A query that starts after the cut is never looked at.
     let late = format!("http://x/{}?secret=1", "p".repeat(300));
     assert_eq!(report_url(&late), format!("http://x/{}", "p".repeat(191)));
+    // Generous: it is O(8 KiB), the bound only catches a scan of the whole.
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn userinfo_is_dropped_whatever_its_length_and_whatever_the_display_limit() {
+    // Userinfo of 1 to 9000 bytes, around the limit and past the scan cap.
+    for len in [
+        1, 150, 198, 199, 200, 201, 202, 250, 1000, 8000, 8189, 8190, 9000,
+    ] {
+        let secret = "Q9".repeat(len).chars().take(len).collect::<String>();
+        let url = format!("http://{secret}@host.test:8080/p/a-t-h?x=1#f");
+        let shown = report_url(&url);
+        assert!(shown.len() <= MAX_REPORTED, "{len}");
+        assert!(!shown.contains("Q9Q9"), "{len}: {shown}");
+        if len + "http://@host.test:8080/p/a-t-h".len() < MAX_SCAN {
+            assert_eq!(shown, "http://host.test:8080/p/a-t-h", "{len}");
+        } else {
+            // Not found within the cap: nothing of the authority is shown.
+            assert_eq!(shown, "http://[omitted]", "{len}");
+        }
+    }
+}
+
+#[test]
+fn an_at_sign_is_userinfo_only_inside_the_authority() {
+    for (url, shown) in [
+        // In the path, the query or the fragment: not userinfo.
+        ("http://host/p@q", "http://host/p@q"),
+        ("http://host/a@b@c", "http://host/a@b@c"),
+        ("http://host?u=a@b", "http://host"),
+        ("http://host#a@b", "http://host"),
+        // Several in the authority: through the last one.
+        ("http://a@b@c@host/p", "http://host/p"),
+        ("http://u:p@w@host:1/p", "http://host:1/p"),
+        // Encoded: not a delimiter, shown as is.
+        ("http://a%40b/p", "http://a%40b/p"),
+        ("http://a%40b@host/p", "http://host/p"),
+        // A backslash ends the authority, as the engine reads it: the `@`
+        // after it is path.
+        ("http://good\\@evil/p", "http://good\\@evil/p"),
+        ("http://u@good\\p@q", "http://good\\p@q"),
+        // IPv6 literal hosts, with and without userinfo.
+        ("http://[::1]:3000/x", "http://[::1]:3000/x"),
+        (
+            "http://u:p@[2001:db8::1]:80/x?q",
+            "http://[2001:db8::1]:80/x",
+        ),
+        // Empty userinfo and an empty host.
+        ("http://@host/p", "http://host/p"),
+        ("http://u@/p", "http:///p"),
+        // No authority: data, javascript, about, no scheme, scheme-relative.
+        ("data:text/html,<a>x@y</a>", "data:text/html,<a>x@y</a>"),
+        ("javascript:alert(1)//@x", "javascript:alert(1)//@x"),
+        ("about:blank", "about:blank"),
+        ("/just/a/path?q=1", "/just/a/path"),
+        ("host:3000/x", "host:3000/x"),
+        ("user:pw@host/x", "host/x"),
+        ("//u:pw@host/x", "//host/x"),
+        ("mailto:a@b.test", "b.test"),
+    ] {
+        assert_eq!(report_url(url), shown, "{url}");
+    }
+}
+
+#[test]
+fn a_multibyte_char_at_the_cut_is_cut_whole() {
+    // The 200 byte mark falls inside a 2 byte, a 3 byte and a 4 byte char.
+    for ch in ["é", "€", "😀"] {
+        for pad in 0..4 {
+            let path = format!("{}{}", "p".repeat(190 + pad), ch.repeat(40));
+            let shown = report_url(&format!("http://h/{path}"));
+            assert!(shown.len() <= MAX_REPORTED, "{ch} {pad}");
+            assert!(shown.is_char_boundary(shown.len()));
+            assert!(shown.starts_with("http://h/ppp"));
+        }
+    }
+    // The same inside the host, after userinfo.
+    let shown = report_url(&format!("http://u@{}/x", "€".repeat(200)));
+    assert!(shown.len() <= MAX_REPORTED && shown.starts_with("http://€"));
+}
+
+/// xorshift64 for the generated inputs, so a failure replays from its seed.
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % u64::try_from(n).unwrap()).unwrap()
+    }
+}
+
+#[test]
+fn no_four_character_piece_of_a_userinfo_ever_reaches_the_report() {
+    // The userinfo is drawn from an alphabet the rest of the URL never
+    // uses, so a hit is the secret and not an accident. It sits at every
+    // kind of place: after a scheme, after `//`, at the start, with
+    // padding before it, with a long host, a long path and a long query.
+    const SECRET: &[u8] = b"QXZ0189WKJV";
+    let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
+    for case in 0..4000 {
+        let len = [1, 4, 5, 50, 195, 199, 200, 201, 260, 3000, 8200][dice.below(11)];
+        let secret: String = (0..len)
+            .map(|_| char::from(SECRET[dice.below(SECRET.len())]))
+            .collect();
+        let before = ["http://", "https://", "//", "", "x-app+v1://", "ws://"][dice.below(6)];
+        // A host and a path that may be long, and a tail with a query.
+        let host = "h".repeat([1, 20, 190, 400][dice.below(4)]);
+        let path = "/".to_owned() + &"p".repeat([0, 10, 190, 400][dice.below(4)]);
+        let tail = ["", "?q=1", "#f", "?q=1#f"][dice.below(4)];
+        let url = format!("{before}{secret}@{host}:80{path}{tail}");
+        let shown = report_url(&url);
+        assert!(shown.len() <= MAX_REPORTED, "case {case}");
+        for at in 0..secret.len().saturating_sub(3) {
+            assert!(
+                !shown.contains(&secret[at..at + 4]),
+                "case {case}: {} bytes of userinfo, {} shown: {shown}",
+                secret.len(),
+                shown.len()
+            );
+        }
+        // The same with a `user:pw` that has a colon in it.
+        let colon = format!(
+            "{before}{}:{}@{host}/x",
+            &secret[..len / 2],
+            &secret[len / 2..]
+        );
+        let shown = report_url(&colon);
+        for at in 0..secret.len().saturating_sub(3) {
+            assert!(
+                !shown.contains(&secret[at..at + 4]),
+                "case {case} colon: {shown}"
+            );
+        }
+    }
 }
 
 #[test]

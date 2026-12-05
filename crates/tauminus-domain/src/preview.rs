@@ -1146,33 +1146,83 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
 
 /// The most bytes of a blocked URL that are ever shown or copied.
 const MAX_REPORTED: usize = 200;
+/// The most bytes of a blocked URL that are ever looked at to find where its
+/// authority ends. An authority that does not end inside them is not shown.
+const MAX_SCAN: usize = 8 * 1024;
+/// Shown in place of an authority whose end was not found within
+/// [`MAX_SCAN`] bytes.
+const OMITTED: &str = "[omitted]";
 
-/// The part of `url` worth showing: at most [`MAX_REPORTED`] bytes, cut at
-/// a char boundary before anything is copied, and cut again at the first
-/// `?` or `#`, since a query and a fragment can carry a token. Borrows from
-/// `url`; looks at no more than 200 bytes of it.
-fn reported_part(url: &str) -> &str {
-    let mut end = url.len().min(MAX_REPORTED);
+/// `url` cut to at most `max` bytes at a char boundary.
+fn cut(url: &str, max: usize) -> &str {
+    let mut end = url.len().min(max);
     while !url.is_char_boundary(end) {
         end -= 1;
     }
-    let shown = &url[..end];
-    shown.find(['?', '#']).map_or(shown, |at| &shown[..at])
+    &url[..end]
 }
 
-/// A URL the view blocked, safe to show: scheme, host, port and path only
-/// (no query, fragment or `user:password@`), with no control or invisible
-/// character, cut to 200 bytes before it is copied. The cost is O(200).
+/// The length of a leading `scheme:` (letter, then letters, digits, `+`, `-`
+/// or `.`, at most 32, then the colon), colon included.
+fn scheme_prefix(url: &str) -> Option<usize> {
+    let bytes = url.as_bytes();
+    if !bytes.first()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let colon = bytes
+        .iter()
+        .take(33)
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))?;
+    (bytes[colon] == b':').then_some(colon + 1)
+}
+
+/// A URL the view blocked, safe to show: scheme, host, port and path only.
+/// The query, the fragment and the userinfo (`user:password@`) are left
+/// out, since each can carry a token, and no control or invisible character
+/// is kept. At most 200 bytes are shown.
+///
+/// The end of the authority is found in the whole string, before the
+/// display limit is applied, so the limit can never cut inside the
+/// authority and leave part of a userinfo behind: the authority runs from
+/// after `scheme://` (or `//`, or the start) to the first of `/`, `?`, `#`
+/// or `\` (which the engine reads as `/`), and everything in it up to the
+/// last `@` is dropped. The search looks at no more than [`MAX_SCAN`]
+/// bytes. If the end is not found in them the authority is replaced by
+/// [`OMITTED`], never shown as a prefix of text that was not parsed. Cost:
+/// O([`MAX_SCAN`]) time, O(200) copied.
 pub fn report_url(url: &str) -> String {
-    let shown = reported_part(url);
-    // `scheme://user:pw@host/path`: drop through the last `@` of the
-    // authority.
-    let without_user = shown.find("://").map(|i| i + 3).and_then(|start| {
-        let authority_end = shown[start..].find('/').map_or(shown.len(), |i| start + i);
-        let at = shown[start..authority_end].rfind('@')?;
-        Some(format!("{}{}", &shown[..start], &shown[start + at + 1..]))
-    });
-    clean_text(without_user.as_deref().unwrap_or(shown), MAX_REPORTED)
+    let scheme = scheme_prefix(url).unwrap_or(0);
+    // What precedes the authority and stays: `scheme://` or `//`. Without
+    // either the whole string is the region, and a `user:pw@` at its start
+    // goes with the rest.
+    let keep = if url[scheme..].starts_with("//") {
+        scheme + 2
+    } else {
+        0
+    };
+    let bytes = url.as_bytes();
+    let window = &bytes[keep..bytes.len().min(keep + MAX_SCAN)];
+    let end = match window
+        .iter()
+        .position(|b| matches!(b, b'/' | b'?' | b'#' | b'\\'))
+    {
+        Some(at) => keep + at,
+        None if keep + MAX_SCAN >= bytes.len() => bytes.len(),
+        None => {
+            // Not found: show what is known, not a prefix of the rest.
+            let shown = &url[..if keep == 0 { scheme } else { keep }];
+            return clean_text(&format!("{shown}{OMITTED}"), MAX_REPORTED);
+        }
+    };
+    let host_from = url[keep..end].rfind('@').map_or(keep, |at| keep + at + 1);
+    let mut shown = String::with_capacity(MAX_REPORTED);
+    shown.push_str(cut(&url[..keep], MAX_REPORTED));
+    shown.push_str(cut(&url[host_from..end], MAX_REPORTED - shown.len()));
+    // The path, without its query and fragment. `end` stands on the
+    // terminator, which is `?` or `#` when the authority is followed by one.
+    let tail = cut(&url[end..], MAX_REPORTED - shown.len());
+    shown.push_str(tail.find(['?', '#']).map_or(tail, |at| &tail[..at]));
+    clean_text(&shown, MAX_REPORTED)
 }
 
 #[cfg(test)]
