@@ -2502,7 +2502,9 @@ impl Terminator for PaneTerminator {
 mod attach;
 mod pane_life;
 
-pub use attach::{AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome};
+pub use attach::{
+    AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome, SessionCommand,
+};
 
 #[cfg(test)]
 mod key_tests;

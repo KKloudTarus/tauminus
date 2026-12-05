@@ -259,6 +259,51 @@ impl PreflightState {
         let shell = inventory.shell(inventory.default_shell.as_deref()?)?;
         Some((shell.path.clone(), shell.args.clone()))
     }
+
+    /// The executable of `cli` the last check of a saved host found, when
+    /// that check is valid for the login in use. Any inventory problem
+    /// answers `None`. No host round trip.
+    pub(crate) async fn saved_agent(
+        &self,
+        login: &tauminus_app::Login,
+        cli: tauminus_domain::agent_launch::AgentCli,
+    ) -> Option<String> {
+        let inventory = self
+            .0
+            .as_ref()?
+            .0
+            .inventory_get(&HostRef::Saved(login.host.clone()))
+            .await
+            .ok()?;
+        found_agent(
+            &inventory,
+            &tauminus_app::preflight::login_binding(login),
+            cli,
+        )
+    }
+}
+
+/// The path of `cli` in `inventory`, which must be bound to `binding`. A
+/// failed recheck keeps the facts of the last good one, and they stand.
+/// O(probes + found).
+pub(crate) fn found_agent(
+    inventory: &HostInventory,
+    binding: &str,
+    cli: tauminus_domain::agent_launch::AgentCli,
+) -> Option<String> {
+    if inventory.host_binding.as_deref() != Some(binding) {
+        return None;
+    }
+    let probe = inventory.probe(cli.command()?)?;
+    if !matches!(probe.status, CheckStatus::Found | CheckStatus::Failed) {
+        return None;
+    }
+    probe
+        .data
+        .iter()
+        .map(|found| &found.path)
+        .find(|path| !path.is_empty())
+        .cloned()
 }
 
 #[derive(Serialize, Type)]

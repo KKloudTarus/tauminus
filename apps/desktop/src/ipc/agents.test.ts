@@ -124,6 +124,10 @@ describe("tauriAgents", () => {
         executable: null,
       }),
     ).rejects.toMatchObject({ code: "unsupported" });
+    expect(commands.agentStart).toHaveBeenCalledWith(
+      expect.objectContaining({ hostId: "web", cli: "codex" }),
+      expect.anything(),
+    );
   });
 
   it("names the session by its whole key for cancel, resume and seen", async () => {
@@ -133,9 +137,11 @@ describe("tauriAgents", () => {
     await tauriAgents.cancel(key);
     await tauriAgents.seen(key);
     await expect(tauriAgents.resume(key)).resolves.toEqual({ ...key, runtimeId: "$2" });
-    for (const call of [commands.agentCancel, commands.agentSeen, commands.agentResume]) {
+    for (const call of [commands.agentCancel, commands.agentSeen]) {
       expect(call).toHaveBeenCalledWith(key);
     }
+    // A resume logs in to the host: its questions come back on a channel.
+    expect(commands.agentResume).toHaveBeenCalledWith(key, expect.anything());
   });
 });
 

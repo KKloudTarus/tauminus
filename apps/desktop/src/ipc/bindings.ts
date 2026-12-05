@@ -276,9 +276,9 @@ export const commands = {
 	/**
 	 *  Starts an agent in a new runtime session and answers with its key. The
 	 *  session opens without agent forwarding and gets no password fill or
-	 *  vault secret (27-R8).
+	 *  vault secret (27-R8). `on_prompt` asks what logging in to the host needs.
 	 */
-	agentStart: (request: AgentStartView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request })),
+	agentStart: (request: AgentStartView, onPrompt: Channel<PromptRequest>) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request, onPrompt })),
 	/**
 	 *  Streams the Agents list of every host: every row, then each change.
 	 *  A lost link marks rows stale and never removes one.
@@ -291,9 +291,9 @@ export const commands = {
 	agentCancel: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_cancel", { key })),
 	/**
 	 *  Starts the session's conversation again in a new session; the old row
-	 *  stays.
+	 *  stays. `on_prompt` asks what logging in to the host needs.
 	 */
-	agentResume: (key: AgentKeyView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_resume", { key })),
+	agentResume: (key: AgentKeyView, onPrompt: Channel<PromptRequest>) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_resume", { key, onPrompt })),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
 	/**  The current workspace; empty when none was saved. */

@@ -11,7 +11,7 @@ use tauminus_domain::{
 };
 
 use crate::host_links::{TmuxSessionIdentity, TmuxSessionScan};
-use crate::tmux::{Change, TmuxError};
+use crate::tmux::{Change, SessionCommand, TmuxError};
 
 use super::{
     Arc, AtomicBool, ExecError, ExecOutput, ExecRequest, HostId, OpenClass, OsFamily,
@@ -170,6 +170,8 @@ impl SshHosts {
     /// It is the one command here that starts a server, and only an explicit
     /// create sends it. tmux before 3.2 refuses (`-e` needs it). `token` is
     /// the 128-bit `TAUMINUS_SESSION` value, 32 lowercase hex digits.
+    /// With `command`, the session runs that program and no shell.
+    #[expect(clippy::too_many_arguments, reason = "one create on one connection")]
     pub(crate) async fn create_tmux_session(
         &self,
         host: &HostId,
@@ -177,6 +179,7 @@ impl SshHosts {
         name: &SessionName,
         folder: Option<&str>,
         token: &str,
+        command: Option<&SessionCommand>,
         sent: &Arc<AtomicBool>,
     ) -> Result<TmuxSessionIdentity, TmuxError> {
         check_create_request(token, folder)?;
@@ -216,6 +219,14 @@ impl SshHosts {
         if let Some(folder) = &folder {
             args.extend(["-c", folder.as_str()]);
         }
+        let variables = command
+            .map(SessionCommand::tmux_environment)
+            .unwrap_or_default();
+        for variable in &variables {
+            args.extend(["-e", variable.as_str()]);
+        }
+        let words = command.map(SessionCommand::tmux_words).unwrap_or_default();
+        args.extend(words.iter().map(String::as_str));
         let command = created_tmux_command(args).map_err(|e| exec_failure(&e))?;
         let output = self
             .exec_tmux_acting(host, connection, &command, sent)

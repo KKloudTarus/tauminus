@@ -663,12 +663,12 @@ fn manage_host_discovery<R: tauri::Runtime>(
     });
 }
 
-/// The agent sessions of every host. Agents start once runtime sessions
-/// attach by key (`M4-04`); until then a start says why it cannot.
+/// The agent sessions of every host. An agent starts in a new tmux session
+/// on a saved host, reached by the key the host confirmed (ADR 0044).
 fn manage_agents<R: tauri::Runtime>(app: &tauri::App<R>, sessions: &Arc<SessionManager>) {
     app.manage(agents::AgentsState::new(Arc::new(
         tauminus_app::agents::AgentSessions::new(
-            Arc::new(agents::NoAgentRuntime),
+            Arc::new(agents::TmuxAgentRuntime::new(app.handle().clone())),
             Arc::clone(sessions),
             agents::now,
         ),

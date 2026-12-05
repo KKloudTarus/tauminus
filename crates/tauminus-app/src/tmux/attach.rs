@@ -52,6 +52,107 @@ pub struct Attached {
     pub how: AttachedHow,
 }
 
+/// The one program a session runs instead of a shell, such as an agent CLI
+/// (spec 9.1-R1, 27-R8), with the variables it starts with.
+///
+/// The words reach the program as they are: tmux runs a command of more
+/// than one word without a shell, and expands no format in it. Two things
+/// are done for that:
+///
+/// - The program starts through `/bin/sh -c 'exec "$0" "$@"'` with the words
+///   as positional parameters, so even a one-word command is never read by a
+///   shell.
+/// - tmux ends a command at a word that ends in `;` and reads `\;` there as
+///   `;`, so a `\` goes before such a final `;` ([`Self::tmux_words`]).
+///
+/// The session gets an empty `SSH_AUTH_SOCK`: the program reaches no
+/// forwarded agent, whatever the server's own environment holds. OpenSSH
+/// reads an empty value as no agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCommand {
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+/// The variable a create sets itself, from the session's token.
+const SESSION_VARIABLE: &str = "TAUMINUS_SESSION";
+/// What starts the program without reading a word as shell text.
+const EXEC: [&str; 3] = ["/bin/sh", "-c", "exec \"$0\" \"$@\""];
+
+impl SessionCommand {
+    /// `argv` is the program first. O(n) in the bytes.
+    ///
+    /// # Errors
+    /// [`TmuxError::Refused`] for an empty command, a program that starts
+    /// with `-` (`exec` would read it as an option), a NUL in any word, a
+    /// variable name that is not `[A-Za-z_][A-Za-z0-9_]*` or is
+    /// `TAUMINUS_SESSION`, which the create sets from its token.
+    pub fn new(argv: Vec<String>, env: Vec<(String, String)>) -> Result<Self, TmuxError> {
+        let refused = |why: &str| Err(TmuxError::Refused(why.to_owned()));
+        match argv.first() {
+            None => return refused("the command is empty"),
+            Some(program) if program.is_empty() || program.starts_with('-') => {
+                return refused("the program is empty or starts with '-'");
+            }
+            Some(_) => {}
+        }
+        let name_ok = |name: &str| {
+            let mut bytes = name.bytes();
+            bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if env
+            .iter()
+            .any(|(name, _)| !name_ok(name) || name == SESSION_VARIABLE)
+        {
+            return refused("a variable name is not a plain name, or is TAUMINUS_SESSION");
+        }
+        if argv
+            .iter()
+            .chain(env.iter().map(|(_, value)| value))
+            .any(|word| word.contains('\0'))
+        {
+            return refused("a word of the command holds a NUL character");
+        }
+        Ok(Self { argv, env })
+    }
+
+    /// The program and its arguments, as the program receives them.
+    #[must_use]
+    pub fn argv(&self) -> &[String] {
+        &self.argv
+    }
+
+    /// The variables the program gets, besides `TAUMINUS_SESSION`.
+    #[must_use]
+    pub fn env(&self) -> &[(String, String)] {
+        &self.env
+    }
+
+    /// The words after `new-session`'s options, as tmux must receive them.
+    pub(crate) fn tmux_words(&self) -> Vec<String> {
+        EXEC.iter()
+            .map(|&word| word.to_owned())
+            .chain(self.argv.iter().map(|word| match word.strip_suffix(';') {
+                Some(rest) => format!("{rest}\\;"),
+                None => word.clone(),
+            }))
+            .collect()
+    }
+
+    /// The `-e` values: the program's variables, then the empty
+    /// `SSH_AUTH_SOCK`.
+    pub(crate) fn tmux_environment(&self) -> Vec<String> {
+        self.env
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .chain(std::iter::once("SSH_AUTH_SOCK=".to_owned()))
+            .collect()
+    }
+}
+
 /// What a create got to, which outlives the call: a cancellation drops the
 /// call, and what it knew is read from here. The caller owns it.
 #[derive(Debug, Default)]
@@ -247,38 +348,8 @@ impl TmuxSessions {
         // operation, and read by the race below when it loses.
         let sent = Arc::clone(&progress.sent);
         let create = async {
-            // Before anything is made, look for what an earlier try with this
-            // token made and lost the reply of: a session that exists is
-            // attached, and only one verified absent is created. A host that
-            // cannot be asked gives an error and no create.
-            let found = access
-                .find_created_tmux_session(&login.host, &connection, token)
-                .await?;
-            let identity = match found {
-                Some(identity) => identity,
-                None => match access
-                    .create_tmux_session(&login.host, &connection, name, folder, token, &sent)
-                    .await
-                {
-                    Ok(identity) => identity,
-                    // The reply was lost or cannot be read: the session may
-                    // exist. Ask again; what cannot be settled stays the error.
-                    Err(
-                        error @ (TmuxError::CheckFailed(_)
-                        | TmuxError::Refused(_)
-                        | TmuxError::Unconfirmed),
-                    ) => {
-                        match access
-                            .find_created_tmux_session(&login.host, &connection, token)
-                            .await
-                        {
-                            Ok(Some(identity)) => identity,
-                            _ => return Err(error),
-                        }
-                    }
-                    Err(error) => return Err(error),
-                },
-            };
+            let identity =
+                find_or_make(access, login, &connection, name, folder, token, None, &sent).await?;
             *lock(made) = Some(identity.clone());
             // The create is settled. What follows is an attach, which names
             // its own interruption and keeps the key, so a revocation from
@@ -306,6 +377,61 @@ impl TmuxSessions {
                 witness: identity.created_seconds,
                 cause: Box::new(cause),
             }),
+            (result, _) => result,
+        }
+    }
+
+    /// Makes a detached session that runs `command` and no shell, and
+    /// attaches nothing: whoever shows it attaches it by key later. As
+    /// [`create`](Self::create), a session an earlier try with `token` made
+    /// is found and never made twice, and `progress` says what a dropped
+    /// call reached. The connection is opened without agent forwarding, and
+    /// the command reaches no forwarded agent ([`SessionCommand`]).
+    ///
+    /// # Errors
+    /// The errors of [`create`](Self::create) before its attach, and
+    /// [`TmuxError::Refused`] for a request the host would refuse.
+    #[expect(clippy::too_many_arguments, reason = "one create, one connection")]
+    pub async fn create_running(
+        &self,
+        dial: DialPermit<'_>,
+        login: &Login,
+        name: &SessionName,
+        folder: Option<&str>,
+        token: &str,
+        command: &SessionCommand,
+        prompter: Arc<dyn Prompter>,
+        access: &SshHosts,
+        progress: &CreateProgress,
+    ) -> Result<(SessionKey, u64), TmuxError> {
+        crate::host_access::check_create_request(token, folder)?;
+        let revoked = dial.revoked();
+        let connection = dial
+            .connect(login, prompter, Arc::clone(&login.credentials), false)
+            .await?;
+        let sent = Arc::clone(&progress.sent);
+        let made = &progress.made;
+        let create = async {
+            let identity = find_or_make(
+                access,
+                login,
+                &connection,
+                name,
+                folder,
+                token,
+                Some(command),
+                &sent,
+            )
+            .await?;
+            *lock(made) = Some(identity.clone());
+            sent.store(false, Ordering::SeqCst);
+            Ok((identity.key, identity.created_seconds))
+        };
+        let result = interruptible(&sent, revoked, login, create).await;
+        // A session the host confirmed runs the program whatever happened
+        // after: it is answered, so it is never left running unlisted.
+        match (result, lock(made).clone()) {
+            (Err(_), Some(identity)) => Ok((identity.key, identity.created_seconds)),
             (result, _) => result,
         }
     }
@@ -528,6 +654,47 @@ impl TmuxSessions {
             },
         );
         Ok(attached(AttachedHow::Pty(session)))
+    }
+}
+
+/// The session a create with `token` stands for: before anything is made,
+/// the one an earlier try made and lost the reply of, and only once it is
+/// verified absent a new one. A host that cannot be asked gives an error and
+/// no create. A reply that was lost or cannot be read leaves the session
+/// possibly made, so it is looked for again; what cannot be settled stays
+/// the error.
+#[expect(clippy::too_many_arguments, reason = "one create, one connection")]
+async fn find_or_make(
+    access: &SshHosts,
+    login: &Login,
+    connection: &Arc<dyn SshConnection>,
+    name: &SessionName,
+    folder: Option<&str>,
+    token: &str,
+    command: Option<&SessionCommand>,
+    sent: &Arc<AtomicBool>,
+) -> Result<TmuxSessionIdentity, TmuxError> {
+    if let Some(identity) = access
+        .find_created_tmux_session(&login.host, connection, token)
+        .await?
+    {
+        return Ok(identity);
+    }
+    match access
+        .create_tmux_session(&login.host, connection, name, folder, token, command, sent)
+        .await
+    {
+        Ok(identity) => Ok(identity),
+        Err(
+            error @ (TmuxError::CheckFailed(_) | TmuxError::Refused(_) | TmuxError::Unconfirmed),
+        ) => match access
+            .find_created_tmux_session(&login.host, connection, token)
+            .await
+        {
+            Ok(Some(identity)) => Ok(identity),
+            _ => Err(error),
+        },
+        Err(error) => Err(error),
     }
 }
 

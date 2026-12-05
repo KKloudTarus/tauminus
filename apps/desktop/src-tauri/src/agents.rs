@@ -13,7 +13,7 @@ use tauminus_agents::{Capabilities, Support, matrix};
 use tauminus_app::agents::{
     AgentChange, AgentError, AgentRow, AgentSessions, ListEvent, StartRequest,
 };
-use tauminus_app::ports::{AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, BoxFuture};
+use tauminus_app::ports::AgentRuntimeError;
 use tauminus_domain::agent_launch::AgentCli;
 use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
 use tauminus_domain::{
@@ -23,9 +23,13 @@ use tauri::State;
 use tauri::ipc::Channel;
 
 use crate::ipc::{CommandError, ErrorCode};
+use crate::ssh::{PromptBroker, PromptRequest, prompter};
 
+mod runtime;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use runtime::TmuxAgentRuntime;
 
 /// Whether a capability can be used, and why not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
@@ -174,27 +178,6 @@ impl AgentsState {
             task.abort();
         }
     }
-}
-
-/// The runtime until sessions attach by key (`M4-04`): it starts nothing,
-/// and says so.
-pub(crate) struct NoAgentRuntime;
-
-impl AgentRuntime for NoAgentRuntime {
-    fn start<'a>(
-        &'a self,
-        _start: &'a AgentStart,
-    ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>> {
-        Box::pin(async { Err(unavailable()) })
-    }
-
-    fn cancel<'a>(&'a self, _key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-        Box::pin(async { Err(unavailable()) })
-    }
-}
-
-fn unavailable() -> AgentRuntimeError {
-    AgentRuntimeError::Unavailable("runtime sessions do not attach by key in this build yet".into())
 }
 
 impl From<AgentError> for CommandError {
@@ -436,14 +419,19 @@ impl TryFrom<AgentStartView> for StartRequest {
 
 /// Starts an agent in a new runtime session and answers with its key. The
 /// session opens without agent forwarding and gets no password fill or
-/// vault secret (27-R8).
+/// vault secret (27-R8). `on_prompt` asks what logging in to the host needs.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn agent_start(
     agents: State<'_, AgentsState>,
+    broker: State<'_, Arc<PromptBroker>>,
     request: AgentStartView,
+    on_prompt: Channel<PromptRequest>,
 ) -> Result<AgentKeyView, CommandError> {
-    let key = agents.sessions.start(request.try_into()?).await?;
+    let key = agents
+        .sessions
+        .start(request.try_into()?, prompter(&broker, on_prompt))
+        .await?;
     Ok((&key).into())
 }
 
@@ -490,14 +478,19 @@ pub(crate) async fn agent_cancel(
 }
 
 /// Starts the session's conversation again in a new session; the old row
-/// stays.
+/// stays. `on_prompt` asks what logging in to the host needs.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn agent_resume(
     agents: State<'_, AgentsState>,
+    broker: State<'_, Arc<PromptBroker>>,
     key: AgentKeyView,
+    on_prompt: Channel<PromptRequest>,
 ) -> Result<AgentKeyView, CommandError> {
-    let key = agents.sessions.resume(&key.try_into()?).await?;
+    let key = agents
+        .sessions
+        .resume(&key.try_into()?, prompter(&broker, on_prompt))
+        .await?;
     Ok((&key).into())
 }
 

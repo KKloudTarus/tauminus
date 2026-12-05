@@ -13,7 +13,7 @@ import {
   commands,
   type HostFamilyView,
 } from "./bindings.ts";
-import { SessionCommandError } from "./sessions.ts";
+import { type PromptHandler, promptChannel, SessionCommandError } from "./sessions.ts";
 
 export type { AgentKeyView, AgentListEventView, AgentRowView, AgentStartView };
 
@@ -30,8 +30,11 @@ export interface AgentsClient {
    * depends on the OS is `limited` with the condition.
    */
   capabilities(family?: HostFamilyView): Promise<AgentCapabilitiesView[]>;
-  /** Starts an agent in a new runtime session and answers with its key. */
-  start(request: AgentStartView): Promise<AgentKeyView>;
+  /**
+   * Starts an agent in a new runtime session and answers with its key.
+   * `onPrompt` answers what logging in to the host asks.
+   */
+  start(request: AgentStartView, onPrompt?: PromptHandler): Promise<AgentKeyView>;
   /**
    * Streams the Agents list of every host to `onEvent`: every row first,
    * and again after the view fell behind, then one change per update. A
@@ -41,8 +44,11 @@ export interface AgentsClient {
   list(onEvent: (event: AgentListEventView) => void): Promise<() => void>;
   /** Sends the agent CLI's cancel key: the user asked to stop the turn. */
   cancel(key: AgentKeyView): Promise<void>;
-  /** Starts the conversation again in a new session; the old row stays. */
-  resume(key: AgentKeyView): Promise<AgentKeyView>;
+  /**
+   * Starts the conversation again in a new session; the old row stays.
+   * `onPrompt` answers what logging in to the host asks.
+   */
+  resume(key: AgentKeyView, onPrompt?: PromptHandler): Promise<AgentKeyView>;
   /** This device showed the session's result. */
   seen(key: AgentKeyView): Promise<void>;
 }
@@ -112,7 +118,7 @@ function share(): Shared {
 
 export const tauriAgents: AgentsClient = {
   capabilities: (family) => commands.agentCapabilities(family ?? null),
-  start: (request) => unwrap(commands.agentStart(request)),
+  start: (request, onPrompt) => unwrap(commands.agentStart(request, promptChannel(onPrompt))),
   async list(onEvent) {
     const stream = share();
     // A listener that joins late starts from the rows the page holds.
@@ -131,7 +137,7 @@ export const tauriAgents: AgentsClient = {
   cancel: async (key) => {
     await unwrap(commands.agentCancel(key));
   },
-  resume: (key) => unwrap(commands.agentResume(key)),
+  resume: (key, onPrompt) => unwrap(commands.agentResume(key, promptChannel(onPrompt))),
   seen: async (key) => {
     await unwrap(commands.agentSeen(key));
   },

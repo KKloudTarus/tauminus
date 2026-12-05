@@ -61,7 +61,9 @@ use tauminus_domain::{AgentRef, HostRef, ProjectId, SessionId, SessionKey};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
-use crate::ports::{AgentRuntime, AgentRuntimeError, AgentStart, JournalItem, PaneSignal};
+use crate::ports::{
+    AgentRuntime, AgentRuntimeError, AgentStart, JournalItem, PaneSignal, Prompter,
+};
 use crate::session::SessionManager;
 
 /// Agent sessions attached at once (plan D52: 52 MiB in the worst case).
@@ -289,7 +291,11 @@ impl AgentSessions {
     /// # Errors
     /// The runtime's, and [`AgentError::Duplicate`] when the runtime gives a
     /// key that has a record already; that record is left alone.
-    pub async fn start(&self, request: StartRequest) -> Result<SessionKey, AgentError> {
+    pub async fn start(
+        &self,
+        request: StartRequest,
+        prompter: Arc<dyn Prompter>,
+    ) -> Result<SessionKey, AgentError> {
         let start = AgentStart {
             host: request.host.clone(),
             cli: request.cli,
@@ -298,7 +304,7 @@ impl AgentSessions {
             executable: request.executable,
             resume: None,
         };
-        let started = self.runtime.start(&start).await?;
+        let started = self.runtime.start(&start, prompter).await?;
         self.insert(
             started.key,
             Record {
@@ -322,7 +328,11 @@ impl AgentSessions {
     /// [`AgentError::NotFound`], [`AgentError::NoConversation`] when the
     /// record has no conversation reference or no known agent, and the
     /// errors of [`Self::start`].
-    pub async fn resume(&self, key: &SessionKey) -> Result<SessionKey, AgentError> {
+    pub async fn resume(
+        &self,
+        key: &SessionKey,
+        prompter: Arc<dyn Prompter>,
+    ) -> Result<SessionKey, AgentError> {
         let (start, project) = {
             let book = self.book();
             let record = book.records.get(key).ok_or(AgentError::NotFound)?;
@@ -339,7 +349,7 @@ impl AgentSessions {
             };
             (start, record.project.clone())
         };
-        let started = self.runtime.start(&start).await?;
+        let started = self.runtime.start(&start, prompter).await?;
         self.insert(
             started.key,
             Record {

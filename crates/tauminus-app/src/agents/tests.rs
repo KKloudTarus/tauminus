@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::SessionConfig;
+use crate::fakes::prompter;
 use crate::ports::{BoxFuture, OutputSink, SinkClosed, TerminalStream, Terminator};
 
 /// Starts sessions `$1`, `$2`, … on the host asked, with launch keys that
@@ -25,6 +26,7 @@ impl AgentRuntime for FakeRuntime {
     fn start<'a>(
         &'a self,
         start: &'a AgentStart,
+        _prompter: Arc<dyn Prompter>,
     ) -> BoxFuture<'a, Result<crate::ports::AgentStarted, AgentRuntimeError>> {
         Box::pin(async move {
             let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
@@ -135,7 +137,7 @@ fn attach(agents: &AgentSessions, key: &SessionKey, id: u64) {
 /// and idle by its hook.
 async fn idle_agent(world: &World, on: &HostRef, id: u64) -> SessionKey {
     world.agents.set_tracking(on, HOOKS);
-    let key = world.agents.start(request(on)).await.unwrap();
+    let key = world.agents.start(request(on), prompter()).await.unwrap();
     let n = world.runtime.next.load(Ordering::Relaxed);
     world.agents.journal(on, hook(n, 1, HookReport::Idle));
     attach(&world.agents, &key, id);
@@ -147,8 +149,8 @@ async fn two_sessions_of_one_agent_in_one_project_are_two_records_and_never_merg
     let world = world();
     let web = host("web");
     world.agents.set_tracking(&web, HOOKS);
-    let first = world.agents.start(request(&web)).await.unwrap();
-    let second = world.agents.start(request(&web)).await.unwrap();
+    let first = world.agents.start(request(&web), prompter()).await.unwrap();
+    let second = world.agents.start(request(&web), prompter()).await.unwrap();
     assert_ne!(first, second);
     assert_eq!(world.agents.rows().len(), 2);
 
@@ -191,7 +193,7 @@ async fn a_lost_link_marks_the_host_s_records_stale_and_removes_none() {
     let world = world();
     let (web, db) = (host("web"), host("db"));
     let on_web = idle_agent(&world, &web, 1).await;
-    let other_on_web = world.agents.start(request(&web)).await.unwrap();
+    let other_on_web = world.agents.start(request(&web), prompter()).await.unwrap();
     let on_db = idle_agent(&world, &db, 2).await;
 
     world.agents.link_lost(&web);
@@ -222,7 +224,11 @@ async fn a_lost_link_marks_the_host_s_records_stale_and_removes_none() {
 async fn a_host_without_any_status_source_lists_its_sessions_as_unknown_and_says_what_is_tracked() {
     let world = world();
     let bare = host("bare");
-    let started = world.agents.start(request(&bare)).await.unwrap();
+    let started = world
+        .agents
+        .start(request(&bare), prompter())
+        .await
+        .unwrap();
     let found = key_on(&bare, 9);
     world
         .agents
@@ -242,7 +248,7 @@ async fn a_host_without_any_status_source_lists_its_sessions_as_unknown_and_says
     // Where hooks report, a launch is Starting until they confirm it.
     let web = host("web");
     world.agents.set_tracking(&web, HOOKS);
-    let launched = world.agents.start(request(&web)).await.unwrap();
+    let launched = world.agents.start(request(&web), prompter()).await.unwrap();
     let row = row(&world.agents, &launched);
     assert_eq!(row.state.activity(), Activity::Starting);
     assert_eq!(
@@ -313,7 +319,11 @@ async fn the_gate_refuses_unknown_and_stale_targets_with_distinct_reasons() {
             next: 3,
         },
     );
-    let unknown = world.agents.start(request(&bare)).await.unwrap();
+    let unknown = world
+        .agents
+        .start(request(&bare), prompter())
+        .await
+        .unwrap();
     attach(&world.agents, &unknown, 3);
 
     let gated = world
@@ -492,7 +502,7 @@ async fn the_list_streams_every_row_then_one_change_per_update() {
     );
 
     // A subscriber far behind gets every row again.
-    let second = world.agents.start(request(&web)).await.unwrap();
+    let second = world.agents.start(request(&web), prompter()).await.unwrap();
     for _ in 0..=CHANGES {
         world.agents.seen(&second).unwrap();
     }
@@ -549,9 +559,9 @@ async fn resume_starts_the_conversation_in_a_new_session_and_keeps_the_old_recor
     let world = world();
     let web = host("web");
     world.agents.set_tracking(&web, HOOKS);
-    let old = world.agents.start(request(&web)).await.unwrap();
+    let old = world.agents.start(request(&web), prompter()).await.unwrap();
     assert!(matches!(
-        world.agents.resume(&old).await,
+        world.agents.resume(&old, prompter()).await,
         Err(AgentError::NoConversation)
     ));
     let conversation = AgentRef::parse("c0ffee").unwrap();
@@ -560,7 +570,7 @@ async fn resume_starts_the_conversation_in_a_new_session_and_keeps_the_old_recor
         .set_conversation(&old, conversation.clone())
         .unwrap();
 
-    let new = world.agents.resume(&old).await.unwrap();
+    let new = world.agents.resume(&old, prompter()).await.unwrap();
 
     assert_ne!(new, old);
     assert_eq!(world.agents.rows().len(), 2);
@@ -576,7 +586,7 @@ async fn resume_starts_the_conversation_in_a_new_session_and_keeps_the_old_recor
 async fn cancel_goes_to_the_runtime_for_a_known_session_only() {
     let world = world();
     let web = host("web");
-    let key = world.agents.start(request(&web)).await.unwrap();
+    let key = world.agents.start(request(&web), prompter()).await.unwrap();
     world.agents.cancel(&key).await.unwrap();
     assert!(matches!(
         world.agents.cancel(&key_on(&web, 42)).await,

@@ -40,6 +40,10 @@ struct Sess {
     windows: Vec<u32>,
     /// The `TAUMINUS_SESSION` the session was made with.
     token: Option<String>,
+    /// Every `-e` value of its `new-session`, in order.
+    env: Vec<String>,
+    /// The command it runs; empty for the default shell.
+    command: Vec<String>,
 }
 
 /// The host's tmux server, as far as the app can see it.
@@ -84,6 +88,8 @@ impl Server {
             name: name.to_owned(),
             windows: windows.to_vec(),
             token: None,
+            env: Vec::new(),
+            command: Vec::new(),
         };
         self.next_id += 1;
         self.sessions.push(session.clone());
@@ -237,14 +243,31 @@ impl Server {
     }
 
     fn new_session(&mut self, args: &[&str]) -> Outcome {
-        let arg = |flag: &str| {
-            args.iter()
-                .position(|a| *a == flag)
-                .and_then(|i| args.get(i + 1))
-                .copied()
-        };
-        let name = arg("-s").unwrap_or("0");
-        let format = arg("-F").unwrap_or("");
+        // The options as tmux reads them, then the command: the words after
+        // the first one that is not an option.
+        let (mut name, mut format) = ("0", "");
+        let mut env = Vec::new();
+        let mut rest = args[1..].iter();
+        let mut command = Vec::new();
+        while let Some(&word) = rest.next() {
+            match word {
+                "-d" | "-P" => {}
+                "-s" | "-F" | "-e" | "-c" => {
+                    let value = *rest.next().expect("a value after the option");
+                    match word {
+                        "-s" => name = value,
+                        "-F" => format = value,
+                        "-e" => env.push(value.to_owned()),
+                        _ => {}
+                    }
+                }
+                other => {
+                    assert!(!other.starts_with('-'), "the model does not know {other}");
+                    command.push(other.to_owned());
+                    command.extend(rest.by_ref().map(|&w| w.to_owned()));
+                }
+            }
+        }
         if !self.running {
             self.restart();
         }
@@ -252,11 +275,14 @@ impl Server {
             return Outcome::exit(1, format!("duplicate session: {name}\n"));
         }
         let mut session = self.add(name, &[1]);
-        let token = arg("-e")
-            .and_then(|e| e.strip_prefix("TAUMINUS_SESSION="))
+        let token = env
+            .iter()
+            .find_map(|e| e.strip_prefix("TAUMINUS_SESSION="))
             .map(str::to_owned);
         if let Some(made) = self.sessions.iter_mut().find(|s| s.id == session.id) {
             made.token.clone_from(&token);
+            made.env.clone_from(&env);
+            made.command.clone_from(&command);
         }
         session.token = token;
         Outcome::exit(0, format!("{}\n", self.expand(format, Some(&session))))
@@ -1022,6 +1048,32 @@ impl Rig {
                 prompter(),
                 self.topology.clone(),
                 Sink::default(),
+                &self.access,
+                &CreateProgress::default(),
+            )
+            .await
+    }
+
+    async fn create_running(
+        &self,
+        name: &str,
+        token: &str,
+        command: &SessionCommand,
+    ) -> Result<(SessionKey, u64), TmuxError> {
+        let dial = self
+            .connections
+            .reserve_dial(&self.login.host)
+            .await
+            .unwrap();
+        self.tmuxes
+            .create_running(
+                dial,
+                &self.login,
+                &SessionName::parse(name).unwrap(),
+                Some("/srv/shop"),
+                token,
+                command,
+                prompter(),
                 &self.access,
                 &CreateProgress::default(),
             )
@@ -2091,6 +2143,8 @@ async fn a_stale_key_attaches_nothing_and_says_why() {
                     name: "other".into(),
                     windows: vec![1],
                     token: None,
+                    env: Vec::new(),
+                    command: Vec::new(),
                 });
             },
             Change::WitnessChanged,
@@ -2706,4 +2760,118 @@ async fn random_interleavings_hold_the_invariants() {
             "seed {seed}: two live clients on one key"
         );
     }
+}
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+fn agent_command() -> SessionCommand {
+    SessionCommand::new(
+        vec![
+            "/usr/bin/claude".into(),
+            "--model".into(),
+            "a;".into(),
+            r"q\;".into(),
+            "{".into(),
+        ],
+        vec![("TAUMINUS_AGENT".into(), "f00d".into())],
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_running_create_starts_the_program_without_a_shell_or_an_agent() {
+    let rig = rig(Server::new("3.4"));
+    let (key, witness) = rig
+        .create_running("agent", TOKEN, &agent_command())
+        .await
+        .unwrap();
+    assert_eq!(made(&rig), (1, 1));
+    let state = rig.host.state();
+    let made = &state.server.sessions[0];
+    assert_eq!(key.runtime_id.as_str(), format!("${}", made.id));
+    assert_eq!(witness, made.created);
+    assert_eq!(made.token.as_deref(), Some(TOKEN));
+    assert_eq!(
+        made.env,
+        [
+            "TAUMINUS_SESSION=0123456789abcdef0123456789abcdef",
+            "TAUMINUS_AGENT=f00d",
+            "SSH_AUTH_SOCK=",
+        ]
+    );
+    assert_eq!(
+        made.command,
+        [
+            "/bin/sh",
+            "-c",
+            "exec \"$0\" \"$@\"",
+            "/usr/bin/claude",
+            "--model",
+            r"a\;",
+            r"q\\;",
+            "{",
+        ]
+    );
+    drop(state);
+    // Nothing is attached: the caller opens the session when it wants to.
+    assert!(!rig.tmuxes.is_open(&key));
+}
+
+#[tokio::test]
+async fn a_running_create_retried_with_its_token_finds_the_session() {
+    let rig = rig(Server::new("3.4"));
+    let first = rig
+        .create_running("agent", TOKEN, &agent_command())
+        .await
+        .unwrap();
+    let again = rig
+        .create_running("agent", TOKEN, &agent_command())
+        .await
+        .unwrap();
+    assert_eq!(first, again);
+    assert_eq!(made(&rig), (1, 1), "the retry made nothing");
+}
+
+#[tokio::test]
+async fn a_running_create_whose_reply_was_lost_is_made_once() {
+    let rig = rig(Server::new("3.4"));
+    rig.host.state().lose_create_reply = true;
+    let (key, _) = rig
+        .create_running("agent", TOKEN, &agent_command())
+        .await
+        .unwrap();
+    assert_eq!(made(&rig), (1, 1));
+    assert_eq!(
+        key.runtime_id.as_str(),
+        format!("${}", rig.host.state().server.sessions[0].id)
+    );
+}
+
+#[test]
+fn a_session_command_refuses_what_tmux_or_the_shell_would_misread() {
+    let argv = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+    let var = |name: &str| vec![(name.to_owned(), "v".to_owned())];
+    for (case, argv, env) in [
+        ("no program", vec![], vec![]),
+        ("an empty program", argv(&[""]), vec![]),
+        ("a program read as an option", argv(&["-x"]), vec![]),
+        ("a NUL in a word", argv(&["claude", "a\0b"]), vec![]),
+        ("an empty name", argv(&["claude"]), var("")),
+        ("a name with a dash", argv(&["claude"]), var("A-B")),
+        ("a name with a digit first", argv(&["claude"]), var("1A")),
+        ("a name with an equals", argv(&["claude"]), var("A=B")),
+        (
+            "the session token",
+            argv(&["claude"]),
+            var("TAUMINUS_SESSION"),
+        ),
+        (
+            "a NUL in a value",
+            argv(&["claude"]),
+            vec![("A".to_owned(), "a\0".to_owned())],
+        ),
+    ] {
+        assert!(SessionCommand::new(argv, env).is_err(), "{case}");
+    }
+    assert!(SessionCommand::new(argv(&["claude", "-x", "--", ""]), var("_A1")).is_ok());
 }

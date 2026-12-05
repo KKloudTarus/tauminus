@@ -584,7 +584,7 @@ fn create_failure(
     failure
 }
 
-fn ssh_hosts<R: tauri::Runtime>(
+pub(crate) fn ssh_hosts<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<Arc<tauminus_app::SshHosts>, CommandError> {
     use tauri::Manager as _;

@@ -2129,13 +2129,17 @@ pub struct AgentStarted {
 }
 
 /// Starts agent CLIs in runtime sessions and reaches them by key (ADR 0044).
-/// The adapter plans the launch (`tauminus-agents`), opens the session's
-/// connection with agent forwarding off ([`crate::SshSessions::open_agent`])
-/// and puts no vault secret in the environment (27-R8).
+/// The adapter plans the launch (`tauminus-agents`), makes the session run
+/// that program and no shell, with no forwarded agent
+/// ([`crate::SessionCommand`]), and puts no vault secret in the environment
+/// (27-R8).
 pub trait AgentRuntime: Send + Sync + 'static {
+    /// Starts `start` in a new session. `prompter` answers what logging in
+    /// to the host asks; a host already connected asks nothing.
     fn start<'a>(
         &'a self,
         start: &'a AgentStart,
+        prompter: Arc<dyn Prompter>,
     ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>>;
 
     /// Sends the agent CLI's own cancel key to the session: the user asked
