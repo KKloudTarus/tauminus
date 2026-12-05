@@ -320,10 +320,11 @@ struct Reply {
 enum Pending {
     Ignore,
     Reply(oneshot::Sender<Reply>),
-    /// The windows, again: after one was added, or after `replace`'s shown
-    /// pane went from its layout.
+    /// The windows, again: after one was added (`targeted` false), or after a
+    /// shown pane went from its layout or was refused (`targeted`). Either way
+    /// every window whose pane changed is followed.
     Windows {
-        replace: Option<WindowId>,
+        targeted: bool,
     },
     /// The reply of `if-shell`, which runs a guarded command: `branches` more
     /// replies follow it when the check ran, one for each command of the branch
@@ -1431,46 +1432,86 @@ impl Control {
         evict
     }
 
-    /// Follows one window of tmux's list, under the tracking lock every
-    /// attach's pin and every eviction takes, so the reader never acts on a
-    /// pane an attach moved a moment before. A window with the pane it had is
-    /// left alone. A window with another pane ends the old pane's session and
-    /// tracks the new one; the answer is the window to tell the view, once,
-    /// and nothing when the new pane is already held by an attach.
-    fn follow_window(&self, info: &WindowInfo, replace: Option<WindowId>) -> Option<TabWindow> {
+    /// Whether the entry of `pane` ended: a refused showing ends it, and the
+    /// window may hold the same pane again by the time it is listed. The entry
+    /// is then replaced by a new one, and the view told, as for a new pane.
+    fn is_ended(&self, pane: PaneId) -> bool {
+        lock(&self.panes)
+            .get(&pane)
+            .is_some_and(|shared| lock(&shared.state).ended.is_some())
+    }
+
+    /// Follows the windows of tmux's list as one step, under the tracking lock
+    /// every attach's pin and every eviction takes, so the reader never acts
+    /// on a pane an attach moved a moment before. Windows with the pane they
+    /// had are left alone. Every window whose pane changed is found first,
+    /// then all their old panes end their sessions, then all the new panes
+    /// are tracked: a swap or a rotation of panes between windows changes
+    /// several at once, and a pane that one window left and another took is
+    /// a new entry for the second. The answer is the windows to tell the view,
+    /// each once: every window whose pane changed, or whose pane's showing ended
+    /// (refused), whether or not its new pane is held by a session that is
+    /// about to end, and a window new to the
+    /// tracking unless an attach holds its pane already. O(n) for n listed.
+    fn follow_windows(&self, infos: &[WindowInfo]) -> Vec<TabWindow> {
         let _tracking = lock(&self.extras);
-        let known = lock(&self.windows).get(&info.window).copied();
-        #[cfg(test)]
-        if let Some(hook) = lock(&self.follow_hook).clone() {
-            hook(self, info.window);
+        let mut changed: Vec<(&WindowInfo, PaneId)> = Vec::new();
+        let mut fresh: Vec<&WindowInfo> = Vec::new();
+        for info in infos {
+            let known = lock(&self.windows).get(&info.window).copied();
+            #[cfg(test)]
+            if let Some(hook) = lock(&self.follow_hook).clone() {
+                hook(self, info.window);
+            }
+            match known {
+                None => fresh.push(info),
+                Some(pane) if pane != info.pane || self.is_ended(pane) => {
+                    changed.push((info, pane));
+                }
+                // The pane it had: nothing to do, and nothing to tell the view.
+                Some(_) => {}
+            }
         }
-        match known {
-            None => {}
-            Some(pane) if replace == Some(info.window) && pane != info.pane => {
-                let old = lock(&self.panes).remove(&pane);
-                if let Some(old) = old {
-                    let effects = transition(&mut lock(&old.state), Event::TopologyReplaced);
-                    if effects.contains(&Effect::EndSession) {
-                        old.end(TerminalEvent::Exited { code: None });
-                    }
+        // Every old session ends before any new pane is tracked.
+        for (_, old) in &changed {
+            let old = lock(&self.panes).remove(old);
+            if let Some(old) = old {
+                let effects = transition(&mut lock(&old.state), Event::TopologyReplaced);
+                if effects.contains(&Effect::EndSession) {
+                    old.end(TerminalEvent::Exited { code: None });
                 }
             }
-            // The pane it had: nothing to do, and nothing to tell the view.
-            Some(_) => return None,
         }
-        // Past the limit the window is counted and not tracked: the bar
-        // reaches it through a page.
-        if known.is_none() && lock(&self.windows).len() >= MAX_WINDOWS {
-            return None;
-        }
-        let window = TabWindow {
+        let mut told = Vec::new();
+        let tabbed = |info: &WindowInfo| TabWindow {
             window: info.window,
             pane: info.pane,
             name: info.name.clone(),
         };
-        let (_, in_use) = self.add(&window, false);
-        // The pane is one an attach holds or a session shows: the view has it.
-        (!in_use).then_some(window)
+        for (info, _) in changed {
+            self.add(&tabbed(info), false);
+            told.push(tabbed(info));
+        }
+        for info in fresh {
+            // Past the limit the window is counted and not tracked: the bar
+            // reaches it through a page.
+            if lock(&self.windows).len() >= MAX_WINDOWS {
+                continue;
+            }
+            let window = tabbed(info);
+            let (_, in_use) = self.add(&window, false);
+            // The pane is one an attach holds or a session shows: the view has it.
+            if !in_use {
+                told.push(window);
+            }
+        }
+        told
+    }
+
+    /// [`Control::follow_windows`] for one window.
+    #[cfg(test)]
+    fn follow_window(&self, info: &WindowInfo) -> Option<TabWindow> {
+        self.follow_windows(std::slice::from_ref(info)).pop()
     }
 
     /// What to do once no pane is shown. With no window left in tmux there
@@ -1696,9 +1737,9 @@ impl Reader {
         match event {
             ControlEvent::Reply { ok, lines, .. } => {
                 let popped = self.fifo.pop_front();
-                let relist = matches!(popped, Some(Pending::Windows { replace: None }))
+                let relist = matches!(popped, Some(Pending::Windows { targeted: false }))
                     && std::mem::take(&mut self.list_again);
-                if matches!(popped, Some(Pending::Windows { replace: None })) {
+                if matches!(popped, Some(Pending::Windows { targeted: false })) {
                     self.list_in_flight = false;
                 }
                 match popped {
@@ -1706,10 +1747,10 @@ impl Reader {
                         let _ = tx.send(Reply { ok, lines });
                     }
                     // Before start's own listing, a window tmux announced is in it.
-                    Some(Pending::Windows { replace })
+                    Some(Pending::Windows { .. })
                         if ok && control.started.load(Ordering::Relaxed) =>
                     {
-                        self.windows(&control, &lines, replace);
+                        self.windows(&control, &lines);
                     }
                     Some(
                         pending @ (Pending::Guard { .. }
@@ -1727,7 +1768,7 @@ impl Reader {
                     Some(Pending::Ignore | Pending::Windows { .. }) | None => {}
                 }
                 if relist {
-                    self.list_windows(None);
+                    self.list_windows(false);
                 }
             }
             ControlEvent::Output { pane, data } => {
@@ -1755,13 +1796,13 @@ impl Reader {
                 if self.list_in_flight {
                     self.list_again = true;
                 } else {
-                    self.list_windows(None);
+                    self.list_windows(false);
                 }
             }
             ControlEvent::LayoutChange { window, layout } => {
                 let shown = lock(&control.windows).get(&window).copied();
                 if shown.is_some_and(|pane| !layout_panes(&layout).contains(&pane)) {
-                    self.list_windows(Some(window));
+                    self.list_windows(true);
                 }
             }
             ControlEvent::WindowClose { window } => {
@@ -1807,12 +1848,12 @@ impl Reader {
         }
     }
 
-    fn list_windows(&mut self, replace: Option<WindowId>) {
-        if replace.is_none() {
+    fn list_windows(&mut self, targeted: bool) {
+        if !targeted {
             self.list_in_flight = true;
         }
         for line in TmuxCommand::ListWindows.encode() {
-            self.line(line, Pending::Windows { replace });
+            self.line(line, Pending::Windows { targeted });
         }
     }
 
@@ -1901,21 +1942,20 @@ impl Reader {
         control.log_stale(format!("{pane} is not in {window}: refused"));
         // One listing for the pane, however many commands were refused.
         if first {
-            self.list_windows(Some(window));
+            self.list_windows(true);
         }
     }
 
-    /// The windows as listed now: new ones are shown, and `replace` shows
-    /// the pane it has now, its old one having gone.
-    fn windows(&mut self, control: &Control, lines: &[String], replace: Option<WindowId>) {
+    /// The windows as listed now: new ones are shown, and each window whose
+    /// pane changed shows the pane it has now, its old one having gone.
+    fn windows(&mut self, control: &Control, lines: &[String]) {
         let total = lines.iter().filter_map(|l| WindowInfo::parse(l)).count();
         if control.total.swap(total, Ordering::Relaxed) != total {
             let _ = self.topology.send(TopologyEvent::Total { total });
         }
-        for info in lines.iter().filter_map(|l| WindowInfo::parse(l)) {
-            if let Some(window) = control.follow_window(&info, replace) {
-                let _ = self.topology.send(TopologyEvent::Window(window));
-            }
+        let infos: Vec<WindowInfo> = lines.iter().filter_map(|l| WindowInfo::parse(l)).collect();
+        for window in control.follow_windows(&infos) {
+            let _ = self.topology.send(TopologyEvent::Window(window));
         }
     }
 

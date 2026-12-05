@@ -20,7 +20,7 @@ use crate::ports::{
 use crate::{Connections, SessionConfig};
 
 /// Notes a capture or a key as run, with the window the host has its pane in.
-fn note_executed(state: &mut State, command: &str) {
+fn note_executed(state: &mut State, command: &str, intended: &str) {
     let kind = if command.starts_with("capture-pane") {
         "capture"
     } else if command.starts_with("send-keys") {
@@ -39,7 +39,9 @@ fn note_executed(state: &mut State, command: &str) {
         .iter()
         .find(|w| w.split(' ').nth(1) == Some(&format!("%{target}")))
         .map_or_else(String::new, |w| w.split(' ').next().unwrap().to_owned());
-    state.executed.push((kind, target, window));
+    state
+        .executed
+        .push((kind, target, window, intended.to_owned()));
 }
 
 /// The reply of a guarded line's check, which has none of its own to log.
@@ -73,7 +75,8 @@ pub(super) struct State {
     pub(super) release: Arc<Notify>,
     /// Each capture and each key tmux executed: the command, the pane, and the
     /// window the host had the pane in at that moment.
-    pub(super) executed: Vec<(&'static str, u32, String)>,
+    /// The window a guard named, empty for a command that had none.
+    pub(super) executed: Vec<(&'static str, u32, String, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -179,7 +182,7 @@ impl FakeTmux {
         let Some(rest) = line.strip_prefix("if-shell -F -t %") else {
             let commands: Vec<String> = line.split(" ; ").map(str::to_owned).collect();
             for command in &commands {
-                note_executed(&mut state, command);
+                note_executed(&mut state, command, "");
             }
             return commands;
         };
@@ -204,7 +207,7 @@ impl FakeTmux {
                 .map(str::to_owned),
         );
         for command in &out {
-            note_executed(&mut state, command);
+            note_executed(&mut state, command, &format!("@{window}"));
         }
         out
     }
@@ -1285,7 +1288,7 @@ fn run_ops(ops: &[Op], eager: bool) {
                 }
             }
             Op::ReaderAdd => {
-                let shown = control.follow_window(&window_info(window, current), None);
+                let shown = control.follow_window(&window_info(window, current));
                 // A window already tracked is not announced again.
                 assert!(shown.is_none() || before.is_none(), "{label}: {op:?}");
             }
@@ -1300,8 +1303,7 @@ fn run_ops(ops: &[Op], eager: bool) {
                 );
             }
             Op::TopologySame => {
-                let shown =
-                    control.follow_window(&window_info(window, current), Some(WindowId(window)));
+                let shown = control.follow_window(&window_info(window, current));
                 // The pane an attach holds or a session shows is never attached again.
                 assert!(
                     !(in_use && shown.is_some()),
@@ -1309,8 +1311,7 @@ fn run_ops(ops: &[Op], eager: bool) {
                 );
             }
             Op::TopologyReplaced => {
-                let shown =
-                    control.follow_window(&window_info(window, next), Some(WindowId(window)));
+                let shown = control.follow_window(&window_info(window, next));
                 // One tell for the new pane, none for a window that was not tracked.
                 if let Some(shown) = &shown {
                     assert_eq!(shown.pane, PaneId(next), "{label}");
@@ -3797,8 +3798,8 @@ fn executed(world: &World, kind: &str) -> Vec<(u32, String)> {
         .state()
         .executed
         .iter()
-        .filter(|(k, _, _)| *k == kind)
-        .map(|(_, pane, window)| (*pane, window.clone()))
+        .filter(|(k, _, _, _)| *k == kind)
+        .map(|(_, pane, window, _)| (*pane, window.clone()))
         .collect()
 }
 
@@ -3996,7 +3997,7 @@ async fn run_guards(moves: &[Guard]) {
     tokio::time::sleep(Duration::from_millis(3)).await;
     let _ = world.tmuxes.resolve_window(control, WindowId(2)).await;
     let state = world.tmux.state();
-    for (kind, pane, window) in &state.executed {
+    for (kind, pane, window, _) in &state.executed {
         assert_eq!(
             window, "@1",
             "{moves:?}: a {kind} ran on pane {pane}, which the host had in {window}"
@@ -4125,3 +4126,411 @@ async fn fifty_reconnects_with_input_waiting_leave_no_task_behind() {
         input_waits_then_the_showing_ends(EndsBefore::Disconnect).await;
     }
 }
+
+/// A world of windows `@1 %1` to `@n %n`, each pane with a screen of its own.
+fn windows_world(count: u32) -> World {
+    let lines: Vec<String> = (1..=count).map(|n| format!("@{n} %{n} 1 w{n}")).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    {
+        let mut state = world.tmux.state();
+        for n in 1..=count {
+            state.screens.insert(n, vec![format!("screen of {n}")]);
+        }
+    }
+    world
+}
+
+/// Another client gives each window the pane named, as a swap or a rotation
+/// does. The app is not told: see [`announce_layout`].
+fn assign_host_panes(world: &World, assignment: &[(u32, u32)]) {
+    let mut state = world.tmux.state();
+    for (window, pane) in assignment {
+        let at = state
+            .windows
+            .iter()
+            .position(|w| w.starts_with(&format!("@{window} ")))
+            .unwrap();
+        let mut parts: Vec<String> = state.windows[at].split(' ').map(str::to_owned).collect();
+        parts[1] = format!("%{pane}");
+        state.windows[at] = parts.join(" ");
+    }
+}
+
+/// The pane the view was last told window `window` has: from the replacement
+/// events, else the one it started with.
+fn told_pane(world: &World, window: u32) -> PaneId {
+    world
+        .topology
+        .events()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            TopologyEvent::Window(w) if w.window == WindowId(window) => Some(w.pane),
+            _ => None,
+        })
+        .unwrap_or(PaneId(window))
+}
+
+async fn attach_told(
+    world: &World,
+    control: ControlId,
+    window: u32,
+    pane: PaneId,
+) -> Result<(SessionId, Sink), TmuxError> {
+    let sink = Sink::default();
+    let id = world
+        .tmuxes
+        .attach_window(
+            control,
+            WindowId(window),
+            pane,
+            TerminalSize::default(),
+            sink.clone(),
+        )
+        .await?;
+    Ok((id, sink))
+}
+
+/// Every window is attached by the pane the host has in it now, and typed
+/// into: the screen is that pane's, its output flows, and the keys reach that
+/// pane and no other.
+async fn every_window_shows_its_own_pane(world: &World, control: ControlId, count: u32) {
+    let mut shown = Vec::new();
+    for window in 1..=count {
+        let pane = host_pane_of(world, window);
+        // The view attaches the pane its event named.
+        assert_eq!(told_pane(world, window), pane, "window {window}");
+        let (id, sink) = attach_told(world, control, window, pane).await.unwrap();
+        until(&format!("window {window}: its screen"), || {
+            sink.text().contains(&format!("screen of {}", pane.0))
+        })
+        .await;
+        world
+            .tmux
+            .emit(format!("%output %{} out{window}\n", pane.0).as_bytes())
+            .await;
+        until(&format!("window {window}: output"), || {
+            sink.text().contains(&format!("out{window}"))
+        })
+        .await;
+        world
+            .sessions
+            .write(id, format!("in{window}").into())
+            .await
+            .unwrap();
+        shown.push((window, pane, sink));
+    }
+    for (window, pane, sink) in &shown {
+        until(&format!("window {window}: its keys"), || {
+            world
+                .tmux
+                .state()
+                .keys
+                .get(&pane.0)
+                .is_some_and(|k| k.ends_with(format!("in{window}").as_bytes()))
+        })
+        .await;
+        assert!(lock(&sink.exits).is_empty(), "window {window} ended");
+    }
+    // No pane took the keys of another window.
+    let state = world.tmux.state();
+    for (window, pane, _) in &shown {
+        for (other, keys) in &state.keys {
+            if other != &pane.0 {
+                assert!(
+                    !String::from_utf8_lossy(keys).contains(&format!("in{window}")),
+                    "the keys of window {window} reached pane {other}"
+                );
+            }
+        }
+    }
+}
+
+/// `count` windows shown, each by its own pane.
+async fn visible(world: &World, control: ControlId, count: u32) -> Vec<(SessionId, Sink)> {
+    let mut all = Vec::new();
+    for window in 1..=count {
+        let shown = attach_told(world, control, window, PaneId(window))
+            .await
+            .unwrap();
+        until(&format!("window {window} is live"), || {
+            shown.1.text().contains(&format!("screen of {window}"))
+        })
+        .await;
+        all.push(shown);
+    }
+    all
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_visible_windows_whose_panes_are_swapped_both_attach_their_new_panes() {
+    let world = windows_world(2);
+    let control = world.open().await.unwrap().control;
+    let before = visible(&world, control, 2).await;
+    assign_host_panes(&world, &[(1, 2), (2, 1)]);
+    announce_layout(&world, &[1, 2]).await;
+    // One listing changed both windows: both old sessions ended, and both
+    // windows are told, though each new pane was shown by the other window.
+    until("both end", || {
+        before.iter().all(|(_, sink)| !lock(&sink.exits).is_empty())
+    })
+    .await;
+    until("both are told", || {
+        told_pane(&world, 1) == PaneId(2) && told_pane(&world, 2) == PaneId(1)
+    })
+    .await;
+    every_window_shows_its_own_pane(&world, control, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_with_the_layout_held_refuses_the_keys_then_both_windows_recover() {
+    let world = windows_world(2);
+    let control = world.open().await.unwrap().control;
+    let before = visible(&world, control, 2).await;
+    assign_host_panes(&world, &[(1, 2), (2, 1)]);
+    // Typed in both windows before any layout notification: tmux refuses both.
+    world
+        .sessions
+        .write(before[0].0, "lost1".into())
+        .await
+        .unwrap();
+    world
+        .sessions
+        .write(before[1].0, "lost2".into())
+        .await
+        .unwrap();
+    until("both end by refusal", || {
+        before.iter().all(|(_, sink)| !lock(&sink.exits).is_empty())
+    })
+    .await;
+    assert!(world.tmux.state().keys.is_empty());
+    // The refusal listed the windows: both are told, whenever the layouts come.
+    until("both are told", || {
+        told_pane(&world, 1) == PaneId(2) && told_pane(&world, 2) == PaneId(1)
+    })
+    .await;
+    announce_layout(&world, &[1, 2]).await;
+    every_window_shows_its_own_pane(&world, control, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_capture_refused_in_both_windows_still_ends_with_both_attached_right() {
+    let world = windows_world(2);
+    let control = world.open().await.unwrap().control;
+    // The swap came before either attach, and no layout notification yet: the
+    // app attaches by the panes it tracks, and both first captures are refused.
+    assign_host_panes(&world, &[(1, 2), (2, 1)]);
+    let first = attach_told(&world, control, 1, PaneId(1)).await.unwrap();
+    let second = attach_told(&world, control, 2, PaneId(2)).await.unwrap();
+    until("both end by refusal", || {
+        [&first, &second]
+            .iter()
+            .all(|(_, sink)| !lock(&sink.exits).is_empty())
+    })
+    .await;
+    until("both are told", || {
+        told_pane(&world, 1) == PaneId(2) && told_pane(&world, 2) == PaneId(1)
+    })
+    .await;
+    assert_eq!(executed(&world, "capture"), vec![]);
+    every_window_shows_its_own_pane(&world, control, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_visible_windows_whose_panes_rotate_all_attach_their_new_panes() {
+    let world = windows_world(3);
+    let control = world.open().await.unwrap().control;
+    let before = visible(&world, control, 3).await;
+    // Window 1 gets pane 2, window 2 pane 3, window 3 pane 1.
+    assign_host_panes(&world, &[(1, 2), (2, 3), (3, 1)]);
+    announce_layout(&world, &[1, 2, 3]).await;
+    until("all end", || {
+        before.iter().all(|(_, sink)| !lock(&sink.exits).is_empty())
+    })
+    .await;
+    until("all are told", || {
+        told_pane(&world, 1) == PaneId(2)
+            && told_pane(&world, 2) == PaneId(3)
+            && told_pane(&world, 3) == PaneId(1)
+    })
+    .await;
+    every_window_shows_its_own_pane(&world, control, 3).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Vis {
+    /// Another client swaps the panes of windows 1 and 2.
+    Swap,
+    /// Another client rotates the panes: 1 gets 2's, 2 gets 3's, 3 gets 1's.
+    Rotate,
+    /// The layout notification of every window arrives.
+    Layout,
+    /// The view attaches window `n` by the pane it was last told.
+    Attach(u32),
+    /// A key is typed in every session.
+    Key,
+    /// tmux announces a window, so the app lists them again.
+    Relist,
+}
+
+const VISIBLE: [Vis; 8] = [
+    Vis::Swap,
+    Vis::Rotate,
+    Vis::Layout,
+    Vis::Attach(1),
+    Vis::Attach(2),
+    Vis::Attach(3),
+    Vis::Key,
+    Vis::Relist,
+];
+
+/// One ordering of swaps and rotations of the visible windows' panes, their
+/// delayed layout notifications, attaches, keys and listings. The rules: no key
+/// or capture runs on a pane outside the window it was for, and once the
+/// listings settle, every window shows the pane the host has in it, with
+/// output and input reaching it, and none stays ended.
+async fn run_visible(moves: &[Vis]) {
+    let world = windows_world(3);
+    let control = world.open().await.unwrap().control;
+    let mut sessions: Vec<Option<(SessionId, Sink, PaneId)>> = vec![None, None, None];
+    for mv in moves {
+        match *mv {
+            Vis::Swap => {
+                let now: Vec<u32> = (1..=3).map(|w| host_pane_of(&world, w).0).collect();
+                assign_host_panes(&world, &[(1, now[1]), (2, now[0])]);
+            }
+            Vis::Rotate => {
+                let now: Vec<u32> = (1..=3).map(|w| host_pane_of(&world, w).0).collect();
+                assign_host_panes(&world, &[(1, now[1]), (2, now[2]), (3, now[0])]);
+            }
+            Vis::Layout => announce_layout(&world, &[1, 2, 3]).await,
+            Vis::Attach(window) => {
+                let at = window as usize - 1;
+                if let Some((old, _, _)) = sessions[at].take() {
+                    let _ = world.sessions.close(old);
+                }
+                let pane = told_pane(&world, window);
+                if let Ok((id, sink)) = attach_told(&world, control, window, pane).await {
+                    sessions[at] = Some((id, sink, pane));
+                }
+            }
+            Vis::Key => {
+                for shown in sessions.iter().flatten() {
+                    let _ = world.sessions.write(shown.0, "k".into()).await;
+                }
+            }
+            Vis::Relist => world.tmux.emit(b"%window-add @1\n").await,
+        }
+    }
+    settle_visible(&world, control, moves, &mut sessions).await;
+}
+
+type Shown = Vec<Option<(SessionId, Sink, PaneId)>>;
+
+/// The end of [`run_visible`]: the listings settle, windows whose session
+/// ended are attached again, and each window is checked on its own pane.
+async fn settle_visible(world: &World, control: ControlId, moves: &[Vis], sessions: &mut Shown) {
+    // The truth reaches the app, and the listings settle.
+    announce_layout(world, &[1, 2, 3]).await;
+    until("the map follows the host", || {
+        let client = Arc::clone(&lock(&world.tmuxes.controls)[&control]);
+        let windows = lock(&client.windows);
+        (1..=3).all(|w| windows.get(&WindowId(w)) == Some(&host_pane_of(world, w)))
+    })
+    .await;
+    let _ = world.tmuxes.resolve_window(control, WindowId(3)).await;
+    // Windows whose session is ended or gone are attached again, as the view
+    // does on the event; the others still show their own pane.
+    for window in 1..=3u32 {
+        let at = window as usize - 1;
+        let host = host_pane_of(world, window);
+        let label = format!("{moves:?}: window {window}");
+        let live = sessions[at]
+            .as_ref()
+            .is_some_and(|(_, sink, pane)| lock(&sink.exits).is_empty() && *pane == host);
+        let stale_live = sessions[at]
+            .as_ref()
+            .is_some_and(|(_, sink, pane)| lock(&sink.exits).is_empty() && *pane != host);
+        assert!(!stale_live, "{label}: still live on a pane the host moved");
+        if !live {
+            if let Some((old, _, _)) = sessions[at].take() {
+                let _ = world.sessions.close(old);
+            }
+            // The reader tells the view once it has followed the listing.
+            until(&format!("{label}: told"), || {
+                told_pane(world, window) == host
+            })
+            .await;
+            let (id, sink) = attach_told(world, control, window, host)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: stays unattachable: {e:?}"));
+            sessions[at] = Some((id, sink, host));
+        }
+    }
+    for window in 1..=3u32 {
+        let (id, sink, pane) = sessions[window as usize - 1].as_ref().unwrap();
+        let label = format!("{moves:?}: window {window}");
+        until(&format!("{label}: its screen"), || {
+            sink.text().contains(&format!("screen of {}", pane.0))
+        })
+        .await;
+        world
+            .tmux
+            .emit(format!("%output %{} out{window}\n", pane.0).as_bytes())
+            .await;
+        until(&format!("{label}: output"), || {
+            sink.text().contains(&format!("out{window}"))
+        })
+        .await;
+        world
+            .sessions
+            .write(*id, format!("in{window}").into())
+            .await
+            .unwrap();
+        until(&format!("{label}: its keys"), || {
+            world
+                .tmux
+                .state()
+                .keys
+                .get(&pane.0)
+                .is_some_and(|k| k.ends_with(format!("in{window}").as_bytes()))
+        })
+        .await;
+        assert!(lock(&sink.exits).is_empty(), "{label}: ended");
+    }
+    let state = world.tmux.state();
+    for (kind, pane, host, intended) in &state.executed {
+        assert_eq!(
+            host, intended,
+            "{moves:?}: a {kind} for {intended} ran on pane {pane}, which the host had in {host}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_ordering_of_swaps_and_rotations_of_visible_windows_ends_with_each_on_its_own_pane() {
+    let mut frontier: Vec<Vec<Vis>> = vec![vec![]];
+    let mut checked = 0usize;
+    for _ in 0..VISIBLE_LENGTH {
+        let mut next = Vec::new();
+        for prefix in &frontier {
+            for mv in VISIBLE {
+                let mut sequence = prefix.clone();
+                sequence.push(mv);
+                run_visible(&sequence).await;
+                checked += 1;
+                next.push(sequence);
+            }
+        }
+        frontier = next;
+    }
+    assert_eq!(
+        checked,
+        (1..=VISIBLE_LENGTH)
+            .map(|n| VISIBLE.len().pow(n))
+            .sum::<usize>()
+    );
+}
+
+const VISIBLE_LENGTH: u32 = 4;
