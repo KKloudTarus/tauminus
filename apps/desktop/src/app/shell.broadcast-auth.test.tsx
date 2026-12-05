@@ -4,6 +4,7 @@
 // no getter is mocked, so each test proves one rule of ADR 0012 on its own.
 import "@/app/styles.css";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
@@ -162,18 +163,23 @@ describe("broadcast at authentication prompts", () => {
         expect(screen.getBoundingClientRect().width).toBeGreaterThan(200);
       });
       const decorated = vi.spyOn(pane.terminal, "registerDecoration");
-      const suffix = () => screen.querySelector(".terminal-history-suggestion")?.textContent;
+      const live = () =>
+        decorated.mock.results.flatMap(({ value }) => (value && !value.isDisposed ? [value] : []));
       await write(pane, "\r\n\x1b]133;A\x07$ \x1b]133;B\x07Pass");
       expect(currentLine()).toBe("$ Pass");
       expect(pane.atSecretPrompt).toBe(false);
-      await vi.waitFor(() => expect(decorated.mock.calls.length > 0).toBe(kind === "terminal"));
-      await vi.waitFor(() =>
-        expect(suffix()).toBe(kind === "terminal" ? "word: example" : undefined),
-      );
+      await vi.waitFor(() => expect(live()).toHaveLength(kind === "terminal" ? 1 : 0));
       expect(recentCommands.mock.calls.length > 0).toBe(kind === "terminal");
+      const registrations = decorated.mock.calls.length;
       await write(pane, "word:");
       expect(pane.atSecretPrompt).toBe(true);
-      await vi.waitFor(() => expect(suffix()).toBeUndefined());
+      await vi.waitFor(() => expect(live()).toHaveLength(0));
+      expect(decorated.mock.calls).toHaveLength(registrations);
+      const sent = vi.spyOn(pane, "type");
+      pane.focus();
+      await userEvent.keyboard("{End}");
+      expect(sent.mock.calls.map(([key]) => key)).toContain("\x1b[F");
+      expect(sent.mock.calls.map(([key]) => key)).not.toContain(" example");
     },
   );
 

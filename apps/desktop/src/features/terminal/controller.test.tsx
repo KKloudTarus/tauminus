@@ -150,8 +150,8 @@ describe("TerminalController with TerminalView", () => {
     expect(sessions.session.write.mock.calls.map(([text]) => text)).not.toContain("\r");
   });
   it.each([
-    ["{ArrowRight}", " status"],
-    ["{End}", " status"],
+    ["{ArrowRight}", " status --short"],
+    ["{End}", " status --short"],
     ["{Tab}", "\t"],
     ["{ArrowUp}", "\x1b[A"],
     ["{ArrowDown}", "\x1b[B"],
@@ -160,7 +160,7 @@ describe("TerminalController with TerminalView", () => {
     const { sessions, controller } = setup({
       suggestions: {
         current: () => "a",
-        read: async () => ({ history: ["git status"], snippets: [] }),
+        read: async () => ({ history: ["git status --short"], snippets: [] }),
         subscribe: () => () => {},
       },
     });
@@ -169,12 +169,14 @@ describe("TerminalController with TerminalView", () => {
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     sessions.events.onOutput(new TextEncoder().encode("\x1b]133;A\x07$ \x1b]133;B\x07git"));
     await vi.waitFor(() =>
-      expect(document.querySelector(".terminal-history-suggestion")?.textContent).toBe(" status"),
+      expect(document.querySelector(".terminal-history-suggestion")?.textContent).toBe(
+        " status --short",
+      ),
     );
     controller.focus();
     await userEvent.keyboard(keys);
     await vi.waitFor(() =>
-      expect(sessions.session.write.mock.calls.map(([text]) => text)).toContain(expected),
+      expect(sessions.session.write.mock.calls.map(([text]) => text)).toEqual([expected]),
     );
   });
   it("drops the ghost when the cursor moves before a literal space or the alternate screen opens", async () => {
@@ -230,7 +232,7 @@ describe("TerminalController with TerminalView", () => {
       await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
       controller.focus();
       await userEvent.keyboard(keys);
-      await vi.waitFor(() => expect(sessions.session.write.mock.calls.flat()).toContain(shellKey));
+      await vi.waitFor(() => expect(sessions.session.write.mock.calls.flat()).toEqual([shellKey]));
       sessions.events.onOutput(new TextEncoder().encode("\x1b]133;A\x07$ \x1b]133;B\x07git"));
       await vi.waitFor(() =>
         expect(document.querySelector(".terminal-history-suggestion")?.textContent).toBe(
@@ -238,7 +240,9 @@ describe("TerminalController with TerminalView", () => {
         ),
       );
       await userEvent.keyboard(keys);
-      await vi.waitFor(() => expect(sessions.session.write.mock.calls.flat()).toContain(" status"));
+      await vi.waitFor(() =>
+        expect(sessions.session.write.mock.calls.flat()).toEqual([shellKey, " status"]),
+      );
     },
   );
 
@@ -269,6 +273,29 @@ describe("TerminalController with TerminalView", () => {
       expect(sessions.session.write.mock.calls.flat()).not.toContain(" status");
     },
   );
+
+  it("repositions an eligible visible suffix after the terminal grid changes", async () => {
+    const { sessions, controller } = setup({
+      suggestions: {
+        current: () => "db",
+        read: async () => ({ history: ["git status"], snippets: [] }),
+        subscribe: () => () => {},
+      },
+    });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const registered = vi.spyOn(controller.terminal, "registerDecoration");
+    sessions.events.onOutput(new TextEncoder().encode("\x1b]133;A\x07$ \x1b]133;B\x07git"));
+    const ghost = () =>
+      controller.terminal.element?.querySelector(".terminal-history-suggestion")?.textContent;
+    await vi.waitFor(() => expect(ghost()).toBe(" status"));
+    const previous = registered.mock.results.at(-1)!.value!;
+    controller.terminal.resize(controller.terminal.cols + 1, controller.terminal.rows);
+    expect(previous.isDisposed).toBe(true);
+    await vi.waitFor(() => expect(registered.mock.results.at(-1)?.value?.isDisposed).toBe(false));
+    await vi.waitFor(() => expect(ghost()).toBe(" status"));
+  });
 
   it("ignores delayed history after a new prompt even when the same prefix is echoed", async () => {
     let finish!: (data: { history: string[]; snippets: string[] }) => void;

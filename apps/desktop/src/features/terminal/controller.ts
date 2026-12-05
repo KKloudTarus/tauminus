@@ -535,7 +535,7 @@ export class TerminalController {
     // Its place is a cell, which a resize moves.
     this.terminal.onResize(() => {
       this.#closeCompletion();
-      this.#clearGhost();
+      if (this.#suggestions) void this.#refreshGhost();
     });
     if (this.#suggestions) {
       this.terminal.onWriteParsed(() => void this.#refreshGhost());
