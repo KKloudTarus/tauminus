@@ -472,7 +472,9 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
     }
     if let AttachedHow::Pty(session) = &attached.how {
         let _ = stream_id.set(*session);
-        if let Err(error) = agents.enroll_stream(&sessions, &record_key, slot, *session, size) {
+        if let Err(error) =
+            agents.enroll_stream(&sessions, &record_key, slot, *session, &stream_id, size)
+        {
             close_attached(&tmux, &sessions, &attached);
             return Err(error);
         }

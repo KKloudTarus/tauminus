@@ -631,7 +631,7 @@ impl AgentSessions {
     }
 
     /// The stream `id` shows `key` now, in the slot reserved for it. A
-    /// stream it had before is replaced.
+    /// stream it had before is replaced and closed.
     ///
     /// # Errors
     /// [`AgentError::NotFound`] when the record went meanwhile, and
@@ -664,6 +664,15 @@ impl AgentSessions {
         }
         book.by_stream.insert(id, key.clone());
         self.publish(&book, &key);
+        drop(book);
+        // The record shows one stream, so the one it showed before is ended:
+        // left open it would keep a real stream the cap does not count, and
+        // a second attach of the same session could open as many as it liked.
+        // Its own end then reaches `stream_ended`, which ignores a stream
+        // that is not the current one.
+        if let Some(before) = before {
+            let _ = self.sessions.close(before);
+        }
         Ok(())
     }
 
@@ -833,11 +842,20 @@ impl AgentSessions {
         self: &Arc<Self>,
         slot: AttachSlot,
         session: SessionId,
+        stream: &StreamHandle,
         screens: &dyn ScreenModel,
         size: TerminalSize,
     ) -> Result<(), AgentError> {
         let key = slot.key.clone();
         self.attach(slot, session)?;
+        // A stream that ended before it was registered had no record to
+        // detach: the flag is set before the end looks for the record and
+        // read after the stream was registered, so one of the two sees the
+        // other.
+        if stream.has_ended() {
+            self.stream_ended(session);
+            return Err(AgentError::NotFound);
+        }
         let agent = self
             .book()
             .records
@@ -882,18 +900,15 @@ impl AgentSessions {
     /// `inner` as the sink of a stream the lifecycle follows: the output and
     /// the end pass through, and the end detaches the record. The handle is
     /// where the stream's id goes once the session is attached.
-    pub fn sink<S: OutputSink>(
-        self: &Arc<Self>,
-        inner: S,
-    ) -> (StreamSink<S>, Arc<std::sync::OnceLock<SessionId>>) {
-        let session = Arc::new(std::sync::OnceLock::new());
+    pub fn sink<S: OutputSink>(self: &Arc<Self>, inner: S) -> (StreamSink<S>, Arc<StreamHandle>) {
+        let handle = Arc::new(StreamHandle::default());
         (
             StreamSink {
                 inner,
                 sessions: Arc::downgrade(self),
-                session: Arc::clone(&session),
+                handle: Arc::clone(&handle),
             },
-            session,
+            handle,
         )
     }
 
@@ -919,12 +934,45 @@ impl AgentSessions {
 pub struct StreamSink<S> {
     inner: S,
     sessions: std::sync::Weak<AgentSessions>,
-    session: Arc<std::sync::OnceLock<SessionId>>,
+    handle: Arc<StreamHandle>,
+}
+
+/// What a [`StreamSink`] shares with the code that attaches its stream: the
+/// stream's id once the session exists, and whether the stream ended already.
+/// The end can come before the id is known, or before the record shows the
+/// stream; the flag keeps it, and [`AgentSessions::stream_started`] reads it
+/// after registering the stream.
+#[derive(Debug, Default)]
+pub struct StreamHandle {
+    session: std::sync::OnceLock<SessionId>,
+    ended: std::sync::atomic::AtomicBool,
+}
+
+impl StreamHandle {
+    /// Records the id of the stream's session, once.
+    ///
+    /// # Errors
+    /// The id given, when one was set already.
+    pub fn set(&self, session: SessionId) -> Result<(), SessionId> {
+        self.session.set(session)
+    }
+
+    /// Whether the stream ended already.
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl<S> StreamSink<S> {
     fn ended(&self) {
-        if let (Some(sessions), Some(session)) = (self.sessions.upgrade(), self.session.get()) {
+        // The flag first: a stream that is registered after this point reads
+        // it, and one registered before is found below.
+        self.handle
+            .ended
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let (Some(sessions), Some(session)) =
+            (self.sessions.upgrade(), self.handle.session.get())
+        {
             sessions.stream_ended(*session);
         }
     }
@@ -932,7 +980,14 @@ impl<S> StreamSink<S> {
 
 impl<S: OutputSink> OutputSink for StreamSink<S> {
     fn send_output(&self, batch: Vec<u8>) -> Result<(), SinkClosed> {
-        self.inner.send_output(batch)
+        let sent = self.inner.send_output(batch);
+        if sent.is_err() {
+            // The view closed: the session ends its stream without a word to
+            // the sink (`Pump::deliver`), so this is the only place the end
+            // is certain.
+            self.ended();
+        }
+        sent
     }
 
     fn send_exit(&self, code: Option<u32>) {

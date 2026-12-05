@@ -949,7 +949,7 @@ mod streams {
         let slot = world.agents.reserve(&key).unwrap();
         world
             .agents
-            .stream_started(slot, session, &screens, size())
+            .stream_started(slot, session, &StreamHandle::default(), &screens, size())
             .unwrap();
         // The row is attached, and the model watches the pane of that agent on
         // that host.
@@ -989,11 +989,11 @@ mod streams {
         let session = open(&world);
         let (sink, id) = world.agents.sink(Quiet);
         let slot = world.agents.reserve(&key).unwrap();
+        id.set(session).unwrap();
         world
             .agents
-            .stream_started(slot, session, &screens, size())
+            .stream_started(slot, session, &id, &screens, size())
             .unwrap();
-        id.set(session).unwrap();
         assert!(!row(&world.agents, &key).state.is_stale());
 
         sink.send_exit(Some(0));
@@ -1007,7 +1007,7 @@ mod streams {
         let slot = world.agents.reserve(&key).unwrap();
         world
             .agents
-            .stream_started(slot, again, &screens, size())
+            .stream_started(slot, again, &StreamHandle::default(), &screens, size())
             .unwrap();
         // The old stream's late end does not detach the new one.
         sink.send_lost();
@@ -1027,7 +1027,7 @@ mod streams {
             let slot = world.agents.reserve(&key).unwrap();
             world
                 .agents
-                .stream_started(slot, session, &screens, size())
+                .stream_started(slot, session, &StreamHandle::default(), &screens, size())
                 .unwrap();
         }
         world.agents.stream_ended(first);
@@ -1035,6 +1035,138 @@ mod streams {
         world.agents.stream_ended(second);
         assert_eq!(row(&world.agents, &key).attached, None);
         world.agents.stream_ended(SessionId::new(999));
+    }
+
+    /// A sink whose view is gone: every output is refused.
+    struct Closed;
+
+    impl OutputSink for Closed {
+        fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+            Err(SinkClosed)
+        }
+        fn send_exit(&self, _code: Option<u32>) {}
+    }
+
+    /// Attaches a stream to `key` through a sink, as the attach command does.
+    fn attach_through<S: OutputSink>(
+        world: &World,
+        key: &SessionKey,
+        screens: &Screens,
+        inner: S,
+    ) -> (SessionId, StreamSink<S>) {
+        let session = open(world);
+        let (sink, id) = world.agents.sink(inner);
+        let slot = world.agents.reserve(key).unwrap();
+        id.set(session).unwrap();
+        world
+            .agents
+            .stream_started(slot, session, &id, screens, size())
+            .unwrap();
+        (session, sink)
+    }
+
+    /// The stream can end before the record shows it: after the session was
+    /// made and before its id is known, or after the id and before the
+    /// attach registered it. Either way the row is not left attached to a
+    /// stream that is gone, and its slot is free.
+    #[tokio::test]
+    async fn a_stream_that_ends_before_it_is_registered_does_not_leave_the_row_attached() {
+        for id_first in [false, true] {
+            let world = world();
+            let web = host("web");
+            let screens = Screens::default();
+            let key = world.agents.start(request(&web)).await.unwrap();
+            let session = open(&world);
+            let (sink, id) = world.agents.sink(Quiet);
+            let slot = world.agents.reserve(&key).unwrap();
+            if id_first {
+                id.set(session).unwrap();
+            }
+            sink.send_exit(Some(0));
+            if !id_first {
+                id.set(session).unwrap();
+            }
+            let started = world
+                .agents
+                .stream_started(slot, session, &id, &screens, size());
+            assert!(
+                matches!(started, Err(AgentError::NotFound)),
+                "{id_first}: {started:?}"
+            );
+            let shown = row(&world.agents, &key);
+            assert_eq!(shown.attached, None, "{id_first}");
+            assert!(shown.state.is_stale(), "{id_first}");
+            // The cap's count did not keep it: the whole cap can be attached.
+            assert!(screens.watched.lock().unwrap().is_empty());
+            let (again, _sink) = attach_through(&world, &key, &screens, Quiet);
+            assert_eq!(row(&world.agents, &key).attached, Some(again));
+        }
+    }
+
+    /// `Pump::deliver` ends a session whose view refuses output without any
+    /// word to the sink, so a refused output is the end.
+    #[tokio::test]
+    async fn an_output_the_view_refuses_detaches_the_row() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let (session, sink) = attach_through(&world, &key, &screens, Closed);
+        assert_eq!(row(&world.agents, &key).attached, Some(session));
+        assert!(sink.send_output(vec![b'x']).is_err());
+        let shown = row(&world.agents, &key);
+        assert_eq!(shown.attached, None);
+        assert!(shown.state.is_stale());
+    }
+
+    /// A lost connection ends the current stream the same way.
+    #[tokio::test]
+    async fn a_lost_stream_detaches_the_row_and_marks_it_stale() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let (session, sink) = attach_through(&world, &key, &screens, Quiet);
+        assert_eq!(row(&world.agents, &key).attached, Some(session));
+        sink.send_lost();
+        let shown = row(&world.agents, &key);
+        assert_eq!(shown.attached, None);
+        assert!(shown.state.is_stale());
+    }
+
+    /// The record shows one stream. Attaching the same session again ends
+    /// the one before it, so a client that attaches over and over keeps one
+    /// real stream and not as many as it likes.
+    #[tokio::test]
+    async fn attaching_the_same_key_again_closes_the_stream_before_it() {
+        let world = world();
+        let web = host("web");
+        let screens = Screens::default();
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let (first, first_sink) = attach_through(&world, &key, &screens, Quiet);
+        assert!(world.sessions.meta(first).is_ok());
+        let mut last = first;
+        for _ in 0..10 {
+            let (next, _sink) = attach_through(&world, &key, &screens, Quiet);
+            assert!(
+                world.sessions.meta(last).is_err(),
+                "the one before is closed"
+            );
+            last = next;
+        }
+        assert_eq!(world.sessions.open_count(), 1);
+        assert_eq!(row(&world.agents, &key).attached, Some(last));
+        // The first stream's late end does not detach the current one.
+        first_sink.send_lost();
+        assert_eq!(row(&world.agents, &key).attached, Some(last));
+        // One stream is counted, so every other key can still attach.
+        let mut others = Vec::new();
+        for _ in 0..(MAX_ATTACHED - 1) {
+            others.push(world.agents.start(request(&web)).await.unwrap());
+        }
+        for other in &others {
+            assert!(world.agents.reserve(other).is_ok());
+        }
     }
 
     #[tokio::test]
@@ -1051,7 +1183,7 @@ mod streams {
             let slot = world.agents.reserve(key).unwrap();
             world
                 .agents
-                .stream_started(slot, session, &screens, size())
+                .stream_started(slot, session, &StreamHandle::default(), &screens, size())
                 .unwrap();
         }
         assert!(matches!(

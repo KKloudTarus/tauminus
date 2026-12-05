@@ -189,6 +189,7 @@ impl AgentsState {
         key: &SessionKey,
         slot: Option<AttachSlot>,
         session: SessionId,
+        stream: &tauminus_app::agents::StreamHandle,
         size: TerminalSize,
     ) -> Result<(), CommandError> {
         if !manager.meta(session).is_ok_and(|meta| meta.agent) {
@@ -204,7 +205,7 @@ impl AgentsState {
             self.sessions.reserve(key)?
         };
         self.sessions
-            .stream_started(slot, session, &*self.screens, size)?;
+            .stream_started(slot, session, stream, &*self.screens, size)?;
         Ok(())
     }
 

@@ -811,23 +811,24 @@ mod runtime {
         fn terminate(&self) {}
     }
 
-    /// The attach of an agent session as the attach command wires it: a
-    /// stream of the session manager flagged as an agent's, with the sink the
-    /// command gives it, enrolled for `key`. Returns what feeds the host
-    /// side and the session id.
-    fn attach_agent_stream(
+    /// The first half of the attach of an agent session, as the attach
+    /// command wires it: a stream of the session manager flagged as an agent's
+    /// with the sink the command gives it, running, not yet enrolled. Returns
+    /// what feeds the host side, the session id and the sink's handle.
+    fn begin_agent_stream<S: tauminus_app::ports::OutputSink>(
         app: &tauri::App<tauri::test::MockRuntime>,
-        key: &SessionKey,
+        inner: S,
     ) -> (
         tokio::sync::mpsc::Sender<tauminus_app::ports::TerminalEvent>,
         tauminus_domain::SessionId,
+        Arc<tauminus_app::agents::StreamHandle>,
     ) {
         use tauminus_app::ports::TerminalStream;
         let state = tauri::Manager::state::<AgentsState>(app);
         let manager = tauri::Manager::state::<Arc<SessionManager>>(app);
         let (to_app, from_host) = tokio::sync::mpsc::channel(64);
         let (input, _input) = tokio::sync::mpsc::channel(8);
-        let (sink, stream_id) = state.sessions.sink(Quiet);
+        let (sink, stream_id) = state.sessions.sink(inner);
         let session = manager.attach(
             manager.reserve().unwrap(),
             TerminalStream {
@@ -841,17 +842,42 @@ mod runtime {
                 ..tauminus_domain::SessionMeta::local()
             },
         );
-        let slot = state.sessions.reserve(key).unwrap();
         stream_id.set(session).unwrap();
+        (to_app, session, stream_id)
+    }
+
+    /// The second half: reserves the stream of `key` and enrolls it.
+    fn enroll_agent_stream(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        key: &SessionKey,
+        session: tauminus_domain::SessionId,
+        stream_id: &tauminus_app::agents::StreamHandle,
+    ) {
+        let state = tauri::Manager::state::<AgentsState>(app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(app);
+        let slot = state.sessions.reserve(key).unwrap();
         state
             .enroll_stream(
                 &manager,
                 key,
                 Some(slot),
                 session,
+                stream_id,
                 TerminalSize::new(100, 30).unwrap(),
             )
             .unwrap();
+    }
+
+    /// The attach of an agent session, both halves.
+    fn attach_agent_stream(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        key: &SessionKey,
+    ) -> (
+        tokio::sync::mpsc::Sender<tauminus_app::ports::TerminalEvent>,
+        tauminus_domain::SessionId,
+    ) {
+        let (to_app, session, stream_id) = begin_agent_stream(app, Quiet);
+        enroll_agent_stream(app, key, session, &stream_id);
         (to_app, session)
     }
 
@@ -997,6 +1023,82 @@ mod runtime {
         }
     }
 
+    /// The pane's first output is the full redraw of the screen. It comes
+    /// while the attach is still being wired, before the record shows the
+    /// stream, and the screen model has to read it all: a prompt that was
+    /// already up when the user attached is a prompt the gate knows.
+    #[test]
+    fn a_prompt_already_on_the_pane_when_the_stream_is_enrolled_reaches_the_row_and_the_gate() {
+        use tauminus_app::ports::TerminalEvent;
+        let (app, _scratch, _tmux, events) = app("agent-first-redraw");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let row = |event: &Value| event["kind"] == "row" && event["row"]["key"] == started;
+        let state = tauri::Manager::state::<AgentsState>(&app);
+
+        let (to_app, session, stream_id) = begin_agent_stream(&app, Quiet);
+        // The redraw arrives first, and the attach takes a while to finish.
+        to_app
+            .try_send(TerminalEvent::Output(
+                "\u{1b}[2J\u{1b}[HDo you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n\r\n Esc to cancel\r\n"
+                    .as_bytes()
+                    .to_vec(),
+            ))
+            .unwrap();
+        std::thread::park_timeout(std::time::Duration::from_millis(200));
+        enroll_agent_stream(&app, &key, session, &stream_id);
+        wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["activity"] == "needsInput")
+        });
+        let gated = state.sessions.gate(&[session]);
+        assert_eq!(gated.skipped.len(), 1);
+        assert_eq!(
+            gated.skipped[0].refusal,
+            tauminus_domain::agent_gate::Refusal::NeedsInput
+        );
+    }
+
+    /// A view that closed ends the session without a word to the sink: the
+    /// row detaches through the refused output, with the real pump.
+    #[test]
+    fn a_view_that_refuses_output_detaches_the_row_through_the_real_pump() {
+        use tauminus_app::ports::TerminalEvent;
+        struct Refuses;
+        impl tauminus_app::ports::OutputSink for Refuses {
+            fn send_output(&self, _batch: Vec<u8>) -> Result<(), tauminus_app::ports::SinkClosed> {
+                Err(tauminus_app::ports::SinkClosed)
+            }
+            fn send_exit(&self, _code: Option<u32>) {}
+        }
+        let (app, _scratch, _tmux, events) = app("agent-refused-output");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let row = |event: &Value| event["kind"] == "row" && event["row"]["key"] == started;
+        let (to_app, session, stream_id) = begin_agent_stream(&app, Refuses);
+        enroll_agent_stream(&app, &key, session, &stream_id);
+        wait_for(&events, |seen| {
+            seen.iter().any(|e| row(e) && e["row"]["attached"] == true)
+        });
+        to_app
+            .try_send(TerminalEvent::Output(b"hello\r\n".to_vec()))
+            .unwrap();
+        wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["attached"] == false && e["row"]["stale"] == true)
+        });
+    }
+
     /// A session that is not an agent's is no business of the records, and an
     /// agent session found by its marker without a record gets one.
     #[test]
@@ -1031,11 +1133,25 @@ mod runtime {
             RuntimeId::parse("$9").unwrap(),
         );
         state
-            .enroll_stream(&manager, &key, None, open(false), size)
+            .enroll_stream(
+                &manager,
+                &key,
+                None,
+                open(false),
+                &tauminus_app::agents::StreamHandle::default(),
+                size,
+            )
             .unwrap();
         assert_eq!(state.sessions.rows(), []);
         state
-            .enroll_stream(&manager, &key, None, open(true), size)
+            .enroll_stream(
+                &manager,
+                &key,
+                None,
+                open(true),
+                &tauminus_app::agents::StreamHandle::default(),
+                size,
+            )
             .unwrap();
         let rows = state.sessions.rows();
         assert_eq!(rows.len(), 1);
