@@ -22,6 +22,7 @@ import { fakeVault } from "@/ipc/fake-vault.ts";
 import type {
   FilesClient,
   ForwardsClient,
+  HostLinkClient,
   HostView,
   LinkView,
   SessionClient,
@@ -90,6 +91,8 @@ function makeShell(
     settings?: SettingsClient;
     files?: FilesClient;
     forwards?: ForwardsClient;
+    hosts?: HostView[];
+    hostLinks?: HostLinkClient;
   } = {},
 ) {
   const settings = options.settings ?? fakeSettings();
@@ -104,9 +107,20 @@ function makeShell(
     minimizeSetting: () => minChoice,
   });
 
+  const hostsClient = fakeHosts();
+  if (options.hosts) {
+    const seeded = options.hosts;
+    hostsClient.list = async () => ({
+      hosts: seeded,
+      groups: [],
+      order: seeded.map((h) => h.id),
+    });
+  }
+
   const shell = new AppShell({
     sessions,
-    hosts: fakeHosts(),
+    hosts: hostsClient,
+    ...(options.hostLinks ? { hostLinks: options.hostLinks } : {}),
     vault: fakeVault(),
     ...(options.files ? { files: options.files } : {}),
     ...(options.forwards ? { forwards: options.forwards } : {}),
@@ -903,5 +917,86 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
     await userEvent.click(page.getByRole("button", { name: "Keep running" }));
 
     await expect.element(page.getByRole("button", { name: "Restore down" })).toBeVisible();
+  });
+
+  it("retains confirmed Herdr runtime before the first Quit and does not revive older tmux after a failed rescan", async () => {
+    const herdrHost = makeHost("h-herdr-early", "early-herdr");
+    const listeners = new Map<string, (view: LinkView) => void>();
+    const hostLinks: HostLinkClient = {
+      subscribe(id, status) {
+        listeners.set(id, status);
+        return () => {
+          listeners.delete(id);
+        };
+      },
+      async reconnect() {},
+      async cancel() {},
+      async disable() {},
+    };
+
+    const { shell } = makeShell({ hosts: [herdrHost], hostLinks });
+    await shell.hosts.load();
+    await expect.poll(() => listeners.has("h-herdr-early")).toBe(true);
+
+    // Host connects with Herdr, then goes unreachable BEFORE Quit is ever opened.
+    listeners.get("h-herdr-early")?.({
+      kind: "connected",
+      runtimes: ["herdr"],
+      observedMs: 1_700_000_000_000,
+    });
+    listeners.get("h-herdr-early")?.({
+      kind: "unreachable",
+      sinceMs: 1_700_000_060_000,
+      reason: "lost link",
+    });
+
+    const earlyImpact = shell.quitImpact(() => "17:01");
+    expect(earlyImpact.unknown).toEqual([
+      {
+        hostId: "h-herdr-early",
+        hostName: "early-herdr",
+        runtime: "herdr",
+        text: "last seen 17:01, state unknown until reconnect",
+      },
+    ]);
+
+    // After a clean scan at t=2000 confirms tmux stopped, a later failed scan
+    // must NOT revive the older t=1000 connection snapshot as "keeps running".
+    const flappedTmuxHost: HostView = { ...makeHost("h-flap", "flap-tmux"), joinsTmux: true };
+    const failedAfterStop = computeQuitImpact({
+      tabs: [],
+      specOf: () => undefined,
+      hosts: [flappedTmuxHost],
+      links: new Map<string, LinkView>([
+        ["h-flap", { kind: "connected", runtimes: ["tmux"], observedMs: 1_000 }],
+      ]),
+      inventory: new Map([
+        [
+          "h-flap",
+          {
+            scanning: false,
+            error: undefined,
+            view: {
+              scanning: false,
+              scannedMs: 2_000,
+              runtimes: [{ kind: "tmux", state: "notRunning", version: "3.4" }],
+              sessions: [],
+              skipped: 0,
+              unassigned: 0,
+              new: 0,
+              failure: {
+                kind: "timeout",
+                message: "rescan timed out",
+                atMs: 3_000,
+              },
+            },
+          },
+        ],
+      ]),
+      activeForwards: 0,
+      transfers: [],
+    });
+    expect(failedAfterStop.keeping).toHaveLength(0);
+    expect(failedAfterStop.unknown).toHaveLength(0);
   });
 });

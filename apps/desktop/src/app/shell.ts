@@ -533,8 +533,9 @@ export class AppShell {
         (error: unknown) => console.warn("lifecycle status failed", error),
       );
     }
+    this.#syncHostLinks();
     this.hosts.subscribe(() => {
-      if (this.#state.quitDialogOpen) this.#syncHostLinks();
+      this.#syncHostLinks();
     });
     this.legacy = new LegacyBridge(() => this.focusActivePane());
     this.legacy.whenClosed("sync", () => {
@@ -2979,7 +2980,7 @@ export class AppShell {
                 : undefined;
             if (runtime) {
               const updated = new Map(lastConfirmedRuntimes);
-              updated.set(id, { runtime, observedMs: Date.now() });
+              updated.set(id, { runtime, observedMs: link.observedMs ?? Date.now() });
               lastConfirmedRuntimes = updated;
             }
           }
@@ -3049,8 +3050,6 @@ export class AppShell {
   closeQuitDialog(): void {
     if (!this.#state.quitDialogOpen) return;
     this.#stopQuitRefresh();
-    for (const unsub of this.#linkUnsubs.values()) unsub();
-    this.#linkUnsubs.clear();
     this.#set({
       ...this.#state,
       quitDialogOpen: false,
@@ -3061,8 +3060,6 @@ export class AppShell {
 
   confirmQuit(): void {
     this.#stopQuitRefresh();
-    for (const unsub of this.#linkUnsubs.values()) unsub();
-    this.#linkUnsubs.clear();
     this.#set({
       ...this.#state,
       quitDialogOpen: false,

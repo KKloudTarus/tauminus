@@ -349,6 +349,10 @@ pub(crate) enum LinkView {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[specta(optional)]
         runtimes: Vec<String>,
+        /// Unix millisecond timestamp when this connection snapshot was observed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[specta(optional)]
+        observed_ms: Option<f64>,
     },
     StateUnavailable {
         reason: String,
@@ -391,7 +395,15 @@ impl From<LinkStatus> for LinkView {
                 if matches!(snapshot.tmux, TmuxSessionScan::Sessions(_)) {
                     runtimes.push("tmux".into());
                 }
-                Self::Connected { runtimes }
+                let observed_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| u64::try_from(d.as_millis()).ok())
+                    .map(milliseconds);
+                Self::Connected {
+                    runtimes,
+                    observed_ms,
+                }
             }
             LinkStatus::StateUnavailable(state) => Self::StateUnavailable {
                 reason: state.reason,

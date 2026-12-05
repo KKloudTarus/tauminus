@@ -11,6 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -30,6 +31,9 @@ pub(crate) const TRAY_ID: &str = "main-tray";
 pub(crate) const TRAY_MENU_SHOW: &str = "tray.show";
 /// Tray menu item that opens the Quit confirmation dialog.
 pub(crate) const TRAY_MENU_QUIT: &str = "tray.quit";
+/// Maximum wait for an off-thread Linux tray probe before falling back to minimize.
+#[cfg(target_os = "linux")]
+pub(crate) const TRAY_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Chosen `workspace.closeButton` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +72,38 @@ pub(crate) enum TrayMenuAction {
     Quit,
 }
 
+/// State of the `StatusNotifierWatcher` service on the Linux session D-Bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux StatusNotifier states")
+)]
+pub(crate) enum SniWatcherState {
+    /// No `StatusNotifierWatcher` owns the D-Bus name.
+    Absent,
+    /// A watcher is running (e.g. KDE Plasma without a System Tray widget),
+    /// but `IsStatusNotifierHostRegistered` is `false`.
+    WatcherWithoutHost,
+    /// A watcher is running and at least one display host is registered.
+    HostRegistered,
+}
+
+/// State of the legacy X11 `XEmbed` system tray selection on Linux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux XEmbed tray variants")
+)]
+pub(crate) enum XEmbedTray {
+    /// No window owns `_NET_SYSTEM_TRAY_S<screen>`.
+    Absent,
+    /// Owned by an XEmbed-to-SNI proxy (such as KDE's `xembedsniproxy`), which
+    /// cannot display icons on its own without a registered SNI host.
+    SniProxy,
+    /// Owned by a standalone legacy system tray.
+    Standalone,
+}
+
 /// Resolves what Close does given the user's setting and whether a usable tray host exists.
 pub(crate) const fn decide_close(setting: CloseSetting, tray_available: bool) -> CloseAction {
     match setting {
@@ -88,42 +124,33 @@ pub(crate) const fn decide_minimize(
     }
 }
 
-/// State of the legacy X11 `XEmbed` system tray selection on Linux.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(target_os = "linux", test)),
-    allow(dead_code, reason = "Linux XEmbed tray variants")
-)]
-pub(crate) enum XEmbedTray {
-    /// No window owns `_NET_SYSTEM_TRAY_S<screen>`.
-    Absent,
-    /// Owned by an XEmbed-to-SNI proxy (such as KDE's `xembedsniproxy`), which
-    /// cannot display icons on its own without a registered SNI host.
-    SniProxy,
-    /// Owned by a standalone legacy system tray.
-    Standalone,
-}
-
 /// Pure decision for whether the desktop environment offers a usable system tray.
 ///
-/// On macOS and Windows a tray is part of the OS shell. On Linux, constructing
-/// an appindicator icon can succeed even when a `StatusNotifier` watcher has no
-/// registered display host and only KDE's `xembedsniproxy` owns the `XEmbed`
-/// selection. Require either a registered SNI host or a standalone `XEmbed` tray.
+/// On macOS and Windows a tray is part of the OS shell. On Linux:
+/// - If a `StatusNotifier` display host is registered -> usable (`true`).
+/// - If a `StatusNotifier` watcher is running with **no** registered host
+///   (such as Kubuntu/KDE without a System Tray widget, where `xembedsniproxy`
+///   owns the `XEmbed` selection with an unnamed window) -> NOT usable (`false`),
+///   because `libappindicator` registers with the SNI watcher and displays nothing.
+/// - Only when no SNI watcher exists at all does a standalone (non-proxy)
+///   `XEmbed` tray selection owner count as usable.
 pub(crate) const fn detect_tray_host_available(
     is_linux: bool,
-    has_sni_host: bool,
+    sni: SniWatcherState,
     xembed: XEmbedTray,
 ) -> bool {
     if !is_linux {
         return true;
     }
-    has_sni_host || matches!(xembed, XEmbedTray::Standalone)
+    match sni {
+        SniWatcherState::HostRegistered => true,
+        SniWatcherState::WatcherWithoutHost => false,
+        SniWatcherState::Absent => matches!(xembed, XEmbedTray::Standalone),
+    }
 }
 
-/// Returns `true` when an `XEmbed` selection owner's `WM_CLASS` or `WM_NAME`
-/// identifies an XEmbed-to-SNI proxy (such as KDE's `xembedsniproxy`), which
-/// cannot display tray icons on its own without a registered SNI host.
+/// Returns `true` when an `XEmbed` selection owner's `WM_CLASS`, `WM_NAME`, or
+/// process name identifies an XEmbed-to-SNI proxy (such as KDE's `xembedsniproxy`).
 #[cfg_attr(
     not(any(target_os = "linux", test)),
     allow(dead_code, reason = "Linux tray probe")
@@ -140,15 +167,26 @@ pub(crate) fn is_xembed_proxy_window(class_or_name: &str) -> bool {
     not(any(target_os = "linux", test)),
     allow(dead_code, reason = "Linux tray probe")
 )]
-pub(crate) fn parse_dbus_bool_property(output: &str) -> bool {
-    output.contains("boolean true")
+pub(crate) fn parse_dbus_bool_property(output: &str) -> Option<bool> {
+    if output.contains("boolean true")
         || output.contains("(<true>,)")
         || output.contains("(true,)")
         || output.trim() == "b true"
+    {
+        Some(true)
+    } else if output.contains("boolean false")
+        || output.contains("(<false>,)")
+        || output.contains("(false,)")
+        || output.trim() == "b false"
+    {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn sni_host_registered(bus_name: &str) -> bool {
+fn probe_sni_watcher(bus_name: &str) -> SniWatcherState {
     use std::process::Command;
 
     if let Ok(out) = Command::new("dbus-send")
@@ -157,6 +195,7 @@ fn sni_host_registered(bus_name: &str) -> bool {
             &format!("--dest={bus_name}"),
             "--type=method_call",
             "--print-reply=literal",
+            "--reply-timeout=400",
             "/StatusNotifierWatcher",
             "org.freedesktop.DBus.Properties.Get",
             &format!("string:{bus_name}"),
@@ -164,14 +203,21 @@ fn sni_host_registered(bus_name: &str) -> bool {
         ])
         .output()
         && out.status.success()
+        && let Some(registered) = parse_dbus_bool_property(&String::from_utf8_lossy(&out.stdout))
     {
-        return parse_dbus_bool_property(&String::from_utf8_lossy(&out.stdout));
+        return if registered {
+            SniWatcherState::HostRegistered
+        } else {
+            SniWatcherState::WatcherWithoutHost
+        };
     }
 
     if let Ok(out) = Command::new("gdbus")
         .args([
             "call",
             "--session",
+            "--timeout",
+            "1",
             "--dest",
             bus_name,
             "--object-path",
@@ -183,13 +229,19 @@ fn sni_host_registered(bus_name: &str) -> bool {
         ])
         .output()
         && out.status.success()
+        && let Some(registered) = parse_dbus_bool_property(&String::from_utf8_lossy(&out.stdout))
     {
-        return parse_dbus_bool_property(&String::from_utf8_lossy(&out.stdout));
+        return if registered {
+            SniWatcherState::HostRegistered
+        } else {
+            SniWatcherState::WatcherWithoutHost
+        };
     }
 
     if let Ok(out) = Command::new("busctl")
         .args([
             "--user",
+            "--timeout=400ms",
             "get-property",
             bus_name,
             "/StatusNotifierWatcher",
@@ -198,11 +250,16 @@ fn sni_host_registered(bus_name: &str) -> bool {
         ])
         .output()
         && out.status.success()
+        && let Some(registered) = parse_dbus_bool_property(&String::from_utf8_lossy(&out.stdout))
     {
-        return parse_dbus_bool_property(&String::from_utf8_lossy(&out.stdout));
+        return if registered {
+            SniWatcherState::HostRegistered
+        } else {
+            SniWatcherState::WatcherWithoutHost
+        };
     }
 
-    false
+    SniWatcherState::Absent
 }
 
 /// Checks whether a legacy X11 `XEmbed` system tray owns the
@@ -252,30 +309,67 @@ fn xembed_tray_status() -> XEmbedTray {
         .map(|reply| String::from_utf8_lossy(&reply.value).into_owned())
         .unwrap_or_default();
     if is_xembed_proxy_window(&wm_class) || is_xembed_proxy_window(&wm_name) {
-        XEmbedTray::SniProxy
-    } else {
-        XEmbedTray::Standalone
+        return XEmbedTray::SniProxy;
     }
+
+    // Also inspect `_NET_WM_PID` -> `/proc/<pid>/comm` for unnamed proxy windows.
+    if let Ok(pid_atom) = conn.intern_atom(true, b"_NET_WM_PID")
+        && let Ok(pid_reply) = pid_atom.reply()
+        && pid_reply.atom != x11rb::NONE
+        && let Ok(prop) = conn.get_property(false, owner, pid_reply.atom, AtomEnum::CARDINAL, 0, 1)
+        && let Ok(prop_reply) = prop.reply()
+        && let Some(pid) = prop_reply.value32().and_then(|mut iter| iter.next())
+        && let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        && is_xembed_proxy_window(&comm)
+    {
+        return XEmbedTray::SniProxy;
+    }
+
+    XEmbedTray::Standalone
 }
 
 /// Probes whether the current OS session provides a usable tray host.
 pub(crate) fn probe_tray_host() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let has_sni_host = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
-            && (sni_host_registered("org.kde.StatusNotifierWatcher")
-                || sni_host_registered("org.freedesktop.StatusNotifierWatcher"));
-        let xembed = if has_sni_host {
-            XEmbedTray::Absent
+        let sni = if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+            match probe_sni_watcher("org.kde.StatusNotifierWatcher") {
+                SniWatcherState::Absent => {
+                    probe_sni_watcher("org.freedesktop.StatusNotifierWatcher")
+                }
+                state => state,
+            }
         } else {
-            xembed_tray_status()
+            SniWatcherState::Absent
         };
-        detect_tray_host_available(true, has_sni_host, xembed)
+        let xembed = if matches!(sni, SniWatcherState::Absent) {
+            xembed_tray_status()
+        } else {
+            XEmbedTray::Absent
+        };
+        detect_tray_host_available(true, sni, xembed)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        detect_tray_host_available(false, false, XEmbedTray::Absent)
+        detect_tray_host_available(false, SniWatcherState::Absent, XEmbedTray::Absent)
     }
+}
+
+/// Runs a blocking tray probe off the UI thread with a strict timeout.
+/// Returns `false` if the probe hangs or times out (safe fallback to minimize).
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux bounded tray probe")
+)]
+pub(crate) async fn probe_with_timeout<F>(probe: F, timeout: Duration) -> bool
+where
+    F: FnOnce() -> bool + Send + 'static,
+{
+    tokio::time::timeout(timeout, tokio::task::spawn_blocking(probe))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false)
 }
 
 /// Maps a tray menu item identifier to its action.
@@ -372,17 +466,26 @@ impl std::fmt::Debug for LifecycleState {
 
 impl LifecycleState {
     /// Updates tray availability and notifies the main webview when it changes.
-    pub(crate) fn set_tray_status(&self, available: bool, linux_fallback: bool) {
+    ///
+    /// Returns `true` when the window was hidden in the tray and the tray just
+    /// disappeared, signalling that the caller must recover the window to the
+    /// taskbar so the user is never stranded without a Show action.
+    pub(crate) fn set_tray_status(&self, available: bool, linux_fallback: bool) -> bool {
         let prev_available = self.tray_available.swap(available, Ordering::SeqCst);
         let prev_fallback = self
             .linux_tray_fallback
             .swap(linux_fallback, Ordering::SeqCst);
+        let recover_hidden = !available && self.in_tray.swap(false, Ordering::SeqCst);
+        if recover_hidden {
+            let _ = self.send(LifecycleEvent::RestoredFromTray);
+        }
         if prev_available != available || prev_fallback != linux_fallback {
             let _ = self.send(LifecycleEvent::TrayAvailabilityChanged {
                 tray_available: available,
                 linux_tray_fallback: linux_fallback,
             });
         }
+        recover_hidden
     }
 
     pub(crate) fn tray_available(&self) -> bool {
@@ -449,14 +552,15 @@ impl LifecycleState {
 
 /// Builds the OS system tray icon with `Show` and `Quit` menu entries.
 ///
-/// On Linux, verifies that a `StatusNotifier` host is registered or a legacy
+/// On Linux, verifies that a `StatusNotifier` host is registered or a standalone
 /// `XEmbed` tray selection owner exists before marking the tray usable;
 /// otherwise records `tray_available = false` and `linux_tray_fallback = true`
 /// so Close minimizes instead of hiding into an invisible tray.
 pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
     if !probe_tray_host() {
         tracing::info!("no usable system tray host detected; falling back to minimize");
-        app.state::<LifecycleState>()
+        let _ = app
+            .state::<LifecycleState>()
             .set_tray_status(false, cfg!(target_os = "linux"));
         return;
     }
@@ -465,7 +569,8 @@ pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
         Ok(item) => item,
         Err(error) => {
             tracing::warn!(%error, "could not build tray Show item");
-            app.state::<LifecycleState>()
+            let _ = app
+                .state::<LifecycleState>()
                 .set_tray_status(false, cfg!(target_os = "linux"));
             return;
         }
@@ -474,7 +579,8 @@ pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
         Ok(item) => item,
         Err(error) => {
             tracing::warn!(%error, "could not build tray Quit item");
-            app.state::<LifecycleState>()
+            let _ = app
+                .state::<LifecycleState>()
                 .set_tray_status(false, cfg!(target_os = "linux"));
             return;
         }
@@ -483,7 +589,8 @@ pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
         Ok(menu) => menu,
         Err(error) => {
             tracing::warn!(%error, "could not build tray menu");
-            app.state::<LifecycleState>()
+            let _ = app
+                .state::<LifecycleState>()
                 .set_tray_status(false, cfg!(target_os = "linux"));
             return;
         }
@@ -524,25 +631,26 @@ pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
 
     match builder.build(app) {
         Ok(_tray) => {
-            app.state::<LifecycleState>().set_tray_status(true, false);
+            let _ = app.state::<LifecycleState>().set_tray_status(true, false);
             #[cfg(target_os = "linux")]
             spawn_linux_tray_monitor(app.handle().clone());
         }
         Err(error) => {
             tracing::warn!(%error, "system tray is unavailable; falling back to minimize");
-            app.state::<LifecycleState>()
+            let _ = app
+                .state::<LifecycleState>()
                 .set_tray_status(false, cfg!(target_os = "linux"));
         }
     }
 }
 
 /// Polls Linux tray host availability periodically while the app runs so
-/// tooltips and Settings update promptly if the desktop tray disappears.
+/// tooltips and Settings update promptly if the desktop tray disappears, and
+/// returns an already-hidden window to the taskbar on tray loss.
 #[cfg(target_os = "linux")]
 fn spawn_linux_tray_monitor<R: Runtime>(app: AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
-        // Skip the immediate tick; setup_tray just probed.
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
         interval.tick().await;
         loop {
             interval.tick().await;
@@ -550,10 +658,14 @@ fn spawn_linux_tray_monitor<R: Runtime>(app: AppHandle<R>) {
             if lifecycle.is_quitting() {
                 break;
             }
-            let available = tokio::task::spawn_blocking(probe_tray_host)
-                .await
-                .unwrap_or(false);
-            lifecycle.set_tray_status(available, !available);
+            let available = probe_with_timeout(probe_tray_host, TRAY_PROBE_TIMEOUT).await;
+            if lifecycle.set_tray_status(available, !available)
+                && let Some(window) = app.get_webview_window("main")
+            {
+                // Tray disappeared while hidden: bring the window back to the taskbar.
+                let _ = window.show();
+                let _ = window.minimize();
+            }
         }
     });
 }
@@ -583,21 +695,37 @@ pub(crate) fn hide_to_tray<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindo
     state.send(LifecycleEvent::HiddenToTray);
 }
 
-/// Verifies tray availability before hiding; on Linux re-checks the live tray host
-/// and publishes `TrayAvailabilityChanged` if it disappeared.
-fn tray_usable_now(lifecycle: &LifecycleState) -> bool {
-    if !lifecycle.tray_available() {
-        return false;
-    }
+/// Hides the window to tray, verifying Linux tray availability off the UI thread
+/// with a bounded timeout so an unresponsive D-Bus watcher never stalls the UI.
+fn hide_to_tray_or_minimize<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
     #[cfg(target_os = "linux")]
-    if !probe_tray_host() {
-        lifecycle.set_tray_status(false, true);
-        return false;
+    {
+        let app = app.clone();
+        let window = window.clone();
+        tauri::async_runtime::spawn(async move {
+            let available = probe_with_timeout(probe_tray_host, TRAY_PROBE_TIMEOUT).await;
+            let lifecycle = app.state::<LifecycleState>();
+            if available {
+                hide_to_tray(&app, &window);
+            } else {
+                let _ = lifecycle.set_tray_status(false, true);
+                if let Err(error) = window.minimize() {
+                    tracing::warn!(%error, "could not minimize window on tray fallback");
+                }
+            }
+        });
     }
-    true
+    #[cfg(not(target_os = "linux"))]
+    {
+        hide_to_tray(app, window);
+    }
 }
 
 /// Handles an OS-level or header Close request according to `workspace.closeButton`.
+///
+/// Never blocks the native UI thread with D-Bus probes: Quit and already-known
+/// fallback paths run immediately, and Linux tray verification runs off-thread
+/// with a bounded fallback.
 pub(crate) fn handle_close_request<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
     let lifecycle = app.state::<LifecycleState>();
     if lifecycle.is_quitting() {
@@ -605,19 +733,18 @@ pub(crate) fn handle_close_request<R: Runtime>(app: &AppHandle<R>, window: &Webv
         return;
     }
     let setting = read_close_setting(&app.state::<Settings>());
-    let tray_ready = tray_usable_now(&lifecycle);
-    match decide_close(setting, tray_ready) {
-        CloseAction::HideToTray => hide_to_tray(app, window),
-        CloseAction::MinimizeFallback => {
-            if let Err(error) = window.minimize() {
-                tracing::warn!(%error, "could not minimize window on tray fallback");
-            }
-        }
+    match decide_close(setting, lifecycle.tray_available()) {
         CloseAction::AskQuit => {
             // Keep the window open and queue the request if the view has not
             // registered its lifecycle channel yet.
             let _ = lifecycle.request_quit();
         }
+        CloseAction::MinimizeFallback => {
+            if let Err(error) = window.minimize() {
+                tracing::warn!(%error, "could not minimize window on tray fallback");
+            }
+        }
+        CloseAction::HideToTray => hide_to_tray_or_minimize(app, window),
     }
 }
 
@@ -691,12 +818,11 @@ pub(crate) fn app_window_minimize<R: Runtime>(
         ));
     };
     let setting = read_minimize_setting(&settings);
-    let tray_ready = tray_usable_now(&lifecycle);
-    match decide_minimize(setting, tray_ready) {
-        MinimizeAction::HideToTray => hide_to_tray(&app, &window),
+    match decide_minimize(setting, lifecycle.tray_available()) {
         MinimizeAction::Taskbar => window
             .minimize()
             .map_err(|e| CommandError::new(ErrorCode::Unavailable, e.to_string()))?,
+        MinimizeAction::HideToTray => hide_to_tray_or_minimize(&app, &window),
     }
     Ok(())
 }
@@ -821,25 +947,48 @@ mod tests {
     }
 
     #[test]
-    fn linux_tray_availability_distinguishes_registered_host_xembed_proxy_and_no_host() {
+    fn linux_tray_availability_rejects_kde_watcher_without_host_even_with_unnamed_xembed_owner() {
         // Non-Linux OSes provide a native shell tray.
-        assert!(detect_tray_host_available(false, false, XEmbedTray::Absent));
+        assert!(detect_tray_host_available(
+            false,
+            SniWatcherState::Absent,
+            XEmbedTray::Absent
+        ));
         // Linux with a registered StatusNotifier host.
-        assert!(detect_tray_host_available(true, true, XEmbedTray::Absent));
-        // Linux with a standalone XEmbed tray (not a proxy).
         assert!(detect_tray_host_available(
             true,
-            false,
-            XEmbedTray::Standalone
+            SniWatcherState::HostRegistered,
+            XEmbedTray::Absent
         ));
-        // Linux where KDE's xembedsniproxy owns the selection, but no SNI host is registered.
+        // Kubuntu/KDE without a System Tray widget: SNI watcher exists without a host,
+        // and xembedsniproxy owns _NET_SYSTEM_TRAY_S0 with an unnamed window.
         assert!(!detect_tray_host_available(
             true,
-            false,
+            SniWatcherState::WatcherWithoutHost,
+            XEmbedTray::Standalone
+        ));
+        assert!(!detect_tray_host_available(
+            true,
+            SniWatcherState::WatcherWithoutHost,
             XEmbedTray::SniProxy
         ));
-        // Linux with a watcher running but no registered host and no XEmbed owner.
-        assert!(!detect_tray_host_available(true, false, XEmbedTray::Absent));
+        // Standalone XEmbed tray when no SNI watcher is running.
+        assert!(detect_tray_host_available(
+            true,
+            SniWatcherState::Absent,
+            XEmbedTray::Standalone
+        ));
+        // No SNI watcher and only an XEmbed proxy or no tray at all.
+        assert!(!detect_tray_host_available(
+            true,
+            SniWatcherState::Absent,
+            XEmbedTray::SniProxy
+        ));
+        assert!(!detect_tray_host_available(
+            true,
+            SniWatcherState::Absent,
+            XEmbedTray::Absent
+        ));
 
         assert!(is_xembed_proxy_window("xembedsniproxy\0xembedsniproxy\0"));
         assert!(is_xembed_proxy_window("XEmbedSNIProxy"));
@@ -848,37 +997,63 @@ mod tests {
     }
 
     #[test]
-    fn dbus_property_parser_rejects_watcher_without_registered_host() {
-        assert!(parse_dbus_bool_property("   variant       boolean true\n"));
-        assert!(parse_dbus_bool_property("(<true>,)\n"));
-        assert!(parse_dbus_bool_property("b true\n"));
-        // Watcher exists, but IsStatusNotifierHostRegistered is false.
-        assert!(!parse_dbus_bool_property(
-            "   variant       boolean false\n"
-        ));
-        assert!(!parse_dbus_bool_property("(<false>,)\n"));
-        assert!(!parse_dbus_bool_property("b false\n"));
-        assert!(!parse_dbus_bool_property(""));
+    fn dbus_property_parser_distinguishes_true_false_and_error() {
+        assert_eq!(
+            parse_dbus_bool_property("   variant       boolean true\n"),
+            Some(true)
+        );
+        assert_eq!(parse_dbus_bool_property("(<true>,)\n"), Some(true));
+        assert_eq!(parse_dbus_bool_property("b true\n"), Some(true));
+        assert_eq!(
+            parse_dbus_bool_property("   variant       boolean false\n"),
+            Some(false)
+        );
+        assert_eq!(parse_dbus_bool_property("(<false>,)\n"), Some(false));
+        assert_eq!(parse_dbus_bool_property("b false\n"), Some(false));
+        assert_eq!(parse_dbus_bool_property(""), None);
     }
 
     #[test]
-    fn tray_availability_change_notifies_attached_channel() {
+    fn tray_loss_while_hidden_signals_window_recovery_and_notifies_view() {
         let state = LifecycleState::default();
-        state.set_tray_status(true, false);
+        assert!(!state.set_tray_status(true, false));
 
         let (channel, seen) = capture_channel();
         state.set_channel(channel);
-        assert!(seen.lock().unwrap().is_empty());
+        state.set_in_tray(true);
 
-        // Tray host disappears while the window is visible.
-        state.set_tray_status(false, true);
+        // Tray host disappears while the window is hidden in the tray.
+        assert!(state.set_tray_status(false, true));
+        assert!(!state.in_tray());
         assert_eq!(
             *seen.lock().unwrap(),
-            vec![LifecycleEvent::TrayAvailabilityChanged {
-                tray_available: false,
-                linux_tray_fallback: true,
-            }]
+            vec![
+                LifecycleEvent::RestoredFromTray,
+                LifecycleEvent::TrayAvailabilityChanged {
+                    tray_available: false,
+                    linux_tray_fallback: true,
+                },
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn unresponsive_tray_watcher_falls_back_within_timeout() {
+        let fast = probe_with_timeout(|| true, Duration::from_millis(200)).await;
+        assert!(fast);
+
+        // Simulate a hung D-Bus call by blocking on a channel that stays open until after timeout.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let hanging = probe_with_timeout(
+            move || {
+                let _ = rx.recv();
+                true
+            },
+            Duration::from_millis(40),
+        )
+        .await;
+        drop(tx);
+        assert!(!hanging);
     }
 
     #[test]

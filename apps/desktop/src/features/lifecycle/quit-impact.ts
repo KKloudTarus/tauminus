@@ -117,14 +117,40 @@ function hasSettledCleanInventory(inventory: HostInventory | undefined): boolean
   );
 }
 
+function inventoryHasRunning(
+  view: NonNullable<HostInventory["view"]>,
+  kind: PersistentRuntime,
+): boolean {
+  const hasSessions = view.sessions.length > 0;
+  return view.runtimes.some(
+    (r) => r.kind === kind && (r.state === "running" || (r.state !== "absent" && hasSessions)),
+  );
+}
+
 /**
- * Affirmative current runtime evidence for a connected host, evaluated per runtime:
+ * Whether `inventory.view` represents an observation made at or after the
+ * connection's initial runtime snapshot (`link.observedMs`), so a newer scan
+ * (even if a later scan failed while retaining `view` from the last good scan)
+ * is never overridden by an older connection snapshot.
+ */
+function inventoryIsNewerOrEqual(
+  link: Extract<LinkView, { kind: "connected" }>,
+  view: NonNullable<HostInventory["view"]>,
+): boolean {
+  if (view.scannedMs == null) return true;
+  if (link.observedMs == null) return true;
+  return view.scannedMs >= link.observedMs;
+}
+
+/**
+ * Affirmative current runtime evidence for a connected host, evaluated per
+ * runtime and ordered by observation time:
  * - **Herdr:** confirmed by the live connection's `HostSnapshot` (`link.runtimes`)
  *   or by a settled clean inventory scan reporting Herdr running.
- * - **tmux:** when a settled clean inventory scan exists, it is authoritative
- *   (so a newer no-server rescan overrides an older connection snapshot). While
- *   a rescan is in flight (`inventory.scanning === true`), stale pre-disconnect
- *   inventory is never treated as confirmed.
+ * - **tmux:** ordered by timestamp between `inventory.view.scannedMs` and
+ *   `link.observedMs`. A newer clean scan confirming no tmux server overrides
+ *   an older connection snapshot, and a subsequent failed scan never revives
+ *   the older snapshot as confirmed.
  */
 function confirmedRunningRuntime(
   link: LinkView | undefined,
@@ -134,30 +160,26 @@ function confirmedRunningRuntime(
 
   const linkRuntimes = link.runtimes ?? [];
   const settledClean = hasSettledCleanInventory(inventory);
-  const view = settledClean ? inventory?.view : undefined;
-  const hasSessions = (view?.sessions.length ?? 0) > 0;
+  const cleanView = settledClean ? inventory?.view : undefined;
 
   // Herdr: verified from the live connection snapshot or settled clean inventory.
-  if (
-    linkRuntimes.includes("herdr") ||
-    view?.runtimes.some(
-      (r) => r.kind === "herdr" && (r.state === "running" || (r.state !== "absent" && hasSessions)),
-    )
-  ) {
+  if (linkRuntimes.includes("herdr") || (cleanView && inventoryHasRunning(cleanView, "herdr"))) {
     return "herdr";
   }
 
-  // tmux: a settled clean inventory scan is the freshest authority and overrides
-  // any earlier connection snapshot if tmux stopped while SSH stayed up.
-  if (view) {
-    const tmuxRunning = view.runtimes.some(
-      (r) => r.kind === "tmux" && (r.state === "running" || (r.state !== "absent" && hasSessions)),
-    );
-    return tmuxRunning ? "tmux" : undefined;
+  // tmux: while a rescan is running, wait for it rather than claiming confirmed.
+  if (inventory?.scanning) return undefined;
+
+  // If the latest inventory scan failed, never revive an older connection snapshot
+  // as confirmed running.
+  if (inventory?.error || inventory?.view?.failure) {
+    return undefined;
   }
 
-  // While a rescan is running after reconnect, wait for it rather than claiming confirmed.
-  if (inventory?.scanning) return undefined;
+  // Compare settled clean inventory against the connection snapshot by timestamp.
+  if (cleanView && inventoryIsNewerOrEqual(link, cleanView)) {
+    return inventoryHasRunning(cleanView, "tmux") ? "tmux" : undefined;
+  }
 
   if (linkRuntimes.includes("tmux")) return "tmux";
   return undefined;
@@ -197,9 +219,13 @@ function confirmedNoRunningServer(
 ): boolean {
   if (link?.kind !== "connected") return false;
   if ((link.runtimes ?? []).includes("herdr")) return false;
-  if (!hasSettledCleanInventory(inventory)) return false;
+  if (inventory?.scanning) return false;
   const view = inventory?.view;
   if (!view || view.sessions.length > 0) return false;
+  // Even if a later scan failed (attaching `view.failure`), a prior good scan
+  // at or after `link.observedMs` that confirmed no server is still newer than
+  // the initial connection snapshot.
+  if (!inventoryIsNewerOrEqual(link, view)) return false;
   return !view.runtimes.some(
     (r) => (r.kind === "tmux" || r.kind === "herdr") && r.state === "running",
   );
