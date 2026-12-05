@@ -77,6 +77,9 @@ it("returns only metadata for fake binary and oversized diffs", async () => {
 it("rejects unknown paths and distinguishes clean tracked files from missing paths", async () => {
   const git = new FakeGitClient();
   await expect(git.diff("demo", "missing.txt")).rejects.toMatchObject({
+    code: "git_file_absent",
+  });
+  await expect(git.diff("demo", "../missing.txt")).rejects.toMatchObject({
     code: "invalid_argument",
   });
   await git.stage("demo", ["conflict.txt"]);

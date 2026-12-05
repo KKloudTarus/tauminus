@@ -352,6 +352,94 @@ fn patch_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
+/// The full object names Git computed for the two sides of this patch.
+pub fn diff_blob_pair(output: &[u8]) -> Option<&[u8]> {
+    patch_lines(output)
+        .skip_while(|line| !line.starts_with(b"diff --git "))
+        .take_while(|line| !line.starts_with(b"@@"))
+        .find_map(|line| line.strip_prefix(b"index "))?
+        .split(u8::is_ascii_whitespace)
+        .next()
+        .filter(|pair| {
+            [40, 64].into_iter().any(|width| {
+                pair.len() == 2 * width + 2
+                    && &pair[width..width + 2] == b".."
+                    && pair[..width]
+                        .iter()
+                        .chain(&pair[width + 2..])
+                        .all(u8::is_ascii_hexdigit)
+            })
+        })
+}
+
+/// Recover each snapshot's bounded raw header directly from Git's line records.
+/// A later hunk alone is insufficient when a key header lies outside the patch.
+pub fn diff_snapshot_headers(
+    output: &[u8],
+    all_context: bool,
+    truncated: bool,
+) -> Option<[Vec<u8>; 2]> {
+    // A capped final record may end in the middle of its first substantive line.
+    let complete = if truncated {
+        &output[..=output.iter().rposition(|&b| b == b'\n')?]
+    } else {
+        output
+    };
+    let mut lines = patch_lines(complete);
+    let (mut old, mut new) = lines.find_map(hunk_ranges)?;
+    if old.line > 1 || new.line > 1 {
+        return None;
+    }
+    let mut headers = [Vec::new(), Vec::new()];
+    for line in lines {
+        if line == b"\\ No newline at end of file" || (old.remaining == 0 && new.remaining == 0) {
+            if old.remaining == 0 && new.remaining == 0 {
+                break;
+            }
+            continue;
+        }
+        let (&prefix, body) = line.split_first()?;
+        if !matches!(prefix, b'-' | b'+' | b' ') {
+            return None;
+        }
+        for (include, range, header) in
+            [(prefix != b'+', &mut old, 0), (prefix != b'-', &mut new, 1)]
+        {
+            if include {
+                range.take().ok()?;
+                let head = &mut headers[header];
+                head.extend(
+                    body.iter()
+                        .copied()
+                        .chain(std::iter::once(b'\n'))
+                        .take(512 - head.len()),
+                );
+            }
+        }
+        if headers
+            .iter()
+            .all(|h| crate::project_files::key_header_complete(h))
+        {
+            break;
+        }
+    }
+    let pair = diff_blob_pair(output);
+    for (side, header) in headers.iter().enumerate() {
+        let absent = pair.is_some_and(|ids| {
+            let width = ids.len() / 2 - 1;
+            let start = side * (width + 2);
+            ids[start..start + width].iter().all(|b| *b == b'0')
+        });
+        let complete = absent
+            || (all_context && !truncated)
+            || crate::project_files::key_header_complete(header);
+        if !complete {
+            return None;
+        }
+    }
+    Some(headers)
+}
+
 fn binary_marker(line: &[u8]) -> bool {
     line == b"GIT binary patch"
         || (line.starts_with(b"Binary files ") && line.ends_with(b" differ"))

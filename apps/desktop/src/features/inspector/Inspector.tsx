@@ -33,10 +33,10 @@ import {
 } from "./tree.ts";
 import { useFileActions } from "./file-actions.tsx";
 import { ChangesPanel } from "./ChangesPanel.tsx";
-import type { GitClient } from "@/ipc/git.ts";
+import type { GitClient, GitStatusView } from "@/ipc/git.ts";
 import "./inspector.css";
 
-const norm = (path: string) => path.replaceAll("\\", "/").replace(/\/$/u, "");
+import { gitRoot } from "./git-root.ts";
 
 export function Inspector({
   store,
@@ -44,7 +44,9 @@ export function Inspector({
   shell,
   visible,
   editor,
+  onOpenFile,
 }: {
+  onOpenFile?: () => void;
   store: InspectorStore;
   project: ProjectView | undefined;
   shell: AppShell;
@@ -121,6 +123,7 @@ export function Inspector({
           shell={shell}
           visible={active}
           refreshContext={() => setContextTick((t) => t + 1)}
+          {...(onOpenFile ? { onOpenFile } : {})}
           {...(editor ? { editor } : {})}
         />
       )}
@@ -142,7 +145,9 @@ function TreePane({
   visible,
   refreshContext,
   editor,
+  onOpenFile,
 }: {
+  onOpenFile?: () => void;
   gitClient: GitClient | undefined;
   refreshContext: () => void;
   tree: ProjectTree;
@@ -155,7 +160,7 @@ function TreePane({
   const state = useSyncExternalStore(tree.subscribe, tree.getSnapshot);
   const panelId = useId();
   const [changesError, setChangesError] = useState("Checking Git repository...");
-  const [repositoryRoot, setRepositoryRoot] = useState<string>();
+  const [repository, setRepository] = useState<GitStatusView>();
   const probeRevision = useRef({ revision: 0 });
   const probeRepository = useCallback(async () => {
     const revision = ++probeRevision.current.revision;
@@ -167,7 +172,7 @@ function TreePane({
     try {
       const status = await gitClient.status(tree.project.id, "manual");
       if (revision === probeRevision.current.revision) {
-        setRepositoryRoot(status.stale ? undefined : status.repoRoot);
+        setRepository(status.stale ? undefined : status);
         setChangesError("");
       }
     } catch (error) {
@@ -256,6 +261,7 @@ function TreePane({
       return;
     }
     setPreview(undefined);
+    onOpenFile?.();
     editor.open({
       projectId: tree.project.id,
       projectName: tree.project.name,
@@ -469,7 +475,7 @@ function TreePane({
     [state.git, state.changes],
   );
   const openDiff = (file: string) => {
-    const repo = repositoryRoot;
+    const repo = repository?.repoRoot;
     if (!gitClient) {
       setPreview({ path: file, diff: true });
       return;
@@ -478,14 +484,17 @@ function TreePane({
       shell.toast(changesError || "Refresh Git status to open this diff.");
       return;
     }
-    const full = norm(tree.project.path) + "/" + file;
-    const prefix = norm(repo) + "/";
+    const full = gitRoot(tree.project.path) + "/" + file;
+    const prefix = gitRoot(repo) + "/";
     if (!full.startsWith(prefix)) {
       shell.toast("The file is outside this Git repository.");
       return;
     }
-    shell.workspace.openDiff(tree.project, full.slice(prefix.length), "head", file);
-    if (editor) void editor.close(tree.project.id);
+    const repoPath = full.slice(prefix.length);
+    const conflict = repository?.entries.find(
+      (entry) => entry.exactPath && entry.path === repoPath && entry.state === "conflicted",
+    );
+    shell.workspace.openDiff(tree.project, repoPath, conflict ? "unstaged" : "head", file);
   };
   const navigate = useRef({ reveal: revealTree, diff: (_file: string) => {} });
   useEffect(() => {

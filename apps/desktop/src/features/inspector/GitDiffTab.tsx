@@ -45,6 +45,7 @@ export function GitDiffTab({
   }, []);
   useEffect(() => {
     let ticket = 0;
+    let verifiedFile = false;
     const read = () => {
       const current = ++ticket;
       void git
@@ -52,6 +53,7 @@ export function GitDiffTab({
         .then((value) => {
           if (current === ticket) {
             const next = value.content;
+            verifiedFile = value.path === path;
             setMetadata(value.metadata ?? []);
             hunks.current = next.kind === "patch" ? next.hunks : [];
             setContent(next.kind === "patch" ? { kind: "patch", stats: next.stats } : next);
@@ -59,8 +61,20 @@ export function GitDiffTab({
           }
         })
         .catch((failure: unknown) => {
-          if (current === ticket)
+          if (current !== ticket) return;
+          if (
+            verifiedFile &&
+            failure instanceof Error &&
+            "code" in failure &&
+            failure.code === "git_file_absent"
+          ) {
+            hunks.current = [];
+            setMetadata([]);
+            setContent({ kind: "empty" });
+            setError("");
+          } else {
             setError(failure instanceof Error ? failure.message : "Diff unavailable.");
+          }
         });
     };
     read();

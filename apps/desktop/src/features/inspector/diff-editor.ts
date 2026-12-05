@@ -110,11 +110,17 @@ export async function mountDiff(
     section.style.minHeight = "";
     const old = hunk.lines.filter((l) => l.oldLine !== null);
     const next = hunk.lines.filter((l) => l.newLine !== null);
-    const doc = (lines: typeof old) => lines.map((l) => l.text).join("\n");
+    const doc = (lines: typeof old) =>
+      Text.of(lines.length ? lines.map((line) => line.text) : [""]);
+    const original = doc(old);
+    const modified = doc(next);
     // CodeMirror represents both an empty document and a single empty line
     // as "". It also cannot distinguish two equal line bodies whose only
     // change is a final newline once joined. Render those Git records directly.
-    if (doc(old) === doc(next) && hunk.lines.some((line) => line.kind !== "context")) {
+    if (
+      hunk.lines.some((line) => line.kind !== "context" && line.noNewline) ||
+      (original.eq(modified) && hunk.lines.some((line) => line.kind !== "context"))
+    ) {
       const grid = document.createElement("div");
       grid.className = wide ? "diff-exact split" : "diff-exact";
       if (wide) {
@@ -136,17 +142,16 @@ export async function mountDiff(
     }
     const numbers = (lines: typeof old, side: "oldLine" | "newLine") =>
       lineNumbers({ formatNumber: (n) => String(lines[n - 1]?.[side] ?? "") });
-    const original = Text.of(old.length ? old.map((l) => l.text) : [""]);
     const comparison = wide
       ? new MergeView({
           parent: section,
-          a: { doc: doc(old), extensions: [base, numbers(old, "oldLine")] },
-          b: { doc: doc(next), extensions: [base, numbers(next, "newLine")] },
+          a: { doc: original, extensions: [base, numbers(old, "oldLine")] },
+          b: { doc: modified, extensions: [base, numbers(next, "newLine")] },
           gutter: true,
         })
       : new EditorView({
           parent: section,
-          doc: doc(next),
+          doc: modified,
           extensions: [
             base,
             gutter({

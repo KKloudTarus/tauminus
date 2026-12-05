@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { EditorPane } from "@/features/editor/EditorPane.tsx";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
 import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
@@ -109,6 +109,10 @@ export function Root({
     editor?.subscribe ?? noSubscribe,
     () => project !== undefined && editor?.getSnapshot().docs.has(project.id) === true,
   );
+  const diffKey = active?.diff ? JSON.stringify([active.id, active.diff.revision]) : undefined;
+  const [fileOverDiff, setFileOverDiff] = useState<string>();
+  if (fileOverDiff && fileOverDiff !== diffKey) setFileOverDiff(undefined);
+  const suspended = diffKey !== undefined && fileOverDiff !== diffKey;
   const diffProject = active?.diff
     ? projects.projects.find((p) => p.id === active.project)
     : undefined;
@@ -249,6 +253,7 @@ export function Root({
               project={project}
               shell={shell}
               visible={!startOpen}
+              onOpenFile={() => setFileOverDiff(diffKey)}
               {...(editor ? { editor } : {})}
             />
           ) : undefined
@@ -300,7 +305,7 @@ export function Root({
           <FirstLaunchHint shell={shell} />
           <div data-work-area className="relative min-h-0 min-w-0 flex-1 overflow-hidden p-2">
             {/* Under an open file the sessions keep running, out of reach of focus. */}
-            <div className="contents" inert={editing}>
+            <div className="contents" inert={editing && !suspended}>
               {active?.diff && inspector?.git ? (
                 diffProject?.path === active.diff.root && diffProject.host === active.host ? (
                   <GitDiffTab
@@ -325,6 +330,7 @@ export function Root({
                               .then((context) => {
                                 if (
                                   workspace.activeTab?.id !== active.id ||
+                                  workspace.activeTab?.diff?.revision !== active.diff?.revision ||
                                   !shell.projects
                                     .getSnapshot()
                                     .projects.some(
@@ -335,6 +341,7 @@ export function Root({
                                     )
                                 )
                                   return;
+                                setFileOverDiff(diffKey);
                                 editor.open({
                                   projectId: diffProject.id,
                                   projectName: diffProject.name,
@@ -415,7 +422,14 @@ export function Root({
                 <EmptyState shell={shell} chord={chord} />
               )}
             </div>
-            {editor && <EditorPane store={editor} projectId={project?.id} shell={shell} />}
+            {editor && (
+              <EditorPane
+                suspended={suspended}
+                store={editor}
+                projectId={project?.id}
+                shell={shell}
+              />
+            )}
           </div>
         </div>
       </Frame>

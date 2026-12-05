@@ -124,7 +124,15 @@ export class FakeGitClient implements GitClient {
           !this.#tracked.get(projectId)?.has(path) &&
           !entries.some((candidate) => candidate.path === path || candidate.origPath === path)
         ) {
-          throw invalid("Git path does not identify a file");
+          const directory = [
+            ...(this.#tracked.get(projectId) ?? []),
+            ...entries.map((candidate) => candidate.path),
+          ].some((filePath) => filePath.startsWith(path + "/"));
+          if (directory) throw invalid("Git path identifies a directory");
+          throw new SessionCommandError({
+            code: "git_file_absent",
+            message: "Git path does not identify a file",
+          });
         }
         return { ...diff, content: { kind: "empty" } };
       }

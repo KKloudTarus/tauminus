@@ -542,6 +542,29 @@ async fn diff_propagates_connection_loss_and_timeout() {
 }
 
 #[tokio::test]
+async fn diff_rejects_a_different_snapshot_when_reading_omitted_context() {
+    let patch = |new_oid: &str, at: u32| {
+        ok(format!(
+            "1\t1\tfile\n\ndiff --git a/file b/file\nindex {OLD_HEAD}..{new_oid} 100644\n--- a/file\n+++ b/file\n@@ -{at} +{at} @@\n-before\n+after\n"
+        ).as_bytes())
+    };
+    let (exec, git, id, scope) = setup([
+        ("status", ok(b"")),
+        ("status", ok(b"")),
+        ("check-attr", diff_attributes("file", "unspecified")),
+        ("diff", patch(NEW_HEAD, 15)),
+        ("diff", patch("cccccccccccccccccccccccccccccccccccccccc", 1)),
+    ]);
+    assert_eq!(
+        git.diff(&id, &scope, "file", DiffScope::Staged).await,
+        Err(GitError::Unavailable(
+            "Git content changed while reading the diff.".into()
+        ))
+    );
+    assert!(exec.replies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn failed_diff_preserves_passive_command_bounds_and_policy() {
     let (exec, git, id, scope) = setup([
         ("status", ok(b"")),
@@ -2228,7 +2251,7 @@ async fn diff_and_stage_still_work_when_untracked_files_truncate_full_status() {
     let head = ok(format!("{OLD_HEAD}\n").as_bytes());
     let no_index = output(
         1,
-        b"1\t0\t/dev/null => fresh.txt\n\ndiff --git a/fresh.txt b/fresh.txt\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/fresh.txt\n@@ -0,0 +1 @@\n+hello\n",
+        b"1\t0\t/dev/null => fresh.txt\n\ndiff --git a/fresh.txt b/fresh.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111\n--- /dev/null\n+++ b/fresh.txt\n@@ -0,0 +1 @@\n+hello\n",
         b"",
     );
     let (exec, git, id, scope) = setup([

@@ -280,8 +280,8 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     scope: GitDiffScopeSpec = "head",
     editorPath?: string,
     options?: TabOptions,
-  ): void {
-    if (this.#disposed) return;
+  ): string | undefined {
+    if (this.#disposed) return undefined;
     const existing = this.#snapshot.tabs.find(
       (tab) =>
         tab.project === project.id &&
@@ -293,9 +293,6 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       if (existing.diff)
         this.#replaceTab({
           ...existing,
-          ...(this.activeTab && this.activeTab.id !== existing.id
-            ? { opener: this.activeTab.id }
-            : {}),
           diff: {
             ...existing.diff,
             scope,
@@ -304,10 +301,10 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
           },
         });
       this.activateTab(existing.id);
-      return;
+      return existing.id;
     }
     const id = this.#id("diff");
-    this.#add({ host: project.host, project: project.id, kind: "diff" }, pane(id), id, {
+    return this.#add({ host: project.host, project: project.id, kind: "diff" }, pane(id), id, {
       name: path.split("/").at(-1) + " - Diff",
       ...options,
       diff: {
@@ -318,6 +315,13 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
         revision: 0,
       },
     });
+  }
+
+  restoreDiffOpener(id: string, opener?: string) {
+    const tab = this.#byId.get(id);
+    if (!tab?.diff) return;
+    const { opener: previous, ...rest } = tab;
+    if (previous !== opener) this.#replaceTab(opener === undefined ? rest : { ...rest, opener });
   }
 
   newTab(placement: Placement, spec?: S, options?: TabOptions): Opened {
@@ -669,7 +673,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     return paneId;
   }
 
-  #add(placement: Placement, root: LayoutNode, focused: PaneId, options?: TabOptions): void {
+  #add(placement: Placement, root: LayoutNode, focused: PaneId, options?: TabOptions): string {
     const name = tabName(options?.name ?? "");
     let existing = this.#snapshot;
     const reserved = options?.savedId;
@@ -702,6 +706,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       ...(opener === undefined ? {} : { opener }),
     };
     this.#update({ tabs: [...this.#snapshot.tabs, tab], activeTabId: tab.id });
+    return tab.id;
   }
 
   #disposePane(paneId: PaneId): void {

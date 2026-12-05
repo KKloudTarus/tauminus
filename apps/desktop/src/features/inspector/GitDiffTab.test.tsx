@@ -72,7 +72,7 @@ it("shows host coordinates across two hunks and switches at the width of the dif
     oldCount: 2,
     newCount: 2,
     lines: [
-      { kind: "context" as const, oldLine: old, newLine: next, text: "shared", noNewline: false },
+      { kind: "context" as const, oldLine: old, newLine: next, text: "shared\r", noNewline: false },
       {
         kind: "deletion" as const,
         oldLine: old + 1,
@@ -117,6 +117,11 @@ it("shows host coordinates across two hunks and switches at the width of the dif
   await expect.element(view.getByText(hunks[1]!.header, { exact: true })).toBeVisible();
   expect(document.querySelectorAll(".diff-coordinates")[1]?.textContent).toContain("41\t53");
   expect(document.querySelectorAll(".diff-coordinates")[1]?.textContent).toContain("42\t");
+  expect(
+    [...document.querySelectorAll(".cm-deletedChunk")].every(
+      (el) => !el.textContent.includes("shared"),
+    ),
+  ).toBe(true);
   expect(readDiff).toHaveBeenCalledOnce();
 });
 
@@ -239,7 +244,13 @@ it.each(["unified", "split"])(
         newCount: 1,
         lines: [
           { kind: "deletion" as const, oldLine: 7, newLine: null, text: "last", noNewline: true },
-          { kind: "addition" as const, oldLine: null, newLine: 7, text: "last", noNewline: false },
+          {
+            kind: "addition" as const,
+            oldLine: null,
+            newLine: 7,
+            text: "replaced",
+            noNewline: false,
+          },
         ],
       },
     ];
@@ -269,7 +280,7 @@ it.each(["unified", "split"])(
       ["diff-record addition", mode === "split" ? "1" : "\t1", ""],
       ["diff-record deletion", mode === "split" ? "4" : "4\t", ""],
       ["diff-record deletion", mode === "split" ? "7" : "7\t", "last"],
-      ["diff-record addition", mode === "split" ? "7" : "\t7", "last"],
+      ["diff-record addition", mode === "split" ? "7" : "\t7", "replaced"],
     ]);
     expect(panel.querySelectorAll("small")).toHaveLength(1);
     expect(
@@ -277,3 +288,56 @@ it.each(["unified", "split"])(
     ).toBe(true);
   },
 );
+
+it("refreshes an open staged deletion after an external commit and keeps connection failures visible", async () => {
+  const git = new FakeGitClient();
+  const before = await git.status("p", "manual");
+  const path = "removed.txt";
+  let committed = false;
+  let offline = false;
+  let projectRemoved = false;
+  const entry = { path, state: "deleted" as const, origPath: null, exactPath: true, staged: true };
+  vi.spyOn(git, "status").mockImplementation(async () => ({
+    ...before,
+    entries: committed ? [] : [entry],
+    branch: { ...before.branch, oid: committed ? "2222222" : before.branch.oid },
+  }));
+  vi.spyOn(git, "diff").mockImplementation(async () => {
+    if (projectRemoved) throw Object.assign(new Error("Project removed"), { code: "not_found" });
+    if (offline) throw Object.assign(new Error("Connection lost"), { code: "connect_failed" });
+    if (committed) throw Object.assign(new Error("File absent"), { code: "git_file_absent" });
+    return {
+      path,
+      origPath: null,
+      metadata: ["deleted file mode 100644"],
+      content: { kind: "patch", hunks: [], stats: { additions: 0, deletions: 1, binary: false } },
+    };
+  });
+  const noop = vi.fn<() => void>();
+  const view = await render(
+    <>
+      <ChangesPanel
+        git={git}
+        project="p"
+        projectRoot="/demo"
+        toast={noop}
+        open={noop}
+        reveal={noop}
+        onUnavailable={noop}
+      />
+      <GitDiffTab git={git} project="p" path={path} scope="staged" />
+    </>,
+  );
+  await expect.element(view.getByText("deleted file mode 100644")).toBeVisible();
+  committed = true;
+  await view.getByRole("button", { name: "Refresh" }).click();
+  await expect.element(view.getByText("Working tree clean")).toBeVisible();
+  await expect.element(view.getByText("No staged changes. The index matches HEAD.")).toBeVisible();
+  offline = true;
+  await view.getByRole("button", { name: "Refresh" }).click();
+  await expect.element(view.getByRole("alert")).toHaveTextContent("Connection lost");
+  offline = false;
+  projectRemoved = true;
+  await view.getByRole("button", { name: "Refresh" }).click();
+  await expect.element(view.getByRole("alert")).toHaveTextContent("Project removed");
+});

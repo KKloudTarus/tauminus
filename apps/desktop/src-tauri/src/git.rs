@@ -410,6 +410,7 @@ impl From<GitError> for CommandError {
     fn from(error: GitError) -> Self {
         let code = match error {
             GitError::NotARepository => ErrorCode::NotARepository,
+            GitError::FileNotFound => ErrorCode::GitFileAbsent,
             GitError::NothingStaged | GitError::OperationInProgress(_) => ErrorCode::NotAllowed,
             GitError::EmptyCommitMessage
             | GitError::InvalidCommitMessage

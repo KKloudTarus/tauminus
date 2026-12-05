@@ -1184,7 +1184,7 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  A request was sent and its result is not known. It is never repeated
  *  by itself.
  */
-"unconfirmed" | "internal" | "not_a_repository";
+"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent";
 
 export type ExitFilterSpec = "any" | "success" | "failure";
 

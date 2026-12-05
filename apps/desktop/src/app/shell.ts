@@ -2187,6 +2187,8 @@ export class AppShell {
       }
     };
     let active: string | undefined;
+    const restoredIds = new Map<string, string>();
+    const diffOpeners = new Map<string, string | undefined>();
     let skipped = 0;
     const unreadableIds = new Set(loaded?.unreadableTabs ?? []);
     const opened: string[] = [];
@@ -2208,7 +2210,7 @@ export class AppShell {
           notBack.push(tab.id);
           continue;
         }
-        this.workspace.openDiff(
+        const id = this.workspace.openDiff(
           { id: tab.projectId, host: tab.hostId, path: document.root },
           document.path,
           scope,
@@ -2220,9 +2222,16 @@ export class AppShell {
             ...(document.opener ? { opener: document.opener } : {}),
           },
         );
-        opened.push(tab.id);
-        usable.push(tab.id);
-        if (tab.id === loaded?.workspace.activeTab) active = tab.id;
+        if (id === undefined) {
+          skipped++;
+          notBack.push(tab.id);
+          continue;
+        }
+        restoredIds.set(tab.id, id);
+        diffOpeners.set(id, document.opener ?? undefined);
+        opened.push(id);
+        usable.push(id);
+        if (tab.id === loaded?.workspace.activeTab) active = id;
         continue;
       }
       const template = templateOf(tab.tree, (launch) => open(launch, placement));
@@ -2235,6 +2244,7 @@ export class AppShell {
       ) {
         const id = this.workspace.activeTab?.id;
         if (id !== undefined) {
+          restoredIds.set(tab.id, id);
           opened.push(id);
           if (unreadableIds.has(tab.id)) notBack.push(tab.id);
           else usable.push(id);
@@ -2245,6 +2255,8 @@ export class AppShell {
         notBack.push(tab.id);
       }
     }
+    for (const [id, opener] of diffOpeners)
+      this.workspace.restoreDiffOpener(id, opener ? restoredIds.get(opener) : undefined);
     if (active) this.workspace.activateTab(active);
     this.#openingSaved = false;
     const shown = this.workspace.activeTab;
