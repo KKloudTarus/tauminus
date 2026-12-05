@@ -614,3 +614,113 @@ fn the_tab_hears_dns_for_a_local_name_and_unknown_cause_over_ssh() {
         "The remote host did not answer; the cause is not known over SSH, so a DNS failure cannot be told from a stopped service."
     );
 }
+
+/// A guard for port 41000 that records what it reports.
+fn guard() -> (Guard, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let guard = Guard::new(41_000, move |url| sink.lock().unwrap().push(url.to_owned()));
+    (guard, seen)
+}
+
+fn url(text: &str) -> tauri::Url {
+    text.parse().unwrap_or_else(|e| panic!("{text}: {e}"))
+}
+
+#[test]
+fn a_navigation_to_the_preview_origin_passes_unreported() {
+    let (guard, seen) = guard();
+    for text in [
+        "about:blank",
+        "http://127.0.0.1:41000",
+        "http://127.0.0.1:41000/a/b?c=d#e",
+        // The engine's parser reads these as the same address and port,
+        // which is the listener of this preview.
+        "http://2130706433:41000/",
+        "http://0x7f000001:41000/",
+        "http://0177.0.0.1:41000/",
+        "http://127.1:41000/",
+        "http://127.0.0.1.:41000/",
+        // A backslash is a slash for an http URL, so this is a path.
+        "http://127.0.0.1:41000\\@evil.test/",
+    ] {
+        assert!(guard.navigation(&url(text)), "{text}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_navigation_off_the_preview_origin_is_blocked_and_reported() {
+    let (guard, seen) = guard();
+    let blocked = [
+        // Other hosts, a redirect target, other ports.
+        "http://internal.example/",
+        "http://127.0.0.1:41001/",
+        "http://127.0.0.1/",
+        "http://127.0.0.1:410/",
+        // Names and literals of the same machine.
+        "http://localhost:41000/",
+        "http://localhost.:41000/",
+        "http://[::1]:41000/",
+        "http://[::ffff:127.0.0.1]:41000/",
+        "http://[::ffff:7f00:1]:41000/",
+        "http://0.0.0.0:41000/",
+        "http://127.0.0.2:41000/",
+        // A user part, in front of the right host or the wrong one.
+        "http://127.0.0.1:41000@evil.test/",
+        "http://127.0.0.1@evil.test:41000/",
+        "http://user:pw@127.0.0.1:41000/",
+        "http://user@127.0.0.1:41000/",
+        // Other schemes.
+        "https://127.0.0.1:41000/",
+        "file:///etc/passwd",
+        "data:text/html,x",
+        "blob:http://127.0.0.1:41000/x",
+        "javascript:alert(1)",
+        "ipc://localhost/session_open",
+        "asset://localhost/x",
+        "tauri://localhost/",
+        "http://tauri.localhost/",
+        "http://localhost:1420/",
+        "about:srcdoc",
+    ];
+    for text in blocked {
+        assert!(!guard.navigation(&url(text)), "{text}");
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), blocked.len(), "every refusal is reported");
+    assert!(seen.iter().all(|u| u.len() <= 200 + 4));
+}
+
+#[test]
+fn a_popup_and_a_download_are_always_refused_and_reported() {
+    use tauri::Wry;
+    let (guard, seen) = guard();
+    // Even the preview's own origin: a popup is never opened.
+    for text in ["http://127.0.0.1:41000/", "https://example.test/"] {
+        assert!(matches!(
+            guard.new_window::<Wry>(&url(text)),
+            NewWindowResponse::Deny
+        ));
+    }
+    let mut destination = PathBuf::from("/tmp/x");
+    let file = url("http://127.0.0.1:41000/report.pdf");
+    let requested = DownloadEvent::Requested {
+        url: file.clone(),
+        destination: &mut destination,
+    };
+    assert!(!guard.download(&requested));
+    assert!(!guard.download(&DownloadEvent::Finished {
+        url: file,
+        path: None,
+        success: false,
+    }));
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [
+            "http://127.0.0.1:41000/",
+            "https://example.test/",
+            "http://127.0.0.1:41000/report.pdf"
+        ]
+    );
+}

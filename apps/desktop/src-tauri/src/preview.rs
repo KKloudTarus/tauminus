@@ -176,6 +176,51 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What the engine asks of a preview view, decided without the engine so
+/// a test can ask it the same questions. Every answer fails closed: a URL
+/// that is not exactly the preview's origin is refused and reported, a
+/// popup and a download are always refused. The engine hands over a parsed
+/// and normalised URL, so a decimal, hex or short spelling of 127.0.0.1
+/// arrives as `127.0.0.1` and a `user@` part arrives as a user. O(URL
+/// length) per question.
+pub(crate) struct Guard {
+    port: u16,
+    blocked: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+impl Guard {
+    pub(crate) fn new(port: u16, blocked: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        Self {
+            port,
+            blocked: Box::new(blocked),
+        }
+    }
+
+    /// A top-level navigation, a redirect or a frame the engine reports.
+    /// Allowed only for `about:blank` and this preview's own origin.
+    pub(crate) fn navigation(&self, url: &tauri::Url) -> bool {
+        if allow_navigation(self.port, url.as_str()) {
+            return true;
+        }
+        (self.blocked)(url.as_str());
+        false
+    }
+
+    /// `window.open` and `target=_blank`: always refused, reported.
+    pub(crate) fn new_window<R: Runtime>(&self, url: &tauri::Url) -> NewWindowResponse<R> {
+        (self.blocked)(url.as_str());
+        NewWindowResponse::Deny
+    }
+
+    /// A download: never saved, reported when requested.
+    pub(crate) fn download(&self, event: &DownloadEvent<'_>) -> bool {
+        if let DownloadEvent::Requested { url, .. } = event {
+            (self.blocked)(url.as_str());
+        }
+        false
+    }
+}
+
 struct View {
     port: u16,
     data: PathBuf,
@@ -243,15 +288,16 @@ impl<R: Runtime> PreviewHost for TauriPreviewHost<R> {
         // The root too, so the leaf's name is not listable by others.
         create_private_dir(&self.root).map_err(host_error)?;
         create_private_dir(&config.data_directory).map_err(host_error)?;
-        let blocked = {
+        let guard = Arc::new(Guard::new(port, {
             let events = Arc::clone(&events);
-            move |url: &str| {
+            move |url| {
                 events(PreviewEvent::Blocked {
                     url: report_url(url),
                 });
             }
-        };
-        let (on_navigation, on_window, on_download) = (blocked.clone(), blocked.clone(), blocked);
+        }));
+        let (on_navigation, on_window, on_download) =
+            (Arc::clone(&guard), Arc::clone(&guard), guard);
         let builder = WebviewBuilder::new(
             &config.label,
             WebviewUrl::External("about:blank".parse().map_err(host_error)?),
@@ -260,24 +306,9 @@ impl<R: Runtime> PreviewHost for TauriPreviewHost<R> {
         .data_directory(config.data_directory.clone())
         .devtools(config.devtools)
         .disable_drag_drop_handler()
-        .on_navigation(move |url| {
-            if allow_navigation(port, url.as_str()) {
-                true
-            } else {
-                on_navigation(url.as_str());
-                false
-            }
-        })
-        .on_new_window(move |url, _| {
-            on_window(url.as_str());
-            NewWindowResponse::Deny
-        })
-        .on_download(move |_, event| {
-            if let DownloadEvent::Requested { url, .. } = event {
-                on_download(url.as_str());
-            }
-            false
-        })
+        .on_navigation(move |url| on_navigation.navigation(url))
+        .on_new_window(move |url, _| on_window.new_window(&url))
+        .on_download(move |_, event| on_download.download(&event))
         .on_permission_request(|_, _| PermissionResponse::Deny);
         let scale = window.scale_factor().map_err(host_error)?;
         let size = window.inner_size().map_err(host_error)?;
