@@ -2166,7 +2166,10 @@ async fn a_pane_whose_attach_failed_or_was_cancelled_stays_paused() {
             )
             .await
             .unwrap_or_else(|e| panic!("{step:?}: {e:?}"));
-        world.sessions.close(session).unwrap();
+        // Closed and waited for, so its slot of the one the table has is back:
+        // the next attach would otherwise find the table full, and return
+        // before the point it is stopped at.
+        world.sessions.close_and_wait(session).await.unwrap();
         until("hidden again", || {
             life_of(&control, 2) == Some(Life::Hidden)
         })
