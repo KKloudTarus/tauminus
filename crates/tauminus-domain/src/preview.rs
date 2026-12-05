@@ -305,6 +305,9 @@ fn judge(head: &[u8], policy: HeadPolicy) -> Result<HeadInfo, Refusal> {
             // Also a space before the colon.
             return Err(Refusal::new(C::Syntax, 400));
         }
+        if name.contains(&b'_') {
+            overrides |= underscore_override(name)?;
+        }
         if name.eq_ignore_ascii_case(b"host") {
             hosts.push(value);
         } else if name.eq_ignore_ascii_case(b"content-length") {
@@ -346,6 +349,38 @@ fn judge(head: &[u8], policy: HeadPolicy) -> Result<HeadInfo, Refusal> {
         _ => return Err(Refusal::new(C::Syntax, 400)),
     };
     Ok(HeadInfo { body, upgrade })
+}
+
+/// How an underscore in a header name is judged. A parser that treats `_`
+/// as `-` and ignores case (CGI and Rack style environments) reads
+/// `Content_Length` as `Content-Length`. This check does not, so a name
+/// that differs from a framing header or Sec-Fetch-Site only by that is
+/// refused, and one that spells a method override header still counts as an
+/// override. `Ok(true)` is an override, `Ok(false)` is any other name.
+/// Host, Upgrade and Origin have no hyphen, so no underscore spelling can
+/// alias them. O(name length).
+fn underscore_override(name: &[u8]) -> Result<bool, Refusal> {
+    const WATCHED: [&[u8]; 3] = [b"content-length", b"transfer-encoding", b"sec-fetch-site"];
+    const OVERRIDES: [&[u8]; 3] = [
+        b"x-http-method-override",
+        b"x-method-override",
+        b"x-http-method",
+    ];
+    let dashed: Vec<u8> = name
+        .iter()
+        .map(|b| {
+            if *b == b'_' {
+                b'-'
+            } else {
+                b.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    if WATCHED.contains(&dashed.as_slice()) {
+        Err(Refusal::new(RefusalClass::Syntax, 400))
+    } else {
+        Ok(OVERRIDES.contains(&dashed.as_slice()))
+    }
 }
 
 /// Exactly one Host header, naming this listener.

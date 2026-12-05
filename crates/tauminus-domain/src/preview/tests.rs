@@ -83,6 +83,75 @@ fn another_host_is_421_and_the_refused_value_is_kept_clean() {
 }
 
 #[test]
+fn a_host_that_only_looks_like_the_previews_is_421() {
+    // The match is exact apart from case and optional whitespace. An
+    // address that resolves to 127.0.0.1 some other way is another Host.
+    for host in [
+        "127.0.0.1.:41000",
+        "127.0.0.1:041000",
+        "127.0.0.1:41000:1",
+        "127.0.0.1:41000,evil.test",
+        "127.0.0.1:41000 evil.test",
+        "127.0.0.1:",
+        "127.1:41000",
+        "0x7f.0.0.1:41000",
+        "0177.0.0.1:41000",
+        "2130706433:41000",
+        "[::ffff:127.0.0.1]:41000",
+        "[::1]:41000",
+        "[0:0:0:0:0:0:0:1]:41000",
+        "localhost.:41000",
+        "LOCALHOST:41000",
+        "a@127.0.0.1:41000",
+        "127.0.0.1:41000/",
+        "",
+    ] {
+        let r = refusal(&get(host), policy());
+        assert_eq!(
+            (r.class, r.status),
+            (RefusalClass::Host, Some(421)),
+            "{host:?}"
+        );
+    }
+    // The header name matches in any case, and a repeat is 400 whatever
+    // the second value names.
+    let lower = format!("GET / HTTP/1.1\r\nhOsT: 127.0.0.1:{PORT}\r\n\r\n");
+    passes(lower.as_bytes(), policy());
+    let mixed =
+        format!("GET / HTTP/1.1\r\nhost: 127.0.0.1:{PORT}\r\nHOST: 127.0.0.1:{PORT}\r\n\r\n");
+    assert_eq!(status(mixed.as_bytes()), Some(400));
+    let split = format!("GET / HTTP/1.1\r\nHost: evil.test\r\nHost: 127.0.0.1:{PORT}\r\n\r\n");
+    assert_eq!(status(split.as_bytes()), Some(400));
+}
+
+#[test]
+fn an_underscore_spelling_of_a_watched_header_is_refused() {
+    // CGI and Rack style parsers read `Content_Length` as `Content-Length`.
+    // This check does not, so the head would be framed two ways.
+    for name in [
+        "Content_Length",
+        "content_length",
+        "Transfer_Encoding",
+        "TRANSFER_ENCODING",
+        "Sec_Fetch_Site",
+    ] {
+        let head = request("POST", &format!("{name}: 4\r\n"));
+        let r = refusal(&head, policy());
+        assert_eq!(
+            (r.class, r.status),
+            (RefusalClass::Syntax, Some(400)),
+            "{name}"
+        );
+    }
+    let smuggle = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nContent_Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    assert_eq!(status(smuggle.as_bytes()), Some(400));
+    // Other names with an underscore are the page's own business.
+    passes(&request("GET", "X_Request_Id: 7\r\n"), policy());
+}
+
+#[test]
 fn a_missing_or_repeated_host_is_400() {
     assert_eq!(status(b"GET / HTTP/1.1\r\nAccept: */*\r\n\r\n"), Some(400));
     let two = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nHost: 127.0.0.1:{PORT}\r\n\r\n");
@@ -716,6 +785,8 @@ fn a_prod_host_refuses_a_read_that_carries_a_write() {
         "X-HTTP-Method-Override",
         "x-method-override",
         "X-Http-Method",
+        "X_HTTP_Method_Override",
+        "x_method_override",
     ] {
         refused(request("GET", &format!("{name}: DELETE\r\n")));
     }
