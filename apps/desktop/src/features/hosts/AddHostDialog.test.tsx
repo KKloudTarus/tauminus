@@ -756,6 +756,51 @@ describe("Add host, Connection", () => {
     await expect.element(button("Work key")).toBeVisible();
   });
 
+  it("names the Connections default whose vault password a Password try sends first", async () => {
+    const deploy: IdentityView = {
+      ...WORK,
+      id: "deploy",
+      name: "Deploy",
+      hasKey: false,
+      publicKey: null,
+      hasPassword: true,
+    };
+    let inherited = true;
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        // The Connections settings give every host Deploy, whose password the server takes.
+        login: async () => ({
+          user: "vinh",
+          port: 22,
+          methods: DEFAULT_LOGIN_METHODS,
+          identity: inherited
+            ? { id: "deploy", inherited: true, name: "Deploy", user: null, locked: false }
+            : null,
+        }),
+      }),
+    });
+    await open(made, { identities: [deploy] });
+    await quick("vinh@edge.test");
+    await page.getByRole("button", { name: "Method" }).click();
+    await page.getByRole("option", { name: "Password", exact: true }).click();
+    // No identity chosen is not a prompt: the inherited one's password goes first.
+    await expect
+      .element(page.getByRole("button", { name: "Identity" }))
+      .toHaveTextContent("Deploy (inherited)");
+    await expect
+      .element(page.getByText(/^Deploy's password, from the vault: this host inherits Deploy/))
+      .toBeVisible();
+    await expect.element(page.getByText(/^Asked when you connect/)).not.toBeInTheDocument();
+    // With nothing inherited, it is asked.
+    inherited = false;
+    await field("User name").fill("ops");
+    await expect
+      .element(page.getByRole("button", { name: "Identity" }))
+      .toHaveTextContent("None: ask when connecting");
+    await expect.element(page.getByText(/^Asked when you connect/)).toBeVisible();
+  });
+
   it("sends the connect timeout Advanced sets with the try", async () => {
     const made = await setup();
     await open(made);

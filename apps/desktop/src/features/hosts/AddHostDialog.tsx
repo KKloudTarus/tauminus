@@ -53,6 +53,7 @@ import {
   savedMessage,
   type SignsAs,
   keyFirst,
+  inheritedPassword,
   savedForm,
   signsAs,
   toInput,
@@ -668,6 +669,7 @@ function ConnectionStep({
   const identityId = useId();
   const advancedId = useId();
   const usable = identitiesFor(form.auth, identities);
+  const inheritsPassword = inheritedPassword(form, login, identities);
   const identityOptions: SelectOption[] = [
     ...usable.map((i) => ({ value: i.id, label: i.name })),
     // A locked vault lists nothing: an identity already chosen stays shown.
@@ -677,7 +679,13 @@ function ConnectionStep({
       ? [{ value: form.identity, label: `${form.identity} (vault locked)` }]
       : []),
     form.auth === "password"
-      ? { value: "", label: "None: ask when connecting" }
+      ? {
+          value: "",
+          // With none chosen, an identity the host inherits signs in first.
+          label: inheritsPassword
+            ? `${inheritsPassword.name} (inherited)`
+            : "None: ask when connecting",
+        }
       : { value: KEY_FILE, label: "Key file on this computer" },
   ];
   const passwordOf =
@@ -894,7 +902,11 @@ function ConnectionStep({
           <p className="mt-2 mb-0 text-xs text-muted">
             {passwordOf
               ? `${passwordOf.name}'s password, from the vault. Tauminus keeps no password in the host.`
-              : "Asked when you connect. Tauminus keeps no password in the host."}
+              : inheritsPassword && !inheritsPassword.locked
+                ? `${inheritsPassword.name}'s password, from the vault: this host inherits ${inheritsPassword.name} from its group or the Connections settings. Choose another identity to sign in with its password instead.`
+                : inheritsPassword
+                  ? `${inheritsPassword.name}, which this host inherits, signs in with its vault password if it holds one. Unlock the vault to see.`
+                  : "Asked when you connect. Tauminus keeps no password in the host."}
           </p>
         )}
         {form.auth === "agent" && !shown("auth") && (
