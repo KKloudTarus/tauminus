@@ -627,3 +627,176 @@ it("a Reload asked for while Overwrite writes reads the file once the write land
   expect((await viewOf("notes.txt")).state.doc.toString()).toBe("list ()");
   await expect.element(pill(/^Saved \d\d:\d\d$/u)).toBeVisible();
 });
+
+it("a Compare read from before Compare was turned off and on changes nothing, so Overwrite approves only what shows", async () => {
+  const f = await fixture();
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  await f.files.write("p", "notes.txt", "theirs A\n");
+  await userEvent.keyboard(`{${mod()}>}s{/${mod()}}`);
+  const dialog = conflict("notes.txt");
+  const toggle = dialog.getByRole("button", { name: "Compare" });
+  await expect.element(toggle).toBeVisible();
+
+  // The first Compare's read waits for the test, and reads the host when released.
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  vi.mocked(f.client.read).mockImplementationOnce(async (project, path) => {
+    await held;
+    return f.files.read(project, path);
+  });
+  await toggle.click();
+  await toggle.click();
+  await toggle.click();
+  const compare = dialog.getByRole("region", { name: /^Compare: / });
+  await expect.element(compare).toMatchTextContent(/theirs A/u);
+  // The host changes to C, and only then the first read lands, with C.
+  await f.files.write("p", "notes.txt", "theirs C, longer\n");
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await expect.element(compare).toMatchTextContent(/theirs A/u);
+
+  // Overwrite approves A, what Compare shows: C stays, and Compare reads it.
+  await dialog.getByRole("button", { name: "Overwrite" }).click();
+  await expect.poll(() => vi.mocked(f.client.write).mock.calls.length).toBe(2);
+  expect(await f.text("notes.txt")).toBe("theirs C, longer\n");
+  await expect.element(compare).toMatchTextContent(/theirs C, longer/u);
+});
+
+it("Reload waits for the save a write starts as it returns, and never puts the older file back", async () => {
+  const f = await fixture();
+  await render(<Mounted f={f} />);
+  const releases: (() => void)[] = [];
+  vi.mocked(f.client.write).mockImplementation(
+    (project, _scope, path, text, options) =>
+      new Promise((resolve) => {
+        releases.push(() => resolve(f.files.save(project, path, text, options.expected)));
+      }),
+  );
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  await userEvent.keyboard(`{${mod()}>}s{/${mod()}}`);
+  await expect.element(pill("Saving")).toBeVisible();
+  // More text and another save while the first writes, then Reload.
+  await userEvent.keyboard("!");
+  await userEvent.keyboard(`{${mod()}>}s{/${mod()}}`);
+  // Reload's answer comes late, after the file it read.
+  let answer!: () => void;
+  const held = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  vi.mocked(f.client.read).mockImplementationOnce(async (project, path) => {
+    const read = await f.files.read(project, path);
+    await held;
+    return read;
+  });
+  const reloading = f.store.reload("p");
+
+  // The first write returns and starts the second: Reload still waits.
+  releases[0]?.();
+  await expect.poll(() => vi.mocked(f.client.write).mock.calls.length).toBe(2);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  expect(f.client.read).toHaveBeenCalledTimes(1);
+  releases[1]?.();
+  await expect.poll(() => f.text("notes.txt")).toBe("list ()!");
+  answer();
+  await reloading;
+  expect((await viewOf("notes.txt")).state.doc.toString()).toBe("list ()!");
+  await expect.element(pill(/^Saved \d\d:\d\d$/u)).toBeVisible();
+});
+
+it("a save asked for while Save as writes goes to the copy once it lands, after a failed save too", async () => {
+  const f = await fixture(undefined, { autoSave: true });
+  await render(<Mounted f={f} />);
+  vi.mocked(f.client.write).mockRejectedValueOnce(
+    new SessionCommandError({ code: "not_allowed", message: "Permission denied (os error 13)" }),
+  );
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  const editor = page.getByRole("region", { name: "Editor: notes.txt" });
+  await expect.element(editor.getByRole("alert")).toMatchTextContent(/Permission denied/u);
+  await expect.element(manualSave()).toBeVisible();
+
+  // A slow Save as; more text and Ctrl+S while the copy is written.
+  let release!: () => void;
+  vi.mocked(f.client.write).mockImplementationOnce(
+    (project, _scope, path, text, options) =>
+      new Promise((resolve) => {
+        release = () => resolve(f.files.save(project, path, text, options.expected));
+      }),
+  );
+  const copying = f.store.saveAs("p", "copy.txt");
+  await expect.element(pill("Saving")).toBeVisible();
+  await userEvent.keyboard("!");
+  await userEvent.keyboard(`{${mod()}>}s{/${mod()}}`);
+  expect(f.client.write).toHaveBeenCalledTimes(2);
+
+  release();
+  expect(await copying).toBeUndefined();
+  // The copy then gets the text typed meanwhile, as the save asked for.
+  await expect.poll(() => f.text("copy.txt")).toBe("list ()!");
+  expect(vi.mocked(f.client.write).mock.calls[2]?.[2]).toBe("copy.txt");
+  expect(vi.mocked(f.client.write).mock.calls[2]?.[4]).toMatchObject({ auto: false });
+  expect(await f.text("notes.txt")).toBe("list (");
+  await expect.element(pill(/^Saved \d\d:\d\d$/u)).toBeVisible();
+});
+
+it("unsaved text saves by itself after a manual save returns, when auto save turned on while it wrote", async () => {
+  const f = await fixture(undefined, { autoSave: false });
+  await render(<Mounted f={f} />);
+  let release!: () => void;
+  vi.mocked(f.client.write).mockImplementationOnce(
+    (project, _scope, path, text, options) =>
+      new Promise((resolve) => {
+        release = () => resolve(f.files.save(project, path, text, options.expected));
+      }),
+  );
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  await userEvent.keyboard(`{${mod()}>}s{/${mod()}}`);
+  await expect.element(pill("Saving")).toBeVisible();
+  await userEvent.keyboard("!");
+  // Auto save turns on while the manual save writes.
+  f.settings.autoSave = true;
+  f.policyChanged();
+
+  release();
+  await expect.poll(() => f.text("notes.txt")).toBe("list ()");
+  // Nothing else asked: the text that may now save by itself waits, then saves.
+  await expect.poll(() => f.text("notes.txt"), { timeout: 3000 }).toBe("list ()!");
+  expect(vi.mocked(f.client.write).mock.calls[1]?.[4]).toMatchObject({ auto: true });
+});
+
+it("a save asked for while a refused Save as writes saves the file it was for", async () => {
+  const f = await fixture();
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  let refuse!: () => void;
+  vi.mocked(f.client.write).mockImplementationOnce(
+    () =>
+      new Promise((_resolve, reject) => {
+        refuse = () =>
+          reject(new SessionCommandError({ code: "already_exists", message: "exists" }));
+      }),
+  );
+  const copying = f.store.saveAs("p", "copy.txt");
+  await expect.element(pill("Saving")).toBeVisible();
+  await userEvent.keyboard("!");
+  await userEvent.keyboard(`{${mod()}>}s{/${mod()}}`);
+  expect(f.client.write).toHaveBeenCalledTimes(1);
+
+  refuse();
+  expect(await copying).toBe("That name already exists.");
+  await expect.poll(() => f.text("notes.txt")).toBe("list ()!");
+  expect(vi.mocked(f.client.write).mock.calls[1]?.[2]).toBe("notes.txt");
+  await expect.element(pill(/^Saved \d\d:\d\d$/u)).toBeVisible();
+});

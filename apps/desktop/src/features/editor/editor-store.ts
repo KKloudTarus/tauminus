@@ -364,6 +364,8 @@ export class EditorStore {
   readonly #again = new Map<string, Trigger>();
   /** The Compare view, while it shows. */
   readonly #compares = new Map<string, () => void>();
+  /** The Compare read each document waits for: an older one changes nothing. */
+  readonly #compareReads = new Map<string, symbol>();
   /** The Reload whose read may still land; a write that starts meanwhile drops it. */
   readonly #reloads = new Map<string, symbol>();
   #generation = 0;
@@ -411,11 +413,30 @@ export class EditorStore {
    */
   #refresh(): void {
     if (this.#withPolicy(this.#snapshot.docs) !== this.#snapshot.docs) this.#set({});
-    for (const doc of this.#snapshot.docs.values()) {
-      if (doc.dirty && doc.autoSave === true && !doc.saving && !this.#timers.has(doc.projectId)) {
-        this.#schedule(doc.projectId);
-      }
+    for (const projectId of this.#snapshot.docs.keys()) this.#waitIfDue(projectId);
+  }
+
+  /** Starts the wait for unsaved text that may save by itself and has none running. */
+  #waitIfDue(projectId: string): void {
+    const doc = this.#snapshot.docs.get(projectId);
+    if (doc?.dirty && doc.autoSave === true && !doc.saving && !this.#timers.has(projectId)) {
+      this.#schedule(projectId);
     }
+  }
+
+  /**
+   * After a write returns, with the text, path and baseline it left: a save
+   * asked for meanwhile runs now, still as the write in flight, and other
+   * unsaved text that may save by itself starts its wait.
+   */
+  #settle(projectId: string): void {
+    const again = this.#again.get(projectId);
+    this.#again.delete(projectId);
+    const doc = this.#snapshot.docs.get(projectId);
+    if (!doc?.dirty) return;
+    if (again === "manual") void this.save(projectId);
+    else if (again === "auto" && this.#autoSaveOf(doc).on) void this.save(projectId, "auto");
+    else this.#waitIfDue(projectId);
   }
 
   #doc(projectId: string, change: Partial<EditorDoc>, generation?: number): void {
@@ -1040,12 +1061,7 @@ export class EditorStore {
       },
       generation,
     );
-    const again = this.#again.get(projectId);
-    this.#again.delete(projectId);
-    if (dirty && again === "manual") void this.save(projectId);
-    else if (dirty && again === "auto" && this.#autoSaveOf(this.#snapshot.docs.get(projectId)).on) {
-      void this.save(projectId, "auto");
-    }
+    this.#settle(projectId);
     return true;
   }
 
@@ -1054,10 +1070,10 @@ export class EditorStore {
    * Ctrl+Z undoes, so the edits come back. The file becomes the baseline.
    */
   async reload(projectId: string): Promise<void> {
-    // One conflict action at a time: a write in flight lands first, and one
-    // that starts while the file is read makes this read stale.
-    const writing = this.#writing.get(projectId);
-    if (writing) await writing;
+    // One conflict action at a time: every write in flight lands first, the
+    // saves it starts when it returns too, and one that starts while the file
+    // is read makes this read stale.
+    await this.#written(projectId);
     const doc = this.#snapshot.docs.get(projectId);
     const source = this.#sources.get(projectId);
     if (!doc || !source || doc.body.kind !== "text") return;
@@ -1113,6 +1129,14 @@ export class EditorStore {
     }
   }
 
+  /** Settles once no write is in flight, counting the saves a write starts as it returns. */
+  async #written(projectId: string): Promise<void> {
+    const writing = this.#writing.get(projectId);
+    if (!writing) return;
+    await writing;
+    await this.#written(projectId);
+  }
+
   /** One change from the whole text to `text`, through the view when one shows. */
   #replaceText(
     projectId: string,
@@ -1145,6 +1169,9 @@ export class EditorStore {
     if (!doc || !source || !state) return () => {};
     const { generation } = doc;
     const compareRound = round ?? doc.compareRound;
+    // Each Compare shown reads anew: a read for one turned off since changes nothing.
+    const read = Symbol();
+    this.#compareReads.set(projectId, read);
     const [view, file] = await Promise.all([
       import("./compare.ts"),
       source.files.read(projectId, source.path, source.scope),
@@ -1152,6 +1179,7 @@ export class EditorStore {
     const now = this.#snapshot.docs.get(projectId);
     // A newer conflict asked for another read, or Compare closed meanwhile.
     if (
+      this.#compareReads.get(projectId) !== read ||
       now?.generation !== generation ||
       now.compareRound !== compareRound ||
       now.comparing !== true ||
@@ -1201,6 +1229,7 @@ export class EditorStore {
   }
 
   #stopComparing(projectId: string): void {
+    this.#compareReads.delete(projectId);
     this.#compares.get(projectId)?.();
     this.#compares.delete(projectId);
   }
@@ -1267,6 +1296,8 @@ export class EditorStore {
       });
     } catch (error) {
       this.#doc(projectId, { saving: false }, generation);
+      // A save asked for meanwhile is for this file, which stays.
+      this.#settle(projectId);
       return error instanceof SessionCommandError && error.code === "already_exists"
         ? "That name already exists."
         : message(error, "The file could not be saved.");
@@ -1274,6 +1305,7 @@ export class EditorStore {
     if (this.#snapshot.docs.get(projectId)?.generation !== generation) return undefined;
     if (result.kind !== "saved") {
       this.#doc(projectId, { saving: false }, generation);
+      this.#settle(projectId);
       return "That name already exists.";
     }
     if (body.readOnly !== undefined) {
@@ -1308,6 +1340,8 @@ export class EditorStore {
       },
       generation,
     );
+    // A save asked for while the copy was written goes to the copy.
+    this.#settle(projectId);
     return undefined;
   }
 
