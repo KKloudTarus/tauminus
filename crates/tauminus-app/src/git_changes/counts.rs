@@ -1,0 +1,243 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use super::{
+    BTreeSet, DIFF_ATTRIBUTES, DiffAttributePolicy, GitError, GitFileState, GitHost, GitStatus,
+    HashMap, MAX_BATCH_BYTES, MAX_PINNED_FILE_BYTES, MAX_STATUS_BYTES, SMALL_OUTPUT,
+    invalid_attributes, next_batch, nul_records, validate_repo_path,
+};
+use tauminus_domain::git_status::visit_numstat_z;
+
+const NUMSTAT: &[&str] = &[
+    "diff",
+    "--numstat",
+    "-z",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-relative",
+    "--ignore-submodules=dirty",
+    "-M",
+];
+
+impl GitHost<'_> {
+    pub(super) async fn populate_counts(&self, status: &mut GitStatus) -> Result<(), GitError> {
+        if status.entries.is_empty() {
+            return Ok(());
+        }
+        self.check_status_attributes(status, false).await?;
+        let drivers = self
+            .runner
+            .binary_driver_config(r"^diff\..*\.binary$", SMALL_OUTPUT)
+            .await?;
+        if drivers.keys().map(String::len).sum::<usize>() + drivers.len() * 16 > MAX_BATCH_BYTES {
+            return Err(invalid_attributes());
+        }
+        let policy = DiffAttributePolicy {
+            binary_drivers: drivers,
+            ..Default::default()
+        };
+        // Older Git can consult a live system attributes file. On newer Git the
+        // isolated command omits system rules. Compare the effective policies
+        // in bounded batches before trusting numbers from either environment.
+        let verify = !self.repo().isolate_system_attributes
+            || self
+                .repo()
+                .external_attributes
+                .system_bytes
+                .as_ref()
+                .is_some_and(|b| !b.is_empty());
+        if verify {
+            let mut pending = status.clone();
+            let before = self.count_attributes(&pending, &policy).await?;
+            self.read_counts(&mut pending, &policy).await?;
+            let after = self.count_attributes(&pending, &policy).await?;
+            for (entry, candidate) in status.entries.iter_mut().zip(pending.entries) {
+                if std::iter::once(entry.path.as_str())
+                    .chain(entry.orig_path.as_deref())
+                    .all(|p| {
+                        before
+                            .get(p)
+                            .is_some_and(|value| after.get(p) == Some(value))
+                    })
+                {
+                    entry.stats = candidate.stats;
+                }
+            }
+        } else {
+            self.read_counts(status, &policy).await?;
+        }
+        Ok(())
+    }
+
+    async fn count_attributes(
+        &self,
+        status: &GitStatus,
+        policy: &DiffAttributePolicy,
+    ) -> Result<HashMap<String, Vec<u8>>, GitError> {
+        let paths = status
+            .entries
+            .iter()
+            .filter(|e| e.exact_path && e.state != GitFileState::Conflicted)
+            .flat_map(|e| std::iter::once(e.path.as_str()).chain(e.orig_path.as_deref()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut args = vec!["check-attr", "-z", "--stdin"];
+        args.extend(DIFF_ATTRIBUTES);
+        let mut values = HashMap::new();
+        let mut remaining = paths.as_slice();
+        while !remaining.is_empty() {
+            let (batch, rest) = next_batch(remaining);
+            remaining = rest;
+            let input: Vec<_> = batch.iter().flat_map(|p| p.bytes().chain([0])).collect();
+            let cap = MAX_PINNED_FILE_BYTES;
+            let actual = self
+                .runner
+                .read_attribute_policy_input(&args, cap, Some(input.clone()))
+                .await?;
+            let mut request = self.runner.request(&args, cap, true, false);
+            request.stdin = Some(input);
+            let isolated = self.runner.read_request(request).await?;
+            if [&actual, &isolated]
+                .iter()
+                .any(|o| o.code != Some(0) || o.truncated || !o.stderr.is_empty())
+            {
+                continue;
+            }
+            let mut actual = nul_records(&actual).ok_or_else(invalid_attributes)?;
+            let mut isolated = nul_records(&isolated).ok_or_else(invalid_attributes)?;
+            for &path in batch {
+                let mut verified = true;
+                let mut attrs = Vec::new();
+                for attr in DIFF_ATTRIBUTES {
+                    let value = attribute_value(&mut actual, path, attr)?;
+                    verified &= value == attribute_value(&mut isolated, path, attr)?;
+                    if attr == "diff"
+                        && !self.repo().isolate_system_attributes
+                        && matches!(value, b"set" | b"unset" | b"unspecified")
+                    {
+                        // Git cannot distinguish a same-named driver from an attribute sentinel.
+                        let key = format!("diff.{}.binary", String::from_utf8_lossy(value));
+                        verified &= value != b"unset" && !policy.binary_drivers.contains_key(&key);
+                    }
+                    attrs.extend_from_slice(value);
+                    attrs.push(0);
+                }
+                if verified {
+                    values.insert(path.to_owned(), attrs);
+                }
+            }
+            if actual.next().is_some() || isolated.next().is_some() {
+                return Err(invalid_attributes());
+            }
+        }
+        Ok(values)
+    }
+
+    async fn read_counts(
+        &self,
+        status: &mut GitStatus,
+        policy: &DiffAttributePolicy,
+    ) -> Result<(), GitError> {
+        for staged in [true, false] {
+            let mut indices = HashMap::new();
+            for (i, e) in status.entries.iter().enumerate() {
+                if e.staged == staged
+                    && e.exact_path
+                    && !matches!(e.state, GitFileState::Conflicted | GitFileState::Untracked)
+                    && validate_repo_path(self.repo().identity.toplevel.family(), &e.path).is_ok()
+                {
+                    indices.insert(
+                        (e.path.as_bytes(), e.orig_path.as_deref().map(str::as_bytes)),
+                        i,
+                    );
+                }
+            }
+            if indices.is_empty() {
+                continue;
+            }
+            let mut args = NUMSTAT.to_vec();
+            if staged {
+                args.push("--cached");
+            }
+            args.push("--");
+            let mut request = self.diff_request(&args, policy);
+            request.max_output = MAX_STATUS_BYTES;
+            let out = self.runner.read_request(request).await?;
+            if out.code != Some(0) || !out.stderr.is_empty() || out.truncated {
+                continue;
+            }
+            let mut counts = HashMap::new();
+            visit_numstat_z(&out.stdout, |path, old, stats| {
+                if let Some(&i) = indices.get(&(path, old)) {
+                    counts.insert(i, stats);
+                }
+            })?;
+            for (i, stats) in counts {
+                status.entries[i].stats = Some(stats);
+            }
+        }
+        // An intent-to-add index lets Git count new files in bounded batches with
+        // normal binary detection and conversion. The adapters isolate both the
+        // index and the empty blob that add -N may write from the live repository.
+        let untracked: Vec<_> = status
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.exact_path
+                    && e.state == GitFileState::Untracked
+                    && validate_repo_path(self.repo().identity.toplevel.family(), &e.path).is_ok()
+            })
+            .map(|(i, e)| (e.path.clone(), i))
+            .collect();
+        let indices: HashMap<_, _> = untracked.iter().map(|(p, i)| (p.as_bytes(), *i)).collect();
+        let paths: Vec<_> = untracked.iter().map(|(p, _)| p.as_str()).collect();
+        let mut remaining = paths.as_slice();
+        while !remaining.is_empty() {
+            let (batch, rest) = next_batch(remaining);
+            remaining = rest;
+            if self.uses_active_clean_filter(batch).await? {
+                continue;
+            }
+            let mut args = NUMSTAT.to_vec();
+            args.extend(["--no-renames", "--ita-invisible-in-index", "--"]);
+            args.extend_from_slice(batch);
+            let mut request = self.diff_request(&args, policy);
+            request.max_output = MAX_STATUS_BYTES;
+            request
+                .git_snapshot
+                .as_mut()
+                .ok_or_else(invalid_attributes)?
+                .untracked_comparison = true;
+            let out = self.runner.read_request(request).await?;
+            if out.code != Some(0) || !out.stderr.is_empty() || out.truncated {
+                continue;
+            }
+            let mut counts = Vec::new();
+            visit_numstat_z(&out.stdout, |path, old, stats| {
+                if old.is_none()
+                    && let Some(&i) = indices.get(path)
+                {
+                    counts.push((i, stats));
+                }
+            })?;
+            for (i, stats) in counts {
+                status.entries[i].stats = Some(stats);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn attribute_value<'a>(
+    fields: &mut impl Iterator<Item = &'a [u8]>,
+    path: &str,
+    attr: &str,
+) -> Result<&'a [u8], GitError> {
+    if fields.next() != Some(path.as_bytes()) || fields.next() != Some(attr.as_bytes()) {
+        return Err(invalid_attributes());
+    }
+    fields.next().ok_or_else(invalid_attributes)
+}

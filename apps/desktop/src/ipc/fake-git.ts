@@ -87,8 +87,24 @@ export class FakeGitClient implements GitClient {
     return status;
   }
 
-  status(projectId: string, _trigger: GitRefreshTriggerSpec): Promise<GitStatusView> {
-    return Promise.resolve().then(() => structuredClone(this.#project(projectId)));
+  status(
+    projectId: string,
+    _trigger: GitRefreshTriggerSpec,
+    withCounts = false,
+  ): Promise<GitStatusView> {
+    return Promise.resolve().then(() => {
+      const status = structuredClone(this.#project(projectId));
+      if (withCounts)
+        for (const file of status.entries) {
+          if (file.state !== "conflicted" && file.path !== "large untracked.txt") {
+            file.stats =
+              file.path === "large.txt"
+                ? { additions: 200000, deletions: 2, binary: false }
+                : { additions: 1, deletions: 0, binary: file.path === "image.png" };
+          }
+        }
+      return status;
+    });
   }
 
   diff(projectId: string, path: string, scope: GitDiffScopeSpec = "head"): Promise<GitDiffView> {

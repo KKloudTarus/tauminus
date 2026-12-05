@@ -139,6 +139,7 @@ struct Cache {
     refresh: RefreshSchedule,
     pending: Option<watch::Sender<Option<StatusResult>>>,
     worker_active: bool,
+    counts_pending: bool,
     offline_epoch: u64,
     retired: bool,
 }
@@ -457,6 +458,20 @@ impl GitChanges {
         scope: &ProjectScope,
         trigger: RefreshTrigger,
     ) -> StatusResult {
+        self.status_with_counts(id, scope, trigger, false).await
+    }
+
+    /// Coalesces a Changes-panel count request with the same repository status read.
+    ///
+    /// # Errors
+    /// Returns the status error. Optional counts can be unavailable independently.
+    pub async fn status_with_counts(
+        &self,
+        id: &ProjectId,
+        scope: &ProjectScope,
+        trigger: RefreshTrigger,
+        with_counts: bool,
+    ) -> StatusResult {
         let state = self.project(id, scope)?;
         if scope.host != HostRef::Local {
             let live = tokio::time::timeout(
@@ -480,6 +495,7 @@ impl GitChanges {
                     snapshot.value.stale = true;
                 }
                 cache.refresh.clear_pending();
+                cache.counts_pending = false;
                 cache.offline_epoch = cache.offline_epoch.wrapping_add(1);
                 let result = cache
                     .last_status
@@ -497,6 +513,7 @@ impl GitChanges {
             if cache.retired {
                 return Err(GitError::Unavailable("project scope changed".into()));
             }
+            cache.counts_pending |= with_counts;
             let done = cache
                 .pending
                 .get_or_insert_with(|| watch::channel(None).0)
@@ -759,7 +776,7 @@ async fn refresh_worker(
     let mut changes = state.queued.subscribe();
     loop {
         changes.borrow_and_update();
-        let (directive, pending, manual, admitted_epoch) = {
+        let (directive, pending, manual, counts, admitted_epoch) = {
             let mut cache = state.cache();
             let manual = cache.refresh.manual_pending();
             let directive = cache.refresh.poll(state.elapsed_ms());
@@ -771,7 +788,9 @@ async fn refresh_worker(
                 RefreshDirective::WaitUntil(_) => (None, false),
                 RefreshDirective::RunNow => (cache.pending.take(), manual),
             };
-            (directive, pending, manual, cache.offline_epoch)
+            let counts =
+                directive == RefreshDirective::RunNow && std::mem::take(&mut cache.counts_pending);
+            (directive, pending, manual, counts, cache.offline_epoch)
         };
         match directive {
             RefreshDirective::WaitUntil(deadline) => {
@@ -794,7 +813,9 @@ async fn refresh_worker(
                 };
                 let result = match discarded {
                     Some(result) => result,
-                    None => refresh(&*exec, &projects, &state, !manual, admitted_epoch).await,
+                    None => {
+                        refresh(&*exec, &projects, &state, !manual, counts, admitted_epoch).await
+                    }
                 };
                 if let Some(pending) = pending {
                     pending.send_replace(Some(result));
@@ -818,14 +839,30 @@ async fn refresh(
     projects: &Mutex<ProjectRegistry>,
     state: &ProjectGitState,
     passive: bool,
+    with_counts: bool,
     admitted_epoch: u64,
 ) -> StatusResult {
     let result = async {
         state.check_scope()?;
-        GitHost::inspect(exec, state, passive)
-            .await?
-            .read_status()
+        let git = GitHost::inspect(exec, state, passive).await?;
+        let mut status = git.read_status().await?;
+        if with_counts {
+            // Keep partial results if an optional count reaches the refresh budget.
+            if let Ok(Err(
+                error @ (GitError::ScopeChanged(_)
+                | GitError::NotARepository
+                | GitError::Unreachable(_)
+                | GitError::TimedOut),
+            )) = tokio::time::timeout(
+                Duration::from_millis(GIT_TIMEOUT_MS),
+                git.populate_counts(&mut status),
+            )
             .await
+            {
+                return Err(error);
+            }
+        }
+        Ok(status)
     }
     .await;
     match result {
@@ -1341,7 +1378,7 @@ impl<'a> GitHost<'a> {
 
     async fn check_status_clean_filters(&self, status: &GitStatus) -> Result<(), GitError> {
         let active = &self.repo().active_clean_filters;
-        self.check_status_attributes(status).await?;
+        self.check_status_attributes(status, true).await?;
         if status.truncated && !active.is_disjoint(&self.repo().tracked_filter_names) {
             return Err(clean_filter_status_error());
         }
@@ -1383,7 +1420,11 @@ impl<'a> GitHost<'a> {
         Ok(())
     }
 
-    async fn check_status_attributes(&self, status: &GitStatus) -> Result<(), GitError> {
+    async fn check_status_attributes(
+        &self,
+        status: &GitStatus,
+        ignore_comments: bool,
+    ) -> Result<(), GitError> {
         let unsafe_change = || {
             GitError::Unavailable(
                 "uncommitted or ignored .gitattributes changes Git content conversion".into(),
@@ -1454,7 +1495,7 @@ impl<'a> GitHost<'a> {
                 &status.entries
             };
             for path in batch {
-                self.check_attribute_file(path, entries, true)
+                self.check_attribute_file(path, entries, ignore_comments)
                     .await
                     .map_err(|_| unsafe_change())?;
             }
@@ -3907,6 +3948,7 @@ impl GitRunner<'_> {
             info_attributes: policy_pin(&*self.exec, attributes, validate_info_attributes).await?,
             excludes_file: None,
             attributes_file: None,
+            untracked_comparison: false,
             blob_comparison: None,
         };
         self.pins.extend([
@@ -4671,5 +4713,6 @@ fn check_write(output: &ExecOutput) -> Result<(), GitError> {
     Ok(())
 }
 
+mod counts;
 #[cfg(test)]
 mod tests;

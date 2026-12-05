@@ -457,9 +457,17 @@ async fn run_local(
         && request
             .git_snapshot
             .as_ref()
-            .is_some_and(|policy| policy.blob_comparison.is_some())
+            .is_some_and(|policy| policy.blob_comparison.is_some() || policy.untracked_comparison)
     {
-        let setup = snapshot.comparison_index_request(&mut request)?;
+        let untracked = request
+            .git_snapshot
+            .as_ref()
+            .is_some_and(|s| s.untracked_comparison);
+        let setup = if untracked {
+            snapshot.untracked_index_request(&mut request)?
+        } else {
+            snapshot.comparison_index_request(&mut request)?
+        };
         let output = Box::pin(run_local_process(
             setup,
             deadline,
@@ -476,7 +484,9 @@ async fn run_local(
                 String::from_utf8_lossy(&output.stderr),
             )));
         }
-        git_snapshot::verify_comparison_file(&request)?;
+        if !untracked {
+            git_snapshot::verify_comparison_file(&request)?;
+        }
     }
     let output = run_local_process(request, deadline, cancellation, transaction.as_ref()).await;
     drop(snapshot);
@@ -5190,6 +5200,7 @@ exec git "$@"
             },
             excludes_file: None,
             attributes_file: None,
+            untracked_comparison: false,
             blob_comparison: None,
         }
     }

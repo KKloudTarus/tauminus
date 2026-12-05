@@ -1807,6 +1807,7 @@ fn cache_evicts_lru_snapshots_by_entry_byte_and_project_budgets_and_forgets_stat
                         orig_path: None,
                         state: GitFileState::Modified,
                         staged: false,
+                        stats: None,
                         exact_path: true,
                     };
                     items
@@ -2483,4 +2484,58 @@ async fn synced_scope_changes_retire_paused_writes_and_reject_delayed_requests()
         ));
         assert_eq!(exec.0.calls.lock().unwrap().len(), calls);
     }
+}
+
+#[tokio::test]
+async fn status_counts_read_one_linear_numstat_stream_for_one_33_and_1000_paths() {
+    let mut command_count = None;
+    for n in [1, 33, 1000] {
+        let mut status = String::new();
+        let mut counts = String::new();
+        for i in 0..n {
+            use std::fmt::Write as _;
+            write!(
+                status,
+                "1 .M N... 100644 100644 100644 {OLD_HEAD} {OLD_HEAD} file-{i}\0"
+            )
+            .unwrap();
+            write!(counts, "3\t1\tfile-{i}\0").unwrap();
+        }
+        let bytes = status.len() + counts.len();
+        let (exec, git, id, scope) = setup([
+            ("status", ok(status.as_bytes())),
+            ("diff", ok(counts.as_bytes())),
+        ]);
+        let result = git
+            .status_with_counts(&id, &scope, RefreshTrigger::OpenChanges, true)
+            .await
+            .unwrap();
+        assert_eq!(result.status.entries.len(), n);
+        assert!(result.status.entries.iter().all(|e| e.stats
+            == Some(DiffStats {
+                additions: 3,
+                deletions: 1,
+                binary: false
+            })));
+        let calls = exec.calls.lock().unwrap();
+        assert_eq!(calls.len(), *command_count.get_or_insert(calls.len()));
+        assert_eq!(calls.iter().filter(|r| command(r).1 == "status").count(), 1);
+        assert_eq!(calls.iter().filter(|r| command(r).1 == "diff").count(), 1);
+        assert!(!calls.iter().any(|r| r.argv.iter().any(|a| a == "--patch")));
+        assert!(bytes <= 160 * n);
+    }
+}
+
+#[tokio::test]
+async fn status_counts_reject_a_changed_host_scope_during_optional_reads() {
+    let record = format!("1 .M N... 100644 100644 100644 {OLD_HEAD} {OLD_HEAD} f\0");
+    let (exec, git, id, scope) = setup([("status", ok(record.as_bytes()))]);
+    exec.replies.lock().unwrap().push_back((
+        "diff",
+        Err(ExecError::ScopeChanged("repository moved".into())),
+    ));
+    assert!(
+        matches!(git.status_with_counts(&id, &scope, RefreshTrigger::Manual, true).await,
+        Err(GitError::Unavailable(message)) if message == "repository moved")
+    );
 }

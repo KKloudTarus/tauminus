@@ -31,7 +31,6 @@ const stateLetter = {
 };
 const scopeOf = (e: GitStatusEntryView): GitDiffScopeSpec => (e.staged ? "staged" : "unstaged");
 const keyOf = (e: GitStatusEntryView) => JSON.stringify([e.path, e.staged]);
-type Count = { additions: number; deletions: number };
 const reason = (error: unknown) =>
   error instanceof Error ? error.message : "Git operation failed.";
 
@@ -52,15 +51,12 @@ export function ChangesPanel({
   onUnavailable: (reason: string) => void;
   reveal: (path: string) => void;
 }) {
-  const [snapshot, setSnapshot] = useState<{ status: GitStatusView; revision: number }>();
-  const status = snapshot?.status;
+  const [status, setStatus] = useState<GitStatusView>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [closed, setClosed] = useState<Set<string>>(new Set());
-  const workers = useRef([Promise.resolve(), Promise.resolve()]);
-  const [stats, setStats] = useState<Map<string, Count | null>>(new Map());
   const mounted = useRef(false);
   const generation = useRef(0);
   const mutation = useRef(false);
@@ -69,16 +65,15 @@ export function ChangesPanel({
       const ticket = ++generation.current;
       setLoading(true);
       try {
-        const next = await git.status(project, trigger);
+        const next = await git.status(project, trigger, true);
         if (mounted.current && ticket === generation.current) {
           onUnavailable("");
-          setSnapshot({ status: next, revision: ticket });
-          setStats(new Map());
+          setStatus(next);
           setError("");
         }
       } catch (e) {
         if (mounted.current && ticket === generation.current) {
-          setSnapshot(undefined);
+          setStatus(undefined);
           onUnavailable(reason(e));
           setError(
             e instanceof Error && "code" in e && e.code === "not_a_repository"
@@ -112,52 +107,6 @@ export function ChangesPanel({
       off();
     };
   }, [project, refresh]);
-  useEffect(() => {
-    if (!status || status.stale || loading) return undefined;
-    const revision = snapshot.revision;
-    const counts = new Map<string, Count | null>();
-    let publishTimer: ReturnType<typeof setTimeout> | undefined;
-    let active = true;
-    const entries = status.entries.filter((e) => e.exactPath && e.state !== "conflicted").values();
-
-    const worker = async () => {
-      for (let item = entries.next(); !item.done; item = entries.next()) {
-        if (!active || generation.current !== revision) return;
-        const e = item.value;
-        let count: Count | null = null;
-        try {
-          // oxlint-disable-next-line no-await-in-loop -- one diff in flight per worker.
-          const { content } = await git.diff(project, e.path, scopeOf(e));
-          if (!active || generation.current !== revision) return;
-          count =
-            content.kind === "empty"
-              ? { additions: 0, deletions: 0 }
-              : "stats" in content && content.stats && !content.stats.binary
-                ? content.stats
-                : null;
-        } catch {
-          /* Unavailable counts stay unknown. */
-        }
-        if (!active || generation.current !== revision) return;
-        counts.set(keyOf(e), count);
-        // Coalesce fast diffs, but show completed rows while slower reads are in flight.
-        publishTimer ??= setTimeout(() => {
-          publishTimer = undefined;
-          if (active && generation.current === revision) setStats(new Map(counts));
-        }, 150);
-      }
-    };
-    // A superseded read still occupies its slot until the IPC request settles.
-    workers.current = workers.current.map((previous) => previous.then(worker));
-    void Promise.all(workers.current).then(() => {
-      clearTimeout(publishTimer);
-      if (active && generation.current === revision) setStats(counts);
-    });
-    return () => {
-      active = false;
-      clearTimeout(publishTimer);
-    };
-  }, [git, project, snapshot, status, loading]);
   const rows = status?.entries ?? [];
   const staged = rows.filter((e) => e.staged && e.state !== "conflicted");
   const unstaged = rows.filter((e) => !e.staged && e.state !== "conflicted");
@@ -223,29 +172,20 @@ export function ChangesPanel({
   };
   const totals = (items: GitStatusEntryView[], omitted = false) => {
     if (status?.stale) return "Unavailable";
-    let pending = false;
     let additions = 0,
       deletions = 0,
       known = 0;
     for (const entry of items) {
-      const count = stats.get(keyOf(entry));
-      if (count) {
+      const count = entry.stats;
+      if (entry.exactPath && entry.state !== "conflicted" && count && !count.binary) {
         additions += count.additions;
         deletions += count.deletions;
         known++;
-      } else if (count === undefined && entry.exactPath && entry.state !== "conflicted") {
-        pending = true;
       }
     }
     const partial = omitted || known < items.length;
-    if (partial && !known) return pending ? "Counting..." : "Unavailable";
-    return (
-      "+" +
-      additions +
-      " \u2212" +
-      deletions +
-      (pending ? " (counting...)" : partial ? " (partial)" : "")
-    );
+    if (partial && !known) return "Unavailable";
+    return "+" + additions + " \u2212" + deletions + (partial ? " (partial)" : "");
   };
   return (
     <section className="changes-panel inspector-scroll" aria-label="Git changes">
