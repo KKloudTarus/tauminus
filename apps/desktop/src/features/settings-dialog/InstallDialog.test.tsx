@@ -315,6 +315,61 @@ describe("InstallDialog", () => {
     expect(page.getByRole("button", { name: "Check again" }).elements()).toHaveLength(0);
   });
 
+  it("reads the slot again when the look is refused, so the watcher that released it first leaves no stale warning", async () => {
+    const installs = new FakeInstalls();
+    installs.hold("h1", "Tauminus could not confirm that the installer stopped.");
+    // The look reaches a backend that no longer holds the install: the watcher won the race. The
+    // slot is already ended there.
+    // The polling reads a stale view (the slot as it was held), so that only the read the refused
+    // look makes itself, in the moments right after the refusal, can show the release.
+    const stale = await installs.status("h1");
+    let refusedAt = Number.NEGATIVE_INFINITY;
+    const client: InstallClient = {
+      plan: (host, runtime) => installs.plan(host, runtime),
+      run: (host, id, name, on) => installs.run(host, id, name, on),
+      cancel: (host) => installs.cancel(host),
+      status: (host) =>
+        Date.now() - refusedAt < 300 ? installs.status(host) : Promise.resolve(stale),
+      recheck: async (host) => {
+        installs.script = { held: { gone: true, note: "" } };
+        await installs.recheck(host);
+        refusedAt = Date.now();
+        throw new Error("No install is held on this host.");
+      },
+      dismiss: (host) => installs.dismiss(host),
+    };
+    void render(
+      <InstallDialog
+        client={client}
+        host="h1"
+        label="dev-box"
+        runtime="tmux"
+        onClose={() => undefined}
+        onEnded={() => undefined}
+      />,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Check again" }));
+    await expect.element(page.getByText(/The install was interrupted/)).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
+    expect(page.getByRole("button", { name: "Check again" }).elements()).toHaveLength(0);
+    expect(page.getByText(/could not confirm that the installer stopped/).elements()).toHaveLength(
+      0,
+    );
+  });
+
+  it("keeps polling when the run this dialog started returns with the slot held", async () => {
+    const installs = new FakeInstalls();
+    installs.script = { end: { kind: "held", note: "The installer may still be running." } };
+    open(installs);
+    await userEvent.click(page.getByRole("button", { name: "Install tmux" }));
+    await expect.element(page.getByText(/The installer may still be running/)).toBeVisible();
+    // The watcher releases the slot. The dialog was not told by anything but its own polling.
+    installs.script = { held: { gone: true, note: "" } };
+    await installs.recheck("h1");
+    await expect.element(page.getByText(/The install was interrupted/)).toBeVisible();
+    expect(page.getByRole("button", { name: "Check again" }).elements()).toHaveLength(0);
+  });
+
   it("says why a look could not be made and keeps the host held", async () => {
     const installs = new FakeInstalls();
     installs.hold("h1", "Tauminus could not confirm that the installer stopped.");

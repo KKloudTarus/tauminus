@@ -32,7 +32,9 @@ const HERDR_MANUAL = [
 export type FakeEnd =
   | { kind: "succeeded"; version: string }
   | { kind: "failed"; message: string; exit: number | null }
-  | { kind: "interrupted"; message: string };
+  | { kind: "interrupted"; message: string }
+  /** The stop could not be confirmed: the run returns with the slot held. */
+  | { kind: "held"; note: string };
 
 export interface FakeInstallScript {
   /** Refuse the plan with this cause. */
@@ -164,6 +166,10 @@ export class FakeInstalls implements InstallClient {
           message: "The install was cancelled. The host's state is unknown until the next check.",
         }
       : (this.script.end ?? { kind: "succeeded", version: "3.4" });
+    if (end.kind === "held") {
+      this.hold(host, end.note);
+      return { kind: "ended", status: this.#slot(host) };
+    }
     const ended: InstallStatusView = {
       phase: "ended",
       plan,

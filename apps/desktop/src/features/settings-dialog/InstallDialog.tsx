@@ -223,9 +223,11 @@ export function InstallDialog({
 
   // A dialog reopened on a run it did not start has no event stream: it asks for the state.
   const running = view.step === "running" || view.step === "holding";
-  const started = useRef(false);
+  // A dialog that started the run does not poll while its own call is open. It is state, so the
+  // polling starts again when that call ends with the slot held.
+  const [owning, setOwning] = useState(false);
   useEffect(() => {
-    if (!running || started.current) return undefined;
+    if (!running || owning) return undefined;
     const timer = setInterval(() => {
       client.status(host).then(
         (status) => {
@@ -243,7 +245,7 @@ export function InstallDialog({
       );
     }, POLL_MS);
     return () => clearInterval(timer);
-  }, [running, client, host, replaceLog, plan]);
+  }, [running, owning, client, host, replaceLog, plan]);
 
   const onEvent = (event: InstallEvent) => {
     if (!alive.current) return;
@@ -263,7 +265,7 @@ export function InstallDialog({
   };
 
   const run = (offered: InstallPlanView) => {
-    started.current = true;
+    setOwning(true);
     setLogFrom("live");
     tail.clear();
     touch();
@@ -278,7 +280,7 @@ export function InstallDialog({
     client.run(host, offered.id, offered.confirmName === null ? null : typed, onEvent).then(
       (reply) => {
         clearTimeout(silence.current);
-        started.current = false;
+        setOwning(false);
         // The panel owns what a run changed, so it is told even when this dialog was hidden
         // while the run went on.
         onEndedRef.current();
@@ -295,7 +297,7 @@ export function InstallDialog({
       },
       (e: unknown) => {
         clearTimeout(silence.current);
-        started.current = false;
+        setOwning(false);
         onEndedRef.current();
         if (!alive.current) return;
         setView({
@@ -306,6 +308,21 @@ export function InstallDialog({
     );
   };
 
+  /** Shows the slot as the backend reports it. `failed` is what to say if it is still held. */
+  const show = (status: InstallStatusView, failed: string | null) => {
+    const next = polled(status);
+    if (next.kind === "replan") {
+      plan();
+    } else if (next.kind === "show") {
+      replaceLog(status);
+      setView(next.view);
+      if (next.ended) onEndedRef.current();
+      if (next.view.step === "holding" && failed !== null) setLookFailed(failed);
+    } else if (failed !== null) {
+      setLookFailed(failed);
+    }
+  };
+
   const recheck = () => {
     setLooking(true);
     setLookFailed(null);
@@ -313,19 +330,21 @@ export function InstallDialog({
       (status) => {
         if (!alive.current) return;
         setLooking(false);
-        const next = polled(status);
-        if (next.kind === "replan") {
-          plan();
-        } else if (next.kind === "show") {
-          replaceLog(status);
-          setView(next.view);
-          if (next.ended) onEndedRef.current();
-        }
+        show(status, null);
       },
       (e: unknown) => {
+        // The watcher may have released the slot before the look reached the backend, and a refused
+        // look says nothing of the slot: read it again, so that no stale warning stays.
         if (!alive.current) return;
         setLooking(false);
-        setLookFailed(message(e));
+        client.status(host).then(
+          (status) => {
+            if (alive.current) show(status, message(e));
+          },
+          () => {
+            if (alive.current) setLookFailed(message(e));
+          },
+        );
       },
     );
   };
