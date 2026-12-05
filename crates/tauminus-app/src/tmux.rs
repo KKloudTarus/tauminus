@@ -291,6 +291,14 @@ struct Reply {
 /// | list of windows                      | `Windows`            | windows, not a pane's reply: `follow_window` |
 /// | resize, keys, new window, detach     | `Ignore`, `Reply`    | nothing is applied to a pane |
 ///
+/// The id is an attach id from the client's one counter, which no pane resets:
+/// an entry made again after an eviction starts from a new id, so a reply of
+/// the entry it replaced never matches. What outlives a pane entry, and how
+/// each is keyed: queue entries and commands (pane id and attach id), the
+/// `dropped` log (text only), a `forward` task (the entry it was made for, and
+/// the id that entry had), a pin (the entry it holds, which cannot be evicted),
+/// a sink (its session, which holds the pane shown, so never evicted).
+///
 /// Output is not a reply: it arrives in tmux's stream, after the replies to what
 /// was asked before it, and a pane keeps it only in the phase that waits for it.
 /// A stale reply is dropped and noted in `Control::dropped`.
@@ -373,6 +381,8 @@ struct Control {
     /// The person detached it. The client ends when tmux says so, a round
     /// trip later, and until then its key is free for the next attach.
     closing: AtomicBool,
+    /// The attach ids of every pane of this client: one counter, never reset.
+    attach_seq: Arc<AtomicU64>,
     /// Every window the session has, as last listed or announced.
     total: AtomicUsize,
     /// Windows beyond the first [`MAX_WINDOWS`] that a page made trackable,
@@ -408,6 +418,7 @@ impl Control {
             started: AtomicBool::new(true),
             grace: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            attach_seq: Arc::default(),
             total: AtomicUsize::new(0),
             extras: StdMutex::default(),
             dropped: StdMutex::default(),
@@ -491,7 +502,8 @@ impl Drop for PanePin {
 /// Moves a pane's life by `event`, with the pane's state locked. A pane an
 /// attach holds is `Pinned` rather than `Hidden`, whatever moved it back.
 fn transition(state: &mut PaneState, event: Event) -> Vec<Effect> {
-    let (mut next, effects) = step(state.life, event);
+    let fresh = state.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let (mut next, effects) = step(state.life, event, fresh);
     if next.life == Life::Hidden && state.pins > 0 {
         next.life = Life::Pinned;
     }
@@ -517,6 +529,10 @@ struct PaneState {
     /// Where the pane is in being shown, and the generation the commands that
     /// act on it carry: see `pane_life`.
     life: LifeState,
+    /// The client's counter of attach ids, shared by every pane of it: an id
+    /// a move takes is never one issued before, to this pane or to an earlier
+    /// entry for the same pane id.
+    seq: Arc<AtomicU64>,
     /// Which showing this is: it changes each time a session starts or stops
     /// showing the pane, and a task that forwards for one showing ends when
     /// it no longer holds.
@@ -534,6 +550,24 @@ enum Phase {
 }
 
 impl Pane {
+    /// A pane entry for a client whose attach ids come from `seq`. Its first
+    /// id is one nobody held before, so an entry made again after an eviction
+    /// does not start where the one it replaces did.
+    fn new(seq: &Arc<AtomicU64>) -> Arc<Self> {
+        let pane = Self::default();
+        {
+            let mut state = lock(&pane.state);
+            state.seq = Arc::clone(seq);
+            state.life.generation = seq.fetch_add(1, Ordering::SeqCst) + 1;
+        }
+        Arc::new(pane)
+    }
+
+    /// The attach id the pane's commands and replies carry now.
+    fn generation(&self) -> u64 {
+        lock(&self.state).life.generation
+    }
+
     fn end(&self, event: TerminalEvent) {
         let mut state = lock(&self.state);
         if state.ended.is_none() {
@@ -576,6 +610,7 @@ impl TmuxSessions {
             started: AtomicBool::new(false),
             grace: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            attach_seq: Arc::default(),
             total: AtomicUsize::new(0),
             extras: StdMutex::default(),
             dropped: StdMutex::default(),
@@ -693,12 +728,18 @@ impl TmuxSessions {
         // want of room is a pane left unpaused or a later request lost.
         for window in &windows {
             lock(&control.windows).insert(window.window, window.pane);
-            lock(&control.panes).entry(window.pane).or_default();
+            let generation = {
+                let mut panes = lock(&control.panes);
+                let shared = panes
+                    .entry(window.pane)
+                    .or_insert_with(|| Pane::new(&control.attach_seq));
+                shared.generation()
+            };
             control
                 .outgoing
                 .send(Outgoing::Pane {
                     pane: window.pane,
-                    generation: 0,
+                    generation,
                     what: PaneCommand::Pause,
                 })
                 .await
@@ -1144,7 +1185,9 @@ impl Control {
         // pane there too.
         let (held, pause, in_use) = {
             let mut panes = lock(&self.panes);
-            let shared = panes.entry(window.pane).or_default();
+            let shared = panes
+                .entry(window.pane)
+                .or_insert_with(|| Pane::new(&self.attach_seq));
             let mut state = lock(&shared.state);
             let before = state.life.life;
             let in_use = matches!(before, Life::Pinned | Life::Attaching | Life::Live);
@@ -1250,7 +1293,10 @@ impl Control {
         let mut panes = lock(&self.panes);
         let evict = panes.get(&pane).is_none_or(|shared| {
             let state = lock(&shared.state);
-            state.pins == 0 && step(state.life, Event::Evict).1.contains(&Effect::Remove)
+            state.pins == 0
+                && step(state.life, Event::Evict, 0)
+                    .1
+                    .contains(&Effect::Remove)
         });
         if evict {
             panes.remove(&pane);

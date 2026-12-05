@@ -1650,9 +1650,102 @@ async fn a_capture_reply_delayed_across_a_switch_away_and_back_does_not_take_the
     );
 }
 
-/// The screen of a capture is the generation's, so the model's snapshots carry it.
-fn tag(generation: u64, written: &[String]) -> String {
-    format!("[gen{generation}] {}", written.join(" "))
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_capture_reply_of_an_entry_that_was_evicted_and_tracked_again_is_not_the_new_ones() {
+    let lines = many_windows(400);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let world = world("3.4", &refs);
+    world
+        .tmux
+        .state()
+        .screens
+        .insert(300, vec!["old screen".to_owned()]);
+    // Window 300 is the oldest of the extras: the next results that offer
+    // windows drop it once it is hidden.
+    let opened = full_with_the_oldest_extra(&world).await;
+    let control = Arc::clone(&lock(&world.tmuxes.controls)[&opened.control]);
+    let target = target_window();
+    // The first attach: its capture is out and its reply is late.
+    world.tmux.state().hold_capture = true;
+    let first = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            target.pane,
+            TerminalSize::default(),
+            Sink::default(),
+        )
+        .await
+        .unwrap();
+    until("the capture reached tmux", || {
+        world
+            .tmux
+            .commands()
+            .iter()
+            .any(|c| c.starts_with("capture-pane") && c.contains("%300"))
+    })
+    .await;
+    let first_generation = {
+        let shared = lock(&control.panes).get(&target.pane).cloned().unwrap();
+        shared.generation()
+    };
+    // Switch away. The results of a page that was in flight arrive: they offer
+    // other windows, drop the hidden pane, and then offer it again.
+    world.sessions.close(first).unwrap();
+    for n in (260..400).filter(|n| *n != 300) {
+        control.track_extra(&TabWindow {
+            window: WindowId(n),
+            pane: PaneId(n),
+            name: format!("w{n}"),
+        });
+    }
+    assert!(!lock(&control.panes).contains_key(&target.pane), "dropped");
+    assert!(control.track_extra(&target));
+    // Another attachment, with another identity, though the pane id is the
+    // same and the entry is new.
+    let second_generation = {
+        let shared = lock(&control.panes).get(&target.pane).cloned().unwrap();
+        shared.generation()
+    };
+    assert_ne!(first_generation, second_generation);
+    // Switch back before the old reply arrives; output was written meanwhile.
+    world
+        .tmux
+        .state()
+        .screens
+        .insert(300, vec!["screen written between the captures".to_owned()]);
+    let sink = Sink::default();
+    world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            target.pane,
+            TerminalSize::default(),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    let release = Arc::clone(&world.tmux.state().release);
+    release.notify_one();
+    until("the current capture", || {
+        sink.text().contains("screen written between the captures")
+    })
+    .await;
+    assert!(!sink.text().contains("old screen"), "{}", sink.text());
+    assert!(
+        dropped_replies(&control)
+            .iter()
+            .any(|d| d.starts_with("screen for %300")),
+        "{:?}",
+        dropped_replies(&control)
+    );
+}
+
+/// The screen of a capture belongs to the attach that asked, so the model's
+/// snapshots carry the model's own count of attaches, which is the same however
+/// the system numbers them.
+fn tag(attach: u64, written: &[String]) -> String {
+    format!("[attach{attach}] {}", written.join(" "))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1663,20 +1756,27 @@ enum Move {
     ReplyNext,
     ReplyAll,
     Output,
+    /// A page's results evict the hidden pane and track it again.
+    EvictRetrack,
 }
 
-const MOVES: [Move; 6] = [
+const MOVES: [Move; 7] = [
     Move::AttachA,
     Move::SwitchToB,
     Move::SwitchBack,
     Move::ReplyNext,
     Move::ReplyAll,
     Move::Output,
+    Move::EvictRetrack,
 ];
 
 /// A pane that is attached, switched away from and back to while its capture
 /// replies come late and in tmux's order. The rule: the screen installed is
 /// the current generation's, and nothing written is missing from what shows.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of moves and the rule after them"
+)]
 fn run_replies(ops: &[Move]) {
     let (control, _requests) = Control::for_test();
     let a = PaneId(1);
@@ -1688,18 +1788,16 @@ fn run_replies(ops: &[Move]) {
         },
         false,
     );
-    let shared = lock(&control.panes).get(&a).cloned().unwrap();
-    let terminator = PaneTerminator {
-        id: a,
-        pane: Arc::clone(&shared),
-        control: Arc::downgrade(&control),
-    };
+    // The entry of the pane as it is now: it is made again after an eviction.
+    let current_pane = || lock(&control.panes).get(&a).cloned().unwrap();
     let mut written: Vec<String> = Vec::new();
     // Captures asked and not answered, in the order tmux answers them.
     let mut pending: VecDeque<(u64, String)> = VecDeque::new();
     let label = format!("{ops:?}");
+    // The attaches made so far, counted by the model and not by the system.
+    let attaches = std::cell::Cell::new(0_u64);
     let attach = |pending: &mut VecDeque<(u64, String)>, written: &[String]| {
-        if lock(&shared.state).life.life != Life::Hidden {
+        if lock(&current_pane().state).life.life != Life::Hidden {
             return;
         }
         let pin = control
@@ -1717,7 +1815,8 @@ fn run_replies(ops: &[Move]) {
         let (_, generation) = TmuxSessions::begin(&pin.0).unwrap();
         transition(&mut lock(&pin.0.state), Event::Installed);
         // tmux executes the capture as it receives it.
-        pending.push_back((generation, tag(generation, written)));
+        attaches.set(attaches.get() + 1);
+        pending.push_back((generation, tag(attaches.get(), written)));
     };
     let reply = |pending: &mut VecDeque<(u64, String)>| {
         if let Some((generation, screen)) = pending.pop_front() {
@@ -1729,8 +1828,28 @@ fn run_replies(ops: &[Move]) {
         match op {
             Move::AttachA | Move::SwitchBack => attach(&mut pending, &written),
             Move::SwitchToB => {
+                let shared = current_pane();
                 if matches!(lock(&shared.state).life.life, Life::Attaching | Life::Live) {
-                    terminator.terminate();
+                    PaneTerminator {
+                        id: a,
+                        pane: shared,
+                        control: Arc::downgrade(&control),
+                    }
+                    .terminate();
+                }
+            }
+            Move::EvictRetrack => {
+                // Page results drop the hidden pane and then offer it again: its
+                // entry starts over, as a new one.
+                if control.try_evict(WindowId(1)) {
+                    control.add(
+                        &TabWindow {
+                            window: WindowId(1),
+                            pane: a,
+                            name: "a".into(),
+                        },
+                        false,
+                    );
                 }
             }
             Move::ReplyNext => reply(&mut pending),
@@ -1747,6 +1866,7 @@ fn run_replies(ops: &[Move]) {
                 }
                 let token = format!("out{}", written.len());
                 written.push(token.clone());
+                let shared = current_pane();
                 let mut state = lock(&shared.state);
                 if state.phase == Phase::Live && state.ended.is_none() && !state.behind {
                     state.queue.push_back(token.into_bytes());
@@ -1757,6 +1877,7 @@ fn run_replies(ops: &[Move]) {
     while !pending.is_empty() {
         reply(&mut pending);
     }
+    let shared = current_pane();
     let state = lock(&shared.state);
     if matches!(state.life.life, Life::Attaching | Life::Live) {
         let visible: String = state
@@ -1767,13 +1888,13 @@ fn run_replies(ops: &[Move]) {
             .join(" ");
         // The screen is installed, and is the current generation's alone.
         assert!(state.phase == Phase::Live, "{label}: no screen installed");
-        let current = tag(state.life.generation, &[]);
-        let current = current.trim_end();
+        let current = format!("[attach{}]", attaches.get());
+        let current = current.as_str();
         assert!(
             visible.contains(current),
             "{label}: screen of the current generation missing in {visible:?}"
         );
-        let screens = visible.matches("[gen").count();
+        let screens = visible.matches("[attach").count();
         assert_eq!(screens, 1, "{label}: {screens} screens in {visible:?}");
         // Nothing written is lost: it is in the screen or came after it.
         for token in &written {
@@ -1802,7 +1923,7 @@ fn every_ordering_of_late_capture_replies_installs_only_the_current_screen_and_l
         }
         frontier = next;
     }
-    assert_eq!(checked, (1..=6).map(|n| 6_usize.pow(n)).sum::<usize>());
+    assert_eq!(checked, (1..=6).map(|n| 7_usize.pow(n)).sum::<usize>());
 }
 
 fn table_full_world() -> World {

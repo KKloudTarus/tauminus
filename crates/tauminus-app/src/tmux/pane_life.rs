@@ -122,15 +122,22 @@ pub(super) enum Effect {
     Reattach,
 }
 
+/// The identity of an attach, and of the commands and replies that belong to
+/// it. Unique for the life of the client: taken from one counter that every
+/// pane shares and that never goes back, so a pane that is dropped and tracked
+/// again never reuses one an earlier entry issued.
+pub(super) type AttachId = u64;
+
 /// A pane's life and the generation its commands carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct Pane {
     pub(super) life: Life,
-    pub(super) generation: u64,
+    pub(super) generation: AttachId,
 }
 
-/// The next state and the effects, for `event` in `pane`. O(1).
-pub(super) fn step(pane: Pane, event: Event) -> (Pane, Vec<Effect>) {
+/// The next state and the effects, for `event` in `pane`. `fresh` is an attach
+/// id never issued before, which a move that changes the generation takes. O(1).
+pub(super) fn step(pane: Pane, event: Event, fresh: AttachId) -> (Pane, Vec<Effect>) {
     use Effect::{Capture, Continue, EndSession, Pause, Reattach, Remove};
     use Event::{
         AttachFailed, Begin, Claim, Detach, Evict, Installed, ReaderAdd, TopologyReplaced,
@@ -145,11 +152,11 @@ pub(super) fn step(pane: Pane, event: Event) -> (Pane, Vec<Effect>) {
         (Hidden, Claim) => (next(Pinned, generation), vec![]),
         (Hidden, Evict) => (pane, vec![Remove]),
         (Hidden, TopologyReplaced) => (next(Replaced, generation), vec![Remove, Reattach]),
-        (Pinned, Begin) => (next(Attaching, generation + 1), vec![Continue, Capture]),
+        (Pinned, Begin) => (next(Attaching, fresh), vec![Continue, Capture]),
         (Pinned, AttachFailed) => (next(Hidden, generation), vec![Pause]),
         (Attaching, Installed) => (next(Live, generation), vec![]),
         (Pinned | Attaching | Live, Detach) | (Attaching, AttachFailed) => {
-            (next(Hidden, generation + 1), vec![Pause])
+            (next(Hidden, fresh), vec![Pause])
         }
         (Pinned | Attaching | Live, TopologyReplaced) => {
             (next(Replaced, generation), vec![EndSession, Reattach])
@@ -197,6 +204,7 @@ mod tests {
                 generation: 7,
             },
             event,
+            8,
         )
     }
 
@@ -276,7 +284,7 @@ mod tests {
                 1
             );
             // The same event again, for the pane that is already replaced, is nothing.
-            let (again, more) = step(pane, Event::TopologyReplaced);
+            let (again, more) = step(pane, Event::TopologyReplaced, 9);
             assert_eq!((again.life, more), (Life::Replaced, vec![]));
         }
     }
@@ -321,7 +329,7 @@ mod hidden_invariant {
                     life,
                     generation: 7,
                 };
-                let (after, effects) = step(before, event);
+                let (after, effects) = step(before, event, 8);
                 if after.life == Life::Hidden {
                     // A new generation queues its own pause; the same generation
                     // is one a claim never began, whose pause is still queued
