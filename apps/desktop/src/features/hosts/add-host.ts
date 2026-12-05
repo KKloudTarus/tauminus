@@ -400,17 +400,17 @@ export function validate(
   identities: readonly IdentityView[] = [],
   context: {
     /** The saved host the form checks: a field it inherits may stay empty. */
-    saved?: HostView | undefined;
+    saved?: SavedForm | undefined;
     /** Who the form signs in as, from the backend. */
     login?: HostLoginView | undefined;
   } = {},
 ): FieldErrors {
   const errors: FieldErrors = {};
-  const draft = toInput(form, context.saved, identities);
+  const draft = toInput(form, context.saved);
   if (form.name.trim() === "") errors.name = "Enter a name for this host";
   const host = hostProblem(form.host);
   if (host) errors.host = host;
-  const inherits = context.saved?.settings;
+  const inherits = context.saved?.host.settings;
   const port = form.port.trim();
   if (port === "" && inherits && inherits.port == null) {
     // Empty, as saved: the host keeps the port it inherits.
@@ -432,7 +432,7 @@ export function validate(
   }
   // A saved host's authentication left as it showed is not written, so it
   // needs no choice: it signs in as before.
-  if (authWritten(form, context.saved, identities)) {
+  if (authWritten(form, context.saved)) {
     if (form.auth === "key" || form.auth === "fido2") {
       if (form.identity === "") errors.identity = "Choose an identity";
       else if (form.identity === KEY_FILE && form.keyFile.trim() === "") {
@@ -669,16 +669,30 @@ export function importedCommand(host: HostView | undefined): string | undefined 
 }
 
 /**
- * Whether a save or a try writes the form's authentication: always for a
- * new host; for a saved one, once Method, Identity or Key file changed.
+ * A saved host Add host checks, with the form it showed when it opened.
+ * A save writes what changed from that form. Built again later, the form
+ * would read a vault identity by the vault as it is then: one that locked
+ * meanwhile turns a password identity into a key, and an untouched save
+ * would rewrite how the host signs in.
  */
-export function authWritten(
-  form: HostForm,
-  saved: HostView | undefined,
-  identities: readonly IdentityView[],
-): boolean {
+export interface SavedForm {
+  readonly host: HostView;
+  readonly shown: HostForm;
+}
+
+/** The saved host and the form Add host shows for it, read once as it opens. */
+export function savedForm(host: HostView, identities: readonly IdentityView[]): SavedForm {
+  return { host, shown: formFrom(host, identities) };
+}
+
+/**
+ * Whether a save or a try writes the form's authentication: always for a
+ * new host; for a saved one, once Method, Identity or Key file changed
+ * from what it showed when it opened.
+ */
+export function authWritten(form: HostForm, saved: SavedForm | undefined): boolean {
   if (!saved) return true;
-  const was = formFrom(saved, identities);
+  const was = saved.shown;
   return form.auth !== was.auth || form.identity !== was.identity || form.keyFile !== was.keyFile;
 }
 
@@ -686,20 +700,17 @@ export function authWritten(
  * What a save or a try sends. Settings Add host does not show keep the
  * saved host's values; a `ProxyCommand` stays as imported (ADR 0005).
  */
-export function toInput(
-  form: HostForm,
-  saved?: HostView,
-  identities: readonly IdentityView[] = [],
-): HostInput {
+export function toInput(form: HostForm, opened?: SavedForm): HostInput {
+  const saved = opened?.host;
   const settings: SettingsSpec = { ...saved?.settings };
   // A saved host keeps what the form left as it showed it: an empty field
   // still inherits, and the key files, methods or options the form cannot
   // show stay as saved. Only a field the user changed is written.
-  const was = saved ? formFrom(saved, identities) : undefined;
+  const was = opened?.shown;
   const changed = (...fields: (keyof HostForm)[]) => !was || fields.some((f) => form[f] !== was[f]);
   if (changed("user")) settings.user = form.user.trim() || null;
   if (changed("port")) settings.port = form.port.trim() === "" ? null : Number(form.port.trim());
-  if (authWritten(form, saved, identities)) Object.assign(settings, authSettings(form));
+  if (authWritten(form, opened)) Object.assign(settings, authSettings(form));
   if (importedCommand(saved) === undefined && changed("jump")) {
     Object.assign(settings, routeSettings(form, saved));
   }

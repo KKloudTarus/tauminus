@@ -511,6 +511,52 @@ describe("Add host, Connection", () => {
     expect(savedHosts(made)[0]?.settings).toEqual(host.settings);
   });
 
+  it("saves an untouched host as it was when the vault locks while it is checked", async () => {
+    const ops: IdentityView = {
+      ...WORK,
+      id: "ops",
+      name: "Ops password",
+      hasKey: false,
+      publicKey: null,
+      hasPassword: true,
+    };
+    // A password-only vault identity, a key file of its own and methods it inherits.
+    const settings = { user: "vinh", identity: "ops", identityFiles: ["~/.ssh/edge_key"] };
+    const made = await setup({
+      saved: { label: "edge", address: "edge.test", tags: [], settings },
+      wrap: (client) => ({
+        ...client,
+        login: async () => ({
+          user: "vinh",
+          port: 22,
+          methods: DEFAULT_LOGIN_METHODS,
+          identity: { id: "ops", inherited: false, name: null, user: null, locked: true },
+        }),
+      }),
+    });
+    const [host] = savedHosts(made);
+    if (!host) throw new Error("no host");
+    const view = await open(made, { host, identities: [ops] });
+    await expect
+      .element(page.getByRole("button", { name: "Method" }))
+      .toHaveTextContent("Password");
+    // The vault locks: it lists nothing, and Ops password would read as a key.
+    await view.rerender(
+      <AddHostDialog
+        shell={made.app}
+        identities={[]}
+        host={host}
+        onClose={() => made.closed.push("closed")}
+      />,
+    );
+    await expect
+      .element(page.getByRole("button", { name: "Method" }))
+      .toHaveTextContent("Password");
+    await button("Save host").click();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    expect(savedHosts(made)[0]?.settings).toEqual(host.settings);
+  });
+
   it("checks a saved host that chooses no identity as it inherits, not as the first vault key", async () => {
     // The first vault key names alice; the host, as bob, chooses none.
     const alice = { ...WORK, user: "alice" };

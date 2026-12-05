@@ -24,6 +24,7 @@ import {
   signsAs,
   toInput,
   triedIdentity,
+  savedForm,
   validate,
   withAuth,
   withChoice,
@@ -280,8 +281,8 @@ describe("Add host validation", () => {
     const host = saved({ user: "bob" });
     const form = formFrom(host, [alice]);
     expect(form).toMatchObject({ auth: "key", identity: "", keyFile: "" });
-    expect(signsAs(toInput(form, host, [alice]), [alice])).toBeUndefined();
-    expect(validate(form, [alice], { saved: host })).toEqual({});
+    expect(signsAs(toInput(form, savedForm(host, [alice])), [alice])).toBeUndefined();
+    expect(validate(form, [alice], { saved: savedForm(host, [alice]) })).toEqual({});
     // The identity it does inherit, read for this draft, is the one checked.
     const inherited = {
       id: "deploy",
@@ -291,11 +292,13 @@ describe("Add host validation", () => {
       locked: false,
     };
     const login = { user: "bob", port: 22, methods, identity: inherited };
-    expect(validate(form, [alice], { saved: host, login })).toEqual({
+    expect(validate(form, [alice], { saved: savedForm(host, [alice]), login })).toEqual({
       user: "Deploy, which this host inherits, signs in as carol: enter carol",
     });
     // Choosing a key, once changed, is asked for again.
-    expect(validate({ ...form, auth: "fido2" }, [alice], { saved: host })).toEqual({
+    expect(
+      validate({ ...form, auth: "fido2" }, [alice], { saved: savedForm(host, [alice]) }),
+    ).toEqual({
       identity: "Choose an identity",
     });
   });
@@ -322,12 +325,15 @@ describe("Add host validation", () => {
     // A saved host left as it showed changes nothing, so nothing is refused.
     const host = saved({ methods: ["agent"] });
     expect(
-      validate(formFrom(host, vault), vault, { saved: host, login: inherits("deploy") }),
+      validate(formFrom(host, vault), vault, {
+        saved: savedForm(host, vault),
+        login: inherits("deploy"),
+      }),
     ).toEqual({});
     expect(
       keyFirst(
         formFrom(host, vault),
-        toInput(formFrom(host, vault), host, vault),
+        toInput(formFrom(host, vault), savedForm(host, vault)),
         vault,
         inherits("deploy"),
       )?.name,
@@ -455,7 +461,7 @@ describe("Add host authentication", () => {
     // Its password alone signs in: choosing it makes the method Password.
     const form = withIdentity(filled(VAULT), PASSWORD_ONLY);
     expect(form).toMatchObject({ auth: "password", identity: "pw" });
-    const settings = toInput(form, undefined, VAULT).settings;
+    const settings = toInput(form).settings;
     expect(settings).toMatchObject({
       identity: "pw",
       identityFiles: null,
@@ -472,11 +478,24 @@ describe("Add host authentication", () => {
     expect(withIdentityUser(withIdentity({ ...filled(), user: "" }, ops), [ops]).user).toBe("ops");
   });
 
+  it("writes nothing for an untouched saved host, whatever the vault shows by then", () => {
+    // A password-only vault identity, a key file of its own and methods it inherits.
+    const host = saved({ user: "vinh", identity: "pw", identityFiles: ["~/.ssh/old"] });
+    const opened = savedForm(host, VAULT);
+    expect(opened.shown).toMatchObject({ auth: "password", identity: "pw" });
+    // The vault locks: built again, the form would read a key.
+    expect(formFrom(host, [])).toMatchObject({ auth: "key", identity: "pw" });
+    expect(toInput(opened.shown, opened).settings).toEqual(host.settings);
+    expect(validate(opened.shown, [], { saved: opened })).toEqual({});
+    // Opened while locked and saved once unlocked: the same.
+    const locked = savedForm(host, []);
+    expect(toInput(locked.shown, locked).settings).toEqual(host.settings);
+    expect(validate(locked.shown, VAULT, { saved: locked })).toEqual({});
+  });
+
   it("offers every other vault key after a refused one, and the tried one never", () => {
     const others = (form: HostForm) =>
-      otherIdentities(triedIdentity(toInput(form, undefined, VAULT), undefined, VAULT), VAULT).map(
-        (i) => i.id,
-      );
+      otherIdentities(triedIdentity(toInput(form), undefined, VAULT), VAULT).map((i) => i.id);
     const tried = filled(VAULT);
     // A password-only identity is offered too: its password may get in.
     expect(others(tried)).toEqual(["spare", "yubi", "pw"]);
@@ -493,14 +512,16 @@ describe("Add host authentication", () => {
     const host = saved({ user: "vinh" });
     const form = formFrom(host, vault);
     const login = inherits("deploy");
-    const tried = triedIdentity(toInput(form, host, vault), login, vault);
+    const tried = triedIdentity(toInput(form, savedForm(host, vault)), login, vault);
     expect(tried).toBe("deploy");
     expect(otherIdentities(tried, vault).map((i) => i.id)).toEqual(["spare"]);
     // The host's own identity is the one tried, inherited or not.
     const own = saved({ user: "vinh", identity: "spare" });
-    expect(triedIdentity(toInput(formFrom(own, vault), own, vault), login, vault)).toBe("spare");
+    expect(triedIdentity(toInput(formFrom(own, vault), savedForm(own, vault)), login, vault)).toBe(
+      "spare",
+    );
     // With a password alone no key was offered, so the inherited one stays.
-    const password = toInput(withAuth(form, "password", vault), host, vault);
+    const password = toInput(withAuth(form, "password", vault), savedForm(host, vault));
     expect(triedIdentity(password, login, vault)).toBeUndefined();
   });
 
@@ -508,7 +529,7 @@ describe("Add host authentication", () => {
     const deploy = { ...identity("deploy"), name: "Deploy" };
     const vault = [deploy, SPARE];
     const host = saved({ user: "vinh" });
-    const draft = toInput(formFrom(host, vault), host, vault);
+    const draft = toInput(formFrom(host, vault), savedForm(host, vault));
     // The draft leaves its methods to its group, which lets a password alone sign in.
     expect(draft.settings?.methods ?? undefined).toBeUndefined();
     const password = { ...inherits("deploy"), methods: ["password" as const] };
@@ -519,7 +540,7 @@ describe("Add host authentication", () => {
     const keys = { ...inherits("deploy"), methods: ["password" as const, "agent" as const] };
     expect(triedIdentity(draft, keys, vault)).toBe("deploy");
     // The draft's own methods are the ones tried, whatever the group sets.
-    const own = toInput({ ...formFrom(host, vault), auth: "agent" }, host, vault);
+    const own = toInput({ ...formFrom(host, vault), auth: "agent" }, savedForm(host, vault));
     expect(triedIdentity(own, password, vault)).toBe("deploy");
     // An inherited identity with a password was offered by a password try.
     const ops = { ...PASSWORD_ONLY, id: "deploy", hasKey: true };
@@ -555,7 +576,7 @@ describe("Add host saving", () => {
 
   it("clears the jumps of a saved host that had some, and keeps what the form does not show", () => {
     const host = saved({ jumps: ["bastion"], forwardAgent: true });
-    const input = toInput({ ...formFrom(host, []), jump: "" }, host);
+    const input = toInput({ ...formFrom(host, []), jump: "" }, savedForm(host, []));
     expect(input).toMatchObject({ id: "h1", group: "ci", tags: ["linux"] });
     expect(input.settings).toMatchObject({
       route: { kind: "direct" },
@@ -572,7 +593,10 @@ describe("Add host saving", () => {
     const host = saved({ route });
     expect(importedCommand(host)).toBe(route.command);
     expect(importedCommand(saved())).toBeUndefined();
-    const input = toInput({ ...formFrom(host, []), jump: "socks5://evil:1080" }, host);
+    const input = toInput(
+      { ...formFrom(host, []), jump: "socks5://evil:1080" },
+      savedForm(host, []),
+    );
     expect(input.settings?.route).toEqual(route);
   });
 
@@ -646,11 +670,14 @@ describe("Checking a saved host", () => {
   it("saves a host the check left as it showed it exactly as it was", () => {
     for (const host of HOSTS) {
       const form = formFrom(host, VAULT);
-      expect({ host: host.settings, errors: validate(form, VAULT, { saved: host }) }).toEqual({
+      expect({
+        host: host.settings,
+        errors: validate(form, VAULT, { saved: savedForm(host, VAULT) }),
+      }).toEqual({
         host: host.settings,
         errors: {},
       });
-      expect(toInput(form, host, VAULT).settings).toEqual(host.settings);
+      expect(toInput(form, savedForm(host, VAULT)).settings).toEqual(host.settings);
     }
   });
 
@@ -658,11 +685,11 @@ describe("Checking a saved host", () => {
     const host = saved({ identityFiles: ["~/.ssh/a", "~/.ssh/b"], identitiesOnly: true });
     const form = formFrom(host, VAULT);
     expect(form).toMatchObject({ port: "", user: "" });
-    expect(toInput({ ...form, port: "2222" }, host, VAULT).settings).toEqual({
+    expect(toInput({ ...form, port: "2222" }, savedForm(host, VAULT)).settings).toEqual({
       ...host.settings,
       port: 2222,
     });
-    expect(toInput({ ...form, keyFile: "~/.ssh/c" }, host, VAULT).settings).toEqual({
+    expect(toInput({ ...form, keyFile: "~/.ssh/c" }, savedForm(host, VAULT)).settings).toEqual({
       ...host.settings,
       identity: null,
       identityFiles: ["~/.ssh/c"],
@@ -671,7 +698,9 @@ describe("Checking a saved host", () => {
     });
     // A host that sets them, and a new one, must say them.
     const own = saved({ user: "ops", port: 2200 });
-    expect(validate({ ...formFrom(own, []), user: "", port: "" }, [], { saved: own })).toEqual({
+    expect(
+      validate({ ...formFrom(own, []), user: "", port: "" }, [], { saved: savedForm(own, []) }),
+    ).toEqual({
       user: "Enter the user name to log in as",
       port: "Port must be 1 to 65535",
     });
@@ -770,7 +799,9 @@ describe("Other options", () => {
       identityAgent: null,
     });
     const host = saved({ forwardAgent: true, identityAgent: "SSH_AUTH_SOCK" });
-    expect(toInput({ ...formFrom(host, []), options: "" }, host).settings).toMatchObject({
+    expect(
+      toInput({ ...formFrom(host, []), options: "" }, savedForm(host, [])).settings,
+    ).toMatchObject({
       forwardAgent: null,
       env: null,
       identityAgent: null,
@@ -787,7 +818,7 @@ describe("Other options", () => {
     expect(form.options).toBe(
       'ForwardAgent no\nSetEnv GREETING="say \\"hi\\" \\\\ there" EMPTY=\nIdentityAgent ${AGENT}',
     );
-    expect(toInput(form, host).settings).toMatchObject({
+    expect(toInput(form, savedForm(host, [])).settings).toMatchObject({
       forwardAgent: false,
       env,
       identityAgent: "${AGENT}",
@@ -796,7 +827,7 @@ describe("Other options", () => {
 
   it("keeps a saved host's protocol, which an absent one would turn to SSH", () => {
     const mosh = { ...saved(), protocol: "mosh" as const };
-    expect(toInput(formFrom(mosh, []), mosh).protocol).toBe("mosh");
+    expect(toInput(formFrom(mosh, []), savedForm(mosh, [])).protocol).toBe("mosh");
     expect(toInput(filled()).protocol).toBeUndefined();
   });
 });
