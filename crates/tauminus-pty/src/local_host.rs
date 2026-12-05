@@ -3966,7 +3966,7 @@ exec git "$@"
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn git_241_keeps_a_transient_unset_rule_binary() {
+    async fn git_241_rejects_a_transient_unset_rule() {
         assert_git_241_sentinel_comparison("-diff", "diff=unset", "diff.unset.binary", "false")
             .await;
     }
@@ -3979,10 +3979,7 @@ exec git "$@"
         binary: &str,
     ) {
         use tauminus_app::GitError;
-        use tauminus_domain::{
-            ProjectId,
-            git_status::{DiffContent, DiffScope},
-        };
+        use tauminus_domain::{ProjectId, git_status::DiffScope};
 
         for compare_blob in [false, true] {
             let repo = GitTestRepo::new(&format!("r21-git241-{original}-{compare_blob}")).await;
@@ -4042,29 +4039,11 @@ exec git "$@"
                 std::fs::read(home.join("attributes-before")).unwrap(),
                 expected
             );
-            let comparison_index = home.join("comparison-index");
-            if comparison_index.exists() {
-                let index = std::fs::read_to_string(&comparison_index).unwrap();
-                assert_eq!(index.trim() == "cmp-idx", compare_blob, "{index}");
-                assert_eq!(
-                    std::fs::read(home.join("attributes-after")).unwrap(),
-                    expected
-                );
-            }
-            if binary == "true" {
-                assert!(
-                    matches!(result, Err(GitError::Unavailable(_))),
-                    "compare_blob={compare_blob}: {result:?}"
-                );
-                assert!(!comparison_index.exists());
-            } else {
-                assert!(comparison_index.is_file());
-                let diff = result.unwrap();
-                assert!(
-                    matches!(diff.content, DiffContent::Binary { .. }),
-                    "compare_blob={compare_blob}: {diff:?}"
-                );
-            }
+            assert!(
+                matches!(result, Err(GitError::Unavailable(_))),
+                "compare_blob={compare_blob}: {result:?}"
+            );
+            assert!(!home.join("comparison-index").exists());
         }
     }
 
