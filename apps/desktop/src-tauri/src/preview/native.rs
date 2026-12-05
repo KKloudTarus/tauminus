@@ -5,6 +5,12 @@
 //! fixture dev server in this process. Nothing here runs by default: the
 //! engine needs a display.
 //!
+//! Linux only: this is the WebKitGTK harness. `preview.rs` declares the
+//! module under `cfg(all(test, target_os = "linux"))`, so it is not built on
+//! macOS, where `Builder::any_thread` does not exist, nor on Windows, which
+//! has no harness here yet. Each platform's engine checks of the ADR still
+//! have to be run on that platform before its `NATIVE_CHECKED` is set.
+//!
 //! ```text
 //! xvfb-run -a cargo test -p tauminus-desktop --lib preview::native \
 //!     -- --ignored --test-threads=1 --nocapture
@@ -224,7 +230,8 @@ fn serve(
         }
         let lower = header.to_ascii_lowercase();
         if let Some(v) = lower.strip_prefix("host:") {
-            host = v.trim().to_owned();
+            host.clear();
+            host.push_str(v.trim());
         }
         if let Some(v) = lower.strip_prefix("content-length:") {
             length = v.trim().parse().unwrap_or(0);
@@ -305,7 +312,7 @@ fn serve(
             )),
         ),
         (_, "/redirect-tauri") => {
-            extra = "Location: tauri://localhost/\r\n".to_owned();
+            extra.push_str("Location: tauri://localhost/\r\n");
             ("302 Found", String::new())
         }
         (_, "/redirect") => {
@@ -328,7 +335,7 @@ fn serve(
             ),
         ),
         (_, "/download") => {
-            extra = "Content-Disposition: attachment; filename=x.bin\r\n".to_owned();
+            extra.push_str("Content-Disposition: attachment; filename=x.bin\r\n");
             ("200 OK", "payload".to_owned())
         }
         _ => ("200 OK", page("ok")),
@@ -397,7 +404,6 @@ fn private_dir() -> PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder
         .create(&dir)
@@ -418,7 +424,6 @@ fn verify_private(dir: &Path) {
         "{} is not a plain directory",
         dir.display()
     );
-    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         assert_eq!(
@@ -750,7 +755,6 @@ fn run_native(dir: &Path) {
     );
 }
 
-#[cfg(unix)]
 mod private {
     //! The directory rules of the native test, which need no display.
 

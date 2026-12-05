@@ -298,7 +298,7 @@ impl<R: Runtime> TauriPreviewHost<R> {
 
     /// A host whose views report every blocked navigation, for a test that
     /// counts them.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn reporting_every(mut self, every: Duration) -> Self {
         self.report_every = every;
         self
@@ -736,7 +736,11 @@ pub(crate) async fn preview_close(
     Ok(previews.close(parse_id(&id)?).await)
 }
 
-#[cfg(test)]
+/// The native engine checks drive a real WebKitGTK webview from a test
+/// thread, with a Tauri builder call that macOS does not expose. The module
+/// is built for Linux test targets alone until a harness for another engine
+/// exists.
+#[cfg(all(test, target_os = "linux"))]
 mod native;
 #[cfg(test)]
 mod tests;

@@ -780,3 +780,57 @@ fn the_view_hears_one_blocked_report_per_second_however_often_the_page_navigates
     // The test runs well inside one second.
     assert_eq!(sent.len(), 1, "{sent:?}");
 }
+
+/// `Builder::any_thread` is not exposed on macOS, and `#[ignore]` skips a
+/// test's execution, not its compilation. So the native harness that calls it
+/// is declared for Linux test targets alone, and nothing else may call it.
+#[test]
+fn the_native_harness_is_built_for_linux_test_targets_only() {
+    fn scan(dir: &Path, hits: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan(&path, hits);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && !path.ends_with("native.rs")
+                && !path.ends_with("tests.rs")
+                && std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("any_thread")
+            {
+                hits.push(path.display().to_string());
+            }
+        }
+    }
+    let source = include_str!("../preview.rs");
+    let at = source.find("mod native;").expect("the module is declared");
+    // The attributes and doc comments right above the declaration.
+    let above: Vec<&str> = source[..at]
+        .lines()
+        .rev()
+        .take_while(|l| l.trim_start().starts_with("#[") || l.trim_start().starts_with("///"))
+        .collect();
+    assert!(
+        above
+            .iter()
+            .any(|l| l.contains("cfg(all(test, target_os = \"linux\"))")),
+        "mod native is not gated to Linux test targets: {above:?}"
+    );
+    // The one helper only it uses is gated the same way.
+    let helper = source.find("fn reporting_every").unwrap();
+    assert!(
+        source[..helper]
+            .lines()
+            .rev()
+            .nth(1)
+            .is_some_and(|l| l.contains("cfg(all(test, target_os = \"linux\"))"))
+    );
+
+    let mut hits = Vec::new();
+    scan(&manifest_dir().join("src"), &mut hits);
+    assert_eq!(
+        hits,
+        Vec::<String>::new(),
+        "any_thread outside the Linux harness"
+    );
+}
