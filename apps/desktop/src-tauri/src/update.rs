@@ -406,9 +406,33 @@ where
     }
     // Disarm automatic startup launch BEFORE invoking the installer so a
     // launch failure or crash never traps the app in an auto-launch loop,
-    // while keeping `staged.bin` on disk until launch succeeds.
+    // while keeping `staged.bin` on disk until launch succeeds. If disarming
+    // cannot be persisted, do NOT launch (otherwise a failed/canceled install
+    // would loop on the next start); keep the verified package recoverable.
     manifest.postponed = false;
-    let _ = persist_manifest_only(staging_dir, &manifest);
+    if let Err(err) = persist_manifest_only(staging_dir, &manifest) {
+        let reason = format!(
+            "could not disarm postponed update before launch: {}",
+            err.message
+        );
+        tracing::warn!(%reason, version = %manifest.version, "stopping postponed launch because disarm failed");
+        let version = manifest.version.clone();
+        if let Some(store) = updates {
+            store
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ready = Some(ReadyUpdate::Recovered {
+                manifest,
+                bytes,
+                error: Some(reason.clone()),
+            });
+        }
+        return PostponedOutcome::LaunchFailed {
+            version,
+            error: reason,
+        };
+    }
 
     match apply_fn(&manifest, &bytes) {
         Ok(()) => {
@@ -712,35 +736,17 @@ pub(crate) fn postpone_ready(updates: &Updates) -> Result<(), CommandError> {
     }
 }
 
-/// Retries launching a recovered staged update offline, reverifying its
-/// signature and version first and keeping it recoverable if launch fails.
-pub(crate) fn retry_recovered_update<F>(
+fn retry_recovered_payload<F>(
     updates: &Updates,
+    staging_dir: Option<PathBuf>,
+    manifest: StagedManifest,
+    bytes: Vec<u8>,
     pubkey_b64: &str,
     apply_fn: F,
 ) -> Result<(), CommandError>
 where
     F: FnOnce(&StagedManifest, &[u8]) -> Result<(), String>,
 {
-    let (manifest, bytes, staging_dir) = {
-        let mut state = updates
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dir = state.staging_dir.clone();
-        match state.ready.take() {
-            Some(ReadyUpdate::Recovered {
-                manifest, bytes, ..
-            }) => (manifest, bytes, dir),
-            other => {
-                state.ready = other;
-                return Err(CommandError::new(
-                    ErrorCode::NotFound,
-                    "no recovered update is waiting to retry",
-                ));
-            }
-        }
-    };
     if let Err(reason) =
         verify_staged_bundle(&bytes, &manifest.signature, pubkey_b64, &manifest.version)
     {
@@ -771,6 +777,39 @@ where
     }
 }
 
+/// Retries launching a recovered staged update offline, reverifying its
+/// signature and version first and keeping it recoverable if launch fails.
+#[cfg(test)]
+pub(crate) fn retry_recovered_update<F>(
+    updates: &Updates,
+    pubkey_b64: &str,
+    apply_fn: F,
+) -> Result<(), CommandError>
+where
+    F: FnOnce(&StagedManifest, &[u8]) -> Result<(), String>,
+{
+    let (manifest, bytes, staging_dir) = {
+        let mut state = updates
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = state.staging_dir.clone();
+        match state.ready.take() {
+            Some(ReadyUpdate::Recovered {
+                manifest, bytes, ..
+            }) => (manifest, bytes, dir),
+            other => {
+                state.ready = other;
+                return Err(CommandError::new(
+                    ErrorCode::NotFound,
+                    "no recovered update is waiting to retry",
+                ));
+            }
+        }
+    };
+    retry_recovered_payload(updates, staging_dir, manifest, bytes, pubkey_b64, apply_fn)
+}
+
 /// Restarts the app into the update prepared by [`update_install`] (or a
 /// recovered staged update from a failed postponed launch). On Windows,
 /// launches the staged verified installer here rather than during download.
@@ -781,23 +820,6 @@ pub(crate) async fn update_restart<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     updates: State<'_, Updates>,
 ) -> Result<(), CommandError> {
-    let is_recovered = {
-        let state = updates
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        matches!(state.ready, Some(ReadyUpdate::Recovered { .. }))
-    };
-    if is_recovered {
-        let Some(pubkey) = configured_pubkey(&app) else {
-            return Err(CommandError::new(
-                ErrorCode::Internal,
-                "updater public key is missing",
-            ));
-        };
-        return retry_recovered_update(&updates, &pubkey, launch_postponed_installer);
-    }
-
     let (ready, staging_dir) = {
         let mut state = updates
             .0
@@ -860,7 +882,35 @@ pub(crate) async fn update_restart<R: tauri::Runtime>(
                 }
             }
         }
-        ReadyUpdate::Recovered { .. } => unreachable!("handled above"),
+        ReadyUpdate::Recovered {
+            manifest,
+            bytes,
+            error,
+        } => {
+            let Some(pubkey) = configured_pubkey(&app) else {
+                updates
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ready = Some(ReadyUpdate::Recovered {
+                    manifest,
+                    bytes,
+                    error,
+                });
+                return Err(CommandError::new(
+                    ErrorCode::Internal,
+                    "updater public key is missing",
+                ));
+            };
+            retry_recovered_payload(
+                &updates,
+                staging_dir,
+                manifest,
+                bytes,
+                &pubkey,
+                launch_postponed_installer,
+            )
+        }
     }
 }
 
