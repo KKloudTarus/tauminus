@@ -4115,7 +4115,14 @@ fn git_241_wrapper(home: &std::path::Path) {
         &wrapper,
         r#"#!/bin/sh
 PATH=${PATH#*:}; export PATH
+attributes="$HOME/system-gitattributes"
+if test -d "$HOME/prefix"; then
+    attributes="$HOME/prefix/etc/gitattributes"
+fi
 case "$*" in
+    *" --exec-path")
+        printf "%s/libexec/git-core\n" "$HOME/prefix"
+        exit 0 ;;
     *" var GIT_ATTR_SYSTEM"|*" var GIT_CONFIG_GLOBAL")
         printf 'usage: git var (-l | <variable>)\n' >&2
         exit 129 ;;
@@ -4123,8 +4130,8 @@ case "$*" in
         printf 'git version 2.41.0\n'
         exit 0 ;;
 esac
-if test "$GIT_ATTR_NOSYSTEM" != 1 && test -f "$HOME/system-gitattributes"; then
-    export GIT_ATTR_SYSTEM="$HOME/system-gitattributes"
+if test "$GIT_ATTR_NOSYSTEM" != 1 && test -f "$attributes"; then
+    export GIT_ATTR_SYSTEM="$attributes"
     # Git var reports the path but Git does not use it as an override.
     # The fixture has no user attributes, so use their slot for system rules.
     for arg do
@@ -4135,11 +4142,66 @@ if test "$GIT_ATTR_NOSYSTEM" != 1 && test -f "$HOME/system-gitattributes"; then
         set -- "$@" "$arg"
     done
 fi
+case "$*" in
+    *" check-attr -z diff text crlf ident eol working-tree-encoding -- x.dat")
+        git "$@" || exit $?
+        printf "x.dat diff=opaque\n" > "$attributes"
+        exit $? ;;
+esac
 exec git "$@"
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round20_git_241_rejects_a_mid_diff_system_attributes_change() {
+    use crate::GitError;
+    use tauminus_domain::{ProjectId, git_status::DiffScope};
+
+    for (pinned, compare_blob) in [(false, false), (true, false), (false, true)] {
+        let repo = SavedGitFixture::new(&format!("r20-git241-{pinned}-{compare_blob}")).await;
+        let root = &repo.root;
+        let home = &repo.home;
+        let attributes = if pinned {
+            std::fs::create_dir_all(home.join("prefix/etc")).unwrap();
+            home.join("prefix/etc/gitattributes")
+        } else {
+            home.join("system-gitattributes")
+        };
+        let file = root.join("x.dat");
+        std::fs::write(&file, "before\n").unwrap();
+        repo.git(&["add", "x.dat"]).await;
+        repo.git(&["commit", "-qm", "base"]).await;
+        if compare_blob {
+            repo.git(&["rm", "--cached", "x.dat"]).await;
+        }
+        std::fs::write(&file, "after\n").unwrap();
+        repo.git(&["config", "diff.set.binary", "true"]).await;
+        repo.git(&["config", "diff.opaque.binary", "true"]).await;
+        std::fs::write(&attributes, "x.dat diff=set\n").unwrap();
+        git_241_wrapper(home);
+        let git = &repo.git;
+        let scope = &repo.scope;
+        let result = git
+            .diff(&ProjectId::home(), scope, "x.dat", DiffScope::Head)
+            .await;
+        assert_eq!(
+            std::fs::read_to_string(&attributes).unwrap(),
+            "x.dat diff=opaque\n"
+        );
+        let expected = if pinned {
+            "remote repository directory or attribute policy changed during operation"
+        } else {
+            "Git system attributes changed during comparison"
+        };
+        assert!(
+            matches!(&result, Err(GitError::Unavailable(message)) if message == expected),
+            "pinned={pinned}, compare_blob={compare_blob}: {result:?}"
+        );
+    }
 }
 
 #[cfg(unix)]

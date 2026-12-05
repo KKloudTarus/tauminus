@@ -4,7 +4,8 @@
 //! Project Git operations through bounded host exec requests.
 //! Issue #181 wires the Changes view, editor saves, OSC-133, and agent-turn refreshes.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -919,8 +920,32 @@ struct GitHost<'a> {
 #[derive(Default)]
 struct DiffAttributePolicy {
     binary: bool,
-    binary_drivers: Vec<String>,
+    binary_drivers: BTreeMap<String, bool>,
     requires_conversion: bool,
+    pre_system_attrs: Option<Vec<u8>>,
+}
+
+const DIFF_ATTRIBUTES: [&str; 6] = [
+    "diff",
+    "text",
+    "crlf",
+    "ident",
+    "eol",
+    "working-tree-encoding",
+];
+const SENTINEL_DRIVER_KEYS: [&str; 3] = [
+    "diff.unspecified.binary",
+    "diff.set.binary",
+    "diff.unset.binary",
+];
+
+fn valid_diff_driver_name(driver: &str) -> bool {
+    !driver.is_empty() && !driver.contains('=') && !driver.chars().any(char::is_control)
+}
+
+fn sentinel_driver_values(drivers: &BTreeMap<String, bool>) -> (bool, bool, bool) {
+    let [unspecified, set, unset] = SENTINEL_DRIVER_KEYS.map(|key| drivers.get(key) == Some(&true));
+    (unspecified, set, unset)
 }
 
 #[derive(Default)]
@@ -1540,11 +1565,13 @@ impl<'a> GitHost<'a> {
         args.extend(["--", path]);
         args.extend(orig);
         let mut out = self.read_diff(&args, &policy, false).await?;
+        self.verify_diff_attributes(path, orig, &policy).await?;
         if scope != DiffScope::Staged && untracked && !out.truncated && out.stdout.is_empty() {
             let operand = format!("./{path}");
             let mut args = diff_args();
             args.extend(["--numstat", "--no-index", "--", "/dev/null", &operand]);
             out = self.read_diff(&args, &policy, true).await?;
+            self.verify_diff_attributes(path, orig, &policy).await?;
         }
         let mut diff = match parse_diff_with_numstat(path, &out.stdout, out.truncated) {
             Err(GitParseError::MultipleFiles) if scope == DiffScope::Head => {
@@ -1581,7 +1608,7 @@ impl<'a> GitHost<'a> {
             policy
                 .binary_drivers
                 .iter()
-                .flat_map(|key| ["-c".into(), format!("{key}=true")]),
+                .flat_map(|(key, binary)| ["-c".into(), format!("{key}={binary}")]),
         );
         request
     }
@@ -1760,10 +1787,49 @@ impl<'a> GitHost<'a> {
             worktree_file: worktree_file.as_str().to_owned(),
         });
         let out = check(self.runner.read_request(request).await?, false)?;
+        self.verify_diff_attributes(path, orig_path, policy).await?;
         let mut diff = parse_diff_with_numstat(path, &out.stdout, out.truncated)?;
         policy.classify(&mut diff);
         diff.orig_path = orig_path.map(str::to_owned);
         Ok(diff)
+    }
+
+    async fn read_diff_attributes(
+        &self,
+        path: &str,
+        orig: Option<&str>,
+    ) -> Result<ExecOutput, GitError> {
+        let mut args = vec!["check-attr", "-z"];
+        args.extend(DIFF_ATTRIBUTES);
+        args.extend(["--", path]);
+        args.extend(orig);
+        // Git echoes both paths for every attribute.
+        let cap = SMALL_OUTPUT + DIFF_ATTRIBUTES.len() * (path.len() + orig.map_or(0, str::len));
+        self.runner
+            .read_attribute_policy_input(&args, cap, None)
+            .await
+    }
+
+    async fn verify_diff_attributes(
+        &self,
+        path: &str,
+        orig: Option<&str>,
+        policy: &DiffAttributePolicy,
+    ) -> Result<(), GitError> {
+        let Some(before) = &policy.pre_system_attrs else {
+            return Ok(());
+        };
+        let after = self.read_diff_attributes(path, orig).await?;
+        if after.code != Some(0)
+            || after.truncated
+            || !after.stderr.is_empty()
+            || &after.stdout != before
+        {
+            return Err(GitError::Unavailable(
+                "Git system attributes changed during comparison".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn diff_attribute_policy(
@@ -1773,25 +1839,7 @@ impl<'a> GitHost<'a> {
     ) -> Result<DiffAttributePolicy, GitError> {
         // Keep conversion attributes from the same lookup for the private HEAD
         // comparison. Ordinary diffs let Git apply built-in conversions.
-        const NAMES: [&str; 6] = [
-            "diff",
-            "text",
-            "crlf",
-            "ident",
-            "eol",
-            "working-tree-encoding",
-        ];
-        let paths = [Some(path), orig];
-        let mut args = vec!["check-attr", "-z"];
-        args.extend(NAMES);
-        args.push("--");
-        args.extend(paths.into_iter().flatten());
-        // Git echoes both paths for every attribute.
-        let cap = SMALL_OUTPUT + NAMES.len() * (path.len() + orig.map_or(0, str::len));
-        let attrs = self
-            .runner
-            .read_attribute_policy_input(&args, cap, None)
-            .await?;
+        let attrs = self.read_diff_attributes(path, orig).await?;
         if attrs.code != Some(0) || !attrs.stderr.is_empty() {
             return Err(invalid_attributes());
         }
@@ -1801,8 +1849,8 @@ impl<'a> GitHost<'a> {
         let mut saw_unspecified = false;
         let mut saw_set = false;
         let mut unset_paths = Vec::new();
-        for path in paths.into_iter().flatten() {
-            for name in NAMES {
+        for path in [Some(path), orig].into_iter().flatten() {
+            for name in DIFF_ATTRIBUTES {
                 let (Some(actual_path), Some(actual_name), Some(value)) =
                     (fields.next(), fields.next(), fields.next())
                 else {
@@ -1826,12 +1874,26 @@ impl<'a> GitHost<'a> {
         if fields.next().is_some() {
             return Err(invalid_attributes());
         }
+        drop(fields);
+        let legacy_system = !self.repo().isolate_system_attributes;
+        if legacy_system {
+            // Git 2.41 can read a system attributes path we cannot discover.
+            // Carry every configured driver in case the effective rule changes.
+            result.binary_drivers = self
+                .runner
+                .binary_driver_config(r"^diff\..*\.binary$", MAX_PINNED_FILE_BYTES)
+                .await?;
+        }
         for driver in drivers {
             let driver = std::str::from_utf8(driver).map_err(|_| invalid_attributes())?;
-            if driver.is_empty() || driver.contains('=') || driver.chars().any(char::is_control) {
+            if !valid_diff_driver_name(driver) {
                 return Err(invalid_attributes());
             }
             let key = format!("diff.{driver}.binary");
+            if legacy_system {
+                result.binary |= result.binary_drivers.get(&key) == Some(&true);
+                continue;
+            }
             let policy = self
                 .runner
                 .read_policy(&["config", "--type=bool", "--get", &key], SMALL_OUTPUT)
@@ -1843,13 +1905,14 @@ impl<'a> GitHost<'a> {
             ) {
                 (Some(0), b"true\n" | b"true\r\n", []) if !policy.truncated => {
                     result.binary = true;
-                    result.binary_drivers.push(key);
+                    result.binary_drivers.insert(key, true);
                 }
                 (Some(0), b"false\n" | b"false\r\n", []) | (Some(1), [], [])
                     if !policy.truncated => {}
                 _ => return Err(invalid_attributes()),
             }
         }
+        result.pre_system_attrs = legacy_system.then_some(attrs.stdout);
         if saw_unspecified || saw_set || !unset_paths.is_empty() {
             self.apply_sentinel_diff_policy(&mut result, saw_unspecified, saw_set, &unset_paths)
                 .await?;
@@ -1865,7 +1928,11 @@ impl<'a> GitHost<'a> {
         unset_paths: &[&str],
     ) -> Result<(), GitError> {
         let external = &self.repo().external_attributes;
-        let (unspecified, set, unset) = self.runner.sentinel_binary_config().await?;
+        let (unspecified, set, unset) = if result.pre_system_attrs.is_some() {
+            sentinel_driver_values(&result.binary_drivers)
+        } else {
+            self.runner.sentinel_binary_config().await?
+        };
         let mut external_rules = Vec::new();
         for (active, rule, key) in [
             (
@@ -1877,13 +1944,15 @@ impl<'a> GitHost<'a> {
         ] {
             if active {
                 external_rules.push(rule);
-                result.binary_drivers.push(key.to_owned());
+                result.binary_drivers.insert(key.to_owned(), true);
             }
         }
         if !unset_paths.is_empty() {
             if unset {
                 result.binary = true;
-                result.binary_drivers.push("diff.unset.binary".to_owned());
+                result
+                    .binary_drivers
+                    .insert("diff.unset.binary".to_owned(), true);
             } else if external.system_bytes.is_some()
                 && self.has_external_diff_unset(unset_paths).await?
             {
@@ -3783,9 +3852,9 @@ impl GitRunner<'_> {
         ) {
             _ if system.truncated => return Err(invalid_attributes()),
             (Some(129), [], _) => {
-                // Git 2.41 cannot report its compiled-in path. Let Git apply
-                // the same system rules in both comparisons and policy checks.
-                // Environment overrides are removed and read filters stay disabled.
+                // Git 2.41 cannot report its compiled-in path. Pin standard
+                // installation paths while letting Git apply its system rules.
+                self.pin_legacy_system_attributes().await?;
                 self.repo
                     .as_mut()
                     .expect("repository discovered")
@@ -3821,6 +3890,47 @@ impl GitRunner<'_> {
         })
     }
 
+    async fn pin_legacy_system_attributes(&mut self) -> Result<(), GitError> {
+        let out = check(self.read(&["--exec-path"], SMALL_OUTPUT).await?, false)
+            .map_err(|_| invalid_attributes())?;
+        if out.code != Some(0) || !out.stderr.is_empty() || !out.stdout.ends_with(b"\n") {
+            return Err(invalid_attributes());
+        }
+        let family = self.cwd.family();
+        let lines = utf8_lines(&out, family).map_err(|_| invalid_attributes())?;
+        let [path] = lines.as_slice() else {
+            return Err(invalid_attributes());
+        };
+        let exec_path = parse_root(family, path).ok_or_else(invalid_attributes)?;
+        let exec_path = match family {
+            OsFamily::Posix => Cow::Borrowed(exec_path.as_str()),
+            OsFamily::Windows => Cow::Owned(exec_path.as_str().replace('\\', "/")),
+        };
+        let mut candidates = BTreeSet::new();
+        if family == OsFamily::Posix {
+            candidates.insert("/etc/gitattributes".to_owned());
+        }
+        if let Some(prefix) = ["/libexec/git-core", "/lib/git-core", "/git-core"]
+            .into_iter()
+            .find_map(|suffix| exec_path.strip_suffix(suffix))
+        {
+            candidates.insert(format!("{prefix}/etc/gitattributes"));
+            if family == OsFamily::Windows
+                && let Some(prefix) = ["/mingw64", "/mingw32", "/clangarm64", "/ucrt64"]
+                    .into_iter()
+                    .find_map(|suffix| prefix.strip_suffix(suffix))
+            {
+                candidates.insert(format!("{prefix}/etc/gitattributes"));
+            }
+        }
+        for candidate in candidates {
+            if let Some(path) = self.resolve_policy_path(&candidate, invalid_attributes)? {
+                self.pin_external_attributes(path).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn pin_external_attributes(
         &mut self,
         path: String,
@@ -3841,16 +3951,27 @@ impl GitRunner<'_> {
     }
 
     async fn sentinel_binary_config(&self) -> Result<(bool, bool, bool), GitError> {
+        let drivers = self
+            .binary_driver_config(r"^diff\.(unspecified|set|unset)\.binary$", SMALL_OUTPUT)
+            .await?;
+        if drivers
+            .keys()
+            .any(|key| !SENTINEL_DRIVER_KEYS.contains(&key.as_str()))
+        {
+            return Err(invalid_attributes());
+        }
+        Ok(sentinel_driver_values(&drivers))
+    }
+
+    async fn binary_driver_config(
+        &self,
+        pattern: &str,
+        cap: usize,
+    ) -> Result<BTreeMap<String, bool>, GitError> {
         let config = self
             .read_policy(
-                &[
-                    "config",
-                    "--null",
-                    "--type=bool",
-                    "--get-regexp",
-                    r"^diff\.(unspecified|set|unset)\.binary$",
-                ],
-                SMALL_OUTPUT,
+                &["config", "--null", "--type=bool", "--get-regexp", pattern],
+                cap,
             )
             .await?;
         if !config.stderr.is_empty() {
@@ -3858,33 +3979,32 @@ impl GitRunner<'_> {
         }
         match config.code {
             Some(1) if config.stdout.is_empty() && !config.truncated => {
-                return Ok((false, false, false));
+                return Ok(BTreeMap::new());
             }
             Some(0) if !config.stdout.is_empty() => (),
             _ => return Err(invalid_attributes()),
         }
         let records = nul_records(&config).ok_or_else(invalid_attributes)?;
-        let mut unspecified = false;
-        let mut set = false;
-        let mut unset = false;
+        let mut drivers = BTreeMap::new();
         for record in records {
             let mut fields = record.splitn(2, |byte| *byte == b'\n');
             let (Some(key), Some(value)) = (fields.next(), fields.next()) else {
                 return Err(invalid_attributes());
             };
-            let binary = match key {
-                b"diff.unspecified.binary" => &mut unspecified,
-                b"diff.set.binary" => &mut set,
-                b"diff.unset.binary" => &mut unset,
-                _ => return Err(invalid_attributes()),
-            };
-            *binary = match value {
+            let key = std::str::from_utf8(key).map_err(|_| invalid_attributes())?;
+            let driver = key
+                .strip_prefix("diff.")
+                .and_then(|key| key.strip_suffix(".binary"))
+                .filter(|driver| valid_diff_driver_name(driver))
+                .ok_or_else(invalid_attributes)?;
+            let binary = match value {
                 b"true" => true,
                 b"false" => false,
                 _ => return Err(invalid_attributes()),
             };
+            drivers.insert(format!("diff.{driver}.binary"), binary);
         }
-        Ok((unspecified, set, unset))
+        Ok(drivers)
     }
 
     async fn configured_policy_path(

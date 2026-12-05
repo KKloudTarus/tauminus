@@ -156,6 +156,7 @@ impl BoundHostExec for ScriptedGit {
                         )
                         .as_bytes()),
                         "probe" => ok(b"true\n"),
+                        "--exec-path" => ok(b"/usr/libexec/git-core\n"),
                         "--version" => self.0.git_version.lock().unwrap().clone()?,
                         "symbolic-ref" => ok(b"refs/heads/main\n"),
                         "publication-paths" => ok([
@@ -1115,6 +1116,9 @@ async fn round17_git_241_keeps_system_attributes_enabled_for_status_and_diff() {
                     ("check-attr", diff_attributes("norm.txt", "unspecified")),
                     ("diff", ok(b"")),
                 ]);
+                if !isolate {
+                    replies.push(("check-attr", diff_attributes("norm.txt", "unspecified")));
+                }
             }
             let (exec, git, id, scope) = setup(replies);
             if !isolate {
@@ -1137,6 +1141,12 @@ async fn round17_git_241_keeps_system_attributes_enabled_for_status_and_diff() {
             for request in exec.calls.lock().unwrap().iter() {
                 let name = command(request).1;
                 if matches!(name, "status" | "diff" | "check-attr") {
+                    if !isolate {
+                        assert!(request.pins.iter().any(|pin| matches!(pin, PathPin::FileSnapshot { path, .. } if path == "/etc/gitattributes")));
+                        assert!(request.pins.contains(&PathPin::Absent {
+                            path: "/usr/etc/gitattributes".into()
+                        }));
+                    }
                     assert_eq!(
                         request.env.iter().find_map(|(key, value)| {
                             (key == "GIT_ATTR_NOSYSTEM").then_some(value.as_str())
@@ -1148,6 +1158,73 @@ async fn round17_git_241_keeps_system_attributes_enabled_for_status_and_diff() {
                 }
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn git_241_rejects_a_system_driver_change_during_diff() {
+    let (exec, git, id, scope) = setup([
+        ("attributes-system", output(129, b"", b"usage: git var")),
+        ("status", ok(b"")),
+        ("status", ok(b"")),
+        ("check-attr", diff_attributes("x.dat", "set")),
+        (
+            "config",
+            ok(b"diff.set.binary\ntrue\0diff.opaque.binary\nfalse\0diff.opaque.binary\ntrue\0diff.text.binary\nfalse\0"),
+        ),
+        ("diff", ok(b"")),
+        ("check-attr", diff_attributes("x.dat", "opaque")),
+    ]);
+    let result = git.diff(&id, &scope, "x.dat", DiffScope::Head).await;
+    assert!(
+        matches!(result, Err(GitError::Unavailable(ref message)) if message == "Git system attributes changed during comparison"),
+        "{result:?}"
+    );
+    assert!(exec.replies.lock().unwrap().is_empty());
+    let calls = exec.calls.lock().unwrap();
+    let diff = calls
+        .iter()
+        .find(|request| command(request).1 == "diff")
+        .unwrap();
+    for setting in [
+        "diff.set.binary=true",
+        "diff.opaque.binary=true",
+        "diff.text.binary=false",
+    ] {
+        assert!(
+            diff.argv.windows(2).any(|pair| pair == ["-c", setting]),
+            "{setting}"
+        );
+    }
+    assert!(
+        !diff
+            .argv
+            .iter()
+            .any(|arg| arg == "diff.opaque.binary=false")
+    );
+}
+
+#[tokio::test]
+async fn git_241_rejects_an_unverifiable_exec_path() {
+    for exec_path in [
+        output(1, b"", b""),
+        output(0, b"/usr/libexec/git-core\n", b"unexpected diagnostic"),
+        ok(b"relative/libexec/git-core\n"),
+        ok(b"/first/libexec/git-core\n/second/libexec/git-core\n"),
+        ExecOutput {
+            truncated: true,
+            ..ok(b"/usr/libexec/git-core\n")
+        },
+    ] {
+        let (exec, git, id, scope) = setup([
+            ("attributes-system", output(129, b"", b"usage: git var")),
+            ("--exec-path", exec_path),
+        ]);
+        assert!(matches!(
+            git.status(&id, &scope, RefreshTrigger::Manual).await,
+            Err(GitError::Unavailable(_))
+        ));
+        assert!(exec.replies.lock().unwrap().is_empty());
     }
 }
 
