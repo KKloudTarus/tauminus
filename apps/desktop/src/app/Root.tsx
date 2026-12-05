@@ -308,6 +308,59 @@ export function Root({
                     git={inspector.git}
                     project={active.project}
                     path={active.diff.path}
+                    location={
+                      (diffProject.host === null
+                        ? "This computer"
+                        : (hostSnapshot.view.hosts.find((h) => h.id === diffProject.host)?.label ??
+                          "Saved host")) +
+                      " / " +
+                      diffProject.name
+                    }
+                    {...(editor && active.diff.editorPath
+                      ? {
+                          openFile: () => {
+                            const path = active.diff!.editorPath!;
+                            void inspector.client
+                              .context(diffProject.id)
+                              .then((context) => {
+                                if (
+                                  workspace.activeTab?.id !== active.id ||
+                                  !shell.projects
+                                    .getSnapshot()
+                                    .projects.some(
+                                      (p) =>
+                                        p.id === diffProject.id &&
+                                        p.host === diffProject.host &&
+                                        p.path === diffProject.path,
+                                    )
+                                )
+                                  return;
+                                editor.open({
+                                  projectId: diffProject.id,
+                                  projectName: diffProject.name,
+                                  host:
+                                    diffProject.host === null
+                                      ? "This computer"
+                                      : (hostSnapshot.view.hosts.find(
+                                          (h) => h.id === diffProject.host,
+                                        )?.label ?? "Saved host"),
+                                  scope: {
+                                    host: diffProject.host,
+                                    root: diffProject.path,
+                                    context,
+                                  },
+                                  files: inspector.client,
+                                  path,
+                                });
+                              })
+                              .catch((e: unknown) =>
+                                shell.toast(
+                                  e instanceof Error ? e.message : "Could not open file.",
+                                ),
+                              );
+                          },
+                        }
+                      : {})}
                     scope={active.diff.scope}
                   />
                 ) : (

@@ -702,6 +702,39 @@ describe("AppShell workspaces", () => {
     },
   );
 
+  it("restores one diff per project file and returns to the invoking tab", async () => {
+    const store = fakeWorkspace();
+    const app = shell();
+    await app.restoreWorkspace(store);
+    app.workspace.newTab(HOME_TERMINAL);
+    const project = { id: HOME_TERMINAL.project, host: null, path: "/demo" };
+    const source = app.workspace.activeTab!.id;
+    app.workspace.openDiff(project, "file.ts", "staged", "file.ts");
+    const original = app.workspace.activeTab!.id;
+    app.workspace.activateTab(source);
+    app.workspace.openDiff(project, "file.ts", "unstaged", "file.ts");
+    expect(app.workspace.activeTab!.id).toBe(original);
+    expect(app.workspace.getSnapshot().tabs.filter((tab) => tab.diff)).toHaveLength(1);
+    await settle();
+    const fresh = shell();
+    await fresh.restoreWorkspace(store);
+    expect(fresh.workspace.activeTab).toMatchObject({
+      id: original,
+      opener: source,
+      diff: { path: "file.ts", scope: "unstaged", root: "/demo", editorPath: "file.ts" },
+    });
+    const view = await render(<Root shell={fresh} />);
+    await expect
+      .element(view.getByRole("button", { name: "Split pane", exact: true }))
+      .toBeDisabled();
+    await expect.element(view.getByRole("button", { name: "New tab", exact: true })).toBeDisabled();
+    const before = fresh.workspace.activeTab!.root;
+    fresh.commands.run("pane.splitRight");
+    expect(fresh.workspace.activeTab!.root).toEqual(before);
+    fresh.workspace.closeTab(original);
+    expect(fresh.workspace.activeTab!.id).toBe(source);
+  });
+
   it("restores tabs without openers, so closing one shows the last tab", async () => {
     const store = fakeWorkspace();
     const app = shell();

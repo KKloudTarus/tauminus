@@ -276,6 +276,8 @@ impl From<DiffContent> for GitDiffContentView {
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GitDiffView {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    metadata: Vec<String>,
     path: String,
     orig_path: Option<String>,
     content: GitDiffContentView,
@@ -284,6 +286,7 @@ pub(crate) struct GitDiffView {
 impl From<FileDiff> for GitDiffView {
     fn from(diff: FileDiff) -> Self {
         Self {
+            metadata: diff.metadata,
             path: diff.path,
             orig_path: diff.orig_path,
             content: diff.content.into(),

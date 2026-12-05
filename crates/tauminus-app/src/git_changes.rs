@@ -1567,6 +1567,7 @@ impl<'a> GitHost<'a> {
             })
         {
             return Ok(FileDiff {
+                metadata: Vec::new(),
                 path: path.to_owned(),
                 orig_path: None,
                 content: DiffContent::Conflicted,

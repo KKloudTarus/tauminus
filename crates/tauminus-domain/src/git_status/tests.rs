@@ -294,3 +294,15 @@ fn truncated_patch_uses_only_complete_numstat_from_the_same_output() {
         Err(GitParseError::MultipleFiles)
     );
 }
+
+#[test]
+fn preserves_metadata_from_a_mode_only_patch() {
+    let diff = parse_diff_with_numstat(
+        "a",
+        b"0\t0\ta\n\ndiff --git a/a b/a\nold mode 100644\nnew mode 100755\n",
+        false,
+    )
+    .unwrap();
+    assert_eq!(diff.metadata, ["old mode 100644", "new mode 100755"]);
+    assert!(matches!(diff.content, DiffContent::Patch { hunks, .. } if hunks.is_empty()));
+}

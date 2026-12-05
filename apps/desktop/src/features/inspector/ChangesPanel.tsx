@@ -9,7 +9,7 @@ import type {
   GitStatusView,
   GitRefreshTriggerSpec,
 } from "@/ipc/git.ts";
-import { onGitRefresh } from "@/ipc/git-refresh.ts";
+import { onGitRefresh, notifyGitRefresh } from "@/ipc/git-refresh.ts";
 
 const norm = (v: string) => v.replaceAll("\\", "/").replace(/\/$/u, "");
 const groups = ["Merge conflicts", "Staged", "Changes", "Unversioned files"] as const;
@@ -45,7 +45,7 @@ export function ChangesPanel({
 }: {
   git: GitClient;
   project: string;
-  open: (path: string, scope: GitDiffScopeSpec) => void;
+  open: (path: string, scope: GitDiffScopeSpec, editorPath?: string) => void;
   toast: (message: string) => void;
   projectRoot: string;
   onUnavailable: (reason: string) => void;
@@ -95,7 +95,7 @@ export function ChangesPanel({
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const off = onGitRefresh((id, trigger) => {
-      if (id === project) {
+      if (id === project && !(mutation.current && trigger === "manual")) {
         clearTimeout(timer);
         timer = setTimeout(() => void refresh(trigger), 100);
       }
@@ -127,6 +127,7 @@ export function ChangesPanel({
     let failure = "";
     try {
       await action();
+      notifyGitRefresh(project, "manual");
     } catch (e) {
       failure = reason(e);
     } finally {
@@ -258,7 +259,7 @@ export function ChangesPanel({
                     <div key={keyOf(e)} className="change-row">
                       <button
                         disabled={!e.exactPath}
-                        onClick={() => open(e.path, scopeOf(e))}
+                        onClick={() => open(e.path, scopeOf(e), treePath(e.path))}
                         title={e.path}
                       >
                         <strong>{e.path.split("/").at(-1)}</strong>{" "}

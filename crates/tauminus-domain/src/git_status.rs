@@ -270,6 +270,7 @@ pub enum DiffContent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiff {
+    pub metadata: Vec<String>,
     pub path: String,
     pub orig_path: Option<String>,
     pub content: DiffContent,
@@ -281,6 +282,7 @@ impl FileDiff {
         Self {
             path: path.to_owned(),
             orig_path: None,
+            metadata: Vec::new(),
             content: if let Some(stats) = stats.filter(|stats| stats.binary) {
                 DiffContent::Binary { stats }
             } else {
@@ -406,6 +408,7 @@ pub fn parse_unified_diff(path: &str, bytes: &[u8]) -> Result<FileDiff, GitParse
         return Ok(FileDiff {
             path: path.to_owned(),
             orig_path: None,
+            metadata: Vec::new(),
             content: DiffContent::Conflicted,
         });
     }
@@ -425,6 +428,7 @@ pub fn parse_unified_diff(path: &str, bytes: &[u8]) -> Result<FileDiff, GitParse
     let mut diff = FileDiff {
         path: path.to_owned(),
         orig_path: None,
+        metadata: Vec::new(),
         content: DiffContent::Empty,
     };
     if bytes.is_empty() {
@@ -435,6 +439,25 @@ pub fn parse_unified_diff(path: &str, bytes: &[u8]) -> Result<FileDiff, GitParse
     let (mut old, mut new) = (Range::default(), Range::default());
     for line in patch_lines(bytes) {
         let header_line = line.strip_suffix(b"\r").unwrap_or(line);
+        if old.remaining == 0
+            && new.remaining == 0
+            && [
+                b"old mode ".as_slice(),
+                b"new mode ",
+                b"deleted file mode ",
+                b"new file mode ",
+                b"similarity index ",
+                b"dissimilarity index ",
+                b"rename from ",
+                b"rename to ",
+                b"copy from ",
+                b"copy to ",
+            ]
+            .iter()
+            .any(|prefix| header_line.starts_with(prefix))
+        {
+            diff.metadata.push(text(header_line));
+        }
         if header_line == b"\\ No newline at end of file" {
             if let Some(last) = hunks.last_mut().and_then(|hunk| hunk.lines.last_mut()) {
                 last.no_newline = true;

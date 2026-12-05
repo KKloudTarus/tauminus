@@ -783,7 +783,7 @@ export const commands = {
 	/**  Copies a regular file inside a project root via staged atomic rename. */
 	fsCopy: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_copy", { projectId, from, to, replace })),
 	gitStatus: (projectId: string, trigger: GitRefreshTriggerSpec, withCounts: boolean | null) => typedError<GitStatusView_Serialize, CommandError>(__TAURI_INVOKE("git_status", { projectId, trigger, withCounts })),
-	gitDiff: (projectId: string, path: string, scope: "head" | "staged" | "unstaged" | null) => typedError<GitDiffView, CommandError>(__TAURI_INVOKE("git_diff", { projectId, path, scope })),
+	gitDiff: (projectId: string, path: string, scope: "head" | "staged" | "unstaged" | null) => typedError<GitDiffView_Serialize, CommandError>(__TAURI_INVOKE("git_diff", { projectId, path, scope })),
 	gitStage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_stage", { projectId, paths })),
 	gitUnstage: (projectId: string, paths: string[]) => typedError<null, CommandError>(__TAURI_INVOKE("git_unstage", { projectId, paths })),
 	gitCommit: (projectId: string, message: string) => typedError<GitCommitView, CommandError>(__TAURI_INVOKE("git_commit", { projectId, message })),
@@ -1439,7 +1439,17 @@ export type GitDiffStatsView = {
 	binary: boolean,
 };
 
-export type GitDiffView = {
+export type GitDiffView = GitDiffView_Serialize | GitDiffView_Deserialize;
+
+export type GitDiffView_Deserialize = {
+	metadata: string[],
+	path: string,
+	origPath: string | null,
+	content: GitDiffContentView,
+};
+
+export type GitDiffView_Serialize = {
+	metadata?: string[],
 	path: string,
 	origPath: string | null,
 	content: GitDiffContentView,
@@ -2022,7 +2032,7 @@ export type OverrideView = {
  *  What a pane opens when the workspace is restored. Never a command line,
  *  an endpoint, a jump host, or a proxy command.
  */
-export type PaneLaunchSpec = { kind: "local"; folder?: string | null } | { kind: "host"; hostId: string; transport: TransportSpec } | 
+export type PaneLaunchSpec = { kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null } | { kind: "local"; folder?: string | null } | { kind: "host"; hostId: string; transport: TransportSpec } | 
 /**
  *  A persistent session by its key (ADR 0044). The witness is the
  *  creation second, below 2^53.

@@ -19,6 +19,7 @@ import type { InspectorClient, BranchSnapshot } from "@/ipc/inspector.ts";
 import { EditorPane } from "@/features/editor/EditorPane.tsx";
 import { EditorStore } from "@/features/editor/editor-store.ts";
 import { InspectorStore } from "./inspector-store.ts";
+import { GitDiffTab } from "./GitDiffTab.tsx";
 import { Inspector } from "./Inspector.tsx";
 import { PaneTree } from "@/features/workspace/PaneTree.tsx";
 
@@ -1132,15 +1133,20 @@ it("preserves verified filtered descendants across hiding a pending root revalid
   await view.unmount();
 });
 
-it.each([" M", "M "])("shows a read-only mode-only diff preview for %s changes", async (status) => {
+it.each([" M", "M "])("opens a read-only mode-only diff tab for %s changes", async (status) => {
   const f = await fixture();
   vi.mocked(f.client.status).mockResolvedValue({
     branch: "main",
     skipped: 0,
     changes: [{ path: "src/a.txt", status }],
   });
-  const modes = "old mode 100644\nnew mode 100755\n";
-  vi.mocked(f.client.diff).mockResolvedValue(new TextEncoder().encode(modes));
+  const modes = ["old mode 100644", "new mode 100755"];
+  const read = vi.spyOn(f.git, "diff").mockResolvedValue({
+    path: "src/a.txt",
+    origPath: null,
+    metadata: modes,
+    content: { kind: "patch", hunks: [], stats: { binary: false, additions: 0, deletions: 0 } },
+  });
   const view = await render(
     <div style={{ height: 500, width: 340 }}>
       <Inspector {...f} project={project} visible />
@@ -1154,14 +1160,17 @@ it.each([" M", "M "])("shows a read-only mode-only diff preview for %s changes",
   row("src/a.txt").focus();
   await userEvent.keyboard("{Shift>}{F10}{/Shift}");
   await view.getByRole("menuitem", { name: "Open diff", exact: true }).click();
-  await vi.waitFor(() =>
-    expect(
-      document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Read-only file contents"]')
-        ?.value,
-    ).toBe(modes),
+  const tab = f.shell.workspace.activeTab!;
+  expect(tab.diff).toMatchObject({ path: "src/a.txt", scope: "head", editorPath: "src/a.txt" });
+  expect(f.shell.workspace.getSnapshot().tabs.filter((t) => t.diff)).toHaveLength(1);
+  const document = await render(
+    <GitDiffTab git={f.git} project={tab.project} path={tab.diff!.path} scope={tab.diff!.scope} />,
   );
-  expect(document.querySelector<HTMLTextAreaElement>("textarea")?.readOnly).toBe(true);
-  expect(f.client.diff).toHaveBeenCalledWith("p", "src/a.txt", status === "M ");
+  await expect.element(document.getByLabelText("File changes")).toHaveTextContent(modes.join(" "));
+  expect(
+    document.getByRole("region", { name: "Diff for src/a.txt" }).getByRole("textbox").elements(),
+  ).toHaveLength(0);
+  expect(read).toHaveBeenCalledWith("p", "src/a.txt", "head");
   await view.unmount();
 });
 
@@ -1852,8 +1861,13 @@ it("opens a file in the editor, and answers the editor's Reveal in tree and View
   await view.getByRole("button", { name: "Refresh", exact: true }).click();
   await vi.waitFor(() => expect([...(navigator()?.changed ?? [])]).toEqual(["src/a.txt"]));
   navigator()?.diff("src/a.txt");
-  await expect.element(view.getByRole("region", { name: "Diff src/a.txt" })).toBeVisible();
-  await view.getByRole("button", { name: "Close preview" }).click();
+  await vi.waitFor(() =>
+    expect(f.shell.workspace.activeTab?.diff).toMatchObject({
+      path: "src/a.txt",
+      scope: "head",
+      editorPath: "src/a.txt",
+    }),
+  );
 
   row("src").focus();
   await userEvent.keyboard("{ArrowLeft}");

@@ -36,6 +36,8 @@ import { ChangesPanel } from "./ChangesPanel.tsx";
 import type { GitClient } from "@/ipc/git.ts";
 import "./inspector.css";
 
+const norm = (path: string) => path.replaceAll("\\", "/").replace(/\/$/u, "");
+
 export function Inspector({
   store,
   project,
@@ -153,6 +155,7 @@ function TreePane({
   const state = useSyncExternalStore(tree.subscribe, tree.getSnapshot);
   const panelId = useId();
   const [changesError, setChangesError] = useState("Checking Git repository...");
+  const [repositoryRoot, setRepositoryRoot] = useState<string>();
   const probeRevision = useRef({ revision: 0 });
   const probeRepository = useCallback(async () => {
     const revision = ++probeRevision.current.revision;
@@ -162,8 +165,11 @@ function TreePane({
     }
     setChangesError("Checking Git repository...");
     try {
-      await gitClient.status(tree.project.id, "manual");
-      if (revision === probeRevision.current.revision) setChangesError("");
+      const status = await gitClient.status(tree.project.id, "manual");
+      if (revision === probeRevision.current.revision) {
+        setRepositoryRoot(status.stale ? undefined : status.repoRoot);
+        setChangesError("");
+      }
     } catch (error) {
       if (revision === probeRevision.current.revision)
         setChangesError(error instanceof Error ? error.message : "Git unavailable.");
@@ -462,11 +468,30 @@ function TreePane({
       ),
     [state.git, state.changes],
   );
+  const openDiff = (file: string) => {
+    const repo = repositoryRoot;
+    if (!gitClient) {
+      setPreview({ path: file, diff: true });
+      return;
+    }
+    if (!repo || changesError) {
+      shell.toast(changesError || "Refresh Git status to open this diff.");
+      return;
+    }
+    const full = norm(tree.project.path) + "/" + file;
+    const prefix = norm(repo) + "/";
+    if (!full.startsWith(prefix)) {
+      shell.toast("The file is outside this Git repository.");
+      return;
+    }
+    shell.workspace.openDiff(tree.project, full.slice(prefix.length), "head", file);
+    if (editor) void editor.close(tree.project.id);
+  };
   const navigate = useRef({ reveal: revealTree, diff: (_file: string) => {} });
   useEffect(() => {
     navigate.current = {
       reveal: revealTree,
-      diff: (file) => setPreview({ path: file, diff: true }),
+      diff: openDiff,
     };
   });
   const projectId = tree.project.id;
@@ -481,14 +506,14 @@ function TreePane({
     return () => editor.setNavigator(id, undefined);
   }, [editor, projectId, visible, changed, navigate]);
   const actions = (row: Row): MenuEntry[] => [
-    // oxlint-disable-next-line react-hooks-js/refs -- Menu invokes this event callback only after a user action; refs are never read while building entries.
+    // oxlint-disable-next-line react-hooks-js/refs -- The menu invokes this handler on click.
     { label: "Open", run: () => open(row) },
     {
       label: "Open diff",
       ...(state.git === "ready" &&
       state.changes.some((c) => c.path === row.path && c.status !== "??") &&
       row.entry.kind !== "dir"
-        ? { run: () => setPreview({ path: row.path, diff: true }) }
+        ? { run: () => openDiff(row.path) }
         : { reason: state.git === "ready" ? "No tracked change for this file." : state.gitReason }),
     },
     "sep",
@@ -613,7 +638,9 @@ function TreePane({
               git={gitClient}
               project={tree.project.id}
               toast={(message) => shell.toast(message)}
-              open={(file, scope) => shell.workspace.openDiff(tree.project, file, scope)}
+              open={(file, scope, editorPath) =>
+                shell.workspace.openDiff(tree.project, file, scope, editorPath)
+              }
             />
           )
         ) : tab === "changes" ? (
