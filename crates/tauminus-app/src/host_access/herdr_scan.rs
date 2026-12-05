@@ -330,14 +330,21 @@ async fn rpc<T: DeserializeOwned>(
     Err(closed())
 }
 
-/// What `hello` answers. Only the generation and the version are read from
-/// every core; the rest is checked once both are in range, so a core of
-/// another generation, whose reply may be shaped otherwise, still says what
-/// it runs.
+/// What `hello` answers. Only the generation and the version are decoded
+/// from every core; the rest is kept undecoded and read as generation 1 only
+/// once both are in range, so a core of another generation, whose other
+/// fields may be shaped otherwise, still says what it runs (ADR 0044).
 #[derive(Deserialize)]
 struct Hello {
     generation: u32,
     version: String,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The generation 1 fields of `hello`, read only from a supported core.
+#[derive(Deserialize)]
+struct Generation1 {
     #[serde(default)]
     framed: bool,
     core: Option<Core>,
@@ -371,14 +378,18 @@ impl Hello {
     }
 
     fn instance(&self) -> Result<RuntimeInstance, ExecError> {
-        if self.generation != 1 || self.framed || !supported_version(&self.version) {
-            return Err(unavailable(
-                "the Herdr core needs a supported protocol and version",
-            ));
+        let unsupported = || unavailable("the Herdr core needs a supported protocol and version");
+        if !self.supported() {
+            return Err(unsupported());
         }
-        let core = self
+        let fields: Generation1 =
+            serde_json::from_value(serde_json::Value::Object(self.rest.clone()))
+                .map_err(|_| unavailable("the Herdr socket sent an invalid reply"))?;
+        if fields.framed {
+            return Err(unsupported());
+        }
+        let core = fields
             .core
-            .as_ref()
             .ok_or_else(|| unavailable("the Herdr core identity could not be verified"))?;
         RuntimeInstance::herdr(&core.id)
             .map_err(|_| unavailable("the Herdr core identity could not be verified"))

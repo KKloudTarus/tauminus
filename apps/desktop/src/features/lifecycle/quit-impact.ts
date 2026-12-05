@@ -149,8 +149,14 @@ function inventoryIsNewerOrEqual(
 /**
  * Affirmative current runtime evidence for a connected host, evaluated per
  * runtime and ordered by observation time:
- * - **Herdr:** confirmed by the live connection's `HostSnapshot` (`link.runtimes`)
- *   or by a settled clean inventory scan reporting Herdr running.
+ * - **Herdr:** the newer of a successful `inventory.view` and the connection's
+ *   `HostSnapshot` (`link.runtimes`) decides.
+ *   - A scan at or after the connection snapshot is the only authority: Herdr is
+ *     confirmed only while that scan is settled, clean and reads it running. A
+ *     failed (`unconfirmed`) or `absent` read there is never overruled by the
+ *     older snapshot, so its rows stay last-known.
+ *   - Otherwise the connection snapshot, or a settled clean scan reading Herdr
+ *     running, confirms it.
  * - **tmux:** ordered by timestamp between a successful `inventory.view`
  *   (`scannedMs != null`) and `link.observedMs`.
  *   - A newer successful scan confirming no tmux server overrides an older
@@ -168,18 +174,19 @@ function confirmedRunningRuntime(
   const settledClean = hasSettledCleanInventory(inventory);
   const cleanView = settledClean ? inventory?.view : undefined;
 
-  // Herdr: verified from the live connection snapshot or settled clean inventory.
-  if (linkRuntimes.includes("herdr") || (cleanView && inventoryHasRunning(cleanView, "herdr"))) {
-    return "herdr";
-  }
+  // Herdr: the newer observation decides. A scan at or after the connection
+  // snapshot that read Herdr failed or absent outranks the snapshot's "herdr".
+  const herdrRunning = cleanView !== undefined && inventoryHasRunning(cleanView, "herdr");
+  const view = inventory?.view;
+  const scanIsNewer = view !== undefined && inventoryIsNewerOrEqual(link, view);
+  if (herdrRunning || (!scanIsNewer && linkRuntimes.includes("herdr"))) return "herdr";
 
   // tmux: while a rescan is running, wait for it rather than claiming confirmed.
   if (inventory?.scanning) return undefined;
 
   // If a successful inventory scan exists at or after the connection snapshot,
   // it is the freshest authority for tmux.
-  const view = inventory?.view;
-  if (view && inventoryIsNewerOrEqual(link, view)) {
+  if (view && scanIsNewer) {
     if (!inventoryHasRunning(view, "tmux")) {
       // Confirmed stopped at or after connect; never revive the older connection snapshot.
       return undefined;
@@ -231,13 +238,12 @@ function confirmedNoRunningServer(
   inventory: HostInventory | undefined,
 ): boolean {
   if (link?.kind !== "connected") return false;
-  if ((link.runtimes ?? []).includes("herdr")) return false;
   if (inventory?.scanning) return false;
   const view = inventory?.view;
   if (!view || view.sessions.length > 0) return false;
   // Even if a later scan failed (attaching `view.failure`), a prior good scan
   // at or after `link.observedMs` that confirmed no server is still newer than
-  // the initial connection snapshot.
+  // the initial connection snapshot, including a snapshot that listed Herdr.
   if (!inventoryIsNewerOrEqual(link, view)) return false;
   return !view.runtimes.some(
     (r) => (r.kind === "tmux" || r.kind === "herdr") && r.state === "running",
