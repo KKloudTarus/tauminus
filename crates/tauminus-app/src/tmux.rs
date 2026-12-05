@@ -33,10 +33,10 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tauminus_domain::{
-    Acted, AttachPath, ControlEvent, ControlParser, Encoding, HostRef, MAX_NAME_CHARS, MAX_WINDOWS,
-    PaneCursor, PaneId, SavedHost, SessionId, SessionKey, SessionKind, SessionMeta, SessionName,
-    TerminalSize, TmuxCommand, TmuxVersion, WindowId, WindowInfo, choose_path, layout_panes,
-    shown_text,
+    Acted, AttachPath, ControlEvent, ControlParser, Encoding, GuardRefusal, HostRef,
+    MAX_NAME_CHARS, MAX_WINDOWS, PaneCursor, PaneId, SavedHost, SessionId, SessionKey, SessionKind,
+    SessionMeta, SessionName, TerminalSize, TmuxCommand, TmuxVersion, WindowId, WindowInfo,
+    choose_path, layout_panes, shown_text,
 };
 use thiserror::Error;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -302,7 +302,9 @@ struct Reply {
 /// | capture, screen                      | `Screen(pane, gen)`  | `gen` is the pane's, and it waits for it |
 /// | pause, continue                      | `Ack(pane, gen)`     | nothing is applied; a stale one is logged |
 /// | list of windows                      | `Windows`            | windows, not a pane's reply: `follow_window` |
-/// | resize, keys, new window, detach     | `Ignore`, `Reply`    | nothing is applied to a pane |
+/// | a guarded command, its own reply     | `Guard`              | a failure drops the replies behind it, and refuses the binding |
+/// | keys, guarded                        | `Keys(pane, gen, window)` | a refusal ends the pane, and the window is listed again |
+/// | resize, new window, detach           | `Ignore`, `Reply`    | nothing is applied to a pane |
 ///
 /// The id is an attach id from the client's one counter, which no pane resets:
 /// an entry made again after an eviction starts from a new id, so a reply of
@@ -323,6 +325,19 @@ enum Pending {
     Windows {
         replace: Option<WindowId>,
     },
+    /// The reply of `if-shell`, which runs a guarded command: `branches` more
+    /// replies follow it when the check ran, one for each command of the branch
+    /// taken. An error here means the branch never ran: those replies do not
+    /// come, and the binding is refused.
+    Guard {
+        pane: PaneId,
+        generation: u64,
+        window: WindowId,
+        branches: usize,
+    },
+    /// A reply to guarded keys: empty when they were sent, the refusal when
+    /// the pane was not in the window.
+    Keys(PaneId, u64, WindowId),
     /// The cursor of a capture: the pane and the generation of the attach
     /// that asked. The reply is applied only while that is still the pane's.
     Cursor(PaneId, u64),
@@ -351,7 +366,12 @@ enum Outgoing {
 enum PaneCommand {
     Pause,
     Continue,
-    Capture(u32),
+    /// The pane's screen with `history` lines above it, for the window the
+    /// attach decided on: tmux reads it only while the pane is in that window.
+    Capture {
+        history: u32,
+        window: WindowId,
+    },
 }
 
 /// Every access to the tracking maps (`windows`, `panes`, `extras`) and what it
@@ -458,6 +478,9 @@ struct Pane {
     ready: Notify,
     /// A session stopped showing the pane.
     released: Notify,
+    /// The first guarded capture of a showing was answered, or the showing
+    /// was refused: input waits for one or the other.
+    confirmed: Notify,
 }
 
 /// What a test runs when the reader follows a window, after it read its pane.
@@ -536,6 +559,9 @@ struct PaneState {
     ended: Option<TerminalEvent>,
     /// Its cursor, read just before its screen.
     cursor: Option<PaneCursor>,
+    /// The showing's first guarded capture was answered: tmux holds the pane
+    /// in the window the showing is for. No input is sent before.
+    confirmed: bool,
     /// Attaches that hold this pane: eviction never drops a pane with any, so
     /// the pane an attach looked up is the one its reader finds.
     pins: usize,
@@ -662,6 +688,7 @@ impl TmuxSessions {
                 topology: Box::new(topology),
                 list_in_flight: false,
                 list_again: false,
+                refused: None,
             }
             .run(stream.events, requests),
         );
@@ -835,9 +862,20 @@ impl TmuxSessions {
             events_tx,
             Arc::downgrade(&control),
             pane,
+            window,
             epoch,
         ));
-        tokio::spawn(keys(inputs, Arc::downgrade(&control), pane));
+        tokio::spawn(keys(
+            inputs,
+            Arc::downgrade(&control),
+            Arc::clone(&shared),
+            Binding {
+                pane,
+                window,
+                generation,
+                epoch,
+            },
+        ));
         let session = self.sessions.attach(
             slot,
             TerminalStream {
@@ -867,7 +905,13 @@ impl TmuxSessions {
         // Its output again, then its screen as it is from there, for the
         // generation this attach claimed: an attach that was superseded
         // meanwhile queues nothing that acts.
-        for what in [PaneCommand::Continue, PaneCommand::Capture(HISTORY)] {
+        for what in [
+            PaneCommand::Continue,
+            PaneCommand::Capture {
+                history: HISTORY,
+                window,
+            },
+        ] {
             let _ = control
                 .outgoing
                 .send(Outgoing::Pane {
@@ -897,6 +941,7 @@ impl TmuxSessions {
         }
         transition(&mut state, Event::Begin);
         state.phase = Phase::Capturing;
+        state.confirmed = false;
         state.behind = false;
         state.epoch += 1;
         Ok((state.epoch, state.life.generation))
@@ -1340,9 +1385,13 @@ impl Control {
             // sign of a flood.
             state.queue.push_back(redraw(lines, cursor));
             state.phase = Phase::Live;
+            state.confirmed = true;
             installed = true;
         }
         drop(state);
+        if installed {
+            shared.confirmed.notify_waiters();
+        }
         shared.ready.notify_one();
         installed
     }
@@ -1478,6 +1527,10 @@ struct Reader {
     list_in_flight: bool,
     /// A window came while that listing was in flight.
     list_again: bool,
+    /// The cursor reply of a capture was a refusal: the screen reply behind it
+    /// is dropped, whatever it holds. Pane content can print anything, so what
+    /// a refusal is is read from the cursor's reply only.
+    refused: Option<(PaneId, u64)>,
 }
 
 impl Reader {
@@ -1537,11 +1590,37 @@ impl Reader {
         match request {
             Outgoing::Command(mut command, mut reply) => {
                 let encoded = command.encode();
-                if let TmuxCommand::Keys { bytes, .. } = &mut command {
-                    bytes.zeroize();
-                }
+                // Guarded keys: each line has the reply of the check, then the
+                // reply of the keys or of the refusal.
+                let guarded = match &command {
+                    TmuxCommand::Guarded {
+                        pane,
+                        attach,
+                        window,
+                        command,
+                    } if matches!(**command, TmuxCommand::Keys { .. }) => {
+                        Some((*pane, *attach, *window))
+                    }
+                    _ => None,
+                };
+                wipe(&mut command);
                 let mut lines = encoded.into_iter().peekable();
                 while let Some(line) = lines.next() {
+                    if let Some((pane, generation, window)) = guarded {
+                        self.line(
+                            line,
+                            Pending::Guard {
+                                pane,
+                                generation,
+                                window,
+                                branches: 1,
+                            },
+                        );
+                        if self.broken.is_none() {
+                            self.fifo.push_back(Pending::Keys(pane, generation, window));
+                        }
+                        continue;
+                    }
                     // One reply per line; the waiter takes the last one's.
                     let pending = match (lines.peek(), reply.take()) {
                         (None, Some(reply)) => Pending::Reply(reply),
@@ -1578,10 +1657,27 @@ impl Reader {
                     }
                     // One line, two replies: the cursor's, then the screen's,
                     // each remembered with the generation that asked.
-                    PaneCommand::Capture(history) => {
-                        for line in (TmuxCommand::Snapshot { pane, history }).encode() {
-                            self.line(line, Pending::Cursor(pane, generation));
+                    // The check and the capture are one step in tmux's queue: the
+                    // screen is read only while the pane is in the window.
+                    PaneCommand::Capture { history, window } => {
+                        let snapshot = TmuxCommand::Guarded {
+                            window,
+                            pane,
+                            attach: generation,
+                            command: Box::new(TmuxCommand::Snapshot { pane, history }),
+                        };
+                        for line in snapshot.encode() {
+                            self.line(
+                                line,
+                                Pending::Guard {
+                                    pane,
+                                    generation,
+                                    window,
+                                    branches: 2,
+                                },
+                            );
                             if self.broken.is_none() {
+                                self.fifo.push_back(Pending::Cursor(pane, generation));
                                 self.fifo.push_back(Pending::Screen(pane, generation));
                             }
                         }
@@ -1612,12 +1708,12 @@ impl Reader {
                     {
                         self.windows(&control, &lines, replace);
                     }
-                    Some(Pending::Cursor(pane, generation)) => {
-                        control.apply_cursor(pane, generation, &lines);
-                    }
-                    Some(Pending::Screen(pane, generation)) => {
-                        control.apply_screen(pane, generation, ok, &lines);
-                    }
+                    Some(
+                        pending @ (Pending::Guard { .. }
+                        | Pending::Keys(..)
+                        | Pending::Cursor(..)
+                        | Pending::Screen(..)),
+                    ) => self.reply_to_pane(&control, &pending, ok, &lines),
                     Some(Pending::Ack(pane, generation)) => {
                         if !control.is_current(pane, generation) {
                             control.log_stale(format!(
@@ -1717,6 +1813,96 @@ impl Reader {
         }
     }
 
+    /// What a reply to a command on a pane does: its cursor and screen, and
+    /// the checks that guard them.
+    fn reply_to_pane(&mut self, control: &Control, pending: &Pending, ok: bool, lines: &[String]) {
+        let pending = match pending {
+            Pending::Guard {
+                pane,
+                generation,
+                window,
+                branches,
+            } => Pending::Guard {
+                pane: *pane,
+                generation: *generation,
+                window: *window,
+                branches: *branches,
+            },
+            Pending::Keys(a, b, c) => Pending::Keys(*a, *b, *c),
+            Pending::Cursor(a, b) => Pending::Cursor(*a, *b),
+            Pending::Screen(a, b) => Pending::Screen(*a, *b),
+            _ => return,
+        };
+        match pending {
+            Pending::Guard {
+                pane,
+                generation,
+                window,
+                branches,
+            } => {
+                // An error: the branch never ran, so its replies never come.
+                if !ok {
+                    for _ in 0..branches {
+                        self.fifo.pop_front();
+                    }
+                    self.refuse(control, pane, generation, window);
+                }
+            }
+            Pending::Keys(pane, generation, window) => {
+                if !ok
+                    || lines
+                        .first()
+                        .is_some_and(|l| GuardRefusal::parse(l).is_some())
+                {
+                    self.refuse(control, pane, generation, window);
+                }
+            }
+            Pending::Cursor(pane, generation) => {
+                let refusal = lines.first().and_then(|l| GuardRefusal::parse(l));
+                if let Some(refusal) = refusal.filter(|_| ok) {
+                    self.refused = Some((pane, generation));
+                    self.refuse(control, pane, generation, refusal.window);
+                } else if ok {
+                    control.apply_cursor(pane, generation, lines);
+                }
+            }
+            Pending::Screen(pane, generation) => {
+                if self.refused.take() == Some((pane, generation)) {
+                    control.log_stale(format!(
+                        "screen for {pane} of generation {generation}, refused"
+                    ));
+                } else {
+                    control.apply_screen(pane, generation, ok, lines);
+                }
+            }
+            Pending::Ignore | Pending::Reply(_) | Pending::Windows { .. } | Pending::Ack(..) => {}
+        }
+    }
+
+    /// tmux did not find `pane` in `window` when it ran a command for the
+    /// attach `generation`: another client moved the pane. Nothing more is sent
+    /// to the pane for that attach, its session ends without having drawn or
+    /// taken input, and the window is listed again so the view attaches the
+    /// pane the window has now. A refusal of an attach that is not the pane's
+    /// current one is only noted.
+    fn refuse(&mut self, control: &Control, pane: PaneId, generation: u64, window: WindowId) {
+        if !control.is_current(pane, generation) {
+            control.log_stale(format!("refusal for {pane} of generation {generation}"));
+            return;
+        }
+        let Some(shared) = lock(&control.panes).get(&pane).cloned() else {
+            return;
+        };
+        let first = lock(&shared.state).ended.is_none();
+        shared.end(TerminalEvent::Exited { code: None });
+        shared.confirmed.notify_waiters();
+        control.log_stale(format!("{pane} is not in {window}: refused"));
+        // One listing for the pane, however many commands were refused.
+        if first {
+            self.list_windows(Some(window));
+        }
+    }
+
     /// The windows as listed now: new ones are shown, and `replace` shows
     /// the pane it has now, its old one having gone.
     fn windows(&mut self, control: &Control, lines: &[String], replace: Option<WindowId>) {
@@ -1796,6 +1982,7 @@ async fn forward(
     events: mpsc::Sender<TerminalEvent>,
     control: Weak<Control>,
     id: PaneId,
+    window: WindowId,
     epoch: u64,
 ) {
     loop {
@@ -1831,7 +2018,10 @@ async fn forward(
         if let Some(generation) = resume
             && let Some(control) = control.upgrade()
         {
-            for what in [PaneCommand::Continue, PaneCommand::Capture(0)] {
+            for what in [
+                PaneCommand::Continue,
+                PaneCommand::Capture { history: 0, window },
+            ] {
                 let _ = control
                     .outgoing
                     .send(Outgoing::Pane {
@@ -1856,33 +2046,99 @@ async fn forward(
     }
 }
 
-/// Sends what is typed in a pane's session as keys to its tmux pane.
-async fn keys(mut inputs: mpsc::Receiver<TerminalInput>, control: Weak<Control>, pane: PaneId) {
+/// What a showing's commands are decided for: the pane, the window it was
+/// looked up in, the attach id its commands carry and the showing it is.
+#[derive(Clone, Copy)]
+struct Binding {
+    pane: PaneId,
+    window: WindowId,
+    generation: u64,
+    epoch: u64,
+}
+
+/// Waits until the showing's first guarded capture was answered: `true` when
+/// tmux holds the pane in the window, `false` when the showing was refused,
+/// ended or replaced by another one.
+async fn confirmed(shared: &Pane, epoch: u64) -> bool {
+    loop {
+        let changed = shared.confirmed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        {
+            let state = lock(&shared.state);
+            if state.ended.is_some() || state.epoch != epoch || state.phase == Phase::Hidden {
+                return false;
+            }
+            if state.confirmed {
+                return true;
+            }
+        }
+        changed.await;
+    }
+}
+
+/// Sends what is typed in a pane's session as keys to its tmux pane. Nothing
+/// is sent before the pane's window is confirmed, and each chunk is a guarded
+/// command: tmux sends it only while the pane is in the window, whatever
+/// another client did since. The window is not used as the target instead
+/// (`send-keys -t @W`): tmux would pick the window's active pane, and a window
+/// with panes the bar did not account for would take the keys in another one.
+async fn keys(
+    mut inputs: mpsc::Receiver<TerminalInput>,
+    control: Weak<Control>,
+    shared: Arc<Pane>,
+    bound: Binding,
+) {
     while let Some(input) = inputs.recv().await {
         let Some(control) = control.upgrade() else {
             return;
         };
-        let command = match input {
-            TerminalInput::Text(text) => TmuxCommand::Keys {
-                pane,
-                bytes: text.into_bytes(),
-            },
-            TerminalInput::Data(bytes) => TmuxCommand::Keys { pane, bytes },
+        let mut bytes = match input {
+            TerminalInput::Text(text) => text.into_bytes(),
+            TerminalInput::Data(bytes) => bytes,
             // Hex on a command line, like any key: the bytes are wiped once
             // encoded, and the line once written.
-            TerminalInput::Secret(secret) => TmuxCommand::Keys {
-                pane,
-                bytes: secret.as_bytes().to_vec(),
-            },
-            TerminalInput::Resize(size) => TmuxCommand::Size {
-                cols: size.cols(),
-                rows: size.rows(),
-            },
+            TerminalInput::Secret(secret) => secret.as_bytes().to_vec(),
+            TerminalInput::Resize(size) => {
+                let _ = control
+                    .outgoing
+                    .send(Outgoing::Command(
+                        TmuxCommand::Size {
+                            cols: size.cols(),
+                            rows: size.rows(),
+                        },
+                        None,
+                    ))
+                    .await;
+                continue;
+            }
+        };
+        if !confirmed(&shared, bound.epoch).await {
+            bytes.zeroize();
+            return;
+        }
+        let command = TmuxCommand::Guarded {
+            window: bound.window,
+            pane: bound.pane,
+            attach: bound.generation,
+            command: Box::new(TmuxCommand::Keys {
+                pane: bound.pane,
+                bytes,
+            }),
         };
         let _ = control
             .outgoing
             .send(Outgoing::Command(command, None))
             .await;
+    }
+}
+
+/// Wipes the keys a command holds, however deep.
+fn wipe(command: &mut TmuxCommand) {
+    match command {
+        TmuxCommand::Keys { bytes, .. } => bytes.zeroize(),
+        TmuxCommand::Guarded { command, .. } => wipe(command),
+        _ => {}
     }
 }
 
@@ -1908,6 +2164,7 @@ impl Terminator for PaneTerminator {
         };
         self.pane.ready.notify_one();
         self.pane.released.notify_waiters();
+        self.pane.confirmed.notify_waiters();
         if let Some(control) = self.control.upgrade() {
             // Paused for the generation the detach made: a claim since makes
             // it stale, and it is dropped.

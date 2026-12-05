@@ -492,12 +492,64 @@ pub enum Command {
         window: WindowId,
     },
     Detach,
+    /// `command`, which targets `pane`, run only if tmux finds `pane` in
+    /// `window` at the moment it executes it: the check and the command are
+    /// consecutive items of one queue, so no other client acts between them.
+    /// Otherwise tmux prints the refusal (see [`GuardRefusal`]) in place of the
+    /// command's reply, once for each reply the command would have made.
+    /// `attach` is the id of the attach that decided on it.
+    Guarded {
+        window: WindowId,
+        pane: PaneId,
+        attach: u64,
+        command: Box<Command>,
+    },
+}
+
+/// What tmux prints, in place of a guarded command's reply, when the pane is
+/// not in the window the command was decided for.
+const GUARD_REFUSED: &str = "tauminus-guard-refused";
+
+/// The refusal of a guarded command: the attach that sent it, and the binding
+/// it expected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardRefusal {
+    pub attach: u64,
+    pub pane: PaneId,
+    pub window: WindowId,
+}
+
+impl GuardRefusal {
+    /// The refusal a reply line is, if it is one.
+    pub fn parse(line: &str) -> Option<Self> {
+        let mut words = line.split(' ');
+        if words.next()? != GUARD_REFUSED {
+            return None;
+        }
+        let attach = words.next()?.parse().ok()?;
+        let pane = words.next()?.strip_prefix('%')?.parse().ok()?;
+        let window = words.next()?.strip_prefix('@')?.parse().ok()?;
+        if words.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            attach,
+            pane: PaneId(pane),
+            window: WindowId(window),
+        })
+    }
 }
 
 impl Command {
     /// The command as lines for tmux, each ending in `\n`. Keys longer than
     /// one line goes as several commands, so several replies.
     pub fn encode(&self) -> Vec<String> {
+        self.encode_within(0)
+    }
+
+    /// [`Command::encode`] for a command that goes inside a wrapper of
+    /// `overhead` bytes, so that no line is longer than one line may be.
+    fn encode_within(&self, overhead: usize) -> Vec<String> {
         match self {
             Self::Version => vec!["display-message -p '#{version}'\n".to_owned()],
             Self::ListWindows => vec![
@@ -521,7 +573,7 @@ impl Command {
             }
             Self::Keys { pane, bytes } => {
                 let head = format!("send-keys -H -t {pane}");
-                let per_line = (MAX_COMMAND_LINE - head.len() - 1) / 3;
+                let per_line = (MAX_COMMAND_LINE - overhead - head.len() - 1) / 3;
                 bytes
                     .chunks(per_line.max(1))
                     .map(|chunk| {
@@ -543,6 +595,33 @@ impl Command {
             Self::NewWindow => vec!["new-window\n".to_owned()],
             Self::KillWindow { window } => vec![format!("kill-window -t {window}\n")],
             Self::Detach => vec!["detach-client\n".to_owned()],
+            Self::Guarded {
+                window,
+                pane,
+                attach,
+                command,
+            } => {
+                let refused =
+                    format!("display-message -p '{GUARD_REFUSED} {attach} {pane} {window}'");
+                let wrap = |inner: &str, replies: usize| {
+                    let refusals = vec![refused.as_str(); replies].join(" ; ");
+                    format!(
+                        "if-shell -F -t {pane} '#{{==:#{{window_id}},{window}}}' \"{inner}\" \"{refusals}\"\n"
+                    )
+                };
+                // What the wrapper adds to a line of one reply.
+                let added = wrap("", 1).len() - 1;
+                command
+                    .encode_within(overhead + added)
+                    .into_iter()
+                    .map(|line| {
+                        let inner = line.trim_end_matches('\n');
+                        debug_assert!(!inner.contains(['"', '\\', '$']), "{inner}");
+                        // A command line `a ; b` has a reply for each.
+                        wrap(inner, inner.matches(" ; ").count() + 1)
+                    })
+                    .collect()
+            }
         }
     }
 }

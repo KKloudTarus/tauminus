@@ -19,6 +19,32 @@ use crate::ports::{
 };
 use crate::{Connections, SessionConfig};
 
+/// Notes a capture or a key as run, with the window the host has its pane in.
+fn note_executed(state: &mut State, command: &str) {
+    let kind = if command.starts_with("capture-pane") {
+        "capture"
+    } else if command.starts_with("send-keys") {
+        "keys"
+    } else {
+        return;
+    };
+    let target = command
+        .split(" -t %")
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let window = state
+        .windows
+        .iter()
+        .find(|w| w.split(' ').nth(1) == Some(&format!("%{target}")))
+        .map_or_else(String::new, |w| w.split(' ').next().unwrap().to_owned());
+    state.executed.push((kind, target, window));
+}
+
+/// The reply of a guarded line's check, which has none of its own to log.
+const GUARD_HEAD: &str = "\u{0}guard";
+
 /// What the fake tmux holds, and what it was sent.
 #[derive(Default)]
 pub(super) struct State {
@@ -45,6 +71,9 @@ pub(super) struct State {
     /// reply after it, wait for `release`: tmux answers in order.
     pub(super) hold_capture: bool,
     pub(super) release: Arc<Notify>,
+    /// Each capture and each key tmux executed: the command, the pane, and the
+    /// window the host had the pane in at that moment.
+    pub(super) executed: Vec<(&'static str, u32, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -107,7 +136,8 @@ impl FakeTmux {
                 _ => continue,
             };
             // `a ; b` is two commands, each with its reply.
-            for line in text.lines().flat_map(|l| l.split(" ; ")) {
+            for line in text.lines().flat_map(|l| self.expand(l)) {
+                let line = line.as_str();
                 number += 1;
                 let (lines, ok, after) = self.answer(line);
                 let held = line.starts_with("capture-pane")
@@ -137,10 +167,65 @@ impl FakeTmux {
         }
     }
 
+    /// The commands of a line, as tmux runs them: `a ; b` is two, each with its
+    /// reply. A guarded line (`if-shell -F -t %P '#{==:#{window_id},@W}' "a" "b"`)
+    /// is the check, which has a reply of its own, then the commands of the
+    /// branch taken, decided now, by where the host has the pane: the pane in
+    /// no window is a check that fails.
+    fn expand(&self, line: &str) -> Vec<String> {
+        // The check and the branch are one step: what runs is decided, and
+        // noted as run, with the state locked, as tmux runs them in a row.
+        let mut state = self.state();
+        let Some(rest) = line.strip_prefix("if-shell -F -t %") else {
+            let commands: Vec<String> = line.split(" ; ").map(str::to_owned).collect();
+            for command in &commands {
+                note_executed(&mut state, command);
+            }
+            return commands;
+        };
+        let pane: u32 = rest.split(' ').next().unwrap().parse().unwrap();
+        let window = rest
+            .split("{window_id},@")
+            .nth(1)
+            .and_then(|r| r.split('}').next())
+            .unwrap()
+            .to_owned();
+        let quoted: Vec<&str> = line.split('"').collect();
+        let (then, otherwise) = (quoted[1], quoted[3]);
+        let holds = state
+            .windows
+            .iter()
+            .find(|w| w.split(' ').nth(1) == Some(&format!("%{pane}")))
+            .is_some_and(|w| w.starts_with(&format!("@{window} ")));
+        let mut out = vec![GUARD_HEAD.to_owned()];
+        out.extend(
+            if holds { then } else { otherwise }
+                .split(" ; ")
+                .map(str::to_owned),
+        );
+        for command in &out {
+            note_executed(&mut state, command);
+        }
+        out
+    }
+
     /// The reply's lines, whether it is `%end`, and what tmux prints after.
     fn answer(&self, line: &str) -> (Vec<String>, bool, String) {
+        if line == GUARD_HEAD {
+            return (vec![], true, String::new());
+        }
         let mut state = self.state();
         state.commands.push(line.to_owned());
+        if let Some(text) = line
+            .strip_prefix("display-message -p 'tauminus-guard-refused ")
+            .and_then(|r| r.strip_suffix('\''))
+        {
+            return (
+                vec![format!("tauminus-guard-refused {text}")],
+                true,
+                String::new(),
+            );
+        }
         let pane = |line: &str| -> u32 {
             line.split(" -t %")
                 .nth(1)
@@ -1109,7 +1194,7 @@ fn replay(
                 PaneCommand::Continue => {
                     paused.insert(pane, false);
                 }
-                PaneCommand::Capture(_) => {}
+                PaneCommand::Capture { .. } => {}
             }
         }
     }
@@ -1188,7 +1273,14 @@ fn run_ops(ops: &[Op], eager: bool) {
                     if let Ok((_, generation)) = TmuxSessions::begin(&pin.0) {
                         transition(&mut lock(&pin.0.state), Event::Installed);
                         control.queue(PaneId(current), generation, PaneCommand::Continue);
-                        control.queue(PaneId(current), generation, PaneCommand::Capture(0));
+                        control.queue(
+                            PaneId(current),
+                            generation,
+                            PaneCommand::Capture {
+                                history: 0,
+                                window: WindowId(window),
+                            },
+                        );
                     }
                 }
             }
@@ -1391,7 +1483,14 @@ async fn an_attach_that_queued_continue_before_the_reader_added_the_pane_is_neve
                 let (_, generation) = TmuxSessions::begin(&pin.0).unwrap();
                 transition(&mut lock(&pin.0.state), Event::Installed);
                 control.queue(PaneId(910), generation, PaneCommand::Continue);
-                control.queue(PaneId(910), generation, PaneCommand::Capture(HISTORY));
+                control.queue(
+                    PaneId(910),
+                    generation,
+                    PaneCommand::Capture {
+                        history: HISTORY,
+                        window: WindowId(10),
+                    },
+                );
                 let _ = done_tx.send(());
                 // Held until the test has looked: the attach is registered.
                 if let Some(release) = release {
@@ -3438,38 +3537,35 @@ mod real {
     }
 }
 
-/// Another tmux client swaps the panes of two windows on the host and tmux
-/// sends the layout of both windows.
-async fn swap_on_host(world: &World, control: ControlId, a: u32, b: u32) {
-    {
-        let mut state = world.tmux.state();
-        let (ia, ib) = (
-            state
-                .windows
-                .iter()
-                .position(|w| w.starts_with(&format!("@{a} ")))
-                .unwrap(),
-            state
-                .windows
-                .iter()
-                .position(|w| w.starts_with(&format!("@{b} ")))
-                .unwrap(),
-        );
-        let (la, lb) = (state.windows[ia].clone(), state.windows[ib].clone());
-        let split = |line: &str| -> (String, String) {
-            let mut parts = line.splitn(4, ' ');
-            let _ = parts.next();
-            let pane = parts.next().unwrap().to_owned();
-            let rest = format!("{} {}", parts.next().unwrap(), parts.next().unwrap());
-            (pane, rest)
-        };
-        let ((pa, ra), (pb, rb)) = (split(&la), split(&lb));
-        state.windows[ia] = format!("@{a} {pb} {ra}");
-        state.windows[ib] = format!("@{b} {pa} {rb}");
-    }
-    // tmux tells each window its layout, which now names the other pane.
-    for window in [a, b] {
-        let pane = host_pane_of(world, window).0;
+/// Another tmux client swaps the panes of two windows on the host. tmux has not
+/// told the app yet: the layout notifications come with [`announce_layout`].
+fn swap_host_panes(world: &World, a: u32, b: u32) {
+    let mut state = world.tmux.state();
+    let at = |state: &State, window: u32| {
+        state
+            .windows
+            .iter()
+            .position(|w| w.starts_with(&format!("@{window} ")))
+            .unwrap()
+    };
+    let (ia, ib) = (at(&state, a), at(&state, b));
+    let split = |line: &str| -> (String, String) {
+        let mut parts = line.splitn(4, ' ');
+        let _ = parts.next();
+        let pane = parts.next().unwrap().to_owned();
+        let rest = format!("{} {}", parts.next().unwrap(), parts.next().unwrap());
+        (pane, rest)
+    };
+    let ((pa, ra), (pb, rb)) = (split(&state.windows[ia]), split(&state.windows[ib]));
+    state.windows[ia] = format!("@{a} {pb} {ra}");
+    state.windows[ib] = format!("@{b} {pa} {rb}");
+}
+
+/// tmux tells the app the layout of each window, which names the pane the
+/// host has in it now.
+async fn announce_layout(world: &World, windows: &[u32]) {
+    for window in windows {
+        let pane = host_pane_of(world, *window).0;
         world
             .tmux
             .emit(
@@ -3480,6 +3576,13 @@ async fn swap_on_host(world: &World, control: ControlId, a: u32, b: u32) {
             )
             .await;
     }
+}
+
+/// Another tmux client swaps the panes of two windows on the host and tmux
+/// sends the layout of both windows.
+async fn swap_on_host(world: &World, control: ControlId, a: u32, b: u32) {
+    swap_host_panes(world, a, b);
+    announce_layout(world, &[a, b]).await;
     let host_pane = host_pane_of(world, a);
     until("the swap is noticed", || {
         lock(&lock(&world.tmuxes.controls)[&control].windows)
@@ -3678,3 +3781,260 @@ async fn every_ordering_of_a_lookup_an_eviction_a_swap_and_an_attach_opens_the_w
     }
     assert_eq!(checked, 5 + 25 + 125 + 625 + 3125);
 }
+
+fn two_windows() -> World {
+    let world = world("3.4", &["@1 %1 1 a", "@2 %2 1 b"]);
+    let mut state = world.tmux.state();
+    state.screens.insert(1, vec!["screen of 1".to_owned()]);
+    state.screens.insert(2, vec!["screen of 2".to_owned()]);
+    drop(state);
+    world
+}
+
+fn executed(world: &World, kind: &str) -> Vec<(u32, String)> {
+    world
+        .tmux
+        .state()
+        .executed
+        .iter()
+        .filter(|(k, _, _)| *k == kind)
+        .map(|(_, pane, window)| (*pane, window.clone()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_before_the_layout_update_refuses_the_capture_and_the_keys_and_the_window_is_attached_again()
+ {
+    let world = two_windows();
+    let opened = world.open().await.unwrap();
+    let control = opened.control;
+    // Window 1 holds pane 1 as the app tracks it. Another client swaps panes 1
+    // and 2, and the layout notification is held: the app still maps window 1
+    // to pane 1, and the check of the attach passes on that map.
+    swap_host_panes(&world, 1, 2);
+    let sink = Sink::default();
+    let id = world
+        .tmuxes
+        .attach_window(
+            control,
+            WindowId(1),
+            PaneId(1),
+            TerminalSize::default(),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    // Typed at once, before anything was answered: keys queue behind the capture.
+    world.sessions.write(id, "typed\r".into()).await.unwrap();
+    until("the refusal ends the session", || {
+        !lock(&sink.exits).is_empty()
+    })
+    .await;
+    // The capture and the keys were refused where tmux runs them: neither
+    // reached pane 1, which window 2 holds now.
+    assert_eq!(executed(&world, "capture"), vec![]);
+    assert_eq!(executed(&world, "keys"), vec![]);
+    assert!(world.tmux.state().keys.is_empty());
+    // It never drew, so nothing of the other window was shown as window 1's.
+    assert_eq!(sink.text(), "");
+    // The reader looked the window up again and told the view its pane.
+    until("the window is listed again", || {
+        world.topology.events().iter().any(|e| {
+            matches!(e, TopologyEvent::Window(w) if w.window == WindowId(1) && w.pane == PaneId(2))
+        })
+    })
+    .await;
+    // The window's own pane is attached, and its keys reach it.
+    let second = Sink::default();
+    let again = world
+        .tmuxes
+        .attach_window(
+            control,
+            WindowId(1),
+            PaneId(2),
+            TerminalSize::default(),
+            second.clone(),
+        )
+        .await
+        .unwrap();
+    until("the screen of pane 2", || {
+        second.text().contains("screen of 2")
+    })
+    .await;
+    world.sessions.write(again, "ok\r".into()).await.unwrap();
+    until("the keys of the right pane", || {
+        world.tmux.state().keys.contains_key(&2)
+    })
+    .await;
+    assert!(!world.tmux.state().keys.contains_key(&1));
+    assert!(executed(&world, "keys").iter().all(|(_, w)| w == "@1"));
+    assert!(executed(&world, "capture").iter().all(|(_, w)| w == "@1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_typed_after_a_swap_and_before_the_layout_update_are_refused() {
+    let world = two_windows();
+    let opened = world.open().await.unwrap();
+    let sink = Sink::default();
+    let id = world
+        .tmuxes
+        .attach_window(
+            opened.control,
+            WindowId(1),
+            PaneId(1),
+            TerminalSize::default(),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    until("the screen", || sink.text().contains("screen of 1")).await;
+    // Confirmed and live. Then the swap, with its layout notification held.
+    swap_host_panes(&world, 1, 2);
+    world.sessions.write(id, "secret\r".into()).await.unwrap();
+    until("the refusal ends the session", || {
+        !lock(&sink.exits).is_empty()
+    })
+    .await;
+    assert_eq!(executed(&world, "keys"), vec![]);
+    assert!(world.tmux.state().keys.is_empty());
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Guard {
+    /// The bar looks window 1 up: it holds the pane tmux answers with.
+    Resolve,
+    /// Another client swaps the panes of windows 1 and 2.
+    Swap,
+    /// The layout notification of both windows arrives, with what the host has.
+    Layout,
+    /// A capture decided for the pane the app maps to window 1 is queued.
+    Capture,
+    /// A key is typed in the session of window 1.
+    Key,
+    /// tmux announces a window, so the app lists them again.
+    Relist,
+    /// The bar attaches window 1 by the pane it holds.
+    Attach,
+}
+
+const GUARDS: [Guard; 7] = [
+    Guard::Resolve,
+    Guard::Swap,
+    Guard::Layout,
+    Guard::Capture,
+    Guard::Key,
+    Guard::Relist,
+    Guard::Attach,
+];
+
+/// One ordering of the lookup, the swap by another client, its delayed layout
+/// notification, a queued capture, a typed key, a listing and an attach.
+/// The rule: no capture or key tmux executes is for a pane that is not in
+/// window 1, the window every session here is for.
+async fn run_guards(moves: &[Guard]) {
+    let world = two_windows();
+    let opened = world.open().await.unwrap();
+    let control = opened.control;
+    let client = Arc::clone(&lock(&world.tmuxes.controls)[&control]);
+    let mut hint = PaneId(1);
+    let mut session: Option<SessionId> = None;
+    for mv in moves {
+        match mv {
+            Guard::Resolve => {
+                hint = world
+                    .tmuxes
+                    .resolve_window(control, WindowId(1))
+                    .await
+                    .unwrap()
+                    .pane;
+            }
+            Guard::Swap => swap_host_panes(&world, 1, 2),
+            Guard::Layout => announce_layout(&world, &[1, 2]).await,
+            Guard::Capture => {
+                let shared = lock(&client.panes).get(&hint).cloned();
+                if let Some(shared) = shared {
+                    client.queue(
+                        hint,
+                        shared.generation(),
+                        PaneCommand::Capture {
+                            history: 0,
+                            window: WindowId(1),
+                        },
+                    );
+                }
+            }
+            Guard::Key => {
+                if let Some(id) = session {
+                    let _ = world.sessions.write(id, "k".into()).await;
+                }
+            }
+            Guard::Relist => world.tmux.emit(b"%window-add @1\n").await,
+            Guard::Attach => {
+                // The session before it closes, as the view does when it shows
+                // the window again.
+                if let Some(old) = session.take() {
+                    let _ = world.sessions.close(old);
+                }
+                if let Ok(id) = world
+                    .tmuxes
+                    .attach_window(
+                        control,
+                        WindowId(1),
+                        hint,
+                        TerminalSize::default(),
+                        Sink::default(),
+                    )
+                    .await
+                {
+                    session = Some(id);
+                }
+            }
+        }
+    }
+    // What was queued reaches tmux, and its replies are read: tmux answers in
+    // order, so a lookup that comes back is behind everything sent before it.
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    let _ = world.tmuxes.resolve_window(control, WindowId(2)).await;
+    let state = world.tmux.state();
+    for (kind, pane, window) in &state.executed {
+        assert_eq!(
+            window, "@1",
+            "{moves:?}: a {kind} ran on pane {pane}, which the host had in {window}"
+        );
+    }
+}
+
+fn guard_orderings(longest: u32) -> Vec<Vec<Guard>> {
+    let mut all = Vec::new();
+    let mut frontier: Vec<Vec<Guard>> = vec![vec![]];
+    for _ in 0..longest {
+        let mut next = Vec::new();
+        for prefix in &frontier {
+            for mv in GUARDS {
+                let mut sequence = prefix.clone();
+                sequence.push(mv);
+                next.push(sequence);
+            }
+        }
+        all.extend(next.iter().cloned());
+        frontier = next;
+    }
+    all
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_ordering_of_a_swap_its_delayed_layout_and_what_is_queued_runs_nothing_on_a_foreign_pane()
+ {
+    let orderings = guard_orderings(GUARD_LENGTH);
+    assert_eq!(
+        orderings.len(),
+        (1..=GUARD_LENGTH)
+            .map(|n| GUARDS.len().pow(n))
+            .sum::<usize>()
+    );
+    for moves in &orderings {
+        run_guards(moves).await;
+    }
+}
+
+const GUARD_LENGTH: u32 = 6;
