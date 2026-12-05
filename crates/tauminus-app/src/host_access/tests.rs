@@ -4285,7 +4285,7 @@ async fn git_241_rejects_a_transient_set_rule() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn git_241_keeps_a_transient_unset_rule_binary() {
+async fn git_241_rejects_a_transient_unset_rule() {
     assert_git_241_sentinel_comparison("-diff", "diff=unset", "diff.unset.binary", "false").await;
 }
 
@@ -4297,10 +4297,7 @@ async fn assert_git_241_sentinel_comparison(
     binary: &str,
 ) {
     use crate::GitError;
-    use tauminus_domain::{
-        ProjectId,
-        git_status::{DiffContent, DiffScope},
-    };
+    use tauminus_domain::{ProjectId, git_status::DiffScope};
 
     for compare_blob in [false, true] {
         let repo = SavedGitFixture::new(&format!("r21-git241-{original}-{compare_blob}")).await;
@@ -4357,29 +4354,11 @@ async fn assert_git_241_sentinel_comparison(
             std::fs::read(home.join("attributes-before")).unwrap(),
             expected
         );
-        let comparison_index = home.join("comparison-index");
-        if comparison_index.exists() {
-            let index = std::fs::read_to_string(&comparison_index).unwrap();
-            assert_eq!(index.trim() == "cmp-idx", compare_blob, "{index}");
-            assert_eq!(
-                std::fs::read(home.join("attributes-after")).unwrap(),
-                expected
-            );
-        }
-        if binary == "true" {
-            assert!(
-                matches!(result, Err(GitError::Unavailable(_))),
-                "compare_blob={compare_blob}: {result:?}"
-            );
-            assert!(!comparison_index.exists());
-        } else {
-            assert!(comparison_index.is_file());
-            let diff = result.unwrap();
-            assert!(
-                matches!(diff.content, DiffContent::Binary { .. }),
-                "compare_blob={compare_blob}: {diff:?}"
-            );
-        }
+        assert!(
+            matches!(result, Err(GitError::Unavailable(_))),
+            "compare_blob={compare_blob}: {result:?}"
+        );
+        assert!(!home.join("comparison-index").exists());
     }
 }
 
@@ -4579,6 +4558,76 @@ async fn round15_explicit_null_attributes_keeps_text_diffs() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn git_241_refuses_ambiguous_system_unset_but_accepts_a_binary_driver() {
+    use crate::GitError;
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope},
+    };
+
+    let repo = SavedGitFixture::new("git241-system-unset").await;
+    let paths = ["literal.dat", "negative.dat"];
+    for path in paths {
+        std::fs::write(repo.root.join(path), "before\n").unwrap();
+    }
+    repo.git(&["add", "."]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    for path in paths {
+        std::fs::write(repo.root.join(path), "after\n").unwrap();
+    }
+    let system = repo.home.join("system-gitattributes");
+    std::fs::write(&system, "literal.dat diff=unset\nnegative.dat -diff\n").unwrap();
+    let attributes = format!("core.attributesFile={}", system.display());
+    assert_eq!(
+        repo.git(&[
+            "-c",
+            &attributes,
+            "check-attr",
+            "diff",
+            "--",
+            paths[0],
+            paths[1]
+        ])
+        .await,
+        b"literal.dat: diff: unset\nnegative.dat: diff: unset\n"
+    );
+    repo.git(&["config", "diff.unset.binary", "false"]).await;
+    assert_eq!(
+        repo.git(&["-c", &attributes, "diff", "--numstat", "HEAD"])
+            .await,
+        b"1\t1\tliteral.dat\n-\t-\tnegative.dat\n"
+    );
+    git_241_wrapper(&repo.home);
+    for recreated in [false, true] {
+        if recreated {
+            repo.git(&["rm", "--cached", "--", paths[0], paths[1]])
+                .await;
+        }
+        for policy in ["false", "auto", "true"] {
+            repo.git(&["config", "diff.unset.binary", policy]).await;
+            for path in paths {
+                let result = repo
+                    .git
+                    .diff(&ProjectId::home(), &repo.scope, path, DiffScope::Head)
+                    .await;
+                if policy == "true" {
+                    assert!(
+                        matches!(&result, Ok(diff) if matches!(diff.content, DiffContent::Binary { .. })),
+                        "{path}, recreated={recreated}, policy={policy}: {result:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(result, Err(GitError::Unavailable(_))),
+                        "{path}, recreated={recreated}, policy={policy}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn git_241_preserves_committed_named_unset_and_negative_diff() {
     use tauminus_domain::{
         ProjectId,
@@ -4604,6 +4653,13 @@ async fn git_241_preserves_committed_named_unset_and_negative_diff() {
         repo.git(&["diff", "--numstat", "HEAD"]).await,
         b"1\t1\tliteral.dat\n-\t-\tnegative.dat\n"
     );
+    // Even an opposite lower-precedence rule must leave Git's repository
+    // interpretation intact when both effective attributes print "unset".
+    std::fs::write(
+        repo.home.join("system-gitattributes"),
+        "literal.dat -diff\nnegative.dat diff=unset\n",
+    )
+    .unwrap();
     git_241_wrapper(&repo.home);
     for recreated in [false, true] {
         if recreated {

@@ -1976,14 +1976,15 @@ impl<'a> GitHost<'a> {
                 result
                     .binary_drivers
                     .insert("diff.unset.binary".to_owned(), "true");
-            } else if legacy_system {
-                // A repository rule has higher precedence than the unknown system
-                // file. Let Git interpret the pinned rule: its printed "unset"
-                // could be the driver name or the boolean -diff attribute.
-                result.binary = self.has_external_diff_unset(unset_paths).await? || result.binary;
-            } else if external.system_bytes.is_some()
+            } else if (legacy_system || external.system_bytes.is_some())
                 && self.has_external_diff_unset(unset_paths).await?
             {
+                // The system file supplies an ambiguous "unset". Legacy Git cannot
+                // identify that file, and changing -diff to diff=unset is invisible
+                // even to a second check-attr. Neither text nor binary is verified.
+                if legacy_system {
+                    return Err(invalid_attributes());
+                }
                 external_rules.push("diff=unset");
                 result.binary = true;
             }
