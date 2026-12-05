@@ -50,6 +50,7 @@ export class UpdatesStore {
   readonly #storage: Storage | undefined;
   readonly #now: () => number;
   readonly #listeners = new Set<() => void>();
+  #versionLoaded = false;
   #versionLoading: Promise<void> | undefined;
   #state: UpdatesState;
 
@@ -81,7 +82,7 @@ export class UpdatesStore {
 
   /** Loads the running application's installed version and any recovered staged update once. */
   async loadVersion(): Promise<void> {
-    if (this.#state.current) return;
+    if (this.#versionLoaded) return;
     if (this.#versionLoading) {
       await this.#versionLoading;
       return;
@@ -89,8 +90,9 @@ export class UpdatesStore {
     this.#versionLoading = this.#client
       .version()
       .then((status) => {
+        this.#versionLoaded = true;
         const current = status.current || this.#state.current;
-        if (status.ready && this.#state.phase === "idle") {
+        if (status.ready && this.#state.phase !== "downloading") {
           this.#set({
             ...this.#state,
             phase: "ready",
@@ -110,7 +112,7 @@ export class UpdatesStore {
         }
       })
       .catch(() => {
-        // Keep undefined until a later check or retry supplies the version.
+        // Keep unloaded until a later call succeeds.
       })
       .finally(() => {
         this.#versionLoading = undefined;
@@ -120,7 +122,8 @@ export class UpdatesStore {
 
   /** Looks once at start, when on and the last look is a day old. */
   async startup(): Promise<void> {
-    void this.loadVersion();
+    await this.loadVersion();
+    if (this.#state.phase === "ready") return;
     if (!this.#state.auto) return;
     const last = Number(read(this.#storage, LAST_KEY) ?? 0);
     const now = this.#now();
@@ -131,6 +134,7 @@ export class UpdatesStore {
 
   /** Looks for a new version; `asked` when the user did, so the answer shows either way. */
   async check(asked = true): Promise<void> {
+    await this.loadVersion();
     if (this.#state.phase === "checking") {
       // The check running answers the user too.
       if (asked && !this.#state.asked) this.#set({ ...this.#state, asked: true });

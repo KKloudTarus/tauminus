@@ -124,6 +124,47 @@ describe("UpdatesStore", () => {
     expect(events).toEqual(["restart"]);
   });
 
+  it("awaits delayed version recovery before a due startup check so offline check cannot hide it", async () => {
+    let resolveVersion:
+      | ((value: {
+          current: string;
+          ready: { version: string; current: string; error: string | null } | null;
+        }) => void)
+      | undefined;
+    let checkCalls = 0;
+    const store = new UpdatesStore(
+      {
+        version: () =>
+          new Promise((resolve) => {
+            resolveVersion = resolve;
+          }),
+        check: async () => {
+          checkCalls += 1;
+          throw new SessionCommandError({ code: "connect_failed", message: "offline" });
+        },
+        install: async () => {},
+        postpone: async () => {},
+        restart: async () => {},
+      },
+      memory(),
+    );
+
+    const boot = store.startup();
+    // Even if a manual check fires while version hydration is still in flight,
+    // both wait for recovery hydration first.
+    const manual = store.check(true);
+    resolveVersion?.({
+      current: "0.14.0",
+      ready: { version: "0.15.0", current: "0.14.0", error: "temp dir unavailable" },
+    });
+    await Promise.all([boot, manual]);
+
+    expect(checkCalls).toBe(0);
+    expect(store.getSnapshot().phase).toBe("ready");
+    expect(store.getSnapshot().update?.version).toBe("0.15.0");
+    expect(store.getSnapshot().error).toBe("temp dir unavailable");
+  });
+
   it("distinguishes Offline from Failed on check", async () => {
     const offline = new UpdatesStore(
       client(new SessionCommandError({ code: "connect_failed", message: "no route" })).updates,

@@ -560,6 +560,90 @@ mod signed {
     }
 
     #[test]
+    fn failed_disarm_stops_before_launching_and_keeps_recoverable_bundle() {
+        let staging_dir = std::env::temp_dir().join(format!(
+            "tauminus-update-disarm-fail-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        let manifest = StagedManifest {
+            version: "99.0.0".to_owned(),
+            current_version: "0.14.0".to_owned(),
+            target: "windows-x86_64".to_owned(),
+            signature: "test-sig".to_owned(),
+            download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v99.0.0/tauminus_99.0.0_x64-setup.exe".to_owned(),
+            postponed: true,
+        };
+        std::fs::write(
+            staging_dir.join("staged.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(staging_dir.join("staged.bin"), b"verified-installer").unwrap();
+        // Blocking `staged.tmp` with a directory makes `persist_manifest_only` fail.
+        std::fs::create_dir(staging_dir.join("staged.tmp")).unwrap();
+
+        let updates = Updates::default();
+        updates.set_staging_dir(staging_dir.clone());
+        let outcome = apply_postponed_with_verifier(
+            &staging_dir,
+            "0.14.0",
+            Some(&updates),
+            |_, _| Ok(()),
+            |_, _| panic!("must not launch installer when disarm cannot be persisted"),
+        );
+        match outcome {
+            PostponedOutcome::LaunchFailed { version, error } => {
+                assert_eq!(version, "99.0.0");
+                assert!(
+                    error.contains("could not disarm postponed update"),
+                    "{error}"
+                );
+            }
+            other => panic!("expected LaunchFailed, got {other:?}"),
+        }
+        let state = updates.0.lock().unwrap();
+        assert!(matches!(state.ready, Some(ReadyUpdate::Recovered { .. })));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_update_restart_on_recovered_update_never_panics_or_loses_state() {
+        let context = mock_context(noop_assets());
+        let app = mock_builder().build(context).unwrap();
+        let updates = Updates::default();
+        let manifest = StagedManifest {
+            version: "99.0.0".to_owned(),
+            current_version: "0.14.0".to_owned(),
+            target: "windows-x86_64".to_owned(),
+            signature: "test-sig".to_owned(),
+            download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v99.0.0/tauminus_99.0.0_x64-setup.exe".to_owned(),
+            postponed: false,
+        };
+        updates.0.lock().unwrap().ready = Some(ReadyUpdate::Recovered {
+            manifest,
+            bytes: b"verified-installer".to_vec(),
+            error: Some("previous launch failed".to_owned()),
+        });
+        app.manage(updates);
+
+        // Two rapid concurrent Restart now calls must never hit unreachable!().
+        let (first, second) = tokio::join!(
+            update_restart::<MockRuntime>(app.handle().clone(), app.state()),
+            update_restart::<MockRuntime>(app.handle().clone(), app.state()),
+        );
+        assert!(first.is_err());
+        assert!(second.is_err());
+        // The recovered update is still intact when pubkey is missing in mock context.
+        let store = app.state::<Updates>();
+        let state = store.0.lock().unwrap();
+        assert!(matches!(state.ready, Some(ReadyUpdate::Recovered { .. })));
+    }
+
+    #[test]
     fn windows_installer_command_preserves_relaunch_for_nsis_and_msi() {
         let nsis_manifest = StagedManifest {
             version: "0.15.0".to_owned(),
