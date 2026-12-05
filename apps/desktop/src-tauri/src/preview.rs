@@ -674,4 +674,6 @@ pub(crate) async fn preview_close(
 }
 
 #[cfg(test)]
+mod native;
+#[cfg(test)]
 mod tests;
