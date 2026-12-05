@@ -45,7 +45,6 @@ import {
   authMethod,
   emptyForm,
   failureOf,
-  formFrom,
   identitiesFor,
   importedCommand,
   limitsOf,
@@ -54,6 +53,7 @@ import {
   savedMessage,
   type SignsAs,
   keyFirst,
+  savedForm,
   signsAs,
   toInput,
   validate,
@@ -96,12 +96,14 @@ export interface AddHostDialogProps {
 }
 
 export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialogProps) {
+  // A saved host's form as it opened: a save writes only what changed from it.
+  const [saved] = useState(() => (host ? savedForm(host, identities) : undefined));
   // A new host's empty User name takes the chosen identity's user, which
   // signs in anyway. A saved host shows its own, or none when it inherits.
-  const [form, setForm] = useState<HostForm>(() =>
-    host ? formFrom(host, identities) : withIdentityUser(emptyForm(identities), identities),
+  const [form, setForm] = useState<HostForm>(
+    () => saved?.shown ?? withIdentityUser(emptyForm(identities), identities),
   );
-  const draft = useMemo(() => toInput(form, host, identities), [form, host, identities]);
+  const draft = useMemo(() => toInput(form, saved), [form, saved]);
   // Who the form signs in as, read from the backend a moment after each
   // change: an identity a group or the Connections settings give applies too.
   const [login, setLogin] = useState<HostLoginView>();
@@ -164,7 +166,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     onClose();
   };
 
-  const errors = validate(form, identities, { saved: host, login });
+  const errors = validate(form, identities, { saved, login });
   const shown = (field: FormField) => (submitted || touched.has(field) ? errors[field] : undefined);
   const touch = (field: FormField) => () =>
     setTouched((seen) => (seen.has(field) ? seen : new Set(seen).add(field)));
@@ -190,7 +192,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     setBusy("Checking who signs in…");
     const read = await shell.hosts.login(draft).catch(() => undefined);
     setLogin(read);
-    const found = validate(form, identities, { saved: host, login: read });
+    const found = validate(form, identities, { saved, login: read });
     if (Object.keys(found).length > 0) {
       if (insideAdvanced(found)) setAdvanced(true);
       setBusy(undefined);
