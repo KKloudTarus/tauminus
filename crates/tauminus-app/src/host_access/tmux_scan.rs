@@ -77,13 +77,16 @@ pub(crate) fn check_create_request(token: &str, folder: Option<&str>) -> Result<
 const MAX_LAUNCH_WORDS: usize = 130;
 const MAX_LAUNCH_BYTES: usize = 32 * 1024;
 
-/// What a create runs in place of the login shell: the agent's launch key
-/// and its argv.
+/// What a create runs in place of the login shell: the agent's launch key,
+/// its argv and the tmux the wrapper tags the pane with.
 pub(crate) struct Launch<'a> {
     /// `TAUMINUS_AGENT`.
     pub(crate) agent: &'a str,
     /// The executable first, then its arguments.
     pub(crate) argv: &'a [String],
+    /// The absolute path of the host's `tmux`, which the wrapper runs. It is
+    /// a word like the others: nothing is looked up on a `PATH`.
+    pub(crate) tmux: &'a str,
 }
 
 /// Whether `word` is a path tmux and any shell read as one word: absolute,
@@ -97,9 +100,10 @@ fn plain_path(word: &str) -> bool {
 }
 
 /// What an agent launch must hold before anything is sent. The argv goes to
-/// `new-session` as words, which tmux runs without a shell when there are
-/// several. A single word goes through the host's `default-shell -c`, so the
-/// executable is a plain absolute path, which both read the same way. tmux
+/// `new-session` as words after the launch wrapper's own, so there are always
+/// several and tmux runs them without a shell. The executable is a plain
+/// absolute path all the same, which the host's check and the wrapper's
+/// `exec` read the same way. tmux
 /// reads a `;` at the end of an argument as the end of a command, and a `\;`
 /// as an escaped one that it rewrites (`a\\;b` arrives as `a\;b`), so a word
 /// that ends in `;` or holds `\;` is refused rather than started or changed.
@@ -107,12 +111,12 @@ fn plain_path(word: &str) -> bool {
 /// shell cannot carry. Every other word reaches the agent as it is, `#`,
 /// `%`, quotes and non-ASCII text included: tmux does not expand an argument
 /// of the command. The `TAUMINUS_AGENT` value is a launch token.
-fn check_launch(launch: &Launch<'_>) -> Result<(), TmuxError> {
+fn check_launch_words(agent: &str, argv: &[String]) -> Result<(), TmuxError> {
     let refuse = |why: &str| Err(TmuxError::Refused(why.into()));
-    if !token_ok(launch.agent) {
+    if !token_ok(agent) {
         return refuse("the agent key is not 128 bits");
     }
-    let Some(executable) = launch.argv.first() else {
+    let Some(executable) = argv.first() else {
         return refuse("the agent has no command to run");
     };
     if !plain_path(executable) {
@@ -120,23 +124,31 @@ fn check_launch(launch: &Launch<'_>) -> Result<(), TmuxError> {
             "the agent's executable is not an absolute path of letters, digits and / . _ + @ : , = -",
         );
     }
-    if launch.argv.len() > MAX_LAUNCH_WORDS
-        || launch.argv.iter().map(String::len).sum::<usize>() > MAX_LAUNCH_BYTES
+    if argv.len() > MAX_LAUNCH_WORDS
+        || argv.iter().map(String::len).sum::<usize>() > MAX_LAUNCH_BYTES
     {
         return refuse("the agent's command line is too long");
     }
-    if launch
-        .argv
-        .iter()
-        .any(|word| word.chars().any(char::is_control))
-    {
+    if argv.iter().any(|word| word.chars().any(char::is_control)) {
         return refuse("an argument holds a control character, which a login shell may misread");
     }
-    if launch.argv.iter().any(|word| word.ends_with(';')) {
+    if argv.iter().any(|word| word.ends_with(';')) {
         return refuse("an argument ends in ';', which tmux reads as the end of a command");
     }
-    if launch.argv.iter().any(|word| word.contains("\\;")) {
+    if argv.iter().any(|word| word.contains("\\;")) {
         return refuse("an argument holds a backslash and a ';', which tmux rewrites");
+    }
+    Ok(())
+}
+
+/// [`check_launch_words`] and the host's tmux, which the wrapper runs.
+fn check_launch(launch: &Launch<'_>) -> Result<(), TmuxError> {
+    check_launch_words(launch.agent, launch.argv)?;
+    if !plain_path(launch.tmux) {
+        return Err(TmuxError::Refused(
+            "the host's tmux is not an absolute path of letters, digits and / . _ + @ : , = -"
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -151,8 +163,35 @@ const AGENT_FORWARDING_VARIABLES: [&str; 5] = [
     "SSH_ASKPASS",
 ];
 
-/// The arguments of the `new-session` a create sends. `folder` has its `#`
-/// doubled already.
+/// What the pane runs before it is the agent. The words after the script are
+/// positional parameters, never text of the script: `$1` the absolute path of
+/// `tmux`, `$2` the folder (empty for none), `$3` the launch key, then the
+/// agent's argv.
+///
+/// 1. It enters the exact folder, or exits 97: a folder moved or unmounted
+///    after the host was asked leaves no agent in the home folder, which is
+///    where `new-session -c` falls back to.
+/// 2. It writes `<launch key>:<its own pid>` as the pane's `@tauminus_launch`
+///    on the server it runs in (`$TMUX` names the socket) and on its own pane
+///    (`$TMUX_PANE`), or exits 98.
+/// 3. It `exec`s the agent. The pid does not change, so the pid in the tag is
+///    the agent's `#{pane_pid}` for as long as the pane runs that process. The
+///    identity is thus made by the launch itself: no later write can be lost,
+///    and a pane that is respawned has a pid the tag does not name.
+///
+/// The tag is no defence against the agent itself or any code of the same
+/// user: they can run `tmux set-option -p` too. It binds a cancel to the pane
+/// and process the launch made, against a pane that was replaced or reused.
+pub(crate) const LAUNCH_WRAPPER: &str = r#"t=$1; d=$2; k=$3; shift 3; [ -n "$TMUX" ] && [ -n "$TMUX_PANE" ] || exit 98; [ -z "$d" ] || cd -- "$d" || exit 97; "$t" -S "${TMUX%%,*}" set-option -p -t "$TMUX_PANE" @tauminus_launch "$k:$$" || exit 98; exec "$@""#;
+
+/// The exit status of the wrapper when it cannot enter the folder, and when it
+/// cannot write the tag.
+const EXIT_FOLDER: u32 = 97;
+const EXIT_TAG: u32 = 98;
+
+/// The arguments of the `new-session` a create sends. `folder` is the folder
+/// as it is, and goes to `-c` with its `#` doubled, and to the wrapper as it
+/// is.
 fn new_session_args(
     name: &SessionName,
     token: &str,
@@ -187,27 +226,36 @@ fn new_session_args(
             args.extend(["-e".to_owned(), format!("{name}=")]);
         }
     }
+    // `-c` is for display and the plain create: tmux starts in the home folder
+    // when it cannot enter it, so an agent never relies on it (the wrapper's
+    // `cd` is the authority).
     if let Some(folder) = folder {
-        args.extend(["-c".to_owned(), folder.to_owned()]);
+        args.extend(["-c".to_owned(), folder.replace('#', "##")]);
     }
     if let Some(launch) = launch {
         // After `--`, every word is the command, whatever it starts with.
         args.push("--".to_owned());
+        args.extend(
+            [
+                "/bin/sh",
+                "-c",
+                LAUNCH_WRAPPER,
+                "tauminus-launch",
+                launch.tmux,
+                folder.unwrap_or(""),
+                launch.agent,
+            ]
+            .map(str::to_owned),
+        );
         args.extend(launch.argv.iter().cloned());
     }
     args
 }
 
-/// The pane option that holds the launch key of the agent the pane was made
-/// for (tmux 3.0 and later keep user options per pane). It is set on the pane
-/// the create's reply names, by its id, in a second invocation
-/// ([`tag_pane_command`]): a `set-option` chained to the create cannot name
-/// that pane, since a target such as `={name}:` is the session's active pane,
-/// which a server hook (`after-new-session`) can make another one. The tag
-/// only guards against mistakes. The launch key is in the session's
-/// environment, so code that runs as this user in any pane can set the tag on
-/// its own pane, and the guard also holds the pane's process
-/// ([`LaunchPane`]).
+/// The pane option the launch wrapper writes, `<launch key>:<pid>`, for the
+/// pane it runs in (tmux 3.0 and later keep user options per pane). The
+/// wrapper writes it to its own pane, by `$TMUX_PANE`, so a server hook that
+/// splits the window cannot move it, and no write of ours can be lost.
 const LAUNCH_PANE_OPTION: &str = "@tauminus_launch";
 
 /// The one tmux invocation of a probe: the server, its version and the
@@ -356,7 +404,6 @@ impl SshHosts {
         if let Some(launch) = launch {
             check_launch(launch)?;
         }
-        let folder = folder.map(|f| f.replace('#', "##"));
         let version = self
             .exec_tmux(
                 host,
@@ -377,7 +424,7 @@ impl SshHosts {
             None if version.code == Some(127) => return Err(TmuxError::NotInstalled),
             None => return Err(unreadable()),
         }
-        let args = new_session_args(name, token, folder.as_deref(), launch);
+        let args = new_session_args(name, token, folder, launch);
         let command =
             created_tmux_command(args.iter().map(String::as_str)).map_err(|e| exec_failure(&e))?;
         let output = self
@@ -571,6 +618,15 @@ const AGENT_SETTLE: Duration = if cfg!(test) {
     Duration::from_millis(250)
 };
 
+/// Reads of the session's panes a start makes while it waits for the launch
+/// wrapper's tag, and the gap between them.
+const LAUNCH_POLLS: usize = 20;
+const LAUNCH_POLL: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_millis(100)
+};
+
 /// A link to a saved host that is open and authorized already, with what an
 /// action on it is raced against: the host being disabled or its sign-in
 /// changing.
@@ -611,12 +667,13 @@ async fn stale_before_send(fence: AdmissionFence, sent: &AtomicBool) {
     }
 }
 
-/// The program must exist and be executable, and the folder must be one the
-/// session can enter: `cd` is what tmux would do, and it starts in the
-/// home folder when it cannot. Only the two validated words reach `sh`, as
-/// arguments.
-const LAUNCH_PRECHECK: &str =
-    r#"[ -f "$1" ] && [ -x "$1" ] || exit 3; [ -z "$2" ] || cd -- "$2" 2>/dev/null || exit 4"#;
+/// The program must exist and be executable, the folder must be one the
+/// session can enter, and `tmux` must resolve to an absolute path, which is
+/// printed as `T <path>`: the launch wrapper runs that path and looks nothing
+/// up. This is an early, friendly refusal. The wrapper's own `cd` and `exec`
+/// are the authority, since the host can change after this runs. Only the two
+/// validated words reach `sh`, as arguments.
+const LAUNCH_PRECHECK: &str = r#"[ -f "$1" ] && [ -x "$1" ] || exit 3; [ -z "$2" ] || cd -- "$2" 2>/dev/null || exit 4; t=$(command -v tmux) && case $t in /*) [ -x "$t" ] || exit 5;; *) exit 5;; esac; printf 'T %s\n' "$t""#;
 
 impl SshHosts {
     /// Checks the agent's executable and folder on the host, before anything
@@ -631,11 +688,21 @@ impl SshHosts {
         connection: &Arc<dyn SshConnection>,
         executable: &str,
         folder: Option<&str>,
-    ) -> Result<(), TmuxError> {
+    ) -> Result<String, TmuxError> {
         let command = launch_precheck_command(executable, folder).map_err(|e| exec_failure(&e))?;
         let output = self.exec_tmux(host, connection, &command).await?;
         match output.code {
-            Some(0) => Ok(()),
+            Some(0) if !output.truncated => {
+                let text = std::str::from_utf8(&output.stdout).map_err(|_| unreadable())?;
+                text.strip_suffix('\n')
+                    .and_then(|line| line.strip_prefix("T "))
+                    .filter(|path| plain_path(path))
+                    .map(str::to_owned)
+                    .ok_or_else(unreadable)
+            }
+            Some(5) => Err(TmuxError::Refused(
+                "tmux is not an executable with an absolute path on the host's login shell".into(),
+            )),
             Some(3) => Err(TmuxError::Refused(format!(
                 "{executable} does not exist or cannot be run on the host"
             ))),
@@ -668,14 +735,21 @@ impl SshHosts {
         sent: &Arc<AtomicBool>,
         fence: &AdmissionFence,
     ) -> Result<(TmuxSessionIdentity, Option<LaunchPane>), TmuxError> {
+        check_create_request(start.session.as_str(), start.folder.as_deref())?;
+        // The words are checked before the host is asked anything. The tmux
+        // path then comes from the host, and is checked with them again
+        // before the create.
+        check_launch_words(start.agent.as_str(), &start.argv)?;
+        let first = &start.argv[0];
+        let tmux = self
+            .check_launch_on_host(host, connection, first, start.folder.as_deref())
+            .await?;
         let launch = Launch {
             agent: start.agent.as_str(),
             argv: &start.argv,
+            tmux: &tmux,
         };
-        check_create_request(start.session.as_str(), start.folder.as_deref())?;
         check_launch(&launch)?;
-        self.check_launch_on_host(host, connection, &start.argv[0], start.folder.as_deref())
-            .await?;
         let created = self
             .create_tmux_session(
                 host,
@@ -688,35 +762,29 @@ impl SshHosts {
                 Some(fence),
             )
             .await;
-        // `read_back`: the pane has to be read from the host, since the reply
-        // that made the session did not come, or did not name a pane.
-        let (identity, mut pane, read_back) = match created {
-            // The reply names the launch pane and its process. The pane is
-            // tagged by its id and the tag read back in one invocation, and a
-            // pane that cannot be tagged and verified is unknown.
-            Ok((identity, named)) => {
-                let tagged = match named {
-                    Some(named) => {
-                        self.tag_launch_pane(host, connection, &identity, named, launch.agent)
-                            .await
-                    }
-                    None => None,
-                };
-                (identity, tagged, false)
-            }
+        // `named`: the pane and process the reply that made the session gave.
+        // A session found by its token has none, and its pane is read.
+        let (identity, named) = match created {
+            Ok(made) => made,
             // Nothing was sent before the request reached the channel, so
             // there is nothing to look for: a refusal or a failed version
-            // check stands. A session found by its token has its pane read.
+            // check stands.
             Err(
                 error
                 @ (TmuxError::CheckFailed(_) | TmuxError::Refused(_) | TmuxError::Unconfirmed),
             ) if sent.load(std::sync::atomic::Ordering::SeqCst) => (
                 self.settle_start(host, connection, start, error).await?,
                 None,
-                true,
             ),
             Err(other) => return Err(other),
         };
+        // The pane tags itself as the launch makes it the agent, so the tag
+        // is read, never written from here: nothing can be lost between the
+        // create and the tag. The pane is the launch pane when the tag names
+        // its own current pid.
+        let pane = self
+            .await_launch_pane(host, connection, &identity, launch.agent, named)
+            .await?;
         tokio::time::sleep(AGENT_SETTLE).await;
         let probed = self
             .probe_tmux_session(
@@ -733,48 +801,34 @@ impl SshHosts {
         if matches!(probed, Err(TmuxError::Changed(_))) {
             return Err(TmuxError::Refused("the agent exited at once".into()));
         }
-        // The pane came in the reply that made the session and was tagged and
-        // verified above. A session found by its token has it read, which finds
-        // a pane only if an earlier attempt tagged it, and a read the host
-        // cannot answer leaves it unknown, which a cancel settles by asking
-        // again.
-        if read_back && pane.is_none() {
-            pane = self
-                .agent_pane(host, connection, &identity, launch.agent)
-                .await;
-        }
         Ok((identity, pane))
     }
 
-    /// Tags the pane the create named with the launch key and reads the
-    /// session's panes back, in one invocation that runs only where the
-    /// server, the session, the pane's id and the pane's process are those the
-    /// create's reply gave. The pane is the launch pane when it is the only one
-    /// that carries the tag after the write. A host that cannot be asked, a
-    /// guard that fails, a reply that does not read or another pane that
-    /// carries the tag too is no pane: a cancel is refused and nothing is
-    /// sent or ended.
-    async fn tag_launch_pane(
+    /// Reads the session's panes once, in one invocation that runs only where
+    /// the server and the session are the ones `identity` names.
+    async fn list_launch_panes(
         &self,
         host: &HostId,
         connection: &Arc<dyn SshConnection>,
         identity: &TmuxSessionIdentity,
-        named: LaunchPane,
         launch: &str,
-    ) -> Option<LaunchPane> {
-        let command = tag_pane_command(identity, named, launch).ok()?;
-        let output = self.exec_tmux(host, connection, &command).await.ok()?;
-        if output.truncated {
-            return None;
+    ) -> PaneList {
+        let Ok(command) = agent_pane_command(identity, launch) else {
+            return PaneList::Unreadable;
+        };
+        let Ok(output) = self.exec_tmux(host, connection, &command).await else {
+            return PaneList::Unreadable;
+        };
+        match std::str::from_utf8(&output.stdout) {
+            Ok(text) if !output.truncated => read_pane_list(output.code, text),
+            _ => PaneList::Unreadable,
         }
-        let text = std::str::from_utf8(&output.stdout).ok()?;
-        read_agent_pane(output.code, text).filter(|found| *found == named)
     }
 
-    /// The pane the agent runs in: the one pane of the session that carries
-    /// `launch`, the key the start tagged its pane with, and the pid of the
-    /// process in it. `None` when the host cannot say or no pane carries it,
-    /// and then a cancel is refused.
+    /// The pane the agent runs in: the one live pane of the session whose tag
+    /// names the launch key and its own current pid, with that pid. `None`
+    /// when the host cannot say or no pane does, and then a cancel is refused.
+    /// One read, as a cancel makes it.
     async fn agent_pane(
         &self,
         host: &HostId,
@@ -782,13 +836,64 @@ impl SshHosts {
         identity: &TmuxSessionIdentity,
         launch: &str,
     ) -> Option<LaunchPane> {
-        let command = agent_pane_command(identity, launch).ok()?;
-        let output = self.exec_tmux(host, connection, &command).await.ok()?;
-        let text = std::str::from_utf8(&output.stdout).ok()?;
-        if output.truncated {
-            return None;
+        match self
+            .list_launch_panes(host, connection, identity, launch)
+            .await
+        {
+            PaneList::Panes(lines) => launch_pane(&lines),
+            PaneList::Gone | PaneList::Unreadable => None,
         }
-        read_agent_pane(output.code, text)
+    }
+
+    /// Waits for the launch wrapper's tag after a create, up to
+    /// [`LAUNCH_POLLS`] reads [`LAUNCH_POLL`] apart: at most that many exec
+    /// calls for one start. The wrapper writes the tag before it becomes the
+    /// agent, so it is there at once on a healthy host.
+    ///
+    /// `named` is the pane and process the create's reply gave: the tag must
+    /// name that same pane and pid. Without a reply (a session found by its
+    /// token) the one tagged pane is the launch pane. A pane that is gone,
+    /// dead, or no longer in the session means the launch failed: the wrapper
+    /// exits 97 when it cannot enter the folder, and 98 when it cannot write
+    /// the tag, and the session ends with its pane, so nothing is left to end.
+    /// A host that cannot be asked, or a tag that does not come in time, leaves
+    /// the pane unknown, which a cancel settles by asking again.
+    async fn await_launch_pane(
+        &self,
+        host: &HostId,
+        connection: &Arc<dyn SshConnection>,
+        identity: &TmuxSessionIdentity,
+        launch: &str,
+        named: Option<LaunchPane>,
+    ) -> Result<Option<LaunchPane>, TmuxError> {
+        for attempt in 0..LAUNCH_POLLS {
+            if attempt > 0 {
+                tokio::time::sleep(LAUNCH_POLL).await;
+            }
+            match self
+                .list_launch_panes(host, connection, identity, launch)
+                .await
+            {
+                PaneList::Gone => return Err(launch_failed(None)),
+                PaneList::Unreadable => return Ok(None),
+                PaneList::Panes(lines) => {
+                    if let Some(found) = launch_pane(&lines) {
+                        return Ok(named.is_none_or(|named| named == found).then_some(found));
+                    }
+                    if let Some(named) = named {
+                        match lines.iter().find(|line| line.id == named.id) {
+                            None => return Err(launch_failed(None)),
+                            Some(PaneLine {
+                                state: PaneState::Dead(status),
+                                ..
+                            }) => return Err(launch_failed(*status)),
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// A create was sent and its reply is unusable. Finds the session by its
@@ -1131,8 +1236,10 @@ impl AgentTmux for SshHosts {
 /// launched in (a shell that is left when the agent's pane ended) or that runs
 /// another process now (`respawn-pane -k` keeps the id and the tag) answers
 /// `MISMATCH` and gets nothing. The binding is the server's identity, the
-/// pane's id and the pane's pid. The tag guards against mistakes, not against
-/// code that runs as this user in the session.
+/// pane's id and the pane's pid, and the launch wrapper wrote the tag
+/// (`<launch key>:<pid>`) as the pane became the agent. The tag guards against
+/// a pane that was replaced or reused, not against the agent itself or other
+/// code that runs as this user: they can run `tmux set-option -p` as well.
 pub(crate) fn guarded_command(
     identity: &TmuxSessionIdentity,
     action: &Guarded,
@@ -1155,7 +1262,7 @@ pub(crate) fn guarded_command(
             (
                 pane.clone(),
                 format!(
-                    "#{{&&:{guard},#{{&&:#{{==:#{{pane_id}},{pane}}},#{{&&:#{{==:#{{pane_pid}},{pid}}},#{{==:#{{{LAUNCH_PANE_OPTION}}},{launch}}}}}}}}}"
+                    "#{{&&:{guard},#{{&&:#{{==:#{{pane_id}},{pane}}},#{{&&:#{{==:#{{pane_pid}},{pid}}},#{{==:#{{{LAUNCH_PANE_OPTION}}},{launch}:{pid}}}}}}}}}"
                 ),
                 format!("send-keys -t '{pane}' {}", key.tmux_name()),
             )
@@ -1173,18 +1280,21 @@ pub(crate) fn guarded_command(
     .map_err(|e| exec_failure(&e))
 }
 
-/// The tmux command that lists the panes of a session, one `K %N <pid> <0|1>`
-/// line each. The `1` says the pane's `@tauminus_launch` equals `launch`. Only
-/// that comparison is printed: the option's own text, which a program in the
-/// pane can set, never reaches the reply.
+/// The tmux command that lists the panes of a session, one line each:
+/// `K %N <pid> <state> <0|1>`. The state is `-` for a pane that runs and
+/// `x<status>` for a dead one (the status is empty when a signal ended it).
+/// The `1` says the pane's `@tauminus_launch` equals `<launch>:<the pane's own
+/// current pid>`: the tag the wrapper wrote names this very process. Only that
+/// comparison is printed: the option's own text, which a program in the pane
+/// can set, never reaches the reply, and the pid printed is tmux's own number.
 fn list_panes_text(id: &str, launch: &str) -> String {
     format!(
-        "list-panes -s -t '{id}' -F 'K #{{pane_id}} #{{pane_pid}} #{{==:#{{{LAUNCH_PANE_OPTION}}},{launch}}}'"
+        "list-panes -s -t '{id}' -F 'K #{{pane_id}} #{{pane_pid}} #{{?pane_dead,x#{{pane_dead_status}},-}} #{{==:#{{{LAUNCH_PANE_OPTION}}},{launch}:#{{pane_pid}}}}'"
     )
 }
 
-/// The command that lists the panes of the session, one `K %N <pid> <0|1>`
-/// line each, when the identity holds in the server's own queue.
+/// The command that lists the panes of the session as [`list_panes_text`]
+/// says, when the identity holds in the server's own queue.
 fn agent_pane_command(identity: &TmuxSessionIdentity, launch: &str) -> Result<String, TmuxError> {
     let (id, guard) = identity_guard(identity)
         .ok_or_else(|| TmuxError::CheckFailed("The session identity is not a tmux one.".into()))?;
@@ -1203,77 +1313,146 @@ fn agent_pane_command(identity: &TmuxSessionIdentity, launch: &str) -> Result<St
     .map_err(|e| exec_failure(&e))
 }
 
-/// The command that tags one pane with the launch key and then lists the
-/// session's panes as [`agent_pane_command`] does. It targets the pane by its
-/// id, and runs only where the server, the session, the pane's id and the
-/// pid of the process in it are those of `pane`, which the create's reply
-/// named. Any other state answers `MISMATCH` and writes nothing.
-fn tag_pane_command(
-    identity: &TmuxSessionIdentity,
-    pane: LaunchPane,
-    launch: &str,
-) -> Result<String, TmuxError> {
-    let (id, guard) = identity_guard(identity)
-        .ok_or_else(|| TmuxError::CheckFailed("The session identity is not a tmux one.".into()))?;
-    if !token_ok(launch) {
-        return Err(TmuxError::Refused("the agent key is not 128 bits".into()));
-    }
-    let (target, pid) = (pane.id.to_string(), pane.pid);
-    default_tmux_command([
-        "if-shell",
-        "-F",
-        "-t",
-        &target,
-        &format!(
-            "#{{&&:{guard},#{{&&:#{{==:#{{pane_id}},{target}}},#{{==:#{{pane_pid}},{pid}}}}}}}"
-        ),
-        &format!(
-            "set-option -p -t '{target}' {LAUNCH_PANE_OPTION} {launch} ; {}",
-            list_panes_text(&id, launch)
-        ),
-        "display-message -p MISMATCH",
-    ])
-    .map_err(|e| exec_failure(&e))
+/// Whether a pane runs, or ended and was kept (`remain-on-exit`, the user's
+/// own setting, which is never changed here) with the status it ended by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneState {
+    Running,
+    Dead(Option<u32>),
 }
 
-/// The launch pane of a session: the one pane that carries the launch tag,
-/// with the pid its process had when the list was made. Nothing is a pane when
-/// no pane is tagged (the agent's pane ended and a shell is what is left, or
-/// the tag never landed), when several are, or when the reply is anything but
-/// lines `K %<digits> <digits> 0|1`.
-fn read_agent_pane(code: Option<i32>, text: &str) -> Option<LaunchPane> {
-    if code != Some(0) {
-        return None;
+/// One line of the pane list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PaneLine {
+    id: PaneId,
+    pid: u32,
+    state: PaneState,
+    /// The tag names the launch key and this pane's own current pid.
+    tagged: bool,
+}
+
+/// What a read of a session's panes said.
+#[derive(Debug, PartialEq, Eq)]
+enum PaneList {
+    Panes(Vec<PaneLine>),
+    /// The guard failed (another server, another session) or no server runs:
+    /// the session is not there.
+    Gone,
+    /// The host could not answer, or the reply is not in the documented shape.
+    Unreadable,
+}
+
+/// Reads the reply of [`agent_pane_command`]. Every line must read: a reply
+/// with one line out of shape is unreadable, never a partial list. O(n).
+fn read_pane_list(code: Option<i32>, text: &str) -> PaneList {
+    match (code, text) {
+        (Some(0), "MISMATCH\n") => return PaneList::Gone,
+        (Some(1), text) if no_server(text.trim_end_matches('\n')) => return PaneList::Gone,
+        (Some(0), _) => {}
+        _ => return PaneList::Unreadable,
     }
-    let mut tagged = None;
-    for line in text.strip_suffix('\n')?.split('\n') {
-        let rest = line.strip_prefix("K %")?;
-        let (id, rest) = rest.split_once(' ')?;
-        let (pid, flag) = rest.split_once(' ')?;
-        let number = |text: &str| {
-            let plain = !text.is_empty()
-                && text.len() <= 9
-                && text.bytes().all(|b| b.is_ascii_digit())
-                && (text == "0" || !text.starts_with('0'));
-            plain.then(|| text.parse::<u32>().ok()).flatten()
+    let Some(body) = text.strip_suffix('\n') else {
+        return PaneList::Unreadable;
+    };
+    let number = |text: &str| {
+        let plain = !text.is_empty()
+            && text.len() <= 9
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && (text == "0" || !text.starts_with('0'));
+        plain.then(|| text.parse::<u32>().ok()).flatten()
+    };
+    let mut lines = Vec::new();
+    for line in body.split('\n') {
+        let Some(rest) = line.strip_prefix("K %") else {
+            return PaneList::Unreadable;
         };
-        let id = number(id)?;
-        let pid = number(pid).filter(|pid| *pid > 0)?;
-        match flag {
-            "0" => {}
-            "1" => {
-                if tagged.is_some() {
-                    return None;
-                }
-                tagged = Some(LaunchPane {
-                    id: PaneId(id),
-                    pid,
-                });
-            }
-            _ => return None,
-        }
+        let mut fields = rest.split(' ');
+        let (Some(id), Some(pid), Some(state), Some(flag), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return PaneList::Unreadable;
+        };
+        let state = match state {
+            "-" => Some(PaneState::Running),
+            "x" => Some(PaneState::Dead(None)),
+            dead => dead
+                .strip_prefix('x')
+                .and_then(number)
+                .map(|status| PaneState::Dead(Some(status))),
+        };
+        let tagged = match flag {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        };
+        let (Some(id), Some(pid), Some(state), Some(tagged)) = (
+            number(id),
+            number(pid).filter(|pid| *pid > 0),
+            state,
+            tagged,
+        ) else {
+            return PaneList::Unreadable;
+        };
+        lines.push(PaneLine {
+            id: PaneId(id),
+            pid,
+            state,
+            tagged,
+        });
     }
-    tagged
+    PaneList::Panes(lines)
+}
+
+/// The launch pane of a session: the one pane that runs and whose tag names
+/// the launch key and its own current pid, with that pid. Nothing is a pane
+/// when no pane is (the agent's pane ended and a shell is what is left, the
+/// pane was respawned and its pid is not the tag's, or the tag is not written
+/// yet) or when several are.
+fn launch_pane(lines: &[PaneLine]) -> Option<LaunchPane> {
+    let mut found = None;
+    for line in lines
+        .iter()
+        .filter(|line| line.tagged && line.state == PaneState::Running)
+    {
+        if found.is_some() {
+            return None;
+        }
+        found = Some(LaunchPane {
+            id: line.id,
+            pid: line.pid,
+        });
+    }
+    found
+}
+
+/// The launch pane as [`launch_pane`] reads it from a reply. O(n).
+#[cfg(test)]
+fn read_agent_pane(code: Option<i32>, text: &str) -> Option<LaunchPane> {
+    match read_pane_list(code, text) {
+        PaneList::Panes(lines) => launch_pane(&lines),
+        PaneList::Gone | PaneList::Unreadable => None,
+    }
+}
+
+/// Why a launch that ended at once ended, as far as the host says. The
+/// wrapper's own exit statuses are known only when the user keeps dead panes
+/// (`remain-on-exit`), which is never changed here: otherwise the session ends
+/// with its pane and the words are the general ones.
+fn launch_failed(status: Option<u32>) -> TmuxError {
+    TmuxError::Refused(
+        match status {
+            Some(EXIT_FOLDER) => {
+                "the agent exited at once: it could not enter its folder on the host"
+            }
+            Some(EXIT_TAG) => "the agent exited at once: its launch could not tag its pane",
+            _ => "the agent exited at once",
+        }
+        .into(),
+    )
 }
 
 /// The command that prints how long the session's `TAUMINUS_AGENT` is, as
@@ -1328,7 +1507,8 @@ pub(crate) enum Guarded {
         /// The pane and the pid of the process in it, both of which must still
         /// hold.
         pane: LaunchPane,
-        /// The launch key the pane must carry as `@tauminus_launch`.
+        /// The launch key the pane's `@tauminus_launch` must name together with
+        /// the pid: `<launch key>:<pid>`, as the launch wrapper wrote it.
         launch: String,
     },
 }
@@ -1646,6 +1826,21 @@ mod tests {
     /// (a server with no session exits). `None` where tmux 3.2 or later is
     /// not installed.
     #[cfg(unix)]
+    /// The `tmux` the tests run, as an absolute path: what the host's check
+    /// gives the launch wrapper.
+    fn tmux_path() -> String {
+        std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join("tmux"))
+                    .find(|file| file.is_file())
+            })
+            .map_or_else(
+                || "/usr/bin/tmux".to_owned(),
+                |file| file.to_string_lossy().into_owned(),
+            )
+    }
+
     struct RealTmux {
         dir: std::path::PathBuf,
     }
@@ -1725,11 +1920,13 @@ mod tests {
             path.to_string_lossy().into_owned()
         }
 
-        /// The panes of a session, each with its pid and whether it carries
-        /// `launch` as its tag, read straight from the server.
+        /// The panes of a session, each with its pid and whether its tag
+        /// names `launch` and its own current pid, read straight from the
+        /// server.
         fn panes(&self, session: &str, launch: &str) -> Vec<(String, u32, bool)> {
-            let format =
-                format!("#{{pane_id}} #{{pane_pid}} #{{==:#{{{LAUNCH_PANE_OPTION}}},{launch}}}");
+            let format = format!(
+                "#{{pane_id}} #{{pane_pid}} #{{==:#{{{LAUNCH_PANE_OPTION}}},{launch}:#{{pane_pid}}}}"
+            );
             self.tmux(&["list-panes", "-s", "-t", session, "-F", &format])
                 .1
                 .lines()
@@ -1744,28 +1941,45 @@ mod tests {
                 .collect()
         }
 
-        /// A launch as the app makes it: the create, then the tag of the pane
-        /// its reply names, by id, with the tag read back. Returns the
-        /// session, the pane the reply named and the pane the tag verified.
+        /// A launch as the app makes it: the create, then the reads of the
+        /// panes until the wrapper's tag shows. Returns the session, the pane
+        /// the reply named and the pane the tag verified, if one did.
         async fn launch(
             &self,
             name: &SessionName,
             launch: &Launch<'_>,
             token: &str,
         ) -> (TmuxSessionIdentity, LaunchPane, Option<LaunchPane>) {
+            let (identity, named) = self.launch_unread(name, launch, token).await;
+            let mut read = None;
+            for _ in 0..60 {
+                let reply = self
+                    .sh(&agent_pane_command(&identity, launch.agent).unwrap(), &[])
+                    .await;
+                read = read_agent_pane(reply.0, &reply.1);
+                if read.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            (identity, named, read)
+        }
+
+        /// The create alone, as when its reply is lost after the session was
+        /// made: the session and the pane the reply named.
+        async fn launch_unread(
+            &self,
+            name: &SessionName,
+            launch: &Launch<'_>,
+            token: &str,
+        ) -> (TmuxSessionIdentity, LaunchPane) {
             let args = new_session_args(name, token, None, Some(launch));
             let command = created_tmux_command(args.iter().map(String::as_str)).unwrap();
             let created = self.sh(&command, &[]).await;
             assert_eq!(created.0, Some(0), "the create ran clean: {created:?}");
             let identity = self.identity(name, created.clone());
             let (.., named) = read_created_with_pane(name, created.0, &created.1).unwrap();
-            let reply = self
-                .sh(
-                    &tag_pane_command(&identity, named, launch.agent).unwrap(),
-                    &[],
-                )
-                .await;
-            (identity, named, read_agent_pane(reply.0, &reply.1))
+            (identity, named)
         }
 
         /// A plain tmux command on this server, outside the app's builders. It
@@ -1971,6 +2185,7 @@ mod tests {
         let launch = Launch {
             agent: "fedcba9876543210fedcba9876543210",
             argv: &["/nonexistent/agent".to_owned()],
+            tmux: &tmux_path(),
         };
         let args = new_session_args(
             &name,
@@ -2043,6 +2258,7 @@ mod tests {
         let launch = Launch {
             agent: "fedcba9876543210fedcba9876543210",
             argv: &[program.clone(), agent_out.to_string_lossy().into_owned()],
+            tmux: &tmux_path(),
         };
         check_launch(&launch).unwrap();
         let (identity, named, tagged) = real
@@ -2146,6 +2362,7 @@ mod tests {
         let launch = Launch {
             agent: AGENT_KEY,
             argv: &program_args,
+            tmux: &tmux_path(),
         };
         let (identity, named, tagged) = real
             .launch(&name, &launch, "0123456789abcdef0123456789abcdef")
@@ -2260,6 +2477,7 @@ mod tests {
         let launch = Launch {
             agent: AGENT_KEY,
             argv: &words,
+            tmux: &tmux_path(),
         };
         let (identity, named, tagged) = real
             .launch(&name, &launch, "0123456789abcdef0123456789abcdef")
@@ -2296,22 +2514,39 @@ mod tests {
             .sh(&agent_pane_command(&identity, AGENT_KEY).unwrap(), &[])
             .await;
         assert_eq!(read_agent_pane(reply.0, &reply.1), Some(named));
-        // The old way, a target that names the session, lands on the active
-        // pane: this is what the create's chain did.
+        // The tag is the wrapper's own write by `$TMUX_PANE`: a target that
+        // names the session would have landed on the active pane, the hook's
+        // shell, which is what a write from outside by name does.
         real.tmux(&[
             "set-option",
             "-p",
             "-t",
             &format!("={}:", name.as_str()),
             LAUNCH_PANE_OPTION,
-            "00000000000000000000000000000000",
+            "outside",
         ]);
-        let by_name = real.panes(&id, "00000000000000000000000000000000");
+        let raw = real
+            .tmux(&[
+                "list-panes",
+                "-s",
+                "-t",
+                &id,
+                "-F",
+                "#{pane_id} #{@tauminus_launch}",
+            ])
+            .1;
         assert!(
-            by_name
+            raw.lines()
+                .any(|line| line == format!("{} outside", active.trim())),
+            "a session target is the active pane: {raw}"
+        );
+        assert_eq!(
+            real.panes(&id, AGENT_KEY)
                 .iter()
-                .any(|(pane, _, tagged)| *tagged && pane == active.trim()),
-            "a session target is the active pane: {by_name:?}"
+                .filter(|(_, _, tagged)| *tagged)
+                .count(),
+            1,
+            "the launch pane keeps its own tag"
         );
 
         // The cancel reaches the launch pane and the hook's shell gets nothing.
@@ -2331,8 +2566,9 @@ mod tests {
             Vec::<u8>::new()
         );
 
-        // A create whose reply was lost: the session is there, nothing tagged
-        // it, and the recovery names no pane, the hook's shell included.
+        // A create whose reply was lost: the launch tagged its own pane, so the
+        // recovery finds that pane and its pid from the tag alone, the hook's
+        // shell is not taken for it, and a cancel reaches the agent.
         let lost = SessionName::parse("lost").unwrap();
         let lost_out = real.dir.join("lost.out");
         let lost_words = [program.clone(), lost_out.to_string_lossy().into_owned()];
@@ -2340,22 +2576,14 @@ mod tests {
         let lost_launch = Launch {
             agent: lost_key,
             argv: &lost_words,
+            tmux: &tmux_path(),
         };
-        let args = new_session_args(
-            &lost,
-            "11111111111111111111111111111111",
-            None,
-            Some(&lost_launch),
-        );
-        let command = created_tmux_command(args.iter().map(String::as_str)).unwrap();
-        let created = real.sh(&command, &[]).await;
-        let lost_identity = real.identity(&lost, created);
+        let (lost_identity, lost_named, found) = real
+            .launch(&lost, &lost_launch, "11111111111111111111111111111111")
+            .await;
         let lost_id = lost_identity.key.runtime_id.as_str().to_owned();
         assert_eq!(real.panes(&lost_id, lost_key).len(), 2, "the hook ran");
-        let reply = real
-            .sh(&agent_pane_command(&lost_identity, lost_key).unwrap(), &[])
-            .await;
-        assert_eq!(read_agent_pane(reply.0, &reply.1), None);
+        assert_eq!(found, Some(lost_named), "not the hook's shell");
     }
 
     /// The binding of a cancel is the server, the session, the pane's id and
@@ -2381,6 +2609,7 @@ mod tests {
         let launch = Launch {
             agent: AGENT_KEY,
             argv: &words,
+            tmux: &tmux_path(),
         };
         let (identity, named, tagged) = real
             .launch(&name, &launch, "0123456789abcdef0123456789abcdef")
@@ -2412,23 +2641,20 @@ mod tests {
             .into_iter()
             .find(|(p, ..)| *p != pane.id.to_string())
             .expect("the shell's pane");
+        let forged = format!("{AGENT_KEY}:{}", shell.1);
         real.tmux(&[
             "set-option",
             "-p",
             "-t",
             &shell.0,
             LAUNCH_PANE_OPTION,
-            AGENT_KEY,
+            &forged,
         ]);
 
-        // The recovery read is ambiguous now, and so is the verification of a
-        // tag written after the forgery: neither names a pane.
+        // The recovery read is ambiguous now: two panes carry a tag that names
+        // the key and their own pid, and none is named.
         let reply = real
             .sh(&agent_pane_command(&identity, AGENT_KEY).unwrap(), &[])
-            .await;
-        assert_eq!(read_agent_pane(reply.0, &reply.1), None, "{reply:?}");
-        let reply = real
-            .sh(&tag_pane_command(&identity, named, AGENT_KEY).unwrap(), &[])
             .await;
         assert_eq!(read_agent_pane(reply.0, &reply.1), None, "{reply:?}");
 
@@ -2465,8 +2691,23 @@ mod tests {
             .into_iter()
             .find(|(p, ..)| *p == pane.id.to_string())
             .expect("the pane keeps its id");
-        assert!(now.2, "the pane keeps its tag");
+        let kept = real
+            .tmux(&[
+                "show-options",
+                "-p",
+                "-v",
+                "-t",
+                &pane.id.to_string(),
+                LAUNCH_PANE_OPTION,
+            ])
+            .1;
+        assert_eq!(
+            kept.trim(),
+            format!("{AGENT_KEY}:{}", pane.pid),
+            "the tag stays"
+        );
         assert_ne!(now.1, pane.pid, "the process is another one");
+        assert!(!now.2, "the tag does not name the new process");
         let reply = real.sh(&command, &[]).await;
         assert_eq!(read_action(reply.0, &reply.1), Acted::Mismatch, "{reply:?}");
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2487,6 +2728,278 @@ mod tests {
         );
     }
 
+    /// A guarded Escape to `pane`, as the cancel sends it.
+    #[cfg(unix)]
+    async fn escape(
+        real: &RealTmux,
+        identity: &TmuxSessionIdentity,
+        pane: LaunchPane,
+        launch: &str,
+    ) -> Acted {
+        let action = Guarded::SendKey {
+            key: CancelKey::Escape,
+            pane,
+            launch: launch.to_owned(),
+        };
+        let reply = real
+            .sh(&guarded_command(identity, &action).unwrap(), &[])
+            .await;
+        read_action(reply.0, &reply.1)
+    }
+
+    /// The launch makes its own identity, so a lost create reply leaves
+    /// nothing unknown: the recovery reads the pane and the pid from the tag
+    /// alone, and the cancel built from them reaches the agent's process.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_real_tmux_launch_whose_reply_was_lost_is_recovered_from_its_own_tag() {
+        const KEY: &str = "fedcba9876543210fedcba9876543210";
+        let Some(real) = RealTmux::new("lostreply").await else {
+            return;
+        };
+        let program = real.catcher();
+        let out = real.dir.join("agent.out");
+        let words = [program, out.to_string_lossy().into_owned()];
+        let launch = Launch {
+            agent: KEY,
+            argv: &words,
+            tmux: &tmux_path(),
+        };
+        let name = SessionName::parse("agent").unwrap();
+        // The reply is dropped: only the session's own token is kept, and the
+        // pane and pid are read back with nothing the create said.
+        let (identity, named) = real
+            .launch_unread(&name, &launch, "0123456789abcdef0123456789abcdef")
+            .await;
+        let mut recovered = None;
+        for _ in 0..60 {
+            let reply = real
+                .sh(&agent_pane_command(&identity, KEY).unwrap(), &[])
+                .await;
+            recovered = read_agent_pane(reply.0, &reply.1);
+            if recovered.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let pane = recovered.expect("the tag names the pane and the pid");
+        assert_eq!(pane, named, "the pid in the tag is the agent's pane pid");
+        assert_eq!(escape(&real, &identity, pane, KEY).await, Acted::Done);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(std::fs::read(&out).unwrap_or_default(), [0x1b]);
+    }
+
+    /// A pane respawned in place keeps its id and its tag, and its process is
+    /// another one: the recovery reads no pane, whether the reply was kept or
+    /// lost, and a cancel built from the pane the reply named reaches nothing.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_real_tmux_pane_respawned_before_the_recovery_is_refused() {
+        const KEY: &str = "fedcba9876543210fedcba9876543210";
+        let Some(real) = RealTmux::new("respawnlost").await else {
+            return;
+        };
+        let program = real.catcher();
+        let agent_out = real.dir.join("agent.out");
+        let shell_out = real.dir.join("shell.out");
+        let words = [program.clone(), agent_out.to_string_lossy().into_owned()];
+        let launch = Launch {
+            agent: KEY,
+            argv: &words,
+            tmux: &tmux_path(),
+        };
+        let name = SessionName::parse("agent").unwrap();
+        let (identity, named) = real
+            .launch_unread(&name, &launch, "0123456789abcdef0123456789abcdef")
+            .await;
+        // Wait for the tag, then replace the agent by another process, as
+        // `respawn-pane -k` does, before anything reads.
+        let mut tagged = false;
+        for _ in 0..60 {
+            let reply = real
+                .sh(&agent_pane_command(&identity, KEY).unwrap(), &[])
+                .await;
+            tagged = read_agent_pane(reply.0, &reply.1).is_some();
+            if tagged {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(tagged);
+        real.tmux(&[
+            "respawn-pane",
+            "-k",
+            "-t",
+            &named.id.to_string(),
+            &program,
+            &shell_out.to_string_lossy(),
+        ]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let reply = real
+            .sh(&agent_pane_command(&identity, KEY).unwrap(), &[])
+            .await;
+        assert_eq!(read_agent_pane(reply.0, &reply.1), None, "{reply:?}");
+        // The pane's pid is read now and tagged by nobody: it is the pid of the
+        // replacement, which a recovery that took pid and tag apart would take.
+        let now = real
+            .panes(identity.key.runtime_id.as_str(), KEY)
+            .into_iter()
+            .find(|(p, ..)| *p == named.id.to_string())
+            .unwrap();
+        assert_ne!(now.1, named.pid);
+        let replaced = LaunchPane {
+            id: named.id,
+            pid: now.1,
+        };
+        assert_eq!(
+            escape(&real, &identity, replaced, KEY).await,
+            Acted::Mismatch
+        );
+        assert_eq!(escape(&real, &identity, named, KEY).await, Acted::Mismatch);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            std::fs::read(&shell_out).unwrap_or_default(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            std::fs::read(&agent_out).unwrap_or_default(),
+            Vec::<u8>::new()
+        );
+    }
+
+    /// The folder is checked on the host and then the create is sent. A folder
+    /// that is gone by the time the child runs does not send the agent to the
+    /// home folder, where tmux falls back: the wrapper's own `cd` fails, the
+    /// child exits 97 and the agent never runs. The status shows when the user
+    /// keeps dead panes, and the words say it.
+    #[tokio::test]
+    #[cfg(unix)]
+    #[expect(clippy::too_many_lines, reason = "one scenario on one server")]
+    async fn a_real_tmux_agent_never_runs_when_its_folder_is_gone_after_the_check() {
+        use std::os::unix::fs::PermissionsExt;
+        const KEY: &str = "fedcba9876543210fedcba9876543210";
+        let Some(real) = RealTmux::new("folder-gone").await else {
+            return;
+        };
+        let home = real.dir.join("home");
+        let project = real.dir.join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let ran = real.dir.join("ran.out");
+        let stand_in = real.dir.join("agent.sh");
+        std::fs::write(&stand_in, "#!/bin/sh\npwd > \"$1\"\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let words = [
+            stand_in.to_string_lossy().into_owned(),
+            ran.to_string_lossy().into_owned(),
+        ];
+        let launch = Launch {
+            agent: KEY,
+            argv: &words,
+            tmux: &tmux_path(),
+        };
+        let folder = project.to_string_lossy().into_owned();
+        // The check on the host passes: the folder is there.
+        let check = real
+            .sh(
+                &launch_precheck_command(&words[0], Some(&folder)).unwrap(),
+                &[],
+            )
+            .await;
+        assert_eq!(check.0, Some(0), "{check:?}");
+        assert!(check.1.starts_with("T /"), "{check:?}");
+        // Then it is moved away, and the create goes on.
+        std::fs::remove_dir(&project).unwrap();
+        // The server keeps the user's dead panes, so the status can be read.
+        let keeper = created_tmux_command([
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            FORMAT_CREATED,
+            "-s",
+            "keeper",
+            "--",
+            "/bin/sleep",
+            "60",
+        ])
+        .unwrap();
+        let home_env = [("HOME", home.as_os_str())];
+        real.identity(
+            &SessionName::parse("keeper").unwrap(),
+            real.sh(&keeper, &home_env).await,
+        );
+        real.tmux(&["set-option", "-g", "remain-on-exit", "on"]);
+        let name = SessionName::parse("agent").unwrap();
+        let args = new_session_args(
+            &name,
+            "0123456789abcdef0123456789abcdef",
+            Some(&folder),
+            Some(&launch),
+        );
+        let command = created_tmux_command(args.iter().map(String::as_str)).unwrap();
+        let created = real.sh(&command, &home_env).await;
+        let identity = real.identity(&name, created);
+        let mut dead = None;
+        for _ in 0..60 {
+            let reply = real
+                .sh(&agent_pane_command(&identity, KEY).unwrap(), &[])
+                .await;
+            if let PaneList::Panes(lines) = read_pane_list(reply.0, &reply.1)
+                && let Some(PaneLine {
+                    state: PaneState::Dead(status),
+                    ..
+                }) = lines.first().copied()
+            {
+                dead = Some(status);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            dead,
+            Some(Some(EXIT_FOLDER)),
+            "the child exits with the cd status"
+        );
+        assert!(
+            matches!(launch_failed(Some(EXIT_FOLDER)), TmuxError::Refused(why) if why.contains("folder"))
+        );
+        // The agent did not run, in the home folder or anywhere.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!ran.exists(), "the stand-in never ran");
+        assert_eq!(
+            std::fs::read_dir(&home).unwrap().count(),
+            0,
+            "HOME is untouched"
+        );
+        // Without remain-on-exit the session ends with its only pane, and the
+        // reads say it is gone.
+        real.tmux(&["set-option", "-g", "remain-on-exit", "off"]);
+        let again = SessionName::parse("again").unwrap();
+        let args = new_session_args(
+            &again,
+            "11111111111111111111111111111111",
+            Some(&folder),
+            Some(&launch),
+        );
+        let command = created_tmux_command(args.iter().map(String::as_str)).unwrap();
+        let created = real.sh(&command, &home_env).await;
+        let identity = real.identity(&again, created);
+        let mut gone = false;
+        for _ in 0..60 {
+            let reply = real
+                .sh(&agent_pane_command(&identity, KEY).unwrap(), &[])
+                .await;
+            if read_pane_list(reply.0, &reply.1) == PaneList::Gone {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "the session ended with its pane");
+        assert!(!ran.exists());
+    }
+
     /// The create must not leave `LC_ALL=C` in the server's environment: the
     /// server keeps the environment it starts with, and every window made
     /// later, the user's own included, inherits it.
@@ -2500,6 +3013,7 @@ mod tests {
         let launch = Launch {
             agent: "fedcba9876543210fedcba9876543210",
             argv: &["/bin/sleep".to_owned(), "30".to_owned()],
+            tmux: &tmux_path(),
         };
         let args = new_session_args(
             &name,
@@ -2548,6 +3062,7 @@ mod tests {
                 check_launch(&Launch {
                     agent: "fedcba9876543210fedcba9876543210",
                     argv,
+                    tmux: "/usr/bin/tmux",
                 }),
                 Err(TmuxError::Refused(_))
             )
@@ -2588,6 +3103,7 @@ mod tests {
         let launch = Launch {
             agent: "fedcba9876543210fedcba9876543210",
             argv: &inside,
+            tmux: &tmux_path(),
         };
         let args = new_session_args(
             &name,
@@ -2611,7 +3127,7 @@ mod tests {
     }
 
     #[test]
-    fn the_launch_pane_is_read_only_when_exactly_one_pane_carries_the_tag() {
+    fn the_launch_pane_is_read_only_when_exactly_one_live_pane_carries_the_tag() {
         let pane = |id, pid| {
             Some(LaunchPane {
                 id: PaneId(id),
@@ -2619,36 +3135,74 @@ mod tests {
             })
         };
         // One tagged pane among others is the launch pane, with its pid.
-        assert_eq!(read_agent_pane(Some(0), "K %12 3301 1\n"), pane(12, 3301));
+        assert_eq!(read_agent_pane(Some(0), "K %12 3301 - 1\n"), pane(12, 3301));
         assert_eq!(
-            read_agent_pane(Some(0), "K %3 90 0\nK %12 3301 1\nK %13 91 0\n"),
+            read_agent_pane(Some(0), "K %3 90 - 0\nK %12 3301 - 1\nK %13 91 - 0\n"),
             pane(12, 3301)
         );
+        // A pane that ended and was kept is not a pane to send a key to.
+        assert_eq!(read_agent_pane(Some(0), "K %12 3301 x97 1\n"), None);
+        assert_eq!(read_agent_pane(Some(0), "K %12 3301 x 1\n"), None);
         for (code, text) in [
-            // No pane carries the tag: the agent's pane is gone.
-            (Some(0), "K %3 90 0\n"),
+            // No pane carries the tag: the agent's pane is gone, or it was
+            // respawned and its pid is not the tag's.
+            (Some(0), "K %3 90 - 0\n"),
             // Two do: which one is the agent's is not known.
-            (Some(0), "K %1 5 1\nK %2 6 1\n"),
+            (Some(0), "K %1 5 - 1\nK %2 6 - 1\n"),
             (Some(0), "MISMATCH\n"),
             (Some(0), ""),
             (Some(0), "K %\n"),
             (Some(0), "K %3\n"),
             (Some(0), "K %12 1\n"),
             (Some(0), "K %3 90\n"),
-            (Some(0), "K 3 90 1\n"),
-            (Some(0), "K %3 90 1"),
-            (Some(0), "K %-3 90 1\n"),
-            (Some(0), "K %3 90 2\n"),
-            (Some(0), "K %3 90 yes\n"),
-            (Some(0), "K %3 90 1 \n"),
-            (Some(0), "K %3 0 1\n"),
-            (Some(0), "K %3 090 1\n"),
-            (Some(0), "K %3 -4 1\n"),
-            (Some(0), "K %3 x 1\n"),
-            (Some(1), "K %3 90 1\n"),
+            (Some(0), "K %3 90 1\n"),
+            (Some(0), "K 3 90 - 1\n"),
+            (Some(0), "K %3 90 - 1"),
+            (Some(0), "K %-3 90 - 1\n"),
+            (Some(0), "K %3 90 - 2\n"),
+            (Some(0), "K %3 90 - yes\n"),
+            (Some(0), "K %3 90 - 1 \n"),
+            (Some(0), "K %3 90 - 1 -\n"),
+            (Some(0), "K %3 0 - 1\n"),
+            (Some(0), "K %3 090 - 1\n"),
+            (Some(0), "K %3 -4 - 1\n"),
+            (Some(0), "K %3 x - 1\n"),
+            (Some(0), "K %3 90 y - 1\n"),
+            (Some(0), "K %3 90 x9y 1\n"),
+            (Some(0), "K %3 90 -1 1\n"),
+            // One line out of shape spoils the whole reply.
+            (Some(0), "K %3 90 - 1\nnonsense\n"),
+            (Some(1), "K %3 90 - 1\n"),
         ] {
             assert_eq!(read_agent_pane(code, text), None, "{text:?}");
         }
+        assert_eq!(read_pane_list(Some(0), "MISMATCH\n"), PaneList::Gone);
+        assert_eq!(
+            read_pane_list(Some(1), "no server running on /tmp/tmux-1000/default\n"),
+            PaneList::Gone
+        );
+        assert_eq!(
+            read_pane_list(Some(0), "K %3 90 - 1\nbad\n"),
+            PaneList::Unreadable
+        );
+        assert_eq!(
+            read_pane_list(Some(0), "K %3 90 x97 0\n"),
+            PaneList::Panes(vec![PaneLine {
+                id: PaneId(3),
+                pid: 90,
+                state: PaneState::Dead(Some(97)),
+                tagged: false,
+            }])
+        );
+        // The wrapper's own statuses are named, the others are general.
+        let why = |status| match launch_failed(status) {
+            TmuxError::Refused(why) => why,
+            other => panic!("{other:?}"),
+        };
+        assert!(why(Some(97)).contains("folder"));
+        assert!(why(Some(98)).contains("tag"));
+        assert_eq!(why(Some(1)), "the agent exited at once");
+        assert_eq!(why(None), "the agent exited at once");
     }
 
     /// A tmux server that holds a live forwarded agent in its own environment,
@@ -2720,6 +3274,7 @@ mod tests {
         let launch = Launch {
             agent: "fedcba9876543210fedcba9876543210",
             argv: &words,
+            tmux: &tmux_path(),
         };
         check_launch(&launch).unwrap();
         let args = new_session_args(
@@ -2814,6 +3369,7 @@ mod tests {
         let launch = Launch {
             agent: "fedcba9876543210fedcba9876543210",
             argv: &words,
+            tmux: &tmux_path(),
         };
         check_launch(&launch).unwrap();
         let args = new_session_args(
@@ -2972,6 +3528,7 @@ mod tests {
         let launch = Launch {
             agent: "fedcba9876543210fedcba9876543210",
             argv: &words,
+            tmux: &tmux_path(),
         };
         let name = SessionName::parse("tauminus-agent-01234567").unwrap();
         let args = new_session_args(
@@ -3087,6 +3644,7 @@ mod tests {
             let launch = Launch {
                 agent: "fedcba9876543210fedcba9876543210",
                 argv: &command_words,
+                tmux: &tmux_path(),
             };
             check_launch(&launch).unwrap();
             let name = SessionName::parse(&format!("tauminus-agent-{n}")).unwrap();

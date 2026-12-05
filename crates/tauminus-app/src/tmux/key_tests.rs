@@ -78,6 +78,9 @@ struct Server {
     /// The pid of the process in a pane, where it is not the default one:
     /// what `respawn-pane -k` changes while the pane keeps its id and tag.
     pane_pids: Vec<(u32, u32)>,
+    /// Folders that were there when the host was asked and are gone when the
+    /// launch wrapper runs: it exits 97 and the session ends with its pane.
+    missing_folders: Vec<String>,
     /// A server hook (`after-new-session`) that splits the new window: a
     /// second pane, which is the active one, and the one the create names
     /// is still the first.
@@ -104,6 +107,7 @@ impl Server {
             dying: Vec::new(),
             refuse_create: false,
             pane_pids: Vec::new(),
+            missing_folders: Vec::new(),
             hook_split: false,
         }
     }
@@ -339,6 +343,27 @@ impl Server {
         };
         session.token = variable("TAUMINUS_SESSION");
         session.agent = variable("TAUMINUS_AGENT");
+        // The launch wrapper: `/bin/sh -c SCRIPT tauminus-launch TMUX FOLDER KEY
+        // PROGRAM...`. It enters the folder (exit 97 when it cannot), tags its
+        // own pane `KEY:PID` and becomes the program.
+        let mut wrapper_exit = None;
+        let mut tag = None;
+        let command = if command.first().map(String::as_str) == Some("/bin/sh")
+            && command.get(1).map(String::as_str) == Some("-c")
+            && command.get(3).map(String::as_str) == Some("tauminus-launch")
+        {
+            assert_eq!(command[2], crate::host_access::LAUNCH_WRAPPER);
+            assert_eq!(command[4], "/usr/bin/tmux", "the host's absolute tmux");
+            let folder = &command[5];
+            if !folder.is_empty() && self.missing_folders.contains(folder) {
+                wrapper_exit = Some(97);
+            } else {
+                tag = Some(command[6].clone());
+            }
+            command[7..].to_vec()
+        } else {
+            command
+        };
         session.command = command;
         if self.hook_split {
             // `set-hook -g after-new-session 'split-window'`: a shell pane
@@ -347,15 +372,20 @@ impl Server {
             session.pane_ids.push(self.next_pane);
             self.next_pane += 1;
         }
+        if let Some(key) = tag {
+            let pane = session.pane_ids[0];
+            session.launch_tag = Some((pane, format!("{key}:{}", self.pane_pid(pane))));
+        }
         if let Some(made) = self.sessions.iter_mut().find(|s| s.id == session.id) {
             *made = session.clone();
         }
         self.eval_pane = session.pane_ids.first().copied().unwrap_or(0);
         let reply = format!("{}\n", self.expand(format, Some(&session)));
-        if session
-            .command
-            .first()
-            .is_some_and(|program| self.dying.contains(program))
+        if wrapper_exit.is_some()
+            || session
+                .command
+                .first()
+                .is_some_and(|program| self.dying.contains(program))
         {
             // The line was printed, then the program ended and took the
             // session, and the server with its last session.
@@ -365,27 +395,6 @@ impl Server {
             }
         }
         Outcome::exit(0, reply)
-    }
-
-    /// `'%N' @tauminus_launch KEY`: writes the tag on the pane `%N` of
-    /// `session` and returns the session as it is now.
-    fn tag_launch(&mut self, session: &Sess, set: &str) -> Sess {
-        let mut words = set.split(' ');
-        let pane: u32 = words
-            .next()
-            .and_then(|w| w.trim_matches('\'').strip_prefix('%'))
-            .and_then(|n| n.parse().ok())
-            .expect("the pane, by its id");
-        assert_eq!(words.next(), Some("@tauminus_launch"));
-        let key = words.next().expect("the launch key").to_owned();
-        assert!(session.pane_ids.contains(&pane), "{set}");
-        let made = self
-            .sessions
-            .iter_mut()
-            .find(|s| s.id == session.id)
-            .unwrap();
-        made.launch_tag = Some((pane, key));
-        made.clone()
     }
 
     fn guarded(&mut self, target: &str, guard: &str, then: &str, otherwise: &str) -> Outcome {
@@ -409,7 +418,7 @@ impl Server {
             });
         self.eval_pane = by_pane.map_or(0, |(_, n)| n);
         let found = by_pane.map(|(s, _)| s).or(by_name);
-        let Some(mut session) = found.or_else(|| self.find(target)).cloned() else {
+        let Some(session) = found.or_else(|| self.find(target)).cloned() else {
             assert!(otherwise.contains("MISMATCH"), "{otherwise}");
             return Outcome::Mismatch;
         };
@@ -423,13 +432,6 @@ impl Server {
         if then.contains("attach-session") {
             return Outcome::Attach(session);
         }
-        // The tag of the launch pane, then the list of the panes as below.
-        let mut then = then;
-        if let Some(rest) = then.strip_prefix("set-option -p -t ") {
-            let (set, list) = rest.split_once(" ; ").expect("the tag, then the list");
-            session = self.tag_launch(&session, set);
-            then = list;
-        }
         // The agent marker read: only the length of the value is printed.
         if let Some(rest) = then.strip_prefix("display-message -p -t ") {
             assert!(
@@ -439,22 +441,24 @@ impl Server {
             let length = session.agent.as_deref().map_or(0, str::len);
             return Outcome::exit(0, format!("A {length}\n"));
         }
-        // The panes of a session: one `K %N` line each.
+        // The panes of a session: one `K %N <pid> <state> <0|1>` line each.
         if then.starts_with("list-panes -s -t ") {
-            // `K %N <pid> <0|1>`: whether the pane's launch tag equals the key
-            // the format compares it with. The tag's own text is never printed.
+            // `<0|1>`: whether the pane's tag equals the key the format
+            // compares it with, then the pane's own current pid. The tag's
+            // own text is never printed.
             let wanted = then
-                .split_once("#{@tauminus_launch},")
-                .and_then(|(_, rest)| rest.split_once('}'))
+                .split_once("#{==:#{@tauminus_launch},")
+                .and_then(|(_, rest)| rest.split_once(":#{pane_pid}}"))
                 .map(|(token, _)| token.to_owned())
-                .expect("the format compares the launch tag with a key");
+                .expect("the format compares the launch tag with a key and the pid");
             let mut lines = String::new();
             for n in &session.pane_ids {
+                let pid = self.pane_pid(*n);
                 let tagged = session
                     .launch_tag
                     .as_ref()
-                    .is_some_and(|(pane, tag)| pane == n && *tag == wanted);
-                writeln!(lines, "K %{n} {} {}", self.pane_pid(*n), u8::from(tagged)).unwrap();
+                    .is_some_and(|(pane, tag)| pane == n && *tag == format!("{wanted}:{pid}"));
+                writeln!(lines, "K %{n} {pid} - {}", u8::from(tagged)).unwrap();
             }
             return Outcome::exit(0, lines);
         }
@@ -600,10 +604,10 @@ struct HostState {
     absent_paths: Vec<String>,
     /// Becomes the next exec's answer once a probe (`display-message`) ran.
     garble_after_probe: Option<(Option<u32>, String)>,
+    /// The check of the program finds no `tmux` with an absolute path.
+    no_tmux_path: bool,
     /// The next `new-session` runs and its reply is lost.
     lose_create_reply: bool,
-    /// The next tagging of a launch pane runs and its reply is lost.
-    lose_tag_reply: bool,
     /// The next `new-session` runs and the host answers this instead.
     create_says: Option<(Option<u32>, String)>,
     /// The next exec runs on the server and its reply is lost to a link that
@@ -659,7 +663,7 @@ impl Host {
             shell_forwards: Vec::new(),
             absent_paths: Vec::new(),
             lose_create_reply: false,
-            lose_tag_reply: false,
+            no_tmux_path: false,
             create_says: None,
             hold_action_reply: false,
             stall_open_session: false,
@@ -885,12 +889,7 @@ impl ControlChannel for ExecChannel {
                         state.stall_open_session = true;
                     }
                 }
-                if args.first().is_some_and(|a| a == "if-shell")
-                    && args.iter().any(|a| a.starts_with("set-option -p -t"))
-                    && std::mem::take(&mut state.lose_tag_reply)
-                {
-                    (Some(255), String::new())
-                } else if args.first().is_some_and(|a| a == "new-session")
+                if args.first().is_some_and(|a| a == "new-session")
                     && std::mem::take(&mut state.lose_create_reply)
                 {
                     if std::mem::take(&mut state.drop_link_with_reply) {
@@ -1172,12 +1171,20 @@ impl Host {
             3
         } else if !folder.is_empty() && state.absent_paths.iter().any(|p| p == folder) {
             4
+        } else if state.no_tmux_path {
+            5
         } else {
             0
         };
         drop(state);
         let (to_app, events) = mpsc::channel(8);
         let (input, _inputs) = mpsc::channel(1);
+        // The check prints the absolute path of the host's tmux.
+        if code == 0 {
+            to_app
+                .try_send(TerminalEvent::Output(b"T /usr/bin/tmux\n".to_vec()))
+                .unwrap();
+        }
         to_app
             .try_send(TerminalEvent::Exited { code: Some(code) })
             .unwrap();
@@ -2108,7 +2115,11 @@ async fn interrupted(act: Act, cause: Revoke, after_send: bool) -> (Result<(), T
         .unwrap()
         .launch_tag = Some((
         session.pane_ids[0],
-        agent::start_of(&["/usr/bin/claude"]).agent.to_string(),
+        format!(
+            "{}:{}",
+            agent::start_of(&["/usr/bin/claude"]).agent,
+            pane.pid
+        ),
     ));
     let rig = Arc::new(rig(server));
     let (changes, source) = tokio::sync::watch::channel(0_u64);
@@ -3310,41 +3321,33 @@ mod agent {
         ]
         .map(str::to_owned)
         .to_vec();
+        // The pane runs the launch wrapper: a constant script, and every
+        // other word of the launch, the folder and the agent's words included,
+        // a positional parameter after it.
+        expected.extend(
+            [
+                "/bin/sh",
+                "-c",
+                crate::host_access::LAUNCH_WRAPPER,
+                "tauminus-launch",
+                "/usr/bin/tmux",
+                "/srv/web",
+                AGENT,
+            ]
+            .map(str::to_owned),
+        );
         expected.extend(AWKWARD.map(str::to_owned));
-        // Nothing is chained to the create: a `;` in this invocation would
-        // be a second tmux command, and the tag is its own invocation.
+        // Nothing is chained to the create: a `;` in this invocation would be
+        // a second tmux command. The pane tags itself, so no command of ours
+        // writes the tag: the only commands after the create read the panes.
         assert_eq!(args, &expected);
-        // The tag comes second, by the pane id the reply named (`%0`), and is
-        // guarded by the server, the session, the pane's id and its pid.
         let seen = rig.host.seen();
-        let tagged: Vec<_> = seen
-            .iter()
-            .filter(|s| {
-                s.args()
-                    .iter()
-                    .any(|a| a.starts_with("set-option -p -t '%0'"))
-            })
-            .collect();
-        let [Seen::Exec(tag)] = tagged.as_slice() else {
-            panic!("one tag expected, got {tagged:?}");
-        };
-        assert_eq!(tag[0], "if-shell");
-        assert_eq!(tag[3], "%0", "the target is the pane");
         assert!(
-            tag[4].contains("#{==:#{pane_id},%0}") && tag[4].contains("#{==:#{pane_pid},7000}"),
-            "{tag:?}"
-        );
-        assert!(
-            tag[5].starts_with(&format!(
-                "set-option -p -t '%0' @tauminus_launch {AGENT} ; list-panes"
-            )),
-            "{tag:?}"
-        );
-        assert_eq!(
-            seen.iter()
-                .position(|s| s.args().first().is_some_and(|a| a == "new-session")),
-            seen.iter().position(|s| s == tagged[0]).map(|n| n - 1),
-            "the tag follows the create at once"
+            seen.iter().all(|s| s
+                .args()
+                .iter()
+                .all(|a| !a.contains("set-option") || a == crate::host_access::LAUNCH_WRAPPER)),
+            "{seen:?}"
         );
         // Nothing attached, and no `-A` joined an existing session.
         assert_eq!(rig.host.clients(), 0);
@@ -3883,9 +3886,15 @@ mod agent {
             .unwrap()
             .expect("the session carries the token");
         assert_eq!(found.key, rig.server().key(&rig.server().sessions[0]).0);
-        // The reply that named the launch pane was lost, so no tag was ever
-        // written: no pane is the agent's, and a cancel would be refused.
-        assert_eq!(pane, None);
+        // The reply that named the launch pane was lost, but the launch tagged
+        // its own pane, so the pane and its pid are read from the tag alone.
+        assert_eq!(
+            pane,
+            Some(LaunchPane {
+                id: PaneId(0),
+                pid: 7000
+            })
+        );
         // A token no session carries is a settled "none".
         let other = "ffffffffffffffffffffffffffffffff";
         assert!(
@@ -4286,9 +4295,9 @@ mod agent {
         let rig = rig(Server::new("3.4"));
         {
             let mut state = rig.host.state();
-            // The create answered with the pane. The tagging that follows ran
-            // and its reply was lost, so the tag cannot be verified here.
-            state.lose_tag_reply = true;
+            // The create answered with the pane. The first read of the panes
+            // that follows is garbled, so the tag cannot be verified here.
+            state.garble_after_create = Some((Some(0), "nonsense\n".to_owned()));
         }
         let made = rig
             .start_agent(&start_of(&["/usr/bin/claude"]))
@@ -4341,35 +4350,135 @@ mod agent {
         );
     }
 
-    /// A start whose reply that made the session was lost never tagged a
-    /// pane: the session is found by its token, no pane is the agent's, and a
-    /// cancel is refused, whatever panes the session has.
+    /// A start whose create reply was lost still has its launch pane: the
+    /// pane tagged itself as the launch made it the agent, so the session found
+    /// by its token gives the pane and the pid, whatever panes the session has,
+    /// and a cancel from them reaches the agent.
     #[tokio::test]
-    async fn a_start_whose_create_reply_was_lost_has_no_launch_pane() {
+    async fn a_start_whose_create_reply_was_lost_recovers_its_launch_pane_from_the_tag() {
         let rig = rig(Server::new("3.4"));
         rig.host.state().lose_create_reply = true;
         let made = rig
             .start_agent(&start_of(&["/usr/bin/claude"]))
             .await
             .unwrap();
-        assert_eq!(*lock(&rig.pane), None);
-        assert_eq!(
-            rig.server().sessions[0].launch_tag,
-            None,
-            "nothing was tagged"
-        );
-        let link = rig.agent_link().await;
-        let found = rig
-            .access
-            .pane_of_on(
-                &link,
-                &made.key,
-                start_of(&["/usr/bin/claude"]).agent.as_str(),
-            )
+        let first = rig.server().sessions[0].pane_ids[0];
+        let pane = lock(&rig.pane).expect("the tag names the pane and the pid");
+        assert_eq!(pane.id.0, first);
+        assert_eq!(pane.pid, rig.server().pane_pid(first));
+        rig.send(&made.key, CancelKey::Escape).await.unwrap();
+        assert_eq!(rig.server().pane_keys, [(first, "Escape".to_owned())]);
+    }
+
+    /// The pane was respawned before the recovery read: its id and tag are
+    /// there and its process is another one, so the tag does not name it, no
+    /// pane is read, and a cancel built from the pane the reply gave is refused.
+    #[tokio::test]
+    async fn a_pane_respawned_before_the_recovery_is_no_launch_pane_and_gets_no_key() {
+        let rig = rig(Server::new("3.4"));
+        rig.host.state().lose_create_reply = true;
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
             .await
             .unwrap();
-        assert_eq!(found, None);
+        let first = rig.server().sessions[0].pane_ids[0];
+        let original = lock(&rig.pane).expect("recovered once");
+        // `respawn-pane -k`: the id and the tag stay, the process is new.
+        rig.host.state().server.pane_pids.push((first, 9999));
+        let link = rig.agent_link().await;
+        let agent = start_of(&["/usr/bin/claude"]).agent;
+        let found = rig
+            .access
+            .pane_of_on(&link, &made.key, agent.as_str())
+            .await
+            .unwrap();
+        assert_eq!(found, None, "the tag names the old pid");
+        for pid in [original.pid, 9999] {
+            let sent = rig
+                .access
+                .send_on(
+                    &link,
+                    &made.key,
+                    LaunchPane {
+                        id: original.id,
+                        pid,
+                    },
+                    CancelKey::Escape,
+                    agent.as_str(),
+                )
+                .await;
+            assert!(
+                matches!(sent, Err(TmuxError::Changed(Change::Mismatch))),
+                "{pid}: {sent:?}"
+            );
+        }
         assert_eq!(rig.server().pane_keys, []);
+    }
+
+    /// The folder was there when the host was asked and is gone when the
+    /// wrapper runs: it exits 97 before the agent, the session ends with its
+    /// pane, and the start is refused with no session and no record.
+    #[tokio::test]
+    async fn a_folder_gone_after_the_check_starts_no_agent_and_leaves_no_session() {
+        let rig = rig(Server::new("3.4"));
+        let folder = "/srv/web".to_owned();
+        {
+            let host = rig.host.clone();
+            // The folder goes between the check and the create.
+            rig.host.state().before_enqueue = Some(Box::new(move || {
+                host.state()
+                    .server
+                    .missing_folders
+                    .push("/srv/web".to_owned());
+            }));
+        }
+        let failed = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+        assert!(
+            matches!(&failed, Err(TmuxError::Refused(why)) if why.contains("exited at once")),
+            "{failed:?}"
+        );
+        assert!(rig.server().sessions.is_empty(), "nothing is left");
+        assert_eq!(rig.server().keys, []);
+        assert!(rig.host.created_any());
+        assert!(rig.server().missing_folders.contains(&folder));
+        // The same start once the folder is back goes through.
+        rig.host.state().server.missing_folders.clear();
+        assert!(
+            rig.start_agent(&start_of(&["/usr/bin/claude"]))
+                .await
+                .is_ok()
+        );
+    }
+
+    /// Nothing chooses the wrapper but the constant: a launch with every
+    /// awkward word still puts them all after it, as parameters, and the
+    /// script text holds none of them.
+    #[tokio::test]
+    async fn the_launch_wrapper_text_is_the_constant_whatever_the_words_are() {
+        let rig = rig(Server::new("3.4"));
+        let mut start = start_of(&AWKWARD);
+        start.folder = Some("/srv/it's a $(touch x) folder".to_owned());
+        rig.start_agent(&start).await.unwrap();
+        let seen = rig.host.seen();
+        let created = seen
+            .iter()
+            .find(|s| s.args().first().is_some_and(|a| a == "new-session"))
+            .unwrap();
+        let args = created.args();
+        let at = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            args[at + 1..at + 4],
+            ["/bin/sh", "-c", crate::host_access::LAUNCH_WRAPPER]
+        );
+        assert_eq!(args[at + 4], "tauminus-launch");
+        assert_eq!(
+            args[at + 6],
+            "/srv/it's a $(touch x) folder",
+            "the folder, raw"
+        );
+        for word in AWKWARD.iter().filter(|w| w.len() > 3) {
+            assert!(!crate::host_access::LAUNCH_WRAPPER.contains(word));
+        }
     }
 
     /// A server hook (`set-hook -g after-new-session split-window`) puts a
@@ -4395,7 +4504,7 @@ mod agent {
         assert_eq!(pane.id.0, first, "the reply names the program's pane");
         assert_eq!(
             server.sessions[0].launch_tag,
-            Some((first, AGENT.to_owned())),
+            Some((first, format!("{AGENT}:{}", server.pane_pid(first)))),
             "not the hook's shell ({hook_shell})"
         );
         drop(server);
