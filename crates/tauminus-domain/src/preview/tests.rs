@@ -831,10 +831,10 @@ fn a_huge_url_is_bounded_in_what_it_is_scanned_and_what_it_is_copied() {
     // 1 MiB with no terminator: the authority end is not found within the
     // scan cap, so no prefix of it is shown.
     let blob = "a".repeat(1 << 20);
-    assert_eq!(report_url(&format!("http://{blob}")), "http://[omitted]");
-    assert_eq!(report_url(&format!("data:{blob}")), "data:[omitted]");
+    assert_eq!(report_url(&format!("http://{blob}")), "[omitted]");
+    assert_eq!(report_url(&format!("data:{blob}")), "[omitted]");
     assert_eq!(report_url(&blob), "[omitted]");
-    assert_eq!(report_url(&format!("//{blob}")), "//[omitted]");
+    assert_eq!(report_url(&format!("//{blob}")), "[omitted]");
     // 8 MiB of multibyte text after a path: cut at a char boundary.
     let data = format!(
         "data:text/html,{}{}",
@@ -865,7 +865,7 @@ fn userinfo_is_dropped_whatever_its_length_and_whatever_the_display_limit() {
             assert_eq!(shown, "http://host.test:8080/p/a-t-h", "{len}");
         } else {
             // Not found within the cap: nothing of the authority is shown.
-            assert_eq!(shown, "http://[omitted]", "{len}");
+            assert_eq!(shown, "[omitted]", "{len}");
         }
     }
 }
@@ -980,6 +980,146 @@ fn no_four_character_piece_of_a_userinfo_ever_reaches_the_report() {
             assert!(
                 !shown.contains(&secret[at..at + 4]),
                 "case {case} colon: {shown}"
+            );
+        }
+    }
+}
+
+/// `text` with a tab, newline or carriage return put in front of some of its
+/// characters: the whitespace the engine's parser removes.
+fn sprinkle(text: &str, dice: &mut Dice) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if dice.below(7) == 0 {
+            out.push(['\t', '\n', '\r'][dice.below(3)]);
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[test]
+fn a_url_is_normalized_as_the_engine_does_and_redacted_or_omitted() {
+    for (url, shown) in [
+        ("  https://u:p@h/", "https://h/"),
+        ("\u{9}https://u:p@h/", "https://h/"),
+        ("\u{a}https://u:p@h/", "https://h/"),
+        ("\u{0}https://u:p@h/", "https://h/"),
+        ("\u{1}\u{1f} https://u:p@h/", "https://h/"),
+        ("\u{d}\u{a}\u{9} https://u:p@h/", "https://h/"),
+        ("https://u:p@h/  \u{a}", "https://h/"),
+        ("https://u:p@h/\u{9}", "https://h/"),
+        ("ht\u{9}tps://u:p@h/", "https://h/"),
+        ("https://us\u{a}er:pw@h/", "https://h/"),
+        ("https://u:p\u{d}@h/", "https://h/"),
+        ("https://u:p@h\u{9}/x?t=1#f", "https://h/x"),
+        (" http://h:80/p?q", "http://h:80/p"),
+        ("ht\u{0}tps://u:p@h/", "[omitted]"),
+        ("ht tps://u:p@h/", "[omitted]"),
+        ("(https://u:p@h/", "[omitted]"),
+        ("1http://u:p@h/", "[omitted]"),
+        ("foo@bar", "[omitted]"),
+        ("/a@b", "[omitted]"),
+        ("user:pw@host/x", "host/x"),
+        (" user:pw@host/x", "host/x"),
+        ("https:u:p@h/x", "h/x"),
+        ("https:/u:p@h/x", "https:/h/x"),
+        ("https:\\\\u:p@h/x", "https:\\\\h/x"),
+        ("https:////u:p@h/x", "https:////h/x"),
+        ("https:/ /u:p@h", "[omitted]"),
+        ("\\\\u:p@h/x", "\\\\h/x"),
+        ("/\\u:p@h/x", "/\\h/x"),
+        ("//u:p@h/x", "//h/x"),
+        ("just/a/path?q=1", "just/a/path"),
+        ("host.test:80/x", "host.test:80/x"),
+        ("   ", ""),
+        ("", ""),
+    ] {
+        assert_eq!(report_url(url), shown, "{url:?}");
+    }
+}
+
+#[test]
+fn a_scheme_of_any_length_is_read_and_a_budget_overrun_omits_everything() {
+    // 33, 64 and 200 characters, with credentials, plain and after blanks.
+    for len in [1, 32, 33, 64, 200, 4000] {
+        let scheme = "a".repeat(len);
+        for lead in ["", " ", "\t\n"] {
+            let shown = report_url(&format!("{lead}{scheme}://u:p@h/x?t=1"));
+            assert_eq!(
+                shown,
+                cut(&format!("{scheme}://h/x"), MAX_REPORTED),
+                "{len}"
+            );
+        }
+    }
+    // The authority end past the 8 KiB budget, after blanks or not.
+    for lead in ["", " ", "\t\n\r"] {
+        let host = "h".repeat(9000);
+        for url in [
+            format!("{lead}https://u:p@{host}/x"),
+            format!("{lead}https:u:p@{host}/x"),
+            format!("{lead}//u:p@{host}/x"),
+            format!("{lead}{host}"),
+            format!("{lead}{}https://u:p@{host}", "	".repeat(4000)),
+        ] {
+            assert_eq!(report_url(&url), "[omitted]", "{} bytes", url.len());
+        }
+    }
+    // An input that is all blanks to the budget has no authority end in it.
+    assert_eq!(report_url(&" ".repeat(1 << 20)), "[omitted]");
+}
+
+#[test]
+fn the_reported_url_never_holds_a_piece_of_a_userinfo_whatever_surrounds_it() {
+    // The secret is drawn from an alphabet that nothing else in the URL
+    // uses. Blanks and controls come before it, tabs, newlines and
+    // carriage returns come inside the scheme and inside the secret, and
+    // the URL takes every form the engine reads an authority from.
+    const SECRET: &[u8] = b"QXZ0189WKJV";
+    const LEADS: [&str; 9] = [
+        "",
+        " ",
+        "\t",
+        "\n",
+        "\r\n",
+        "\u{0}",
+        "\u{1}\u{1f} ",
+        "  \t\n ",
+        "\u{b}\u{c}",
+    ];
+    let mut dice = Dice(0x2545_f491_4f6c_dd1d);
+    for case in 0..4000 {
+        let len = [1, 4, 5, 50, 195, 199, 200, 201, 300][dice.below(9)];
+        let secret: String = (0..len)
+            .map(|_| char::from(SECRET[dice.below(SECRET.len())]))
+            .collect();
+        let scheme = "abcdefghijklmnop"
+            .chars()
+            .cycle()
+            .skip(dice.below(16))
+            .take([1, 5, 32, 33, 64, 200][dice.below(6)])
+            .collect::<String>();
+        let (scheme, secret_in) = (sprinkle(&scheme, &mut dice), sprinkle(&secret, &mut dice));
+        let lead = LEADS[dice.below(LEADS.len())];
+        let trail = ["", " ", "\n", "\t \r"][dice.below(4)];
+        let host = "h".repeat([1, 20, 190][dice.below(3)]);
+        let form = match dice.below(8) {
+            0 => format!("{scheme}://{secret_in}@{host}/x?q=1#f"),
+            1 => format!("{scheme}:{secret_in}@{host}/x"),
+            2 => format!("{scheme}:/\\{secret_in}@{host}"),
+            3 => format!("//{secret_in}@{host}/x"),
+            4 => format!("\\\\{secret_in}@{host}/x"),
+            5 => format!("{scheme}:////{secret_in}:{secret_in}@{host}/x"),
+            6 => format!("{secret_in}@{host}/x"),
+            _ => format!("{scheme}://{secret_in}:{secret_in}@{host}"),
+        };
+        let shown = report_url(&format!("{lead}{form}{trail}"));
+        assert!(shown.len() <= MAX_REPORTED, "case {case}");
+        for at in 0..secret.len().saturating_sub(3) {
+            assert!(
+                !shown.contains(&secret[at..at + 4]),
+                "case {case}: {lead:?}{form:?} gave {shown:?}"
             );
         }
     }

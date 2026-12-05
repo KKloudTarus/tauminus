@@ -1385,3 +1385,45 @@ async fn any_order_of_the_lifecycle_events_leaks_no_view_and_uses_none_after_clo
         assert!(host.violations.lock().unwrap().is_empty());
     }
 }
+
+/// An address typed or pasted in the tab is raw text, not the engine's
+/// parsed URL, so the refusal reports it through the same redaction: the
+/// userinfo, query and fragment never reach the tab, with blanks in front
+/// of it or a scheme longer than any old limit.
+#[tokio::test]
+async fn a_refused_address_is_reported_redacted_whatever_blanks_surround_it() {
+    let rig = rig();
+    rig.start(&local("web")).await;
+    rig.previews.open(rig.request("p1", "web")).await.unwrap();
+    let long_scheme = "a".repeat(64);
+    let pasted = [
+        "  https://user:pw@evil.test/x?token=s3cret#f".to_owned(),
+        "\thttps://us\ner:pw@evil.test/x?token=s3cret".to_owned(),
+        format!(" {long_scheme}://user:pw@evil.test/x?token=s3cret"),
+        "user:pw@evil.test/x".to_owned(),
+        "(https://user:pw@evil.test/x".to_owned(),
+    ];
+    for text in &pasted {
+        assert!(rig.previews.navigate(1, text).is_err(), "{text:?}");
+    }
+    let reported: Vec<String> = rig
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            PreviewEvent::Blocked { url, .. } => Some(url.clone()),
+            PreviewEvent::Failed(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            "https://evil.test/x".to_owned(),
+            "https://evil.test/x".to_owned(),
+            format!("{long_scheme}://evil.test/x"),
+            "evil.test/x".to_owned(),
+            "[omitted]".to_owned(),
+        ]
+    );
+}

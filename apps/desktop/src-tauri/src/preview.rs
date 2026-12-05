@@ -208,7 +208,11 @@ impl Coalescer {
     }
 
     /// The event to send for a blocked `url` at `now`, or `None` when this
-    /// report is dropped and counted.
+    /// report is dropped and counted. `url` is whatever the caller has: the
+    /// engine's `Url::as_str` (canonical, and it keeps the credentials it
+    /// parsed) from the guard. `report_url` normalizes and redacts it
+    /// itself, so no caller prepares it, and the one other caller, the
+    /// refusal of a typed address in the app crate, passes raw text.
     pub(crate) fn report(&self, url: &str, now: Instant) -> Option<PreviewEvent> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let due = state

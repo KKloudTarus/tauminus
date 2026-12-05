@@ -834,3 +834,41 @@ fn the_native_harness_is_built_for_linux_test_targets_only() {
         "any_thread outside the Linux harness"
     );
 }
+
+#[test]
+fn the_engines_canonical_url_is_reported_without_its_userinfo_query_or_fragment() {
+    // What the guard hands the coalescer is `Url::as_str`, which keeps the
+    // credentials of the URL it parsed, and the report removes them.
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&sent);
+    let coalescer = Coalescer::new(Duration::ZERO);
+    let guard = Guard::new(41_000, move |url| {
+        if let Some(event) = coalescer.report(url, Instant::now()) {
+            sink.lock().unwrap().push(event);
+        }
+    });
+    for text in [
+        "https://user:pw@evil.test/x?token=s3cret#f",
+        "http://user@evil.test:8080/",
+        "https://evil.test/p@q",
+    ] {
+        assert!(!guard.navigation(&url(text)));
+    }
+    let urls: Vec<String> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            PreviewEvent::Blocked { url, .. } => Some(url.clone()),
+            PreviewEvent::Failed(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            "https://evil.test/x",
+            "http://evil.test:8080/",
+            "https://evil.test/p@q"
+        ]
+    );
+}
