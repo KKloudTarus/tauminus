@@ -1566,6 +1566,7 @@ async fn run_exec_command(
         ExecReceipt {
             pending,
             sent: None,
+            admission: None,
         },
     )
     .await
@@ -1575,8 +1576,12 @@ async fn run_exec_command(
 struct ExecReceipt<'a> {
     pending: Option<&'a Mutex<Option<watch::Receiver<bool>>>>,
     sent: Option<&'a AtomicBool>,
+    /// The decision the command was admitted under: the command is queued
+    /// only if it still holds, in the one step the fence makes of the two.
+    admission: Option<&'a crate::ports::AdmissionFence>,
 }
 
+#[expect(clippy::too_many_arguments, reason = "one exec and what it reports")]
 async fn run_command_noting(
     channels: &ExecChannels,
     class: OpenClass,
@@ -1585,6 +1590,7 @@ async fn run_command_noting(
     cap: usize,
     timeout: Duration,
     sent: &AtomicBool,
+    admission: Option<&crate::ports::AdmissionFence>,
 ) -> Result<ExecOutput, ExecError> {
     let permits = channels.admit(class)?;
     run_admitted_exec(
@@ -1597,6 +1603,7 @@ async fn run_command_noting(
         ExecReceipt {
             sent: Some(sent),
             pending: None,
+            admission,
         },
     )
     .await
@@ -1641,6 +1648,12 @@ async fn open_exec(
     })
 }
 
+/// Whether `future` is ready on one poll that cannot wait.
+fn ready_now(future: std::pin::Pin<&mut (impl Future<Output = ()> + ?Sized)>) -> bool {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    future.poll(&mut context).is_ready()
+}
+
 async fn run_admitted_exec(
     opens: &Arc<Semaphore>,
     permits: Arc<ExecPermits>,
@@ -1661,7 +1674,28 @@ async fn run_admitted_exec(
     };
     // The caller owns the opened channel before queueing exec. A timed-out
     // open can therefore never start a command in its detached cleanup task.
-    let dispatched = {
+    let dispatched = if let Some(fence) = receipt.admission {
+        // The decision and the queueing are one step (the fence), with
+        // nothing awaited in it, so a cancel is read just before.
+        let channel = unsent.channel.as_ref().expect("confirmed SSH channel");
+        if ready_now(cancelled.as_mut()) {
+            Err(ExecError::Cancelled)
+        } else {
+            match fence.enqueue(channel.exec(command.to_owned())) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) if connection.is_open() => Err(ExecError::Spawn(error.to_string())),
+                Ok(Err(_)) => Err(ExecError::Unreachable("the connection was lost".into())),
+                Err(crate::ports::Withheld::Stale) => Err(ExecError::ScopeChanged(
+                    "the saved hosts were edited before the agent was started: nothing was started, start again"
+                        .into(),
+                )),
+                Err(crate::ports::Withheld::Busy) => Err(ExecError::ScopeChanged(
+                    "the connection could not take the command at once: nothing was started, start again"
+                        .into(),
+                )),
+            }
+        }
+    } else {
         let channel = unsent.channel.as_ref().expect("confirmed SSH channel");
         tokio::select! {
             biased;
@@ -1918,6 +1952,7 @@ impl BoundHostExec for SshBoundExec {
                 ExecReceipt {
                     pending: Some(&self.pending),
                     sent: None,
+                    admission: None,
                 },
             )
             .await?;

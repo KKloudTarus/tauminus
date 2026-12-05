@@ -263,7 +263,16 @@ impl TmuxSessions {
             let identity = match found {
                 Some(identity) => identity,
                 None => match access
-                    .create_tmux_session(&login.host, &connection, name, folder, token, None, &sent)
+                    .create_tmux_session(
+                        &login.host,
+                        &connection,
+                        name,
+                        folder,
+                        token,
+                        None,
+                        &sent,
+                        None,
+                    )
                     .await
                 {
                     Ok((identity, _)) => identity,

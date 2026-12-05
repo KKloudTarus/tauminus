@@ -522,6 +522,9 @@ impl Seen {
     }
 }
 
+/// A change made from outside the start, at a chosen moment.
+type Edit = Box<dyn FnOnce() + Send>;
+
 type Hook = Box<dyn FnOnce(&mut Server) + Send>;
 
 #[expect(
@@ -577,6 +580,16 @@ struct HostState {
     hold_action_reply: bool,
     /// Opening an exec channel never completes: a request that was not sent.
     stall_open_session: bool,
+    /// Channels opened so far, and a change to run when the n-th is opened:
+    /// what an edit on another task does between two steps of a start.
+    opened: usize,
+    edit_on_open: Option<(usize, Edit)>,
+    /// Runs when the create command is polled to queue, inside the queueing.
+    during_enqueue: Option<Edit>,
+    /// Runs as the create command is handed to the channel, after the last
+    /// look at the fence and before the start checks it to queue: the last
+    /// instant at which another task's change can come first.
+    before_enqueue: Option<Edit>,
     /// The lost reply of that create also takes the link down.
     drop_link_with_reply: bool,
     /// The create answers, and every exec channel opened after it stalls: the
@@ -615,6 +628,10 @@ impl Host {
             create_says: None,
             hold_action_reply: false,
             stall_open_session: false,
+            opened: 0,
+            edit_on_open: None,
+            during_enqueue: None,
+            before_enqueue: None,
             lose_next_reply_to_a_dropped_link: false,
             drop_link_with_reply: false,
             stall_after_create: false,
@@ -769,8 +786,25 @@ struct ExecChannel(Host, StdMutex<Option<String>>);
 
 impl ControlChannel for ExecChannel {
     fn exec(&self, command: String) -> BoxFuture<'_, Result<(), ConnectError>> {
+        let creating = command.contains("new-session");
         *lock(&self.1) = Some(command);
-        Box::pin(async { Ok(()) })
+        let before = creating
+            .then(|| self.0.state().before_enqueue.take())
+            .flatten();
+        if let Some(before) = before {
+            before();
+        }
+        let during = creating
+            .then(|| self.0.state().during_enqueue.take())
+            .flatten();
+        // What runs when the command is polled to queue, which is under the
+        // fence's lock when the start queues it.
+        Box::pin(async move {
+            if let Some(during) = during {
+                during();
+            }
+            Ok(())
+        })
     }
 
     fn stream(self: Box<Self>) -> TerminalStream {
@@ -1045,6 +1079,21 @@ impl SshConnection for Host {
             if host.state().stall_open_session {
                 std::future::pending::<()>().await;
             }
+            let edit = {
+                let mut state = host.state();
+                state.opened += 1;
+                let opened = state.opened;
+                match state.edit_on_open.take() {
+                    Some((nth, edit)) if nth == opened => Some(edit),
+                    other => {
+                        state.edit_on_open = other;
+                        None
+                    }
+                }
+            };
+            if let Some(edit) = edit {
+                edit();
+            }
             Ok(Box::new(ExecChannel(host, StdMutex::new(None))) as Box<dyn ControlChannel>)
         })
     }
@@ -1185,17 +1234,26 @@ struct Rig {
 struct Admission {
     guarded: StdMutex<bool>,
     revision: tokio::sync::watch::Sender<u64>,
+    /// The lock the list publishes a change under, which the fence holds from
+    /// its check to the end of the queueing.
+    order: Arc<StdMutex<()>>,
+    /// What happened, in order, for the tests of the boundary.
+    log: StdMutex<Vec<&'static str>>,
 }
 
 impl Admission {
     fn guard(&self) {
+        let _order = lock(&self.order);
         *lock(&self.guarded) = true;
         self.revision.send_modify(|revision| *revision += 1);
+        lock(&self.log).push("edit published");
     }
 
     /// An edit that changes nothing that matters to an agent.
     fn unrelated_edit(&self) {
+        let _order = lock(&self.order);
         self.revision.send_modify(|revision| *revision += 1);
+        lock(&self.log).push("edit published");
     }
 }
 
@@ -1210,7 +1268,10 @@ impl crate::ports::AgentAdmission for Admission {
                     "agents wait for the guard on guarded hosts".into(),
                 ));
             }
-            Ok(crate::ports::AdmissionFence(self.revision.subscribe()))
+            Ok(crate::ports::AdmissionFence::new(
+                self.revision.subscribe(),
+                Arc::clone(&self.order),
+            ))
         })
     }
 }
@@ -1222,6 +1283,8 @@ fn rig(server: Server) -> Rig {
     let admission = Arc::new(Admission {
         guarded: StdMutex::new(false),
         revision: tokio::sync::watch::channel(0).0,
+        order: Arc::default(),
+        log: StdMutex::default(),
     });
     let access = SshHosts::new(Arc::new(NoLogins), Arc::clone(&connections));
     access.set_agent_admission(Arc::clone(&admission) as Arc<dyn crate::ports::AgentAdmission>);
@@ -3938,6 +4001,114 @@ mod agent {
                 if why.contains("may have made a session") && why.contains("start the same agent again")),
             "{error:?}"
         );
+    }
+
+    /// The exact boundary: the fence has been polled and is pending, and a
+    /// change of the saved hosts is published before the same poll queues the
+    /// create. The create is not queued, whatever the change was: nothing is
+    /// sent and no session is made. The channel of the create is the third
+    /// the start opens (the check of the program, the version, the create),
+    /// so the edit is run as that one opens, and also as each earlier one
+    /// does, since every point before the queueing is the same boundary.
+    #[tokio::test]
+    async fn a_change_published_between_the_fence_poll_and_the_queueing_sends_nothing() {
+        for edit in [
+            Admission::guard as fn(&Admission),
+            Admission::unrelated_edit,
+        ] {
+            for nth in [1, 2, 3] {
+                let rig = rig(Server::new("3.4"));
+                let admission = Arc::clone(&rig.admission);
+                rig.host.state().edit_on_open = Some((nth, Box::new(move || edit(&admission))));
+                let result = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+                assert!(
+                    matches!(&result, Err(TmuxError::CheckFailed(why))
+                        if why.contains("edited") && why.contains("nothing was started")),
+                    "nth {nth}: {result:?}"
+                );
+                assert!(!rig.host.created_any(), "nth {nth}: nothing was sent");
+                assert!(rig.server().sessions.is_empty(), "nth {nth}");
+            }
+        }
+    }
+
+    /// The last instant before the queueing: the create is handed to the
+    /// channel, the fence has been polled for the last time, and a change is
+    /// published before the start checks the fence to queue. Nothing is sent.
+    #[tokio::test]
+    async fn a_change_published_as_the_create_is_handed_to_the_channel_sends_nothing() {
+        for edit in [
+            Admission::guard as fn(&Admission),
+            Admission::unrelated_edit,
+        ] {
+            let rig = rig(Server::new("3.4"));
+            let admission = Arc::clone(&rig.admission);
+            rig.host.state().before_enqueue = Some(Box::new(move || edit(&admission)));
+            let result = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+            assert!(
+                matches!(&result, Err(TmuxError::CheckFailed(why))
+                    if why.contains("edited") && why.contains("nothing was started")),
+                "{result:?}"
+            );
+            assert!(!rig.host.created_any());
+            assert!(rig.server().sessions.is_empty());
+            assert_eq!(*lock(&rig.admission.log), ["edit published"]);
+        }
+    }
+
+    /// The other order: a change that comes while the create is being queued
+    /// does not interleave with it. It is published on another thread, which
+    /// waits for the queueing to end, so the start was admitted before it, and
+    /// the create is the host's and gets its row. The queueing here takes long
+    /// enough that a change that did not wait would be published inside it.
+    #[tokio::test]
+    async fn a_change_that_comes_while_the_create_is_queued_waits_for_it_and_follows_it() {
+        for edit in [
+            Admission::guard as fn(&Admission),
+            Admission::unrelated_edit,
+        ] {
+            let rig = rig(Server::new("3.4"));
+            let admission = Arc::clone(&rig.admission);
+            let log = Arc::clone(&rig.admission);
+            let threads = Arc::new(StdMutex::new(Vec::new()));
+            let spawned = Arc::clone(&threads);
+            rig.host.state().during_enqueue = Some(Box::new(move || {
+                let editor = Arc::clone(&admission);
+                let thread = std::thread::spawn(move || edit(&editor));
+                // Long enough for the change to be published if nothing held
+                // it back.
+                std::thread::park_timeout(Duration::from_millis(200));
+                lock(&log.log).push("create queued");
+                lock(&spawned).push(thread);
+            }));
+            let made = rig
+                .start_agent(&start_of(&["/usr/bin/claude"]))
+                .await
+                .expect("the start was admitted before the change");
+            for thread in std::mem::take(&mut *lock(&threads)) {
+                thread.join().unwrap();
+            }
+            assert_eq!(
+                *lock(&rig.admission.log),
+                ["create queued", "edit published"],
+                "the change followed the queueing"
+            );
+            assert_eq!(rig.server().sessions.len(), 1);
+            assert!(made.key.runtime_id.as_str().starts_with('$'));
+        }
+    }
+
+    /// A change after the queueing, and none at all, are admitted starts.
+    #[tokio::test]
+    async fn a_change_after_the_create_was_queued_leaves_the_start_admitted() {
+        let rig = rig(Server::new("3.4"));
+        let admission = Arc::clone(&rig.admission);
+        // The change comes as the fourth channel opens: the probe after the
+        // create, long after the command was queued.
+        rig.host.state().edit_on_open = Some((4, Box::new(move || admission.guard())));
+        let made = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+        assert!(made.is_ok(), "{made:?}");
+        assert_eq!(rig.server().sessions.len(), 1);
     }
 
     #[tokio::test]

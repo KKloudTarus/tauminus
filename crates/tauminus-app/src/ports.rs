@@ -2683,16 +2683,69 @@ pub trait AgentAdmission: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<AdmissionFence, AgentRuntimeError>>;
 }
 
-/// The mark of one decision of an [`AgentAdmission`]: it becomes stale when
-/// the saved hosts change after the decision was read.
-#[derive(Debug)]
-pub struct AdmissionFence(pub watch::Receiver<u64>);
+/// Why a command was not queued under a fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withheld {
+    /// The saved hosts changed after the decision was read.
+    Stale,
+    /// The transport could not take the command at once: its send queue is
+    /// full. Nothing was queued.
+    Busy,
+}
+
+/// The mark of one decision of an [`AgentAdmission`].
+///
+/// The invariant: a command goes to the host only if no change of the saved
+/// hosts came before it was queued, and the check and the queueing are one
+/// step relative to every change. The list publishes a change (it becomes the
+/// list in force and the revision moves) while holding `order`; a start holds
+/// `order` from its check of the revision to the end of the single poll that
+/// queues its command, a poll that never waits. So a guard turned on is
+/// either published before the check, and the command is not queued, or after
+/// the command was queued, which is a start that was admitted. No lock is held
+/// across an await, and none across any I/O.
+#[derive(Debug, Clone)]
+pub struct AdmissionFence {
+    revision: watch::Receiver<u64>,
+    order: Arc<std::sync::Mutex<()>>,
+}
 
 impl AdmissionFence {
+    /// A fence over `revision`, read with the decision it marks, and the
+    /// `order` lock the list publishes its changes under.
+    #[must_use]
+    pub const fn new(revision: watch::Receiver<u64>, order: Arc<std::sync::Mutex<()>>) -> Self {
+        Self { revision, order }
+    }
+
     /// Resolves when the decision may no longer hold.
     pub async fn stale(mut self) {
         // A sender that is gone leaves nothing to decide against: stale too.
-        let _ = self.0.changed().await;
+        let _ = self.revision.changed().await;
+    }
+
+    /// Queues the command `queue` builds, if the decision still holds: the
+    /// check of the revision and one poll of `queue` happen under the order
+    /// lock. `queue` must queue its command on that first poll and may not
+    /// wait; a future that does not finish in one poll is dropped, which
+    /// sends nothing (the exec future's contract), and is [`Withheld::Busy`].
+    ///
+    /// # Errors
+    /// [`Withheld`], with nothing queued.
+    pub fn enqueue<T>(&self, queue: impl std::future::Future<Output = T>) -> Result<T, Withheld> {
+        let _order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.revision.has_changed().unwrap_or(true) {
+            return Err(Withheld::Stale);
+        }
+        let mut queue = std::pin::pin!(queue);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match queue.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(done) => Ok(done),
+            std::task::Poll::Pending => Err(Withheld::Busy),
+        }
     }
 }
 

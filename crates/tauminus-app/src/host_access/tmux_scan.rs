@@ -360,6 +360,7 @@ impl SshHosts {
         token: &str,
         launch: Option<&Launch<'_>>,
         sent: &Arc<AtomicBool>,
+        admission: Option<&AdmissionFence>,
     ) -> Result<(TmuxSessionIdentity, Option<PaneId>), TmuxError> {
         check_create_request(token, folder)?;
         if let Some(launch) = launch {
@@ -390,7 +391,7 @@ impl SshHosts {
         let command =
             created_tmux_command(args.iter().map(String::as_str)).map_err(|e| exec_failure(&e))?;
         let output = self
-            .exec_tmux_acting(host, connection, &command, sent)
+            .exec_tmux_acting(host, connection, &command, sent, admission)
             .await?;
         let text = std::str::from_utf8(&output.stdout).map_err(|_| unreadable())?;
         if output.truncated {
@@ -495,7 +496,7 @@ impl SshHosts {
     ) -> Result<Acted, TmuxError> {
         let command = guarded_command(identity, action)?;
         let output = self
-            .exec_tmux_acting(host, connection, &command, sent)
+            .exec_tmux_acting(host, connection, &command, sent, None)
             .await?;
         let text = std::str::from_utf8(&output.stdout).unwrap_or("\u{fffd}");
         Ok(if output.truncated {
@@ -517,6 +518,7 @@ impl SshHosts {
         connection: &Arc<dyn SshConnection>,
         command: &str,
         sent: &Arc<AtomicBool>,
+        admission: Option<&AdmissionFence>,
     ) -> Result<ExecOutput, TmuxError> {
         let channels = self.exec_channels(host, connection);
         let outcome = tokio::time::timeout(
@@ -529,6 +531,7 @@ impl SshHosts {
                 PROBE_OUTPUT,
                 SCAN_TIMEOUT,
                 sent,
+                admission,
             ),
         )
         .await
@@ -536,6 +539,9 @@ impl SshHosts {
         outcome.map_err(|error| {
             if sent.load(std::sync::atomic::Ordering::SeqCst) {
                 TmuxError::Unconfirmed
+            } else if let (ExecError::ScopeChanged(why), Some(_)) = (&error, admission) {
+                // The fence withheld the command: what it says, as it says it.
+                TmuxError::CheckFailed(why.clone())
             } else {
                 exec_failure(&error)
             }
@@ -659,16 +665,18 @@ impl SshHosts {
     /// the session is made, then it is probed once: a program that ended at
     /// once is [`TmuxError::Refused`] and leaves nothing. A reply that is
     /// lost or unreadable is settled by the session's own token: a session
-    /// that carries it is the answer, and when none can be found or asked
-    /// for, a session that carries it is ended by that token, so none is left
-    /// that nothing tracks. Where even that cannot be done the result is
-    /// [`TmuxError::Unconfirmed`]: the session may exist.
+    /// that carries it is the answer. Where none can be found or asked for the
+    /// result is [`TmuxError::Unconfirmed`]: the session may exist, and is
+    /// never ended here, since the user may have attached it. The create is
+    /// queued under `fence`: only if the saved hosts have not changed since
+    /// the decision it marks.
     pub(crate) async fn start_agent_session(
         &self,
         host: &HostId,
         connection: &Arc<dyn SshConnection>,
         start: &AgentTmuxStart,
         sent: &Arc<AtomicBool>,
+        fence: &AdmissionFence,
     ) -> Result<(TmuxSessionIdentity, Option<PaneId>), TmuxError> {
         let launch = Launch {
             agent: start.agent.as_str(),
@@ -687,6 +695,7 @@ impl SshHosts {
                 start.session.as_str(),
                 Some(&launch),
                 sent,
+                Some(fence),
             )
             .await;
         let (identity, mut pane) = match created {
@@ -845,11 +854,13 @@ impl SshHosts {
         start: &AgentTmuxStart,
     ) -> Result<(TmuxSessionIdentity, Option<PaneId>), TmuxError> {
         // The decision whether the host takes an agent is made here, for this
-        // start, before the host is touched, and it is a fence on the whole
-        // start: an edit of the saved hosts after it (a guard turned on among
-        // them) ends a start that was not sent yet, and a start that was sent
-        // is unconfirmed, which the retry settles. Nothing decided earlier
-        // (the early refusal of the guard wrapper) is what a send relies on.
+        // start, before the host is touched. The fence it returns is what
+        // queues the create: the check that the saved hosts have not changed
+        // and the queueing of the command are one step (see
+        // [`AdmissionFence`]), so a guard turned on is either before it, and
+        // nothing is sent, or after it, and the start was admitted. Nothing
+        // decided earlier (the early refusal of the guard wrapper) is what a
+        // send relies on.
         let Some(admission) = self.agent_admission.get() else {
             return Err(TmuxError::CheckFailed(
                 "nothing decides whether an agent may start on this host".into(),
@@ -865,22 +876,24 @@ impl SshHosts {
             })
         })?;
         let sent = Arc::new(AtomicBool::new(false));
-        // The fence ends a start only until the request is sent. After it the
-        // host holds a session, and the start goes on to read it and give the
-        // record: an edit of the saved hosts then is no reason to forget it
-        // (a guard turned on after the send leaves a listed row that can be
-        // cancelled, which a guarded host allows). A revocation of the host
-        // or its login is a different cause and still ends the wait, as
-        // `Unconfirmed`.
+        // The queueing is checked against the decision at the moment of the
+        // send (above). This only ends a start early, before it opens a
+        // channel, when the hosts changed during the waits that come first.
+        // After the send the host holds a session, and the start goes on to
+        // read it and give the record: an edit of the saved hosts then is no
+        // reason to forget it (a guard turned on after the send leaves a
+        // listed row that can be cancelled, which a guarded host allows). A
+        // revocation of the host or its login is a different cause and still
+        // ends the wait, as `Unconfirmed`.
         let start_unless_stale = async {
             tokio::select! {
                 biased;
-                () = stale_before_send(fence, &sent) => Err(TmuxError::CheckFailed(
+                () = stale_before_send(fence.clone(), &sent) => Err(TmuxError::CheckFailed(
                     "the saved hosts were edited before the agent was started: \
                      nothing was started, start again"
                         .into(),
                 )),
-                started = self.start_agent_session(&link.host, &link.connection, start, &sent) => {
+                started = self.start_agent_session(&link.host, &link.connection, start, &sent, &fence) => {
                     started
                 }
             }

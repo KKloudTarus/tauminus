@@ -94,6 +94,10 @@ pub struct HostBook {
     /// `inventory`'s lock is held.
     version: StdMutex<StoreVersion>,
     revision: watch::Sender<u64>,
+    /// Held while a change becomes the list in force and the revision moves,
+    /// and by an agent start from its check of the revision to the queueing
+    /// of its command ([`crate::ports::AdmissionFence`]).
+    order: Arc<StdMutex<()>>,
     login_revisions: StdMutex<LoginRevisions>,
     observer: OnceLock<PublicationObserver>,
     /// Where the Connections settings are read; the defaults until set.
@@ -114,6 +118,7 @@ impl HostBook {
             inventory: Mutex::new(inventory),
             version: StdMutex::new(version),
             revision: watch::Sender::new(0),
+            order: Arc::default(),
             login_revisions: StdMutex::default(),
             observer: OnceLock::new(),
             link_settings: OnceLock::new(),
@@ -134,8 +139,15 @@ impl HostBook {
         inventory: Inventory,
         version: StoreVersion,
     ) -> Inventory {
-        let before = std::mem::replace(current, inventory);
-        *self.version.lock().unwrap_or_else(PoisonError::into_inner) = version;
+        // The list becomes the one in force and the revision moves in one step
+        // relative to an agent start's check and queueing (see the fence).
+        let before = {
+            let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = std::mem::replace(current, inventory);
+            *self.version.lock().unwrap_or_else(PoisonError::into_inner) = version;
+            self.revision.send_modify(|revision| *revision += 1);
+            before
+        };
         self.publish(&before, current);
         before
     }
@@ -177,7 +189,9 @@ impl HostBook {
     /// fence is the list's revision read under the same lock as the guard: an
     /// edit after it, a guard edit among them, bumps the revision and the
     /// decision is stale, so a guard turned on while a start is under way is
-    /// seen before the start is sent.
+    /// seen before the start is sent. The fence also carries the lock a change
+    /// is published under (`order`), so the check at the moment the command
+    /// is queued and the publication of a change are ordered, not racing.
     ///
     /// Remove with the guard that is not yet part of the launch plan (M6-06).
     async fn admit_agent(&self, host: &HostId) -> Result<crate::ports::AdmissionFence, String> {
@@ -189,7 +203,10 @@ impl HostBook {
         if guarded {
             Err("agents wait for the guard on guarded hosts".to_owned())
         } else {
-            Ok(crate::ports::AdmissionFence(revision))
+            Ok(crate::ports::AdmissionFence::new(
+                revision,
+                Arc::clone(&self.order),
+            ))
         }
     }
 
@@ -266,7 +283,6 @@ impl HostBook {
                 }
                 true
             });
-        self.revision.send_modify(|revision| *revision += 1);
         if let Some(observer) = self.observer.get() {
             observer(before, inventory);
         }
