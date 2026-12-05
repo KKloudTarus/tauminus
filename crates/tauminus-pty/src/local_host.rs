@@ -315,7 +315,14 @@ fn inspect_file(path: &str) -> Result<Option<PinnedFile>, ExecError> {
     let invalid = || ExecError::ScopeChanged("repository file is inaccessible or unsafe".into());
     let (file, id) = match open_pinned_file(Path::new(path)) {
         Ok(open) => open,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
         Err(_) => return Err(invalid()),
     };
     let mut bytes = Vec::new();
@@ -5369,6 +5376,122 @@ exec git "$@"
                     b"newer worktree bytes"
                 );
                 assert!(!root.join("old.txt").exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inspect_file_distinguishes_blocked_children_from_unsafe_final_entries() {
+        let repo = GitTestRepo::new("inspect-blocked-child").await;
+        let blocker = repo.0.join("large-file");
+        std::fs::File::create(&blocker)
+            .unwrap()
+            .set_len(MAX_PINNED_FILE_BYTES as u64 + 1)
+            .unwrap();
+        assert!(
+            inspect_file(blocker.join(".gitattributes").to_str().unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(inspect_file(blocker.to_str().unwrap()).is_err());
+        assert!(inspect_file(repo.0.to_str().unwrap()).is_err());
+        #[cfg(unix)]
+        {
+            let link = repo.0.join("link");
+            std::os::unix::fs::symlink(&blocker, &link).unwrap();
+            assert!(inspect_file(link.to_str().unwrap()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_exact_file_directory_replacements() {
+        use tauminus_domain::git_status::{DiffContent, DiffScope};
+
+        for (removed, added) in [
+            ("target[ab]", "target[ab]/child"),
+            ("target[ab]/child", "target[ab]"),
+        ] {
+            let tag = format!("stage-df-{}", removed.replace('/', "-"));
+            let repo = GitTestRepo::new(&tag).await;
+            let root = &repo.0;
+            let git = tauminus_app::GitChanges::new(Arc::new(LocalHost::new()));
+            let scope = &repo.scope();
+            if removed == "target[ab]/child" {
+                std::fs::create_dir(root.join("target[ab]")).unwrap();
+            }
+            std::fs::write(root.join(removed), b"removed blob\n").unwrap();
+            repo.git(&["add", "."]).await;
+            repo.git(&["commit", "-qm", "base"]).await;
+            std::fs::remove_file(root.join(removed)).unwrap();
+            if removed == "target[ab]" {
+                std::fs::create_dir(root.join("target[ab]")).unwrap();
+            } else {
+                std::fs::remove_dir(root.join("target[ab]")).unwrap();
+            }
+            std::fs::write(root.join(added), b"replacement blob\n").unwrap();
+            std::fs::create_dir(root.join("plain")).unwrap();
+            std::fs::write(root.join("plain/nested"), b"unselected").unwrap();
+            std::fs::write(root.join("extra"), b"another selected file").unwrap();
+            std::fs::write(root.join("keep"), b"preexisting staged blob").unwrap();
+            repo.git(&["add", "keep"]).await;
+            let initial = repo.git(&["write-tree"]).await;
+            let initial = std::str::from_utf8(&initial).unwrap().trim();
+            std::fs::write(root.join("keep"), b"newer worktree bytes").unwrap();
+            let id = tauminus_domain::ProjectId::home();
+            assert!(git.stage(&id, scope, &["plain".into()]).await.is_err());
+            for scope_kind in [DiffScope::Unstaged, DiffScope::Head, DiffScope::Staged] {
+                if scope_kind == DiffScope::Staged {
+                    repo.git(&["--literal-pathspecs", "add", "-A", "--", "target[ab]"])
+                        .await;
+                }
+                for (name, text, additions, deletions) in [
+                    (removed, "removed blob", 0, 1),
+                    (added, "replacement blob", 1, 0),
+                ] {
+                    let diff = git.diff(&id, scope, name, scope_kind).await.unwrap();
+                    let DiffContent::Patch { hunks, stats } = diff.content else {
+                        panic!("expected patch for {name} in {scope_kind:?}");
+                    };
+                    assert_eq!((stats.additions, stats.deletions), (additions, deletions));
+                    let lines: Vec<_> = hunks
+                        .iter()
+                        .flat_map(|h| h.lines.iter().map(|l| l.text.as_str()))
+                        .collect();
+                    assert_eq!(lines, [text], "{name} in {scope_kind:?}");
+                }
+                assert!(git.diff(&id, scope, "plain", scope_kind).await.is_err());
+            }
+            for selected in [
+                vec![removed],
+                vec![added],
+                vec![removed, added],
+                vec![added, removed],
+                vec!["extra", added, removed],
+            ] {
+                repo.git(&["read-tree", initial]).await;
+                let request = selected.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+                let result = git.stage(&id, scope, &request).await;
+                let actual = repo.git(&["write-tree"]).await;
+                repo.git(&["read-tree", initial]).await;
+                if selected.contains(&removed) {
+                    result.unwrap();
+                    repo.git(&["update-index", "--force-remove", "--", removed])
+                        .await;
+                    for path in selected.iter().filter(|p| **p != removed) {
+                        repo.git(&["update-index", "--add", "--", path]).await;
+                    }
+                } else {
+                    assert!(result.is_err(), "{selected:?}");
+                }
+                assert_eq!(actual, repo.git(&["write-tree"]).await, "{selected:?}");
+                assert_eq!(
+                    std::fs::read(root.join(added)).unwrap(),
+                    b"replacement blob\n"
+                );
+                assert_eq!(
+                    std::fs::read(root.join("keep")).unwrap(),
+                    b"newer worktree bytes"
+                );
             }
         }
     }

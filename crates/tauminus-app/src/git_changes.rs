@@ -1505,7 +1505,7 @@ impl<'a> GitHost<'a> {
     }
 
     async fn diff(&self, path: &str, scope: DiffScope) -> Result<FileDiff, GitError> {
-        let path_status = self.verify_batch(&[path], |_| false).await?;
+        let path_status = self.verify_batch(&[path], true, |_| false).await?;
         if scope != DiffScope::Head
             && path_status.entries.iter().any(|entry| {
                 entry.path == path && entry.exact_path && entry.state == GitFileState::Conflicted
@@ -1565,16 +1565,15 @@ impl<'a> GitHost<'a> {
                 .await;
         }
         let policy = self.diff_attribute_policy(path, orig).await?;
-        let mut args = diff_args();
-        args.push("--numstat");
-        match scope {
-            DiffScope::Head => args.push(head.as_deref().unwrap_or(self.repo().empty_tree)),
-            DiffScope::Staged => args.push("--cached"),
-            DiffScope::Unstaged => (),
-        }
-        args.extend(["--", path]);
-        args.extend(orig);
-        let mut out = self.read_diff(&args, &policy, false).await?;
+        let request = self.file_diff_request(
+            scope,
+            head.as_deref(),
+            path,
+            orig,
+            path_status.entries.iter().chain(&status.entries),
+            &policy,
+        );
+        let mut out = check(self.runner.read_request(request).await?, false)?;
         self.verify_diff_attributes(path, orig, &policy).await?;
         if scope != DiffScope::Staged && untracked && !out.truncated && out.stdout.is_empty() {
             let operand = format!("./{path}");
@@ -1599,6 +1598,54 @@ impl<'a> GitHost<'a> {
             diff.orig_path = orig.map(str::to_owned);
         }
         Ok(diff)
+    }
+
+    fn file_diff_request<'s>(
+        &self,
+        scope: DiffScope,
+        head: Option<&str>,
+        path: &str,
+        orig: Option<&str>,
+        mut entries: impl Iterator<Item = &'s GitStatusEntry>,
+        policy: &DiffAttributePolicy,
+    ) -> ExecRequest {
+        let mut args = diff_args();
+        args.push("--numstat");
+        match scope {
+            DiffScope::Head => args.push(head.unwrap_or(self.repo().empty_tree)),
+            DiffScope::Staged => args.push("--cached"),
+            DiffScope::Unstaged => (),
+        }
+        args.push("--");
+        let endpoints: Vec<_> = std::iter::once(path).chain(orig).collect();
+        let needs_exact = entries.any(|entry| {
+            endpoints.iter().any(|endpoint| {
+                entry
+                    .path
+                    .strip_prefix(*endpoint)
+                    .is_some_and(|tail| tail.starts_with('/'))
+            })
+        });
+        let exact_args: Vec<_> = if needs_exact {
+            endpoints.iter().map(|p| exact_diff_pathspec(p)).collect()
+        } else {
+            Vec::new()
+        };
+        if needs_exact {
+            args.extend(exact_args.iter().map(String::as_str));
+        } else {
+            args.extend(endpoints);
+        }
+        let mut request = self.diff_request(&args, policy);
+        if needs_exact {
+            request
+                .env
+                .retain(|(name, _)| name != "GIT_LITERAL_PATHSPECS");
+            request
+                .env
+                .push(("GIT_LITERAL_PATHSPECS".into(), "0".into()));
+        }
+        request
     }
 
     async fn read_diff(
@@ -2062,17 +2109,15 @@ impl<'a> GitHost<'a> {
         if byte_count > MAX_STATUS_BYTES {
             return Err(GitError::InvalidSelection);
         }
-        let lossy_paths: HashSet<_> = status
-            .entries
-            .iter()
-            .filter(|entry| !entry.exact_path)
-            .flat_map(|entry| {
-                std::iter::once(entry.path.as_str()).chain(entry.orig_path.as_deref())
-            })
-            .collect();
+        let lossy_paths = lossy_status_paths(&status.entries);
         if staged {
             unstage_paths.include_selected_changes(&status.entries, &paths);
         }
+        let stage_removals = if operation == IndexOp::Stage {
+            stage_removal_paths(&status.entries)
+        } else {
+            HashSet::new()
+        };
         let to_verify: Vec<_> = paths
             .iter()
             .copied()
@@ -2080,9 +2125,10 @@ impl<'a> GitHost<'a> {
                 !unstage_paths.head_files.contains(path)
                     && !unstage_paths.index_only.contains(path)
                     && !unstage_paths.destinations.contains(path)
+                    && (!stage_removals.contains(path) || lossy_paths.contains(path))
             })
             .collect();
-        self.verify_paths(&to_verify, |path| {
+        self.verify_paths(&to_verify, operation == IndexOp::Stage, |path| {
             operation == IndexOp::Stage && !lossy_paths.contains(path)
         })
         .await?;
@@ -2096,7 +2142,7 @@ impl<'a> GitHost<'a> {
                         .iter()
                         .flat_map(|snapshot| snapshot.excludes_file.iter().cloned()),
                 );
-                stage_input(&paths, &status.entries, &mut input)
+                stage_input(&paths, &stage_removals, &mut input)
             }
             IndexOp::Unstage => {
                 dispatch = self
@@ -2281,6 +2327,7 @@ impl<'a> GitHost<'a> {
     async fn verify_batch(
         &self,
         batch: &[&str],
+        exact_status_files: bool,
         missing_is_command_failure: impl Fn(&str) -> bool,
     ) -> Result<GitStatus, GitError> {
         let status = self.status_for(batch, true).await?;
@@ -2302,6 +2349,19 @@ impl<'a> GitHost<'a> {
             return Err(GitPathError.into());
         }
         for path in batch {
+            if exact_status_files
+                && !path.ends_with('/')
+                && status
+                    .entries
+                    .iter()
+                    .any(|entry| entry.exact_path && entry.path == *path)
+                && !status.entries.iter().any(|entry| {
+                    !entry.exact_path
+                        && (entry.path == *path || entry.orig_path.as_deref() == Some(*path))
+                })
+            {
+                continue;
+            }
             verify_file(
                 path,
                 &status,
@@ -2315,12 +2375,13 @@ impl<'a> GitHost<'a> {
     async fn verify_paths(
         &self,
         mut paths: &[&str],
+        exact_status_files: bool,
         missing_is_command_failure: impl Fn(&str) -> bool,
     ) -> Result<(), GitError> {
         while !paths.is_empty() {
             let (batch, remaining) = next_batch(paths);
             paths = remaining;
-            self.verify_batch(batch, &missing_is_command_failure)
+            self.verify_batch(batch, exact_status_files, &missing_is_command_failure)
                 .await?;
         }
         Ok(())
@@ -4448,27 +4509,59 @@ impl GitRunner<'_> {
     }
 }
 
+/// Quoting the first character forces Git's glob matcher even for ordinary
+/// names. Matching then ends at the file, including when a rename partner is
+/// a descendant. Every path character with glob syntax is literal data.
+fn exact_diff_pathspec(path: &str) -> String {
+    let mut pattern = String::from(":(top,glob)");
+    for (i, c) in path.char_indices() {
+        if i == 0 || matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+fn lossy_status_paths(entries: &[GitStatusEntry]) -> HashSet<&str> {
+    entries
+        .iter()
+        .filter(|entry| !entry.exact_path)
+        .flat_map(|entry| std::iter::once(entry.path.as_str()).chain(entry.orig_path.as_deref()))
+        .collect()
+}
+
+fn stage_removal_paths(entries: &[GitStatusEntry]) -> HashSet<&str> {
+    entries
+        .iter()
+        .filter(|entry| !entry.staged && entry.exact_path)
+        .filter_map(|entry| match entry.state {
+            GitFileState::Deleted => Some(entry.path.as_str()),
+            GitFileState::Renamed => entry.orig_path.as_deref(),
+            _ => None,
+        })
+        .collect()
+}
+
 fn stage_input(
     paths: &[&str],
-    entries: &[GitStatusEntry],
+    removals: &HashSet<&str>,
     input: &mut Vec<u8>,
 ) -> &'static [&'static str] {
-    for path in paths {
-        input.extend_from_slice(path.as_bytes());
-        input.push(0);
-    }
-    let has_removal = entries.iter().any(|entry| {
-        !entry.staged
-            && entry.exact_path
-            && match entry.state {
-                GitFileState::Deleted => paths.binary_search(&entry.path.as_str()).is_ok(),
-                GitFileState::Renamed => entry
-                    .orig_path
-                    .as_deref()
-                    .is_some_and(|path| paths.binary_search(&path).is_ok()),
-                _ => false,
-            }
-    });
+    // Git applies stdin records in order under one index lock. Free the
+    // selected index names before adding files that conflict with them.
+    let mut write_paths = |remove| {
+        for path in paths
+            .iter()
+            .filter(|path| removals.contains(**path) == remove)
+        {
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+        }
+    };
+    write_paths(true);
+    write_paths(false);
+    let has_removal = paths.iter().any(|path| removals.contains(path));
     if has_removal {
         &["update-index", "--add", "--remove", "-z", "--stdin"]
     } else {
