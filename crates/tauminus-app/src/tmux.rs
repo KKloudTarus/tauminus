@@ -829,6 +829,18 @@ impl TmuxSessions {
                 .map_err(|_| TmuxError::Ended)?;
         }
         control.started.store(true, Ordering::Relaxed);
+        // A layout notice for a window not tracked yet is dropped, so a split
+        // that came while the windows were being tracked is looked for now: a
+        // control client never starts on a session that is split, and the
+        // attach falls back to tmux's own client, as for one split at the probe.
+        let again = control.ask(TmuxCommand::ListWindows).await?;
+        if again
+            .iter()
+            .filter_map(|line| WindowInfo::parse(line))
+            .any(|w| w.panes > 1)
+        {
+            return Err(TmuxError::Split);
+        }
         Ok(windows)
     }
 

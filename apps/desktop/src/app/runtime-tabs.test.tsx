@@ -2183,7 +2183,7 @@ describe("Open full tmux view while the tab's windows are chosen", () => {
   });
 });
 
-const dismiss = () =>
+const dismissNotice = () =>
   [...document.querySelectorAll("button")].find((b) => b.textContent === "Dismiss")!.click();
 
 describe("two windows of one tab split by another client", () => {
@@ -2207,7 +2207,7 @@ describe("two windows of one tab split by another client", () => {
     fakeRuntimeControls.splitWindow(control, 0, 71);
     fakeRuntimeControls.splitWindow(control, 3, 72);
     await waitFor(() => expect(notice()).not.toBeNull());
-    dismiss();
+    dismissNotice();
     await waitFor(() => expect(notice()).toBeNull());
     // Window 3 collapses: window 0 stays split, and stays dismissed.
     fakeRuntimeControls.collapseWindow(control, 3);
@@ -2219,5 +2219,53 @@ describe("two windows of one tab split by another client", () => {
     fakeRuntimeControls.splitWindow(control, 0, 73);
     await waitFor(() => expect(app.runtimeTabs.getSplits().get(tabId)).toEqual([0]));
     expect(notice()).not.toBeNull();
+  });
+});
+
+const detached = () =>
+  expect(fakeRuntimeControls.commands().some((c) => c.startsWith("detach"))).toBe(true);
+
+describe("split notices across control clients", () => {
+  it("tells a window split again under the client that attached after a collapse", async () => {
+    const { app, tabId, control } = await attachedWith(8);
+    fakeRuntimeControls.splitWindow(control, 0, 71);
+    await waitFor(() => expect(notice()).not.toBeNull());
+    dismissNotice();
+    await waitFor(() => expect(notice()).toBeNull());
+    app.commands.run("tmux.detach");
+    await waitFor(detached);
+    await waitFor(() => expect(app.focusedDetached()).toBe(true));
+    // Another client closes the added pane while the tab is detached.
+    fakeRuntimeControls.collapseWindow(control, 0);
+    app.commands.run("tmux.attachAgain");
+    // A control client of its own, not the one that was detached.
+    let next = control;
+    await waitFor(() => {
+      const focused = app.runtimeTabs.focused();
+      expect(focused?.kind).toBe("control");
+      next = focused?.kind === "control" ? focused.control : control;
+      expect(next).not.toBe(control);
+    }, PATIENT);
+    expect(app.runtimeTabs.getSplits().get(tabId)).toBeUndefined();
+    // The same window splits again: the dismissed notice of the old client
+    // does not hold it back.
+    fakeRuntimeControls.splitWindow(next, 0, 72);
+    await waitFor(() => expect(notice()).not.toBeNull());
+    expect(fullView()).not.toBeNull();
+  });
+
+  it("does not carry a dismissed notice to the client of a session that is still split", async () => {
+    const { app, tabId, control } = await attachedWith(8);
+    fakeRuntimeControls.splitWindow(control, 0, 71);
+    await waitFor(() => expect(notice()).not.toBeNull());
+    dismissNotice();
+    app.commands.run("tmux.detach");
+    await waitFor(() => expect(app.focusedDetached()).toBe(true));
+    // Still split on the host: the session attaches through tmux's own client,
+    // which has nothing to dismiss, and the old dismissal is gone.
+    app.commands.run("tmux.attachAgain");
+    await waitFor(() => expect(app.runtimeTabs.focused()).toEqual({ kind: "pty" }), PATIENT);
+    expect(app.runtimeTabs.getSplits().get(tabId)).toBeUndefined();
+    expect(notice()).toBeNull();
   });
 });

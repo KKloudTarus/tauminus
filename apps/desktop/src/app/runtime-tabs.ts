@@ -358,6 +358,11 @@ export class RuntimeTabs {
     if (record.detached === true) this.onKeptChange?.();
     record.detached = false;
     record.path = info.path;
+    // Split notices belong to the control client that reported them. A new one
+    // starts with none (it reports its own, and never starts on a session that
+    // is split), and what the person dismissed for the old one is not carried
+    // across: a window that is split again under the new client is told anew.
+    record.splits = undefined;
     // The client the record had is no longer its own: what it says later (its
     // end, a round trip after it was detached) is ignored, whatever the path
     // that replaced it.

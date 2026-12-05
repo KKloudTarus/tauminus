@@ -89,6 +89,8 @@ pub(super) struct State {
     pub(super) release: Arc<Notify>,
     /// Each capture and each key tmux executed: the command, the pane, and the
     /// window the host had the pane in at that moment.
+    /// The window another client splits just after the next listing of windows.
+    pub(super) split_after_listing: Option<u32>,
     /// The panes of a window that holds several, by window number.
     pub(super) split: HashMap<u32, Vec<u32>>,
     /// The window a guard named, empty for a command that had none.
@@ -266,6 +268,17 @@ impl FakeTmux {
                 .filter(|w| only.as_ref().is_none_or(|prefix| w.starts_with(prefix)))
                 .cloned()
                 .collect();
+            // Another client splits this window right after the listing.
+            if only.is_none()
+                && let Some(window) = state.split_after_listing.take()
+            {
+                let prefix = format!("@{window} ");
+                if let Some(line) = state.windows.iter_mut().find(|w| w.starts_with(&prefix)) {
+                    let mut parts: Vec<String> = line.split(' ').map(str::to_owned).collect();
+                    parts[2] = "2".to_owned();
+                    *line = parts.join(" ");
+                }
+            }
             return (listed, true, String::new());
         }
         if let Some(window) = line
@@ -5244,4 +5257,14 @@ async fn a_pane_listing_that_raced_a_collapse_does_not_tell_a_split() {
     set_host_panes(&world, 1, &[1], 1);
     world.tmux.emit(&layout_of_one(1)).await;
     until("and cleared", || unsplits_told(&world, 1) == 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_split_that_comes_while_the_windows_are_tracked_is_not_lost_at_start() {
+    let world = windows_world(2);
+    world.tmux.state().split_after_listing = Some(1);
+    // The layout notice of that split would find no tracked window: the client
+    // looks once more before it starts, and does not start on a split session.
+    let opened = world.open().await;
+    assert!(matches!(opened, Err(TmuxError::Split)), "{opened:?}");
 }
