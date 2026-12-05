@@ -14,8 +14,11 @@
 //!
 //! Three sources feed the same record: the host's hook journal
 //! ([`AgentSessions::journal`], by launch key), the stream tap of an attached
-//! pane and the process check ([`AgentSessions::evidence`], by session key).
-//! Each goes through [`AgentState::apply`], which ranks them.
+//! pane ([`AgentSessions::pane`], by stream) and the process check
+//! ([`AgentSessions::process`], by session key). Each goes through
+//! [`AgentState::apply`], which ranks them. In this build the screen is the
+//! one that runs: no journal reader and no process check is started (see
+//! [`AgentSessions::follow_journal`]), and a row says so by what it tracks.
 //!
 //! # Nothing disappears
 //!
@@ -103,14 +106,17 @@ pub enum AgentError {
     Runtime(#[from] AgentRuntimeError),
 }
 
-/// What reports agent status on a host. Without hooks and screens, only
-/// the processes of sessions Tauminus knows are seen, and their status is
-/// Unknown (9.2-R12).
+/// What reports agent status for a session, as the list says it (9.2-R12).
+/// Only a source that reads now is tracked: the screen of an attached pane,
+/// and the host's hook journal where a reader of it runs. The process check
+/// has no reader in this build, so it is never tracked, and neither are hooks
+/// on a host with no journal reader. A session nothing reports on is listed
+/// as Unknown, or as the last report it had, stale.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Tracking {
     /// The host's hook journal is read.
     pub hooks: bool,
-    /// Attached agent panes have a screen model.
+    /// The session's pane is attached and has a screen model.
     pub screens: bool,
 }
 
@@ -120,14 +126,20 @@ impl Tracking {
         self.hooks || self.screens
     }
 
-    /// What is tracked on the host, as the list says it.
+    /// What is tracked, and what is not, as the list says it.
     pub const fn describe(self) -> &'static str {
         match (self.hooks, self.screens) {
-            (true, true) => "Hook events and agent screens report status on this host",
-            (true, false) => "Hook events report status on this host",
-            (false, true) => "Only the screens of attached agent panes report status on this host",
+            (true, true) => {
+                "Hook events and the screen of the attached pane report status; process exits are not read"
+            }
+            (true, false) => {
+                "Hook events report status; the pane is not attached, so its screen is not read, and process exits are not read"
+            }
+            (false, true) => {
+                "The screen of the attached pane reports status; hook events and process exits are not read on this host"
+            }
             (false, false) => {
-                "Nothing reports agent status on this host: the sessions Tauminus started or attached are listed, as Unknown"
+                "Nothing reports agent status for this session: hook events and process exits are not read on this host and its pane is not attached"
             }
         }
     }
@@ -267,7 +279,17 @@ impl Book {
             attached: record.attached,
             unseen: record.state.is_unseen(record.seen_serial),
             conversation: record.conversation.clone(),
-            tracking: self.tracking(&key.host),
+            tracking: self.tracking_of(key, record),
+        }
+    }
+
+    /// The sources reading for this record now: what the host has (its hook
+    /// journal) and the screen of its pane while a stream is attached.
+    fn tracking_of(&self, key: &SessionKey, record: &Record) -> Tracking {
+        let host = self.tracking(&key.host);
+        Tracking {
+            hooks: host.hooks,
+            screens: host.screens || record.attached.is_some(),
         }
     }
 
@@ -615,12 +637,22 @@ impl AgentSessions {
 
     /// Applies what the journal reader of `host` passes on. An item for a
     /// launch with no record, or a record on another host, changes nothing.
+    ///
+    /// The launch key is the record's generation: it names one launch, so a
+    /// hook line reaches the record of that launch, attached or not, and no
+    /// other. The record is found and changed in one step under the lock, and
+    /// a hook report is dropped while the host's link is down, as a stream's
+    /// is, so it cannot clear the staleness the loss set. A gap or a restart
+    /// only marks records stale and is taken whatever the link.
     pub fn journal(&self, host: &HostRef, item: JournalItem) {
         let mut book = self.book();
         match item {
             JournalItem::Evidence {
                 agent, evidence, ..
             } => {
+                if book.lost.contains(host) {
+                    return;
+                }
                 let Some(key) = book
                     .by_agent
                     .get(&agent)
@@ -656,12 +688,70 @@ impl AgentSessions {
         }
     }
 
-    /// Applies evidence from the stream tap or the process check of `key`.
+    /// Feeds the items of the journal reader of `host`, as they come, to
+    /// [`Self::journal`], and says on the host's rows that hook events are
+    /// tracked for as long as items can come. When the reader ends, hooks are
+    /// no longer tracked and every record of the host may have missed events:
+    /// it is marked stale by a gap, which the next hook line of its launch
+    /// ends. The task holds the use case weakly.
+    ///
+    /// Nothing in this build starts a journal reader: the launch plans no hook
+    /// (no helper path is known on a host) and no event source reads the
+    /// journal over a channel. This is where one is connected.
+    pub fn follow_journal(
+        self: &Arc<Self>,
+        host: HostRef,
+        mut items: tokio::sync::mpsc::Receiver<JournalItem>,
+    ) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        self.set_hooks(&host, true);
+        tokio::spawn(async move {
+            while let Some(item) = items.recv().await {
+                let Some(sessions) = weak.upgrade() else {
+                    return;
+                };
+                sessions.journal(&host, item);
+            }
+            if let Some(sessions) = weak.upgrade() {
+                sessions.journal(&host, JournalItem::Restarted);
+                sessions.set_hooks(&host, false);
+            }
+        })
+    }
+
+    fn set_hooks(&self, host: &HostRef, hooks: bool) {
+        let current = self.book().tracking(host);
+        self.set_tracking(host, Tracking { hooks, ..current });
+    }
+
+    /// Applies what the process check reports of the session `key`, the one
+    /// source of evidence by session key. Only a process report is taken: a
+    /// stream's reports come through [`Self::pane`], which knows their stream,
+    /// and a hook's through [`Self::journal`], which knows their launch. The
+    /// record is found and changed in one step, and a report is dropped while
+    /// the host's link is down. No process check runs in this build, so
+    /// nothing calls this yet.
     ///
     /// # Errors
     /// [`AgentError::NotFound`].
-    pub fn evidence(&self, key: &SessionKey, evidence: Evidence) -> Result<(), AgentError> {
-        self.update(key, |record| record.state = record.state.apply(evidence))
+    pub fn process(
+        &self,
+        key: &SessionKey,
+        stamp: tauminus_domain::agent_status::Stamp,
+        report: tauminus_domain::agent_status::ProcessReport,
+    ) -> Result<(), AgentError> {
+        let mut book = self.book();
+        if !book.records.contains_key(key) {
+            return Err(AgentError::NotFound);
+        }
+        if book.lost.contains(&key.host) {
+            return Ok(());
+        }
+        if let Some(record) = book.records.get_mut(key) {
+            record.state = record.state.apply(Evidence::Process(stamp, report));
+        }
+        self.publish(&book, key);
+        Ok(())
     }
 
     /// Applies what the screen model of the pane that stream `session` shows

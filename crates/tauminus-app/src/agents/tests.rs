@@ -392,9 +392,149 @@ async fn a_lost_link_marks_the_host_s_records_stale_and_removes_none() {
     assert_eq!(detached.attached, None);
     assert_eq!(world.agents.rows().len(), 3);
 
-    // The next hook line of the session makes it fresh again.
+    // A hook line that comes while the link is down is dropped: it cannot
+    // clear the staleness the loss set.
+    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    assert!(row(&world.agents, &on_web).state.is_stale());
+    assert_eq!(row(&world.agents, &on_web).state.activity(), Activity::Idle);
+    // The link is back: the next hook line of the session makes it fresh.
+    world.agents.link_regained(&web);
     world.agents.journal(&web, hook(1, 2, HookReport::Working));
     assert!(!row(&world.agents, &on_web).state.is_stale());
+    assert_eq!(
+        row(&world.agents, &on_web).state.activity(),
+        Activity::Working
+    );
+}
+
+/// What is tracked is what reads now. The screen is tracked while the pane is
+/// attached and only then; hooks and the process check are not read in this
+/// build, and the row says so rather than "nothing reports" once the screen
+/// has.
+#[tokio::test]
+async fn a_row_tracks_the_screen_while_its_pane_is_attached_and_names_what_is_not_read() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    let detached = row(&world.agents, &key).tracking;
+    assert!(!detached.reports_status());
+    assert!(
+        detached
+            .describe()
+            .starts_with("Nothing reports agent status")
+    );
+    assert!(detached.describe().contains("process exits are not read"));
+
+    attach(&world.agents, &key, 7);
+    let attached = row(&world.agents, &key).tracking;
+    assert!(attached.reports_status());
+    assert!(
+        attached
+            .describe()
+            .starts_with("The screen of the attached pane reports status")
+    );
+    assert!(
+        attached
+            .describe()
+            .contains("hook events and process exits are not read")
+    );
+    assert!(!attached.hooks);
+
+    // Detached again: nothing reads it, whatever it showed before.
+    world.agents.detach(&key).unwrap();
+    assert!(!row(&world.agents, &key).tracking.reports_status());
+}
+
+/// A detached agent's own sources still reach its row: its hook line by its
+/// launch key and its process exit by its session key, by the same single-step
+/// rules as a stream's report, and neither while the link is down.
+#[tokio::test]
+async fn a_detached_agent_s_hook_report_and_process_exit_update_its_row() {
+    use tauminus_domain::agent_status::{ExitCause, ProcessReport};
+    let world = world();
+    let web = host("web");
+    world.agents.set_tracking(&web, HOOKS);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    assert_eq!(row(&world.agents, &key).attached, None);
+
+    world.agents.journal(&web, hook(1, 1, HookReport::Working));
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+
+    // The link goes: a hook line and an exit that come are dropped.
+    world.agents.link_lost(&web);
+    world.agents.journal(&web, hook(1, 2, HookReport::Idle));
+    world
+        .agents
+        .process(
+            &key,
+            Stamp {
+                seq: 1,
+                at: HostTime(50),
+            },
+            ProcessReport::Exited(ExitCause::Exited { code: 1 }),
+        )
+        .unwrap();
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+    assert!(row(&world.agents, &key).state.is_stale());
+
+    // The link is back: the exit ends the run, and its turn is Interrupted.
+    world.agents.link_regained(&web);
+    world
+        .agents
+        .process(
+            &key,
+            Stamp {
+                seq: 2,
+                at: HostTime(60),
+            },
+            ProcessReport::Exited(ExitCause::Exited { code: 1 }),
+        )
+        .unwrap();
+    let ended = row(&world.agents, &key).state;
+    assert!(ended.has_exited());
+    assert_eq!(ended.activity(), Activity::Unknown);
+    assert!(matches!(
+        world.agents.process(
+            &key_on(&web, 77),
+            Stamp {
+                seq: 1,
+                at: HostTime(1)
+            },
+            ProcessReport::Running
+        ),
+        Err(AgentError::NotFound)
+    ));
+}
+
+/// The journal reader's channel feeds the rows for as long as it is open: the
+/// host says hooks are tracked then, and when it ends hooks are not tracked
+/// and every row of the host is stale by a gap that the next line of its
+/// launch ends.
+#[tokio::test]
+async fn a_followed_journal_feeds_the_rows_and_says_when_it_stops() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    assert!(!row(&world.agents, &key).tracking.hooks);
+
+    let (items, feed) = mpsc::channel(8);
+    let follower = world.agents.follow_journal(web.clone(), feed);
+    assert!(row(&world.agents, &key).tracking.hooks);
+    items.send(hook(1, 1, HookReport::Working)).await.unwrap();
+    for _ in 0..400 {
+        if row(&world.agents, &key).state.activity() == Activity::Working {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+
+    drop(items);
+    follower.await.unwrap();
+    let after = row(&world.agents, &key);
+    assert!(!after.tracking.hooks);
+    assert!(after.state.is_stale(), "events may have been missed");
+    assert_eq!(after.state.activity(), Activity::Working);
 }
 
 #[tokio::test]
@@ -426,7 +566,7 @@ async fn a_host_without_any_status_source_lists_its_sessions_as_unknown_and_says
     assert_eq!(row.state.activity(), Activity::Starting);
     assert_eq!(
         row.tracking.describe(),
-        "Hook events report status on this host"
+        "Hook events report status; the pane is not attached, so its screen is not read, and process exits are not read"
     );
     // Every tracking says something different.
     let all = [

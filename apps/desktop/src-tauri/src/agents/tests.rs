@@ -127,18 +127,23 @@ mod sessions {
                 None,
             )
             .unwrap();
-        agents
-            .evidence(
-                &session,
-                Evidence::Hook(
+        agents.journal(
+            &web,
+            tauminus_app::ports::JournalItem::Evidence {
+                agent: LaunchToken::from_bytes([1; 16]),
+                evidence: Evidence::Hook(
                     Stamp {
                         seq: 1,
                         at: HostTime(1_700_000_000_500),
                     },
                     HookReport::NeedsInput(Some(InputKind::Permission)),
                 ),
-            )
-            .unwrap();
+                position: tauminus_domain::agent_journal::Position {
+                    generation: 1,
+                    offset: 1,
+                },
+            },
+        );
         agents.link_lost(&web);
 
         let json =
@@ -160,7 +165,7 @@ mod sessions {
                     "attached": false,
                     "unseen": false,
                     "conversation": null,
-                    "tracked": "Hook events report status on this host",
+                    "tracked": "Hook events report status; the pane is not attached, so its screen is not read, and process exits are not read",
                 }]
             })
         );
@@ -1097,6 +1102,12 @@ mod runtime {
             .unwrap();
         assert_eq!(working["row"]["source"], "screen");
         assert_eq!(working["row"]["attached"], true);
+        // The list says what reads: the screen, not "nothing reports".
+        let tracked = working["row"]["tracked"].as_str().unwrap();
+        assert!(
+            tracked.starts_with("The screen of the attached pane reports status"),
+            "{tracked}"
+        );
 
         // The stream ends: the row stays, detached and not fresh.
         manager.close(session).unwrap();
@@ -1106,6 +1117,18 @@ mod runtime {
         });
         assert!(!seen.iter().any(|e| e["kind"] == "removed"));
         assert_eq!(state.sessions.rows().len(), 1);
+        // Detached, nothing reads its pane any more, and it says so.
+        let detached = seen
+            .iter()
+            .rfind(|e| row(e) && e["row"]["attached"] == false)
+            .unwrap();
+        assert!(
+            detached["row"]["tracked"]
+                .as_str()
+                .unwrap()
+                .starts_with("Nothing reports agent status"),
+            "{detached}"
+        );
     }
 
     /// Output from the pane reaches the status only through the terminal
