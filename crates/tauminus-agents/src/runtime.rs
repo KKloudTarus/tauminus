@@ -469,6 +469,13 @@ impl AgentRuntime for TmuxAgentRuntime {
         Box::pin(self.tmux.discard(key))
     }
 
+    fn locate_pane<'a>(
+        &'a self,
+        key: &'a SessionKey,
+    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+        Box::pin(self.tmux.pane_of(key))
+    }
+
     fn host_removed(&self, host: &HostRef) {
         self.registry()
             .entries

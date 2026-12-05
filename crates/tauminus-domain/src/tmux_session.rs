@@ -291,6 +291,35 @@ pub fn read_created(
     }
 }
 
+/// As [`read_created`], for `new-session -d -P -F 'P #{pid} #{start_time}
+/// #{session_id} #{session_created} #{pane_id}'`: the same line with the
+/// pane the new session's one program runs in, `%N`, as its last field, so the
+/// pane's identity comes in the reply that made the session and needs no
+/// second look. O(n) in the text.
+///
+/// # Errors
+/// As [`read_created`]; a last field that is not `%` and a canonical decimal
+/// is [`CreateError::Refused`].
+pub fn read_created_with_pane(
+    name: &SessionName,
+    code: Option<i32>,
+    text: &str,
+) -> Result<(RuntimeInstance, RuntimeId, u64, u32), CreateError> {
+    if code != Some(0) {
+        return Err(read_created(name, code, text)
+            .err()
+            .unwrap_or(CreateError::Refused));
+    }
+    let line = text
+        .strip_suffix('\n')
+        .filter(|line| !line.contains('\n'))
+        .ok_or(CreateError::Refused)?;
+    let (head, pane) = line.rsplit_once(" %").ok_or(CreateError::Refused)?;
+    let pane: u32 = number(pane).ok_or(CreateError::Refused)?;
+    let (instance, id, created) = read_created(name, code, &format!("{head}\n"))?;
+    Ok((instance, id, created, pane))
+}
+
 /// The most sessions a reconcile reads. A reply with more is hostile or
 /// broken.
 pub const MAX_LISTED_SESSIONS: usize = 20_000;

@@ -2566,6 +2566,17 @@ pub trait AgentRuntime: Send + Sync + 'static {
     /// The host was removed: whatever the runtime kept of unconfirmed starts
     /// on it is dropped.
     fn host_removed(&self, _host: &HostRef) {}
+
+    /// The pane the session's agent runs in, asked of the host when a start
+    /// could not say: the session's one pane, after the key is verified.
+    /// `None` when it has several, since which is the agent's is then not
+    /// known. A cancel is never sent to "the active pane".
+    fn locate_pane<'a>(
+        &'a self,
+        _key: &'a tauminus_domain::SessionKey,
+    ) -> BoxFuture<'a, Result<Option<tauminus_domain::PaneId>, AgentRuntimeError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// A key an agent CLI stops its turn on.
@@ -2680,4 +2691,13 @@ pub trait AgentTmux: Send + Sync + 'static {
         host: &'a HostRef,
         session: &'a tauminus_domain::agent_launch::LaunchToken,
     ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>>;
+
+    /// The one pane of the session `session` names, after the host's server
+    /// confirmed its instance and id. `None` for a session with several.
+    fn pane_of<'a>(
+        &'a self,
+        _session: &'a tauminus_domain::SessionKey,
+    ) -> BoxFuture<'a, Result<Option<tauminus_domain::PaneId>, AgentRuntimeError>> {
+        Box::pin(async { Ok(None) })
+    }
 }

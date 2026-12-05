@@ -26,6 +26,10 @@ struct FakeRuntime {
     discards: Mutex<Vec<SessionKey>>,
     /// Every start answers with this launch key, whatever the count.
     same_agent: Mutex<Option<LaunchToken>>,
+    /// The starts could not say which pane the agent runs in.
+    no_pane: std::sync::atomic::AtomicBool,
+    /// Every time the runtime was asked for a pane.
+    located: Mutex<Vec<SessionKey>>,
 }
 
 impl AgentRuntime for FakeRuntime {
@@ -44,7 +48,7 @@ impl AgentRuntime for FakeRuntime {
                 conversation: (start.cli == AgentCli::ClaudeCode && start.resume.is_none()).then(
                     || AgentRef::parse(&format!("00000000-0000-4000-8000-{n:012x}")).unwrap(),
                 ),
-                pane: Some(PaneId(u32::from(n) * 10)),
+                pane: (!self.no_pane.load(Ordering::Relaxed)).then_some(PaneId(u32::from(n) * 10)),
             })
         })
     }
@@ -62,6 +66,14 @@ impl AgentRuntime for FakeRuntime {
     fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         self.discards.lock().unwrap().push(key.clone());
         Box::pin(async { Ok(()) })
+    }
+
+    fn locate_pane<'a>(
+        &'a self,
+        key: &'a SessionKey,
+    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+        self.located.lock().unwrap().push(key.clone());
+        Box::pin(async { Ok(Some(PaneId(77))) })
     }
 }
 
@@ -645,7 +657,9 @@ async fn cancel_goes_to_the_runtime_for_a_known_session_only() {
         *world.runtime.cancels.lock().unwrap(),
         [
             (key, Some(AgentCli::ClaudeCode), Some(PaneId(10))),
-            (found, None, None)
+            // A session found without a launch has no pane recorded: the host
+            // is asked, and the pane it names is the one the cancel goes to.
+            (found, None, Some(PaneId(77)))
         ]
     );
 }
@@ -730,4 +744,37 @@ impl AgentRuntime for FakeRuntimeAnswer {
         self.discards.lock().unwrap().push(key.clone());
         Box::pin(async { Ok(()) })
     }
+}
+
+/// A start that could not say the agent's pane leaves it unknown; the cancel
+/// asks the host for it once, keeps it, and sends to that pane.
+#[tokio::test]
+async fn a_cancel_finds_the_pane_a_start_could_not_say_and_keeps_it() {
+    let world = world();
+    let web = host("web");
+    world.runtime.no_pane.store(true, Ordering::Relaxed);
+    let key = world.agents.start(request(&web)).await.unwrap();
+    assert_eq!(world.runtime.located.lock().unwrap().len(), 0);
+
+    world.agents.cancel(&key).await.unwrap();
+    world.agents.cancel(&key).await.unwrap();
+
+    // Asked once, and both cancels went to the pane that was found.
+    assert_eq!(
+        *world.runtime.located.lock().unwrap(),
+        std::slice::from_ref(&key)
+    );
+    let cancels = world.runtime.cancels.lock().unwrap();
+    assert_eq!(cancels.len(), 2);
+    assert!(cancels.iter().all(|(_, _, pane)| *pane == Some(PaneId(77))));
+}
+
+/// A pane the start named is used as it is, and not asked for again.
+#[tokio::test]
+async fn a_cancel_of_a_known_pane_asks_the_host_nothing() {
+    let world = world();
+    let web = host("web");
+    let key = world.agents.start(request(&web)).await.unwrap();
+    world.agents.cancel(&key).await.unwrap();
+    assert_eq!(*world.runtime.located.lock().unwrap(), []);
 }

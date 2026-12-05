@@ -313,6 +313,7 @@ impl Server {
         if let Some(made) = self.sessions.iter_mut().find(|s| s.id == session.id) {
             *made = session.clone();
         }
+        self.eval_pane = session.pane_ids.first().copied().unwrap_or(0);
         let reply = format!("{}\n", self.expand(format, Some(&session)));
         if session
             .command
@@ -3093,7 +3094,7 @@ mod agent {
             "-d",
             "-P",
             "-F",
-            "P #{pid} #{start_time} #{session_id} #{session_created}",
+            "P #{pid} #{start_time} #{session_id} #{session_created} #{pane_id}",
             "-s",
             "tauminus-agent-01234567",
             "-e",
@@ -3798,5 +3799,78 @@ mod agent {
             "{refused:?}"
         );
         assert_eq!(rig.host.seen(), []);
+    }
+
+    /// The pane of a session is the one it has: no more is guessed.
+    #[tokio::test]
+    async fn the_pane_of_a_session_is_asked_of_the_host_and_is_the_only_one_it_has() {
+        let rig = rig(Server::new("3.4"));
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        let agent_pane = lock(&rig.pane).unwrap();
+        let link = rig.agent_link().await;
+        assert_eq!(
+            rig.access.pane_of_on(&link, &made.key).await.unwrap(),
+            Some(agent_pane)
+        );
+        // With a second pane there is no telling which is the agent's.
+        {
+            let mut state = rig.host.state();
+            let extra = state.server.next_pane;
+            state.server.next_pane += 1;
+            state.server.sessions[0].pane_ids.push(extra);
+        }
+        assert_eq!(rig.access.pane_of_on(&link, &made.key).await.unwrap(), None);
+        // A session that is gone is not asked for a pane.
+        rig.host.state().server.sessions.clear();
+        let gone = rig.access.pane_of_on(&link, &made.key).await;
+        assert!(matches!(gone, Err(TmuxError::Changed(_))), "{gone:?}");
+    }
+
+    /// A start whose lookup was lost leaves the pane unknown. After the
+    /// reconnect a cancel finds it and sends to it, and to no other pane.
+    #[tokio::test]
+    async fn a_pane_lost_at_the_start_is_found_by_the_cancel_after_a_reconnect() {
+        let rig = rig(Server::new("3.4"));
+        {
+            let mut state = rig.host.state();
+            // The reply that made the session is lost, so the pane is not in
+            // it, and the read of the pane that follows is lost too.
+            state.lose_create_reply = true;
+            state.garble_after_probe = Some((Some(0), "nonsense\n".to_owned()));
+        }
+        let made = rig
+            .start_agent(&start_of(&["/usr/bin/claude"]))
+            .await
+            .unwrap();
+        assert_eq!(*lock(&rig.pane), None, "the start could not say the pane");
+        let agent_pane = PaneId(rig.server().sessions[0].pane_ids[0]);
+
+        // Reconnected: the pane is asked of the host, then a second window's
+        // pane appears, and the key still goes to the agent's own.
+        let link = rig.agent_link().await;
+        let found = rig
+            .access
+            .pane_of_on(&link, &made.key)
+            .await
+            .unwrap()
+            .expect("the session's one pane");
+        assert_eq!(found, agent_pane);
+        {
+            let mut state = rig.host.state();
+            let extra = state.server.next_pane;
+            state.server.next_pane += 1;
+            state.server.sessions[0].pane_ids.push(extra);
+        }
+        rig.access
+            .send_on(&link, &made.key, found, CancelKey::Escape)
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.server().pane_keys,
+            [(agent_pane.0, "Escape".to_owned())]
+        );
     }
 }

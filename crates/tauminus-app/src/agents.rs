@@ -716,11 +716,21 @@ impl AgentSessions {
     /// # Errors
     /// [`AgentError::NotFound`] and the runtime's.
     pub async fn cancel(&self, key: &SessionKey) -> Result<(), AgentError> {
-        let (cli, pane) = {
+        let (cli, mut pane) = {
             let book = self.book();
             let record = book.records.get(key).ok_or(AgentError::NotFound)?;
             (record.cli, record.pane)
         };
+        // A start that could not say which pane is the agent's left it
+        // unknown. The host is asked now, after the key is verified, and the
+        // answer is kept so it is not asked again. A cancel is never sent to
+        // "the active pane": without a pane the runtime refuses.
+        if pane.is_none()
+            && let Ok(Some(found)) = self.runtime.locate_pane(key).await
+        {
+            pane = Some(found);
+            let _ = self.update(key, |record| record.pane = Some(found));
+        }
         Ok(self.runtime.cancel(key, cli, pane).await?)
     }
 

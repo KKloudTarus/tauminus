@@ -155,6 +155,13 @@ impl AgentTmux for Tmux {
         self.discards.lock().unwrap().push(session.clone());
         Box::pin(async { Ok(()) })
     }
+
+    fn pane_of<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+        Box::pin(async { Ok(Some(PaneId(7))) })
+    }
 }
 
 struct World {
@@ -1113,4 +1120,10 @@ async fn a_retry_that_adopts_one_session_leaves_the_entry_of_the_other() {
     // Two sessions, two rows, and nothing was started on top of them.
     assert_eq!(tmux.starts.lock().unwrap().len(), 2);
     assert_eq!(sessions.rows().len(), 2);
+}
+
+#[tokio::test]
+async fn the_runtime_asks_the_host_for_the_pane_of_a_key() {
+    let world = world();
+    assert_eq!(world.runtime.locate_pane(&key()).await, Ok(Some(PaneId(7))));
 }

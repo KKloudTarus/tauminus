@@ -266,7 +266,7 @@ impl TmuxSessions {
                     .create_tmux_session(&login.host, &connection, name, folder, token, None, &sent)
                     .await
                 {
-                    Ok(identity) => identity,
+                    Ok((identity, _)) => identity,
                     // The reply was lost or cannot be read: the session may
                     // exist. Ask again; what cannot be settled stays the error.
                     Err(

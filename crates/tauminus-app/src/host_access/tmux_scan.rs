@@ -8,7 +8,7 @@ use tauminus_domain::agent_launch::LaunchToken;
 use tauminus_domain::{
     Acted, CreateError, HostRef, PaneId, Probe, ProbeError, RuntimeId, RuntimeInstance, SessionKey,
     SessionName, SessionVerdict, TmuxVersion, judge, read_action, read_by_token, read_created,
-    read_probe,
+    read_created_with_pane, read_probe,
 };
 
 use crate::connections::LiveKey;
@@ -34,6 +34,10 @@ const FORMAT_PROBE_SERVER: &str = "P #{pid} #{start_time} #{session_id} #{sessio
 const FORMAT_PROBE_VERSION: &str = "V #{version}";
 const FORMAT_PROBE_WINDOWS: &str = "W #{window_id} #{window_panes}";
 const FORMAT_CREATED: &str = "P #{pid} #{start_time} #{session_id} #{session_created}";
+/// The reply of an agent's create also names the pane its program runs in, so
+/// the pane's identity needs no second look.
+const FORMAT_CREATED_AGENT: &str =
+    "P #{pid} #{start_time} #{session_id} #{session_created} #{pane_id}";
 const FORMAT_LISTED: &str =
     "S #{pid} #{start_time} #{session_id} #{session_created} #{TAUMINUS_SESSION}";
 
@@ -153,7 +157,11 @@ fn new_session_args(
         "-d",
         "-P",
         "-F",
-        FORMAT_CREATED,
+        if launch.is_some() {
+            FORMAT_CREATED_AGENT
+        } else {
+            FORMAT_CREATED
+        },
         "-s",
         name.as_str(),
         "-e",
@@ -323,7 +331,7 @@ impl SshHosts {
         token: &str,
         launch: Option<&Launch<'_>>,
         sent: &Arc<AtomicBool>,
-    ) -> Result<TmuxSessionIdentity, TmuxError> {
+    ) -> Result<(TmuxSessionIdentity, Option<PaneId>), TmuxError> {
         check_create_request(token, folder)?;
         if let Some(launch) = launch {
             check_launch(launch)?;
@@ -359,11 +367,21 @@ impl SshHosts {
         if output.truncated {
             return Err(unreadable());
         }
-        match read_created(name, output.code, text) {
-            Ok((instance, runtime_id, created_seconds)) => Ok(TmuxSessionIdentity {
-                key: SessionKey::new(HostRef::Saved(host.clone()), instance, runtime_id),
-                created_seconds,
-            }),
+        let made = if launch.is_some() {
+            read_created_with_pane(name, output.code, text)
+                .map(|(instance, id, created, pane)| (instance, id, created, Some(PaneId(pane))))
+        } else {
+            read_created(name, output.code, text)
+                .map(|(instance, id, created)| (instance, id, created, None))
+        };
+        match made {
+            Ok((instance, runtime_id, created_seconds, pane)) => Ok((
+                TmuxSessionIdentity {
+                    key: SessionKey::new(HostRef::Saved(host.clone()), instance, runtime_id),
+                    created_seconds,
+                },
+                pane,
+            )),
             Err(CreateError::Duplicate) => Err(TmuxError::NameTaken(name.as_str().to_owned())),
             Err(CreateError::Refused) => {
                 Err(TmuxError::Refused("tmux did not create the session".into()))
@@ -629,17 +647,18 @@ impl SshHosts {
                 sent,
             )
             .await;
-        let identity = match created {
-            Ok(identity) => identity,
+        let (identity, mut pane) = match created {
+            Ok(made) => made,
             // Nothing was sent before the request reached the channel, so
             // there is nothing to look for: a refusal or a failed version
-            // check stands.
+            // check stands. A session found by its token has its pane read.
             Err(
                 error
                 @ (TmuxError::CheckFailed(_) | TmuxError::Refused(_) | TmuxError::Unconfirmed),
-            ) if sent.load(std::sync::atomic::Ordering::SeqCst) => {
-                self.settle_start(host, connection, start, error).await?
-            }
+            ) if sent.load(std::sync::atomic::Ordering::SeqCst) => (
+                self.settle_start(host, connection, start, error).await?,
+                None,
+            ),
             Err(other) => return Err(other),
         };
         tokio::time::sleep(AGENT_SETTLE).await;
@@ -658,7 +677,12 @@ impl SshHosts {
         if matches!(probed, Err(TmuxError::Changed(_))) {
             return Err(TmuxError::Refused("the agent exited at once".into()));
         }
-        let pane = self.agent_pane(host, connection, &identity).await;
+        // The pane came in the reply that made the session; a session found by
+        // its token has it read, and a read the host cannot answer leaves it
+        // unknown, which a cancel settles by asking again.
+        if pane.is_none() {
+            pane = self.agent_pane(host, connection, &identity).await;
+        }
         Ok((identity, pane))
     }
 
@@ -869,6 +893,30 @@ impl SshHosts {
         .await
     }
 
+    /// The one pane of the session `key` names over `link`, under the same
+    /// race, after the key is verified. `None` for a session with several
+    /// panes or one the host cannot list.
+    pub(crate) async fn pane_of_on(
+        &self,
+        link: &AgentLink,
+        key: &SessionKey,
+    ) -> Result<Option<PaneId>, TmuxError> {
+        let sent = Arc::new(AtomicBool::new(false));
+        interruptible(&sent, link.revoked(), link.sign_in_changed(), async {
+            let probe = self
+                .probe_tmux_session(&link.host, &link.connection, key, None)
+                .await?;
+            let identity = TmuxSessionIdentity {
+                key: key.clone(),
+                created_seconds: probe.created,
+            };
+            Ok(self
+                .agent_pane(&link.host, &link.connection, &identity)
+                .await)
+        })
+        .await
+    }
+
     /// Ends the session `key` names over `link`, under the same race.
     pub(crate) async fn discard_on(
         &self,
@@ -960,6 +1008,16 @@ impl AgentTmux for SshHosts {
         Box::pin(async move {
             let link = self.agent_link(&session.host).await?;
             self.discard_on(&link, session).await.map_err(agent_error)
+        })
+    }
+
+    fn pane_of<'a>(
+        &'a self,
+        session: &'a SessionKey,
+    ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
+        Box::pin(async move {
+            let link = self.agent_link(&session.host).await?;
+            self.pane_of_on(&link, session).await.map_err(agent_error)
         })
     }
 
@@ -1488,7 +1546,9 @@ mod tests {
             name: &SessionName,
             reply: (Option<i32>, String),
         ) -> TmuxSessionIdentity {
-            let (instance, id, created_seconds) = read_created(name, reply.0, &reply.1)
+            let (instance, id, created_seconds) = read_created_with_pane(name, reply.0, &reply.1)
+                .map(|(instance, id, created, _)| (instance, id, created))
+                .or_else(|_| read_created(name, reply.0, &reply.1))
                 .unwrap_or_else(|e| panic!("{e}: {:?}", reply.1));
             TmuxSessionIdentity {
                 key: SessionKey::new(HostRef::Saved(HostId::parse("web").unwrap()), instance, id),
@@ -1842,12 +1902,17 @@ mod tests {
             Some(&launch),
         );
         let command = created_tmux_command(args.iter().map(String::as_str)).unwrap();
-        let identity = real.identity(&name, real.sh(&command, &[]).await);
+        let created = real.sh(&command, &[]).await;
+        let identity = real.identity(&name, created.clone());
         let id = identity.key.runtime_id.as_str().to_owned();
 
-        // The pane the app reads for the session is the agent's.
+        // The reply that made the session names the agent's pane, and it is
+        // the pane a later read of the session's panes finds: no second look
+        // is needed, and a lost one can be made again.
+        let (.., made_pane) = read_created_with_pane(&name, created.0, &created.1).unwrap();
         let reply = real.sh(&agent_pane_command(&identity).unwrap(), &[]).await;
         let pane = read_agent_pane(reply.0, &reply.1).unwrap_or_else(|| panic!("{reply:?}"));
+        assert_eq!(made_pane, pane.0);
 
         // A second window whose pane is the active one.
         real.tmux(&[
@@ -2270,9 +2335,11 @@ mod tests {
                 .await
                 .unwrap();
             let reply = String::from_utf8_lossy(&run.stdout).into_owned();
-            let (_, id, _) = read_created(&name, run.status.code(), &reply)
+            // The reply that made the session also names its pane.
+            let (_, id, _, pane) = read_created_with_pane(&name, run.status.code(), &reply)
                 .unwrap_or_else(|e| panic!("{e}: {reply:?}"));
             assert!(id.as_str().starts_with('$'));
+            assert_eq!(pane, 0, "the first pane of a new server");
             let env = std::path::PathBuf::from(format!("{}.env", out.display()));
             for _ in 0..100 {
                 if env.exists() {

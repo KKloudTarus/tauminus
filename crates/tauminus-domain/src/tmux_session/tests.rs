@@ -376,6 +376,40 @@ fn a_created_session_is_read_from_exactly_one_line() {
 }
 
 #[test]
+fn a_created_session_with_its_pane_is_read_from_one_line_and_nothing_else() {
+    let name = SessionName::parse("work").unwrap();
+    let (instance, id, created, pane) =
+        read_created_with_pane(&name, Some(0), "P 4242 1700000000 $7 1700000009 %12\n").unwrap();
+    assert_eq!(instance, RuntimeInstance::tmux(4242, 1_700_000_000));
+    assert_eq!((id.as_str(), created, pane), ("$7", 1_700_000_009, 12));
+    assert_eq!(
+        read_created_with_pane(&name, Some(1), "duplicate session: work\n"),
+        Err(CreateError::Duplicate)
+    );
+    for (code, text) in [
+        (Some(0), "P 4242 1700000000 $7 1700000009\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 12\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %012\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %-1\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %1 %2\n"),
+        (Some(0), "P 4242 1700000000 $7 1700000009 %12"),
+        (
+            Some(0),
+            "P 4242 1700000000 $7 1700000009 %12\nP 1 2 $3 4 %5\n",
+        ),
+        (Some(1), "P 4242 1700000000 $7 1700000009 %12\n"),
+        (None, "P 4242 1700000000 $7 1700000009 %12\n"),
+    ] {
+        assert_eq!(
+            read_created_with_pane(&name, code, text),
+            Err(CreateError::Refused),
+            "{code:?} {text:?}"
+        );
+    }
+}
+
+#[test]
 fn a_tmux_session_id_is_a_dollar_and_a_canonical_decimal() {
     for ok in ["$0", "$7", "$12345", "$18446744073709551615"] {
         assert_eq!(tmux_session_id(ok).unwrap().as_str(), ok);
