@@ -5,7 +5,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import { EditorStore } from "@/features/editor/editor-store.ts";
-import { isProd } from "@/features/hosts/hosts-store.ts";
+import { editorPolicy } from "@/features/editor/policy.ts";
 import { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import { inspectorClient, gitClient } from "@/ipc/index.ts";
 
@@ -113,19 +113,9 @@ const shell = new AppShell({
   settings: settingsStore,
 });
 // Holds the open files; CodeMirror itself loads on the first one. It reads the
-// auto save setting and each host's policy when a save would start.
-const editor = new EditorStore(undefined, {
-  autoSave: () => shell.settings.autoSave,
-  hostManual: (hostId) => {
-    if (hostId === null) return undefined;
-    const host = shell.hosts.getSnapshot().view.hosts.find((h) => h.id === hostId);
-    if (!host) return "The host's policy is not known here, so this file saves by hand.";
-    if (isProd(host)) return `${host.label} is a production host, so it never auto saves.`;
-    if (host.guarded) return `${host.label} is guarded, so it saves by hand.`;
-    return undefined;
-  },
-  watch: (changed) => shell.hosts.subscribe(changed),
-});
+// auto save setting and each host's policy when a save would start, and
+// watches both.
+const editor = new EditorStore(undefined, editorPolicy(shell));
 // The theme and the other appearance settings apply before the first paint.
 await shell.settings.load();
 // The old saved workspaces move into `state.db` once. Then the tabs the

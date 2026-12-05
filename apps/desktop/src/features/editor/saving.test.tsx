@@ -395,3 +395,36 @@ it("Escape leaves Save as and goes back to the text", async () => {
   await expect.element(textbox("locked.txt")).toHaveFocus();
   await expect.element(editor).toBeVisible();
 });
+
+it("saves unsaved text by itself once it may, when the guard goes or auto save turns on, without another edit", async () => {
+  const f = await fixture(undefined, {
+    autoSave: true,
+    hostManual: "web is guarded, so it saves by hand.",
+  });
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  await pastDelay();
+  expect(f.client.write).not.toHaveBeenCalled();
+  await expect.element(manualSave()).toBeVisible();
+
+  // The guard goes: the host list says so, and the text saves after the delay.
+  f.settings.hostManual = undefined;
+  f.policyChanged();
+  await expect.element(manualSave()).not.toBeInTheDocument();
+  await expect.poll(() => f.text("notes.txt"), { timeout: 3000 }).toBe("list ()");
+  expect(vi.mocked(f.client.write).mock.calls[0]?.[4]).toMatchObject({ auto: true });
+
+  // Auto save off, more text, then on again: turning it on saves the text.
+  f.settings.autoSave = false;
+  f.policyChanged();
+  await userEvent.keyboard("!");
+  await pastDelay();
+  expect(f.client.write).toHaveBeenCalledTimes(1);
+  await expect.element(pill("Unsaved")).toBeVisible();
+  f.settings.autoSave = true;
+  f.policyChanged();
+  await expect.poll(() => f.text("notes.txt"), { timeout: 3000 }).toBe("list ()!");
+  expect(vi.mocked(f.client.write).mock.calls[1]?.[4]).toMatchObject({ auto: true });
+});

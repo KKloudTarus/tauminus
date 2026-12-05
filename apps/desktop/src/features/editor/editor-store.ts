@@ -373,9 +373,18 @@ export class EditorStore {
     return next ?? docs;
   }
 
-  /** Tells React when the setting or a host's policy changed what a document shows. */
+  /**
+   * Tells React when the setting or a host's policy changed what a document
+   * shows. A document with unsaved text that may save by itself now starts
+   * its wait without another edit.
+   */
   #refresh(): void {
     if (this.#withPolicy(this.#snapshot.docs) !== this.#snapshot.docs) this.#set({});
+    for (const doc of this.#snapshot.docs.values()) {
+      if (doc.dirty && doc.autoSave === true && !doc.saving && !this.#timers.has(doc.projectId)) {
+        this.#schedule(doc.projectId);
+      }
+    }
   }
 
   #doc(projectId: string, change: Partial<EditorDoc>, generation?: number): void {
