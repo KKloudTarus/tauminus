@@ -3198,6 +3198,17 @@ fn parse_discovery(family: OsFamily, out: &ExecOutput) -> Result<(Repo, [HostPat
     ))
 }
 
+fn parse_git_bool(value: Option<&str>) -> Option<bool> {
+    let Some(value) = value else {
+        return Some(true);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => Some(true),
+        "" | "false" | "no" | "off" => Some(false),
+        _ => value.parse::<i64>().ok().map(|number| number != 0),
+    }
+}
+
 #[derive(Default)]
 struct ConversionConfig {
     autocrlf: Option<&'static str>,
@@ -3206,12 +3217,25 @@ struct ConversionConfig {
 }
 
 impl ConversionConfig {
+    fn unavailable() -> GitError {
+        GitError::Unavailable(
+            "Git content conversion configuration could not be safely read".into(),
+        )
+    }
+
+    fn rejected_by_git(out: &ExecOutput) -> bool {
+        // Git can validate these settings during discovery, before the snapshot exists.
+        out.code == Some(128)
+            && out.stderr.split(|byte| *byte == b'\n').any(|line| {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                line == b"error: missing value for 'core.checkroundtripencoding'"
+                    || (line.starts_with(b"fatal: bad boolean config value '")
+                        && line.ends_with(b"' for 'core.autocrlf'"))
+            })
+    }
+
     fn parse(out: &ExecOutput) -> Result<Self, GitError> {
-        let invalid = || {
-            GitError::Unavailable(
-                "Git content conversion configuration could not be safely read".into(),
-            )
-        };
+        let invalid = Self::unavailable;
         if !out.stderr.is_empty()
             || !matches!(
                 (out.code, out.stdout.is_empty()),
@@ -3229,14 +3253,14 @@ impl ConversionConfig {
                 .map_or((entry, None), |(key, value)| (key, Some(value)));
             match key {
                 "core.autocrlf" => {
-                    config.autocrlf = Some(
-                        match value.unwrap_or("true").to_ascii_lowercase().as_str() {
-                            "true" | "yes" | "on" | "1" => "true",
-                            "false" | "no" | "off" | "0" => "false",
-                            "input" => "input",
-                            _ => return Err(invalid()),
-                        },
-                    );
+                    config.autocrlf =
+                        Some(if value.is_some_and(|s| s.eq_ignore_ascii_case("input")) {
+                            "input"
+                        } else if parse_git_bool(value).ok_or_else(invalid)? {
+                            "true"
+                        } else {
+                            "false"
+                        });
                 }
                 "core.eol" => {
                     config.eol = Some(
@@ -3249,12 +3273,19 @@ impl ConversionConfig {
                     );
                 }
                 "core.checkroundtripencoding" => {
-                    let value = value.ok_or_else(invalid)?;
-                    if value.is_empty() || !value.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+                    let encodings = value
+                        .ok_or_else(invalid)?
+                        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                        .filter(|token| !token.is_empty())
+                        .collect::<Vec<_>>();
+                    if !encodings
+                        .iter()
+                        .all(|token| token.bytes().all(|byte| byte.is_ascii_graphic()))
                     {
                         return Err(invalid());
                     }
-                    config.check_roundtrip_encoding = Some(value.to_owned());
+                    // A canonical list also keeps whitespace control characters out of SSH argv.
+                    config.check_roundtrip_encoding = Some(encodings.join(","));
                 }
                 _ => return Err(invalid()),
             }
@@ -3290,11 +3321,12 @@ fn configured_filters(out: &ExecOutput) -> Result<(BTreeSet<String>, BTreeSet<St
         return Err(invalid());
     }
     let mut names = BTreeSet::new();
-    let mut clean = HashMap::<&str, (bool, bool)>::new();
+    let mut drivers = HashMap::<&str, (bool, bool, bool)>::new();
+    // Git emits records from lowest to highest precedence.
     for entry in nul_records(out).ok_or_else(invalid)? {
         let mut fields = entry.splitn(2, |byte| *byte == b'\n');
         let key = fields.next().ok_or_else(invalid)?;
-        let value = fields.next().unwrap_or_default();
+        let value = fields.next();
         let key = std::str::from_utf8(key).map_err(|_| invalid())?;
         if key == "core.worktree" {
             return Err(GitError::Unavailable(
@@ -3310,16 +3342,23 @@ fn configured_filters(out: &ExecOutput) -> Result<(BTreeSet<String>, BTreeSet<St
             })
             .ok_or_else(invalid)?;
         add_filter(&mut names, name)?;
-        let (clean_enabled, process_enabled) = clean.entry(name).or_default();
+        let (clean, process, required) = drivers.entry(name).or_default();
         match property {
-            "clean" => *clean_enabled = !value.is_empty(),
-            "process" => *process_enabled = !value.is_empty(),
+            "clean" => *clean = value.is_some_and(|bytes| !bytes.is_empty()),
+            "process" => *process = value.is_some_and(|bytes| !bytes.is_empty()),
+            "required" => {
+                let value = value
+                    .map(std::str::from_utf8)
+                    .transpose()
+                    .map_err(|_| invalid())?;
+                *required = parse_git_bool(value).ok_or_else(invalid)?;
+            }
             _ => (),
         }
     }
-    let active = clean
+    let active = drivers
         .into_iter()
-        .filter(|(_, (clean, process))| *clean || *process)
+        .filter(|(_, (clean, process, required))| *clean || *process || *required)
         .map(|(name, _)| name.to_owned())
         .collect();
     Ok((names, active))
@@ -4211,6 +4250,8 @@ fn check(output: ExecOutput, accept_one: bool) -> Result<ExecOutput, GitError> {
         Ok(output)
     } else if is_not_a_repository(output.code, &output.stderr) {
         Err(GitError::NotARepository)
+    } else if ConversionConfig::rejected_by_git(&output) {
+        Err(ConversionConfig::unavailable())
     } else {
         Err(GitError::CommandFailed {
             code: output.code,

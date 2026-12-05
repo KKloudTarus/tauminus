@@ -434,6 +434,34 @@ fn clean_filter_configuration_uses_effective_values_independently_of_other_prope
     assert_eq!(active, BTreeSet::from(["clean".into(), "process".into()]));
 }
 
+#[test]
+fn round18_required_filters_are_active_without_helpers() {
+    let (all, active) = configured_filters(&ok(
+        b"filter.flag.required\0filter.numeric.required\n-1\0filter.override.required\nYES\0filter.override.required\nfalse\0filter.empty.required\n\0filter.zero.required\n0\0",
+    ))
+    .unwrap();
+    assert_eq!(
+        all,
+        BTreeSet::from([
+            "empty".into(),
+            "flag".into(),
+            "numeric".into(),
+            "override".into(),
+            "zero".into(),
+        ])
+    );
+    assert_eq!(active, BTreeSet::from(["flag".into(), "numeric".into()]));
+    for malformed in [b"maybe".as_slice(), b"\xff"] {
+        let mut raw = b"filter.invalid.required\n".to_vec();
+        raw.extend_from_slice(malformed);
+        raw.push(0);
+        assert!(matches!(
+            configured_filters(&ok(&raw)),
+            Err(GitError::Unavailable(_))
+        ));
+    }
+}
+
 #[tokio::test]
 async fn output_cap_with_exit_one_is_only_accepted_after_intentional_stop() {
     for stopped_at_cap in [true, false] {
@@ -943,7 +971,7 @@ async fn round17_snapshots_use_effective_builtin_conversion_config() {
         ("core.eol=", "core.eol=crlf"),
         (
             "core.checkRoundtripEncoding=",
-            "core.checkRoundtripEncoding=UTF-16, SHIFT-JIS",
+            "core.checkRoundtripEncoding=UTF-16,SHIFT-JIS",
         ),
     ] {
         assert!(
@@ -956,16 +984,50 @@ async fn round17_snapshots_use_effective_builtin_conversion_config() {
     }
 }
 
+#[test]
+fn round18_conversion_config_canonicalizes_git_values() {
+    for (raw, expected) in [
+        ("core.autocrlf", "core.autocrlf=true"),
+        ("core.autocrlf\n", "core.autocrlf=false"),
+        ("core.autocrlf\n2", "core.autocrlf=true"),
+        ("core.autocrlf\n-1", "core.autocrlf=true"),
+        ("core.autocrlf\n+0", "core.autocrlf=false"),
+        ("core.autocrlf\nInPuT", "core.autocrlf=input"),
+    ] {
+        let config = ConversionConfig::parse(&ok(format!("{raw}\0").as_bytes())).unwrap();
+        assert!(config.args().eq(["-c", expected]), "{raw:?}");
+    }
+    for (value, expected) in [
+        ("", ""),
+        (",", ""),
+        ("\t", ""),
+        ("   \t  ", ""),
+        ("UTF-8\tSHIFT-JIS", "UTF-8,SHIFT-JIS"),
+        ("UTF-16\n, UTF-8", "UTF-16,UTF-8"),
+        ("UTF-8\u{000c}SHIFT-JIS", "UTF-8,SHIFT-JIS"),
+    ] {
+        let raw = format!("core.checkroundtripencoding\n{value}\0");
+        let config = ConversionConfig::parse(&ok(raw.as_bytes())).unwrap();
+        assert!(
+            config.args().eq([
+                "-c".into(),
+                format!("core.checkRoundtripEncoding={expected}")
+            ]),
+            "{value:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn round17_invalid_builtin_conversion_config_refuses_status() {
     for config in [
-        ok(b"core.autocrlf\nsometimes\0"),
+        ok(b"core.autocrlf\nmaybe\0"),
         ok(b"core.eol\r\0"),
         ok(b"core.eol\0"),
         ok(b"core.eol\ncr\0"),
         ok(b"core.checkroundtripencoding\0"),
-        ok(b"core.checkroundtripencoding\n\0"),
-        ok(b"core.checkroundtripencoding\nUTF-16\nUTF-8\0"),
+        ok(b"core.checkroundtripencoding\nUTF-16\x1fUTF-8\0"),
+        ok("core.checkroundtripencoding\nUTF-16\u{00a0}UTF-8\0".as_bytes()),
         ok(b"core.autocrlf\ntrue"),
         output(0, b"core.autocrlf\ntrue\0", b"warning"),
         output(2, b"", b""),

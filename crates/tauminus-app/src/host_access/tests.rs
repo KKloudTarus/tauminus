@@ -3819,6 +3819,149 @@ async fn round16_global_attributes_preserve_builtin_conversion() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn round18_required_filter_without_clean_or_process_helper() {
+    use crate::GitError;
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope, RefreshTrigger},
+    };
+
+    let repo = SavedGitFixture::new("r18-required").await;
+    let root = &repo.root;
+    let home = &repo.home;
+    let global = home.join(".gitconfig");
+    let file = root.join("norm.txt");
+    std::fs::write(root.join(".gitattributes"), "norm.txt filter=missing\n").unwrap();
+    std::fs::write(&file, "before\n").unwrap();
+    repo.git(&["add", ".gitattributes", "norm.txt"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    repo.git(&["config", "filter.missing.smudge", "touch helper-ran"])
+        .await;
+    let git = &repo.git;
+    let scope = &repo.scope;
+    let id = ProjectId::home();
+
+    for (required, available) in [("true", false), ("maybe", false), ("true", true)] {
+        if available {
+            repo.git(&["config", "--local", "filter.missing.required", "false"])
+                .await;
+        }
+        std::fs::write(
+            &global,
+            format!("[filter \"missing\"]\n required = {required}\n"),
+        )
+        .unwrap();
+        std::fs::File::open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let native_status = tokio::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(root)
+            .args(["--no-optional-locks", "status", "--porcelain"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            native_status.status.code(),
+            Some(if available { 0 } else { 128 })
+        );
+        assert!(native_status.stdout.is_empty(), "{native_status:?}");
+
+        let status = git.status(&id, scope, RefreshTrigger::Manual).await;
+        if available {
+            assert_eq!(status.unwrap().status.entries.as_slice(), []);
+        } else {
+            assert!(
+                matches!(status, Err(GitError::Unavailable(_))),
+                "{status:?}"
+            );
+        }
+        for diff_scope in [DiffScope::Unstaged, DiffScope::Head] {
+            let diff = git.diff(&id, scope, "norm.txt", diff_scope).await;
+            if available {
+                assert!(matches!(diff.unwrap().content, DiffContent::Empty));
+            } else {
+                assert!(matches!(diff, Err(GitError::Unavailable(_))), "{diff:?}");
+            }
+        }
+        assert!(!root.join("helper-ran").exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round18_conversion_config_matches_native_git() {
+    use crate::GitError;
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope, RefreshTrigger},
+    };
+
+    let repo = SavedGitFixture::new("r18-conversion").await;
+    let root = &repo.root;
+    repo.git(&["config", "core.autocrlf", "true"]).await;
+    let config_path = root.join(".git/config");
+    let original_config = std::fs::read_to_string(&config_path).unwrap();
+    let file = root.join("norm.txt");
+    std::fs::write(&file, b"before\r\n").unwrap();
+    repo.git(&["add", "norm.txt"]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    assert_eq!(repo.git(&["show", "HEAD:norm.txt"]).await, b"before\n");
+    std::fs::File::open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+
+    let git = &repo.git;
+    let scope = &repo.scope;
+    let id = ProjectId::home();
+    for (autocrlf, encodings, clean) in [
+        ("", " = \"\"", Some(false)),
+        ("2", r#" = "UTF-8\tSHIFT-JIS""#, Some(true)),
+        ("maybe", " = \"\"", None),
+        ("false", "", None),
+    ] {
+        std::fs::write(
+            &config_path,
+            format!("{original_config}\n[core]\n autocrlf = {autocrlf}\n checkRoundtripEncoding{encodings}\n"),
+        )
+        .unwrap();
+        let native_status = tokio::process::Command::new("git")
+            .current_dir(root)
+            .args(["--no-optional-locks", "status", "--porcelain"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            native_status.status.code(),
+            Some(if clean.is_some() { 0 } else { 128 })
+        );
+
+        let status = git.status(&id, scope, RefreshTrigger::Manual).await;
+        if let Some(clean) = clean {
+            assert_eq!(native_status.stdout.is_empty(), clean, "{native_status:?}");
+            assert_eq!(status.unwrap().status.entries.is_empty(), clean);
+        } else {
+            assert!(
+                matches!(status, Err(GitError::Unavailable(_))),
+                "{status:?}"
+            );
+        }
+        for diff_scope in [DiffScope::Unstaged, DiffScope::Head] {
+            let diff = git.diff(&id, scope, "norm.txt", diff_scope).await;
+            if let Some(clean) = clean {
+                assert_eq!(matches!(diff.unwrap().content, DiffContent::Empty), clean);
+            } else {
+                assert!(matches!(diff, Err(GitError::Unavailable(_))), "{diff:?}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn round17_global_autocrlf_and_repo_override_preserve_clean_reads() {
     use tauminus_domain::{
         ProjectId,
