@@ -4537,3 +4537,63 @@ async fn every_ordering_of_swaps_and_rotations_of_visible_windows_ends_with_each
 }
 
 const VISIBLE_LENGTH: u32 = 4;
+
+/// The person detaches while the command queue is full and a pane has input
+/// waiting for its first capture. The runtime has one thread, so the reader
+/// cannot drain the queue while this fills it. No reference to the client is
+/// kept here: retirement drops the last one, as in the app.
+#[tokio::test]
+async fn a_detach_with_a_full_queue_ends_the_panes_and_returns_their_slots() {
+    let before = alive_tasks();
+    let world = two_windows();
+    let opened = world.open().await.unwrap();
+    world.tmux.state().hold_capture = true;
+    let sink = Sink::default();
+    let id = world
+        .tmuxes
+        .attach_window(
+            opened.control,
+            WindowId(1),
+            PaneId(1),
+            TerminalSize::default(),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    world.sessions.write(id, "typed\r".into()).await.unwrap();
+    // The keys task has the input and waits for the first capture.
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(world.sessions.open_count(), 1);
+    // Fill the queue: nothing drains it while this does not await.
+    {
+        let outgoing = lock(&world.tmuxes.controls)[&opened.control]
+            .outgoing
+            .clone();
+        while outgoing
+            .try_send(Outgoing::Command(
+                TmuxCommand::Size { cols: 80, rows: 24 },
+                None,
+            ))
+            .is_ok()
+        {}
+        assert!(
+            outgoing
+                .try_send(Outgoing::Command(TmuxCommand::Detach, None))
+                .is_err()
+        );
+    }
+    // The detach cannot queue its command, so the client is retired.
+    world.tmuxes.detach(opened.control).unwrap();
+    assert!(!lock(&world.tmuxes.controls).contains_key(&opened.control));
+    until("the pane session ends and its slot is back", || {
+        world.sessions.open_count() == 0 && !lock(&sink.exits).is_empty()
+    })
+    .await;
+    // Nothing typed reached tmux, and no task of the client is left.
+    world.tmux.state().release.notify_one();
+    assert!(world.tmux.state().keys.is_empty());
+    drop(world);
+    until("no task is left", || alive_tasks() <= before).await;
+}

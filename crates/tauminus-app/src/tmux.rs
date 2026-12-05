@@ -1142,14 +1142,19 @@ impl TmuxSessions {
     }
 
     /// Closes a local control connection whose result never reached its view.
+    /// Its panes end here, with the map's reference still in hand: the reader
+    /// ends them too when it learns the link is gone, but only if the client
+    /// is still alive then, and this was its last reference.
     pub fn retire(&self, id: ControlId) {
         if let Some(control) = lock(&self.controls).remove(&id) {
+            control.end_panes(&TerminalEvent::Exited { code: None });
             control.terminator.terminate();
         }
     }
 
     pub fn retire_all(&self) {
         for (_, control) in std::mem::take(&mut *lock(&self.controls)) {
+            control.end_panes(&TerminalEvent::Exited { code: None });
             control.terminator.terminate();
         }
         lock(&self.open).clear();
@@ -1171,6 +1176,16 @@ impl TmuxSessions {
 }
 
 impl Control {
+    /// Ends every pane's showing: its session ends and gives its slot back,
+    /// and whoever waits for its first capture is released. Under the tracking
+    /// lock, so no attach pins a pane between the ending and the next one.
+    fn end_panes(&self, event: &TerminalEvent) {
+        let _tracking = lock(&self.extras);
+        for (_, pane) in lock(&self.panes).drain() {
+            pane.end(event.clone());
+        }
+    }
+
     /// Sends a command and waits for its reply.
     async fn ask(&self, command: TmuxCommand) -> Result<Vec<String>, TmuxError> {
         let (tx, rx) = oneshot::channel();
@@ -1961,13 +1976,11 @@ impl Reader {
 
     fn finish(self, reason: Option<String>, lost: bool) {
         if let Some(control) = self.control.upgrade() {
-            for (_, pane) in lock(&control.panes).drain() {
-                pane.end(if lost {
-                    TerminalEvent::Lost
-                } else {
-                    TerminalEvent::Exited { code: None }
-                });
-            }
+            control.end_panes(&if lost {
+                TerminalEvent::Lost
+            } else {
+                TerminalEvent::Exited { code: None }
+            });
             control.terminator.terminate();
         }
         // Waiting askers learn of the end as their replies drop.
