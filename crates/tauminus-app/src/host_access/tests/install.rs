@@ -244,7 +244,7 @@ async fn a_dispatch_check_that_refuses_after_the_channel_opened_sends_nothing_an
     let (_keep, signal) = watch::channel(false);
     // Allowed while the channel is pending, refused once it is open: only a check made at the
     // dispatch boundary sees the change.
-    let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let denied = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&denied);
     let dispatch: crate::ports::Dispatch = Arc::new(move || {
         let refuse = flag.load(Ordering::SeqCst);
@@ -327,7 +327,7 @@ async fn a_policy_edit_while_the_send_waits_for_queue_room_sends_nothing() {
     let (_keep, signal) = watch::channel(false);
     // Allowed when the send starts to wait, refused when room comes. Nothing wakes the call at
     // the edit, so only a check made as the queue accepts the command sees it.
-    let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let denied = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&denied);
     let dispatch: crate::ports::Dispatch = Arc::new(move || {
         let refuse = flag.load(Ordering::SeqCst);

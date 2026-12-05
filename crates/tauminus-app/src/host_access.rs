@@ -42,6 +42,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -230,6 +231,7 @@ impl PreflightLease {
                 sink,
                 stop,
                 dispatch,
+                None,
             ),
         )
         .await
@@ -1145,6 +1147,34 @@ async fn run_command(
     run_command_with(slots, class, connection, command, cap, timeout, None).await
 }
 
+/// As [`run_command`], and `sent` is set once the exec request was handed to
+/// the channel: from then on the command may run on the host, and a
+/// transport error or a timeout does not say whether it did.
+async fn run_command_noting(
+    slots: &Arc<Semaphore>,
+    class: OpenClass,
+    connection: &Arc<dyn SshConnection>,
+    command: &str,
+    cap: usize,
+    timeout: Duration,
+    sent: &Arc<AtomicBool>,
+) -> Result<ExecOutput, ExecError> {
+    run_command_stoppable(
+        slots,
+        class,
+        connection,
+        command,
+        cap,
+        timeout,
+        None,
+        None,
+        None,
+        Some(sent),
+    )
+    .await
+    .and_then(Sent::finished)
+}
+
 /// As [`run_command`]. With a `sink`, every chunk goes to it and nothing is kept or capped
 /// here: the sink bounds what it holds, and the channel is read to the exit so a long
 /// install is never cut by an output cap. The deadline still ends the call.
@@ -1158,7 +1188,7 @@ async fn run_command_with(
     sink: Option<crate::ports::ExecSink<'_>>,
 ) -> Result<ExecOutput, ExecError> {
     run_command_stoppable(
-        slots, class, connection, command, cap, timeout, sink, None, None,
+        slots, class, connection, command, cap, timeout, sink, None, None, None,
     )
     .await
     .and_then(Sent::finished)
@@ -1207,10 +1237,12 @@ async fn run_command_stoppable(
     sink: Option<crate::ports::ExecSink<'_>>,
     stop: Option<crate::ports::StopSignal>,
     dispatch: Option<crate::ports::Dispatch>,
+    sent: Option<&Arc<AtomicBool>>,
 ) -> Result<Sent, ExecError> {
     let conn = Arc::clone(connection);
     let command = command.to_owned();
-    let declined = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dispatched = sent.map(Arc::clone);
+    let declined = Arc::new(AtomicBool::new(false));
     let declined_in = Arc::clone(&declined);
     let stop_in = stop.clone();
     // Open the channel, then run the command only if the caller still
@@ -1233,7 +1265,13 @@ async fn run_command_stoppable(
                 )
                 .await;
                 match sent {
-                    Sending::Sent => Ok(channel.stream()),
+                    Sending::Sent => {
+                        // From here the command may run, whatever comes back.
+                        if let Some(dispatched) = &dispatched {
+                            dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Ok(channel.stream())
+                    }
                     Sending::Failed(e) => {
                         channel.close().await;
                         Err(e)
@@ -1739,4 +1777,7 @@ mod tests;
 mod herdr_scan;
 mod journal_scan;
 mod tmux_scan;
-pub(crate) use tmux_scan::verified_tmux_attach;
+pub(crate) use tmux_scan::{
+    Attach, Guarded, attach_acknowledgement, attach_refusal, check_create_request,
+    verified_tmux_attach,
+};
