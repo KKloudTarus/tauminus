@@ -12,7 +12,15 @@ import type {
 } from "@/ipc/index.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 
-import { InventoryStore, linkIsUp, rescanReason, scanSummary } from "./inventory-store.ts";
+import {
+  InventoryStore,
+  SEEN_MAX,
+  linkIsUp,
+  lostSessions,
+  rescanReason,
+  scanSummary,
+  sessionKey,
+} from "./inventory-store.ts";
 
 /** A link client the test drives: `emit` sends a status to every watcher of a host. */
 class Links implements HostLinkClient {
@@ -388,5 +396,84 @@ describe("what the tree says", () => {
       }),
     ).toBe("web-1: tmux 3.4 (no server), 1 session; 0 new, 0 unassigned");
     expect(FAKE_SESSIONS).toHaveLength(3);
+  });
+});
+
+/** A client whose scans answer the next view in the list. */
+function scripted(...views: SessionInventoryView[]): SessionInventoryClient {
+  let at = 0;
+  return {
+    get: () => Promise.resolve(view(0)),
+    scan: () => Promise.resolve(views[Math.min(at++, views.length - 1)] ?? view(0)),
+  };
+}
+const key = (i: number) => sessionKey("web", "tmux:1:2", `$${i}`);
+
+const NOTHING = () => {};
+
+describe("sessions that left the host", () => {
+  it("calls a session lost once a good scan listed it and the next good scan does not", async () => {
+    const store = new InventoryStore(
+      scripted(view(1, ["a", "b"]), view(2, ["a"]), view(3, ["a", "b"])),
+    );
+    await store.scan("web");
+    expect(lostSessions(store.state("web"))).toEqual(new Set());
+    await store.scan("web");
+    expect(lostSessions(store.state("web"))).toEqual(new Set([key(1)]));
+    // It is back (the same key): not lost any more.
+    await store.scan("web");
+    expect(lostSessions(store.state("web"))).toEqual(new Set());
+  });
+
+  it("calls none lost before a good scan has read the host, and never a session it never listed", async () => {
+    const store = new InventoryStore(scripted(view(1, ["a"])));
+    expect(lostSessions(store.state("web"))).toEqual(new Set());
+    await store.scan("web");
+    expect(lostSessions(store.state("web"))).toEqual(new Set());
+    expect(store.state("web").seen).toEqual(new Set([key(0)]));
+  });
+
+  it("keeps the sessions as they were and calls none lost while the last scan failed", async () => {
+    const failed = { ...view(2, []), failure: { message: "The host did not answer", atMs: 3 } };
+    const store = new InventoryStore(scripted(view(1, ["a", "b"]), failed));
+    await store.scan("web");
+    await store.scan("web");
+    expect(store.discovery("web")).toEqual({ kind: "failed", message: "The host did not answer" });
+    expect(lostSessions(store.state("web"))).toEqual(new Set());
+  });
+
+  it("calls none lost while a scan runs, since the sessions shown are the last known", async () => {
+    let release: () => void = NOTHING;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let n = 0;
+    const store = new InventoryStore({
+      get: () => Promise.resolve(view(0)),
+      scan: () =>
+        n++ === 0 ? Promise.resolve(view(1, ["a", "b"])) : gate.then(() => view(2, ["a"])),
+    });
+    await store.scan("web");
+    const pending = store.scan("web");
+    expect(lostSessions(store.state("web"))).toEqual(new Set());
+    release();
+    await pending;
+    expect(lostSessions(store.state("web"))).toEqual(new Set([key(1)]));
+  });
+
+  it("remembers at most SEEN_MAX keys, the newest", async () => {
+    const names = Array.from({ length: SEEN_MAX + 5 }, (_, i) => `s${i}`);
+    const store = new InventoryStore(scripted(view(1, names)));
+    await store.scan("web");
+    const seen = store.state("web").seen;
+    expect(seen.size).toBe(SEEN_MAX);
+    expect(seen.has(key(SEEN_MAX + 4))).toBe(true);
+    expect(seen.has(key(0))).toBe(false);
+  });
+
+  it("forgets what a host that left the tree had listed", async () => {
+    const store = new InventoryStore(scripted(view(1, ["a"])));
+    await store.scan("web");
+    store.sync(["web"]);
+    store.sync([]);
+    expect(store.state("web").seen.size).toBe(0);
   });
 });
