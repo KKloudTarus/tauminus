@@ -20,6 +20,15 @@ import { afterEach, expect, it } from "vitest";
 import { filePagerCommand } from "./file-pager.ts";
 
 const windows = process.platform === "win32";
+it("fits long Linux paths and the native reader program through a cooked terminal", async () => {
+  const command = await filePagerCommand(
+    "/" + "project/".repeat(400),
+    "subdir/".repeat(550) + "data",
+    "a".repeat(64),
+  );
+  for (const line of command.split("\n")) expect(line.length).toBeLessThan(4095);
+});
+
 const temporary: string[] = [];
 afterEach(() => {
   for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -50,7 +59,7 @@ function fixture() {
       "sh",
       "tr",
       "uname",
-      ...(process.platform === "linux" ? ["realpath", "stat"] : []),
+      ...(process.platform === "linux" ? ["realpath", "stat", "id"] : []),
     ]) {
       const found = spawnSync("/bin/sh", ["-c", 'command -v "$1"', "sh", name], {
         encoding: "utf8",

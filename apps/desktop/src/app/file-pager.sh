@@ -69,10 +69,7 @@ if [ "$platform" = Linux ] && [ -n "${3:-}" ]; then
     digest=$3
     case "$digest" in *[!0-9a-f]*|'') fail 'Invalid pager helper digest' ;; esac
     [ "${#digest}" -eq 64 ] || fail 'Invalid pager helper digest'
-    reader="$HOME/.tauminus-pager-$digest"
-    [ -f "$reader" ] && [ ! -L "$reader" ] && [ -x "$reader" ] || fail 'Reopen the file to prepare its pager'
-    actual=$(sha256sum < "$reader")
-    [ "${actual%% *}" = "$digest" ] || fail 'Pager helper verification failed'
+    reader=$(locate_reader "$digest") || fail 'Pager helper verification failed'
     "$reader" "$name" || fail 'Cannot snapshot a stable regular project file'
 elif [ "$platform" = Linux ]; then
     archive=true

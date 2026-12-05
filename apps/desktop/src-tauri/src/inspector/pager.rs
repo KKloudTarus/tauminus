@@ -6,16 +6,12 @@ use super::{
 };
 use crate::ipc::{CommandError, ErrorCode};
 use std::{sync::Arc, time::Duration};
-use tauminus_app::ports::{FsError, ProjectFs, TerminalEvent, TerminalInput, TerminalStream};
+use tauminus_app::ports::{TerminalEvent, TerminalInput, TerminalStream};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
 const PROBE: &str = r#"case "$(uname -s)" in Darwin) printf native;; Linux) case "$(tar --version 2>/dev/null)" in *"GNU tar"*) printf native;; *) uname -m;; esac;; *) exit 1;; esac"#;
-const HOME: &str = r#"set -eu
-cd -P "$HOME"
-[ "$(stat -c %u .)" = "$(id -u)" ]
-mode=$(stat -c %a .)
-[ "$((0$mode & 022))" -eq 0 ]
-pwd -P"#;
+const LOCATIONS: &str = include_str!("../../../src/app/pager-location.sh");
+const INSTALL: &str = include_str!("pager-install.sh");
 const AMD: (&str, &[u8]) = (
     "ab83351370d55d73c8326fdac9e97dedb56f6cd93c43d6c9f045ed3bdf75eeca",
     include_bytes!("../../../src/app/pager-native/linux-x86_64.bin"),
@@ -23,6 +19,11 @@ const AMD: (&str, &[u8]) = (
 const ARM: (&str, &[u8]) = (
     "613b1a80a1b3b68b24e711c4bac148f73b6e83e012cbf3d4eedc77b92f8273a3",
     include_bytes!("../../../src/app/pager-native/linux-aarch64.bin"),
+);
+
+const ARMV7: (&str, &[u8]) = (
+    "ee4587b62879f3d5d51cb25107a257362f5c82647eed36af32a6e64eb010a887",
+    include_bytes!("../../../src/app/pager-native/linux-armv7.bin"),
 );
 
 struct ProbeStream(TerminalStream);
@@ -50,7 +51,7 @@ async fn exchange(
         if let Some(connection) = &current.connection {
             let command = format!("sh -c {}", shell_word(script));
             let stream = connection
-                .open_control(&command)
+                .open_stdout_control(&command)
                 .await
                 .map_err(unavailable)?;
             let mut stream = ProbeStream(stream);
@@ -75,20 +76,55 @@ async fn exchange(
 
             return Err(unavailable("The pager host probe failed."));
         }
-        let result = tokio::process::Command::new("sh")
-            .args(["-c", script])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(unavailable)?;
-        if !result.status.success() || result.stdout.len() > 8192 {
-            return Err(unavailable("The local pager probe failed."));
-        }
-        Ok(result.stdout)
+        local_exchange(script, asset).await
     })
     .await
     .map_err(|_| unavailable("The pager host probe timed out."))??;
     String::from_utf8(output).map_err(unavailable)
+}
+
+async fn local_exchange(script: &str, asset: Option<&[u8]>) -> Result<Vec<u8>, CommandError> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut child = tokio::process::Command::new("sh")
+        .args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(unavailable)?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| unavailable("Missing pager input."))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| unavailable("Missing pager output."))?;
+    let write = async move {
+        if let Some(bytes) = asset {
+            stdin.write_all(bytes).await.map_err(unavailable)?;
+        }
+        stdin.shutdown().await.map_err(unavailable)
+    };
+    let read = async move {
+        let mut data = Vec::new();
+        stdout
+            .take(8193)
+            .read_to_end(&mut data)
+            .await
+            .map_err(unavailable)?;
+        if data.len() > 8192 {
+            return Err(unavailable("Pager output exceeded the limit."));
+        }
+        Ok(data)
+    };
+    let ((), data) = tokio::try_join!(write, read)?;
+    if !child.wait().await.map_err(unavailable)?.success() {
+        return Err(unavailable("The local pager probe failed."));
+    }
+    Ok(data)
 }
 
 async fn checked<R: tauri::Runtime>(
@@ -102,9 +138,8 @@ async fn checked<R: tauri::Runtime>(
 }
 
 async fn verify(current: &ResolvedPreview, digest: &str) -> Result<bool, CommandError> {
-    // Only a compile-time digest is inserted. HOME and the filename are single shell arguments.
     let command = format!(
-        r#"f="$HOME/.tauminus-pager-{digest}"; if [ ! -e "$f" ] && [ ! -L "$f" ]; then printf missing; else [ ! -L "$f" ] && [ -f "$f" ] && [ "$(stat -c '%a:%u' "$f")" = "700:$(id -u)" ] && set -- $(sha256sum <"$f") && [ "$1" = '{digest}' ] && printf ready; fi"#
+        "{LOCATIONS}\nif locate_reader {digest} >/dev/null; then printf ready; else printf missing; fi"
     );
     match probe(current, &command).await?.as_str() {
         "missing" => Ok(false),
@@ -130,6 +165,7 @@ pub(crate) async fn inspector_prepare_pager<R: tauri::Runtime>(
     let (digest, bytes) = match probe(&current, PROBE).await?.trim() {
         "native" => return Ok(None),
         "aarch64" => ARM,
+        "armv7l" => ARMV7,
         "x86_64" => AMD,
         _ => {
             return Err(unavailable(
@@ -137,21 +173,12 @@ pub(crate) async fn inspector_prepare_pager<R: tauri::Runtime>(
             ));
         }
     };
-    let home = probe(&current, HOME).await?;
-    let home = home
-        .strip_suffix('\n')
-        .ok_or_else(|| unavailable("Invalid shell home."))?;
-    if !home.starts_with('/') || home.chars().any(char::is_control) {
-        return Err(unavailable("Invalid shell home."));
-    }
     if verify(&current, digest).await? {
         return Ok(Some(digest.into()));
     }
-    let filename = format!(".tauminus-pager-{digest}");
-    let path = format!("{}/{filename}", home.trim_end_matches('/'));
     let target = scope.host.as_deref().unwrap_or("this computer");
     let question = format!(
-        "Install the read-only terminal pager helper on {target}? Tauminus will create {path} for your account."
+        "Install the read-only terminal pager helper on {target}? It will be saved in your home directory, or in a private directory under /tmp or /var/tmp if your home cannot run it."
     );
     let dialog = app.clone();
     let approved = tauri::async_runtime::spawn_blocking(move || {
@@ -179,68 +206,17 @@ pub(crate) async fn inspector_prepare_pager<R: tauri::Runtime>(
     {
         return Err(unavailable("The SSH connection changed."));
     }
-    if probe(&latest, HOME).await? != format!("{home}\n") {
-        return Err(unavailable("The shell home changed."));
-    }
-    if let Some(connection) = &latest.connection {
-        let fs = connection.open_sftp().await.map_err(unavailable)?;
-        let canonical = fs.canonicalize(home).await.map_err(unavailable)?;
-        if canonical != home || fs.canonicalize(".").await.map_err(unavailable)? != home {
-            return Err(unavailable("The SSH shell and SFTP homes differ."));
-        }
-        let script = install_script(home, digest, bytes.len());
-        exchange(&latest, &script, Some(bytes)).await?;
-    } else {
-        publish_local(home, &path, bytes).await?;
-    }
+    let script = install_script(digest, bytes.len());
+    exchange(&latest, &script, Some(bytes)).await?;
     if !verify(&latest, digest).await? {
         return Err(unavailable("The pager reader was not published."));
     }
     Ok(Some(digest.into()))
 }
 
-// The SSH channel supplies exactly the bundled bytes. The private stage and
-// final hard link share a filesystem. link(2) fails if the destination exists.
-fn install_script(home: &str, digest: &str, size: usize) -> String {
-    format!(
-        r#"set -eu
-umask 077
-cd -P "$HOME"
-[ "$(pwd -P)" = {home} ]
-[ "$(stat -c %u .)" = "$(id -u)" ]
-mode=$(stat -c %a .)
-[ "$((0$mode & 022))" -eq 0 ]
-dir=$(mktemp -d .tauminus-pager-stage.XXXXXXXX)
-trap 'rm -f "$dir/reader"; rmdir "$dir"' EXIT
-trap 'exit 1' HUP INT TERM
-head -c {size} > "$dir/reader"
-set -- $(sha256sum < "$dir/reader")
-[ "$1" = '{digest}' ]
-chmod 700 "$dir/reader"
-ln -T "$dir/reader" ".tauminus-pager-{digest}" || [ -e ".tauminus-pager-{digest}" ]"#,
-        home = shell_word(home)
-    )
-}
-
-async fn publish_local(home: &str, path: &str, bytes: &[u8]) -> Result<(), CommandError> {
-    let fs: Arc<dyn ProjectFs> = Arc::new(tauminus_pty::LocalProjectFs::new());
-    let bound = fs.bind_root(home).await.map_err(unavailable)?;
-    let stage_name = format!(
-        "{path}.partial-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(unavailable)?
-            .as_nanos()
-    );
-    let stage = bound
-        .write_staged(&stage_name, bytes, Some(0o700))
-        .await
-        .map_err(unavailable)?;
-    match stage.publish_no_replace(path).await {
-        Ok(()) | Err(FsError::AlreadyExists(_)) => Ok(()),
-        Err(e) => Err(unavailable(e)),
-    }
+// Both preparation and execution use the same directory and digest checks.
+fn install_script(digest: &str, size: usize) -> String {
+    format!("{LOCATIONS}\nset -- {digest} {size}\n{INSTALL}")
 }
 
 #[cfg(test)]
@@ -266,8 +242,10 @@ mod tests {
             .create(&temp)
             .unwrap();
         let home = temp.to_str().unwrap();
-        let (digest, bytes) = AMD;
-        let script = install_script(home, digest, bytes.len());
+        // A test-only reader keeps an existing production cache out of this test.
+        let bytes = b"#!/bin/sh\nexit 1\n";
+        let digest = "275239824e00e61b0a220e61a41791c7e9b4bd726f8b0c27077a338f8131c9dc";
+        let script = install_script(digest, bytes.len());
         let start = || {
             let mut child = Command::new("sh")
                 .arg("-c")
@@ -289,7 +267,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o700);
         std::fs::write(&path, b"preserve existing file").unwrap();
-        assert!(start().wait().unwrap().success());
+        assert!(!start().wait().unwrap().success());
         assert_eq!(std::fs::read(&path).unwrap(), b"preserve existing file");
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(temp).unwrap();
