@@ -30,6 +30,13 @@ struct FakeRuntime {
     no_pane: std::sync::atomic::AtomicBool,
     /// Every time the runtime was asked for a pane.
     located: Mutex<Vec<SessionKey>>,
+    /// The next starts answer that the host is full, until reconciled.
+    full: std::sync::atomic::AtomicBool,
+    /// What reconciling finds, one session at a time.
+    reconciled: Mutex<Vec<crate::ports::Reconciled>>,
+    /// Every time a reconcile was asked, and the hosts removed.
+    reconciles: Mutex<usize>,
+    removed: Mutex<Vec<HostRef>>,
 }
 
 impl AgentRuntime for FakeRuntime {
@@ -38,6 +45,12 @@ impl AgentRuntime for FakeRuntime {
         start: &'a AgentStart,
     ) -> BoxFuture<'a, Result<crate::ports::AgentStarted, AgentRuntimeError>> {
         Box::pin(async move {
+            if self.full.load(Ordering::Relaxed) {
+                self.starts.lock().unwrap().push(start.clone());
+                return Err(AgentRuntimeError::Full(
+                    "web has 16 unconfirmed starts".into(),
+                ));
+            }
             let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
             self.starts.lock().unwrap().push(start.clone());
             let agent = self.same_agent.lock().unwrap().clone();
@@ -74,6 +87,26 @@ impl AgentRuntime for FakeRuntime {
     ) -> BoxFuture<'a, Result<Option<PaneId>, AgentRuntimeError>> {
         self.located.lock().unwrap().push(key.clone());
         Box::pin(async { Ok(Some(PaneId(77))) })
+    }
+
+    fn reconcile_one<'a>(
+        &'a self,
+        _host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Option<crate::ports::Reconciled>, AgentRuntimeError>> {
+        *self.reconciles.lock().unwrap() += 1;
+        let found = {
+            let mut found = self.reconciled.lock().unwrap();
+            (!found.is_empty()).then(|| found.remove(0))
+        };
+        if found.is_some() {
+            // What was found frees a place: the host is no longer full.
+            self.full.store(false, Ordering::Relaxed);
+        }
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn host_removed(&self, host: &HostRef) {
+        self.removed.lock().unwrap().push(host.clone());
     }
 }
 
@@ -219,6 +252,56 @@ async fn two_sessions_of_one_agent_in_one_project_are_two_records_and_never_merg
         row(&world.agents, &first).state.activity(),
         Activity::Working
     );
+}
+
+/// A host the runtime says is full is reconciled before the start is tried
+/// once more: a session found is a row, none is ended, and a host that is
+/// still full refuses with the runtime's words.
+#[tokio::test]
+async fn a_full_host_is_reconciled_then_the_start_goes_on_or_is_refused() {
+    let world = world();
+    let web = host("web");
+    world.runtime.full.store(true, Ordering::Relaxed);
+    let found = key_on(&web, 50);
+    world
+        .runtime
+        .reconciled
+        .lock()
+        .unwrap()
+        .push(crate::ports::Reconciled {
+            cli: AgentCli::Codex,
+            folder: Some("/srv/db".into()),
+            started: crate::ports::AgentStarted {
+                key: found.clone(),
+                agent: token(50),
+                conversation: None,
+                pane: Some(PaneId(5)),
+            },
+        });
+    let started = world.agents.start(request(&web)).await.unwrap();
+    assert_eq!(world.agents.rows().len(), 2);
+    assert_eq!(row(&world.agents, &found).cli, Some(AgentCli::Codex));
+    assert!(world.agents.rows().iter().any(|r| r.key == started));
+    assert!(world.runtime.discards.lock().unwrap().is_empty());
+    // The found session's hook line reaches it: its launch key is recorded.
+    world.agents.journal(&web, hook(50, 1, HookReport::Working));
+    assert_eq!(
+        row(&world.agents, &found).state.activity(),
+        Activity::Working
+    );
+
+    // Still full, nothing to reconcile: refused with the runtime's words.
+    world.runtime.full.store(true, Ordering::Relaxed);
+    let refused = world.agents.start(request(&web)).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(AgentError::Runtime(AgentRuntimeError::Full(_)))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(world.agents.rows().len(), 2);
+    assert!(world.runtime.discards.lock().unwrap().is_empty());
 }
 
 /// A session whose stream was attached before the start's answer came has a
@@ -801,6 +884,15 @@ impl AgentRuntime for FakeRuntimeAnswer {
         self.discards.lock().unwrap().push(key.clone());
         Box::pin(async { Ok(()) })
     }
+
+    fn reconcile_one<'a>(
+        &'a self,
+        _host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Option<crate::ports::Reconciled>, AgentRuntimeError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn host_removed(&self, _host: &HostRef) {}
 }
 
 /// A start that could not say the agent's pane leaves it unknown; each cancel

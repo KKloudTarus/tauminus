@@ -1716,6 +1716,14 @@ impl crate::ports::AgentRuntime for Sessions {
         Box::pin(async { Ok(()) })
     }
 
+    fn reconcile_one<'a>(
+        &'a self,
+        _host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Option<crate::ports::Reconciled>, crate::ports::AgentRuntimeError>>
+    {
+        Box::pin(async { Ok(None) })
+    }
+
     fn host_removed(&self, host: &HostRef) {
         self.removed.lock().unwrap().push(host.clone());
     }

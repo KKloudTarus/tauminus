@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use tauminus_app::agents::AgentError;
 use tauminus_app::ports::{AgentTmuxCreated, FoundAgent, InventoryError};
 use tauminus_domain::{HostId, PaneId, RuntimeId, RuntimeInstance};
 
@@ -55,6 +56,8 @@ struct Tmux {
     /// The host cannot be asked to look for a session.
     lookup_fails: Mutex<bool>,
     finds: Mutex<usize>,
+    /// Looks for a session fail once this many have been answered.
+    fail_finds_after: Mutex<Option<usize>>,
     /// Looks for a session wait here until released: a retry mid-lookup.
     hold_finds: Mutex<bool>,
     find_entered: tokio::sync::Notify,
@@ -116,8 +119,17 @@ impl AgentTmux for Tmux {
         _host: &'a HostRef,
         session: &'a LaunchToken,
     ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
-        *self.finds.lock().unwrap() += 1;
-        let failed = *self.lookup_fails.lock().unwrap();
+        let answered = {
+            let mut finds = self.finds.lock().unwrap();
+            *finds += 1;
+            *finds - 1
+        };
+        let failed = *self.lookup_fails.lock().unwrap()
+            || self
+                .fail_finds_after
+                .lock()
+                .unwrap()
+                .is_some_and(|after| answered >= after);
         let found = self
             .made
             .lock()
@@ -683,7 +695,7 @@ async fn the_unconfirmed_starts_are_bounded_and_a_removed_host_drops_its_own() {
         .start(&start(AgentCli::Codex, &["--more"]))
         .await;
     assert!(
-        matches!(refused, Err(AgentRuntimeError::Failed(_))),
+        matches!(refused, Err(AgentRuntimeError::Full(_))),
         "{refused:?}"
     );
     assert_eq!(world.tmux.starts.lock().unwrap().len(), before);
@@ -696,70 +708,147 @@ async fn the_unconfirmed_starts_are_bounded_and_a_removed_host_drops_its_own() {
     assert!(world.runtime.registry().entries.is_empty());
 }
 
-/// A host full of unconfirmed starts is not stuck for good: a new start
-/// settles the oldest one first, by its own token. One that made no session
-/// is dropped, one that made a session is ended, since nothing lists it.
-#[tokio::test]
-async fn a_start_at_the_cap_settles_the_oldest_unconfirmed_start_first() {
-    for session_exists in [true, false] {
-        let world = world();
-        *world.tmux.lose_reply.lock().unwrap() = true;
-        *world.tmux.lookup_fails.lock().unwrap() = true;
-        for n in 0..MAX_PENDING {
-            let flag = format!("--n{n}");
-            let error = world.runtime.start(&start(AgentCli::Codex, &[&flag])).await;
-            assert!(matches!(error, Err(AgentRuntimeError::MayExist(_))));
-        }
-        let oldest = world.tmux.made.lock().unwrap()[0].1.key.clone();
-        if !session_exists {
-            world.tmux.made.lock().unwrap().clear();
-        }
-        // The host can be asked again, and the next start works.
-        *world.tmux.lose_reply.lock().unwrap() = false;
-        *world.tmux.lookup_fails.lock().unwrap() = false;
-        let started = world
-            .runtime
-            .start(&start(AgentCli::Codex, &["--more"]))
-            .await;
-        assert!(started.is_ok(), "{session_exists}: {started:?}");
-        // One entry went to make room and the start's own settled.
-        assert_eq!(
-            world.runtime.registry().entries.len(),
-            MAX_PENDING - 1,
-            "{session_exists}"
-        );
-        assert_eq!(
-            *world.tmux.discards.lock().unwrap(),
-            if session_exists { vec![oldest] } else { vec![] },
-            "{session_exists}"
-        );
+/// The use case over the runtime and the fake host, for the tests of the cap.
+fn use_case(world: World) -> (tauminus_app::agents::AgentSessions, Arc<Tmux>) {
+    use tauminus_app::agents::AgentSessions;
+    use tauminus_app::{SessionConfig, SessionManager};
+    use tauminus_domain::agent_status::HostTime;
+    let tmux = Arc::clone(&world.tmux);
+    let sessions = AgentSessions::new(
+        Arc::new(world.runtime),
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        || HostTime(1),
+    );
+    (sessions, tmux)
+}
+
+fn request_with(flag: &str) -> tauminus_app::agents::StartRequest {
+    tauminus_app::agents::StartRequest {
+        args: vec![flag.to_owned()],
+        ..request()
     }
 }
 
-/// A host that cannot be asked about its oldest start refuses the new one, in
-/// words that name what is in doubt, and ends nothing.
+/// Fills the host with `MAX_PENDING` unconfirmed starts whose sessions exist.
+async fn fill_the_host(sessions: &tauminus_app::agents::AgentSessions, tmux: &Tmux) {
+    *tmux.lose_reply.lock().unwrap() = true;
+    *tmux.lookup_fails.lock().unwrap() = true;
+    for n in 0..MAX_PENDING {
+        let started = sessions.start(request_with(&format!("--n{n}"))).await;
+        assert!(
+            matches!(
+                started,
+                Err(AgentError::Runtime(AgentRuntimeError::MayExist(_)))
+            ),
+            "{started:?}"
+        );
+    }
+    assert_eq!(sessions.rows(), []);
+}
+
+/// At the cap a different start first reconciles the earlier ones: each
+/// session an unconfirmed start made is listed as a row, one the user has
+/// attached already (its bare row is filled) included, and none is ended. The
+/// new start goes on once there is room.
+#[tokio::test]
+async fn a_start_at_the_cap_lists_the_sessions_of_unconfirmed_starts_and_ends_none() {
+    let (sessions, tmux) = use_case(world());
+    fill_the_host(&sessions, &tmux).await;
+    let sessions_made: Vec<SessionKey> = tmux
+        .made
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, created)| created.key.clone())
+        .collect();
+    assert_eq!(sessions_made.len(), MAX_PENDING);
+    // The user found the oldest in the host's sessions and attached it: the
+    // use case holds a bare row for it.
+    sessions
+        .discovered(sessions_made[0].clone(), None, None, None)
+        .unwrap();
+
+    *tmux.lose_reply.lock().unwrap() = false;
+    *tmux.lookup_fails.lock().unwrap() = false;
+    let started = sessions.start(request_with("--more")).await.unwrap();
+    assert!(
+        tmux.discards.lock().unwrap().is_empty(),
+        "nothing was ended"
+    );
+    let rows = sessions.rows();
+    assert_eq!(rows.len(), MAX_PENDING + 1);
+    for key in &sessions_made {
+        let row = rows.iter().find(|row| &row.key == key).expect("a row");
+        assert_eq!(row.cli, Some(AgentCli::Codex), "{key:?}");
+    }
+    assert!(rows.iter().any(|row| row.key == started));
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.key == sessions_made[0])
+            .count(),
+        1,
+        "the attached session's row was filled, not doubled"
+    );
+}
+
+/// Starts of which the host says no session exists are dropped, and that
+/// makes room as well.
+#[tokio::test]
+async fn a_start_at_the_cap_drops_the_unconfirmed_starts_the_host_has_no_session_for() {
+    let (sessions, tmux) = use_case(world());
+    fill_the_host(&sessions, &tmux).await;
+    tmux.made.lock().unwrap().clear();
+    *tmux.lose_reply.lock().unwrap() = false;
+    *tmux.lookup_fails.lock().unwrap() = false;
+    sessions.start(request_with("--more")).await.unwrap();
+    assert!(tmux.discards.lock().unwrap().is_empty());
+    assert_eq!(sessions.rows().len(), 1);
+}
+
+/// A host that cannot be asked refuses the start, saying which host has
+/// unconfirmed starts and what to do, and sends and ends nothing.
 #[tokio::test]
 async fn a_start_at_the_cap_on_a_host_that_cannot_be_asked_is_refused_and_ends_nothing() {
-    let world = world();
-    *world.tmux.lose_reply.lock().unwrap() = true;
-    *world.tmux.lookup_fails.lock().unwrap() = true;
-    for n in 0..MAX_PENDING {
-        let flag = format!("--n{n}");
-        let _ = world.runtime.start(&start(AgentCli::Codex, &[&flag])).await;
-    }
-    let before = world.tmux.starts.lock().unwrap().len();
-    let refused = world
-        .runtime
-        .start(&start(AgentCli::Codex, &["--more"]))
-        .await;
+    let (sessions, tmux) = use_case(world());
+    fill_the_host(&sessions, &tmux).await;
+    let before = tmux.starts.lock().unwrap().len();
+    let refused = sessions.start(request_with("--more")).await;
     assert!(
-        matches!(&refused, Err(AgentRuntimeError::Failed(why))
-            if why.contains("may have made a session")),
+        matches!(&refused, Err(AgentError::Runtime(AgentRuntimeError::Full(why)))
+            if why.contains("host web-1") && why.contains("start the same agent again")),
         "{refused:?}"
     );
-    assert_eq!(world.tmux.starts.lock().unwrap().len(), before);
-    assert!(world.tmux.discards.lock().unwrap().is_empty());
-    assert_eq!(world.runtime.registry().entries.len(), MAX_PENDING);
+    assert_eq!(
+        tmux.starts.lock().unwrap().len(),
+        before,
+        "nothing was sent"
+    );
+    assert!(tmux.discards.lock().unwrap().is_empty());
+    assert_eq!(sessions.rows(), []);
+    // The same start, once the host can be asked, finds its own session.
+    *tmux.lookup_fails.lock().unwrap() = false;
+    *tmux.lose_reply.lock().unwrap() = false;
+    let found = sessions.start(request_with("--n0")).await.unwrap();
+    assert_eq!(sessions.rows().len(), 1);
+    assert_eq!(sessions.rows()[0].key, found);
+    assert!(tmux.discards.lock().unwrap().is_empty());
+}
+
+/// The host stops answering partway: the one listed stays listed and frees
+/// a place, so the start goes on; the rest stay unconfirmed.
+#[tokio::test]
+async fn a_reconcile_that_loses_the_host_midway_keeps_what_it_listed_and_the_rest() {
+    let (sessions, tmux) = use_case(world());
+    fill_the_host(&sessions, &tmux).await;
+    *tmux.lose_reply.lock().unwrap() = false;
+    *tmux.lookup_fails.lock().unwrap() = false;
+    let answered = *tmux.finds.lock().unwrap();
+    *tmux.fail_finds_after.lock().unwrap() = Some(answered + 1);
+    let started = sessions.start(request_with("--more")).await.unwrap();
+    let rows = sessions.rows();
+    assert_eq!(rows.len(), 2, "the one found and the new one");
+    assert!(rows.iter().any(|row| row.key == started));
+    assert!(tmux.discards.lock().unwrap().is_empty());
 }
 
 /// The cap is a host's own: a host full of unconfirmed starts does not keep
@@ -789,7 +878,7 @@ async fn one_host_full_of_unconfirmed_starts_does_not_stop_another_from_starting
         .start(&start(AgentCli::Codex, &["--more"]))
         .await;
     assert!(
-        matches!(refused, Err(AgentRuntimeError::Failed(_))),
+        matches!(refused, Err(AgentRuntimeError::Full(_))),
         "{refused:?}"
     );
 }

@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tauminus_app::ports::{
     AgentInventory, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, AgentTmux,
-    AgentTmuxStart, BoxFuture, CancelKey,
+    AgentTmuxStart, BoxFuture, CancelKey, Reconciled,
 };
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::{AgentRef, HostRef, OsFamily, PaneId, SessionKey, SessionName};
@@ -56,9 +56,10 @@ pub struct TmuxAgentRuntime {
 }
 
 /// Starts of one host that are not settled at once. A start that would be
-/// one more first settles the oldest unsettled one of that host (see
-/// [`TmuxAgentRuntime::make_room`]) and is refused only when none can be
-/// settled; another host's starts are not counted, so one host cannot keep
+/// one more is refused with [`AgentRuntimeError::Full`]; the use case first
+/// asks the runtime to reconcile them ([`AgentRuntime::reconcile_one`]), which
+/// lists a session found as a row and drops one that is absent, and never
+/// ends one. Another host's starts are not counted, so one host cannot keep
 /// the others from starting.
 const MAX_PENDING: usize = 16;
 
@@ -121,8 +122,9 @@ struct Attempt {
 /// The starts that may have made a session the list does not show.
 ///
 /// The invariant: from before its request is sent until its own token has been
-/// looked up on the host and found (the retry adopts it, and the use case
-/// gives it its row) or listed and absent, every start that may have made a
+/// looked up on the host and found (the retry or a reconcile adopts it, and
+/// the use case gives it its row; nothing here ever ends it) or listed and
+/// absent, every start that may have made a
 /// session has one entry here, with that session's own tokens. An entry is
 /// removed for its own session only: by the retry that found or missed it, or
 /// by the removal of its host. A start that is dropped while its request is
@@ -289,27 +291,24 @@ impl TmuxAgentRuntime {
         Ok(None)
     }
 
-    /// When `host` is at its cap of unsettled starts, settles the oldest of
-    /// them, whatever it was a start of, one by its own token, until there
-    /// is room or one cannot be settled. A start that made no session is
-    /// dropped from the registry. One that made a session is ended: its
-    /// session never got a row, and this start has no row to give it, so it
-    /// would stay a running agent nothing lists. A host that cannot be asked,
-    /// or a session that cannot be ended, leaves the entry where it was and
-    /// the cap refuses the start.
-    async fn make_room(&self, host: &HostRef) {
+    /// Settles the oldest unconfirmed start of `host`, whatever it was a
+    /// start of, by its own token. `Ok(Some)` is a session an unconfirmed
+    /// start made and nothing lists: the use case gives it its row, as a
+    /// retry's adoption does, and it is never ended here, since the user may
+    /// have found it through the host's sessions and attached it. A start
+    /// whose host listed no session with its token is dropped and the next
+    /// is tried. `Ok(None)` is nothing left to settle, and an error is a host
+    /// that cannot be asked: the entry stays where it was.
+    async fn settle_oldest(&self, host: &HostRef) -> Result<Option<Reconciled>, AgentRuntimeError> {
         loop {
             let (attempt, held) = {
                 let mut registry = self.registry();
-                if registry.count(host) < MAX_PENDING {
-                    return;
-                }
                 let Some(entry) = registry
                     .entries
                     .iter_mut()
                     .find(|entry| &entry.key.host == host && entry.phase == Phase::Unsettled)
                 else {
-                    return;
+                    return Ok(None);
                 };
                 entry.phase = Phase::Claimed;
                 let claimed = entry.clone();
@@ -324,19 +323,29 @@ impl TmuxAgentRuntime {
                 )
             };
             match self.tmux.find(host, &attempt.tokens.session).await {
-                Ok(None) => held.settle(),
                 Ok(Some(created)) if &created.key.host == host => {
-                    match self.tmux.discard(&created.key).await {
-                        Ok(()) | Err(AgentRuntimeError::NotFound) => held.settle(),
-                        Err(_) => {
-                            held.leave();
-                            return;
-                        }
-                    }
+                    held.settle();
+                    return Ok(Some(Reconciled {
+                        cli: attempt.key.cli,
+                        folder: attempt.key.folder,
+                        started: AgentStarted {
+                            key: created.key,
+                            agent: attempt.tokens.agent,
+                            conversation: attempt.tokens.conversation.or(attempt.key.resume),
+                            pane: created.pane,
+                        },
+                    }));
                 }
-                Ok(Some(_)) | Err(_) => {
+                Ok(None) => held.settle(),
+                Ok(Some(_)) => {
                     held.leave();
-                    return;
+                    return Err(AgentRuntimeError::Failed(
+                        "the runtime found the session on another host".into(),
+                    ));
+                }
+                Err(error) => {
+                    held.leave();
+                    return Err(error);
                 }
             }
         }
@@ -395,15 +404,14 @@ impl TmuxAgentRuntime {
             session,
             conversation,
         };
-        self.make_room(&key.host).await;
         // The entry exists before the request can be sent.
         let held = {
             let mut registry = self.registry();
             if registry.count(&key.host) >= MAX_PENDING {
-                return Err(AgentRuntimeError::Failed(
-                    "too many starts on this host may have made a session and it cannot be asked about them: reconnect it and start again"
-                        .into(),
-                ));
+                return Err(AgentRuntimeError::Full(format!(
+                    "host {} has {MAX_PENDING} agent starts whose result is not known, and none could be settled now: start the same agent again with the same settings to find them, or reconnect the host",
+                    host_label(&key.host)
+                )));
             }
             registry.next += 1;
             let id = registry.next;
@@ -532,6 +540,13 @@ impl AgentRuntime for TmuxAgentRuntime {
         Box::pin(self.tmux.pane_of(key))
     }
 
+    fn reconcile_one<'a>(
+        &'a self,
+        host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>> {
+        Box::pin(self.settle_oldest(host))
+    }
+
     fn host_removed(&self, host: &HostRef) {
         self.registry()
             .entries
@@ -583,6 +598,14 @@ fn cancel_key(cli: Option<AgentCli>) -> Result<CancelKey, AgentRuntimeError> {
         Some(AgentCli::Custom) | None => Err(AgentRuntimeError::Unavailable(
             "this agent has no known cancel key".into(),
         )),
+    }
+}
+
+/// The host as the refusal of a full host names it.
+fn host_label(host: &HostRef) -> String {
+    match host {
+        HostRef::Local => "This computer".to_owned(),
+        HostRef::Saved(id) => id.as_str().to_owned(),
     }
 }
 

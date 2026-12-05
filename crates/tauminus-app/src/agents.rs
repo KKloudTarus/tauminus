@@ -351,7 +351,7 @@ impl AgentSessions {
             executable: request.executable,
             resume: None,
         };
-        let started = self.runtime.start(&start).await?;
+        let started = self.run_start(&start).await?;
         self.record_started(
             started.key,
             Record {
@@ -367,6 +367,43 @@ impl AgentSessions {
             },
         )
         .await
+    }
+
+    /// Asks the runtime to start. A host with as many unconfirmed starts as
+    /// the runtime keeps answers [`AgentRuntimeError::Full`]; the runtime is
+    /// then asked to settle them, one by one, and each session it finds is
+    /// listed as a row (it is never ended: the user may have attached it),
+    /// before the start is tried once more. A host that is still full refuses
+    /// the start, with the runtime's words.
+    async fn run_start(
+        &self,
+        start: &AgentStart,
+    ) -> Result<crate::ports::AgentStarted, AgentRuntimeError> {
+        match self.runtime.start(start).await {
+            Err(AgentRuntimeError::Full(_)) => {
+                while let Ok(Some(found)) = self.runtime.reconcile_one(&start.host).await {
+                    // A row the session has already (the user attached it)
+                    // is filled by the same rule as a retry's adoption.
+                    let _ = self.insert(
+                        found.started.key.clone(),
+                        Record {
+                            agent: Some(found.started.agent),
+                            pane: found.started.pane,
+                            cli: Some(found.cli),
+                            project: None,
+                            folder: found.folder,
+                            state: AgentState::launched(HostTime::default()),
+                            attached: None,
+                            seen_serial: 0,
+                            conversation: found.started.conversation,
+                        },
+                        true,
+                    );
+                }
+                self.runtime.start(start).await
+            }
+            other => other,
+        }
     }
 
     /// Records a session the runtime just started. A bare record the session
@@ -413,7 +450,7 @@ impl AgentSessions {
             };
             (start, record.project.clone())
         };
-        let started = self.runtime.start(&start).await?;
+        let started = self.run_start(&start).await?;
         self.record_started(
             started.key,
             Record {

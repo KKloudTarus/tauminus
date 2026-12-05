@@ -724,7 +724,11 @@ impl SshHosts {
     }
 
     /// A create was sent and its reply is unusable. Finds the session by its
-    /// token, else ends one that carries it, else says it may exist.
+    /// token, else says it may exist. A session that cannot be found is never
+    /// ended: the host may hold it, and the user may have found it through the
+    /// host's sessions and attached it, so nothing here proves it unused. It is
+    /// surfaced as unconfirmed, and the retry or a reconcile of the runtime
+    /// finds it by the token and lists it.
     async fn settle_start(
         &self,
         host: &HostId,
@@ -733,35 +737,19 @@ impl SshHosts {
         error: TmuxError,
     ) -> Result<TmuxSessionIdentity, TmuxError> {
         let token = start.session.as_str();
-        let absent = || TmuxError::Refused("no session was made for this start".into());
         match self
             .find_created_tmux_session(host, connection, token)
             .await
         {
-            Ok(Some(identity)) => return Ok(identity),
+            Ok(Some(identity)) => Ok(identity),
             // The host answered and no session carries the token.
-            Ok(None) => {
-                return Err(match error {
-                    TmuxError::Refused(_) => error,
-                    _ => absent(),
-                });
-            }
-            Err(_) => {}
-        }
-        // The host could not be asked for a list. Ending by token is bound to
-        // the token: another session of that name is never touched.
-        let command = kill_by_token_command(&start.name, token)?;
-        match self.exec_tmux(host, connection, &command).await {
-            Ok(output) => {
-                let text = std::str::from_utf8(&output.stdout).unwrap_or("\u{fffd}");
-                match read_action(output.code, text) {
-                    Acted::Done => Err(TmuxError::Refused(
-                        "the start was not confirmed and its session was ended".into(),
-                    )),
-                    Acted::Mismatch | Acted::NoServer => Err(absent()),
-                    Acted::Unclear => Err(TmuxError::Unconfirmed),
-                }
-            }
+            Ok(None) => Err(match error {
+                TmuxError::Refused(_) => error,
+                _ => TmuxError::Refused("no session was made for this start".into()),
+            }),
+            // The host could not be asked. An unusable reply looks like a
+            // refusal and may be a lost reply, so every such case is a session
+            // that may exist: the retry settles it by its token.
             Err(_) => Err(TmuxError::Unconfirmed),
         }
     }
@@ -845,7 +833,8 @@ impl SshHosts {
             TmuxError::CheckFailed(match error {
                 AgentRuntimeError::Unavailable(reason)
                 | AgentRuntimeError::Failed(reason)
-                | AgentRuntimeError::MayExist(reason) => reason,
+                | AgentRuntimeError::MayExist(reason)
+                | AgentRuntimeError::Full(reason) => reason,
                 AgentRuntimeError::NotFound => "the host is not known".into(),
             })
         })?;
@@ -1074,29 +1063,6 @@ impl AgentTmux for SshHosts {
             }))
         })
     }
-}
-
-/// Ends the session named `name` only if it carries `token` as its
-/// `TAUMINUS_SESSION`, which the server evaluates: a session of that name
-/// that anyone else made is never touched. The name is how the session is
-/// reached, the token is what it is checked by. `=` makes the name exact.
-pub(crate) fn kill_by_token_command(name: &SessionName, token: &str) -> Result<String, TmuxError> {
-    if !token_ok(token) {
-        return Err(TmuxError::Refused(
-            "the session token is not 128 bits".into(),
-        ));
-    }
-    let name = name.as_str();
-    default_tmux_command([
-        "if-shell",
-        "-F",
-        "-t",
-        &format!("={name}:"),
-        &format!("#{{==:#{{TAUMINUS_SESSION}},{token}}}"),
-        &format!("kill-session -t '={name}'"),
-        "display-message -p MISMATCH",
-    ])
-    .map_err(|e| exec_failure(&e))
 }
 
 /// The one tmux invocation of an action on a session: the action runs only
@@ -1823,68 +1789,6 @@ mod tests {
             matches!(probe, Err(ProbeError::Gone(_) | ProbeError::NotRunning)),
             "the program ended and took its session: {reply:?}"
         );
-    }
-
-    /// The end by token on a real tmux touches only the session that carries
-    /// the token, and a longer name that starts with this one is not this one.
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn a_real_tmux_ends_a_start_only_by_its_token() {
-        let Some(real) = RealTmux::new("token").await else {
-            return;
-        };
-        let stay = |name: &str, token: &str| {
-            created_tmux_command([
-                "new-session",
-                "-d",
-                "-P",
-                "-F",
-                FORMAT_CREATED,
-                "-s",
-                name,
-                "-e",
-                token,
-                "--",
-                "/bin/sleep",
-                "30",
-            ])
-            .unwrap()
-        };
-        let mine = SessionName::parse("tauminus-agent-01234567").unwrap();
-        let token = "0123456789abcdef0123456789abcdef";
-        let one = real.identity(
-            &mine,
-            real.sh(
-                &stay(mine.as_str(), &format!("TAUMINUS_SESSION={token}")),
-                &[],
-            )
-            .await,
-        );
-        let longer = SessionName::parse("tauminus-agent-0123456789").unwrap();
-        let other = "TAUMINUS_SESSION=11111111111111111111111111111111";
-        real.identity(&longer, real.sh(&stay(longer.as_str(), other), &[]).await);
-
-        // Another token: nothing is ended.
-        let wrong = kill_by_token_command(&mine, "22222222222222222222222222222222").unwrap();
-        let reply = real.sh(&wrong, &[]).await;
-        assert_eq!(read_action(reply.0, &reply.1), Acted::Mismatch, "{reply:?}");
-        let sessions = real.tmux(&["list-sessions", "-F", "#{session_name}"]).1;
-        assert_eq!(sessions.lines().count(), 2, "{sessions}");
-        // The right token ends that session and only it.
-        let right = kill_by_token_command(&mine, token).unwrap();
-        let reply = real.sh(&right, &[]).await;
-        assert_eq!(read_action(reply.0, &reply.1), Acted::Done, "{reply:?}");
-        let sessions = real
-            .tmux(&["list-sessions", "-F", "#{session_id} #{session_name}"])
-            .1;
-        assert!(
-            !sessions.contains(one.key.runtime_id.as_str()),
-            "{sessions}"
-        );
-        assert!(sessions.contains("tauminus-agent-0123456789"), "{sessions}");
-        // A name no session has now: nothing to end.
-        let reply = real.sh(&right, &[]).await;
-        assert_ne!(read_action(reply.0, &reply.1), Acted::Done, "{reply:?}");
     }
 
     /// A folder that does not exist does not stop tmux: it starts the session

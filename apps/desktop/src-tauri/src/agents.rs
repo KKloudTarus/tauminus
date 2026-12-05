@@ -16,7 +16,7 @@ use tauminus_app::agents::{
 };
 use tauminus_app::ports::{
     AgentInventory, AgentRuntime, AgentRuntimeError, AgentStart, AgentStarted, BoxFuture,
-    FoundAgent, InventoryError, ScreenModel,
+    FoundAgent, InventoryError, Reconciled, ScreenModel,
 };
 use tauminus_app::preflight::Preflight;
 use tauminus_domain::agent_launch::AgentCli;
@@ -392,6 +392,15 @@ impl AgentRuntime for GuardedHostGate {
         self.inner.discard(key)
     }
 
+    /// Settling an earlier start sends nothing new to the host: it only looks
+    /// for what an unconfirmed start made, so the guard has nothing to decide.
+    fn reconcile_one<'a>(
+        &'a self,
+        host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>> {
+        self.inner.reconcile_one(host)
+    }
+
     /// What the runtime kept of the host's unconfirmed starts goes with the
     /// host: the wrapper hides the runtime from the link watcher, so it
     /// passes the removal on.
@@ -424,6 +433,15 @@ impl AgentRuntime for Offline {
     fn discard<'a>(&'a self, _key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         Box::pin(async { Err(AgentRuntimeError::Unavailable(self.0.clone())) })
     }
+
+    fn reconcile_one<'a>(
+        &'a self,
+        _host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn host_removed(&self, _host: &HostRef) {}
 }
 
 impl From<AgentError> for CommandError {
@@ -437,7 +455,9 @@ impl From<AgentError> for CommandError {
             AgentError::NoConversation => ErrorCode::NotAllowed,
             AgentError::Runtime(AgentRuntimeError::Unavailable(_)) => ErrorCode::Unsupported,
             AgentError::Runtime(AgentRuntimeError::Failed(_)) => ErrorCode::LaunchFailed,
-            AgentError::Runtime(AgentRuntimeError::MayExist(_)) => ErrorCode::Unconfirmed,
+            AgentError::Runtime(AgentRuntimeError::MayExist(_) | AgentRuntimeError::Full(_)) => {
+                ErrorCode::Unconfirmed
+            }
         };
         Self::new(code, error.to_string())
     }
@@ -697,9 +717,12 @@ async fn followed(
     host: &HostRef,
     started: &Result<SessionKey, AgentError>,
 ) {
+    // A full host may have had sessions of earlier starts listed as rows.
     let may_exist = matches!(
         started,
-        Err(AgentError::Runtime(AgentRuntimeError::MayExist(_)))
+        Err(AgentError::Runtime(
+            AgentRuntimeError::MayExist(_) | AgentRuntimeError::Full(_)
+        ))
     );
     if started.is_ok() || may_exist {
         agents.watch_host(hosts, links, host).await;

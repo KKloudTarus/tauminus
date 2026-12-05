@@ -2996,7 +2996,7 @@ mod agent {
     use tauminus_domain::agent_launch::LaunchToken;
 
     use super::*;
-    use crate::host_access::{agent_error, kill_by_token_command};
+    use crate::host_access::agent_error;
     use crate::host_links::TmuxSessionIdentity;
     use crate::ports::{AgentRuntimeError, AgentTmux, AgentTmuxStart, CancelKey};
 
@@ -3392,7 +3392,8 @@ mod agent {
             state.garble_after_create = Some((Some(0), "nonsense\n".to_owned()));
         }
         let failed = rig.start_agent(&start_of(&["/usr/bin/codex"])).await;
-        assert!(matches!(failed, Err(TmuxError::Refused(_))), "{failed:?}");
+        // The session may exist and cannot be looked for: it is not ended.
+        assert!(matches!(failed, Err(TmuxError::Unconfirmed)), "{failed:?}");
 
         // Asked again, the session that carries the token is the answer: the
         // key comes from the host's own listing, never from a guess.
@@ -3570,56 +3571,35 @@ mod agent {
         );
     }
 
+    /// A create whose reply is lost and whose listing cannot be read is a
+    /// session that may exist, and it may be one the user has attached by
+    /// now: nothing here proves it unused, so it is surfaced and never ended.
+    /// A session of the same name under another token is left alone as well.
     #[tokio::test]
-    async fn a_start_whose_reply_is_lost_and_whose_session_cannot_be_listed_is_ended_by_its_token()
-    {
+    async fn a_start_whose_listing_cannot_be_read_surfaces_its_session_and_ends_nothing() {
         let rig = rig(Server::new("3.4"));
-        {
-            let mut state = rig.host.state();
-            state.lose_create_reply = true;
-            // The look for the session by token gets an answer that cannot
-            // be read, so only an end bound to the token is left.
-            state.garble_after_create = Some((Some(0), "nonsense\n".to_owned()));
-        }
-        let failed = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
-        assert!(
-            matches!(&failed, Err(TmuxError::Refused(why)) if why.contains("was ended")),
-            "{failed:?}"
-        );
-        assert!(rig.server().sessions.is_empty());
-    }
-
-    #[tokio::test]
-    async fn the_end_by_token_never_touches_a_session_of_the_same_name_under_another_token() {
-        let rig = rig(Server::new("3.4"));
-        let mut server = rig.server();
-        server.add("tauminus-agent-01234567", &[1]);
-        server.sessions[0].token = Some("11111111111111111111111111111111".into());
-        rig.host.state().server = server;
-        // The reply is lost, the listing is unreadable, and a session of the
-        // name exists that is not this start's: the guard fails in the server.
         {
             let mut state = rig.host.state();
             state.lose_create_reply = true;
             state.garble_after_create = Some((Some(0), "nonsense\n".to_owned()));
         }
         let failed = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
-        // The create itself met the duplicate name: nothing was made, and
-        // nothing was ended.
-        assert!(failed.is_err());
+        assert!(matches!(failed, Err(TmuxError::Unconfirmed)), "{failed:?}");
+        // The session exists, and no command ended anything.
+        assert_eq!(made(&rig), (1, 1), "the session does exist");
         assert_eq!(rig.server().sessions.len(), 1);
-        assert_eq!(
-            rig.server().sessions[0].token.as_deref(),
-            Some("11111111111111111111111111111111")
+        let seen = rig.host.seen();
+        assert!(
+            !seen
+                .iter()
+                .any(|call| format!("{call:?}").contains("kill-session")),
+            "{seen:?}"
         );
-        // The same command against that session's name, with a token it does
-        // not carry, ends nothing.
-        let name = SessionName::parse("tauminus-agent-01234567").unwrap();
-        let command = kill_by_token_command(&name, "0123456789abcdef0123456789abcdef").unwrap();
-        let mut server = rig.server();
-        let outcome = server.run(&tmux_args(&command));
-        assert!(matches!(outcome, Outcome::Mismatch), "{outcome:?}");
-        assert_eq!(server.sessions.len(), 1);
+        // The listing readable again: the same token finds it.
+        let link = rig.agent_link().await;
+        let token = start_of(&["/usr/bin/claude"]).session;
+        let found = rig.access.find_on(&link, token.as_str()).await.unwrap();
+        assert!(found.is_some());
     }
 
     #[tokio::test]

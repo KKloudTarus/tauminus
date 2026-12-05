@@ -2511,6 +2511,20 @@ pub enum AgentRuntimeError {
     /// nothing was done.
     #[error("the agent session may exist on the host: {0}")]
     MayExist(String),
+    /// The host has as many unconfirmed starts as the runtime keeps, so no
+    /// start is sent: nothing was done. Not [`AgentRuntimeError::MayExist`],
+    /// which is about this start.
+    #[error("too many agent starts on this host are unconfirmed: {0}")]
+    Full(String),
+}
+
+/// A session an unconfirmed start made, found by its own token: what the use
+/// case needs to list it as a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reconciled {
+    pub cli: tauminus_domain::agent_launch::AgentCli,
+    pub folder: Option<String>,
+    pub started: AgentStarted,
 }
 
 /// What to start: one agent CLI in a new runtime session (spec 9.1-R1).
@@ -2578,9 +2592,21 @@ pub trait AgentRuntime: Send + Sync + 'static {
         key: &'a tauminus_domain::SessionKey,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
 
+    /// Settles the oldest unconfirmed start of `host` by its own token, for
+    /// a start that found the host full ([`AgentRuntimeError::Full`]).
+    /// `Ok(Some)` is a session such a start made and nothing lists: the caller
+    /// records it as a row. It is never ended, since the user may have found
+    /// it through the host's sessions and attached it. A start that made no
+    /// session is dropped and the next is tried. `Ok(None)` is none left, and
+    /// an error is a host that cannot be asked, with the entry kept.
+    fn reconcile_one<'a>(
+        &'a self,
+        host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>>;
+
     /// The host was removed: whatever the runtime kept of unconfirmed starts
     /// on it is dropped.
-    fn host_removed(&self, _host: &HostRef) {}
+    fn host_removed(&self, host: &HostRef);
 
     /// The pane the session's agent runs in, asked of the host when a start
     /// could not say: the session's one pane, after the key is verified.
