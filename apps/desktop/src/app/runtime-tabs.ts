@@ -86,8 +86,12 @@ interface Record {
    */
   selection: number;
   ended: boolean;
-  /** The window another client split, until the person acts on it or it closes. */
-  split?: number | undefined;
+  /**
+   * The windows another client split that still hold several panes, each
+   * with whether the person dismissed its notice. A window leaves when it
+   * holds one pane again or closes, and a window that splits again is new.
+   */
+  splits?: Map<number, { dismissed: boolean }> | undefined;
   /** What waits for the control client to end: the full tmux view attaches after it. */
   endWaiters?: (() => void)[] | undefined;
   /** The pane that is attaching the key again after its link returned. */
@@ -161,7 +165,7 @@ export class RuntimeTabs {
   readonly #byKey = new Map<string, Record>();
   readonly #listeners = new Set<() => void>();
   #bars: RuntimeBars = new Map();
-  #splits: ReadonlyMap<string, number> = new Map();
+  #splits: ReadonlyMap<string, readonly number[]> = new Map();
   #reconciling = false;
   /** The record whose pane is being replaced by one that attaches its key. */
   #adopting: Record | undefined;
@@ -191,7 +195,7 @@ export class RuntimeTabs {
    * The window another client split, by tab: the notice and its action live
    * on the tab, with or without a window bar. For `useSyncExternalStore`.
    */
-  readonly getSplits = (): ReadonlyMap<string, number> => this.#splits;
+  readonly getSplits = (): ReadonlyMap<string, readonly number[]> => this.#splits;
 
   /** Whether a pane of `record` holds a client, or is getting one. O(P). */
   #holdsClient(record: Record): boolean {
@@ -391,13 +395,17 @@ export class RuntimeTabs {
     } else if (event.kind === "windowSplit") {
       // The pane the tab shows is still in the window and stays attached: only
       // the person moves to tmux's own view of all its panes.
-      record.split = event.window;
-      this.#host.notify(
-        `${record.label}: window ${event.window} now has several panes. Still showing the pane you were in. Open full tmux view shows all of them.`,
-      );
+      const splits = (record.splits ??= new Map());
+      if (!splits.has(event.window)) {
+        splits.set(event.window, { dismissed: false });
+        this.#host.notify(
+          `${record.label}: window ${event.window} now has several panes. Still showing the pane you were in. Open full tmux view shows all of them.`,
+        );
+      }
     } else if (event.kind === "windowUnsplit") {
       // One pane again: the notice of that split goes, and the next one is new.
-      if (record.split === event.window) record.split = undefined;
+      // The other windows that are split keep theirs.
+      record.splits?.delete(event.window);
     } else if (event.kind === "total") {
       const hadMore = record.total > record.windows.length;
       record.total = Math.max(event.total, record.windows.length);
@@ -416,7 +424,7 @@ export class RuntimeTabs {
       }
       const pane = record.shown.get(event.window);
       record.shown.delete(event.window);
-      if (record.split === event.window) record.split = undefined;
+      record.splits?.delete(event.window);
       if (record.active === event.window) record.active = record.windows[0]?.window;
       // Other panes first, so that closing the one that went does not close the tab.
       this.#reconcile(record, pane);
@@ -625,11 +633,14 @@ export class RuntimeTabs {
     return client.detach(record.control);
   }
 
-  /** The person dismissed the notice of a split window. */
+  /**
+   * The person dismissed the notice: for the windows split now. A window that
+   * collapses and splits again is a new notice. O(w).
+   */
   dismissSplit(tabId: string): void {
     const record = this.#recordOfTab(tabId);
-    if (!record || record.split === undefined) return;
-    record.split = undefined;
+    if (!record?.splits || record.splits.size === 0) return;
+    for (const state of record.splits.values()) state.dismissed = true;
     this.#publish();
   }
 
@@ -644,11 +655,11 @@ export class RuntimeTabs {
     const record = this.#recordOfTab(tabId);
     const opener = record && this.#livePane(record);
     if (!record || opener === undefined || record.control === undefined) return false;
-    const notice = record.split;
+    const notice = record.splits && new Map(record.splits);
     // Window choices still waiting on the host are outdated from here: what
     // they answer later touches neither the panes nor the focus.
     record.selection += 1;
-    record.split = undefined;
+    record.splits?.clear();
     let wake: (() => void) | undefined;
     const ended = new Promise<void>((resolve) => {
       wake = resolve;
@@ -656,7 +667,7 @@ export class RuntimeTabs {
     });
     const done = this.detach(opener);
     if (!done) {
-      record.split = notice;
+      record.splits = notice;
       return false;
     }
     await done;
@@ -674,7 +685,7 @@ export class RuntimeTabs {
     // wait may have replaced the one the handoff began with.
     const current = this.#owns(record) ? this.#livePane(record) : undefined;
     if (current === undefined || !this.attachAgain(current)) {
-      record.split = notice;
+      record.splits = notice;
       this.#host.notify(
         `${record.label}: could not open the full tmux view, the tab changed meanwhile. Try Open full tmux view again.`,
       );
@@ -1020,18 +1031,26 @@ export class RuntimeTabs {
         client: clientKey(record),
       });
     }
-    const splits = new Map<string, number>();
+    const splits = new Map<string, readonly number[]>();
     for (const record of this.#byKey.values()) {
-      if (record.ended || record.split === undefined || record.control === undefined) continue;
+      if (record.ended || record.control === undefined || !record.splits) continue;
+      const open = [...record.splits]
+        .filter(([, state]) => !state.dismissed)
+        .map(([window]) => window)
+        .toSorted((a, b) => a - b);
+      if (open.length === 0) continue;
       const panes = new Set([record.primary, ...record.shown.values()]);
       const tab = workspace
         .getSnapshot()
         .tabs.find((t) => paneIds(t.root).some((pane) => panes.has(pane)));
-      if (tab) splits.set(tab.id, record.split);
+      if (tab) splits.set(tab.id, open);
     }
     const splitsSame =
       this.#splits.size === splits.size &&
-      [...splits].every(([id, window]) => this.#splits.get(id) === window);
+      [...splits].every(([id, windows]) => {
+        const old = this.#splits.get(id);
+        return old?.length === windows.length && old.every((w, i) => w === windows[i]);
+      });
     if (!splitsSame) this.#splits = splits;
     const before = this.#bars;
     const same =

@@ -2026,7 +2026,7 @@ describe("a window another client split", () => {
     await waitFor(() => expect(focused().getStatus().kind).toBe("running"));
     const before = shows().length;
     fakeRuntimeControls.splitWindow(control, 0, 77);
-    await waitFor(() => expect(app.runtimeTabs.getSplits().get(tabId)).toBe(0));
+    await waitFor(() => expect(app.runtimeTabs.getSplits().get(tabId)).toEqual([0]));
     await waitFor(() => expect(notice()?.textContent).toContain("Window 0 now has several panes"));
     // The focused terminal is the pane it was: nothing was replaced or shown.
     expect(shows().slice(before)).toEqual([]);
@@ -2070,7 +2070,7 @@ describe("a window another client split, in a tab with no window bar", () => {
     expect(document.querySelector("[data-testid=window-bar]")).toBeNull();
     fakeRuntimeControls.splitWindow(control, 0, 77);
     await waitFor(() => expect(notice()?.textContent).toContain("Window 0 now has several panes"));
-    expect(app.runtimeTabs.getSplits().get(tabId)).toBe(0);
+    expect(app.runtimeTabs.getSplits().get(tabId)).toEqual([0]);
     expect(document.querySelectorAll("[data-testid=window-split-notice]")).toHaveLength(1);
     // Dismiss works there too.
     [...document.querySelectorAll("button")].find((b) => b.textContent === "Dismiss")!.click();
@@ -2180,5 +2180,44 @@ describe("Open full tmux view while the tab's windows are chosen", () => {
     await expect(opened).resolves.toBe(false);
     expect(app.hosts.getSnapshot().notice).toContain("could not open the full tmux view");
     fakeRuntimeControls.holdEnds(false);
+  });
+});
+
+const dismiss = () =>
+  [...document.querySelectorAll("button")].find((b) => b.textContent === "Dismiss")!.click();
+
+describe("two windows of one tab split by another client", () => {
+  it("keeps the notice and the action for the window still split", async () => {
+    const { app, tabId, control } = await attachedWith(8);
+    fakeRuntimeControls.splitWindow(control, 0, 71);
+    fakeRuntimeControls.splitWindow(control, 3, 72);
+    await waitFor(() => expect(app.runtimeTabs.getSplits().get(tabId)).toEqual([0, 3]));
+    expect(notice()?.textContent).toContain("2 windows were split");
+    // Only the window that split last collapses: the other is still split.
+    fakeRuntimeControls.collapseWindow(control, 3);
+    await waitFor(() => expect(app.runtimeTabs.getSplits().get(tabId)).toEqual([0]));
+    expect(notice()?.textContent).toContain("Window 0 now has several panes");
+    expect(fullView()).not.toBeNull();
+    fakeRuntimeControls.collapseWindow(control, 0);
+    await waitFor(() => expect(notice()).toBeNull());
+  });
+
+  it("keeps a dismissed window dismissed until it collapses and splits again", async () => {
+    const { app, tabId, control } = await attachedWith(8);
+    fakeRuntimeControls.splitWindow(control, 0, 71);
+    fakeRuntimeControls.splitWindow(control, 3, 72);
+    await waitFor(() => expect(notice()).not.toBeNull());
+    dismiss();
+    await waitFor(() => expect(notice()).toBeNull());
+    // Window 3 collapses: window 0 stays split, and stays dismissed.
+    fakeRuntimeControls.collapseWindow(control, 3);
+    await settle();
+    expect(notice()).toBeNull();
+    // Window 0 collapses and splits again: the notice returns.
+    fakeRuntimeControls.collapseWindow(control, 0);
+    await settle();
+    fakeRuntimeControls.splitWindow(control, 0, 73);
+    await waitFor(() => expect(app.runtimeTabs.getSplits().get(tabId)).toEqual([0]));
+    expect(notice()).not.toBeNull();
   });
 });

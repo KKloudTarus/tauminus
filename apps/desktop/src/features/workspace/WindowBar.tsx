@@ -256,14 +256,18 @@ function WindowList({
  */
 export function SplitBanner({ shell, tabId }: { shell: AppShell; tabId: string }) {
   const splits = useSyncExternalStore(shell.runtimeTabs.subscribe, shell.runtimeTabs.getSplits);
-  const window = splits.get(tabId);
-  if (window === undefined) return null;
+  const windows = splits.get(tabId);
+  if (windows === undefined) return null;
   return (
     <output
       data-testid="window-split-notice"
       className="mb-1 flex shrink-0 items-center gap-2 rounded-[var(--tm-radius)] border border-line bg-surface-1 px-2 py-1 text-xs text-muted"
     >
-      <span>Window {window} now has several panes. Still showing the pane you were in.</span>
+      <span>
+        {windows.length === 1
+          ? `Window ${windows[0]} now has several panes. Still showing the pane you were in.`
+          : `${windows.length} windows were split (${windows.join(", ")}). Still showing the panes you were in.`}
+      </span>
       <button
         type="button"
         data-testid="open-full-tmux-view"
