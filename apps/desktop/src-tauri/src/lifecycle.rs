@@ -4,10 +4,10 @@
 //! Window lifecycle, system tray, and Quit handshake (spec 10-R11, 10-R12, 10-R13).
 //!
 //! Close hides the main window to the system tray by default, keeping every
-//! session, agent, transfer, and forward running. On Linux without a tray,
-//! Close falls back to minimizing the window and Settings reports it. Quit is
-//! always its own action and opens the Quit impact dialog in the view before
-//! flushing the workspace and exiting.
+//! session, agent, transfer, and forward running. On Linux without a usable
+//! tray host, Close falls back to minimizing the window and Settings reports
+//! it. Quit is always its own action and opens the Quit impact dialog in the
+//! view before flushing the workspace and exiting.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -50,7 +50,7 @@ pub(crate) enum MinimizeSetting {
 pub(crate) enum CloseAction {
     HideToTray,
     AskQuit,
-    /// Linux without a tray: keep the app running by minimizing instead of hiding.
+    /// Linux without a usable tray host: keep the app running by minimizing instead of hiding.
     MinimizeFallback,
 }
 
@@ -68,7 +68,7 @@ pub(crate) enum TrayMenuAction {
     Quit,
 }
 
-/// Resolves what Close does given the user's setting and whether a system tray exists.
+/// Resolves what Close does given the user's setting and whether a usable tray host exists.
 pub(crate) const fn decide_close(setting: CloseSetting, tray_available: bool) -> CloseAction {
     match setting {
         CloseSetting::Quit => CloseAction::AskQuit,
@@ -77,7 +77,7 @@ pub(crate) const fn decide_close(setting: CloseSetting, tray_available: bool) ->
     }
 }
 
-/// Resolves what Minimize does given the user's setting and whether a system tray exists.
+/// Resolves what Minimize does given the user's setting and whether a usable tray host exists.
 pub(crate) const fn decide_minimize(
     setting: MinimizeSetting,
     tray_available: bool,
@@ -85,6 +85,138 @@ pub(crate) const fn decide_minimize(
     match setting {
         MinimizeSetting::Tray if tray_available => MinimizeAction::HideToTray,
         MinimizeSetting::Taskbar | MinimizeSetting::Tray => MinimizeAction::Taskbar,
+    }
+}
+
+/// Pure decision for whether the desktop environment offers a usable system tray.
+///
+/// On macOS and Windows a tray is part of the OS shell. On Linux, constructing
+/// an appindicator icon can succeed even when neither a `StatusNotifier` watcher
+/// nor a legacy `XEmbed` tray host is running, so we require affirmative host
+/// presence before hiding the window into the tray.
+pub(crate) const fn detect_tray_host_available(
+    is_linux: bool,
+    has_sni_watcher: bool,
+    has_xembed_tray: bool,
+) -> bool {
+    if !is_linux {
+        return true;
+    }
+    has_sni_watcher || has_xembed_tray
+}
+
+/// Parses `NameHasOwner` output from `dbus-send`, `gdbus`, or `busctl`.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux tray probe")
+)]
+pub(crate) fn parse_dbus_name_has_owner(output: &str) -> bool {
+    output.contains("boolean true") || output.contains("(true,)") || output.trim() == "b true"
+}
+
+/// Parses `xprop -root _NET_SYSTEM_TRAY_S0` output for a non-zero tray owner window id.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux tray probe")
+)]
+pub(crate) fn parse_xembed_tray_owner(output: &str) -> bool {
+    let Some((_, rest)) = output.split_once("window id #") else {
+        return false;
+    };
+    let token = rest.split_whitespace().next().unwrap_or("");
+    let hex = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"));
+    hex.and_then(|digits| u64::from_str_radix(digits, 16).ok())
+        .is_some_and(|id| id != 0)
+}
+
+#[cfg(target_os = "linux")]
+fn dbus_has_owner(name: &str) -> bool {
+    use std::process::Command;
+
+    if let Ok(out) = Command::new("dbus-send")
+        .args([
+            "--session",
+            "--dest=org.freedesktop.DBus",
+            "--type=method_call",
+            "--print-reply=literal",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.NameHasOwner",
+            &format!("string:{name}"),
+        ])
+        .output()
+        && out.status.success()
+    {
+        return parse_dbus_name_has_owner(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    if let Ok(out) = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--method",
+            "org.freedesktop.DBus.NameHasOwner",
+            name,
+        ])
+        .output()
+        && out.status.success()
+    {
+        return parse_dbus_name_has_owner(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    if let Ok(out) = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            "s",
+            name,
+        ])
+        .output()
+        && out.status.success()
+    {
+        return parse_dbus_name_has_owner(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn xembed_tray_present() -> bool {
+    use std::process::Command;
+
+    if std::env::var_os("DISPLAY").is_none() {
+        return false;
+    }
+    Command::new("xprop")
+        .args(["-root", "_NET_SYSTEM_TRAY_S0"])
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && parse_xembed_tray_owner(&String::from_utf8_lossy(&out.stdout))
+        })
+}
+
+/// Probes whether the current OS session provides a usable tray host.
+pub(crate) fn probe_tray_host() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let has_sni = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+            && (dbus_has_owner("org.kde.StatusNotifierWatcher")
+                || dbus_has_owner("org.freedesktop.StatusNotifierWatcher"));
+        let has_xembed = !has_sni && xembed_tray_present();
+        detect_tray_host_available(true, has_sni, has_xembed)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        detect_tray_host_available(false, false, false)
     }
 }
 
@@ -123,10 +255,10 @@ pub(crate) fn read_minimize_setting(settings: &Settings) -> MinimizeSetting {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LifecycleStatus {
-    /// Whether the OS desktop provides a system tray icon.
+    /// Whether the OS desktop provides a usable system tray icon.
     pub(crate) tray_available: bool,
-    /// True on Linux when no system tray is available, so Close falls back to
-    /// minimizing and Settings explains why.
+    /// True on Linux when no system tray host is available, so Close falls back
+    /// to minimizing and Settings explains why.
     pub(crate) linux_tray_fallback: bool,
     /// Whether the main window is currently maximized.
     pub(crate) maximized: bool,
@@ -153,6 +285,9 @@ pub(crate) struct LifecycleState {
     linux_tray_fallback: AtomicBool,
     in_tray: AtomicBool,
     quitting: AtomicBool,
+    /// Set when Quit is requested before the main webview registers its channel,
+    /// so confirmation is never bypassed during startup.
+    pending_quit: AtomicBool,
     events: Mutex<Option<Channel<LifecycleEvent>>>,
 }
 
@@ -163,6 +298,7 @@ impl std::fmt::Debug for LifecycleState {
             .field("linux_tray_fallback", &self.linux_tray_fallback())
             .field("in_tray", &self.in_tray())
             .field("quitting", &self.is_quitting())
+            .field("pending_quit", &self.has_pending_quit())
             .finish_non_exhaustive()
     }
 }
@@ -194,13 +330,24 @@ impl LifecycleState {
         self.quitting.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn has_pending_quit(&self) -> bool {
+        self.pending_quit.load(Ordering::SeqCst)
+    }
+
     /// Marks the app as quitting. Returns `true` on the first call only.
     pub(crate) fn begin_quit(&self) -> bool {
         !self.quitting.swap(true, Ordering::SeqCst)
     }
 
+    /// Registers the main webview's event channel and flushes any Quit request
+    /// that arrived while the view was still initializing.
     pub(crate) fn set_channel(&self, channel: Channel<LifecycleEvent>) {
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(channel);
+        if self.pending_quit.swap(false, Ordering::SeqCst)
+            && !self.send(LifecycleEvent::QuitRequested)
+        {
+            self.pending_quit.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Sends an event to the main webview. Returns `true` when delivered.
@@ -208,14 +355,37 @@ impl LifecycleState {
         let guard = self.events.lock().unwrap_or_else(PoisonError::into_inner);
         guard.as_ref().is_some_and(|ch| ch.send(event).is_ok())
     }
+
+    /// Requests the Quit confirmation dialog in the main webview.
+    ///
+    /// Never bypasses confirmation: if the webview channel is not registered
+    /// yet or delivery fails, queues the request until the listener attaches
+    /// and keeps the application open.
+    pub(crate) fn request_quit(&self) -> bool {
+        if self.send(LifecycleEvent::QuitRequested) {
+            self.pending_quit.store(false, Ordering::SeqCst);
+            true
+        } else {
+            self.pending_quit.store(true, Ordering::SeqCst);
+            false
+        }
+    }
 }
 
 /// Builds the OS system tray icon with `Show` and `Quit` menu entries.
 ///
-/// If the desktop environment provides no tray (common on minimal Linux
-/// sessions), startup continues with `tray_available = false` and
-/// `linux_tray_fallback = cfg!(target_os = "linux")`.
+/// On Linux, verifies that a `StatusNotifier` or legacy `XEmbed` tray host is
+/// actually present before marking the tray usable; otherwise records
+/// `tray_available = false` and `linux_tray_fallback = true` so Close
+/// minimizes instead of hiding into an invisible tray.
 pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
+    if !probe_tray_host() {
+        tracing::info!("no usable system tray host detected; falling back to minimize");
+        app.state::<LifecycleState>()
+            .set_tray_status(false, cfg!(target_os = "linux"));
+        return;
+    }
+
     let show = match MenuItemBuilder::with_id(TRAY_MENU_SHOW, "Show").build(app) {
         Ok(item) => item,
         Err(error) => {
@@ -256,12 +426,9 @@ pub(crate) fn setup_tray<R: Runtime>(app: &App<R>) {
                 TrayMenuAction::Show => restore_main_window(app),
                 TrayMenuAction::Quit => {
                     restore_main_window(app);
-                    if !app
-                        .state::<LifecycleState>()
-                        .send(LifecycleEvent::QuitRequested)
-                    {
-                        flush_and_quit(app.clone());
-                    }
+                    // Never bypass the Quit confirmation dialog if the view is
+                    // still starting up; queue until the channel attaches.
+                    let _ = app.state::<LifecycleState>().request_quit();
                 }
             }
         })
@@ -317,6 +484,19 @@ pub(crate) fn hide_to_tray<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindo
     state.send(LifecycleEvent::HiddenToTray);
 }
 
+/// Verifies tray availability before hiding; on Linux re-checks the live tray host.
+fn tray_usable_now(lifecycle: &LifecycleState) -> bool {
+    if !lifecycle.tray_available() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if !probe_tray_host() {
+        lifecycle.set_tray_status(false, true);
+        return false;
+    }
+    true
+}
+
 /// Handles an OS-level or header Close request according to `workspace.closeButton`.
 pub(crate) fn handle_close_request<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
     let lifecycle = app.state::<LifecycleState>();
@@ -325,7 +505,8 @@ pub(crate) fn handle_close_request<R: Runtime>(app: &AppHandle<R>, window: &Webv
         return;
     }
     let setting = read_close_setting(&app.state::<Settings>());
-    match decide_close(setting, lifecycle.tray_available()) {
+    let tray_ready = tray_usable_now(&lifecycle);
+    match decide_close(setting, tray_ready) {
         CloseAction::HideToTray => hide_to_tray(app, window),
         CloseAction::MinimizeFallback => {
             if let Err(error) = window.minimize() {
@@ -333,9 +514,9 @@ pub(crate) fn handle_close_request<R: Runtime>(app: &AppHandle<R>, window: &Webv
             }
         }
         CloseAction::AskQuit => {
-            if !lifecycle.send(LifecycleEvent::QuitRequested) {
-                flush_and_quit(app.clone());
-            }
+            // Keep the window open and queue the request if the view has not
+            // registered its lifecycle channel yet.
+            let _ = lifecycle.request_quit();
         }
     }
 }
@@ -410,7 +591,8 @@ pub(crate) fn app_window_minimize<R: Runtime>(
         ));
     };
     let setting = read_minimize_setting(&settings);
-    match decide_minimize(setting, lifecycle.tray_available()) {
+    let tray_ready = tray_usable_now(&lifecycle);
+    match decide_minimize(setting, tray_ready) {
         MinimizeAction::HideToTray => hide_to_tray(&app, &window),
         MinimizeAction::Taskbar => window
             .minimize()
@@ -477,7 +659,25 @@ pub(crate) fn app_quit_confirm<R: Runtime>(app: AppHandle<R>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tauri::ipc::InvokeResponseBody;
+
     use super::*;
+
+    fn capture_channel() -> (Channel<LifecycleEvent>, Arc<Mutex<Vec<LifecycleEvent>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let channel = Channel::new(move |body| {
+            if let InvokeResponseBody::Json(json) = body
+                && let Ok(event) = serde_json::from_str::<LifecycleEvent>(&json)
+            {
+                seen_clone.lock().unwrap().push(event);
+            }
+            Ok(())
+        });
+        (channel, seen)
+    }
 
     #[test]
     fn close_goes_to_tray_by_default_when_tray_is_available() {
@@ -518,6 +718,64 @@ mod tests {
             decide_minimize(MinimizeSetting::Tray, false),
             MinimizeAction::Taskbar
         );
+    }
+
+    #[test]
+    fn linux_tray_availability_requires_sni_or_xembed_host() {
+        assert!(detect_tray_host_available(false, false, false));
+        assert!(detect_tray_host_available(true, true, false));
+        assert!(detect_tray_host_available(true, false, true));
+        assert!(!detect_tray_host_available(true, false, false));
+    }
+
+    #[test]
+    fn dbus_and_xembed_tray_parsers_require_affirmative_owner() {
+        assert!(parse_dbus_name_has_owner("   boolean true\n"));
+        assert!(parse_dbus_name_has_owner("(true,)\n"));
+        assert!(parse_dbus_name_has_owner("b true\n"));
+        assert!(!parse_dbus_name_has_owner("   boolean false\n"));
+        assert!(!parse_dbus_name_has_owner(""));
+
+        assert!(parse_xembed_tray_owner(
+            "_NET_SYSTEM_TRAY_S0(WINDOW): window id # 0x1a00003\n"
+        ));
+        assert!(!parse_xembed_tray_owner(
+            "_NET_SYSTEM_TRAY_S0(WINDOW): window id # 0x0\n"
+        ));
+        assert!(!parse_xembed_tray_owner(
+            "_NET_SYSTEM_TRAY_S0:  no such atom on any window.\n"
+        ));
+    }
+
+    #[test]
+    fn quit_request_before_channel_queues_and_delivers_on_attach_without_quitting() {
+        let state = LifecycleState::default();
+        assert!(!state.request_quit());
+        assert!(!state.is_quitting());
+        assert!(state.has_pending_quit());
+
+        let (channel, seen) = capture_channel();
+        state.set_channel(channel);
+        assert!(!state.has_pending_quit());
+        assert!(!state.is_quitting());
+        assert_eq!(*seen.lock().unwrap(), vec![LifecycleEvent::QuitRequested]);
+    }
+
+    #[test]
+    fn quit_request_with_failing_channel_stays_open_and_redelivers_to_next_channel() {
+        let state = LifecycleState::default();
+        let broken: Channel<LifecycleEvent> =
+            Channel::new(|_| Err(tauri::Error::AssetNotFound("closed".into())));
+        state.set_channel(broken);
+
+        assert!(!state.request_quit());
+        assert!(!state.is_quitting());
+        assert!(state.has_pending_quit());
+
+        let (channel, seen) = capture_channel();
+        state.set_channel(channel);
+        assert!(!state.has_pending_quit());
+        assert_eq!(*seen.lock().unwrap(), vec![LifecycleEvent::QuitRequested]);
     }
 
     #[test]

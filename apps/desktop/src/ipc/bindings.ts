@@ -1623,11 +1623,11 @@ export type LifecycleEvent =
 
 /**  Current tray and window lifecycle capabilities reported to the webview. */
 export type LifecycleStatus = {
-	/**  Whether the OS desktop provides a system tray icon. */
+	/**  Whether the OS desktop provides a usable system tray icon. */
 	trayAvailable: boolean,
 	/**
-	 *  True on Linux when no system tray is available, so Close falls back to
-	 *  minimizing and Settings explains why.
+	 *  True on Linux when no system tray host is available, so Close falls back
+	 *  to minimizing and Settings explains why.
 	 */
 	linuxTrayFallback: boolean,
 	/**  Whether the main window is currently maximized. */

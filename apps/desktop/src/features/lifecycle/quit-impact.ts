@@ -6,7 +6,8 @@
 // Computes what stops on This computer (local terminal and agent tabs, active
 // port forwards, active transfers, plain SSH sessions per host) and what
 // happens on remote hosts with tmux or Herdr (kept only when connected and
-// confirmed; offline hosts always state last seen and unknown state).
+// confirmed by current runtime evidence; offline hosts always state last seen
+// and unknown state).
 
 import type { HostInventory } from "@/features/hosts/inventory-store.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
@@ -14,6 +15,11 @@ import type { Tab } from "@/features/workspace/workspace.ts";
 import type { HostView, LinkView, SessionSpec, TransferView } from "@/ipc/index.ts";
 
 export type PersistentRuntime = "tmux" | "herdr";
+
+export type QuitTransfersState =
+  | { readonly kind: "loading" }
+  | { readonly kind: "ready"; readonly transfers: readonly TransferView[] }
+  | { readonly kind: "error"; readonly message: string };
 
 export interface PlainSshHostImpact {
   readonly hostId: string;
@@ -39,6 +45,10 @@ export interface QuitImpact {
   readonly localTabs: number;
   readonly activeForwards: number;
   readonly activeTransfers: number;
+  readonly transfersStatus:
+    | { readonly kind: "loading" }
+    | { readonly kind: "ready" }
+    | { readonly kind: "error"; readonly message: string };
   readonly plainSshByHost: readonly PlainSshHostImpact[];
   readonly keeping: readonly KeepingHostImpact[];
   readonly unknown: readonly UnknownHostImpact[];
@@ -51,7 +61,7 @@ export interface QuitImpactInput {
   readonly links: ReadonlyMap<string, LinkView>;
   readonly inventory: ReadonlyMap<string, HostInventory>;
   readonly activeForwards: number;
-  readonly transfers: readonly TransferView[];
+  readonly transfers: readonly TransferView[] | QuitTransfersState;
   /** Custom formatter for `last seen <time>` timestamps (defaults to local HH:MM). */
   readonly formatTime?: (ms: number) => string;
 }
@@ -90,9 +100,39 @@ function activeTransferCount(transfers: readonly TransferView[]): number {
   return count;
 }
 
-function persistentRuntimeOf(
+/**
+ * Affirmative current runtime evidence from a clean inventory scan: returns
+ * the persistent runtime only when the host is connected, the scan succeeded,
+ * and a tmux/Herdr server is confirmed running (or reports live sessions).
+ */
+function confirmedRunningRuntime(
+  link: LinkView | undefined,
   inventory: HostInventory | undefined,
-  hasOpenTmuxPane: boolean,
+): PersistentRuntime | undefined {
+  if (link?.kind !== "connected") return undefined;
+  if (inventory?.error) return undefined;
+  const view = inventory?.view;
+  if (!view || view.failure) return undefined;
+  const hasSessions = view.sessions.length > 0;
+  const herdr = view.runtimes.find(
+    (r) => r.kind === "herdr" && (r.state === "running" || (r.state !== "absent" && hasSessions)),
+  );
+  if (herdr) return "herdr";
+  const tmux = view.runtimes.find(
+    (r) => r.kind === "tmux" && (r.state === "running" || (r.state !== "absent" && hasSessions)),
+  );
+  if (tmux) return "tmux";
+  return undefined;
+}
+
+/**
+ * Whether a host has a persistent runtime that could hold sessions while
+ * offline or unverified (used only for the honest "state unknown" row).
+ */
+function knownPersistentRuntime(
+  host: HostView,
+  inventory: HostInventory | undefined,
+  hasPersistentPane: boolean,
 ): PersistentRuntime | undefined {
   const runtimes = inventory?.view?.runtimes ?? [];
   const hasKnownSessions = (inventory?.view?.sessions.length ?? 0) > 0;
@@ -105,25 +145,23 @@ function persistentRuntimeOf(
     (r) =>
       r.kind === "tmux" && (r.state === "running" || (r.state !== "absent" && hasKnownSessions)),
   );
-  if (tmux || hasOpenTmuxPane) return "tmux";
+  if (tmux) return "tmux";
+  if (hasPersistentPane || host.joinsTmux) return "tmux";
   return undefined;
 }
 
-function isConfirmedConnected(
+/** Whether a clean connected scan affirmatively ruled out any running persistent server. */
+function confirmedNoRunningServer(
   link: LinkView | undefined,
   inventory: HostInventory | undefined,
-  hasOpenTmuxPane: boolean,
 ): boolean {
   if (link?.kind !== "connected") return false;
   if (inventory?.error) return false;
-  if (inventory?.view?.failure) return false;
-  if (hasOpenTmuxPane) return true;
-  if (!inventory?.view) return false;
-  const runtimes = inventory.view.runtimes;
-  return runtimes.some(
-    (r) =>
-      (r.kind === "tmux" || r.kind === "herdr") &&
-      (r.state === "running" || (r.state !== "absent" && inventory.view!.sessions.length > 0)),
+  const view = inventory?.view;
+  if (!view || view.failure) return false;
+  if (view.sessions.length > 0) return false;
+  return !view.runtimes.some(
+    (r) => (r.kind === "tmux" || r.kind === "herdr") && r.state === "running",
   );
 }
 
@@ -132,7 +170,7 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   const hostById = new Map(input.hosts.map((h) => [h.id, h]));
   let localTabs = 0;
   const plainSshCounts = new Map<string, { hostName: string; count: number }>();
-  const hostsWithTmuxPanes = new Set<string>();
+  const hostsWithPersistentPanes = new Set<string>();
 
   for (const tab of input.tabs) {
     if (tab.host === null && (tab.kind === "terminal" || tab.kind === "agent")) {
@@ -142,12 +180,20 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
       const spec = input.specOf(paneId);
       if (!spec) continue;
       if (spec.kind === "host") {
-        const hostName = hostById.get(spec.hostId)?.label ?? spec.label;
-        const prev = plainSshCounts.get(spec.hostId);
-        if (prev) {
-          prev.count += 1;
+        const saved = hostById.get(spec.hostId);
+        // A saved host configured with joinsTmux launches into tmux unless the
+        // user explicitly opened a plain SSH shell (`spec.plain === true`).
+        const isPlainSsh = spec.plain === true || !saved?.joinsTmux;
+        if (isPlainSsh) {
+          const hostName = saved?.label ?? spec.label;
+          const prev = plainSshCounts.get(spec.hostId);
+          if (prev) {
+            prev.count += 1;
+          } else {
+            plainSshCounts.set(spec.hostId, { hostName, count: 1 });
+          }
         } else {
-          plainSshCounts.set(spec.hostId, { hostName, count: 1 });
+          hostsWithPersistentPanes.add(spec.hostId);
         }
       } else if (spec.kind === "ssh") {
         const host = spec.target.destination.host;
@@ -160,7 +206,7 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
           plainSshCounts.set(savedId, { hostName, count: 1 });
         }
       } else if (spec.kind === "tmux") {
-        hostsWithTmuxPanes.add(spec.hostId);
+        hostsWithPersistentPanes.add(spec.hostId);
       }
     }
   }
@@ -178,29 +224,51 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   for (const host of input.hosts) {
     if (host.protocol !== "ssh") continue;
     const inv = input.inventory.get(host.id);
-    const hasTmuxPane = hostsWithTmuxPanes.has(host.id);
-    const runtime = persistentRuntimeOf(inv, hasTmuxPane);
+    const link = input.links.get(host.id);
+    const hasPersistentPane = hostsWithPersistentPanes.has(host.id);
+
+    const confirmed = confirmedRunningRuntime(link, inv);
+    if (confirmed) {
+      keeping.push({ hostId: host.id, hostName: host.label, runtime: confirmed });
+      continue;
+    }
+
+    // If a clean connected scan confirmed no tmux/Herdr server is running,
+    // never claim a restored placeholder pane keeps a session alive.
+    if (confirmedNoRunningServer(link, inv)) {
+      continue;
+    }
+
+    const runtime = knownPersistentRuntime(host, inv, hasPersistentPane);
     if (!runtime) continue;
 
-    const link = input.links.get(host.id);
-    if (isConfirmedConnected(link, inv, hasTmuxPane)) {
-      keeping.push({ hostId: host.id, hostName: host.label, runtime });
-    } else {
-      const sinceMs = link?.kind === "unreachable" ? link.sinceMs : null;
-      const lastSeenMs = sinceMs ?? inv?.view?.scannedMs ?? null;
-      unknown.push({
-        hostId: host.id,
-        hostName: host.label,
-        runtime,
-        text: formatOfflineHostText(lastSeenMs, formatTime),
-      });
-    }
+    const sinceMs = link?.kind === "unreachable" ? link.sinceMs : null;
+    const lastSeenMs = sinceMs ?? inv?.view?.scannedMs ?? null;
+    unknown.push({
+      hostId: host.id,
+      hostName: host.label,
+      runtime,
+      text: formatOfflineHostText(lastSeenMs, formatTime),
+    });
   }
+
+  const transfersState: QuitTransfersState =
+    "kind" in input.transfers ? input.transfers : { kind: "ready", transfers: input.transfers };
+
+  const activeTransfers =
+    transfersState.kind === "ready" ? activeTransferCount(transfersState.transfers) : 0;
+  const transfersStatus =
+    transfersState.kind === "error"
+      ? { kind: "error" as const, message: transfersState.message }
+      : transfersState.kind === "loading"
+        ? { kind: "loading" as const }
+        : { kind: "ready" as const };
 
   return {
     localTabs,
     activeForwards: Math.max(0, input.activeForwards),
-    activeTransfers: activeTransferCount(input.transfers),
+    activeTransfers,
+    transfersStatus,
     plainSshByHost,
     keeping,
     unknown,

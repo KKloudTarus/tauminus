@@ -14,10 +14,14 @@ import { resetTheme } from "@/design/test-support.tsx";
 import { SettingsDialog } from "@/features/settings-dialog/SettingsDialog.tsx";
 import { NO_TRAY_CLOSE_REASON } from "@/features/settings-dialog/catalog.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
+import { fakeFiles } from "@/ipc/fake-files.ts";
+import { fakeForwards } from "@/ipc/fake-forwards.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type {
+  FilesClient,
+  ForwardsClient,
   HostView,
   LinkView,
   SessionClient,
@@ -84,6 +88,8 @@ function makeShell(
     trayAvailable?: boolean;
     linuxTrayFallback?: boolean;
     settings?: SettingsClient;
+    files?: FilesClient;
+    forwards?: ForwardsClient;
   } = {},
 ) {
   const settings = options.settings ?? fakeSettings();
@@ -102,6 +108,8 @@ function makeShell(
     sessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
+    ...(options.files ? { files: options.files } : {}),
+    ...(options.forwards ? { forwards: options.forwards } : {}),
     userAgent: "Mozilla/5.0 (X11; Linux x86_64)",
     storage: undefined,
     root: document.documentElement,
@@ -415,5 +423,242 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       />,
     );
     await expect.element(page.getByText(new RegExp(NO_TRAY_CLOSE_REASON))).toBeVisible();
+  });
+
+  it("shows loading, failure, and live updates for SFTP transfers while Quit is open", async () => {
+    const activeTransfer: TransferView = {
+      id: 1,
+      session: 1,
+      direction: "upload",
+      name: "release.tar.gz",
+      source: "/tmp/release.tar.gz",
+      destination: "/srv/release.tar.gz",
+      done: 50,
+      total: 100,
+      resumedFrom: null,
+      status: { kind: "transferring" },
+      note: null,
+      stopping: false,
+      resume: null,
+      speed: 10,
+      secondsLeft: 5,
+      leftover: null,
+      cleaning: false,
+      revision: 1,
+    };
+    const completedTransfer: TransferView = {
+      ...activeTransfer,
+      done: 100,
+      status: { kind: "completed" },
+      revision: 2,
+    };
+
+    let resolveFirst: ((list: TransferView[]) => void) | undefined;
+    let call = 0;
+    const files: FilesClient = {
+      ...fakeFiles(),
+      transfers: () => {
+        call += 1;
+        if (call === 1) {
+          return new Promise<TransferView[]>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        if (call === 2) return Promise.resolve([completedTransfer]);
+        return Promise.reject(new Error("SFTP queue offline"));
+      },
+    };
+
+    const { shell } = makeShell({ files });
+    await shell.settings.load();
+    await render(<Root shell={shell} />);
+
+    // Delayed lookup: shows loading state instead of silently omitting transfers.
+    shell.openQuitDialog();
+    await expect.element(page.getByText("Checking active SFTP transfers…")).toBeVisible();
+
+    resolveFirst?.([activeTransfer]);
+    await expect.element(page.getByText("1 running SFTP transfer")).toBeVisible();
+
+    // Live refresh while dialog remains open: completed transfer drops the count.
+    await expect.poll(() => call, { timeout: 2500 }).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => shell.quitImpact().activeTransfers).toBe(0);
+
+    // Re-opening resets state and reports lookup errors honestly.
+    shell.closeQuitDialog();
+    shell.openQuitDialog();
+    await expect
+      .element(page.getByText("Could not check active SFTP transfers: SFTP queue offline"))
+      .toBeVisible();
+  });
+
+  it("classifies joinsTmux hosts vs explicit plain SSH and requires confirmed runtime evidence", async () => {
+    const tmuxHost: HostView = {
+      ...makeHost("h-tmux", "tmux-box"),
+      joinsTmux: true,
+      tmuxTabs: false,
+    };
+    const staleHost: HostView = {
+      ...makeHost("h-stale", "stale-box"),
+      joinsTmux: true,
+      tmuxTabs: true,
+    };
+
+    const impact = computeQuitImpact({
+      tabs: [
+        // Pane launched via joinsTmux (windows-as-tabs disabled): NOT a plain SSH session.
+        {
+          id: "t1",
+          host: "h-tmux",
+          project: "api",
+          kind: "terminal",
+          root: { kind: "pane", id: "p-tmux-shell" },
+          focused: "p-tmux-shell",
+        },
+        // Explicit plain SSH pane on the same host: IS counted as plain SSH.
+        {
+          id: "t2",
+          host: "h-tmux",
+          project: "api",
+          kind: "terminal",
+          root: { kind: "pane", id: "p-explicit-plain" },
+          focused: "p-explicit-plain",
+        },
+        // Restored tmux placeholder on a host whose clean scan says tmux is not running.
+        {
+          id: "t3",
+          host: "h-stale",
+          project: "web",
+          kind: "terminal",
+          root: { kind: "pane", id: "p-stale-tmux" },
+          focused: "p-stale-tmux",
+        },
+      ],
+      specOf: (paneId) => {
+        if (paneId === "p-tmux-shell") {
+          return {
+            kind: "host",
+            hostId: "h-tmux",
+            label: "tmux-box",
+            target: {
+              destination: { host: "tmux-box.example", port: 22, user: "dev" },
+              route: { kind: "direct" },
+            },
+          };
+        }
+        if (paneId === "p-explicit-plain") {
+          return {
+            kind: "host",
+            hostId: "h-tmux",
+            label: "tmux-box",
+            plain: true,
+            target: {
+              destination: { host: "tmux-box.example", port: 22, user: "dev" },
+              route: { kind: "direct" },
+            },
+          };
+        }
+        return { kind: "tmux", hostId: "h-stale", label: "stale-box" };
+      },
+      hosts: [tmuxHost, staleHost],
+      links: new Map<string, LinkView>([
+        ["h-tmux", { kind: "connected" }],
+        ["h-stale", { kind: "connected" }],
+      ]),
+      inventory: new Map([
+        [
+          "h-tmux",
+          {
+            scanning: false,
+            error: undefined,
+            view: {
+              scanning: false,
+              scannedMs: 1_700_000_000_000,
+              runtimes: [{ kind: "tmux", state: "running", version: "3.4" }],
+              sessions: [],
+              skipped: 0,
+              unassigned: 0,
+              new: 0,
+              failure: null,
+            },
+          },
+        ],
+        [
+          "h-stale",
+          {
+            scanning: false,
+            error: undefined,
+            view: {
+              scanning: false,
+              scannedMs: 1_700_000_000_000,
+              runtimes: [{ kind: "tmux", state: "notRunning", version: "3.4" }],
+              sessions: [],
+              skipped: 0,
+              unassigned: 0,
+              new: 0,
+              failure: null,
+            },
+          },
+        ],
+      ]),
+      activeForwards: 0,
+      transfers: [],
+    });
+
+    await render(<QuitDialog impact={impact} onKeepRunning={() => {}} onConfirmQuit={() => {}} />);
+    await expect.element(page.getByText("1 plain SSH session on tmux-box")).toBeVisible();
+    await expect.element(page.getByText("tmux-box: tmux session keeps running")).toBeVisible();
+    expect(impact.keeping.some((h) => h.hostId === "h-stale")).toBe(false);
+    expect(impact.unknown.some((h) => h.hostId === "h-stale")).toBe(false);
+  });
+
+  it("counts only listening port forwards and ignores failed forward rows", async () => {
+    const forwards: ForwardsClient = {
+      ...fakeForwards(() => "ok"),
+      status: async () => [
+        {
+          host: "h1",
+          rule: "ok",
+          port: 5432,
+          starting: false,
+          open: 1,
+          total: 1,
+          resets: 0,
+          ended: null,
+          phase: "active",
+          failure: null,
+          service: { state: "answering", at: null, cause: null },
+          running: null,
+          exposed: false,
+          applying: false,
+        },
+        {
+          host: "h1",
+          rule: "failed-bind",
+          port: null,
+          starting: false,
+          open: 0,
+          total: 0,
+          resets: 0,
+          ended: "address already in use",
+          phase: "failed",
+          failure: {
+            kind: "portInUse",
+            message: "address already in use",
+            port: 8080,
+            owner: null,
+            suggestion: null,
+          },
+          service: { state: "notChecked", at: null, cause: null },
+          running: null,
+          exposed: false,
+          applying: false,
+        },
+      ],
+    };
+
+    const { shell } = makeShell({ forwards });
+    await shell.forwards?.refresh();
+    expect(shell.quitImpact().activeForwards).toBe(1);
   });
 });

@@ -58,7 +58,19 @@ export function QuitDialog({ impact, onKeepRunning, onConfirmQuit }: QuitDialogP
                 <span>{plural(impact.activeForwards, "active port forward")}</span>
               </li>
             )}
-            {impact.activeTransfers > 0 && (
+            {impact.transfersStatus.kind === "loading" && (
+              <li className="flex items-center gap-2 text-muted">
+                <WarningCircle className="shrink-0 text-muted" />
+                <span>Checking active SFTP transfers…</span>
+              </li>
+            )}
+            {impact.transfersStatus.kind === "error" && (
+              <li className="flex items-center gap-2">
+                <WarningCircle className="shrink-0 text-danger" />
+                <span>Could not check active SFTP transfers: {impact.transfersStatus.message}</span>
+              </li>
+            )}
+            {impact.transfersStatus.kind === "ready" && impact.activeTransfers > 0 && (
               <li className="flex items-center gap-2">
                 <WarningCircle className="shrink-0 text-danger" />
                 <span>{plural(impact.activeTransfers, "running SFTP transfer")}</span>

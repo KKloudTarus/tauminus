@@ -25,6 +25,7 @@ import { PaneTree } from "@/features/workspace/PaneTree.tsx";
 import { TabDialogs } from "@/features/workspace/TabDialogs.tsx";
 import { TabStrip } from "@/features/workspace/TabStrip.tsx";
 import { QuitDialog } from "@/features/lifecycle/QuitDialog.tsx";
+import { computeQuitImpact } from "@/features/lifecycle/quit-impact.ts";
 import { UpdateBanner } from "@/features/updates/UpdateBanner.tsx";
 import type { HostView } from "@/ipc/index.ts";
 
@@ -76,16 +77,18 @@ export function Root({
     pickedProject,
     pickedHost,
     quitDialogOpen,
+    quitTransfers,
+    hostLinks,
     windowMaximized,
     lifecycleStatus,
     closeBehavior,
     minimizeBehavior,
   } = useSyncExternalStore(shell.subscribe, shell.getState);
   // Subscribe to forwards & inventory while the Quit dialog is open so counts stay live.
-  useSyncExternalStore(shell.forwards?.subscribe ?? noSubscribe, () =>
+  const forwardsSnapshot = useSyncExternalStore(shell.forwards?.subscribe ?? noSubscribe, () =>
     quitDialogOpen ? shell.forwards?.getSnapshot() : undefined,
   );
-  useSyncExternalStore(shell.inventory?.subscribe ?? noSubscribe, () =>
+  const inventorySnapshot = useSyncExternalStore(shell.inventory?.subscribe ?? noSubscribe, () =>
     quitDialogOpen ? shell.inventory?.getSnapshot() : undefined,
   );
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
@@ -351,7 +354,17 @@ export function Root({
       ) : null}
       {quitDialogOpen && (
         <QuitDialog
-          impact={shell.quitImpact()}
+          impact={computeQuitImpact({
+            tabs,
+            specOf: (paneId) => workspace.terminal(paneId)?.spec,
+            hosts: hostSnapshot.view.hosts,
+            links: hostLinks,
+            inventory: inventorySnapshot ?? new Map(),
+            activeForwards: forwardsSnapshot
+              ? Array.from(forwardsSnapshot.running.values()).filter((f) => f.port !== null).length
+              : 0,
+            transfers: quitTransfers,
+          })}
           onKeepRunning={() => shell.closeQuitDialog()}
           onConfirmQuit={() => shell.confirmQuit()}
         />

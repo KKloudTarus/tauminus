@@ -99,7 +99,6 @@ import type {
   TmuxClient,
   TmuxEvents,
   TopologyView,
-  TransferView,
   TriggersClient,
   UpdatesClient,
   WorkspacesClient,
@@ -122,7 +121,11 @@ import {
   effectiveCloseBehavior,
   effectiveMinimizeBehavior,
 } from "@/features/settings-dialog/readers.ts";
-import { type QuitImpact, computeQuitImpact } from "@/features/lifecycle/quit-impact.ts";
+import {
+  type QuitImpact,
+  type QuitTransfersState,
+  computeQuitImpact,
+} from "@/features/lifecycle/quit-impact.ts";
 import { StartStore } from "@/features/start/start-store.ts";
 
 /** How long keys typed after a line wait for a prompt to show. */
@@ -221,8 +224,8 @@ interface ShellState {
   minimizeBehavior: MinimizeBehavior;
   /** Latest host link statuses by host id, for the Quit impact list. */
   hostLinks: ReadonlyMap<string, LinkView>;
-  /** Latest transfer list, refreshed when opening the Quit dialog. */
-  quitTransfers: readonly TransferView[];
+  /** Current transfer lookup state while the Quit dialog is open. */
+  quitTransfers: QuitTransfersState;
 }
 
 /**
@@ -490,7 +493,7 @@ export class AppShell {
       closeBehavior: "tray",
       minimizeBehavior: "taskbar",
       hostLinks: new Map(),
-      quitTransfers: [],
+      quitTransfers: { kind: "ready", transfers: [] },
     };
     this.settings = new SettingsHub(
       options.settings,
@@ -844,6 +847,8 @@ export class AppShell {
   #workArea: { width: number; height: number } | undefined;
   #stopScheme: (() => void) | undefined;
   #stopLifecycle: (() => void) | undefined;
+  #quitRefreshTimer: ReturnType<typeof setInterval> | undefined;
+  #quitTransferSeq = 0;
   readonly #linkUnsubs = new Map<string, () => void>();
   readonly #clipboard: TextClipboard | undefined;
   readonly #history: HistoryClient | undefined;
@@ -2877,6 +2882,7 @@ export class AppShell {
     // Closing the tabs below is not a change to keep.
     this.#stopSaving?.();
     clearInterval(this.#recordingWatch);
+    this.#stopQuitRefresh();
     this.#stopScheme?.();
     this.#stopLifecycle?.();
     for (const unsub of this.#linkUnsubs.values()) unsub();
@@ -2941,33 +2947,76 @@ export class AppShell {
     }
   }
 
+  #stopQuitRefresh(): void {
+    this.#quitTransferSeq += 1;
+    if (this.#quitRefreshTimer !== undefined) {
+      clearInterval(this.#quitRefreshTimer);
+      this.#quitRefreshTimer = undefined;
+    }
+  }
+
+  #refreshQuitTransfers(): void {
+    if (!this.files) return;
+    const seq = ++this.#quitTransferSeq;
+    void this.files.transfers().then(
+      (transfers) => {
+        if (seq !== this.#quitTransferSeq || !this.#state.quitDialogOpen) return;
+        this.#set({ ...this.#state, quitTransfers: { kind: "ready", transfers } });
+      },
+      (error: unknown) => {
+        if (seq !== this.#quitTransferSeq || !this.#state.quitDialogOpen) return;
+        this.#set({
+          ...this.#state,
+          quitTransfers: { kind: "error", message: messageOf(error) },
+        });
+      },
+    );
+  }
+
   /** Opens the Quit impact confirmation dialog and refreshes active forwards and transfers. */
   openQuitDialog(): void {
-    if (!this.#state.quitDialogOpen) {
-      this.#set({ ...this.#state, quitDialogOpen: true });
-    }
+    this.#stopQuitRefresh();
+    const quitTransfers: QuitTransfersState = this.files
+      ? { kind: "loading" }
+      : { kind: "ready", transfers: [] };
+    this.#set({ ...this.#state, quitDialogOpen: true, quitTransfers });
     this.#syncHostLinks();
     void this.forwards?.refresh();
-    if (this.files) {
-      void this.files.transfers().then(
-        (quitTransfers) => this.#set({ ...this.#state, quitTransfers }),
-        () => {},
-      );
+    this.#refreshQuitTransfers();
+    if (this.files || this.forwards) {
+      this.#quitRefreshTimer = setInterval(() => {
+        if (!this.#state.quitDialogOpen) {
+          this.#stopQuitRefresh();
+          return;
+        }
+        void this.forwards?.refresh();
+        this.#refreshQuitTransfers();
+      }, 1000);
     }
   }
 
   closeQuitDialog(): void {
     if (!this.#state.quitDialogOpen) return;
+    this.#stopQuitRefresh();
     for (const unsub of this.#linkUnsubs.values()) unsub();
     this.#linkUnsubs.clear();
-    this.#set({ ...this.#state, quitDialogOpen: false });
+    this.#set({
+      ...this.#state,
+      quitDialogOpen: false,
+      quitTransfers: { kind: "ready", transfers: [] },
+    });
     this.focusActivePane();
   }
 
   confirmQuit(): void {
+    this.#stopQuitRefresh();
     for (const unsub of this.#linkUnsubs.values()) unsub();
     this.#linkUnsubs.clear();
-    this.#set({ ...this.#state, quitDialogOpen: false });
+    this.#set({
+      ...this.#state,
+      quitDialogOpen: false,
+      quitTransfers: { kind: "ready", transfers: [] },
+    });
     void this.lifecycle?.confirmQuit().catch((error: unknown) => {
       console.warn("quit confirm failed", error);
     });
@@ -3001,13 +3050,19 @@ export class AppShell {
 
   /** Computes the current Quit impact summary for the Quit dialog. */
   quitImpact(formatTime?: (ms: number) => string): QuitImpact {
+    let activeForwards = 0;
+    if (this.forwards) {
+      for (const forward of this.forwards.getSnapshot().running.values()) {
+        if (forward.port !== null) activeForwards += 1;
+      }
+    }
     return computeQuitImpact({
       tabs: this.workspace.getSnapshot().tabs,
       specOf: (paneId) => this.workspace.terminal(paneId)?.spec,
       hosts: this.hosts.getSnapshot().view.hosts,
       links: this.#state.hostLinks,
       inventory: this.inventory?.getSnapshot() ?? new Map(),
-      activeForwards: this.forwards?.getSnapshot().running.size ?? 0,
+      activeForwards,
       transfers: this.#state.quitTransfers,
       ...(formatTime ? { formatTime } : {}),
     });
