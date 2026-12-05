@@ -4522,6 +4522,112 @@ async fn round15_explicit_null_attributes_keeps_text_diffs() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn git_241_preserves_committed_named_unset_and_negative_diff() {
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope, DiffStats},
+    };
+
+    let repo = SavedGitFixture::new("git241-committed-unset").await;
+    std::fs::write(
+        repo.root.join(".gitattributes"),
+        "literal.dat diff=unset\nnegative.dat -diff\n",
+    )
+    .unwrap();
+    for path in ["literal.dat", "negative.dat"] {
+        std::fs::write(repo.root.join(path), "before\n").unwrap();
+    }
+    repo.git(&["add", "."]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    repo.git(&["config", "diff.unset.binary", "false"]).await;
+    for path in ["literal.dat", "negative.dat"] {
+        std::fs::write(repo.root.join(path), "after\n").unwrap();
+    }
+    assert_eq!(
+        repo.git(&["diff", "--numstat", "HEAD"]).await,
+        b"1\t1\tliteral.dat\n-\t-\tnegative.dat\n"
+    );
+    git_241_wrapper(&repo.home);
+    for recreated in [false, true] {
+        if recreated {
+            repo.git(&["rm", "--cached", "--", "literal.dat", "negative.dat"])
+                .await;
+        }
+        for (path, binary) in [("literal.dat", false), ("negative.dat", true)] {
+            let diff = repo
+                .git
+                .diff(&ProjectId::home(), &repo.scope, path, DiffScope::Head)
+                .await
+                .unwrap();
+            match &diff.content {
+                DiffContent::Binary { .. } if binary => (),
+                DiffContent::Patch {
+                    hunks,
+                    stats:
+                        DiffStats {
+                            additions: 1,
+                            deletions: 1,
+                            binary: false,
+                        },
+                } if !binary && !hunks.is_empty() => (),
+                other => panic!("{path}, recreated={recreated}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn git_241_handles_auto_drivers_and_config_precedence() {
+    use tauminus_domain::{
+        ProjectId,
+        git_status::{DiffContent, DiffScope},
+    };
+
+    let repo = SavedGitFixture::new("git241-auto").await;
+    std::fs::write(repo.root.join(".gitattributes"), "*.dat diff=chosen\n").unwrap();
+    for path in ["ordinary.txt", "text.dat", "data.dat"] {
+        std::fs::write(repo.root.join(path), b"before\n").unwrap();
+    }
+    repo.git(&["add", "."]).await;
+    repo.git(&["commit", "-qm", "base"]).await;
+    for path in ["ordinary.txt", "text.dat"] {
+        std::fs::write(repo.root.join(path), b"after\n").unwrap();
+    }
+    std::fs::write(repo.root.join("data.dat"), b"after\0\n").unwrap();
+    repo.git(&["config", "diff.unused.binary", "auto"]).await;
+    repo.git(&["config", "diff.chosen.binary", "true"]).await;
+    repo.git(&["config", "--add", "diff.chosen.binary", "AUTO"])
+        .await;
+    git_241_wrapper(&repo.home);
+    for (path, binary) in [
+        ("ordinary.txt", false),
+        ("text.dat", false),
+        ("data.dat", true),
+    ] {
+        let stats = repo.git(&["diff", "--numstat", "HEAD", "--", path]).await;
+        assert_eq!(stats.starts_with(b"-\t-\t"), binary);
+        let diff = repo
+            .git
+            .diff(&ProjectId::home(), &repo.scope, path, DiffScope::Head)
+            .await
+            .unwrap();
+        if binary {
+            assert!(
+                matches!(diff.content, DiffContent::Binary { .. }),
+                "{diff:?}"
+            );
+        } else {
+            assert!(
+                matches!(diff.content, DiffContent::Patch { ref hunks, .. } if !hunks.is_empty()),
+                "{diff:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn round15_unset_driver_and_negative_diff_keep_distinct_meanings() {
     use tauminus_domain::{
         ProjectId,

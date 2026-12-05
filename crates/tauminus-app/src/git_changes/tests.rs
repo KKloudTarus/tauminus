@@ -1193,13 +1193,14 @@ async fn git_241_rejects_ambiguous_binary_sentinel_drivers_before_diff() {
 }
 
 #[tokio::test]
-async fn git_241_classifies_unset_as_binary_even_when_git_returns_text() {
+async fn git_241_defers_pinned_unset_to_git_with_tristate_drivers() {
     let (exec, git, id, scope) = setup([
         ("attributes-system", output(129, b"", b"usage: git var")),
         ("status", ok(b"")),
         ("status", ok(b"")),
         ("check-attr", diff_attributes("x.dat", "unset")),
-        ("config", ok(b"diff.unset.binary\nfalse\0")),
+        ("config", ok(b"diff.unused.binary\ntrue\0diff.unused.binary\nauto\0diff.unset.binary\nauto\0diff.unset.binary\nfalse\0")),
+        ("check-attr",ok(b"x.dat\0diff\0unset\0")),
         ("diff", ok(b"1\t1\tx.dat\n\ndiff --git a/x.dat b/x.dat\n--- a/x.dat\n+++ b/x.dat\n@@ -1 +1 @@\n-before\n+after\n")),
         ("check-attr", diff_attributes("x.dat", "unset")),
     ]);
@@ -1209,12 +1210,24 @@ async fn git_241_classifies_unset_as_binary_even_when_git_returns_text() {
         .await
         .unwrap();
     assert!(
-        matches!(diff.content, DiffContent::Binary { .. }),
+        matches!(diff.content, DiffContent::Patch { .. }),
         "{diff:?}"
     );
     assert!(exec.replies.lock().unwrap().is_empty());
     let calls = exec.calls.lock().unwrap();
+    assert!(calls.iter().any(|r| {
+        command(r).1 == "check-attr"
+            && r.env
+                .iter()
+                .any(|(k, v)| k == "GIT_ATTR_NOSYSTEM" && v == "1")
+    }));
     let request = calls.iter().find(|call| command(call).1 == "diff").unwrap();
+    assert!(
+        request
+            .argv
+            .iter()
+            .any(|arg| arg == "diff.unused.binary=auto")
+    );
     assert!(
         request
             .argv

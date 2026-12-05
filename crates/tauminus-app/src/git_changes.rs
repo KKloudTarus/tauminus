@@ -920,7 +920,7 @@ struct GitHost<'a> {
 #[derive(Default)]
 struct DiffAttributePolicy {
     binary: bool,
-    binary_drivers: BTreeMap<String, bool>,
+    binary_drivers: BTreeMap<String, &'static str>,
     requires_conversion: bool,
     pre_system_attrs: Option<Vec<u8>>,
 }
@@ -943,8 +943,18 @@ fn valid_diff_driver_name(driver: &str) -> bool {
     !driver.is_empty() && !driver.contains('=') && !driver.chars().any(char::is_control)
 }
 
-fn sentinel_driver_values(drivers: &BTreeMap<String, bool>) -> (bool, bool, bool) {
-    let [unspecified, set, unset] = SENTINEL_DRIVER_KEYS.map(|key| drivers.get(key) == Some(&true));
+fn binary_driver_value(value: &[u8]) -> Result<&'static str, GitError> {
+    match value {
+        b"true" => Ok("true"),
+        b"false" => Ok("false"),
+        value if value.eq_ignore_ascii_case(b"auto") => Ok("auto"),
+        _ => Err(invalid_attributes()),
+    }
+}
+
+fn sentinel_driver_values(drivers: &BTreeMap<String, &'static str>) -> (bool, bool, bool) {
+    let [unspecified, set, unset] =
+        SENTINEL_DRIVER_KEYS.map(|key| drivers.get(key) == Some(&"true"));
     (unspecified, set, unset)
 }
 
@@ -1891,24 +1901,31 @@ impl<'a> GitHost<'a> {
             }
             let key = format!("diff.{driver}.binary");
             if legacy_system {
-                result.binary |= result.binary_drivers.get(&key) == Some(&true);
+                result.binary |= result.binary_drivers.get(&key) == Some(&"true");
                 continue;
             }
             let policy = self
                 .runner
-                .read_policy(&["config", "--type=bool", "--get", &key], SMALL_OUTPUT)
+                .read_policy(
+                    &["config", "--type=bool-or-str", "--get", &key],
+                    SMALL_OUTPUT,
+                )
                 .await?;
             match (
                 policy.code,
                 policy.stdout.as_slice(),
                 policy.stderr.as_slice(),
             ) {
-                (Some(0), b"true\n" | b"true\r\n", []) if !policy.truncated => {
-                    result.binary = true;
-                    result.binary_drivers.insert(key, true);
+                (Some(0), raw, []) if !policy.truncated => {
+                    let value = raw
+                        .strip_suffix(b"\r\n")
+                        .or_else(|| raw.strip_suffix(b"\n"))
+                        .ok_or_else(invalid_attributes)?;
+                    let value = binary_driver_value(value)?;
+                    result.binary |= value == "true";
+                    result.binary_drivers.insert(key, value);
                 }
-                (Some(0), b"false\n" | b"false\r\n", []) | (Some(1), [], [])
-                    if !policy.truncated => {}
+                (Some(1), [], []) if !policy.truncated => {}
                 _ => return Err(invalid_attributes()),
             }
         }
@@ -1950,7 +1967,7 @@ impl<'a> GitHost<'a> {
         ] {
             if active {
                 external_rules.push(rule);
-                result.binary_drivers.insert(key.to_owned(), true);
+                result.binary_drivers.insert(key.to_owned(), "true");
             }
         }
         if !unset_paths.is_empty() {
@@ -1958,10 +1975,12 @@ impl<'a> GitHost<'a> {
                 result.binary = true;
                 result
                     .binary_drivers
-                    .insert("diff.unset.binary".to_owned(), true);
+                    .insert("diff.unset.binary".to_owned(), "true");
             } else if legacy_system {
-                // Preserve the binary interpretation of a possible -diff rule.
-                result.binary = true;
+                // A repository rule has higher precedence than the unknown system
+                // file. Let Git interpret the pinned rule: its printed "unset"
+                // could be the driver name or the boolean -diff attribute.
+                result.binary = self.has_external_diff_unset(unset_paths).await? || result.binary;
             } else if external.system_bytes.is_some()
                 && self.has_external_diff_unset(unset_paths).await?
             {
@@ -1982,7 +2001,11 @@ impl<'a> GitHost<'a> {
         let mut args = vec!["check-attr", "-z", "diff", "--"];
         args.extend_from_slice(paths);
         let cap = SMALL_OUTPUT + paths.iter().map(|path| path.len()).sum::<usize>();
-        let attrs = self.runner.read(&args, cap).await?;
+        let mut request = self.runner.request(&args, cap, true, false);
+        if !self.repo().isolate_system_attributes {
+            request.env.push(("GIT_ATTR_NOSYSTEM".into(), "1".into()));
+        }
+        let attrs = self.runner.read_request(request).await?;
         if attrs.code != Some(0) || !attrs.stderr.is_empty() {
             return Err(invalid_attributes());
         }
@@ -3976,10 +3999,16 @@ impl GitRunner<'_> {
         &self,
         pattern: &str,
         cap: usize,
-    ) -> Result<BTreeMap<String, bool>, GitError> {
+    ) -> Result<BTreeMap<String, &'static str>, GitError> {
         let config = self
             .read_policy(
-                &["config", "--null", "--type=bool", "--get-regexp", pattern],
+                &[
+                    "config",
+                    "--null",
+                    "--type=bool-or-str",
+                    "--get-regexp",
+                    pattern,
+                ],
                 cap,
             )
             .await?;
@@ -4006,11 +4035,7 @@ impl GitRunner<'_> {
                 .and_then(|key| key.strip_suffix(".binary"))
                 .filter(|driver| valid_diff_driver_name(driver))
                 .ok_or_else(invalid_attributes)?;
-            let binary = match value {
-                b"true" => true,
-                b"false" => false,
-                _ => return Err(invalid_attributes()),
-            };
+            let binary = binary_driver_value(value)?;
             drivers.insert(format!("diff.{driver}.binary"), binary);
         }
         Ok(drivers)
