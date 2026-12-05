@@ -662,7 +662,7 @@ pub(crate) struct AgentLink {
 }
 
 impl AgentLink {
-    fn revoked(&self) -> impl Future<Output = ()> + use<> {
+    pub(super) fn revoked(&self) -> impl Future<Output = ()> + use<> {
         let mut mode = self.mode.clone();
         async move {
             let _ = mode.changed().await;
@@ -1052,7 +1052,7 @@ impl SshHosts {
     /// The link an agent action uses: one that is open and authorized
     /// already. It never logs in and never prompts, so starting an agent
     /// cannot open a connection of its own.
-    async fn agent_link(&self, host: &HostRef) -> Result<AgentLink, AgentRuntimeError> {
+    pub(super) async fn agent_link(&self, host: &HostRef) -> Result<AgentLink, AgentRuntimeError> {
         let unavailable = |reason: String| AgentRuntimeError::Unavailable(reason);
         let HostRef::Saved(id) = host else {
             return Err(unavailable(

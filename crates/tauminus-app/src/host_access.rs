@@ -481,6 +481,8 @@ pub struct SshHosts {
     /// What admits an agent start. Without one no agent starts: the
     /// production guard is decided by it, at the start.
     agent_admission: std::sync::OnceLock<Arc<dyn crate::ports::AgentAdmission>>,
+    /// The guard helper already on each host, verified, and its journal streams.
+    helpers: helper::Helpers,
 }
 
 /// What one connection told about its host. It holds for that connection
@@ -537,6 +539,7 @@ impl SshHosts {
             held: Arc::default(),
             accounts: Mutex::default(),
             agent_admission: std::sync::OnceLock::new(),
+            helpers: helper::Helpers::default(),
         }
     }
 
@@ -2880,12 +2883,14 @@ impl<L: HostFolders, S: HostFolders> HostFolders for Routed<L, S> {
 #[cfg(test)]
 mod tests;
 
+mod helper;
 mod herdr_scan;
 mod journal_scan;
 mod tmux_scan;
-#[cfg(test)]
-pub(crate) use tmux_scan::{AgentLink, FORMAT_PROCESS, LAUNCH_WRAPPER, agent_error};
+pub(crate) use tmux_scan::AgentLink;
 pub(crate) use tmux_scan::{
     Attach, Guarded, attach_acknowledgement, attach_refusal, check_create_request,
     verified_tmux_attach,
 };
+#[cfg(test)]
+pub(crate) use tmux_scan::{FORMAT_PROCESS, LAUNCH_WRAPPER, agent_error};

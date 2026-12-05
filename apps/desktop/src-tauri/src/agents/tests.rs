@@ -1029,44 +1029,6 @@ mod runtime {
         }
     }
 
-    /// A guard helper known at one path on every host.
-    struct Helper;
-
-    impl HelperLocator for Helper {
-        fn path<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Option<String>> {
-            Box::pin(async { Some("/home/dev/.local/bin/tauminus-guard".to_owned()) })
-        }
-    }
-
-    /// A journal stream that gives what the test feeds it, one chunk at a time.
-    struct Feed(Mutex<Option<tokio::sync::mpsc::Receiver<Vec<u8>>>>);
-
-    struct FeedStream(tokio::sync::mpsc::Receiver<Vec<u8>>);
-
-    impl tauminus_app::ports::JournalStream for FeedStream {
-        fn next(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, EventSourceError>> {
-            Box::pin(async { Ok(self.0.recv().await) })
-        }
-    }
-
-    impl AgentEventSource for Feed {
-        fn open<'a>(
-            &'a self,
-            _host: &'a HostRef,
-            _from: Option<tauminus_domain::agent_journal::Position>,
-        ) -> BoxFuture<'a, Result<Box<dyn tauminus_app::ports::JournalStream>, EventSourceError>>
-        {
-            let stream = self.0.lock().unwrap().take();
-            Box::pin(async move {
-                stream
-                    .map(|rx| {
-                        Box::new(FeedStream(rx)) as Box<dyn tauminus_app::ports::JournalStream>
-                    })
-                    .ok_or(EventSourceError::NotConnected)
-            })
-        }
-    }
-
     /// The row of `key` as the last event of the list says it.
     fn last_row(events: &Events, key: &Value) -> Option<Value> {
         events
@@ -1177,62 +1139,215 @@ mod runtime {
         });
     }
 
-    /// Where the guard helper is known the launch plans the status hook and the
-    /// host's journal is read: a report for a detached agent reaches its row
-    /// by its launch key, and the row says hook events are read.
+    /// The app over the production saved hosts, with a fake connection to host
+    /// `web` that may have a guard helper on it. The locator, the stream and the
+    /// reader are the production ones.
+    fn app_over(
+        name: &str,
+        hosts: &tauminus_app::helper_host::HelperHosts,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        crate::ipc_tests::Scratch,
+        Arc<Tmux>,
+        Events,
+    ) {
+        let saved = Arc::clone(&hosts.hosts);
+        app_with(name, move |builder| builder.manage(crate::TestHosts(saved)))
+    }
+
+    /// The `--settings` an agent was launched with, if it has a hook.
+    fn hook_of(tmux: &Tmux) -> Option<String> {
+        let launch = tmux.starts.lock().unwrap().last().cloned().unwrap().1;
+        let at = launch.argv.iter().position(|w| w == "--settings")?;
+        Some(launch.argv[at + 1].clone())
+    }
+
+    /// Where the production locator verified a helper, the launch plans the hook
+    /// by that path and the host's journal is read: a report for a detached
+    /// agent reaches its row, the stream ends with the link and the next one
+    /// starts from the cursor, and nothing is ever run from another path.
     #[test]
-    fn a_journal_report_for_a_detached_agent_updates_its_row_when_the_reader_is_available() {
-        let (feed, from_host) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-        let source = Arc::new(Feed(Mutex::new(Some(from_host))));
-        let (app, _scratch, tmux, events) = app_with("agent-journal-list", move |builder| {
-            builder
-                .manage(Arc::new(Helper) as Arc<dyn HelperLocator>)
-                .manage(source as Arc<dyn AgentEventSource>)
-        });
+    fn a_verified_helper_plans_the_hook_and_its_journal_updates_a_detached_row() {
+        use tauminus_app::ports::TerminalEvent;
+        let hosts = tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("web"));
+        hosts.host.install_helper();
+        let path = hosts.host.helper_path();
+        let first = hosts.host.next_journal();
+        let (app, _scratch, tmux, events) = app_over("agent-journal-production", &hosts);
         let _inside = tauri::async_runtime::handle().inner().enter();
         let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
         link_is_up(&app);
-        // The launch planned the hook, by the helper's path.
-        let launch = tmux.starts.lock().unwrap().last().cloned().unwrap().1;
-        let at = launch.argv.iter().position(|w| w == "--settings").unwrap();
+        // The hook is the verified helper's `status`, by its absolute path.
+        let settings = hook_of(&tmux).expect("a hook is planned");
         assert!(
-            launch.argv[at + 1].contains("'/home/dev/.local/bin/tauminus-guard' 'status'"),
-            "{:?}",
-            launch.argv
+            settings.contains(&format!("'{path}' 'status'")),
+            "{settings}"
         );
         call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
         wait_for(&events, |seen| !seen.is_empty());
+        let is_read = |row: &Value| {
+            row["tracked"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Hook events are read"))
+        };
         wait_for(&events, |_| {
-            last_row(&events, &started).is_some_and(|row| {
-                row["tracked"]
-                    .as_str()
-                    .is_some_and(|t| t.starts_with("Hook events are read"))
-            })
+            last_row(&events, &started).is_some_and(|r| is_read(&r))
         });
+
         // The journal says the agent works.
-        let agent = launch.agent.as_str();
-        for line in [
-            "{\"start\":\"continue\"}\n".to_owned(),
-            "{\"generation\":1,\"created_ms\":1}\n".to_owned(),
-            format!(
-                "{{\"agent\":\"{agent}\",\"seq\":1,\"ms\":5,\"event\":\"UserPromptSubmit\"}}\n"
-            ),
-        ] {
-            feed.try_send(line.into_bytes()).unwrap();
+        let agent = tmux.starts.lock().unwrap().last().cloned().unwrap().1.agent;
+        let header = "{\"generation\":1,\"created_ms\":1}\n";
+        let working = format!(
+            "{{\"agent\":\"{agent}\",\"seq\":1,\"ms\":5,\"event\":\"UserPromptSubmit\"}}\n"
+        );
+        for line in ["{\"start\":\"continue\"}\n", header, working.as_str()] {
+            first
+                .try_send(TerminalEvent::Output(line.as_bytes().to_vec()))
+                .unwrap();
         }
         wait_for(&events, |_| {
             last_row(&events, &started).is_some_and(|row| row["activity"] == "working")
         });
-        let working = last_row(&events, &started).unwrap();
-        assert_eq!(working["source"], "hook");
-        assert_eq!(working["attached"], false);
+        let row = last_row(&events, &started).unwrap();
+        assert_eq!(row["source"], "hook");
+        assert_eq!(row["attached"], false);
+
+        // The stream ends, as it does with the link: hooks are not read until
+        // the next one opens, and it starts from the position of the last line.
+        let second = hosts.host.next_journal();
+        first.try_send(TerminalEvent::Lost).unwrap();
+        wait_for(&events, |_| {
+            hosts.host.record(|state| state.journals.len() == 2)
+        });
+        let cursor = header.len() + working.len();
+        let opened = hosts.host.record(|state| state.journals.clone());
+        assert!(opened[0].contains(&path) && !opened[0].contains("--generation"));
         assert!(
-            working["tracked"]
-                .as_str()
-                .unwrap()
-                .starts_with("Hook events are read"),
-            "{working}"
+            opened[1].contains(&format!("'--generation' '1' '--offset' '{cursor}'")),
+            "{}",
+            opened[1]
         );
+        let stopped = format!("{{\"agent\":\"{agent}\",\"seq\":2,\"ms\":9,\"event\":\"Stop\"}}\n");
+        for line in ["{\"start\":\"continue\"}\n", stopped.as_str()] {
+            second
+                .try_send(TerminalEvent::Output(line.as_bytes().to_vec()))
+                .unwrap();
+        }
+        wait_for(&events, |_| {
+            last_row(&events, &started)
+                .is_some_and(|row| row["activity"] == "idle" && is_read(&row))
+        });
+        // Nothing of the helper was run from a path the host did not verify.
+        let runs: Vec<String> = hosts.host.record(|state| {
+            state
+                .execs
+                .iter()
+                .chain(&state.journals)
+                .filter(|c| c.contains("tauminus-guard"))
+                .cloned()
+                .collect()
+        });
+        assert!(
+            !runs.is_empty() && runs.iter().all(|c| c.contains(&path)),
+            "{runs:?}"
+        );
+    }
+
+    /// The readers of a host go with the host: when its link status channel
+    /// closes (the host was removed), the journal reader is stopped, which drops
+    /// its open stream and so asks the helper to stop.
+    #[test]
+    fn a_host_removed_stops_its_journal_reader_and_its_stream() {
+        use tauminus_app::host_links::LinkStatus;
+        let hosts = tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("web"));
+        hosts.host.install_helper();
+        let _feed = hosts.host.next_journal();
+        let (app, _scratch, _tmux, _events) = app_over("agent-journal-removed", &hosts);
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let (status, link) = tokio::sync::watch::channel(LinkStatus::Idle);
+        let host = HostRef::Saved(hosts.id.clone());
+        tauri::async_runtime::block_on(state.start_feeds(&host, link));
+        for _ in 0..200 {
+            if hosts.host.record(|s| s.journals.len() == 1) {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(
+            hosts.host.record(|s| s.journals.len()),
+            1,
+            "a stream is open"
+        );
+        assert_eq!(hosts.host.record(|s| s.terminated), 0);
+        drop(status);
+        for _ in 0..200 {
+            if hosts.host.record(|s| s.terminated == 1) {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(
+            hosts.host.record(|s| s.terminated),
+            1,
+            "the helper was asked to stop"
+        );
+        // No new stream follows: the reader is gone.
+        std::thread::park_timeout(std::time::Duration::from_millis(150));
+        assert_eq!(hosts.host.record(|s| s.journals.len()), 1);
+    }
+
+    /// With no helper on the host, or one that is not this app's, there is no
+    /// hook in the launch, no journal is opened, nothing of the helper is run
+    /// from a path that was not verified, and the row says why.
+    #[test]
+    fn a_host_with_no_usable_helper_has_no_hook_no_journal_and_says_why() {
+        for (name, say) in [
+            ("absent", None),
+            ("another version", Some("tauminus-guard 9.9.9 protocol 1\n")),
+            (
+                "another protocol",
+                Some("tauminus-guard 0.0.0 protocol 7\n"),
+            ),
+        ] {
+            let hosts =
+                tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("web"));
+            if let Some(line) = say {
+                hosts.host.install_helper();
+                hosts.host.say_version(line);
+            }
+            let _unused = hosts.host.next_journal();
+            let (app, _scratch, tmux, events) =
+                app_over(&format!("agent-no-helper-{name}"), &hosts);
+            let _inside = tauri::async_runtime::handle().inner().enter();
+            let started =
+                call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+            assert_eq!(hook_of(&tmux), None, "{name}: no hook is planned");
+            call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+            wait_for(&events, |seen| !seen.is_empty());
+            let row = last_row(&events, &started).unwrap();
+            assert!(
+                row["tracked"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Hook events are not read: no helper on this host;"),
+                "{name}: {row}"
+            );
+            std::thread::park_timeout(std::time::Duration::from_millis(100));
+            assert!(
+                hosts.host.record(|s| s.journals.is_empty()),
+                "{name}: no stream"
+            );
+            // At most the version was asked of a file that passed the checks.
+            let runs = hosts.host.record(|state| {
+                state
+                    .execs
+                    .iter()
+                    .filter(|c| c.contains("tauminus-guard") && !c.contains("version"))
+                    .count()
+            });
+            assert_eq!(runs, 0, "{name}");
+        }
     }
 
     /// With no helper known there is no hook in the launch and no journal is

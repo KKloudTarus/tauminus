@@ -20,6 +20,8 @@ mod files;
 mod fill;
 mod forwards;
 mod git_changes;
+#[cfg(any(test, feature = "testing"))]
+pub mod helper_host;
 pub mod history;
 mod host_access;
 pub mod host_install;

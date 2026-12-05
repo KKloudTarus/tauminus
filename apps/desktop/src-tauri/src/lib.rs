@@ -707,13 +707,21 @@ fn manage_host_discovery<R: tauri::Runtime>(
     });
 }
 
+/// The saved hosts of a test: the production adapter over a fake connection.
+/// When one is managed, the agents are composed over it as they are over the
+/// real saved hosts.
+#[cfg(test)]
+pub(crate) struct TestHosts(pub(crate) Arc<tauminus_app::SshHosts>);
+
 /// The sources the tests put in place of the build's own, when they manage
 /// them: a process check, a locator of the guard helper and a journal stream.
+/// The retry of a journal reader is short in a test.
 #[cfg(test)]
 fn test_sources<R: tauri::Runtime>(
     app: &tauri::App<R>,
     mut sources: agents::Sources,
 ) -> agents::Sources {
+    sources.journal_retry = std::time::Duration::from_millis(20);
     if let Some(check) = app.try_state::<Arc<dyn tauminus_app::ports::ProcessCheck>>() {
         sources.process = Some(Arc::clone(&check));
         sources.process_every = std::time::Duration::from_millis(10);
@@ -745,16 +753,31 @@ fn manage_agents<R: tauri::Runtime>(
     if let (Some(saved), hosts::Hosts::Ready(book)) = (saved, &*app.state::<hosts::Hosts>()) {
         saved.set_agent_admission(Arc::clone(book) as Arc<dyn tauminus_app::ports::AgentAdmission>);
     }
+    #[cfg(test)]
+    let test_hosts = app
+        .try_state::<TestHosts>()
+        .map(|hosts| Arc::clone(&hosts.0));
+    #[cfg(test)]
+    let saved = test_hosts.as_ref().or(saved);
     // What reads a host's panes and its hook journal besides an attached pane's
-    // screen. The process check runs over the saved hosts. No part of the app
-    // knows where the guard helper is on a host, so no journal is read and no
-    // hook is planned: the rows say there is no helper on the host.
+    // screen, all over the saved hosts' own links, which never log in or prompt:
+    // the process check; the locator of a guard helper that is already on the
+    // host and verified (it plans the hook of a launch and decides whether a
+    // journal is read); and the journal stream of that helper. Installing the
+    // helper is a user action of its own (ADR 0045) and is not here. Without the
+    // saved hosts no helper is known: no hook is planned, no journal is read, and
+    // the rows say there is no helper on the host.
     let watched = tauminus_agents::journal::Watched::default();
     let sources = agents::Sources {
         process: saved.map(|saved| Arc::clone(saved) as Arc<dyn tauminus_app::ports::ProcessCheck>),
         process_every: agents::PROCESS_EVERY,
-        helper: Arc::new(agents::NoHelperKnown),
-        journal: None,
+        helper: saved.map_or_else(
+            || Arc::new(agents::NoHelperKnown) as Arc<dyn tauminus_app::ports::HelperLocator>,
+            |saved| Arc::clone(saved) as Arc<dyn tauminus_app::ports::HelperLocator>,
+        ),
+        journal: saved
+            .map(|saved| Arc::clone(saved) as Arc<dyn tauminus_app::ports::AgentEventSource>),
+        journal_retry: agents::JOURNAL_RETRY,
         watched: watched.clone(),
     };
     #[cfg(test)]

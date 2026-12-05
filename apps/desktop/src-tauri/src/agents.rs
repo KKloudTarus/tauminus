@@ -179,8 +179,10 @@ pub(crate) const PROCESS_EVERY: std::time::Duration = std::time::Duration::from_
 
 /// What a journal reader waits before it opens its stream again, and the longer
 /// wait after the host refused it.
-const JOURNAL_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
-const JOURNAL_REFUSED: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const JOURNAL_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// A host that refused the stream (no verified helper) is asked this many times
+/// more rarely than one whose link dropped.
+const JOURNAL_REFUSED_FACTOR: u32 = 12;
 
 /// What feeds the rows besides an attached pane's screen.
 pub(crate) struct Sources {
@@ -193,14 +195,17 @@ pub(crate) struct Sources {
     pub(crate) helper: Arc<dyn HelperLocator>,
     /// The journal stream of a host. `None` where nothing can open one.
     pub(crate) journal: Option<Arc<dyn AgentEventSource>>,
+    /// What a journal reader waits before it opens its stream again.
+    pub(crate) journal_retry: std::time::Duration,
     /// The launch keys the journal readers read by.
     pub(crate) watched: Watched,
 }
 
-/// What this build knows of the guard helper on a host: nothing. No part of
-/// the app installs it or records its path yet (the helper install is its own
-/// work, ADR 0043 and 0045), so every host is one with no helper, and its rows
-/// say so rather than "hook events are not read".
+/// The locator of a build without the saved hosts: no helper is known on any
+/// host, so no hook is planned and no journal is read, and the rows say so
+/// rather than "hook events are not read". Where the saved hosts exist, they
+/// are the locator: they look for a helper an install of ADR 0045 put on the
+/// host and verify it.
 pub(crate) struct NoHelperKnown;
 
 impl HelperLocator for NoHelperKnown {
@@ -288,16 +293,26 @@ impl AgentsState {
             let mut watching = self.watching.lock().unwrap_or_else(PoisonError::into_inner);
             watching.retain(|_, task| !task.is_finished());
             if !watching.contains_key(id) {
-                watching.insert(id.clone(), self.sessions.watch_link(id.clone(), status));
+                watching.insert(
+                    id.clone(),
+                    self.sessions.watch_link(id.clone(), status.clone()),
+                );
             }
         }
-        self.start_feeds(host).await;
+        self.start_feeds(host, status).await;
     }
 
-    /// Starts the process check of `host` and, where its helper is known, its
-    /// journal reader, once each: a task that has ended is started again. A
-    /// host with no helper known says so on its rows, and no hook is read.
-    async fn start_feeds(&self, host: &HostRef) {
+    /// Starts the process check of `host` and, where a helper was verified on
+    /// it, its journal reader, once each: a task that has ended is started
+    /// again. A host with no verified helper says so on its rows, and no hook is
+    /// read. Both tasks end with the host: when its link status channel closes
+    /// (the host was removed), they are aborted, which drops an open journal
+    /// stream and so stops the helper.
+    async fn start_feeds(
+        &self,
+        host: &HostRef,
+        mut status: tokio::sync::watch::Receiver<tauminus_app::host_links::LinkStatus>,
+    ) {
         let HostRef::Saved(id) = host else {
             return;
         };
@@ -309,12 +324,14 @@ impl AgentsState {
         self.sessions.set_helper_known(host, reader.is_some());
         let mut feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
         let feed = feeds.entry(id.clone()).or_default();
+        let mut started = false;
         if let Some(check) = &self.sources.process
             && feed
                 .process
                 .as_ref()
                 .is_none_or(tokio::task::JoinHandle::is_finished)
         {
+            started = true;
             feed.process = Some(self.sessions.follow_processes(
                 host.clone(),
                 Arc::clone(check),
@@ -327,12 +344,28 @@ impl AgentsState {
                 .as_ref()
                 .is_none_or(tokio::task::JoinHandle::is_finished)
         {
+            started = true;
             feed.journal = Some(tokio::spawn(read_journal(
                 Arc::downgrade(&self.sessions),
                 host.clone(),
                 source,
                 self.sources.watched.clone(),
+                self.sources.journal_retry,
             )));
+        }
+        // The tasks go with the host.
+        if started {
+            let ends: Vec<_> = [&feed.process, &feed.journal]
+                .into_iter()
+                .flatten()
+                .map(tokio::task::JoinHandle::abort_handle)
+                .collect();
+            tokio::spawn(async move {
+                while status.changed().await.is_ok() {}
+                for end in ends {
+                    end.abort();
+                }
+            });
         }
     }
 
@@ -349,33 +382,74 @@ impl AgentsState {
     }
 }
 
+/// A journal source that says when a stream opened: the rows say hooks are
+/// read only from then on, and a host that cannot open one is not marked stale
+/// again and again.
+struct Announcing {
+    inner: Arc<dyn AgentEventSource>,
+    opened: Arc<tokio::sync::Notify>,
+}
+
+impl AgentEventSource for Announcing {
+    fn open<'a>(
+        &'a self,
+        host: &'a HostRef,
+        from: Option<tauminus_domain::agent_journal::Position>,
+    ) -> BoxFuture<'a, Result<Box<dyn tauminus_app::ports::JournalStream>, EventSourceError>> {
+        Box::pin(async move {
+            let stream = self.inner.open(host, from).await?;
+            self.opened.notify_one();
+            Ok(stream)
+        })
+    }
+}
+
 /// Reads the journal of `host` for as long as the use case lives, one stream
-/// after another. Each stream has its own channel, which the use case follows:
-/// the rows say hooks are read while it is open, and are stale by a gap when it
-/// ends. The reader keeps its position, so a stream continues after the last
-/// line it read, and a host that refuses the stream is asked again after a
+/// after another. Each stream that opens has its own channel, which the use case
+/// follows: the rows say hooks are read while it is open, and are stale by a gap
+/// when it ends. The reader keeps its position, so a stream continues after the
+/// last line it read, and a host that refuses the stream is asked again after a
 /// longer wait.
 async fn read_journal(
     sessions: std::sync::Weak<AgentSessions>,
     host: HostRef,
     source: Arc<dyn AgentEventSource>,
     watched: Watched,
+    retry: std::time::Duration,
 ) {
     let mut reader = JournalReader::new(host.clone(), watched, None);
+    let opened = Arc::new(tokio::sync::Notify::new());
+    let announcing = Announcing {
+        inner: source,
+        opened: Arc::clone(&opened),
+    };
     loop {
-        let Some(live) = sessions.upgrade() else {
-            return;
-        };
         let (to, items) = journal_channel();
-        let follower = live.follow_journal(host.clone(), items);
-        drop(live);
-        let ended = reader.read(&*source, &to).await;
+        let mut items = Some(items);
+        let mut follower = None;
+        let ended = {
+            let read = reader.read(&announcing, &to);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    end = &mut read => break end,
+                    () = opened.notified(), if follower.is_none() => {
+                        let Some(live) = sessions.upgrade() else { return };
+                        if let Some(items) = items.take() {
+                            follower = Some(live.follow_journal(host.clone(), items));
+                        }
+                    }
+                }
+            }
+        };
         drop(to);
-        let _ = follower.await;
+        if let Some(follower) = follower {
+            let _ = follower.await;
+        }
         let wait = match ended {
             ReadEnd::Closed => return,
-            ReadEnd::Failed(EventSourceError::Refused(_)) => JOURNAL_REFUSED,
-            ReadEnd::Ended | ReadEnd::Failed(_) => JOURNAL_RETRY,
+            ReadEnd::Failed(EventSourceError::Refused(_)) => retry * JOURNAL_REFUSED_FACTOR,
+            ReadEnd::Ended | ReadEnd::Failed(_) => retry,
         };
         tokio::time::sleep(wait).await;
     }
