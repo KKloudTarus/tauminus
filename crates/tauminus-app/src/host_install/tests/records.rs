@@ -1710,11 +1710,20 @@ async fn a_restart_asks_the_stop_check_with_the_programs_and_the_step_token_of_t
             argv.iter()
                 .all(|w| !w.contains("0123456789abcdef0123456789abcdef"))
         );
-        // The check runs by absolute paths from the record: the shell first, the loader, no `env`.
-        assert_eq!(argv[0], "/usr/bin/dash", "{argv:?}");
+        // The check runs by absolute paths from the record, in an empty environment: `env -i`
+        // first, then the shell, the loader.
+        assert_eq!(
+            argv[..4],
+            [
+                "/usr/bin/env",
+                "-i",
+                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                "/usr/bin/dash"
+            ],
+            "{argv:?}"
+        );
         assert_eq!(argv[at - 1], facts::PROBE_LOADER, "{argv:?}");
         assert_eq!(argv[at + 2], "/usr/bin/ps", "{argv:?}");
-        assert!(argv.iter().all(|w| w != "env"), "{argv:?}");
     }
     assert_eq!(after.status(&r.web).phase, PhaseName::Held);
 }
@@ -2001,21 +2010,23 @@ async fn a_root_installer_the_account_cannot_see_holds_the_slot_and_the_check_go
     let asked = idle_asks(&r);
     assert_ne!(asked.len(), 0);
     for argv in &asked {
-        // The same `sudo` the steps went through, then the trusted shell, then the loader: no
-        // `env`, and no program named by a bare name.
+        // The same `sudo` the steps went through, then the trusted `env -i` that empties the
+        // environment before any shell starts, then the trusted shell and the loader.
         assert_eq!(
-            argv[..5],
+            argv[..8],
             [
                 "/usr/bin/sudo",
                 "-n",
+                "/usr/bin/env",
+                "-i",
+                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
                 "/usr/bin/dash",
                 "-c",
                 facts::PROBE_LOADER
             ],
             "{argv:?}"
         );
-        assert_eq!(argv[5], "tauminus-probe", "{argv:?}");
-        assert!(argv.iter().all(|w| w != "env"), "{argv:?}");
+        assert_eq!(argv[8], "tauminus-probe", "{argv:?}");
     }
     // After a restart the record gives the same two paths.
     let after = restarted(&r);
@@ -2066,8 +2077,8 @@ async fn an_account_that_is_root_checks_without_sudo_and_a_gone_wrapper_releases
     let asked = idle_asks(&r);
     assert_ne!(asked.len(), 0);
     for argv in &asked {
-        assert_eq!(argv[0], "/usr/bin/dash", "{argv:?}");
-        assert_ne!(argv[1], "-n", "{argv:?}");
+        assert_eq!(argv[0], "/usr/bin/env", "{argv:?}");
+        assert_eq!(argv[1], "-i", "{argv:?}");
     }
     // An installer the check cannot see keeps the slot held for an account that is root too.
     let r = rig(&facts_root()).checked().await;
@@ -2092,7 +2103,7 @@ fn facts_without(name: &str) -> String {
 /// check for the install's account, and a program of the check that does not run.
 #[tokio::test(start_paused = true)]
 async fn a_plan_whose_recovery_cannot_run_is_refused_before_anything_is_sent() {
-    for name in ["sh", "ps", "awk", "id", "sleep"] {
+    for name in ["sh", "ps", "awk", "id", "mkfifo", "rm"] {
         let r = rig(&facts_without(name)).checked().await;
         let refused = r.plan().await.unwrap_err();
         assert_eq!(refused.refusal, Refusal::RecoveryUnavailable, "{name}");
@@ -2129,10 +2140,10 @@ async fn a_recovery_that_stopped_working_after_the_plan_refuses_the_claim() {
     assert_eq!(r.host.steps_run().len(), 0);
 }
 
-/// A plan with no `env` (every manager but apt runs without it) has a working check, and the check
-/// names no `env`.
+/// The check runs under `env -i`, so a plan on a host with no trusted `env` has no recovery that
+/// could run, and is refused before anything is sent, whatever the manager.
 #[tokio::test(start_paused = true)]
-async fn a_plan_without_env_has_a_working_check_that_never_names_env() {
+async fn a_host_with_no_trusted_env_is_refused_before_dispatch_with_the_manual_way() {
     let facts = FACTS_APT_USER
         .replace(
             "manager\tapt-get\t/usr/bin/apt-get",
@@ -2140,31 +2151,19 @@ async fn a_plan_without_env_has_a_working_check_that_never_names_env() {
         )
         .replace("tool\tenv\t/usr/bin/env\n", "");
     let r = rig(&facts).checked().await;
-    r.host.on_step(|words| {
-        if words.iter().any(|w| w == "install") {
-            Reply::Lost
-        } else {
-            Reply::Exit(0, "")
-        }
-    });
-    let status = r.install().await;
-    assert_ne!(status.phase, PhaseName::Held, "{status:?}");
-    let asked = idle_asks(&r);
-    assert_ne!(asked.len(), 0);
-    assert!(
-        asked
-            .iter()
-            .all(|argv| argv.iter().all(|w| !w.ends_with("/env") && w != "env"))
-    );
+    let refused = r.plan().await.unwrap_err();
+    assert_eq!(refused.refusal, Refusal::RecoveryUnavailable);
+    assert!(refused.manual.is_some());
+    assert_eq!(r.host.steps_run().len(), 0);
 }
 
-/// A `BusyBox` host: `sh`, `ps`, `awk`, `id` and `sleep` are each `/bin/busybox <applet>`. An apk
+/// A `BusyBox` host: `sh`, `ps`, `awk`, `id`, `mkfifo` and `rm` are each `/bin/busybox <applet>`. An apk
 /// plan has a working check, a live step holds the slot, a stopped one releases it, and the record
 /// of the run gives the same command after a restart.
 #[tokio::test(start_paused = true)]
 async fn a_busybox_host_runs_the_check_by_applet_for_a_live_and_a_stopped_step_and_after_a_restart()
 {
-    let facts = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapk\t/sbin/apk\ntool\tsudo\t/usr/bin/sudo\ntool\tsh\t/bin/busybox\napplet\tsh\tsh\ntool\tps\t/bin/busybox\napplet\tps\tps\ntool\tawk\t/bin/busybox\napplet\tawk\tawk\ntool\tid\t/bin/busybox\napplet\tid\tid\ntool\tsleep\t/bin/busybox\napplet\tsleep\tsleep\nsudo\tyes\t\n";
+    let facts = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapk\t/sbin/apk\ntool\tsudo\t/usr/bin/sudo\ntool\tenv\t/bin/busybox\napplet\tenv\tenv\ntool\tsh\t/bin/busybox\napplet\tsh\tsh\ntool\tps\t/bin/busybox\napplet\tps\tps\ntool\tawk\t/bin/busybox\napplet\tawk\tawk\ntool\tid\t/bin/busybox\napplet\tid\tid\ntool\tmkfifo\t/bin/busybox\napplet\tmkfifo\tmkfifo\ntool\trm\t/bin/busybox\napplet\trm\trm\nsudo\tyes\t\n";
     let steps_lost = |words: &[String]| {
         if words.iter().any(|w| w == "add") {
             Reply::Lost
@@ -2185,10 +2184,14 @@ async fn a_busybox_host_runs_the_check_by_applet_for_a_live_and_a_stopped_step_a
     assert_ne!(asked.len(), 0);
     for argv in &asked {
         assert_eq!(
-            argv[..6],
+            argv[..10],
             [
                 "/usr/bin/sudo",
                 "-n",
+                "/bin/busybox",
+                "env",
+                "-i",
+                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
                 "/bin/busybox",
                 "sh",
                 "-c",

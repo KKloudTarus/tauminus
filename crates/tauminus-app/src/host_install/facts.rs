@@ -275,16 +275,23 @@ else rec sudo none ''; fi
 # the name it was called by, and run under its own name it does nothing: it is then recorded with
 # its applet (`applet NAME NAME`), and the plan runs `<canonical> <applet>`.
 tool() {{
-  for d in /bin /usr/bin /usr/sbin /sbin; do
-    if [ -e "$T$d/$1" ] && canon "$d/$1"; then
-      rec tool "$1" "$c"
-      case "${{c##*/}}" in busybox|toybox|coreutils) rec applet "$1" "$1";; esac
-      return 0
-    fi
+  for pass in 1 2; do
+    for cand in ${{2:-$1}}; do
+      for d in /bin /usr/bin /usr/sbin /sbin; do
+        if [ -e "$T$d/$cand" ] && canon "$d/$cand"; then
+          # A shell that is bash or zsh is the last resort: a POSIX shell comes first.
+          if [ "$pass" = 1 ]; then case "${{c##*/}}" in bash|zsh) continue;; esac; fi
+          rec tool "$1" "$c"
+          case "${{c##*/}}" in busybox|toybox|coreutils) rec applet "$1" "$1";; esac
+          return 0
+        fi
+      done
+    done
   done
   return 1
 }}
-for n in env sh ps awk id sleep; do tool "$n" || :; done
+tool sh "dash ash ksh mksh sh" || :
+for n in env ps awk id mkfifo rm; do tool "$n" || :; done
 {tmux_loop}printf 'tauminus-end %s\n' "${{1:-}}"
 "#,
         classify = CLASSIFY_SH,
@@ -339,7 +346,7 @@ pub(super) struct HostFacts {
     pub(super) env_path: Option<String>,
     /// `env` is a multicall binary: the applet to run it as.
     pub(super) env_applet: Option<String>,
-    /// `sh`, `ps`, `awk`, `id` and `sleep` as the stop check and the step shells run them: each
+    /// `sh`, `ps`, `awk`, `id`, `mkfifo` and `rm` as the stop check and the step shells run them: each
     /// found at a fixed location with a checked chain, never through `PATH`.
     pub(super) helpers: BTreeMap<String, Tool>,
     pub(super) sudo: Sudo,
@@ -347,7 +354,7 @@ pub(super) struct HostFacts {
 }
 
 /// The programs besides `sudo` and `env` that the stop check and the step shells run.
-pub(super) const HELPERS: [&str; 5] = ["sh", "ps", "awk", "id", "sleep"];
+pub(super) const HELPERS: [&str; 6] = ["sh", "ps", "awk", "id", "mkfifo", "rm"];
 
 /// A program run by absolute path. A multicall binary is run as `<path> <applet>`, because under
 /// its canonical name it has lost the name it was called by and does nothing.
@@ -394,11 +401,14 @@ impl Tool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Recovery {
     pub(super) sudo: Option<Tool>,
+    /// `env`: the check runs under `env -i`, so nothing of the environment reaches its shell.
+    pub(super) env: Tool,
     pub(super) sh: Tool,
     pub(super) ps: Tool,
     pub(super) awk: Tool,
     pub(super) id: Tool,
-    pub(super) sleep: Tool,
+    pub(super) mkfifo: Tool,
+    pub(super) rm: Tool,
 }
 
 impl Recovery {
@@ -411,11 +421,16 @@ impl Recovery {
                 Privilege::Sudo => Some(Tool::plain(facts.sudo_path.clone()?)),
                 Privilege::Root => None,
             },
+            env: Tool {
+                path: facts.env_path.clone()?,
+                applet: facts.env_applet.clone(),
+            },
             sh: get("sh")?,
             ps: get("ps")?,
             awk: get("awk")?,
             id: get("id")?,
-            sleep: get("sleep")?,
+            mkfifo: get("mkfifo")?,
+            rm: get("rm")?,
         })
     }
 
@@ -426,11 +441,13 @@ impl Recovery {
             parts.push(format!("sudo={}", sudo.encode()));
         }
         for (name, tool) in [
+            ("env", &self.env),
             ("sh", &self.sh),
             ("ps", &self.ps),
             ("awk", &self.awk),
             ("id", &self.id),
-            ("sleep", &self.sleep),
+            ("mkfifo", &self.mkfifo),
+            ("rm", &self.rm),
         ] {
             parts.push(format!("{name}={}", tool.encode()));
         }
@@ -443,18 +460,22 @@ impl Recovery {
         let mut found: BTreeMap<&str, Tool> = BTreeMap::new();
         for part in text.split('|') {
             let (name, tool) = part.split_once('=')?;
-            if !(name == "sudo" || HELPERS.contains(&name)) || found.contains_key(name) {
+            if !(name == "sudo" || name == "env" || HELPERS.contains(&name))
+                || found.contains_key(name)
+            {
                 return None;
             }
             found.insert(name, Tool::decode(tool)?);
         }
         Some(Self {
             sudo: found.remove("sudo"),
+            env: found.remove("env")?,
             sh: found.remove("sh")?,
             ps: found.remove("ps")?,
             awk: found.remove("awk")?,
             id: found.remove("id")?,
-            sleep: found.remove("sleep")?,
+            mkfifo: found.remove("mkfifo")?,
+            rm: found.remove("rm")?,
         })
     }
 
@@ -466,7 +487,8 @@ impl Recovery {
             ("ps", "/usr/bin/ps"),
             ("awk", "/usr/bin/mawk"),
             ("id", "/usr/bin/id"),
-            ("sleep", "/usr/bin/sleep"),
+            ("mkfifo", "/usr/bin/mkfifo"),
+            ("rm", "/usr/bin/rm"),
         ]
         .into_iter()
         .map(|(name, path)| (name.to_owned(), Tool::plain(path.to_owned())))
@@ -478,19 +500,21 @@ impl Recovery {
         let helpers = Self::usual_helpers();
         Self {
             sudo: sudo.then(|| Tool::plain("/usr/bin/sudo".to_owned())),
+            env: Tool::plain("/usr/bin/env".to_owned()),
             sh: helpers["sh"].clone(),
             ps: helpers["ps"].clone(),
             awk: helpers["awk"].clone(),
             id: helpers["id"].clone(),
-            sleep: helpers["sleep"].clone(),
+            mkfifo: helpers["mkfifo"].clone(),
+            rm: helpers["rm"].clone(),
         }
     }
 
-    /// The `PATH`-free words of the step shell's helpers: what the shell runs for `sleep` and `ps`.
+    /// The `PATH`-free words of the step shell's helpers: what the shell runs for `mkfifo` and `rm`.
     pub(super) fn step_env(&self) -> Vec<(String, String)> {
         vec![
-            ("TAUMINUS_SLEEP".to_owned(), self.sleep.words().join(" ")),
-            ("TAUMINUS_PS".to_owned(), self.ps.words().join(" ")),
+            ("TAUMINUS_MKFIFO".to_owned(), self.mkfifo.words().join(" ")),
+            ("TAUMINUS_RM".to_owned(), self.rm.words().join(" ")),
         ]
     }
 }
@@ -887,6 +911,9 @@ pub(super) const TOKEN_REACH: usize = 256;
 /// script, which names no program except through the absolute paths it is given.
 pub(super) const PROBE_LOADER: &str = r#"PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH; unset ENV BASH_ENV CDPATH IFS; s=$1; shift; eval "$(printf %b "$s")""#;
 
+/// The `PATH` the check's environment holds: the one thing `env -i` leaves.
+pub(super) const CHECK_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
 /// The read-only check that a stopped install is gone. Nothing is signalled.
 ///
 /// It runs as `[sudo -n] <sh> -c PROBE_LOADER tauminus-probe <script> ...`, every program by its
@@ -1055,12 +1082,23 @@ pub(super) fn idle_request(
 ) -> crate::ports::ExecRequest {
     let (first, second) = step.split_at(step.len() / 2);
     let applet = |tool: &Tool| tool.applet.clone().unwrap_or_default();
+    // `[sudo -n] <env> -i PATH=... <sh> ...`: the environment is dropped before any shell starts,
+    // so a `BASH_ENV` or `ENV` a `sudo` policy kept is never read by the shell that runs as root.
     let mut argv = Vec::new();
     if let Some(sudo) = &recovery.sudo {
         argv.extend(sudo.words());
         argv.push("-n".to_owned());
     }
+    argv.extend(recovery.env.words());
+    argv.extend(["-i".to_owned(), format!("PATH={CHECK_PATH}")]);
     argv.extend(recovery.sh.words());
+    // A shell that is bash or zsh (the last resort when the host has nothing else) reads no
+    // start-up file and runs in the POSIX mode.
+    match recovery.sh.path.rsplit('/').next() {
+        Some("bash") => argv.extend(["--noprofile", "--norc", "--posix"].map(str::to_owned)),
+        Some("zsh") => argv.extend(["-f".to_owned()]),
+        _ => {}
+    }
     argv.extend([
         "-c".to_owned(),
         PROBE_LOADER.to_owned(),
@@ -1439,6 +1477,8 @@ mod tests {
                 "sha256sum",
                 "find",
                 "readlink",
+                "mkfifo",
+                "rm",
             ] {
                 let found = ["/usr/bin", "/bin"]
                     .iter()
@@ -1923,8 +1963,18 @@ mod tests {
     /// printed and its exit status.
     #[cfg(unix)]
     fn guarded_run(box_: &Sandbox, words: &str) -> (String, i32) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let script = sandboxed(&guarded_step_script());
-        let out = box_.run(&format!("( set -- {words}; {script} ); echo rc=$?"));
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // The step shell takes its fifo tools from the environment and its token from `$0`.
+        let tools = box_.dir.join("path");
+        let text = format!(
+            "TAUMINUS_MKFIFO={m}; TAUMINUS_RM={r}; export TAUMINUS_MKFIFO TAUMINUS_RM; ( set -- {words}; {script} ); echo rc=$?",
+            m = tools.join("mkfifo").display(),
+            r = tools.join("rm").display()
+        );
+        let token = format!("tauminus-step-sbx{}-{n}", std::process::id());
+        let out = box_.run_with(&text, &[token.as_str()]);
         let (text, rc) = out.rsplit_once("rc=").unwrap();
         (text.to_owned(), rc.trim().parse().unwrap())
     }
@@ -2863,7 +2913,9 @@ mod tests {
             ps: find("ps")?,
             awk: find("awk")?,
             id: find("id")?,
-            sleep: find("sleep")?,
+            env: find("env")?,
+            mkfifo: find("mkfifo")?,
+            rm: find("rm")?,
         })
     }
 
@@ -2928,8 +2980,8 @@ mod tests {
             .arg(format!("tauminus-step-{token}"))
             .args(["sleep", "30"])
             .env(SCRIPT_VAR, crate::preflight::payload(STEP_SCRIPT))
-            .env("TAUMINUS_SLEEP", &recovery.sleep.path)
-            .env("TAUMINUS_PS", &recovery.ps.path)
+            .env("TAUMINUS_MKFIFO", &recovery.mkfifo.path)
+            .env("TAUMINUS_RM", &recovery.rm.path)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -2968,8 +3020,8 @@ mod tests {
         let log = dir.join("ran");
         let evil = format!("#!/bin/sh\necho \"$0 $*\" >> {}\nexit 1\n", log.display());
         for name in [
-            "sh", "ps", "awk", "id", "sleep", "env", "uname", "find", "cut", "sed", "grep", "tr",
-            "cat", "readlink", "printf", "mawk", "dash", "sudo",
+            "sh", "ps", "awk", "id", "mkfifo", "rm", "env", "uname", "find", "cut", "sed", "grep",
+            "tr", "cat", "readlink", "printf", "mawk", "dash", "sudo",
         ] {
             let program = dir.join(name);
             std::fs::write(&program, &evil).unwrap();
@@ -3091,6 +3143,98 @@ mod tests {
             }
         }
         found
+    }
+
+    #[test]
+    fn zz_dump_bare() {
+        for (name, text) in [("facts", script()), ("guard", guarded_step_script())] {
+            let mut bare = bare_commands(
+                &text,
+                &[
+                    "say",
+                    "rec",
+                    "canon",
+                    "chain",
+                    "closed",
+                    "classify",
+                    "first_spelling",
+                    "verdict",
+                    "tool",
+                    "each",
+                ],
+            );
+            bare.sort();
+            bare.dedup();
+            eprintln!("BARE {name}: {bare:?}");
+        }
+    }
+
+    /// A `sudo` policy that keeps `BASH_ENV`, and a shell that reads it at start as Bash does as
+    /// `sh`: the file is never read, because `env -i` empties the environment before the shell
+    /// starts, for the check through `sudo`, for the plain one and for the dry one.
+    #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test runs fixed scripts on this machine, with no async runtime to block"
+    )]
+    #[test]
+    fn a_preserved_bash_env_is_never_read_by_the_shell_the_check_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(real) = real_recovery(None) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("tauminus-bashenv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("sourced");
+        let startup = dir.join("startup.sh");
+        std::fs::write(&startup, format!("echo \"$0\" >> {}\n", log.display())).unwrap();
+        // A shell that behaves as Bash does when it is the `sh` of a non-interactive run.
+        let shell = dir.join("sh");
+        std::fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\n[ -z \"$BASH_ENV\" ] || . \"$BASH_ENV\"\nexec {} \"$@\"\n",
+                real.sh.path
+            ),
+        )
+        .unwrap();
+        // A `sudo` that keeps the environment.
+        let sudo = dir.join("sudo");
+        std::fs::write(&sudo, "#!/bin/sh\nshift\nexec \"$@\"\n").unwrap();
+        for program in [&shell, &sudo] {
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut plain = real.clone();
+        plain.sh = Tool::plain(shell.to_str().unwrap().to_owned());
+        let mut elevated = plain.clone();
+        elevated.sudo = Some(Tool::plain(sudo.to_str().unwrap().to_owned()));
+        let extra = [("BASH_ENV", startup.to_str().unwrap())];
+        for (recovery, label) in [(&plain, "plain"), (&elevated, "elevated")] {
+            for dry in [true, false] {
+                let answer = real_check(recovery, "", dry, "/usr/bin:/bin", &extra);
+                assert!(
+                    matches!(answer.as_str(), "ready" | "idle" | "busy" | "unknown"),
+                    "{label} dry={dry}: {answer:?}"
+                );
+            }
+        }
+        let sourced_with = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(sourced_with, "", "the file was read by a privileged shell");
+        // The control: without `env -i` the same shell does read the file.
+        let mut argv = idle_request(false, "tok", "", "", &elevated, true).argv;
+        let at = argv.iter().position(|w| w == "-i").unwrap();
+        argv.drain(at - 1..=at + 1);
+        let _ = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("BASH_ENV", &startup)
+            .output();
+        let sourced_without = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !sourced_without.is_empty(),
+            "the control did not source the file"
+        );
     }
 
     #[test]
@@ -3418,7 +3562,8 @@ mod tests {
             ("bin/ps", "bin/busybox"),
             ("usr/bin/awk", "usr/bin/mawk"),
             ("usr/bin/id", "bin/busybox"),
-            ("bin/sleep", "bin/busybox"),
+            ("bin/mkfifo", "bin/busybox"),
+            ("bin/rm", "bin/busybox"),
         ] {
             symlink(b.dir.join(target), b.dir.join(link)).unwrap();
         }
@@ -3429,7 +3574,7 @@ mod tests {
         };
         assert_eq!(facts.env_path.as_deref(), Some("/bin/busybox"));
         assert_eq!(facts.env_applet.as_deref(), Some("env"));
-        for name in ["sh", "ps", "id", "sleep"] {
+        for name in ["sh", "ps", "id", "mkfifo", "rm"] {
             assert_eq!(facts.helpers[name], busybox(name), "{name}");
         }
         // awk is a link to a single-purpose binary: run as itself, under any name.
@@ -3448,7 +3593,7 @@ mod tests {
     fn a_tool_in_a_writable_directory_or_missing_is_not_recorded_and_the_recovery_is_none() {
         let b = Sandbox::new("tools-missing");
         place(&b, "/usr/bin/apt-get", 0o755, 0o755);
-        for name in ["sh", "ps", "awk", "sleep"] {
+        for name in ["sh", "ps", "awk", "mkfifo", "rm"] {
             place(&b, &format!("/usr/bin/{name}"), 0o755, 0o755);
         }
         // `id` is in a directory anyone can write, and nowhere else: not trusted, so not recorded.
@@ -3505,7 +3650,9 @@ mod tests {
             ("ps", &real.ps),
             ("awk", &real.awk),
             ("id", &real.id),
-            ("sleep", &real.sleep),
+            ("mkfifo", &real.mkfifo),
+            ("rm", &real.rm),
+            ("env", &real.env),
         ] {
             let _ = writeln!(table, "{name}) exec {} \"$@\";;", tool.path);
         }
@@ -3525,7 +3672,9 @@ mod tests {
             ps: tool("ps"),
             awk: tool("awk"),
             id: tool("id"),
-            sleep: tool("sleep"),
+            env: tool("env"),
+            mkfifo: tool("mkfifo"),
+            rm: tool("rm"),
         };
         let path = "/usr/bin:/bin";
         assert_eq!(real_check(&recovery, "", true, path, &[]), "ready");
@@ -3546,8 +3695,8 @@ mod tests {
             .arg(format!("tauminus-step-{token}"))
             .args(["sleep", "30"])
             .env(SCRIPT_VAR, crate::preflight::payload(STEP_SCRIPT))
-            .env("TAUMINUS_SLEEP", &real.sleep.path)
-            .env("TAUMINUS_PS", &real.ps.path)
+            .env("TAUMINUS_MKFIFO", &real.mkfifo.path)
+            .env("TAUMINUS_RM", &real.rm.path)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();

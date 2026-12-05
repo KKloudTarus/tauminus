@@ -91,7 +91,7 @@ enum Ev {
     /// A program the recovery check needs (`ps`) is not found with a checked chain, or is again.
     /// Flips. A plan made while it is missing is refused before anything is sent.
     ToolMissing,
-    /// The host's `sh`, `ps`, `awk`, `id` and `sleep` are each `/bin/busybox <applet>`, or are plain
+    /// The host's `sh`, `ps`, `awk`, `id`, `mkfifo` and `rm` are each `/bin/busybox <applet>`, or are plain
     /// programs again. Flips. Plans made then record the applets, and a restart reads them back.
     BusyboxApplet,
     /// A claim whose first write is slow: a check in flight completes while it is pending.
@@ -146,7 +146,7 @@ async fn settle() {
 const SUDO_ASKS: &str =
     "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\nsudo\tno\t\n";
 const ENDPOINTS: [&str; 2] = ["b1", "b2"];
-const HELPER_LINE: [&str; 5] = ["sh", "ps", "awk", "id", "sleep"];
+const HELPER_LINE: [&str; 6] = ["sh", "ps", "awk", "id", "mkfifo", "rm"];
 
 /// An interruption whose installer is gone and that no check has resolved.
 #[derive(Debug, Clone)]

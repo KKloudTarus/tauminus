@@ -337,7 +337,7 @@ async fn no_input_ever_reaches_the_host_and_no_secret_path_exists() {
         assert!(
             request.env.iter().all(|(name, _)| matches!(
                 name.as_str(),
-                commands::SCRIPT_VAR | "TAUMINUS_SLEEP" | "TAUMINUS_PS"
+                commands::SCRIPT_VAR | "TAUMINUS_MKFIFO" | "TAUMINUS_RM"
             )) && request.env_remove.is_empty()
         );
         if request.argv.get(2).map(String::as_str) == Some(commands::LOADER)
