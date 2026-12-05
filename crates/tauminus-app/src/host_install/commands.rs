@@ -30,7 +30,7 @@ pub(super) struct Step {
 /// it, so the token in the shell's command line (its `$0`) is in the process list for as long as
 /// the program runs, whatever the program makes of its own arguments. A signal the shell gets is
 /// passed to the program (one that came before the program started is passed as soon as it has,
-/// and never with an empty pid, which `kill` reads as the whole process group), and the shell
+/// and never with an empty pid, which would make `kill` fail), and the shell
 /// leaves only when the program has. A signal that lands in the instant between the program's fork
 /// and its exec is caught by the new process and lost, so it is sent a second time a second later.
 pub(super) const STEP_TAIL: &str = r#""$@" & tm_c=$!; [ -z "$tm_t" ] || tm_stop; wait "$tm_c"; tm_r=$?; while kill -0 "$tm_c" 2>/dev/null; do wait "$tm_c"; tm_r=$?; done; exit "$tm_r""#;

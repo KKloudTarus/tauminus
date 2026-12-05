@@ -2482,6 +2482,18 @@ mod tests {
             b.idle_of(&idle_script(true), &token_words(STEP, "")),
             "idle"
         );
+        // The check's own row, with the whole token on it, is left out by pid too.
+        let b = Sandbox::new("own");
+        b.stub(
+            "ps",
+            &format!(
+                "case \"$*\" in *args=*) printf '%s\\n' '1 0 /sbin/init'; printf '%s\\n' \"$PPID 1 sh -c LOADER tauminus-step-{STEP}\";; *user=*) printf 'root 1 init\\n';; *) exit 1;; esac"
+            ),
+        );
+        assert_eq!(
+            b.idle_of(&idle_script(true), &token_words(STEP, "")),
+            "idle"
+        );
         let b = Sandbox::new("beside");
         ps_procs(&b, "root 1 init\n", &["1 0 /sbin/init", &line], true, None);
         assert_eq!(
