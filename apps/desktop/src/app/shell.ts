@@ -2954,10 +2954,15 @@ export class AppShell {
     };
   };
 
-  /** The editor that `addHost` opened closed. */
+  /**
+   * The editor that `addHost` opened closed. Focus goes back to the pane, or
+   * the view over it, as after a Host tools dialog: opened from the palette,
+   * Add host has no opener to give it back to.
+   */
   addHostDone(): void {
     if (!this.#state.addingHost) return;
     this.#set({ ...this.#state, addingHost: false });
+    this.focusActivePane();
   }
 
   /**
