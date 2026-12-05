@@ -81,13 +81,8 @@ export function TabDialogs({ shell }: { shell: AppShell }) {
               return <PaneInfo key={id} terminal={terminal} number={index + 1} />;
             })}
           </dl>
-          {shell.inventory && infoTab.host && (
-            <TabMapping
-              shell={shell}
-              tabId={infoTab.id}
-              host={infoTab.host}
-              inventory={shell.inventory}
-            />
+          {shell.inventory && (
+            <TabMapping shell={shell} tabId={infoTab.id} inventory={shell.inventory} />
           )}
         </Dialog>
       )}
@@ -98,17 +93,17 @@ export function TabDialogs({ shell }: { shell: AppShell }) {
 function TabMapping({
   shell,
   tabId,
-  host,
   inventory,
 }: {
   shell: AppShell;
   tabId: string;
-  host: string;
   inventory: InventoryStore;
 }) {
   const keys = useSyncExternalStore(shell.runtimeTabs.subscribe, shell.runtimeTabs.getTabSessions);
   const views = useSyncExternalStore(inventory.subscribe, inventory.getSnapshot);
   const key = keys.get(tabId);
+  if (!key) return null;
+  const host = key.slice(0, key.indexOf("\u0000"));
   const session = views
     .get(host)
     ?.view?.sessions.find((s) => sessionKey(host, s.instance, s.id) === key);

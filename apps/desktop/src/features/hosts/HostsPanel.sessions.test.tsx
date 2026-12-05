@@ -111,6 +111,7 @@ async function setup() {
     folders: [
       { host: null, path: "/home/me" },
       { host: dev.id, path: "/srv/ops" },
+      { host: dev.id, path: "/srv/ops " },
       { host: dev.id, path: "/srv/work" },
       { host: "foreign", path: "/srv/ops" },
       { host: dev.id, path: "/srv/train" },
@@ -416,12 +417,12 @@ describe("a session row", () => {
   });
 });
 
-async function openAssignment() {
+async function openAssignment(currentDir = "/srv/other") {
   const { app, host, inventory, ops } = await setup();
   const session = inventory.sessions.find((s) => s.id === "$0")!;
   session.windows = [
     { index: 2, name: "editor", panes: 1, startDir: "/srv/work", currentDir: null },
-    { index: 9, name: "build", panes: 2, startDir: null, currentDir: "/srv/other" },
+    { index: 9, name: "build", panes: 2, startDir: null, currentDir },
   ];
   const writes = vi.spyOn(inventory, "setMapping");
   await show(app, host);
@@ -465,6 +466,17 @@ describe("Assign session", () => {
     expect(app.projects.getSnapshot().projects).toEqual(before);
   });
 
+  it("offers a listed POSIX folder that differs from an existing project by a trailing space", async () => {
+    const { app, picker, dialog } = await openAssignment("/srv/ops ");
+    await picker.click();
+    await page.getByRole("option", { name: /Create project from \/srv\/ops/u }).click();
+    await dialog.getByRole("button", { name: "Assign", exact: true }).click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(
+      app.projects.getSnapshot().projects.find((p) => p.path === "/srv/ops ")?.origin.kind,
+    ).toBe("assignSession");
+  });
+
   it("confirms a same-host project and restores automatic placement from Session info", async () => {
     const { host, ops, dialog, picker, writes } = await openAssignment();
     await picker.click();
@@ -487,12 +499,16 @@ describe("Assign session", () => {
   });
 
   it("removes the mapping from an attached tab's Session info without closing the tab", async () => {
-    const { app, host, dialog, picker, writes } = await openAssignment();
+    const { app, host, ops, dialog, picker, writes } = await openAssignment();
     await picker.click();
     await page.getByRole("option", { name: "ops (/srv/ops)" }).click();
     await dialog.getByRole("button", { name: "Assign", exact: true }).click();
-    await page.getByRole("button", { name: "Show tabs in ops" }).click();
-    await attach("build").click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    app.setPaletteOpen(true);
+    const palette = page.getByRole("dialog", { name: "Command palette" });
+    await palette.getByRole("combobox").fill("Attach tmux session build");
+    await palette.getByRole("option", { name: /Attach tmux session build/u }).click();
+    expect(app.workspace.activeTab?.project).toBe(ops.id);
     const tab = app.workspace.activeTab;
     if (!tab) throw new Error("the attached session has no tab");
     app.showSessionInfo(tab.id);
@@ -506,6 +522,24 @@ describe("Assign session", () => {
       { instance: fakeRuntimeControls.instance(host.id), runtimeId: "$0" },
       null,
     );
+    expect(app.workspace.activeTab?.id).toBe(tab.id);
+  });
+
+  it("removes a mapping from Session info when the attached tab lives in Home", async () => {
+    const { app, host, inventory, ops } = await setup();
+    await show(app, host);
+    const session = inventory.sessions.find((s) => s.id === "$0")!;
+    const key = { instance: session.instance, runtimeId: session.id };
+    app.attachRuntimeSession(host.id, key, session.witness ?? 0);
+    const tab = app.workspace.activeTab!;
+    expect(tab.host).toBeNull();
+    await app.inventory!.setMapping(host.id, key, ops.id);
+    app.showSessionInfo(tab.id);
+    const info = page.getByRole("dialog", { name: "Session info" });
+    await info.getByRole("button", { name: "Remove mapping" }).click();
+    await expect
+      .element(info.getByRole("button", { name: "Remove mapping" }))
+      .not.toBeInTheDocument();
     expect(app.workspace.activeTab?.id).toBe(tab.id);
   });
 

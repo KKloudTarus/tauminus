@@ -15,7 +15,7 @@ import { messageOf } from "./hosts-store.ts";
 import type { InventoryStore } from "./inventory-store.ts";
 import { familyOfText, projectNameFrom } from "./project-dialog.ts";
 
-import { pathKey } from "./project-pick.ts";
+import { reportedPathKey } from "./project-pick.ts";
 
 type Listed = SessionInventoryView["sessions"][number];
 interface SessionProps {
@@ -47,8 +47,8 @@ export function AssignSessionDialog({
       session?.windows.flatMap((w) => [w.startDir, w.currentDir]).filter((p): p is string => !!p),
     ),
   ];
-  const used = new Set(sameHost.map((p) => pathKey(p.path)));
-  const available = paths.filter((p) => !used.has(pathKey(p)));
+  const used = new Set(sameHost.map((p) => reportedPathKey(p.path)));
+  const available = paths.filter((p) => !used.has(reportedPathKey(p)));
   // Project IDs cannot contain a slash. Keep the path itself as the choice:
   // a refreshed inventory can never silently substitute another directory.
   const path = available.find((p) => "path/" + p === choice);
