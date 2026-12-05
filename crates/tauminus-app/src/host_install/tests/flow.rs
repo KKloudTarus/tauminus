@@ -130,7 +130,7 @@ async fn exit_zero_is_not_trusted_without_a_fresh_probe_that_finds_tmux() {
 async fn a_sudo_failure_ends_with_the_cause_and_the_log_and_is_never_ready() {
     let r = rig(FACTS_APT_USER).checked().await;
     r.host.on_step(|w| {
-        if w.iter().any(|x| x == "true") {
+        if w.iter().any(|x| x.ends_with("/true")) {
             Reply::Exit(1, "sudo: a password is required\n")
         } else {
             Reply::Exit(0, "")
@@ -157,7 +157,14 @@ async fn a_sudo_failure_ends_with_the_cause_and_the_log_and_is_never_ready() {
     // Only the sudo check ran: no package command followed it.
     assert_eq!(
         r.host.steps_run(),
-        [words(&["/usr/bin/sudo", "-n", "true"])]
+        [words(&[
+            "/usr/bin/sudo",
+            "-n",
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+            "/usr/bin/true"
+        ])]
     );
     assert_eq!(r.tmux_in_inventory(), None);
 }

@@ -1699,13 +1699,13 @@ async fn a_restart_asks_the_stop_check_with_the_programs_and_the_step_token_of_t
     for argv in asked {
         let at = argv.iter().position(|w| w == "tauminus-probe").unwrap();
         assert_eq!(
-            argv.get(at + 9).map(String::as_str),
+            argv.get(at + 6).map(String::as_str),
             Some("dnf|dnf5|microdnf|rpm|yum|/usr/bin/dnf5"),
             "{argv:?}"
         );
         // The token goes in two halves, so that it is whole in no command line of the check.
-        assert_eq!(argv[at + 10], "0123456789abcdef", "{argv:?}");
-        assert_eq!(argv[at + 11], "0123456789abcdef", "{argv:?}");
+        assert_eq!(argv[at + 7], "0123456789abcdef", "{argv:?}");
+        assert_eq!(argv[at + 8], "0123456789abcdef", "{argv:?}");
         assert!(
             argv.iter()
                 .all(|w| !w.contains("0123456789abcdef0123456789abcdef"))
@@ -2140,10 +2140,11 @@ async fn a_recovery_that_stopped_working_after_the_plan_refuses_the_claim() {
     assert_eq!(r.host.steps_run().len(), 0);
 }
 
-/// The check runs under `env -i`, so a plan on a host with no trusted `env` has no recovery that
-/// could run, and is refused before anything is sent, whatever the manager.
+/// Every command runs under `env -i`, so a plan on a host with no trusted `env` is refused as
+/// untrusted before anything is sent, whatever the manager. So is a sudo plan with no trusted
+/// `true`, the program of the sudo check.
 #[tokio::test(start_paused = true)]
-async fn a_host_with_no_trusted_env_is_refused_before_dispatch_with_the_manual_way() {
+async fn a_host_with_no_trusted_env_or_true_is_refused_before_dispatch_with_the_manual_way() {
     let facts = FACTS_APT_USER
         .replace(
             "manager\tapt-get\t/usr/bin/apt-get",
@@ -2152,82 +2153,12 @@ async fn a_host_with_no_trusted_env_is_refused_before_dispatch_with_the_manual_w
         .replace("tool\tenv\t/usr/bin/env\n", "");
     let r = rig(&facts).checked().await;
     let refused = r.plan().await.unwrap_err();
-    assert_eq!(refused.refusal, Refusal::RecoveryUnavailable);
+    assert_eq!(refused.refusal, Refusal::UntrustedProgram);
     assert!(refused.manual.is_some());
     assert_eq!(r.host.steps_run().len(), 0);
-}
-
-/// A `BusyBox` host: `sh`, `ps`, `awk`, `id`, `mkfifo` and `rm` are each `/bin/busybox <applet>`. An apk
-/// plan has a working check, a live step holds the slot, a stopped one releases it, and the record
-/// of the run gives the same command after a restart.
-#[tokio::test(start_paused = true)]
-async fn a_busybox_host_runs_the_check_by_applet_for_a_live_and_a_stopped_step_and_after_a_restart()
-{
-    let facts = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapk\t/sbin/apk\ntool\tsudo\t/usr/bin/sudo\ntool\tenv\t/bin/busybox\napplet\tenv\tenv\ntool\tsh\t/bin/busybox\napplet\tsh\tsh\ntool\tps\t/bin/busybox\napplet\tps\tps\ntool\tawk\t/bin/busybox\napplet\tawk\tawk\ntool\tid\t/bin/busybox\napplet\tid\tid\ntool\tmkfifo\t/bin/busybox\napplet\tmkfifo\tmkfifo\ntool\trm\t/bin/busybox\napplet\trm\trm\nsudo\tyes\t\n";
-    let steps_lost = |words: &[String]| {
-        if words.iter().any(|w| w == "add") {
-            Reply::Lost
-        } else {
-            Reply::Exit(0, "")
-        }
-    };
-    // Live: the process is on the host, and the slot is held through checks and a restart.
-    let r = rig(facts).checked().await;
-    r.host.survive.store(true, Ordering::SeqCst);
-    r.host.on_step(steps_lost);
-    let status = r.install().await;
-    assert_eq!(status.phase, PhaseName::Held, "{status:?}");
-    tokio::time::advance(Duration::from_secs(60)).await;
-    settle().await;
-    assert_eq!(r.installs.status(&r.web).phase, PhaseName::Held);
-    let asked = idle_asks(&r);
-    assert_ne!(asked.len(), 0);
-    for argv in &asked {
-        assert_eq!(
-            argv[..10],
-            [
-                "/usr/bin/sudo",
-                "-n",
-                "/bin/busybox",
-                "env",
-                "-i",
-                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
-                "/bin/busybox",
-                "sh",
-                "-c",
-                facts::PROBE_LOADER
-            ],
-            "{argv:?}"
-        );
-        let at = argv.iter().position(|w| w == "tauminus-probe").unwrap();
-        // ps, awk and id, each as its binary and its applet.
-        assert_eq!(
-            argv[at + 2..at + 8],
-            [
-                "/bin/busybox",
-                "ps",
-                "/bin/busybox",
-                "awk",
-                "/bin/busybox",
-                "id"
-            ],
-            "{argv:?}"
-        );
-    }
-    let after = restarted(&r);
-    after.recover().await;
-    settle().await;
-    tokio::time::advance(Duration::from_secs(60)).await;
-    settle().await;
-    assert_eq!(after.status(&r.web).phase, PhaseName::Held);
-    // The step ends: the check releases the slot.
-    r.host.end_steps();
-    tokio::time::advance(Duration::from_secs(30)).await;
-    settle().await;
-    assert_ne!(after.status(&r.web).phase, PhaseName::Held);
-    // Stopped: nothing of the step is on the host, and the first check frees the slot.
-    let r = rig(facts).checked().await;
-    r.host.on_step(steps_lost);
-    let status = r.install().await;
-    assert_ne!(status.phase, PhaseName::Held, "{status:?}");
+    let facts = FACTS_APT_USER.replace("tool\ttrue\t/usr/bin/true\n", "");
+    let r = rig(&facts).checked().await;
+    let refused = r.plan().await.unwrap_err();
+    assert_eq!(refused.refusal, Refusal::UntrustedProgram);
+    assert_eq!(r.host.steps_run().len(), 0);
 }

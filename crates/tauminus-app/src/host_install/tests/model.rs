@@ -91,14 +91,11 @@ enum Ev {
     /// A program the recovery check needs (`ps`) is not found with a checked chain, or is again.
     /// Flips. A plan made while it is missing is refused before anything is sent.
     ToolMissing,
-    /// The host's `sh`, `ps`, `awk`, `id`, `mkfifo` and `rm` are each `/bin/busybox <applet>`, or are plain
-    /// programs again. Flips. Plans made then record the applets, and a restart reads them back.
-    BusyboxApplet,
     /// A claim whose first write is slow: a check in flight completes while it is pending.
     ClaimSlow,
 }
 
-const EVENTS: [Ev; 36] = [
+const EVENTS: [Ev; 35] = [
     Ev::Claim,
     Ev::Retry,
     Ev::Cancel,
@@ -134,7 +131,6 @@ const EVENTS: [Ev; 36] = [
     Ev::ProbeElevated,
     Ev::PsTruncates,
     Ev::ToolMissing,
-    Ev::BusyboxApplet,
 ];
 
 async fn settle() {
@@ -239,8 +235,6 @@ struct Sim {
     sudo_ok: bool,
     /// The host read finds no `ps` with a checked chain.
     tool_missing: bool,
-    /// The host's helper programs are `BusyBox` applets.
-    busybox: bool,
     /// The next claim's step record is refused.
     token_fails: bool,
     /// Step record refusals already looked at.
@@ -287,7 +281,6 @@ impl Sim {
             blind: false,
             sudo_ok: true,
             tool_missing: false,
-            busybox: false,
             token_fails: false,
             refusals_seen: 0,
             removed: Vec::new(),
@@ -326,8 +319,7 @@ impl Sim {
             && self.model.inventory == Some((self.model.now, false))
     }
 
-    /// What the facts read of the host says now: with or without `ps`, with `BusyBox` applets or
-    /// plain programs.
+    /// What the facts read of the host says now: with or without `ps`.
     fn facts(&self) -> String {
         let mut facts: String = FACTS_APT_USER
             .lines()
@@ -343,14 +335,7 @@ impl Sim {
             if self.tool_missing && name == "ps" {
                 continue;
             }
-            if self.busybox {
-                let _ = write!(
-                    facts,
-                    "tool\t{name}\t/bin/busybox\napplet\t{name}\t{name}\n"
-                );
-            } else {
-                let _ = writeln!(facts, "tool\t{name}\t/usr/bin/{name}");
-            }
+            let _ = writeln!(facts, "tool\t{name}\t/usr/bin/{name}");
         }
         facts
     }
@@ -386,7 +371,6 @@ impl Sim {
         self.confirm();
     }
 
-    #[expect(clippy::too_many_lines, reason = "one match over every event")]
     async fn step(&mut self, ev: Ev) {
         self.n += 1;
         self.log.push(ev);
@@ -406,11 +390,9 @@ impl Sim {
                 self.r.host.blind.store(self.blind, Ordering::SeqCst);
             }
             Ev::ForgedMarker => self.r.host.forge.store(true, Ordering::SeqCst),
-            Ev::ProbeUnprivileged
-            | Ev::ProbeElevated
-            | Ev::PsTruncates
-            | Ev::ToolMissing
-            | Ev::BusyboxApplet => self.host_knob(ev),
+            Ev::ProbeUnprivileged | Ev::ProbeElevated | Ev::PsTruncates | Ev::ToolMissing => {
+                self.host_knob(ev);
+            }
             Ev::HeldCloseCancel => self.held_close_cancel(false).await,
             Ev::HeldCloseDispatchCancel => self.held_close_cancel(true).await,
             Ev::OfferOnly => {
@@ -795,12 +777,8 @@ impl Sim {
                 self.sudo_ok = ev == Ev::ProbeElevated;
                 self.r.host.sudo_ok.store(self.sudo_ok, Ordering::SeqCst);
             }
-            Ev::ToolMissing | Ev::BusyboxApplet => {
-                if ev == Ev::ToolMissing {
-                    self.tool_missing = !self.tool_missing;
-                } else {
-                    self.busybox = !self.busybox;
-                }
+            Ev::ToolMissing => {
+                self.tool_missing = !self.tool_missing;
                 self.r.host.set_facts(&self.facts());
             }
             _ => self.r.host.truncates.store(true, Ordering::SeqCst),
@@ -1074,7 +1052,6 @@ impl Sim {
             Ev::ProbeElevated,
             Ev::PsTruncates,
             Ev::ToolMissing,
-            Ev::BusyboxApplet,
         ];
         if self.plannable() {
             events.extend([
@@ -1794,9 +1771,8 @@ fn a_sent_step_without_its_marker_is_held_by_its_token_and_freed_when_it_is_gone
 #[test]
 fn a_root_installer_is_seen_through_sudo_and_a_cutting_ps_never_frees_a_live_step() {
     use Ev::{
-        BusyboxApplet, Cancel, Claim, ConfirmStop, DispatchCrash, LostLink, ProbeElevated,
-        ProbeSeesToken, ProbeUnprivileged, PsTruncates, Restart, Retry, TokenWriteFails,
-        ToolMissing, WatcherTick,
+        Cancel, Claim, ConfirmStop, DispatchCrash, LostLink, ProbeElevated, ProbeSeesToken,
+        ProbeUnprivileged, PsTruncates, Restart, Retry, TokenWriteFails, ToolMissing, WatcherTick,
     };
     run_all(vec![
         // A root installer that outlives its shell is seen only through `sudo`, and a `sudo` that
@@ -1838,26 +1814,8 @@ fn a_root_installer_is_seen_through_sudo_and_a_cutting_ps_never_frees_a_live_ste
             ProbeElevated,
             WatcherTick,
         ],
-        // A recovery that cannot run (no `ps`) refuses the plan before anything is sent, and a
-        // BusyBox host's applets are recorded and read back after a restart.
+        // A recovery that cannot run (no `ps`) refuses the plan before anything is sent.
         vec![ToolMissing, Claim, ToolMissing, Claim],
-        vec![
-            BusyboxApplet,
-            ProbeSeesToken,
-            Claim,
-            LostLink,
-            WatcherTick,
-            Restart,
-            ConfirmStop,
-        ],
-        vec![
-            BusyboxApplet,
-            Claim,
-            Cancel,
-            ConfirmStop,
-            Restart,
-            WatcherTick,
-        ],
         vec![
             Claim,
             ToolMissing,

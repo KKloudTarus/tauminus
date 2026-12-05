@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tauminus_domain::HostId;
 use tokio::sync::Notify;
 
+mod alpine;
 mod flow;
 mod homebrew;
 mod matrix;
@@ -22,7 +23,7 @@ mod records;
 mod runs;
 mod stopping;
 
-const FACTS_APT_USER: &str = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\ntool\tsudo\t/usr/bin/sudo\ntool\tenv\t/usr/bin/env\ntool\tsh\t/usr/bin/dash\ntool\tps\t/usr/bin/ps\ntool\tawk\t/usr/bin/mawk\ntool\tid\t/usr/bin/id\ntool\tmkfifo\t/usr/bin/mkfifo\ntool\trm\t/usr/bin/rm\nsudo\tyes\t\n";
+const FACTS_APT_USER: &str = "uid\t1000\t\nuser\tdeploy\t\nos\tLinux\t\nmanager\tapt-get\t/usr/bin/apt-get\ntool\tsudo\t/usr/bin/sudo\ntool\tenv\t/usr/bin/env\ntool\tsh\t/usr/bin/dash\ntool\tps\t/usr/bin/ps\ntool\tawk\t/usr/bin/mawk\ntool\tid\t/usr/bin/id\ntool\tmkfifo\t/usr/bin/mkfifo\ntool\trm\t/usr/bin/rm\ntool\ttrue\t/usr/bin/true\nsudo\tyes\t\n";
 const TMUX_34: &str = "found\ttmux\t/usr/bin/tmux\ttmux 3.4\u{1f}0\u{1f}\tunknown\tno\n";
 
 /// What a scripted step does.
@@ -297,7 +298,7 @@ impl Host {
         let is_check = carried == crate::preflight::payload(&facts::idle_script(true))
             || carried == crate::preflight::payload(&facts::idle_script(false));
         let at = request.argv.iter().position(|w| w == "tauminus-probe")?;
-        let dry = request.argv.get(at + 12).map(String::as_str) == Some("dry");
+        let dry = request.argv.get(at + 9).map(String::as_str) == Some("dry");
         is_check.then_some(if dry { Seen::Dry } else { Seen::Idle })
     }
 
@@ -338,20 +339,20 @@ impl Host {
         sink: Option<ExecSink<'_>>,
     ) -> Result<ExecOutput, ExecError> {
         let seen = Self::classify(&request);
-        // The words of a check start at `tauminus-probe`: the script, the path and applet of `ps`,
+        // The words of a check start at `tauminus-probe`: the script, the paths of `ps`,
         // `awk` and `id`, the token, the programs, the two halves of the step token and the mode.
         // A check through `sudo` has the same words behind the sudo ones.
         let at = request.argv.iter().position(|w| w == "tauminus-probe");
         let word = |n: usize| at.and_then(|at| request.argv.get(at + n)).cloned();
         let token = match Self::classify_quiet(&request) {
-            Some(Seen::Idle | Seen::Dry) => word(8).unwrap_or_default(),
+            Some(Seen::Idle | Seen::Dry) => word(5).unwrap_or_default(),
             _ => request.argv.get(4).cloned().unwrap_or_default(),
         };
         // The step token of an idle check, joined from its two halves as the script does.
         let step_looked_for = format!(
             "{}{}",
-            word(10).unwrap_or_default(),
-            word(11).unwrap_or_default()
+            word(7).unwrap_or_default(),
+            word(8).unwrap_or_default()
         );
         let elevated = request
             .argv

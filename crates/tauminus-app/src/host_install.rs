@@ -547,12 +547,16 @@ impl HostInstalls {
         // The programs that run as root are named by the canonical paths the read checked, and
         // those are the words the dialog shows and the plan runs.
         let tools = Tools {
-            env: facts.env_path.clone().map(|path| Tool {
-                path,
-                applet: facts.env_applet.clone(),
-            }),
+            env: facts
+                .env_path
+                .clone()
+                .map(Tool::plain)
+                .ok_or(Refusal::UntrustedProgram)?,
             sudo: (privilege == Privilege::Sudo)
                 .then(|| facts.sudo_path.clone().map(Tool::plain))
+                .flatten(),
+            truth: (privilege == Privilege::Sudo)
+                .then(|| facts.true_path.clone().map(Tool::plain))
                 .flatten(),
         };
         let steps = tmux_steps_with(manager, &program, &tools);

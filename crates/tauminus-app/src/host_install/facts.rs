@@ -25,22 +25,30 @@ const MAX_LINES: usize = 64;
 /// run or read it.
 const TMUX_PLACES: &str = r#"/usr/bin/tmux /bin/tmux /usr/local/bin/tmux /opt/homebrew/bin/tmux /home/linuxbrew/.linuxbrew/bin/tmux /snap/bin/tmux /opt/local/bin/tmux /nix/var/nix/profiles/default/bin/tmux "${HOME:-/nonexistent}/.local/bin/tmux" "${HOME:-/nonexistent}/bin/tmux" "${HOME:-/nonexistent}/.nix-profile/bin/tmux" "${HOME:-/nonexistent}/.asdf/shims/tmux" "${HOME:-/nonexistent}/miniconda3/bin/tmux" "${HOME:-/nonexistent}/anaconda3/bin/tmux""#;
 
-#[cfg(test)]
-pub(super) const BOOT_DIRS: &str =
-    "BD='/usr/bin /bin /usr/sbin /sbin /usr/local/bin /usr/local/sbin'";
-
 /// The first statements of every script that vouches for what runs as root, or that runs it: a
 /// fixed `PATH`, nothing a shell reads at start, no alias, and every program the script uses found
-/// at a fixed absolute location (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, never through the
-/// inherited `PATH`), as a real file, or as the applet of a multicall binary that is itself a real
-/// file there. `tl NAME args` runs one of them. Nothing in the script is a bare command name.
+/// at a fixed absolute location, as a real file (no link), never through the inherited `PATH`.
+/// `tl NAME args` runs one of them. Nothing in the script is a bare command name.
 ///
-/// The programs that check the others are themselves checked first, by each other: `find` is
-/// vouched by `ls` and `ls` by `find`, then every other program by `find` (root's, closed to a
-/// group and to anyone, and every directory above it). A host where one fails the check, or lacks
-/// a program the read cannot do without, is refused as untrusted with the manual way. The inherited
-/// `PATH` is kept in `OLDPATH` for one use: finding the name of a tmux the account would run, which
-/// can only make the read more careful, since a copy found there that no package owns refuses.
+/// The candidates are the system directories only: `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`. Never
+/// `/usr/local`, `/opt`, a home directory or `PATH`: a directory several accounts may write is not
+/// one the read starts from.
+///
+/// The trust anchor is those directories and `/`: root's, closed to a group and to anyone, which an
+/// account cannot make otherwise. If that is false the host is already compromised, and nothing a
+/// script on it says is worth more than what the compromise lets it say. The anchor is not taken on
+/// the word of one tool. The programs that check the others are themselves checked, by two
+/// different utilities that do not rest on each other's answer: `find` is read through `ls` (its
+/// owner, its mode, and that of every directory above it) and `ls` through `find`; every other
+/// program is then checked by `find`. A program that exists as a separate file in more than one
+/// system directory is accepted only when the copies are the same file (`-ef`, as on a merged
+/// `/usr`) or each passes the check. A host where a check fails, or that lacks a program the read
+/// cannot do without (a host whose tools are multicall applets, which are not real files here), is
+/// refused as untrusted with the manual way. The inherited `PATH` is kept in `OLDPATH` for one use:
+/// finding the name of a tmux the account would run, which can only make the read more careful.
+#[cfg(test)]
+pub(super) const BOOT_DIRS: &str = "BD='/usr/bin /bin /usr/sbin /sbin'";
+
 const BOOTSTRAP_SH: &str = r#"OLDPATH=$PATH
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 unset ENV BASH_ENV CDPATH IFS
@@ -52,37 +60,29 @@ T=''
 U=0
 # The fixed directories the programs are looked for in. A test that runs the script in a sandbox
 # replaces this line with the directory of its tools.
-BD='/usr/bin /bin /usr/sbin /sbin /usr/local/bin /usr/local/sbin'
+BD='/usr/bin /bin /usr/sbin /sbin'
 # A newline, for taking exactly one off the end of a captured path.
 NL='
 '
 # `bt NAME [CANDIDATE...]` sets `P_NAME` to the first real file (no link) among the candidates in the
-# fixed directories, else to the multicall binary that serves NAME there (`A_NAME` is the applet).
+# fixed directories, else to nothing.
 bt() {
   _n=$1; shift
   [ $# -gt 0 ] || set -- "$_n"
   for _c in "$@"; do
     for _d in $BD; do
       _f=$T$_d/$_c
-      if [ -f "$_f" ] && [ ! -L "$_f" ] && [ -x "$_f" ]; then eval "P_$_n=\$_f; A_$_n="; return 0; fi
+      if [ -f "$_f" ] && [ ! -L "$_f" ] && [ -x "$_f" ]; then eval "P_$_n=\$_f"; return 0; fi
     done
   done
-  for _m in busybox toybox coreutils; do
-    for _d in $BD; do
-      _f=$T$_d/$_m
-      if [ -f "$_f" ] && [ ! -L "$_f" ] && [ -x "$_f" ] && { [ -e "$T$_d/$_n" ] || [ -L "$T$_d/$_n" ]; }; then
-        eval "P_$_n=\$_f; A_$_n=\$_n"; return 0
-      fi
-    done
-  done
-  eval "P_$_n=; A_$_n="
+  eval "P_$_n="
   return 1
 }
 tl() {
   _t=$1; shift
-  eval "_p=\$P_$_t; _a=\$A_$_t"
+  eval "_p=\$P_$_t"
   [ -n "$_p" ] || return 127
-  if [ -n "$_a" ]; then "$_p" "$_a" "$@"; else "$_p" "$@"; fi
+  "$_p" "$@"
 }
 # `closed` and `lsclosed` succeed when `$1` is `$U`'s and closed to a group and to anyone: the first
 # asks `find`, the second `ls`. `chain` and `lschain` ask the same of every directory above it.
@@ -121,6 +121,15 @@ bootstrap_ok() {
   [ -n "$P_readlink" ] || [ -n "$P_realpath" ] || return 1
   lschain "$P_find" || return 1
   chain "$P_ls" || return 1
+  # A copy of `find` or `ls` in another system directory is the same file or passes the check too.
+  for _x in find ls; do
+    eval "_p=\$P_$_x"
+    for _d in $BD; do
+      _o=$T$_d/$_x
+      [ -f "$_o" ] && [ ! -L "$_o" ] || continue
+      [ "$_o" -ef "$_p" ] || { if [ "$_x" = find ]; then lschain "$_o"; else chain "$_o"; fi; } || return 1
+    done
+  done
   for _x in id uname readlink realpath awk cut head md5sum sha256sum sha256 dpkg dpkgq rpm pacman pkg; do
     eval "_p=\$P_$_x"
     [ -z "$_p" ] || chain "$_p" || return 1
@@ -294,6 +303,12 @@ rec() {{ printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }}
 # A host whose bootstrap programs fail their check (or that lacks one the read needs) is read as
 # that and nothing else: the plan refuses it as untrusted.
 if ! bootstrap_ok; then
+  # A host whose tools are the applets of one multicall binary is a host the read does not serve.
+  for m in busybox toybox coreutils; do
+    for td in $BD; do
+      if [ -f "$T$td/$m" ] && [ ! -L "$T$td/$m" ]; then rec multicall "$m" ''; break 2; fi
+    done
+  done
   rec bootstrap bad ''
   rec uid 65534 ''
   rec user unknown ''
@@ -357,27 +372,20 @@ done
 for p in /opt/homebrew/bin/brew /usr/local/bin/brew /home/linuxbrew/.linuxbrew/bin/brew; do
   if [ -f "$T$p" ]; then rec manager brew "$p"; break; fi
 done
-S=/usr/bin/sudo
-[ "$(tl uname -s)" = FreeBSD ] && S=/usr/local/bin/sudo
-if [ "$(tl id -u)" = 0 ]; then rec sudo none ''
-elif [ -e "$T$S" ] && canon "$S"; then
-  rec tool sudo "$c"
-  if "$T$c" -n true >/dev/null 2>&1; then rec sudo yes ''; else rec sudo no ''; fi
-else rec sudo none ''; fi
-# `tool NAME` records the first of the fixed locations that holds NAME with a checked chain, and no
-# other: a program that runs as root, or that the stop check runs, is never looked up through PATH.
-# A multicall binary (BusyBox, toybox, uutils coreutils) resolves to a canonical file that has lost
-# the name it was called by, and run under its own name it does nothing: it is then recorded with
-# its applet (`applet NAME NAME`), and the plan runs `<canonical> <applet>`.
+# `tool NAME [CANDIDATE...]` records the first of the fixed locations that holds NAME with a checked
+# chain, and no other: a program that runs as root, or that the stop check runs, is never looked up
+# through PATH. A name that resolves to a multicall binary (BusyBox, toybox, uutils coreutils) is
+# recorded as such and not as a tool: the host is one the read does not serve.
 tool() {{
   for pass in 1 2; do
     for cand in ${{2:-$1}}; do
-      for d in /bin /usr/bin /usr/sbin /sbin; do
-        if [ -e "$T$d/$cand" ] && canon "$d/$cand"; then
-          # A shell that is bash or zsh is the last resort: a POSIX shell comes first.
-          if [ "$pass" = 1 ]; then case "${{c##*/}}" in bash|zsh) continue;; esac; fi
+      for td in /bin /usr/bin /usr/sbin /sbin; do
+        if [ -e "$T$td/$cand" ] && canon "$td/$cand"; then
+          case "${{c##*/}}" in busybox|toybox|coreutils) rec multicall "$1" ''; return 1;; esac
+          # A shell that is bash is the last resort: dash comes first. Nothing else is accepted.
+          if [ "$pass" = 1 ]; then case "${{c##*/}}" in bash) continue;; esac; fi
+          eval "X_$1=\$c"
           rec tool "$1" "$c"
-          case "${{c##*/}}" in busybox|toybox|coreutils) rec applet "$1" "$1";; esac
           return 0
         fi
       done
@@ -385,12 +393,23 @@ tool() {{
   done
   return 1
 }}
-tool sh "dash ash ksh mksh sh" || :
-for n in env ps awk id mkfifo rm; do tool "$n" || :; done
+tool sh "dash bash" || :
+for n in env ps awk id mkfifo rm true; do tool "$n" || :; done
+S=/usr/bin/sudo
+[ "$(tl uname -s)" = FreeBSD ] && S=/usr/local/bin/sudo
+# The check runs the form the steps run: `sudo -n <env> -i PATH=<fixed> <true>`, every program by the
+# absolute path found above, so the answer is about the commands the plan will send.
+if [ "$(tl id -u)" = 0 ]; then rec sudo none ''
+elif [ -e "$T$S" ] && canon "$S"; then
+  sc=$c
+  rec tool sudo "$sc"
+  if [ -n "${{X_env:-}}" ] && [ -n "${{X_true:-}}" ] && "$T$sc" -n "$T$X_env" -i PATH={check_path} "$T$X_true" >/dev/null 2>&1; then rec sudo yes ''; else rec sudo no ''; fi
+else rec sudo none ''; fi
 {tmux_loop}printf 'tauminus-end %s\n' "${{1:-}}"
 "#,
         bootstrap = BOOTSTRAP_SH,
         classify = CLASSIFY_SH,
+        check_path = CHECK_PATH,
         tmux_loop = tmux_loop(r#"rec tmux "$p" "$v""#, "rec bad '' ''"),
     )
 }
@@ -420,6 +439,10 @@ pub(super) struct TmuxCopy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one record of independent facts about the host, each read as a flag"
+)]
 pub(super) struct HostFacts {
     pub(super) uid: u32,
     pub(super) user: String,
@@ -444,8 +467,12 @@ pub(super) struct HostFacts {
     pub(super) sudo_path: Option<String>,
     /// The canonical path of `env`, checked, when it was found.
     pub(super) env_path: Option<String>,
-    /// `env` is a multicall binary: the applet to run it as.
-    pub(super) env_applet: Option<String>,
+    /// The canonical path of `true`, checked, when it was found: the program of the sudo check.
+    pub(super) true_path: Option<String>,
+    /// Some program the read needs is an applet of a multicall binary (`BusyBox`, toybox, uutils
+    /// coreutils), or the host's basic tools are not separate files. Tauminus does not install on
+    /// such a host: the plan names the manual way (ADR 0043, amended).
+    pub(super) multicall: bool,
     /// `sh`, `ps`, `awk`, `id`, `mkfifo` and `rm` as the stop check and the step shells run them: each
     /// found at a fixed location with a checked chain, never through `PATH`.
     pub(super) helpers: BTreeMap<String, Tool>,
@@ -456,41 +483,41 @@ pub(super) struct HostFacts {
 /// The programs besides `sudo` and `env` that the stop check and the step shells run.
 pub(super) const HELPERS: [&str; 6] = ["sh", "ps", "awk", "id", "mkfifo", "rm"];
 
-/// A program run by absolute path. A multicall binary is run as `<path> <applet>`, because under
-/// its canonical name it has lost the name it was called by and does nothing.
+/// A program run by absolute path: a separate executable file found at a fixed location, with a
+/// checked chain. A multicall binary is never one (the host is not served).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Tool {
     pub(super) path: String,
-    pub(super) applet: Option<String>,
 }
 
 impl Tool {
     pub(super) fn plain(path: String) -> Self {
-        Self { path, applet: None }
+        Self { path }
     }
 
-    /// The words that start the program: its path, then its applet when it has one.
+    /// The words that start the program: its path.
     pub(super) fn words(&self) -> Vec<String> {
-        let mut words = vec![self.path.clone()];
-        words.extend(self.applet.clone());
+        vec![self.path.clone()]
+    }
+
+    /// The words that start a shell run from this program: its path, and for bash (the shell the
+    /// plan accepts when the host has no dash) the flags that make it read no start-up file and
+    /// run in the POSIX mode.
+    pub(super) fn shell_words(&self) -> Vec<String> {
+        let mut words = self.words();
+        if self.path.rsplit('/').next() == Some("bash") {
+            words.extend(["--noprofile", "--norc", "--posix"].map(str::to_owned));
+        }
         words
     }
 
     fn encode(&self) -> String {
-        match &self.applet {
-            Some(applet) => format!("{}:{applet}", self.path),
-            None => self.path.clone(),
-        }
+        self.path.clone()
     }
 
     fn decode(text: &str) -> Option<Self> {
-        let (path, applet) = match text.split_once(':') {
-            Some((path, applet)) => (path, Some(label(applet)?)),
-            None => (text, None),
-        };
         Some(Self {
-            path: program_path(path)?,
-            applet,
+            path: program_path(text)?,
         })
     }
 }
@@ -521,10 +548,7 @@ impl Recovery {
                 Privilege::Sudo => Some(Tool::plain(facts.sudo_path.clone()?)),
                 Privilege::Root => None,
             },
-            env: Tool {
-                path: facts.env_path.clone()?,
-                applet: facts.env_applet.clone(),
-            },
+            env: Tool::plain(facts.env_path.clone()?),
             sh: get("sh")?,
             ps: get("ps")?,
             awk: get("awk")?,
@@ -534,7 +558,7 @@ impl Recovery {
         })
     }
 
-    /// `name=path[:applet]` entries joined by `|`.
+    /// `name=path` entries joined by `|`.
     pub(super) fn encode(&self) -> String {
         let mut parts = Vec::new();
         if let Some(sudo) = &self.sudo {
@@ -670,6 +694,10 @@ fn found_path(text: &str) -> Option<String> {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the draft of one record of independent facts"
+)]
 struct Draft {
     uid: Option<u32>,
     user: Option<String>,
@@ -682,7 +710,8 @@ struct Draft {
     bootstrap_bad: bool,
     sudo_path: Option<String>,
     env_path: Option<String>,
-    env_applet: Option<String>,
+    true_path: Option<String>,
+    multicall: bool,
     helpers: BTreeMap<String, Tool>,
     sudo: Option<Sudo>,
     tmux: Vec<TmuxCopy>,
@@ -711,12 +740,12 @@ impl Draft {
                 fixed_location(manager, b)?;
                 self.untrusted.push(manager);
             }
-            "tool" if a == "sudo" || a == "env" => {
+            "tool" if a == "sudo" || a == "env" || a == "true" => {
                 let path = program_path(b)?;
-                let slot = if a == "sudo" {
-                    &mut self.sudo_path
-                } else {
-                    &mut self.env_path
+                let slot = match a {
+                    "sudo" => &mut self.sudo_path,
+                    "env" => &mut self.env_path,
+                    _ => &mut self.true_path,
                 };
                 if slot.as_ref().is_some_and(|known| *known != path) {
                     return None;
@@ -733,14 +762,7 @@ impl Draft {
                     }
                 }
             }
-            // A multicall binary: the tool before it is run as `<path> <applet>`.
-            "applet" if a == b && (a == "env" || HELPERS.contains(&a)) => {
-                if a == "env" {
-                    self.env_applet = Some(a.to_owned());
-                } else {
-                    self.helpers.get_mut(a)?.applet = Some(a.to_owned());
-                }
-            }
+            "multicall" if label(a).is_some() && b.is_empty() => self.multicall = true,
             "manager" => {
                 let path = program_path(b)?;
                 if a == "brew" {
@@ -841,7 +863,8 @@ pub(super) fn parse(bytes: &[u8], token: &str) -> Option<HostFacts> {
         bootstrap_ok: !draft.bootstrap_bad,
         sudo_path: draft.sudo_path,
         env_path: draft.env_path,
-        env_applet: draft.env_applet,
+        true_path: draft.true_path,
+        multicall: draft.multicall,
         helpers: draft.helpers,
         sudo: draft.sudo?,
         tmux: draft.tmux,
@@ -870,6 +893,10 @@ pub(super) fn decide(
     if runtime == InstallRuntime::HerdrCore {
         return Err(Refusal::HerdrUnsupported);
     }
+    // Alpine and any multicall layout (BusyBox, toybox, uutils coreutils) are manual only.
+    if facts.multicall {
+        return Err(Refusal::AlpineManual);
+    }
     // What checked the host could not itself be checked: nothing else it said is believed.
     if !facts.bootstrap_ok {
         return Err(Refusal::UntrustedProgram);
@@ -889,6 +916,10 @@ pub(super) fn decide(
     if facts.ambiguous.contains(&manager) {
         return Err(Refusal::AmbiguousManager);
     }
+    // apk is the manager of Alpine, which is manual only.
+    if manager == PackageManager::Apk {
+        return Err(Refusal::AlpineManual);
+    }
     let privilege = if facts.uid == 0 {
         Privilege::Root
     } else {
@@ -900,8 +931,9 @@ pub(super) fn decide(
             }
         }
     };
-    // `env` carries the front-end variables of apt, and runs as root with it.
-    if manager == PackageManager::Apt && facts.env_path.is_none() {
+    // Every command runs as `env -i PATH=<fixed> <program>`, and the sudo check ends in `true`:
+    // each by a path the read checked. A host without one is refused as untrusted.
+    if facts.env_path.is_none() || (privilege == Privilege::Sudo && facts.true_path.is_none()) {
         return Err(Refusal::UntrustedProgram);
     }
     Ok((manager, path, privilege))
@@ -1025,8 +1057,7 @@ pub(super) const CHECK_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 ///
 /// It runs as `[sudo -n] <sh> -c PROBE_LOADER tauminus-probe <script> ...`, every program by its
 /// absolute path from the plan's [`Recovery`]. The words the script gets, after the loader has
-/// taken the script off, are: the path and applet of `ps`, of `awk` and of `id` (an empty applet
-/// for a program that is not a multicall binary), the token of this check, the names and canonical
+/// taken the script off, are: the absolute path of `ps`, of `awk` and of `id`, the token of this check, the names and canonical
 /// path of the manager the run was planned with (joined by `|`), the two halves of the token of the
 /// step that may be running, and the mode (`dry` makes a no-op check that proves the check can
 /// run). The step token goes in two halves and is joined inside, so that the whole of it is in no
@@ -1058,25 +1089,25 @@ pub(super) fn idle_script(root: bool) -> String {
     };
     format!(
         r#"export LC_ALL=C
-# The first six words are the absolute path and the applet of `ps`, `awk` and `id`. Nothing below
-# runs a program by any other name.
-ps_p=${{1:-}}; ps_a=${{2:-}}; awk_p=${{3:-}}; awk_a=${{4:-}}; id_p=${{5:-}}; id_a=${{6:-}}
+# The first three words are the absolute paths of `ps`, `awk` and `id`. Nothing below runs a
+# program by any other name.
+ps_p=${{1:-}}; awk_p=${{2:-}}; id_p=${{3:-}}
 for t in "$ps_p" "$awk_p" "$id_p"; do
   case $t in /*) ;; *) exit 0;; esac
   case $t in *[!A-Za-z0-9._+/-]*) exit 0;; esac
 done
-tm_ps() {{ if [ -n "$ps_a" ]; then "$ps_p" "$ps_a" "$@"; else "$ps_p" "$@"; fi; }}
-tm_awk() {{ if [ -n "$awk_a" ]; then "$awk_p" "$awk_a" "$@"; else "$awk_p" "$@"; fi; }}
-tm_id() {{ if [ -n "$id_a" ]; then "$id_p" "$id_a" "$@"; else "$id_p" "$@"; fi; }}
-# The seventh is the token of this check.
-tok=${{7:-}}
-# The eighth is the names and the canonical path of the program this run was planned with, joined
+tm_ps() {{ "$ps_p" "$@"; }}
+tm_awk() {{ "$awk_p" "$@"; }}
+tm_id() {{ "$id_p" "$@"; }}
+# The fourth is the token of this check.
+tok=${{4:-}}
+# The fifth is the names and the canonical path of the program this run was planned with, joined
 # by `|`: what a restarted process knows of the installer, from its record. It adds to the fixed
 # names below and can only hold the slot.
-progs=${{8:-}}
-# The ninth and tenth are the two halves of the token of the step that may be running.
-step=${{9:-}}${{10:-}}
-mode=${{11:-}}
+progs=${{5:-}}
+# The sixth and seventh are the two halves of the token of the step that may be running.
+step=${{6:-}}${{7:-}}
+mode=${{8:-}}
 case $step in *[!0-9a-f]*) step='';; esac
 [ "${{#step}}" = 32 ] || step=''
 case $progs in *[!A-Za-z0-9._+/|-]*) progs='';; esac
@@ -1173,8 +1204,7 @@ case $? in 0) say busy;; 1) say idle;; *) say unknown;; esac
 /// The request of the check of a held installer, or the dry check of a plan (`dry`).
 ///
 /// The command is `[sudo -n] <sh> -c PROBE_LOADER tauminus-probe <script> <tools> <words>`: every
-/// program by an absolute path the plan found with a checked chain, a multicall binary as
-/// `<path> <applet>`, and no `env` and no program found through `PATH`. The script is passed as
+/// program by an absolute path the plan found with a checked chain, and none through `PATH`. The script is passed as
 /// the text `printf %b` reads back, so no word has a control character. An installer that ran
 /// through `sudo` is looked for through `sudo -n`, because only root's own view lists root's
 /// processes where the host hides them from the account (hidepid). A `sudo` that asks for a
@@ -1188,7 +1218,6 @@ pub(super) fn idle_request(
     dry: bool,
 ) -> crate::ports::ExecRequest {
     let (first, second) = step.split_at(step.len() / 2);
-    let applet = |tool: &Tool| tool.applet.clone().unwrap_or_default();
     // `[sudo -n] <env> -i PATH=... <sh> ...`: the environment is dropped before any shell starts,
     // so a `BASH_ENV` or `ENV` a `sudo` policy kept is never read by the shell that runs as root.
     let mut argv = Vec::new();
@@ -1198,25 +1227,15 @@ pub(super) fn idle_request(
     }
     argv.extend(recovery.env.words());
     argv.extend(["-i".to_owned(), format!("PATH={CHECK_PATH}")]);
-    argv.extend(recovery.sh.words());
-    // A shell that is bash or zsh (the last resort when the host has nothing else) reads no
-    // start-up file and runs in the POSIX mode.
-    match recovery.sh.path.rsplit('/').next() {
-        Some("bash") => argv.extend(["--noprofile", "--norc", "--posix"].map(str::to_owned)),
-        Some("zsh") => argv.extend(["-f".to_owned()]),
-        _ => {}
-    }
+    argv.extend(recovery.sh.shell_words());
     argv.extend([
         "-c".to_owned(),
         PROBE_LOADER.to_owned(),
         "tauminus-probe".to_owned(),
         crate::preflight::payload(&idle_script(root)),
         recovery.ps.path.clone(),
-        applet(&recovery.ps),
         recovery.awk.path.clone(),
-        applet(&recovery.awk),
         recovery.id.path.clone(),
-        applet(&recovery.id),
         check.to_owned(),
         programs.to_owned(),
         first.to_owned(),
@@ -1311,7 +1330,8 @@ mod tests {
             bootstrap_ok: true,
             sudo_path: Some("/usr/bin/sudo".into()),
             env_path: Some("/usr/bin/env".into()),
-            env_applet: None,
+            true_path: Some("/usr/bin/true".into()),
+            multicall: false,
             helpers: Recovery::usual_helpers(),
             sudo,
             tmux: Vec::new(),
@@ -1334,13 +1354,17 @@ mod tests {
     fn the_script_holds_no_host_text_and_changes_nothing() {
         let text = script();
         for banned in [
-            "install", "update", "upgrade", " add ", " rm ", "> /", ">>", "tee",
+            "install", "update", "upgrade", " add ", "rm -f", "> /", ">>", "tee",
         ] {
             assert!(!text.contains(banned), "{banned}");
         }
-        // The one command that asks the host to act is `sudo -n true`, which runs nothing.
-        assert_eq!(text.matches("-n true").count(), 1);
-        assert!(text.contains("\"$T$c\" -n true"));
+        // The one command that asks the host to act is the sudo check, in the form the steps run,
+        // `sudo -n <env> -i PATH=<fixed> <true>`, which runs nothing.
+        assert_eq!(text.matches("\"$T$X_true\"").count(), 1);
+        assert!(text.contains(&format!(
+            "\"$T$sc\" -n \"$T$X_env\" -i PATH={CHECK_PATH} \"$T$X_true\""
+        )));
+        assert!(!text.contains(" true >"), "a bare `true`");
     }
 
     #[test]
@@ -1441,7 +1465,7 @@ mod tests {
             ),
             (
                 facts(Os::Linux, 0, Sudo::None, &[(Apk, "/sbin/apk")]),
-                Ok((Apk, Privilege::Root)),
+                Err(Refusal::AlpineManual),
             ),
             (
                 facts(Os::Linux, 0, Sudo::None, &[(Pacman, "/usr/bin/pacman")]),
@@ -1558,6 +1582,9 @@ mod tests {
     #[cfg(unix)]
     struct Sandbox {
         dir: std::path::PathBuf,
+        /// The script keeps its own fixed directories (`/usr/bin /bin /usr/sbin /sbin`, under the
+        /// sandbox root) instead of the one directory of copies the other tests use.
+        fixed: bool,
     }
 
     #[cfg(unix)]
@@ -1597,7 +1624,21 @@ mod tests {
                 // A copy, not a link: the read takes a tool only as a real file in a fixed place.
                 std::fs::copy(found, dir.join("bt/bin").join(tool)).unwrap();
             }
-            Self { dir }
+            Self { dir, fixed: false }
+        }
+
+        /// A sandbox whose tools are in the fixed system directories of the script, as on a host:
+        /// `usr/bin` holds the copies, closed to a group and to anyone, and nothing is in `bt`.
+        fn fixed(name: &str) -> Self {
+            let mut box_ = Self::new(name);
+            let usr = box_.dir.join("usr/bin");
+            std::fs::create_dir_all(&usr).unwrap();
+            for entry in std::fs::read_dir(box_.dir.join("bt/bin")).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::rename(entry.path(), usr.join(entry.file_name())).unwrap();
+            }
+            box_.fixed = true;
+            box_
         }
 
         /// The `PATH` the sandbox gives a script: a directory a test may plant programs in, first,
@@ -1636,10 +1677,12 @@ mod tests {
             // The read looks for the manager and sudo under a root prefix, and trusts files owned
             // by the account that made them: the sandbox is not root's.
             let owner = std::fs::metadata(&self.dir).unwrap().uid();
-            let script = script
+            let mut script = script
                 .replacen("T=''", &format!("T='{}'", self.dir.display()), 1)
-                .replacen("U=0", &format!("U={owner}"), 1)
-                .replacen(BOOT_DIRS, "BD='/bt/bin'", 1);
+                .replacen("U=0", &format!("U={owner}"), 1);
+            if !self.fixed {
+                script = script.replacen(BOOT_DIRS, "BD='/bt/bin'", 1);
+            }
             let out = std::process::Command::new("/bin/sh")
                 .arg("-c")
                 .arg(script)
@@ -1663,7 +1706,7 @@ mod tests {
         }
 
         /// The check of `script` as the loader would run it: after `$0`, the absolute path of the
-        /// sandbox's `ps`, `awk` and `id` (with no applet), then the words of the check, which
+        /// sandbox's `ps`, `awk` and `id`, then the words of the check, which
         /// `args` gives as `$0`, the token, the programs and the two halves of the step token.
         fn idle_of(&self, script: &str, args: &[&str]) -> String {
             let tool = |name: &str| {
@@ -1676,15 +1719,7 @@ mod tests {
             };
             let zero = args.first().copied().unwrap_or("tauminus");
             let rest: Vec<&str> = args.iter().skip(1).copied().collect();
-            let mut full: Vec<String> = vec![
-                zero.to_owned(),
-                tool("ps"),
-                String::new(),
-                tool("awk"),
-                String::new(),
-                tool("id"),
-                String::new(),
-            ];
+            let mut full: Vec<String> = vec![zero.to_owned(), tool("ps"), tool("awk"), tool("id")];
             full.extend(rest.iter().map(|w| (*w).to_owned()));
             let refs: Vec<&str> = full.iter().map(String::as_str).collect();
             self.idle_raw(script, &refs)
@@ -1920,6 +1955,7 @@ mod tests {
                 facts.sudo = Sudo::Passwordless;
                 facts.sudo_path = Some("/usr/bin/sudo".into());
                 facts.env_path = Some("/usr/bin/env".into());
+                facts.true_path = Some("/usr/bin/true".into());
                 // The sandbox reports this machine's OS; `pkg` is the method of FreeBSD only.
                 if manager == "pkg" {
                     facts.os = Os::FreeBsd;
@@ -3267,7 +3303,7 @@ mod tests {
         let evil = format!("#!/bin/sh\necho \"$0 $*\" >> {}\nexit 1\n", log.display());
         for name in [
             "sh", "ps", "awk", "id", "mkfifo", "rm", "env", "uname", "find", "cut", "sed", "grep",
-            "tr", "cat", "readlink", "printf", "mawk", "dash", "sudo",
+            "tr", "cat", "readlink", "printf", "mawk", "dash", "sudo", "true", "bash",
         ] {
             let program = dir.join(name);
             std::fs::write(&program, &evil).unwrap();
@@ -3302,6 +3338,65 @@ mod tests {
         assert_eq!(ran, "", "a program of the writable directory was run");
     }
 
+    /// The shell of the recovery and of the steps is dash when the host has it, bash when it does
+    /// not, and no other: a host with only some other `sh` has no recovery and is refused.
+    #[cfg(unix)]
+    #[test]
+    fn the_step_shell_is_dash_then_bash_and_nothing_else() {
+        for (names, want) in [
+            (vec!["dash", "bash"], Some("/bin/dash")),
+            (vec!["bash"], Some("/bin/bash")),
+            (vec!["dash"], Some("/bin/dash")),
+            (vec!["sh", "ash", "ksh", "mksh", "zsh"], None),
+        ] {
+            let box_ = Sandbox::new("shells");
+            place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+            for name in &names {
+                place(&box_, &format!("/bin/{name}"), 0o755, 0o755);
+            }
+            let facts = read_of(&box_);
+            assert_eq!(
+                facts.helpers.get("sh").map(|t| t.path.as_str()),
+                want,
+                "{names:?}"
+            );
+        }
+    }
+
+    /// A bash shell starts as the check's does: no start-up file, the POSIX mode. A dash shell
+    /// starts bare.
+    #[test]
+    fn bash_starts_with_no_startup_file_in_the_posix_mode_and_dash_bare() {
+        assert_eq!(
+            Tool::plain("/usr/bin/bash".into()).shell_words(),
+            ["/usr/bin/bash", "--noprofile", "--norc", "--posix"]
+        );
+        assert_eq!(
+            Tool::plain("/usr/bin/dash".into()).shell_words(),
+            ["/usr/bin/dash"]
+        );
+    }
+
+    /// The dry check runs under bash as the recovery's shell, with the hostile environment dropped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_dry_check_runs_under_bash_too() {
+        let Some(mut recovery) = real_recovery(None) else {
+            return;
+        };
+        let Some(bash) = ["/usr/bin/bash", "/bin/bash"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+        else {
+            return;
+        };
+        recovery.sh = Tool::plain(bash.to_owned());
+        assert_eq!(
+            real_check(&recovery, "", true, "/usr/bin:/bin", &[]),
+            "ready"
+        );
+    }
+
     /// The words in command position of `script` that name a program by a bare name: not a
     /// builtin, a keyword, a function the script defines, an assignment, an absolute path or a
     /// variable. Single quotes and comments are skipped; a command substitution inside double quotes
@@ -3326,11 +3421,11 @@ mod tests {
         functions: &[&str],
         found: &mut Vec<String>,
     ) -> usize {
-        const ALLOWED: [&str; 40] = [
+        const ALLOWED: [&str; 41] = [
             "export", "unset", "set", "eval", "shift", "printf", "read", "exit", "if", "then",
             "else", "elif", "fi", "for", "do", "done", "while", "until", "case", "esac", "in",
             "return", "break", "continue", "test", "[", "!", ":", "kill", "trap", "echo", "exec",
-            "wait", "command", "hash", "unalias", "type", "cd", "alias", "local",
+            "jobs", "wait", "command", "hash", "unalias", "type", "cd", "alias", "local",
         ];
         let keywords_before_command = ["then", "do", "else", "elif", "if", "while", "until", "!"];
         let mut command = true;
@@ -3666,12 +3761,18 @@ mod tests {
             facts.sudo = Sudo::Passwordless;
             facts.sudo_path = Some("/usr/bin/sudo".into());
             facts.env_path = Some("/usr/bin/env".into());
+            facts.true_path = Some("/usr/bin/true".into());
             facts.os = if manager == PackageManager::Pkg {
                 Os::FreeBsd
             } else {
                 Os::Linux
             };
             let chosen = decide(&facts, InstallRuntime::Tmux, false);
+            if manager == PackageManager::Apk {
+                // Found once, as one manager, and then refused: Alpine is manual only.
+                assert_eq!(chosen.unwrap_err(), Refusal::AlpineManual);
+                continue;
+            }
             assert_eq!(
                 chosen.map(|(m, p, _)| (m, p)),
                 Ok((manager, named.to_owned()))
@@ -3729,54 +3830,60 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_name_behind_a_writable_directory_runs_its_canonical_path_only() {
-        // /sbin is writable by a group and holds a link to a root-owned executable in a closed
-        // directory. The plan does not run the name in /sbin: it runs the canonical path of the
+        // /bin is writable by a group and holds a link to a root-owned executable in a closed
+        // directory. The plan does not run the name in /bin: it runs the canonical path of the
         // file that was checked, which no link can redirect.
         use std::os::unix::fs::PermissionsExt;
         let box_ = Sandbox::new("writable-sbin");
-        place(&box_, "/opt/tools/apk", 0o755, 0o755);
-        std::fs::create_dir_all(box_.dir.join("sbin")).unwrap();
-        std::fs::set_permissions(
-            box_.dir.join("sbin"),
-            std::fs::Permissions::from_mode(0o775),
+        place(&box_, "/opt/tools/apt-get", 0o755, 0o755);
+        std::fs::create_dir_all(box_.dir.join("bin")).unwrap();
+        std::fs::set_permissions(box_.dir.join("bin"), std::fs::Permissions::from_mode(0o775))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            box_.dir.join("opt/tools/apt-get"),
+            box_.dir.join("bin/apt-get"),
         )
         .unwrap();
-        std::os::unix::fs::symlink(box_.dir.join("opt/tools/apk"), box_.dir.join("sbin/apk"))
-            .unwrap();
         let mut facts = read_of(&box_);
         assert_eq!(
             facts.managers,
-            vec![(PackageManager::Apk, "/opt/tools/apk".to_owned())]
+            vec![(PackageManager::Apt, "/opt/tools/apt-get".to_owned())]
         );
         // The swap: after the check the link is pointed at another executable. The words the
         // plan holds name the checked file, so the swap changes nothing it runs.
-        std::fs::remove_file(box_.dir.join("sbin/apk")).unwrap();
-        place(&box_, "/opt/other/apk", 0o755, 0o755);
-        std::os::unix::fs::symlink(box_.dir.join("opt/other/apk"), box_.dir.join("sbin/apk"))
-            .unwrap();
+        std::fs::remove_file(box_.dir.join("bin/apt-get")).unwrap();
+        place(&box_, "/opt/other/apt-get", 0o755, 0o755);
+        std::os::unix::fs::symlink(
+            box_.dir.join("opt/other/apt-get"),
+            box_.dir.join("bin/apt-get"),
+        )
+        .unwrap();
         facts.sudo = Sudo::Passwordless;
         facts.sudo_path = Some("/usr/bin/sudo".into());
+        facts.env_path = Some("/usr/bin/env".into());
+        facts.true_path = Some("/usr/bin/true".into());
         let (manager, program, privilege) = decide(&facts, InstallRuntime::Tmux, false).unwrap();
-        assert_eq!(program, "/opt/tools/apk");
+        assert_eq!(program, "/opt/tools/apt-get");
         let steps = super::super::commands::tmux_steps_with(
             manager,
             &program,
             &super::super::commands::Tools {
-                env: Some(Tool::plain("/usr/bin/env".into())),
+                env: Tool::plain("/usr/bin/env".into()),
                 sudo: (privilege == Privilege::Sudo)
                     .then(|| Tool::plain("/usr/bin/sudo".to_owned())),
+                truth: Some(Tool::plain("/usr/bin/true".to_owned())),
             },
         );
         assert!(
             steps
                 .iter()
-                .all(|s| !s.words.iter().any(|w| w == "/sbin/apk")),
+                .all(|s| !s.words.iter().any(|w| w == "/bin/apt-get")),
             "{steps:?}"
         );
         assert!(
             steps
                 .iter()
-                .any(|s| s.words.iter().any(|w| w == "/opt/tools/apk"))
+                .any(|s| s.words.iter().any(|w| w == "/opt/tools/apt-get"))
         );
     }
 
@@ -3829,59 +3936,15 @@ mod tests {
             PackageManager::Apt,
             "/usr/bin/apt-get",
             &super::super::commands::Tools {
-                env: facts.env_path.clone().map(Tool::plain),
+                env: Tool::plain(facts.env_path.clone().unwrap()),
                 sudo: None,
+                truth: None,
             },
         );
         assert!(
             steps[0].words[0] == "/usr/libexec/coreutils/env",
             "{steps:?}"
         );
-    }
-
-    /// The one rule for every tool: a canonical file that is a multicall binary is run as
-    /// `<canonical> <applet>`, whatever the tool (`env`, `sh`, `ps`, `awk`, `id`, `sleep`), and any
-    /// other target is run as itself. A `BusyBox` layout has every one of them a link to
-    /// `/bin/busybox`, which under that name does nothing for the tool.
-    #[cfg(unix)]
-    #[test]
-    fn a_busybox_layout_records_each_tool_with_its_applet_and_other_targets_plain() {
-        use std::os::unix::fs::symlink;
-        let b = Sandbox::new("busybox-layout");
-        place(&b, "/sbin/apk", 0o755, 0o755);
-        place(&b, "/bin/busybox", 0o755, 0o755);
-        place(&b, "/usr/bin/mawk", 0o755, 0o755);
-        std::fs::create_dir_all(b.dir.join("usr/bin")).unwrap();
-        for (link, target) in [
-            ("usr/bin/env", "bin/busybox"),
-            ("bin/sh", "bin/busybox"),
-            ("bin/ps", "bin/busybox"),
-            ("usr/bin/awk", "usr/bin/mawk"),
-            ("usr/bin/id", "bin/busybox"),
-            ("bin/mkfifo", "bin/busybox"),
-            ("bin/rm", "bin/busybox"),
-        ] {
-            symlink(b.dir.join(target), b.dir.join(link)).unwrap();
-        }
-        let facts = read_of(&b);
-        let busybox = |name: &str| Tool {
-            path: "/bin/busybox".into(),
-            applet: Some(name.to_owned()),
-        };
-        assert_eq!(facts.env_path.as_deref(), Some("/bin/busybox"));
-        assert_eq!(facts.env_applet.as_deref(), Some("env"));
-        for name in ["sh", "ps", "id", "mkfifo", "rm"] {
-            assert_eq!(facts.helpers[name], busybox(name), "{name}");
-        }
-        // awk is a link to a single-purpose binary: run as itself, under any name.
-        assert_eq!(
-            facts.helpers["awk"],
-            Tool::plain("/usr/bin/mawk".to_owned())
-        );
-        assert_eq!(busybox("ps").words(), ["/bin/busybox", "ps"]);
-        // The record reads back whole, applets included.
-        let recovery = Recovery::from_facts(&facts, Privilege::Root).unwrap();
-        assert_eq!(Recovery::decode(&recovery.encode()), Some(recovery));
     }
 
     #[cfg(unix)]
@@ -3919,102 +3982,223 @@ mod tests {
         }
     }
 
-    /// A BusyBox-like layout end to end: every program of the check is `<busybox> <applet>`, and
-    /// the check runs, answers `ready` dry, finds a live step and releases a stopped one.
-    #[cfg(target_os = "linux")]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test runs fixed scripts on this machine, with no async runtime to block"
-    )]
+    /// The sudo check runs the form the steps run, `sudo -n <env> -i PATH=<fixed> <true>`, every
+    /// program by the absolute path the read found, so a hostile first directory of the account's
+    /// `PATH` (fakes of `true`, `env`, `sh`, `sudo`, `apt-get`) runs nothing for it. A host with no
+    /// trusted `env` or `true` answers that sudo does not work, and the plan is refused.
+    #[cfg(unix)]
     #[test]
-    fn the_check_runs_through_a_multicall_binary_by_applet() {
-        use super::super::commands::{LOADER, SCRIPT_VAR, STEP_SCRIPT};
-        use std::io::{BufRead, BufReader};
+    fn the_sudo_check_runs_the_form_of_the_steps_by_absolute_paths_and_no_fake_runs() {
         use std::os::unix::fs::PermissionsExt;
-        use std::process::{Command, Stdio};
-        let Some(real) = real_recovery(None) else {
-            return;
-        };
-        let dir = std::env::temp_dir().join(format!("tauminus-multicall-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        // A multicall binary: the applet is its first word, and it runs the real program of that name.
-        let multicall = dir.join("busybox");
-        let mut table = String::new();
-        for (name, tool) in [
-            ("sh", &real.sh),
-            ("ps", &real.ps),
-            ("awk", &real.awk),
-            ("id", &real.id),
-            ("mkfifo", &real.mkfifo),
-            ("rm", &real.rm),
-            ("env", &real.env),
-        ] {
-            let _ = writeln!(table, "{name}) exec {} \"$@\";;", tool.path);
-        }
+        let box_ = Sandbox::new("sudo-form");
+        place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+        place(&box_, "/usr/bin/env", 0o755, 0o755);
+        place(&box_, "/usr/bin/true", 0o755, 0o755);
+        let args = box_.dir.join("sudo-args");
+        let sudo = box_.dir.join("usr/bin/sudo");
         std::fs::write(
-            &multicall,
-            format!("#!/bin/sh\na=$1\nshift\ncase \"$a\" in\n{table}*) echo \"busybox: $a: applet not found\" >&2; exit 127;;\nesac\n"),
+            &sudo,
+            format!("#!/bin/sh\necho \"$*\" >> {}\nexit 0\n", args.display()),
         )
         .unwrap();
-        std::fs::set_permissions(&multicall, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let tool = |name: &str| Tool {
-            path: multicall.to_str().unwrap().to_owned(),
-            applet: Some(name.to_owned()),
-        };
-        let recovery = Recovery {
-            sudo: None,
-            sh: tool("sh"),
-            ps: tool("ps"),
-            awk: tool("awk"),
-            id: tool("id"),
-            env: tool("env"),
-            mkfifo: tool("mkfifo"),
-            rm: tool("rm"),
-        };
-        let path = "/usr/bin:/bin";
-        assert_eq!(real_check(&recovery, "", true, path, &[]), "ready");
-        // Run under its own name, with no applet, the same binary does nothing for the tool.
-        let mut bare = recovery.clone();
-        bare.ps = Tool::plain(multicall.to_str().unwrap().to_owned());
-        assert_ne!(real_check(&bare, "", true, path, &[]), "ready");
-        // A live step is found, and a gone one is not.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let low = u64::try_from(nanos & u128::from(u64::MAX)).unwrap();
-        let token = format!("{:016x}{:016x}", low, u64::from(std::process::id()) * 31);
-        let mut shell = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(LOADER)
-            .arg(format!("tauminus-step-{token}"))
-            .args(["sleep", "30"])
-            .env(SCRIPT_VAR, crate::preflight::payload(STEP_SCRIPT))
-            .env("TAUMINUS_MKFIFO", &real.mkfifo.path)
-            .env("TAUMINUS_RM", &real.rm.path)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut reader = BufReader::new(shell.stdout.take().unwrap());
-        let mut marker = String::new();
-        reader.read_line(&mut marker).unwrap();
-        assert_eq!(real_check(&recovery, &token, false, path, &[]), "busy");
-        Command::new("kill")
-            .args(["-TERM", &shell.id().to_string()])
-            .status()
-            .unwrap();
-        shell.wait().unwrap();
-        let mut after = real_check(&recovery, &token, false, path, &[]);
-        for _ in 0..40 {
-            if after == "idle" {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            after = real_check(&recovery, &token, false, path, &[]);
+        std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = box_.dir.join("fake-ran");
+        for name in ["true", "env", "sh", "sudo", "apt-get", "id"] {
+            box_.plant(name, &format!("echo {name} >> {}", log.display()));
         }
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(after, "idle");
+        let facts = read_of(&box_);
+        assert_eq!(facts.sudo, Sudo::Passwordless);
+        assert_eq!(facts.env_path.as_deref(), Some("/usr/bin/env"));
+        assert_eq!(facts.true_path.as_deref(), Some("/usr/bin/true"));
+        let root = box_.dir.display();
+        assert_eq!(
+            std::fs::read_to_string(&args).unwrap(),
+            format!("-n {root}/usr/bin/env -i PATH={CHECK_PATH} {root}/usr/bin/true\n")
+        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "");
+        // No trusted `true`, or no trusted `env`: the check does not run, sudo reads as not working
+        // and the plan is refused.
+        for gone in ["true", "env"] {
+            let box_ = Sandbox::new(&format!("sudo-no-{gone}"));
+            place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+            place(&box_, "/usr/bin/env", 0o755, 0o755);
+            place(&box_, "/usr/bin/true", 0o755, 0o755);
+            std::fs::remove_file(box_.dir.join("usr/bin").join(gone)).unwrap();
+            let sudo = box_.dir.join("usr/bin/sudo");
+            std::fs::write(&sudo, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let facts = read_of(&box_);
+            assert_eq!(facts.sudo, Sudo::NeedsPassword, "{gone}");
+            assert!(
+                decide(&facts, InstallRuntime::Tmux, false).is_err(),
+                "{gone}"
+            );
+        }
+    }
+
+    /// A program planted in a directory several accounts may write (`/usr/local/bin`, `/opt/bin`, a
+    /// home directory, the first directory of `PATH`) under the name of each bootstrap tool, logging
+    /// when it runs.
+    #[cfg(unix)]
+    fn plant_fakes(box_: &Sandbox) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let log = box_.dir.join("fake-ran");
+        for dir in [
+            "usr/local/bin",
+            "usr/local/sbin",
+            "opt/bin",
+            "home/bin",
+            "path",
+        ] {
+            let d = box_.dir.join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
+            for name in [
+                "find", "ls", "id", "uname", "readlink", "realpath", "awk", "cut", "head", "true",
+                "env",
+            ] {
+                let file = d.join(name);
+                std::fs::write(
+                    &file,
+                    format!(
+                        "#!/bin/sh\necho {dir}/{name} >> {}\nexit 0\n",
+                        log.display()
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        log
+    }
+
+    /// The directories the read looks for its own tools in are four, the system's, and the text
+    /// says so: never `/usr/local`, `/opt`, a home directory or the inherited `PATH`.
+    #[test]
+    fn the_bootstrap_looks_in_the_four_system_directories_and_nowhere_else() {
+        assert_eq!(BOOT_DIRS, "BD='/usr/bin /bin /usr/sbin /sbin'");
+        assert_eq!(BOOTSTRAP_SH.matches("BD='").count(), 1);
+        assert!(BOOTSTRAP_SH.contains(BOOT_DIRS));
+        let text = script();
+        // Between the start of the script and the end of the bootstrap, no other place is named,
+        // and the inherited `PATH` is kept for nothing but a name (`OLDPATH`).
+        let bootstrap = &text[..text.find("printf 'tauminus-begin").unwrap()];
+        for place in ["/usr/local", "/opt", "$HOME", "$OLDPATH", "command -v"] {
+            assert!(!bootstrap.contains(place), "{place}");
+        }
+        assert_eq!(
+            bootstrap.matches("$PATH").count(),
+            1,
+            "only `OLDPATH=$PATH`"
+        );
+    }
+
+    /// A fake of `ls` or `find` in a writable directory is never run and never vouches: the host
+    /// with the real tools in the system directories reads fine and runs none of the fakes, and a
+    /// host with no real one there is refused as untrusted, not served by a fake.
+    #[cfg(unix)]
+    #[test]
+    fn a_fake_bootstrap_tool_in_a_writable_directory_never_runs_and_never_vouches() {
+        // The real tools are in the system directory: the fakes (and the inherited `PATH`, whose
+        // first directory holds fakes too) are never run.
+        let box_ = Sandbox::fixed("fakes-ignored");
+        place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+        let log = plant_fakes(&box_);
+        let facts = read_of(&box_);
+        assert!(facts.bootstrap_ok);
+        assert_eq!(
+            facts.managers,
+            vec![(PackageManager::Apt, "/usr/bin/apt-get".to_owned())]
+        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "");
+        // No real one in the system directories, only the fakes outside them: refused.
+        for gone in ["ls", "find"] {
+            let box_ = Sandbox::fixed(&format!("fake-{gone}"));
+            place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+            let log = plant_fakes(&box_);
+            std::fs::remove_file(box_.dir.join("usr/bin").join(gone)).unwrap();
+            let facts = read_of(&box_);
+            assert!(!facts.bootstrap_ok, "{gone}");
+            assert_eq!(facts.managers, Vec::new(), "{gone}");
+            assert_eq!(
+                decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
+                Refusal::UntrustedProgram,
+                "{gone}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap_or_default(),
+                "",
+                "{gone}"
+            );
+        }
+    }
+
+    /// Each of `find` and `ls` vouches for the other and neither is taken on its own word: a `find`
+    /// that says every directory is closed does not hide a directory `ls` shows writable, and an
+    /// `ls` that shows every directory closed does not hide one `find` finds writable.
+    #[cfg(unix)]
+    #[test]
+    fn find_and_ls_check_each_other_and_a_liar_among_them_does_not_pass() {
+        use std::os::unix::fs::PermissionsExt;
+        for (liar, body) in [
+            ("find", "echo \"$1\""),
+            ("ls", "echo \"drwxr-xr-x 2 $(id -u) 0 0 Jan 1 00:00 $2\""),
+        ] {
+            let box_ = Sandbox::fixed(&format!("liar-{liar}"));
+            place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+            // The directory of the tools is writable by a group.
+            std::fs::set_permissions(
+                box_.dir.join("usr/bin"),
+                std::fs::Permissions::from_mode(0o775),
+            )
+            .unwrap();
+            // The liar answers "closed" about everything.
+            let path = box_.dir.join("usr/bin").join(liar);
+            let real = std::fs::read(&path).unwrap();
+            drop(real);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let facts = read_of(&box_);
+            assert!(!facts.bootstrap_ok, "a lying {liar} passed");
+        }
+    }
+
+    /// The same tool in two system directories is accepted when it is one file (a merged `/usr`) or
+    /// when each copy passes the check, and refused when the other copy fails it.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_copy_of_a_bootstrap_tool_must_be_the_same_file_or_pass_too() {
+        use std::os::unix::fs::PermissionsExt;
+        // Merged /usr: /bin is a link to usr/bin, one file.
+        let box_ = Sandbox::fixed("merged-bootstrap");
+        place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+        std::os::unix::fs::symlink(box_.dir.join("usr/bin"), box_.dir.join("bin")).unwrap();
+        assert!(read_of(&box_).bootstrap_ok);
+        // A different `find` in /bin, in a directory a group can write: refused.
+        let box_ = Sandbox::fixed("second-copy");
+        place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+        std::fs::create_dir_all(box_.dir.join("bin")).unwrap();
+        std::fs::copy(box_.dir.join("usr/bin/find"), box_.dir.join("bin/find")).unwrap();
+        std::fs::set_permissions(box_.dir.join("bin"), std::fs::Permissions::from_mode(0o775))
+            .unwrap();
+        assert!(!read_of(&box_).bootstrap_ok);
+        // The same copy in a closed directory passes.
+        std::fs::set_permissions(box_.dir.join("bin"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(read_of(&box_).bootstrap_ok);
+    }
+
+    /// Every bootstrap tool is a regular file: a link in a system directory is not taken.
+    #[cfg(unix)]
+    #[test]
+    fn a_bootstrap_tool_that_is_a_link_is_not_taken() {
+        let box_ = Sandbox::fixed("link-tool");
+        place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
+        let real = box_.dir.join("usr/bin/find");
+        let moved = box_.dir.join("usr/find-real");
+        std::fs::rename(&real, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &real).unwrap();
+        assert!(!read_of(&box_).bootstrap_ok);
     }
 
     #[cfg(unix)]

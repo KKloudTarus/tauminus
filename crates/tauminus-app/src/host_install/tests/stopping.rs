@@ -291,7 +291,7 @@ async fn the_stop_check_carries_the_step_token_in_halves_and_the_log_never_shows
     for argv in &asked {
         let at = argv.iter().position(|w| w == "tauminus-probe").unwrap();
         assert_eq!(
-            format!("{}{}", argv[at + 10], argv[at + 11]),
+            format!("{}{}", argv[at + 7], argv[at + 8]),
             token,
             "{argv:?}"
         );

@@ -165,6 +165,10 @@ pub enum Refusal {
     /// A Mac with Homebrew and no tmux. Tauminus does not install through Homebrew: its dry run
     /// is not side-effect free on 7.0.19, so the way is manual only (ADR 0043, amended).
     HomebrewManual,
+    /// Alpine, or a host whose basic tools are multicall applets (`BusyBox`, toybox, uutils): the way
+    /// is manual only. Their layouts multiply the trust surface of the privileged recovery, and
+    /// supporting them is a separate piece of work (ADR 0043, amended).
+    AlpineManual,
     /// Herdr Core has no package-manager source.
     HerdrUnsupported,
     /// Not root, and `sudo -n` does not run without a password.
@@ -220,6 +224,7 @@ impl Refusal {
             Self::NoMethod => "no-method",
             Self::AmbiguousManager => "ambiguous-manager",
             Self::HomebrewManual => "homebrew-manual",
+            Self::AlpineManual => "alpine-manual",
             Self::HerdrUnsupported => "herdr-unsupported",
             Self::NeedsRoot => "needs-root",
             Self::ManagedOutside => "managed-outside",
@@ -253,6 +258,9 @@ impl Refusal {
             }
             Self::HomebrewManual => {
                 "Tauminus does not install through Homebrew: its install check can write to the Homebrew cache and to the install receipt of a tmux keg before anything is approved. Install tmux yourself, as the owner of the Homebrew prefix and not through sudo."
+            }
+            Self::AlpineManual => {
+                "Tauminus does not install on Alpine Linux, or on a host whose basic tools are BusyBox or other multicall applets. Install tmux yourself in a terminal tab."
             }
             Self::HerdrUnsupported => "Herdr Core has no package-manager source to install from.",
             Self::NeedsRoot => {
@@ -298,6 +306,7 @@ impl Refusal {
             Self::NoMethod
                 | Self::AmbiguousManager
                 | Self::HomebrewManual
+                | Self::AlpineManual
                 | Self::HerdrUnsupported
                 | Self::NeedsRoot
                 | Self::ManagedOutside

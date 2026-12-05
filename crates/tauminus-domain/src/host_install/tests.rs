@@ -340,6 +340,7 @@ fn the_refusal_messages_are_fixed_and_free_of_connectors() {
         Refusal::NoMethod,
         Refusal::AmbiguousManager,
         Refusal::HomebrewManual,
+        Refusal::AlpineManual,
         Refusal::RecordUnavailable,
         Refusal::HerdrUnsupported,
         Refusal::NeedsRoot,
