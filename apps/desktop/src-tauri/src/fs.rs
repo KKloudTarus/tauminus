@@ -191,6 +191,11 @@ pub(crate) struct FsListingView {
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum FsReadView {
+    Image {
+        entry: FsEntryView,
+        mime: String,
+        byte_length: f64,
+    },
     /// Editable text streamed over the raw `Channel<OutputChunk>` as UTF-8 LF bytes.
     Text {
         entry: FsEntryView,
@@ -323,6 +328,14 @@ pub(crate) async fn read_in_scope(
 ) -> Result<FsReadView, CommandError> {
     let forced = parse_encoding(encoding)?;
     match files.read(scope, path, forced).await.map_err(fs_error)? {
+        ReadOutcome::Image { entry, mime, bytes } => {
+            stream_bytes(on_data, &bytes)?;
+            Ok(FsReadView::Image {
+                entry: entry.into(),
+                mime: mime.to_owned(),
+                byte_length: as_number(bytes.len() as u64),
+            })
+        }
         ReadOutcome::Text {
             entry,
             bytes,

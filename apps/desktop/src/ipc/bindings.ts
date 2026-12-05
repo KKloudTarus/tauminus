@@ -670,6 +670,16 @@ export const commands = {
 	inspectorWrite: (request: TAURI_REQUEST) => typedError<FsWriteView, CommandError>(__TAURI_INVOKE("inspector_write", { request })),
 	inspectorRead: (projectId: string, scope: InspectorReadScope, path: string, onData: Channel<ArrayBuffer>) => typedError<FsReadView, CommandError>(__TAURI_INVOKE("inspector_read", { projectId, scope, path, onData })),
 	inspectorReadRange: (projectId: string, scope: InspectorReadScope, path: string, range: InspectorRange, onData: Channel<ArrayBuffer>) => typedError<FsRangeView, CommandError>(__TAURI_INVOKE("inspector_read_range", { projectId, scope, path, range, onData })),
+	/**
+	 *  Scan one bounded range on the backend. The caller can stop between ranges.
+	 *  A short overlap counts matches starting in this range but ending in the next.
+	 */
+	inspectorSearchRange: (projectId: string, scope: InspectorReadScope, path: string, offset: number, query: string) => typedError<number[], CommandError>(__TAURI_INVOKE("inspector_search_range", { projectId, scope, path, offset, query })),
+	/**
+	 *  Queue a scoped project file into the selected local folder. The target
+	 *  is never overwritten, including when two jobs select the same name.
+	 */
+	inspectorDownload: (projectId: string, scope: InspectorReadScope, path: string) => typedError<number | null, CommandError>(__TAURI_INVOKE("inspector_download", { projectId, scope, path })),
 	inspectorGitStatus: (projectId: string) => typedError<InspectorGitView, CommandError>(__TAURI_INVOKE("inspector_git_status", { projectId })),
 	inspectorGitDiff: (projectId: string, path: string, staged: boolean, onData: Channel<ArrayBuffer>) => typedError<number, CommandError>(__TAURI_INVOKE("inspector_git_diff", { projectId, path, staged, onData })),
 	inspectorBranchesGet: (projectId: string, scopePath: string, scopeContext: string) => typedError<BranchSnapshot, CommandError>(__TAURI_INVOKE("inspector_branches_get", { projectId, scopePath, scopeContext })),
@@ -1245,7 +1255,7 @@ export type FsRangeView = {
 	eof: boolean,
 };
 
-export type FsReadView = 
+export type FsReadView = { kind: "image"; entry: FsEntryView; mime: string; byteLength: number | null } | 
 /**  Editable text streamed over the raw `Channel<OutputChunk>` as UTF-8 LF bytes. */
 { kind: "text"; entry: FsEntryView; encoding: string; bom: boolean; lineEnding: LineEndingSpec; mixedLineEndings: boolean; sha256: string; 
 /**

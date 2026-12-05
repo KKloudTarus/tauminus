@@ -1461,6 +1461,119 @@ async fn listing_distinguishes_kinds_and_sanitizes_host_names() {
 }
 
 #[tokio::test]
+async fn ranged_search_reports_utf16_byte_offsets_across_page_boundaries() {
+    use super::RANGE_BYTES;
+    let query = "caf\u{e9}\u{1f642}";
+    for little in [true, false] {
+        let (fs, state) = FakeFs::new();
+        let mut bytes = vec![b' '; usize::try_from(MAX_EDIT_BYTES + 2).unwrap()];
+        bytes[..2].copy_from_slice(if little { &[0xff, 0xfe] } else { &[0xfe, 0xff] });
+        let encoded: Vec<u8> = query
+            .encode_utf16()
+            .flat_map(|c| {
+                if little {
+                    c.to_le_bytes()
+                } else {
+                    c.to_be_bytes()
+                }
+            })
+            .collect();
+        let hit = usize::try_from(RANGE_BYTES).unwrap() - 4;
+        bytes[hit..hit + encoded.len()].copy_from_slice(&encoded);
+        {
+            let mut s = state.lock().unwrap();
+            s.entries
+                .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+            s.entries.insert(
+                "/srv/project/log".into(),
+                (EntryKind::File, bytes, Some(0o644)),
+            );
+        }
+        let files = ProjectFiles::new(Arc::new(FakeHostFs(fs)), Arc::new(TestCodec));
+        assert_eq!(
+            files.search_range(&scope(), "log", 0, query).await.unwrap(),
+            vec![u32::try_from(hit).unwrap()]
+        );
+        assert_eq!(
+            files
+                .search_range(&scope(), "log", u32::try_from(RANGE_BYTES).unwrap(), query)
+                .await
+                .unwrap(),
+            Vec::<u32>::new()
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_downloads_use_the_transfer_queue_and_confined_handle() {
+    use crate::{Connections, Files, TransferStatus};
+    let (fs, state) = FakeFs::new();
+    let bytes = b"\x89PNG\r\n\x1a\n\0raster";
+    {
+        let mut s = state.lock().unwrap();
+        s.entries
+            .insert("/srv/project".into(), (EntryKind::Dir, Vec::new(), None));
+        s.entries.insert(
+            "/srv/project/test.png".into(),
+            (EntryKind::File, bytes.to_vec(), Some(0o600)),
+        );
+        s.entries.insert(
+            "/srv/project/id_ed25519".into(),
+            (EntryKind::File, bytes.to_vec(), Some(0o600)),
+        );
+    }
+    let files = Arc::new(ProjectFiles::new(
+        Arc::new(FakeHostFs(fs)),
+        Arc::new(TestCodec),
+    ));
+    assert!(
+        matches!(files.read(&scope(),"test.png",None).await.unwrap(),ReadOutcome::Image{mime:"image/png",bytes:ref data,..} if data==bytes)
+    );
+    assert!(matches!(
+        files.read(&scope(), "id_ed25519", None).await.unwrap(),
+        ReadOutcome::MetadataOnly {
+            reason: MetadataReason::PrivateKey,
+            ..
+        }
+    ));
+    let queue = Files::new(Arc::new(Connections::new(Arc::new(
+        crate::fakes::FakeConnector::default(),
+    ))));
+    for host in [
+        HostRef::Local,
+        HostRef::Saved(tauminus_domain::HostId::parse("test").unwrap()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectScope { host, ..scope() };
+        let id = queue
+            .download_project(files.clone(), project.clone(), "test.png", dir.path())
+            .unwrap();
+        let private = queue
+            .download_project(files.clone(), project, "id_ed25519", dir.path())
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let rows = queue.transfers();
+                if rows
+                    .iter()
+                    .any(|r| r.id == id && r.status == TransferStatus::Completed)
+                    && rows
+                        .iter()
+                        .any(|r| r.id == private && r.status == TransferStatus::Failed)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(dir.path().join("test.png")).unwrap(), bytes);
+        assert!(!dir.path().join("id_ed25519").exists());
+    }
+}
+
+#[tokio::test]
 async fn size_boundaries_10mb_10mb_plus_1_and_over_100mb() {
     let edit_limit = usize::try_from(MAX_EDIT_BYTES).unwrap();
     let (fs, state) = FakeFs::new();

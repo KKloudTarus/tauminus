@@ -136,6 +136,12 @@ pub enum MetadataReason {
 /// Result of [`ProjectFiles::read`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadOutcome {
+    /// A bounded raster image, identified from its signature after the private-key check.
+    Image {
+        entry: FsEntry,
+        mime: &'static str,
+        bytes: Vec<u8>,
+    },
     /// Editable text up to 10 MiB, normalized to LF for the editor.
     Text {
         entry: FsEntry,
@@ -474,6 +480,9 @@ impl ProjectFiles {
                     range_size: RANGE_BYTES,
                 });
             }
+            OpenContent::Image(mime, bytes) => {
+                return Ok(ReadOutcome::Image { entry, mime, bytes });
+            }
             OpenContent::Editable(bytes) => bytes,
         };
         let sha256 = sha256_hex(&bytes);
@@ -524,6 +533,161 @@ impl ProjectFiles {
         .await;
         let closed = handle.close().await;
         result.and_then(|outcome| closed.map(|()| outcome).map_err(Into::into))
+    }
+
+    /// Match byte positions within one page. The overlap belongs to the earlier page.
+    pub async fn search_range(
+        &self,
+        scope: &ProjectScope,
+        path: &str,
+        offset: u32,
+        query: &str,
+    ) -> Result<Vec<u32>, ProjectFilesError> {
+        if query.is_empty() || query.len() > 1024 {
+            return Err(
+                FsError::Unsupported("Use a search term of 1 to 1024 bytes.".into()).into(),
+            );
+        }
+        let range = self
+            .read_range(scope, path, u64::from(offset), RANGE_BYTES)
+            .await?;
+        let header = if offset == 0 {
+            range.bytes.iter().take(2).copied().collect()
+        } else {
+            let header = self.read_range(scope, path, 0, 2).await?;
+            if header.entry != range.entry {
+                return Err(FsError::Io("File changed during search".into()).into());
+            }
+            header.bytes
+        };
+        let (needle, alignment): (Vec<u8>, usize) = match header.as_slice() {
+            [0xff, 0xfe] => (query.encode_utf16().flat_map(u16::to_le_bytes).collect(), 2),
+            [0xfe, 0xff] => (query.encode_utf16().flat_map(u16::to_be_bytes).collect(), 2),
+            _ => (query.as_bytes().to_vec(), 1),
+        };
+        let length = range.bytes.len();
+        let mut bytes = range.bytes;
+        if !range.eof && needle.len() > 1 {
+            let tail = self
+                .read_range(
+                    scope,
+                    path,
+                    u64::from(offset) + length as u64,
+                    (needle.len() - 1) as u64,
+                )
+                .await?;
+            if tail.entry != range.entry {
+                return Err(FsError::Io("File changed during search".into()).into());
+            }
+            bytes.extend(tail.bytes);
+        }
+        let skip = usize::try_from(offset % 2).unwrap_or(0) % alignment;
+        Ok(bytes
+            .windows(needle.len())
+            .take(length)
+            .enumerate()
+            .skip(skip)
+            .step_by(alignment)
+            .filter(|(_, value)| *value == needle.as_slice())
+            .filter_map(|(at, _)| offset.checked_add(u32::try_from(at).ok()?))
+            .take(1000)
+            .collect())
+    }
+
+    /// Downloads one confined regular file into a new local destination. Inspect
+    /// the same opened handle that is copied, including oversized files whose
+    /// metadata view need not sniff their contents.
+    pub(crate) async fn download_to(
+        &self,
+        scope: &ProjectScope,
+        path: &str,
+        destination: &std::path::Path,
+        progress: &tokio::sync::watch::Sender<crate::ports::TransferProgress>,
+        cancel: &mut tokio::sync::watch::Receiver<()>,
+    ) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        let fs = self.open_root(scope).await.map_err(|e| e.to_string())?;
+        let (original, resolved) = confine_existing(fs.as_ref(), &scope.root, path)
+            .await
+            .map_err(|e| e.to_string())?;
+        if [original.file_name(), resolved.file_name()]
+            .into_iter()
+            .flatten()
+            .any(|name| is_private_key(name, &[]))
+        {
+            return Err(ProjectFilesError::PrivateKey.to_string());
+        }
+        let handle = fs
+            .open_read(resolved.as_str())
+            .await
+            .map_err(|e| e.to_string())?;
+        let result = async {
+            let stat = handle.stat().await.map_err(|e| e.to_string())?;
+            if stat.entry.kind != EntryKind::File {
+                return Err("Not a regular file".to_owned());
+            }
+            let total = stat.known_size.ok_or("Unknown file size")?;
+            let first = handle
+                .read_at(0, BINARY_WINDOW as u64)
+                .await
+                .map_err(|e| e.to_string())?;
+            if is_private_key(resolved.file_name().unwrap_or(""), &first) {
+                return Err(ProjectFilesError::PrivateKey.to_string());
+            }
+            let parent = destination
+                .parent()
+                .ok_or("Missing destination directory")?
+                .to_owned();
+            let stage =
+                tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(parent))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+            let (file, stage) = stage.into_parts();
+            let mut output = tokio::fs::File::from_std(file);
+            let mut done = 0;
+            progress.send_replace(crate::ports::TransferProgress {
+                done,
+                total,
+                resumed_from: 0,
+            });
+            while done < total {
+                let count = (total - done).min(RANGE_BYTES);
+                let bytes = tokio::select! {
+                    biased;
+                    _=cancel.changed()=> return Err("Transfer stopped".to_owned()),
+                    block=handle.read_at(done,count)=>block.map_err(|e|e.to_string())?,
+                };
+                if bytes.is_empty() || bytes.len() as u64 > count {
+                    return Err("Source size changed".to_owned());
+                }
+                output.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                done += bytes.len() as u64;
+                progress.send_replace(crate::ports::TransferProgress {
+                    done,
+                    total,
+                    resumed_from: 0,
+                });
+            }
+            let after = handle.stat().await.map_err(|e| e.to_string())?;
+            if after.known_size != Some(total) || after.entry.modified != stat.entry.modified {
+                return Err("Source changed during download".to_owned());
+            }
+            output.flush().await.map_err(|e| e.to_string())?;
+            drop(output);
+            if cancel.has_changed().unwrap_or(true) {
+                return Err("Transfer stopped".to_owned());
+            }
+            let destination = destination.to_owned();
+            tokio::task::spawn_blocking(move || stage.persist_noclobber(destination))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        .await;
+        let closed = handle.close().await;
+        result.and_then(|()| closed.map_err(|e| e.to_string()))
     }
 
     /// Writes text to a file inside the project root via a staged file beside
@@ -902,6 +1066,7 @@ fn publish_target(stat: &FsStat) -> PublishTarget {
 }
 
 enum OpenContent {
+    Image(&'static str, Vec<u8>),
     Metadata(MetadataReason),
     Range,
     Editable(Vec<u8>),
@@ -936,7 +1101,9 @@ async fn ensure_editable_target(
     let closed = handle.close().await;
     match classified?.1 {
         OpenContent::Metadata(MetadataReason::PrivateKey) => Err(ProjectFilesError::PrivateKey),
-        OpenContent::Metadata(MetadataReason::Binary) => Err(ProjectFilesError::BinaryFile),
+        OpenContent::Image(..) | OpenContent::Metadata(MetadataReason::Binary) => {
+            Err(ProjectFilesError::BinaryFile)
+        }
         OpenContent::Metadata(MetadataReason::TooLarge) | OpenContent::Range => {
             Err(ProjectFilesError::TooLargeToEdit)
         }
@@ -991,6 +1158,37 @@ async fn classify_open_file(
     if whole && bytes_read != size {
         return Err(FsError::Io("file size changed during read".into()));
     }
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    };
+    if let Some(mime) = mime {
+        if !whole {
+            let mut offset = bytes.len() as u64;
+            while offset < size {
+                let next = handle
+                    .read_at(offset, (size - offset).min(RANGE_BYTES))
+                    .await?;
+                if next.is_empty() || next.len() as u64 > size - offset {
+                    return Err(FsError::Io("Image changed during read".into()));
+                }
+                offset += next.len() as u64;
+                bytes.extend(next);
+            }
+            let after = handle.stat().await?;
+            if after.known_size != Some(size) || after.entry.modified != entry.modified {
+                return Err(FsError::Io("Image changed during read".into()));
+            }
+        }
+        return Ok((entry, OpenContent::Image(mime, bytes)));
+    }
     if if whole {
         is_binary_whole(&bytes)
     } else {
@@ -1026,6 +1224,7 @@ async fn range_open(
     let (entry, content) = classify_open_file(handle, original, resolved).await?;
     let count = len.min(RANGE_BYTES).min(entry.size.saturating_sub(offset));
     let bytes = match content {
+        OpenContent::Image(..) => return Err(ProjectFilesError::BinaryFile),
         OpenContent::Metadata(reason) => {
             return Err(match reason {
                 MetadataReason::TooLarge => ProjectFilesError::TooLargeToRead,

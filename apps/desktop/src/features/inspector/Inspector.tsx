@@ -219,6 +219,22 @@ function TreePane({
       scope: { host: tree.project.host, root: tree.project.path, context: tree.context },
       files: tree.client,
       path: file,
+      openInTerminal: () => {
+        const opened = shell.openFileInTerminal(tree.project, file);
+        if (opened.ok) void editor.close(tree.project.id);
+      },
+      ...(tree.client.download
+        ? {
+            download: async () => {
+              const id = await tree.client.download!(tree.project.id, file, {
+                host: tree.project.host,
+                root: tree.project.path,
+                context: tree.context,
+              });
+              if (id != null) shell.toast("Download queued.");
+            },
+          }
+        : {}),
     });
     frame.dismiss();
   };
@@ -856,6 +872,10 @@ function Preview({
         } else {
           const file = await tree.client.read(tree.project.id, path, scope);
           if (!active) return;
+          if (file.kind === "image") {
+            setStatus("Image file. Open it in the editor to preview.");
+            return;
+          }
           if (file.kind === "metadataOnly") {
             if (active) setStatus(`Metadata only: ${file.reason}.`);
             return;

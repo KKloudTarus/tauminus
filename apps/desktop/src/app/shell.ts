@@ -857,6 +857,85 @@ export class AppShell {
     void store.open();
   }
 
+  openFileInTerminal(project: ProjectView, path: string): Opened {
+    // No control sequence or command separator may come from a filename.
+    // The initial command is offered as typed text for the user to run.
+    if (/[\p{Cc}\p{Cf}]/u.test(path))
+      return this.#say({ ok: false, reason: "This path contains terminal control characters." });
+    if (project.host !== null) {
+      const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === project.host);
+      const launch = host && specFor(host);
+      if (!launch || typeof launch === "string" || launch.kind !== "host")
+        return this.#say({ ok: false, reason: "This file needs a project SSH terminal." });
+    }
+    const opened = this.newTerminalIn(project);
+    const pane = this.activeController();
+    if (!opened.ok || !pane) return opened;
+    // Encode filename bytes as data. The user's shell sees a fixed command
+    // and an ASCII argument, even for quotes, dollar signs and spaces.
+    const windows = /^(?:[a-z]:[\\/]|\\\\)/iu.test(project.path);
+    let command: string;
+    if (windows) {
+      const script =
+        "Get-Content -LiteralPath './" + path.replaceAll("'", "''") + "' | Out-Host -Paging";
+      const bytes = Array.from({ length: script.length }, (_, i) =>
+        String.fromCharCode(script.charCodeAt(i) & 255, script.charCodeAt(i) >> 8),
+      ).join("");
+      command = "powershell.exe -NoProfile -EncodedCommand " + btoa(bytes);
+    } else {
+      const octal = Array.from(
+        new TextEncoder().encode("./" + path),
+        (byte) => "\\0" + byte.toString(8).padStart(3, "0"),
+      ).join("");
+      command = `sh -c 'LESSSECURE=1 LESSOPEN= exec less -- "$(printf %b "$1")"' sh '${octal}'`;
+    }
+    const tab = this.workspace.activeTab;
+    let cancelled = false;
+    const stopFocus = this.workspace.subscribe(() => {
+      if (this.workspace.activeTab?.id !== tab?.id || this.activeController() !== pane) {
+        cancelled = true;
+        stopFocus();
+        stopStatus?.();
+      }
+    });
+    let stopStatus: (() => void) | undefined;
+    const send = () => {
+      stopFocus();
+      stopStatus?.();
+      const current = this.projects?.getSnapshot().projects.find((p) => p.id === project.id);
+      if (
+        !cancelled &&
+        this.activeController() === pane &&
+        tab?.host === project.host &&
+        current?.path === project.path &&
+        current.host === project.host &&
+        pane.getStatus().kind === "running" &&
+        !pane.used &&
+        !pane.atSecretPrompt
+      )
+        pane.type(command + "\r");
+    };
+    const ready = this.#ready.get(pane);
+    stopStatus = pane.subscribe(() => {
+      const status = pane.getStatus().kind;
+      if (status === "failed" || status === "exited" || status === "cached") {
+        cancelled = true;
+        stopFocus();
+        stopStatus?.();
+      } else if (!ready && status === "running") send();
+    });
+    if (ready)
+      void ready.promise.then((up) => {
+        if (up) send();
+        else {
+          stopFocus();
+          stopStatus?.();
+        }
+      });
+    else if (pane.getStatus().kind === "running") send();
+    return opened;
+  }
+
   closeFiles(): void {
     this.legacy.getState().files?.store.close();
     this.legacy.change({ files: undefined });

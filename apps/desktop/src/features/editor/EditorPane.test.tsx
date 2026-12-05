@@ -545,7 +545,7 @@ it("a read-only file shows the Read-only pill and its reason, and takes no edit"
   await expect.element(editor.getByText("Read-only", { exact: true })).toBeVisible();
   await expect
     .element(editor.getByRole("note"))
-    .toMatchTextContent("Read-only: over 10 MiB. The first 1 MiB is shown.");
+    .toMatchTextContent("Read-only: over 10 MiB. The file is shown in 1 MiB ranges.");
   await expect.element(textbox("big.log")).toHaveAttribute("aria-readonly", "true");
   expect((await viewOf("big.log")).state.doc.length).toBe(1024 * 1024);
   expect(editor.getByRole("button", { name: /^Save/u }).query()).toBeNull();
@@ -562,6 +562,134 @@ it("a read-only file shows the Read-only pill and its reason, and takes no edit"
   expect(f.client.write).not.toHaveBeenCalled();
 });
 
+it("renders a raster image from a local blob and releases the URL on close", async () => {
+  const f = await fixture();
+  const request = f.request("photo.png");
+  const reference = await f.client.read("p", "notes.txt", request.scope);
+  const bytes = Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/S64AAAAASUVORK5CYII=",
+    ),
+    (c) => c.charCodeAt(0),
+  );
+  vi.mocked(f.client.read).mockResolvedValueOnce({
+    kind: "image",
+    entry: reference.entry,
+    mime: "image/png",
+    bytes,
+    byteLength: bytes.length,
+  });
+  const revoke = vi.spyOn(URL, "revokeObjectURL");
+  await render(<Mounted f={f} />);
+  f.store.open(request);
+  const image = page.getByRole("img", { name: "photo.png" });
+  await expect.poll(() => image.element().getAttribute("src")).toMatch(/^blob:/u);
+  const url = image.element().getAttribute("src");
+  await expect
+    .poll(() => {
+      const element = image.element();
+      return element instanceof HTMLImageElement ? element.naturalWidth : 0;
+    })
+    .toBe(1);
+  await f.store.close("p");
+  await expect.poll(() => revoke.mock.calls.map(([value]) => value)).toContain(url);
+});
+
+it.each(["utf-8", "utf-16le", "utf-16be"] as const)(
+  "scrolls a 50 MiB %s file and selects a match crossing the last page",
+  async (encoding) => {
+    const f = await fixture();
+    const request = f.request("large.log");
+    const meta = await f.client.read("p", "notes.txt", request.scope);
+    const size = 50 * 1024 * 1024,
+      pageSize = 1024 * 1024;
+    const entry = { ...meta.entry, size };
+    const needle = "caf\u00e9!";
+    const wide = encoding !== "utf-8";
+    const little = encoding === "utf-16le";
+    const encoded = wide
+      ? Uint8Array.from(
+          needle
+            .split("")
+            .flatMap((c) =>
+              little
+                ? [c.charCodeAt(0) & 255, c.charCodeAt(0) >> 8]
+                : [c.charCodeAt(0) >> 8, c.charCodeAt(0) & 255],
+            ),
+        )
+      : new TextEncoder().encode(needle);
+    const hit = size - pageSize - 2;
+    vi.mocked(f.client.read).mockResolvedValueOnce({
+      kind: "readOnlyRange",
+      entry,
+      rangeSize: pageSize,
+    });
+    const readRange = vi.fn<InspectorClient["readRange"]>(async (_p, _path, offset, length) => {
+      const bytes = new Uint8Array(Math.min(size - offset, length));
+      bytes.fill(97);
+      for (let i = 79; i < bytes.length; i += 80) bytes[i] = 10;
+      if (wide) {
+        const words = new DataView(bytes.buffer);
+        for (let i = 0; i + 1 < bytes.length; i += 2)
+          words.setUint16(i, i % 160 === 158 ? 10 : 97, little);
+        if (offset === 0) words.setUint16(0, 0xfeff, little);
+      }
+      encoded.forEach((b, index) => {
+        if (hit + index >= offset && hit + index < offset + bytes.length)
+          bytes[hit + index - offset] = b;
+      });
+      return { entry, offset, length: bytes.length, eof: offset + bytes.length >= size, bytes };
+    });
+    const searchRange = vi.fn<NonNullable<InspectorClient["searchRange"]>>(
+      async (_p, _path, offset, q) =>
+        q === needle && offset <= hit && offset + pageSize > hit ? [hit] : [],
+    );
+    await render(<Mounted f={f} />);
+    f.store.open({ ...request, files: { ...f.client, readRange, searchRange } });
+    const view = await viewOf("large.log");
+    view.scrollDOM.scrollTop = view.scrollDOM.scrollHeight;
+    view.scrollDOM.dispatchEvent(new Event("scroll"));
+    await expect.poll(() => readRange.mock.calls.map((call) => call[2])).toContain(pageSize);
+    await page.getByLabelText("Search entire file").fill(needle);
+    await page.getByRole("button", { name: "Find", exact: true }).click();
+    await expect.element(page.getByText("1 matches", { exact: true })).toBeVisible();
+    await page.getByLabelText("Search matches").selectOptions(String(hit));
+    await expect
+      .poll(() => view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to))
+      .toBe(needle);
+    expect(searchRange.mock.calls).toHaveLength(50);
+    expect(readRange.mock.calls.every((call) => call[3] <= pageSize)).toBe(true);
+  },
+);
+it("offers both file actions for a 200 MiB file and neither for a private key", async () => {
+  const f = await fixture();
+  const base = f.request("archive.bin");
+  const reference = await f.client.read("p", "notes.txt", base.scope);
+  const entry = { ...reference.entry, size: 200 * 1024 * 1024, modified: 1700000000 };
+  const download = vi.fn<() => Promise<void>>(async () => {});
+  const openInTerminal = vi.fn<() => void>();
+  await render(<Mounted f={f} />);
+  vi.mocked(f.client.read).mockResolvedValueOnce({
+    kind: "metadataOnly",
+    entry,
+    reason: "tooLarge",
+  });
+  f.store.open({ ...base, download, openInTerminal });
+  await page.getByRole("button", { name: "Download", exact: true }).click();
+  await page.getByRole("button", { name: "Open in terminal" }).click();
+  expect(download).toHaveBeenCalledOnce();
+  expect(openInTerminal).toHaveBeenCalledOnce();
+  expect(page.getByText("209,715,200 bytes").query()).not.toBeNull();
+  vi.mocked(f.client.read).mockResolvedValueOnce({
+    kind: "metadataOnly",
+    entry,
+    reason: "privateKey",
+  });
+  f.store.open({ ...base, path: "id_ed25519", download, openInTerminal });
+  await expect.element(page.getByText("Private key contents are never shown.")).toBeVisible();
+  expect(page.getByRole("button", { name: "Download", exact: true }).query()).toBeNull();
+  expect(page.getByRole("button", { name: "Open in terminal" }).query()).toBeNull();
+});
 it("a file with no text to show says why", async () => {
   const f = await fixture();
   await render(<Mounted f={f} />);

@@ -48,6 +48,14 @@ export interface InspectorClient {
     length: number,
     scope: InspectorReadScope,
   ): Promise<FsRangeResult>;
+  download?(project: string, path: string, scope: InspectorReadScope): Promise<number | null>;
+  searchRange?(
+    project: string,
+    path: string,
+    offset: number,
+    query: string,
+    scope: InspectorReadScope,
+  ): Promise<number[]>;
   /** Saves text in the scope the file was read in; refused once that scope changed. */
   write(
     this: void,
@@ -101,7 +109,7 @@ export const tauriInspector: InspectorClient = {
     const collector = createByteCollector();
     try {
       const meta = await unwrap(commands.inspectorRead(project, scope, path, collector.channel));
-      return meta.kind === "text"
+      return meta.kind === "text" || meta.kind === "image"
         ? { ...meta, bytes: await collector.collect(meta.byteLength) }
         : meta;
     } finally {
@@ -119,6 +127,9 @@ export const tauriInspector: InspectorClient = {
       collector.dispose();
     }
   },
+  download: (project, path, scope) => unwrap(commands.inspectorDownload(project, scope, path)),
+  searchRange: (project, path, offset, query, scope) =>
+    unwrap(commands.inspectorSearchRange(project, scope, path, offset, query)),
   write: (project, scope, path, text, options) =>
     rawWrite("inspector_write", { projectId: project, scope, path, ...options }, text),
   status: (project) => unwrap(commands.inspectorGitStatus(project)),

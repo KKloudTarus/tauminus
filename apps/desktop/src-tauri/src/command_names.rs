@@ -193,6 +193,8 @@ const COMMANDS: &[&str] = &[
     "inspector_write",
     "inspector_read",
     "inspector_read_range",
+    "inspector_search_range",
+    "inspector_download",
     "inspector_git_status",
     "inspector_git_diff",
     "inspector_branches_get",

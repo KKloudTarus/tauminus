@@ -11,7 +11,7 @@ import type { EditorState, StateEffect, Text } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 
 import type { InspectorClient, InspectorReadScope } from "@/ipc/inspector.ts";
-import type { LineEndingSpec, MetadataReasonSpec } from "@/ipc/project-files.ts";
+import type { FsEntryView, LineEndingSpec, MetadataReasonSpec } from "@/ipc/project-files.ts";
 
 // The editor chunk's shape; its code arrives with `import()` below.
 import type * as Chunk from "./codemirror.ts";
@@ -20,7 +20,7 @@ import { type Indent, type Language, PLAIN, detectIndent, languageOf } from "./l
 type Editor = typeof Chunk;
 
 /** What the editor reads and saves with: the Inspector's scoped commands. */
-export type EditorFiles = Pick<InspectorClient, "read" | "readRange" | "write">;
+export type EditorFiles = Pick<InspectorClient, "read" | "readRange" | "searchRange" | "write">;
 
 /** A file to open over a project's work area. */
 export interface OpenRequest {
@@ -31,15 +31,20 @@ export interface OpenRequest {
   /** The scope the Inspector reads in; a save is refused once it changed. */
   readonly scope: InspectorReadScope;
   readonly files: EditorFiles;
+  readonly download?: () => Promise<void>;
+  readonly openInTerminal?: () => void;
   readonly path: string;
 }
 
 export type DocBody =
   | { readonly kind: "loading" }
+  | { readonly kind: "image"; readonly blob: Blob }
   | {
       readonly kind: "text";
       /** Why the text cannot be edited; absent when it can. */
       readonly readOnly?: string;
+      readonly rangeSize?: number;
+      readonly rangeOffset?: number;
       readonly indent: Indent;
       /** Absent for a large file shown in part, whose bytes are not decoded by the backend. */
       readonly encoding?: string;
@@ -48,7 +53,12 @@ export type DocBody =
       readonly mixed: boolean;
     }
   /** Nothing to show as text: a binary or private key file, or a read that failed. */
-  | { readonly kind: "none"; readonly reason: string };
+  | {
+      readonly kind: "none";
+      readonly reason: string;
+      readonly entry?: FsEntryView;
+      readonly metadata?: MetadataReasonSpec;
+    };
 
 /** One open document as React sees it. */
 export interface EditorDoc {
@@ -241,18 +251,43 @@ export class EditorStore {
       let text: string;
       let body: Extract<DocBody, { kind: "text" }>;
       const language = languageOf(path);
+      if (file.kind === "image") {
+        this.#doc(
+          projectId,
+          {
+            body: {
+              kind: "image",
+              blob: new Blob([new Uint8Array(file.bytes)], { type: file.mime }),
+            },
+          },
+          generation,
+        );
+        return;
+      }
       if (file.kind === "metadataOnly") {
         const reason = NO_TEXT[file.reason](request.host);
-        this.#doc(projectId, { body: { kind: "none", reason } }, generation);
+        this.#doc(
+          projectId,
+          { body: { kind: "none", reason, entry: file.entry, metadata: file.reason } },
+          generation,
+        );
         return;
       }
       if (file.kind === "readOnlyRange") {
         const range = await files.readRange(projectId, path, 0, RANGE_BYTES, scope);
         if (!current()) return;
-        text = new TextDecoder().decode(range.bytes);
+        const encoding =
+          range.bytes[0] === 255 && range.bytes[1] === 254
+            ? "utf-16le"
+            : range.bytes[0] === 254 && range.bytes[1] === 255
+              ? "utf-16be"
+              : "utf-8";
+        text = new TextDecoder(encoding).decode(range.bytes);
         body = {
           kind: "text",
-          readOnly: "Read-only: over 10 MiB. The first 1 MiB is shown.",
+          readOnly: "Read-only: over 10 MiB. The file is shown in 1 MiB ranges.",
+          encoding,
+          rangeSize: file.entry.size ?? range.bytes.length,
           indent: detectIndent(text, language.id),
           bom: false,
           mixed: false,
@@ -338,26 +373,42 @@ export class EditorStore {
     projectId: string,
     parent: HTMLElement,
     caret: (position: { line: number; column: number }) => void,
+    preview?: HTMLElement,
   ): () => void {
     const state = this.#states.get(projectId);
     const editor = this.#editor;
     if (!state || !editor) return () => {};
     let view: EditorView | undefined;
     let detached = false;
+    let previewTimer: ReturnType<typeof setTimeout> | undefined;
+    const updatePreview = () => {
+      if (!preview) return;
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(() => {
+        void import("./markdown-preview.ts").then(({ renderMarkdown }) => {
+          if (!detached && view) renderMarkdown(preview, view.state.doc.toString());
+        });
+      }, 120);
+    };
     void editor.then((cm) => {
       if (detached || this.#states.get(projectId) !== state) return;
       view = cm.mountView(parent, state, (shown, transactions) => {
         this.#states.set(projectId, shown.state);
-        if (transactions.some((tr) => tr.docChanged)) this.#changed(projectId, cm, shown.state);
+        if (transactions.some((tr) => tr.docChanged)) {
+          this.#changed(projectId, cm, shown.state);
+          updatePreview();
+        }
         if (transactions.some((tr) => tr.docChanged || tr.selection))
           caret(cm.caretOf(shown.state));
       });
       this.#views.set(projectId, view);
       caret(cm.caretOf(state));
+      updatePreview();
       if (this.#focus.delete(projectId)) view.focus();
     });
     return () => {
       detached = true;
+      clearTimeout(previewTimer);
       if (!view) return;
       if (this.#views.get(projectId) === view) {
         this.#states.set(projectId, view.state);
@@ -371,6 +422,86 @@ export class EditorStore {
     const saved = this.#saved.get(projectId);
     const dirty = saved === undefined || !cm.sameText(state.doc, saved);
     if (this.#snapshot.docs.get(projectId)?.dirty !== dirty) this.#doc(projectId, { dirty });
+  }
+
+  metadataActions(doc: EditorDoc): Pick<OpenRequest, "download" | "openInTerminal"> {
+    if (
+      doc.body.kind !== "none" ||
+      (doc.body.metadata !== "binary" && doc.body.metadata !== "tooLarge")
+    )
+      return {};
+    const source = this.#sources.get(doc.projectId);
+    return source ?? {};
+  }
+
+  /** Replace the read-only window without keeping earlier ranges or undo history. */
+  async showRange(
+    projectId: string,
+    offset: number,
+    match?: { from: number; length: number },
+  ): Promise<void> {
+    const doc = this.#snapshot.docs.get(projectId);
+    const source = this.#sources.get(projectId);
+    const view = this.#views.get(projectId);
+    if (!doc || !source || !view || doc.body.kind !== "text" || !doc.body.rangeSize) return;
+    const range = await source.files.readRange(
+      projectId,
+      source.path,
+      offset,
+      RANGE_BYTES,
+      source.scope,
+    );
+    if (
+      this.#snapshot.docs.get(projectId)?.generation !== doc.generation ||
+      this.#views.get(projectId) !== view
+    )
+      return;
+    const decoder = new TextDecoder(doc.body.encoding, { ignoreBOM: offset !== 0 });
+    const text = decoder.decode(range.bytes);
+    const from = match
+      ? decoder.decode(range.bytes.subarray(0, match.from - offset)).replace(/\r\n?/gu, "\n").length
+      : 0;
+    const cm = await this.#editorChunk();
+    if (this.#views.get(projectId) !== view) return;
+    const state = cm.createDocument({
+      text,
+      label: "Edit " + source.path,
+      readOnly: true,
+      indent: doc.body.indent,
+      save: () => {},
+    });
+    view.setState(state);
+    this.#states.set(projectId, state);
+    this.#saved.set(projectId, state.doc);
+    this.#doc(projectId, { body: { ...doc.body, rangeOffset: offset } }, doc.generation);
+    if (match)
+      view.dispatch({
+        selection: { anchor: from, head: Math.min(state.doc.length, from + match.length) },
+        scrollIntoView: true,
+      });
+    else view.scrollDOM.scrollTop = 0;
+  }
+
+  async searchRanges(projectId: string, query: string, signal: AbortSignal): Promise<number[]> {
+    const doc = this.#snapshot.docs.get(projectId);
+    const source = this.#sources.get(projectId);
+    if (!source || doc?.body.kind !== "text" || !doc.body.rangeSize) return [];
+    if (!source.files.searchRange) throw new Error("File search is unavailable.");
+    const hits: number[] = [];
+    for (let offset = 0; offset < doc.body.rangeSize && !signal.aborted; offset += RANGE_BYTES) {
+      // oxlint-disable-next-line no-await-in-loop -- one bounded range in flight; cancellation stops the scan
+      const next = await source.files.searchRange(
+        projectId,
+        source.path,
+        offset,
+        query,
+        source.scope,
+      );
+      if (signal.aborted || this.#sources.get(projectId) !== source) return [];
+      hits.push(...next.slice(0, 1000 - hits.length));
+      if (hits.length === 1000) break;
+    }
+    return hits;
   }
 
   /** Moves focus into the shown document. False when there is none to focus. */

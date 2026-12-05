@@ -356,6 +356,59 @@ pub(crate) async fn inspector_read_range<R: tauri::Runtime>(
         .await
 }
 
+/// Scan one bounded range on the backend. The caller can stop between ranges.
+/// A short overlap counts matches starting in this range but ending in the next.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inspector_search_range<R: tauri::Runtime>(
+    project_id: String,
+    scope: InspectorReadScope,
+    path: String,
+    offset: u32,
+    query: String,
+    app: tauri::AppHandle<R>,
+) -> Result<Vec<u32>, CommandError> {
+    let current = resolve_preview(&app, &project_id, RECONNECT_TO_PREVIEW).await?;
+    scope.check(&current.scope, &current.context)?;
+    current
+        .files
+        .search_range(&current.scope, &path, offset, &query)
+        .await
+        .map_err(fs::fs_error)
+}
+
+/// Queue a scoped project file into the selected local folder. The target
+/// is never overwritten, including when two jobs select the same name.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inspector_download<R: tauri::Runtime>(
+    project_id: String,
+    scope: InspectorReadScope,
+    path: String,
+    app: tauri::AppHandle<R>,
+) -> Result<Option<u32>, CommandError> {
+    let picker = app.clone();
+    let into = tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        picker
+            .dialog()
+            .file()
+            .set_title("Download into folder")
+            .blocking_pick_folder()
+    })
+    .await
+    .map_err(|e| unavailable(e.to_string()))?;
+    let Some(into) = into else { return Ok(None) };
+    let into = into.into_path().map_err(|e| unavailable(e.to_string()))?;
+    let current = resolve_preview(&app, &project_id, RECONNECT_TO_PREVIEW).await?;
+    scope.check(&current.scope, &current.context)?;
+    let queue = app.state::<Arc<tauminus_app::Files>>();
+    let id = queue.download_project(current.files, current.scope, &path, &into)?;
+    u32::try_from(id)
+        .map(Some)
+        .map_err(|_| unavailable("Too many transfers"))
+}
+
 #[derive(Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChangeView {

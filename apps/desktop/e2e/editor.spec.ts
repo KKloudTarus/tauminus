@@ -95,3 +95,36 @@ test("unsaved text survives Host tools and a switch to another project", async (
   await ask.getByRole("button", { name: "Discard" }).click();
   await expect(editor(page, "draft.txt")).toHaveCount(0);
 });
+
+test("renders edited Markdown beside its source without loading remote images or raw HTML", async ({
+  page,
+}) => {
+  const imageURL = "https://preview.example.invalid/readme.png";
+  let imageRequests = 0;
+  await page.route(imageURL, async (route) => {
+    imageRequests++;
+    await route.abort();
+  });
+  await page.goto("/");
+  await newFile(page, "README.md");
+  await row(page, "README.md").click();
+  const source = text(page, "README.md");
+  await expect(source).toBeFocused();
+  const markdown = [
+    "# Release notes",
+    "",
+    "Review **the draft**.",
+    "",
+    '<script type="text/plain">unused markup</script>',
+    "",
+    `![external diagram](${imageURL})`,
+  ].join("\n");
+  await page.keyboard.insertText(markdown);
+  const preview = editor(page, "README.md").getByLabel("Markdown preview");
+  await expect(preview.getByRole("heading", { name: "Release notes" })).toBeVisible();
+  await expect(preview.locator("strong")).toHaveText("the draft");
+  await expect(source).toContainText(imageURL);
+  await expect(preview.locator("script, img")).toHaveCount(0);
+  await expect(preview).not.toContainText("unused markup");
+  expect(imageRequests).toBe(0);
+});
