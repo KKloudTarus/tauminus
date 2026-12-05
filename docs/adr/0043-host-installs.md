@@ -391,13 +391,20 @@ a manager (with Homebrew beside it, the two are still ambiguous), and Herdr Core
   `tauminus-marker <token> <pid>` first. Only the line that carries this step's own token is the
   marker: any other line, whatever its shape, is log text. The marker says the step started
   (`dispatched_ms`) and decides nothing else.
-- A stop the shell gets is passed to the program by the shell itself while it owns the child: the
-  signal, a second of waiting inside the handler, and a second signal only if the pid is still a
-  child of this shell (`/proc/<pid>/stat`, or `ps -o ppid=`). The second one is for a stop that
-  lands between the program's fork and its exec, when the new process still has the handler and
-  loses the signal. There is no helper process and no signal to a pid the shell may have reaped
-  (a shell reaps any child while it waits). A stop that came before the program started ends the
-  shell without starting it.
+- A stop the shell gets is passed to the program by the shell, once per signal, and only while
+  the child is certain to be the shell's own and unreaped. The shell reaps its child once, in
+  its last `wait`; until then the child, even when it has exited, is a zombie that holds its pid,
+  so a number the shell signals is never one the kernel has given to anything else. The shell
+  learns that the child is gone without reaping it: the child holds the write end of a fifo that
+  the shell reads, which ends when every holder has gone. The shell then clears the flag its
+  handler tests and `wait`s. The handler runs between two commands of the shell, so it runs wholly
+  before that assignment or wholly after, and after it signals nothing. A signal that lands
+  between the child's fork and the point where the child runs the shell's own code would be lost,
+  so nothing starts until the child says `ready` and the shell answers `go` on a second fifo; a
+  stop that came before `go` answers `stop` and the child ends without the program. There is no
+  helper process, no delay, no replay and no look at `/proc`. `mkfifo` and `rm` are tools the plan
+  records. A descendant that keeps the fifo open after the program exits keeps the shell waiting
+  until the deadline.
 - The stop of a run is confirmed by looking for `tauminus-step-<token>` in the first 256 bytes of
   each line of `ps -A -ww -o pid= -o ppid= -o args=` (the plain `ps -o pid,ppid,args` where that
   is all there is). The check believes the listing only when its own pid is in the pid column,
@@ -407,21 +414,32 @@ a manager (with Homebrew beside it, the two are still ambiguous), and Herdr Core
   too (the token is in the record). A step that was recorded and never dispatched is read the same
   way, so it never locks the host. The check receives the token in two halves and joins them
   inside.
+- Nothing that runs as root, and nothing that vouches for what runs as root, depends on the
+  inherited environment or `PATH`. Every script that does either (the facts read, the guard of a
+  writing step, the stop check) starts by fixing `PATH`, unsetting `ENV`, `BASH_ENV`, `CDPATH` and
+  `IFS`, dropping aliases, and finding each program it uses at a fixed absolute location (`/usr/bin`,
+  `/bin`, `/usr/sbin`, `/sbin`, `/usr/local/bin`, `/usr/local/sbin`) as a real file, or as the
+  applet of a multicall binary that is a real file there. The programs that check the others are
+  checked first, by each other (`find` by `ls` and `ls` by `find`), then every other by `find`:
+  root's, closed to a group and to anyone, every directory above it closed. A host where one fails,
+  or that lacks one the read cannot do without, is refused as untrusted with the manual way. The
+  inherited `PATH` is kept for one use, naming a tmux the account would run, which can only make
+  the read more careful. A test fails on any bare command name in any of these scripts.
 - Every program of the check and of the step shell is found by the facts read at one of the fixed
-  locations (`/bin`, `/usr/bin`, `/usr/sbin`, `/sbin`), never through `PATH`, with the rules of the
-  package manager: the canonical file root's and closed, and every directory above it. The plan
-  records them (`sh`, `ps`, `awk`, `id`, `sleep`, and `sudo` when the plan uses it) in the run's
-  record, so a restart has them. One rule serves every tool: a canonical file named `busybox`,
-  `toybox` or `coreutils` is a multicall binary, which under that name does nothing for the tool,
-  so the tool runs as `<canonical> <applet>`; any other target runs as itself. A package manager
-  that resolves to a multicall binary is refused as untrusted. The check is
-  `[sudo -n] <sh> -c <loader> tauminus-probe <script> <ps> <awk> <id> ...`: the loader sets
-  `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, unsets `ENV`, `BASH_ENV`, `CDPATH` and `IFS`, and the script
-  names no program but through the absolute paths it is given (a test fails on any bare command
-  name). It needs no `env`. The guard of a writing step runs as the account with the account's own
-  `PATH`, never as root, and is not part of this rule.
+  locations with the rules of the package manager (canonical file root's and closed, every
+  directory above it). The plan records them (`env`, `sh`, `ps`, `awk`, `id`, `mkfifo`, `rm`, and
+  `sudo` when the plan uses it) in the run's record, so a restart has them. One rule serves every
+  tool: a canonical file named `busybox`, `toybox` or `coreutils` is a multicall binary, which under
+  that name does nothing for the tool, so the tool runs as `<canonical> <applet>`; any other target
+  runs as itself. A package manager that resolves to a multicall binary is refused as untrusted.
+  The shell is a POSIX one (dash, ash, ksh, mksh) when the host has one, and bash or zsh only as the
+  last resort, run with `--noprofile --norc --posix` (`-f` for zsh). The check is
+  `[sudo -n] <env> -i PATH=... <sh> -c <loader> tauminus-probe <script> <ps> <awk> <id> ...`: `env -i`
+  empties the environment before any shell starts, so a `BASH_ENV` or `ENV` that a `sudo` policy
+  kept is never read by the shell that runs as root. The loader sets `PATH` again and unsets the
+  same names, and the script names no program but through the absolute paths it is given.
 - A plan whose recovery cannot run is never offered. At the plan and again at the claim the read
-  must find every program, and a dry run of the same command (`sudo -n` and all, mode `dry`) must
+  must find every program, and a dry run of the same command (`sudo -n` and `env -i` and all, mode `dry`) must
   come back with its frame. Otherwise the plan is refused as recovery unavailable, with the manual
   way, and nothing is sent. A record from before the recovery was kept cannot run the check and
   holds its slot.

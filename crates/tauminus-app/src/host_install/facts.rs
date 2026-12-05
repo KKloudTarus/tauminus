@@ -25,6 +25,109 @@ const MAX_LINES: usize = 64;
 /// run or read it.
 const TMUX_PLACES: &str = r#"/usr/bin/tmux /bin/tmux /usr/local/bin/tmux /opt/homebrew/bin/tmux /home/linuxbrew/.linuxbrew/bin/tmux /snap/bin/tmux /opt/local/bin/tmux /nix/var/nix/profiles/default/bin/tmux "${HOME:-/nonexistent}/.local/bin/tmux" "${HOME:-/nonexistent}/bin/tmux" "${HOME:-/nonexistent}/.nix-profile/bin/tmux" "${HOME:-/nonexistent}/.asdf/shims/tmux" "${HOME:-/nonexistent}/miniconda3/bin/tmux" "${HOME:-/nonexistent}/anaconda3/bin/tmux""#;
 
+#[cfg(test)]
+pub(super) const BOOT_DIRS: &str =
+    "BD='/usr/bin /bin /usr/sbin /sbin /usr/local/bin /usr/local/sbin'";
+
+/// The first statements of every script that vouches for what runs as root, or that runs it: a
+/// fixed `PATH`, nothing a shell reads at start, no alias, and every program the script uses found
+/// at a fixed absolute location (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, never through the
+/// inherited `PATH`), as a real file, or as the applet of a multicall binary that is itself a real
+/// file there. `tl NAME args` runs one of them. Nothing in the script is a bare command name.
+///
+/// The programs that check the others are themselves checked first, by each other: `find` is
+/// vouched by `ls` and `ls` by `find`, then every other program by `find` (root's, closed to a
+/// group and to anyone, and every directory above it). A host where one fails the check, or lacks
+/// a program the read cannot do without, is refused as untrusted with the manual way. The inherited
+/// `PATH` is kept in `OLDPATH` for one use: finding the name of a tmux the account would run, which
+/// can only make the read more careful, since a copy found there that no package owns refuses.
+const BOOTSTRAP_SH: &str = r#"OLDPATH=$PATH
+PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
+unset ENV BASH_ENV CDPATH IFS
+unalias -a 2>/dev/null
+hash -r 2>/dev/null
+# `T` is a root prefix and `U` the owner a file must have. They are fixed here and replaced only by
+# a test that runs the script in a sandbox.
+T=''
+U=0
+# The fixed directories the programs are looked for in. A test that runs the script in a sandbox
+# replaces this line with the directory of its tools.
+BD='/usr/bin /bin /usr/sbin /sbin /usr/local/bin /usr/local/sbin'
+# A newline, for taking exactly one off the end of a captured path.
+NL='
+'
+# `bt NAME [CANDIDATE...]` sets `P_NAME` to the first real file (no link) among the candidates in the
+# fixed directories, else to the multicall binary that serves NAME there (`A_NAME` is the applet).
+bt() {
+  _n=$1; shift
+  [ $# -gt 0 ] || set -- "$_n"
+  for _c in "$@"; do
+    for _d in $BD; do
+      _f=$T$_d/$_c
+      if [ -f "$_f" ] && [ ! -L "$_f" ] && [ -x "$_f" ]; then eval "P_$_n=\$_f; A_$_n="; return 0; fi
+    done
+  done
+  for _m in busybox toybox coreutils; do
+    for _d in $BD; do
+      _f=$T$_d/$_m
+      if [ -f "$_f" ] && [ ! -L "$_f" ] && [ -x "$_f" ] && { [ -e "$T$_d/$_n" ] || [ -L "$T$_d/$_n" ]; }; then
+        eval "P_$_n=\$_f; A_$_n=\$_n"; return 0
+      fi
+    done
+  done
+  eval "P_$_n=; A_$_n="
+  return 1
+}
+tl() {
+  _t=$1; shift
+  eval "_p=\$P_$_t; _a=\$A_$_t"
+  [ -n "$_p" ] || return 127
+  if [ -n "$_a" ]; then "$_p" "$_a" "$@"; else "$_p" "$@"; fi
+}
+# `closed` and `lsclosed` succeed when `$1` is `$U`'s and closed to a group and to anyone: the first
+# asks `find`, the second `ls`. `chain` and `lschain` ask the same of every directory above it.
+closed() {
+  [ -n "$(tl find "$1" -maxdepth 0 -user "$U" ! -perm -020 ! -perm -002 2>/dev/null)" ]
+}
+lsclosed() {
+  _o=$(tl ls -ldn "$1" 2>/dev/null) || return 1
+  set -- $_o
+  [ "${3:-}" = "$U" ] || return 1
+  case ${1:-} in ?????w*|????????w*) return 1;; esac
+}
+chain() {
+  closed "$1" || return 1
+  d=${1%/*}
+  while :; do
+    closed "${d:-/}" || return 1
+    if [ "$d" = "$T" ] || [ -z "$d" ]; then return 0; fi
+    d=${d%/*}
+  done
+}
+lschain() {
+  lsclosed "$1" || return 1
+  d=${1%/*}
+  while :; do
+    lsclosed "${d:-/}" || return 1
+    if [ "$d" = "$T" ] || [ -z "$d" ]; then return 0; fi
+    d=${d%/*}
+  done
+}
+bootstrap_ok() {
+  bt find; bt ls; bt id; bt uname; bt readlink; bt realpath
+  bt awk awk mawk gawk original-awk nawk; bt cut; bt head; bt md5sum; bt sha256sum; bt sha256
+  bt dpkg; bt dpkgq dpkg-query; bt rpm; bt pacman; bt pkg
+  [ -n "$P_find" ] && [ -n "$P_ls" ] && [ -n "$P_id" ] && [ -n "$P_uname" ] || return 1
+  [ -n "$P_readlink" ] || [ -n "$P_realpath" ] || return 1
+  lschain "$P_find" || return 1
+  chain "$P_ls" || return 1
+  for _x in id uname readlink realpath awk cut head md5sum sha256sum sha256 dpkg dpkgq rpm pacman pkg; do
+    eval "_p=\$P_$_x"
+    [ -z "$_p" ] || chain "$_p" || return 1
+  done
+}
+"#;
+
 /// The shell function `classify PATH`: `owned` only on affirmative evidence that the file is
 /// what a package shipped, else `manual`. Shared by the facts read and the guard of a writing
 /// step, so the two cannot disagree about a copy.
@@ -40,38 +143,38 @@ const CLASSIFY_SH: &str = r#"# A copy is `owned` only on AFFIRMATIVE evidence th
 # evidence, so it reads as `manual`, which refuses the step. A copy only root can read is refused.
 classify() {
   p=$1
-  if command -v dpkg >/dev/null 2>&1 && dpkg -S "$p" >/dev/null 2>&1; then
+  if [ -n "$P_dpkg" ] && tl dpkg -S "$p" >/dev/null 2>&1; then
     # The path is listed in the package's md5sums and md5sum confirms the file against it.
-    pkg=$(dpkg -S "$p" 2>/dev/null | head -n 1 | cut -d: -f1)
+    pkg=$(tl dpkg -S "$p" 2>/dev/null | tl head -n 1 | tl cut -d: -f1)
     ms=''
-    [ -n "$pkg" ] && ms=$(dpkg-query --control-path "$pkg" md5sums 2>/dev/null | head -n 1)
+    [ -n "$pkg" ] && ms=$(tl dpkgq --control-path "$pkg" md5sums 2>/dev/null | tl head -n 1)
     sum=''
-    [ -n "$ms" ] && [ -r "$ms" ] && sum=$(awk -v r="${p#/}" '$2 == r { print $1; exit }' "$ms" 2>/dev/null)
-    if [ -n "$sum" ] && printf '%s  %s\n' "$sum" "$p" | md5sum -c - >/dev/null 2>&1; then echo owned; else echo manual; fi
+    [ -n "$ms" ] && [ -r "$ms" ] && sum=$(tl awk -v r="${p#/}" '$2 == r { print $1; exit }' "$ms" 2>/dev/null)
+    if [ -n "$sum" ] && printf '%s  %s\n' "$sum" "$p" | tl md5sum -c - >/dev/null 2>&1; then echo owned; else echo manual; fi
     return
   fi
-  if command -v rpm >/dev/null 2>&1 && rpm -qf "$p" >/dev/null 2>&1; then
+  if [ -n "$P_rpm" ] && tl rpm -qf "$p" >/dev/null 2>&1; then
     # The header holds a digest for this path, and the verbose verification shows the path with
     # every check passed (nine dots). A missing or unreadable file shows other text.
-    digest=$(rpm -qf --qf '[%{FILENAMES}\t%{FILEDIGESTS}\n]' "$p" 2>/dev/null | awk -F '\t' -v p="$p" '$1 == p && $2 != "" { print $2; exit }')
-    if [ -n "$digest" ] && rpm -Vvf "$p" 2>/dev/null | awk -v p="$p" '$NF == p && substr($0, 1, 9) ~ /^[.]+$/ { ok = 1 } END { exit !ok }'; then echo owned; else echo manual; fi
+    digest=$(tl rpm -qf --qf '[%{FILENAMES}\t%{FILEDIGESTS}\n]' "$p" 2>/dev/null | tl awk -F '\t' -v p="$p" '$1 == p && $2 != "" { print $2; exit }')
+    if [ -n "$digest" ] && tl rpm -Vvf "$p" 2>/dev/null | tl awk -v p="$p" '$NF == p && substr($0, 1, 9) ~ /^[.]+$/ { ok = 1 } END { exit !ok }'; then echo owned; else echo manual; fi
     return
   fi
-  if command -v pacman >/dev/null 2>&1 && pacman -Qo "$p" >/dev/null 2>&1; then
+  if [ -n "$P_pacman" ] && tl pacman -Qo "$p" >/dev/null 2>&1; then
     # The check ends with the package's summary line and no altered file, and nothing says
     # the package has no mtree to compare against.
-    pkg=$(pacman -Qoq "$p" 2>/dev/null | head -n 1)
+    pkg=$(tl pacman -Qoq "$p" 2>/dev/null | tl head -n 1)
     out=''
-    [ -n "$pkg" ] && out=$(pacman -Qkk "$pkg" 2>&1)
-    if [ -n "$out" ] && printf '%s\n' "$out" | awk -v w="$pkg: " 'index($0, w) == 1 && $0 ~ /, 0 altered files$/ { ok = 1 } /mtree/ { bad = 1 } END { exit !(ok && !bad) }'; then echo owned; else echo manual; fi
+    [ -n "$pkg" ] && out=$(tl pacman -Qkk "$pkg" 2>&1)
+    if [ -n "$out" ] && printf '%s\n' "$out" | tl awk -v w="$pkg: " 'index($0, w) == 1 && $0 ~ /, 0 altered files$/ { ok = 1 } /mtree/ { bad = 1 } END { exit !(ok && !bad) }'; then echo owned; else echo manual; fi
     return
   fi
-  if command -v pkg >/dev/null 2>&1 && pkg which "$p" >/dev/null 2>&1; then
+  if [ -n "$P_pkg" ] && tl pkg which "$p" >/dev/null 2>&1; then
     # The database holds a sha256 for this path and the file hashes to it.
-    pkg=$(pkg which -q "$p" 2>/dev/null | head -n 1)
+    pkg=$(tl pkg which -q "$p" 2>/dev/null | tl head -n 1)
     want=''
-    [ -n "$pkg" ] && want=$(pkg query '%Fp %Fs' "$pkg" 2>/dev/null | awk -v p="$p" '$1 == p { print $2; exit }')
-    got=$(sha256 -q "$p" 2>/dev/null || sha256sum "$p" 2>/dev/null | cut -d ' ' -f1)
+    [ -n "$pkg" ] && want=$(tl pkg query '%Fp %Fs' "$pkg" 2>/dev/null | tl awk -v p="$p" '$1 == p { print $2; exit }')
+    got=$(tl sha256 -q "$p" 2>/dev/null || tl sha256sum "$p" 2>/dev/null | tl cut -d ' ' -f1)
     if [ -n "$want" ] && [ "$want" = "$got" ]; then echo owned; else echo manual; fi
     return
   fi
@@ -98,7 +201,7 @@ fn tmux_loop(each: &str, skipped: &str) -> String {
 n=0
 NL='
 '
-ct=$(command -v tmux 2>/dev/null && printf x) || ct=''
+ct=$(PATH=$OLDPATH command -v tmux 2>/dev/null && printf x) || ct=''
 ct=${{ct%x}}
 case "$ct" in *"$NL") ct=${{ct%"$NL"}};; esac
 for q in "$ct" {TMUX_PLACES}; do
@@ -171,7 +274,7 @@ pub(super) fn guarded_step_script() -> String {
     );
     let refused = format!("echo tauminus-managed-outside; exit {MANAGED_OUTSIDE_EXIT}");
     format!(
-        "{head}\n{CLASSIFY_SH}\n{}{tail}",
+        "{head}\n{BOOTSTRAP_SH}if ! bootstrap_ok; then {refused}; fi\n{CLASSIFY_SH}\n{}{tail}",
         tmux_loop(&each, &refused),
         head = super::commands::STEP_HEAD,
         tail = super::commands::STEP_TAIL,
@@ -184,36 +287,28 @@ pub(super) fn script() -> String {
     format!(
         r#"set -u
 export LC_ALL=C
-# The read is framed by two lines carrying the token of this run (the first word after the script):
+{bootstrap}# The read is framed by two lines carrying the token of this run (the first word after the script):
 # whatever the shell printed before or after, a login banner for one, is outside them.
 printf 'tauminus-begin %s\n' "${{1:-}}"
 rec() {{ printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }}
-# `T` is a root prefix and `U` the owner a file must have. They are fixed here and replaced only by
-# a test that runs the script in a sandbox.
-T=''
-U=0
-# A newline, for taking exactly one off the end of a captured path.
-NL='
-'
-# `trusted` succeeds when `$1` and the file it resolves to are closed to everyone but `$U`.
-# What runs as root is named by its canonical path: the path with no link left in it, from
-# `readlink -f` (or `realpath`). The plan shows and runs that path, so the file that was checked is
-# the file that runs, and no link on the way can be swapped for another after the check. The
-# file must be root's and closed to a group and to anyone, and so must every directory above it up
-# to the root (a sticky directory counts only when root owns it, which `closed` requires of all).
-# A host that cannot say what a path resolves to is a host whose path cannot be checked.
-closed() {{
-  [ -n "$(find "$1" -maxdepth 0 -user "$U" ! -perm -020 ! -perm -002 2>/dev/null)" ]
-}}
-chain() {{
-  closed "$1" || return 1
-  d=${{1%/*}}
-  while :; do
-    closed "${{d:-/}}" || return 1
-    if [ "$d" = "$T" ] || [ -z "$d" ]; then return 0; fi
-    d=${{d%/*}}
-  done
-}}
+# A host whose bootstrap programs fail their check (or that lacks one the read needs) is read as
+# that and nothing else: the plan refuses it as untrusted.
+if ! bootstrap_ok; then
+  rec bootstrap bad ''
+  rec uid 65534 ''
+  rec user unknown ''
+  rec os Other ''
+  rec sudo none ''
+  printf 'tauminus-end %s\n' "${{1:-}}"
+  exit 0
+fi
+# `canon` and `tool` below name what runs as root by its canonical path: the path with no link left
+# in it, from `readlink -f` (or `realpath`). The plan shows and runs that path, so the file that was
+# checked is the file that runs, and no link on the way can be swapped for another after the check.
+# The file must be root's and closed to a group and to anyone, and so must every directory above it
+# up to the root (a sticky directory counts only when root owns it, which `closed` requires of
+# all). A host that cannot say what a path resolves to is a host whose path cannot be checked.
+#
 # `canon NAME` sets `c` to the canonical path of NAME (under the root prefix `T`, which is empty
 # but for a test) and succeeds when that is a regular file with a checked chain.
 #
@@ -222,8 +317,8 @@ chain() {{
 # newline the resolver itself adds is removed. A path with any control character (a newline, a tab,
 # an escape, a delete) is refused before it is checked or run.
 canon() {{
-  r=$(readlink -f -- "$T$1" 2>/dev/null && printf x) ||
-    r=$(realpath -- "$T$1" 2>/dev/null && printf x) || return 1
+  r=$(tl readlink -f -- "$T$1" 2>/dev/null && printf x) ||
+    r=$(tl realpath -- "$T$1" 2>/dev/null && printf x) || return 1
   r=${{r%x}}
   case "$r" in *"$NL") r=${{r%"$NL"}};; esac
   case "$r" in *[[:cntrl:]]*) return 1;; esac
@@ -231,9 +326,9 @@ canon() {{
   [ -f "$T$c" ] && [ ! -L "$T$c" ] && chain "$T$c"
 }}
 {classify}
-rec uid "$(id -u)" ''
-rec user "$(id -un)" ''
-rec os "$(uname -s)" ''
+rec uid "$(tl id -u)" ''
+rec user "$(tl id -un)" ''
+rec os "$(tl uname -s)" ''
 # The package manager, sudo and env come from fixed locations only, never from PATH: a directory
 # the account can write, early in PATH, must not supply a program that runs as root. Each is
 # named by its canonical path (see `canon`); one that fails the check is reported as untrusted
@@ -263,8 +358,8 @@ for p in /opt/homebrew/bin/brew /usr/local/bin/brew /home/linuxbrew/.linuxbrew/b
   if [ -f "$T$p" ]; then rec manager brew "$p"; break; fi
 done
 S=/usr/bin/sudo
-[ "$(uname -s)" = FreeBSD ] && S=/usr/local/bin/sudo
-if [ "$(id -u)" = 0 ]; then rec sudo none ''
+[ "$(tl uname -s)" = FreeBSD ] && S=/usr/local/bin/sudo
+if [ "$(tl id -u)" = 0 ]; then rec sudo none ''
 elif [ -e "$T$S" ] && canon "$S"; then
   rec tool sudo "$c"
   if "$T$c" -n true >/dev/null 2>&1; then rec sudo yes ''; else rec sudo no ''; fi
@@ -294,6 +389,7 @@ tool sh "dash ash ksh mksh sh" || :
 for n in env ps awk id mkfifo rm; do tool "$n" || :; done
 {tmux_loop}printf 'tauminus-end %s\n' "${{1:-}}"
 "#,
+        bootstrap = BOOTSTRAP_SH,
         classify = CLASSIFY_SH,
         tmux_loop = tmux_loop(r#"rec tmux "$p" "$v""#, "rec bad '' ''"),
     )
@@ -340,6 +436,10 @@ pub(super) struct HostFacts {
     /// A candidate tmux path held a control character or a space and was skipped, so a copy may
     /// be hidden: the install is refused as for a copy no manager owns.
     pub(super) bad_path: bool,
+    /// The programs the read itself used to check the others (`find`, `ls`, `readlink`, ...) were
+    /// found at their fixed locations and passed the check, or the read could not do without one
+    /// it lacks. When this is `false` the read says nothing else: the host is refused as untrusted.
+    pub(super) bootstrap_ok: bool,
     /// The canonical path of `sudo`, checked, when it was found.
     pub(super) sudo_path: Option<String>,
     /// The canonical path of `env`, checked, when it was found.
@@ -579,6 +679,7 @@ struct Draft {
     untrusted: Vec<PackageManager>,
     ambiguous: Vec<PackageManager>,
     bad_path: bool,
+    bootstrap_bad: bool,
     sudo_path: Option<String>,
     env_path: Option<String>,
     env_applet: Option<String>,
@@ -604,6 +705,7 @@ impl Draft {
                 });
             }
             "bad" if a.is_empty() && b.is_empty() => self.bad_path = true,
+            "bootstrap" if a == "bad" && b.is_empty() => self.bootstrap_bad = true,
             "untrusted" => {
                 let manager = PackageManager::from_program(a)?;
                 fixed_location(manager, b)?;
@@ -736,6 +838,7 @@ pub(super) fn parse(bytes: &[u8], token: &str) -> Option<HostFacts> {
         untrusted: draft.untrusted,
         ambiguous: draft.ambiguous,
         bad_path: draft.bad_path,
+        bootstrap_ok: !draft.bootstrap_bad,
         sudo_path: draft.sudo_path,
         env_path: draft.env_path,
         env_applet: draft.env_applet,
@@ -766,6 +869,10 @@ pub(super) fn decide(
 ) -> Result<(PackageManager, String, Privilege), Refusal> {
     if runtime == InstallRuntime::HerdrCore {
         return Err(Refusal::HerdrUnsupported);
+    }
+    // What checked the host could not itself be checked: nothing else it said is believed.
+    if !facts.bootstrap_ok {
+        return Err(Refusal::UntrustedProgram);
     }
     if facts.bad_path || facts.tmux.iter().any(|t| !t.owned) {
         return Err(Refusal::ManagedOutside);
@@ -1201,6 +1308,7 @@ mod tests {
             untrusted: Vec::new(),
             ambiguous: Vec::new(),
             bad_path: false,
+            bootstrap_ok: true,
             sudo_path: Some("/usr/bin/sudo".into()),
             env_path: Some("/usr/bin/env".into()),
             env_applet: None,
@@ -1455,7 +1563,6 @@ mod tests {
     #[cfg(unix)]
     impl Sandbox {
         fn new(name: &str) -> Self {
-            use std::os::unix::fs::symlink;
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let dir = std::env::temp_dir().join(format!(
@@ -1463,6 +1570,7 @@ mod tests {
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("bt/bin")).unwrap();
             std::fs::create_dir_all(dir.join("path")).unwrap();
             std::fs::create_dir_all(dir.join("home")).unwrap();
             for tool in [
@@ -1477,6 +1585,7 @@ mod tests {
                 "sha256sum",
                 "find",
                 "readlink",
+                "ls",
                 "mkfifo",
                 "rm",
             ] {
@@ -1485,14 +1594,30 @@ mod tests {
                     .map(|d| std::path::Path::new(d).join(tool))
                     .find(|p| p.exists())
                     .unwrap_or_else(|| panic!("{tool} is missing on this machine"));
-                symlink(found, dir.join("path").join(tool)).unwrap();
+                // A copy, not a link: the read takes a tool only as a real file in a fixed place.
+                std::fs::copy(found, dir.join("bt/bin").join(tool)).unwrap();
             }
             Self { dir }
         }
 
-        fn stub(&self, name: &str, body: &str) -> String {
+        /// The `PATH` the sandbox gives a script: a directory a test may plant programs in, first,
+        /// then the one that holds the tools and stubs.
+        fn path_var(&self) -> std::ffi::OsString {
+            std::env::join_paths([self.dir.join("path"), self.dir.join("bt/bin")]).unwrap()
+        }
+
+        /// A program in the first directory of `PATH`, where the read never looks for one.
+        fn plant(&self, name: &str, body: &str) -> String {
             use std::os::unix::fs::PermissionsExt;
             let path = self.dir.join("path").join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_str().unwrap().to_owned()
+        }
+
+        fn stub(&self, name: &str, body: &str) -> String {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.dir.join("bt/bin").join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path.to_str().unwrap().to_owned()
@@ -1513,13 +1638,14 @@ mod tests {
             let owner = std::fs::metadata(&self.dir).unwrap().uid();
             let script = script
                 .replacen("T=''", &format!("T='{}'", self.dir.display()), 1)
-                .replacen("U=0", &format!("U={owner}"), 1);
+                .replacen("U=0", &format!("U={owner}"), 1)
+                .replacen(BOOT_DIRS, "BD='/bt/bin'", 1);
             let out = std::process::Command::new("/bin/sh")
                 .arg("-c")
                 .arg(script)
                 .args(args)
                 .env_clear()
-                .env("PATH", self.dir.join("path"))
+                .env("PATH", self.path_var())
                 .env("HOME", self.dir.join("home"))
                 .output()
                 .unwrap();
@@ -1542,7 +1668,7 @@ mod tests {
         fn idle_of(&self, script: &str, args: &[&str]) -> String {
             let tool = |name: &str| {
                 self.dir
-                    .join("path")
+                    .join("bt/bin")
                     .join(name)
                     .to_str()
                     .unwrap()
@@ -1967,7 +2093,20 @@ mod tests {
         let script = sandboxed(&guarded_step_script());
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The step shell takes its fifo tools from the environment and its token from `$0`.
-        let tools = box_.dir.join("path");
+        let tools = box_.dir.join("bt/bin");
+        // A word that names a stub of the sandbox is its absolute path, as the words of a plan are.
+        let words: String = words
+            .split(' ')
+            .map(|w| {
+                let stub = tools.join(w);
+                if stub.exists() {
+                    stub.display().to_string()
+                } else {
+                    w.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
         let text = format!(
             "TAUMINUS_MKFIFO={m}; TAUMINUS_RM={r}; export TAUMINUS_MKFIFO TAUMINUS_RM; ( set -- {words}; {script} ); echo rc=$?",
             m = tools.join("mkfifo").display(),
@@ -2395,7 +2534,7 @@ mod tests {
             let tmux = b.stub("tmux", "exit 0");
             install_manager(&b, "dpkg", &tmux, Evidence::Positive);
             if root_only {
-                std::fs::remove_file(b.dir.join("path/md5sum")).unwrap();
+                std::fs::remove_file(b.dir.join("bt/bin/md5sum")).unwrap();
                 b.stub(
                     "md5sum",
                     &format!("[ \"${{AS_ROOT:-}}\" = 1 ] || {{ echo denied >&2; exit 1; }}; exec {real} \"$@\""),
@@ -2416,7 +2555,10 @@ mod tests {
         let (b, log) = build("guard-readable", false);
         let (text, rc) = guarded_run(&b, "sudo -n ran");
         assert_eq!((text.as_str(), rc), ("ran\n", 0), "readable");
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "-n ran\n");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("-n {}/bt/bin/ran\n", b.dir.display())
+        );
         // A copy only root can read gives no evidence without privilege and is refused: no
         // helper ran as root to look at it, and nothing went through sudo at all.
         let (b, log) = build("guard-root-only", true);
@@ -2431,7 +2573,7 @@ mod tests {
         // A matcher that errors (exit 2) must not read as "no manager found".
         let b = Sandbox::new("matcher-fails");
         ps_stub(&b, "procps", "root 1 init\nroot 20 sh");
-        std::fs::remove_file(b.dir.join("path").join("awk")).unwrap();
+        std::fs::remove_file(b.dir.join("bt/bin").join("awk")).unwrap();
         b.stub("awk", "exit 2");
         assert_eq!(b.idle(&idle_script(true)).trim(), "unknown");
     }
@@ -2451,7 +2593,7 @@ mod tests {
             .arg("-c")
             .arg(sandboxed(&script()))
             .env_clear()
-            .env("PATH", box_.dir.join("path"))
+            .env("PATH", box_.path_var())
             .output()
             .unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
@@ -2499,13 +2641,117 @@ mod tests {
         }
     }
 
+    /// A directory the account can write comes first in the inherited `PATH`, holding a program of
+    /// the name of every tool the read, the guard or a check could use, each logging if it runs and
+    /// printing forged output. None runs, in the read or in the guard, and what they would have said
+    /// (a forged canonical path, forged ownership) is never read.
+    #[cfg(unix)]
+    #[test]
+    fn a_hostile_inherited_path_supplies_no_program_to_the_read_or_the_guard() {
+        let b = Sandbox::new("hostile-path");
+        let log = b.dir.join("ran");
+        for name in [
+            "readlink",
+            "realpath",
+            "find",
+            "ls",
+            "stat",
+            "id",
+            "awk",
+            "mawk",
+            "gawk",
+            "dirname",
+            "sh",
+            "dash",
+            "bash",
+            "uname",
+            "head",
+            "cut",
+            "md5sum",
+            "sha256sum",
+            "sed",
+            "grep",
+            "tr",
+            "cat",
+            "env",
+            "dpkg",
+            "rpm",
+            "pacman",
+            "pkg",
+            "tmux",
+        ] {
+            b.plant(
+                name,
+                &format!("echo \"$0 $*\" >> {}; echo /tmp/forged", log.display()),
+            );
+        }
+        place(&b, "/usr/bin/apt-get", 0o755, 0o755);
+        let facts = read_of(&b);
+        assert!(facts.bootstrap_ok);
+        assert_eq!(
+            facts.managers,
+            vec![(PackageManager::Apt, "/usr/bin/apt-get".to_owned())]
+        );
+        b.stub("ran", "echo ran");
+        let (text, rc) = guarded_run(&b, "ran");
+        // The only tmux the guard found by its name is the planted one, a manual copy for it.
+        assert_eq!(rc, MANAGED_OUTSIDE_EXIT, "{text}");
+        let ran = std::fs::read_to_string(&log).unwrap_or_default();
+        // `command -v tmux` over the inherited PATH names the planted tmux (a path to refuse), and
+        // that is all: it is never executed, and no other planted program is.
+        assert_eq!(ran, "", "a program of the inherited PATH was run");
+    }
+
+    /// The programs that check the others are themselves checked, by each other and then by
+    /// `find`: one that someone but root can change, or a directory above one, refuses the read.
+    #[cfg(unix)]
+    #[test]
+    fn a_bootstrap_tool_or_its_directory_that_someone_but_root_can_change_refuses_the_host() {
+        use std::os::unix::fs::PermissionsExt;
+        for tool in ["find", "ls", "readlink", "id", "uname", "awk"] {
+            let b = Sandbox::new("bootstrap-tool");
+            place(&b, "/usr/bin/apt-get", 0o755, 0o755);
+            std::fs::set_permissions(
+                b.dir.join("bt/bin").join(tool),
+                std::fs::Permissions::from_mode(0o777),
+            )
+            .unwrap();
+            let facts = read_of(&b);
+            assert!(!facts.bootstrap_ok, "{tool}");
+            assert_eq!(
+                decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
+                Refusal::UntrustedProgram,
+                "{tool}"
+            );
+        }
+        let b = Sandbox::new("bootstrap-dir");
+        place(&b, "/usr/bin/apt-get", 0o755, 0o755);
+        std::fs::set_permissions(b.dir.join("bt/bin"), std::fs::Permissions::from_mode(0o775))
+            .unwrap();
+        assert!(!read_of(&b).bootstrap_ok);
+        // The control: untouched, the same host is read.
+        let b = Sandbox::new("bootstrap-ok");
+        place(&b, "/usr/bin/apt-get", 0o755, 0o755);
+        assert!(read_of(&b).bootstrap_ok);
+        // The guard refuses a step on such a host too, as for a copy no package owns.
+        let b = Sandbox::new("bootstrap-guard");
+        std::fs::set_permissions(
+            b.dir.join("bt/bin/find"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        b.stub("ran", "echo ran");
+        let (_, rc) = guarded_run(&b, "ran");
+        assert_eq!(rc, MANAGED_OUTSIDE_EXIT);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_manager_planted_early_on_path_is_ignored() {
         // The account can write /usr/local/bin and a directory early in PATH: a program named
         // apt-get there is not a package manager the host has, and is never run as root.
         let box_ = Sandbox::new("planted");
-        box_.stub("apt-get", "exit 0");
+        box_.plant("apt-get", "exit 0");
         place(&box_, "/usr/local/bin/apt-get", 0o755, 0o775);
         let facts = read_of(&box_);
         assert_eq!(facts.managers, Vec::new());
@@ -3058,23 +3304,40 @@ mod tests {
 
     /// The words in command position of `script` that name a program by a bare name: not a
     /// builtin, a keyword, a function the script defines, an assignment, an absolute path or a
-    /// variable. Quotes (single and double) and comments are skipped. Coarse by design: it reads
-    /// the shapes these scripts use.
+    /// variable. Single quotes and comments are skipped; a command substitution inside double quotes
+    /// is read as the commands it holds. Coarse by design: it reads the shapes these scripts use.
     fn bare_commands(script: &str, functions: &[&str]) -> Vec<String> {
-        const ALLOWED: [&str; 33] = [
+        let chars: Vec<char> = script.chars().collect();
+        let mut found = Vec::new();
+        scan_commands(&chars, 0, false, functions, &mut found);
+        found
+    }
+
+    /// Reads commands from `i` to the end, or (`in_subst`) to the `)` that closes a substitution.
+    /// Answers where it stopped.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one match over the shapes of shell text"
+    )]
+    fn scan_commands(
+        chars: &[char],
+        mut i: usize,
+        in_subst: bool,
+        functions: &[&str],
+        found: &mut Vec<String>,
+    ) -> usize {
+        const ALLOWED: [&str; 40] = [
             "export", "unset", "set", "eval", "shift", "printf", "read", "exit", "if", "then",
             "else", "elif", "fi", "for", "do", "done", "while", "until", "case", "esac", "in",
             "return", "break", "continue", "test", "[", "!", ":", "kill", "trap", "echo", "exec",
-            "wait",
+            "wait", "command", "hash", "unalias", "type", "cd", "alias", "local",
         ];
         let keywords_before_command = ["then", "do", "else", "elif", "if", "while", "until", "!"];
-        let chars: Vec<char> = script.chars().collect();
-        let mut found = Vec::new();
-        let mut i = 0;
         let mut command = true;
         while i < chars.len() {
             let c = chars[i];
             match c {
+                '\\' if chars.get(i + 1) == Some(&'\n') => i += 2,
                 '\'' => {
                     i += 1;
                     while i < chars.len() && chars[i] != '\'' {
@@ -3088,6 +3351,18 @@ mod tests {
                     while i < chars.len() && chars[i] != '"' {
                         if chars[i] == '\\' {
                             i += 1;
+                        } else if chars[i] == '$'
+                            && chars.get(i + 1) == Some(&'(')
+                            && chars.get(i + 2) == Some(&'(')
+                        {
+                            while i + 1 < chars.len() && !(chars[i] == ')' && chars[i + 1] == ')') {
+                                i += 1;
+                            }
+                            i += 2;
+                            continue;
+                        } else if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
+                            i = scan_commands(chars, i + 2, true, functions, found);
+                            continue;
                         }
                         i += 1;
                     }
@@ -3099,20 +3374,33 @@ mod tests {
                         i += 1;
                     }
                 }
+                ')' if in_subst => return i + 1,
                 '\n' | ';' | '|' | '&' | '(' | '{' => {
                     command = true;
                     i += 1;
                 }
-                '$' if chars.get(i + 1) == Some(&'(') => {
-                    command = true;
+                '$' if chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'(') => {
+                    // Arithmetic: `$(( ... ))`.
+                    while i + 1 < chars.len() && !(chars[i] == ')' && chars[i + 1] == ')') {
+                        i += 1;
+                    }
                     i += 2;
+                    command = false;
+                }
+                '$' if chars.get(i + 1) == Some(&'(') => {
+                    i = scan_commands(chars, i + 2, true, functions, found);
+                    command = false;
                 }
                 c if c.is_whitespace() => i += 1,
                 _ => {
                     let start = i;
                     while i < chars.len()
                         && !chars[i].is_whitespace()
-                        && !matches!(chars[i], ';' | '|' | '&' | '(' | ')' | '"' | '\'' | '`')
+                        && !matches!(chars[i], ';' | '|' | '&' | ')' | '"' | '\'' | '`')
+                        // `$((` is arithmetic, kept in the word.
+                        && (chars[i] != '('
+                            || chars[i - 1] == '('
+                            || (chars[i - 1] == '$' && chars.get(i + 1) == Some(&'(')))
                     {
                         i += 1;
                     }
@@ -3122,7 +3410,10 @@ mod tests {
                             !n.is_empty()
                                 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                         });
+                        // A case pattern ends at `|` or `)` with no space before it.
+                        let pattern = matches!(chars.get(i), Some('|' | ')'));
                         let fine = assignment
+                            || pattern
                             || ALLOWED.contains(&word.as_str())
                             || functions.contains(&word.as_str())
                             || word.starts_with(['/', '$', '}', ')', '-', '2', '>', '<'])
@@ -3135,38 +3426,13 @@ mod tests {
                     command = keywords_before_command.contains(&word.as_str());
                 }
             }
-            if i < chars.len() && chars[i] == ')' {
-                // A case arm or the end of a substitution: what follows is a command or an
-                // operator.
+            if i < chars.len() && chars[i] == ')' && !in_subst {
+                // A case arm: what follows is a command or an operator.
                 command = true;
                 i += 1;
             }
         }
-        found
-    }
-
-    #[test]
-    fn zz_dump_bare() {
-        for (name, text) in [("facts", script()), ("guard", guarded_step_script())] {
-            let mut bare = bare_commands(
-                &text,
-                &[
-                    "say",
-                    "rec",
-                    "canon",
-                    "chain",
-                    "closed",
-                    "classify",
-                    "first_spelling",
-                    "verdict",
-                    "tool",
-                    "each",
-                ],
-            );
-            bare.sort();
-            bare.dedup();
-            eprintln!("BARE {name}: {bare:?}");
-        }
+        i
     }
 
     /// A `sudo` policy that keeps `BASH_ENV`, and a shell that reads it at start as Bash does as
@@ -3238,24 +3504,54 @@ mod tests {
     }
 
     #[test]
-    fn the_stop_check_and_the_step_shell_name_no_program_by_a_bare_name() {
-        let probe = idle_script(true);
-        let bare = bare_commands(
-            &probe,
-            &["say", "tm_ps", "tm_awk", "tm_id", "tm_mine", "tm_stop"],
+    fn no_script_of_the_read_the_guard_the_check_the_loader_or_the_step_names_a_bare_program() {
+        // Every function the scripts define, and the names the scanner may meet that are not
+        // programs. A shell builtin is allowed by the scanner; nothing else is.
+        let functions = [
+            "say",
+            "rec",
+            "canon",
+            "chain",
+            "closed",
+            "lschain",
+            "lsclosed",
+            "bt",
+            "tl",
+            "bootstrap_ok",
+            "classify",
+            "first_spelling",
+            "verdict",
+            "tool",
+            "tm_ps",
+            "tm_awk",
+            "tm_id",
+            "tm_stop",
+        ];
+        let guard = guarded_step_script();
+        for (name, text) in [
+            ("the facts read", script()),
+            ("the guard of a writing step", guard.clone()),
+            ("the stop check", idle_script(true)),
+            ("the stop check (account)", idle_script(false)),
+            ("the check's loader", PROBE_LOADER.to_owned()),
+            ("the step loader", super::super::commands::LOADER.to_owned()),
+            (
+                "the step shell",
+                super::super::commands::STEP_SCRIPT.to_owned(),
+            ),
+        ] {
+            let bare = bare_commands(&text, &functions);
+            assert!(bare.is_empty(), "{name}: {bare:?}");
+        }
+        // The scanner finds a bare name where there is one, in a command substitution too.
+        let planted = format!(
+            "{}\nawk 'x' /dev/null\nps -A\nx=\"$(readlink -f y)\"\n",
+            idle_script(true)
         );
-        assert!(bare.is_empty(), "the stop check: {bare:?}");
-        let loader = bare_commands(PROBE_LOADER, &[]);
-        assert!(loader.is_empty(), "the loader: {loader:?}");
-        let step = bare_commands(super::super::commands::STEP_SCRIPT, &["tm_mine", "tm_stop"]);
-        assert!(step.is_empty(), "the step shell: {step:?}");
-        // The scanner finds a bare name where there is one.
-        let planted = format!("{probe}\nawk 'x' /dev/null\nps -A\n");
-        let seen = bare_commands(&planted, &["say", "tm_ps", "tm_awk", "tm_id"]);
-        assert!(
-            seen.contains(&"awk".to_owned()) && seen.contains(&"ps".to_owned()),
-            "{seen:?}"
-        );
+        let seen = bare_commands(&planted, &functions);
+        for name in ["awk", "ps", "readlink"] {
+            assert!(seen.contains(&name.to_owned()), "{name}: {seen:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -3724,17 +4020,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_host_that_cannot_resolve_a_path_refuses_it() {
-        // No readlink and no realpath: nothing can be checked, so nothing runs as root.
+        // No readlink and no realpath: nothing can be checked, so the read is refused whole.
         let box_ = Sandbox::new("no-readlink");
         place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
-        std::fs::remove_file(box_.dir.join("path/readlink")).unwrap();
+        std::fs::remove_file(box_.dir.join("bt/bin/readlink")).unwrap();
         let facts = read_of(&box_);
         assert_eq!(facts.managers, Vec::new());
-        assert_eq!(facts.untrusted, vec![PackageManager::Apt]);
+        assert!(!facts.bootstrap_ok);
+        assert_eq!(
+            decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
+            Refusal::UntrustedProgram
+        );
         // A BusyBox-style host has readlink -f, a BSD one has only realpath: either is enough.
         let box_ = Sandbox::new("realpath-only");
         place(&box_, "/usr/bin/apt-get", 0o755, 0o755);
-        std::fs::remove_file(box_.dir.join("path/readlink")).unwrap();
+        std::fs::remove_file(box_.dir.join("bt/bin/readlink")).unwrap();
         box_.stub("realpath", "exec /bin/readlink -f \"$@\"");
         assert_eq!(
             read_of(&box_).managers,
@@ -3767,7 +4067,13 @@ mod tests {
             .unwrap();
             let facts = read_of(&box_);
             assert_eq!(facts.managers, Vec::new(), "{real}");
-            assert_eq!(facts.untrusted.len(), 1, "{real}");
+            // The manager is refused as untrusted, or the writable directory is above the tools
+            // that check it and the whole read is: either way the host is refused.
+            assert_eq!(
+                decide(&facts, InstallRuntime::Tmux, false).unwrap_err(),
+                Refusal::UntrustedProgram,
+                "{real}"
+            );
         }
     }
 

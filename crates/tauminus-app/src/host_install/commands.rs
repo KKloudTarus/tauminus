@@ -564,10 +564,6 @@ mod tests {
     /// (an unrelated sleeper here, standing for the number a reaped child had) is not signalled
     /// once `tm_on` is clear, and is when it is set (the control).
     #[cfg(target_os = "linux")]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test runs fixed commands on this machine, with no async runtime to block"
-    )]
     #[test]
     fn a_pid_that_is_no_longer_the_childs_survives_a_stop_after_the_shell_cleared_its_flag() {
         use std::process::Command;
