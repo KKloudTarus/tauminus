@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
+import { DEFAULT_LOGIN_METHODS as methods } from "@/ipc/fake-hosts.ts";
 import { type HostView, type IdentityView, SessionCommandError } from "@/ipc/index.ts";
 
 import {
@@ -86,6 +87,7 @@ const hostErrors = (hosts: readonly string[]) =>
 const inherits = (id: string) => ({
   user: "vinh",
   port: 22,
+  methods,
   identity: { id, inherited: true, name: null, user: null, locked: false },
 });
 
@@ -234,7 +236,7 @@ describe("Add host validation", () => {
 
   it("refuses a User name other than the identity the host inherits, as the backend read it", () => {
     const inherited = { id: "work", inherited: true, name: "Deploy", user: "alice", locked: false };
-    const login = (seen: typeof inherited) => ({ user: "bob", port: 22, identity: seen });
+    const login = (seen: typeof inherited) => ({ user: "bob", port: 22, methods, identity: seen });
     const agent = { ...filled(), auth: "agent" as const, user: "bob" };
     expect(validate(agent, [], { login: login(inherited) })).toEqual({
       user: "Deploy, which this host inherits, signs in as alice: enter alice",
@@ -247,7 +249,7 @@ describe("Add host validation", () => {
   it("names an identity the locked vault holds, whose user is not known yet", () => {
     const locked = { id: "work", inherited: true, name: null, user: null, locked: true };
     const agent = { ...filled(), auth: "agent" as const, user: "bob" };
-    const login = { user: "bob", port: 22, identity: locked };
+    const login = { user: "bob", port: 22, methods, identity: locked };
     expect(signsAs(toInput(agent), [], login)).toEqual({
       name: "work",
       user: undefined,
@@ -284,7 +286,7 @@ describe("Add host validation", () => {
       user: "carol",
       locked: false,
     };
-    const login = { user: "bob", port: 22, identity: inherited };
+    const login = { user: "bob", port: 22, methods, identity: inherited };
     expect(validate(form, [alice], { saved: host, login })).toEqual({
       user: "Deploy, which this host inherits, signs in as carol: enter carol",
     });
@@ -468,6 +470,25 @@ describe("Add host authentication", () => {
     // With a password alone no key was offered, so the inherited one stays.
     const password = toInput({ ...form, auth: "password" }, host, vault);
     expect(triedIdentity(password, login)).toBeUndefined();
+  });
+
+  it("offers the inherited vault key when the methods the host inherits offered no key", () => {
+    const deploy = { ...identity("deploy"), name: "Deploy" };
+    const vault = [deploy, SPARE];
+    const host = saved({ user: "vinh" });
+    const draft = toInput(formFrom(host, vault), host, vault);
+    // The draft leaves its methods to its group, which lets a password alone sign in.
+    expect(draft.settings?.methods ?? undefined).toBeUndefined();
+    const password = { ...inherits("deploy"), methods: ["password" as const] };
+    const tried = triedIdentity(draft, password);
+    expect(tried).toBeUndefined();
+    expect(otherIdentities(tried, vault).map((i) => i.id)).toEqual(["deploy", "spare"]);
+    // Methods the group sets that take keys offered it, as the defaults do.
+    const keys = { ...inherits("deploy"), methods: ["password" as const, "agent" as const] };
+    expect(triedIdentity(draft, keys)).toBe("deploy");
+    // The draft's own methods are the ones tried, whatever the group sets.
+    const own = toInput({ ...formFrom(host, vault), auth: "agent" }, host, vault);
+    expect(triedIdentity(own, password)).toBe("deploy");
   });
 });
 

@@ -1656,6 +1656,11 @@ export type HostLoginView = {
 	user: string,
 	/**  The port, the host's own or the one it inherits. */
 	port: number,
+	/**
+	 *  The methods a try offers, in order: the host's own, or those it
+	 *  inherits. A vault key is offered only when one of them takes keys.
+	 */
+	methods: AuthMethodSpec[],
 	/**  The vault identity the host signs in with, if any. */
 	identity: LoginIdentityView | null,
 };
