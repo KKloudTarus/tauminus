@@ -135,11 +135,19 @@ type HerdrObservation = "running" | "absent" | "unknown";
  *   terminals and whose rows are from an earlier read) is unknown.
  * - Otherwise the snapshot decides: Herdr listed is running, a core that needs
  *   an update is unknown, and with neither the older fact is last-known only.
+ *
+ * While a rescan is pending, a running result is unknown: the core may have
+ * stopped since, and the rescan has not said (as tmux waits for it).
  */
 function observedHerdr(
   link: ConnectedLink,
   inventory: HostInventory | undefined,
 ): HerdrObservation {
+  const newest = newestHerdr(link, inventory);
+  return newest === "running" && inventory?.scanning ? "unknown" : newest;
+}
+
+function newestHerdr(link: ConnectedLink, inventory: HostInventory | undefined): HerdrObservation {
   const view = inventory?.view;
   const fact = view?.runtimes.find((r) => r.kind === "herdr");
   const factMs = fact?.observedMs ?? view?.scannedMs ?? null;
@@ -226,20 +234,15 @@ function knownPersistentRuntime(
 ): PersistentRuntime | undefined {
   const runtimes = inventory?.view?.runtimes ?? [];
   const sessions = inventory?.view?.sessions ?? [];
-  const hasKnown = (kind: PersistentRuntime) => sessions.some((s) => s.runtime === kind);
-  // An unconfirmed runtime that held sessions may still hold them, and a core
-  // that needs an update runs terminals it was not asked for: their state is unknown.
-  const herdr = runtimes.find(
-    (r) =>
-      r.kind === "herdr" &&
-      (r.state === "running" ||
-        r.state === "needsUpdate" ||
-        (r.state !== "absent" && hasKnown("herdr"))),
-  );
+  const hasTmux = sessions.some((s) => s.runtime === "tmux");
+  // Any Herdr fact but `absent` leaves its sessions unknown, rows or none: a
+  // running core may have stopped, a core that needs an update runs terminals
+  // it was not asked for, and an unconfirmed read (even a first one, with
+  // nothing kept) has not said whether a core runs.
+  const herdr = runtimes.find((r) => r.kind === "herdr" && r.state !== "absent");
   if (herdr) return "herdr";
   const tmux = runtimes.find(
-    (r) =>
-      r.kind === "tmux" && (r.state === "running" || (r.state !== "absent" && hasKnown("tmux"))),
+    (r) => r.kind === "tmux" && (r.state === "running" || (r.state !== "absent" && hasTmux)),
   );
   if (tmux) return "tmux";
   if (lastConfirmed) return lastConfirmed.runtime;

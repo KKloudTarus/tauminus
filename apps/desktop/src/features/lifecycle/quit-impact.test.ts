@@ -55,14 +55,16 @@ function impact(
     link = { kind: "connected", observedMs: 1 },
     sessions = [terminal("t1"), terminal("t2")],
     failure = null,
+    scanning = false,
   }: {
     link?: LinkView;
     sessions?: SessionInventoryView["sessions"];
     failure?: SessionInventoryView["failure"];
+    scanning?: boolean;
   } = {},
 ) {
   const view: SessionInventoryView = {
-    scanning: false,
+    scanning,
     scannedMs: SCANNED_MS,
     // By default the tmux scan beside it succeeded: the inventory has no failure.
     runtimes: [{ kind: "tmux", state: "notRunning", version: "3.4", reason: null }, herdr],
@@ -73,7 +75,7 @@ function impact(
     spaces: [],
     failure,
   };
-  const inventory: HostInventory = { scanning: false, view, error: undefined, seen: new Set() };
+  const inventory: HostInventory = { scanning, view, error: undefined, seen: new Set() };
   return computeQuitImpact({
     tabs: [],
     specOf: () => undefined,
@@ -211,5 +213,38 @@ describe("a Herdr read beside a failed tmux read", () => {
     );
     expect(stale.keeping).toEqual([]);
     expect(stale.unknown).toEqual(unknownHerdr);
+  });
+});
+
+describe("a Herdr core while a rescan is pending", () => {
+  const running: HerdrFact = {
+    kind: "herdr",
+    state: "running",
+    version: "0.1.22",
+    reason: null,
+  };
+
+  it("read running before is unknown until the rescan says", () => {
+    // Started after connecting and read running; stopped since, and a slow rescan runs.
+    const pending = impact(running, { scanning: true });
+    expect(pending.keeping).toEqual([]);
+    expect(pending.unknown).toEqual(unknownHerdr);
+  });
+
+  it("listed by the connection snapshot is unknown until the rescan says", () => {
+    const pending = impact(running, {
+      link: { kind: "connected", runtimes: ["herdr"], observedMs: SCANNED_MS + 1 },
+      scanning: true,
+    });
+    expect(pending.keeping).toEqual([]);
+    expect(pending.unknown).toEqual(unknownHerdr);
+  });
+});
+
+describe("a first Herdr read that failed", () => {
+  it("keeps the host as unknown, with no rows and no earlier read", () => {
+    const first = impact({ ...unconfirmed, version: null }, { sessions: [] });
+    expect(first.keeping).toEqual([]);
+    expect(first.unknown).toEqual(unknownHerdr);
   });
 });
