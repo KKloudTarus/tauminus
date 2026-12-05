@@ -103,6 +103,15 @@ export interface EditorDoc {
   readonly resolving?: boolean;
   /** The file as the host holds it now, beside the text, while Compare shows. */
   readonly comparing?: boolean;
+  /** What Compare shows of the host's file, once read. Overwrite approves only that. */
+  readonly compared?: BaselineView | undefined;
+  /** Counts the reads Compare makes again when a newer conflict replaces what it showed. */
+  readonly compareRound?: number;
+  /**
+   * A save failed (an error, a conflict or a gone file): auto save stays off
+   * until a manual save succeeds. Reload and Keep editing leave it so.
+   */
+  readonly paused?: boolean;
   /** Automatic saves run: the setting is on and nothing below keeps them off. */
   readonly autoSave?: boolean;
   /** Why the file saves only by hand while the setting is on: the host, or a failed save. */
@@ -304,9 +313,29 @@ function whole(body: DocBody | undefined): boolean {
   return body?.kind === "text" && body.rangeSize === undefined;
 }
 
-/** A save that did not go through leaves auto save off until a manual one succeeds. */
+/** The last save did not go through: the pill reads Not saved. */
 export function saveFailed(doc: EditorDoc): boolean {
   return doc.error !== undefined || doc.conflict !== undefined || doc.gone === true;
+}
+
+function sameVersion(a: BaselineView | undefined, b: BaselineView | undefined): boolean {
+  return (
+    a !== undefined &&
+    b !== undefined &&
+    a.size === b.size &&
+    a.modified === b.modified &&
+    a.sha256 === b.sha256
+  );
+}
+
+/**
+ * Whether Overwrite may approve the conflict now. While Compare shows, it
+ * approves what Compare shows, and nothing until Compare shows the file as
+ * the conflict found it.
+ */
+export function overwriteReady(doc: EditorDoc): boolean {
+  if (doc.conflict === undefined) return false;
+  return doc.comparing !== true || sameVersion(doc.compared, doc.conflict);
 }
 
 export class EditorStore {
@@ -335,6 +364,8 @@ export class EditorStore {
   readonly #again = new Map<string, Trigger>();
   /** The Compare view, while it shows. */
   readonly #compares = new Map<string, () => void>();
+  /** The Reload whose read may still land; a write that starts meanwhile drops it. */
+  readonly #reloads = new Map<string, symbol>();
   #generation = 0;
 
   /** `load` brings in the editor chunk; tests may pass it in directly. */
@@ -672,7 +703,7 @@ export class EditorStore {
       setting: this.#autoSave(),
       readOnly: doc.body.readOnly !== undefined,
       hostManual: this.#hostManual(source.hostId),
-      failed: saveFailed(doc),
+      failed: saveFailed(doc) || doc.paused === true,
     });
   }
 
@@ -886,8 +917,9 @@ export class EditorStore {
 
   /** Saves over a file that changed on the host, approving what it held then. */
   overwrite(projectId: string): Promise<boolean> {
-    const observed = this.#snapshot.docs.get(projectId)?.conflict;
-    if (!observed) return Promise.resolve(false);
+    const doc = this.#snapshot.docs.get(projectId);
+    const observed = doc?.conflict;
+    if (!doc || !observed || !overwriteReady(doc)) return Promise.resolve(false);
     return this.#write(projectId, "manual", { kind: "baseline", ...observed });
   }
 
@@ -937,6 +969,8 @@ export class EditorStore {
     { source, body, generation, written }: Writing,
   ): Promise<boolean> {
     this.#cancel(projectId);
+    // A Reload still reading would put back the file as it was before this write.
+    this.#reloads.delete(projectId);
     this.#doc(projectId, { saving: true });
     let result: InspectorSaveView;
     try {
@@ -951,15 +985,21 @@ export class EditorStore {
       this.#again.delete(projectId);
       this.#doc(
         projectId,
-        { saving: false, error: message(error, "The file could not be saved.") },
+        { saving: false, error: message(error, "The file could not be saved."), paused: true },
         generation,
       );
       return false;
     }
-    if (this.#snapshot.docs.get(projectId)?.generation !== generation)
-      return result.kind === "saved";
+    const after = this.#snapshot.docs.get(projectId);
+    if (after?.generation !== generation) return result.kind === "saved";
     if (result.kind !== "saved") {
       this.#again.delete(projectId);
+      // What Compare showed is not what the host holds now: it reads the file again.
+      const compare =
+        result.kind === "conflict" && after.comparing === true
+          ? { compared: undefined, compareRound: (after.compareRound ?? 0) + 1 }
+          : {};
+      if (result.kind === "conflict" && after.comparing === true) this.#stopComparing(projectId);
       this.#doc(
         projectId,
         result.kind === "conflict"
@@ -969,8 +1009,10 @@ export class EditorStore {
               resolving: true,
               gone: false,
               error: undefined,
+              paused: true,
+              ...compare,
             }
-          : { saving: false, gone: true, conflict: undefined, error: undefined },
+          : { saving: false, gone: true, conflict: undefined, error: undefined, paused: true },
         generation,
       );
       return false;
@@ -991,7 +1033,10 @@ export class EditorStore {
         conflict: undefined,
         resolving: false,
         comparing: false,
+        compared: undefined,
         gone: false,
+        // Only a manual save that succeeds lets auto save run again.
+        ...(trigger === "manual" && { paused: false }),
       },
       generation,
     );
@@ -1009,20 +1054,31 @@ export class EditorStore {
    * Ctrl+Z undoes, so the edits come back. The file becomes the baseline.
    */
   async reload(projectId: string): Promise<void> {
+    // One conflict action at a time: a write in flight lands first, and one
+    // that starts while the file is read makes this read stale.
+    const writing = this.#writing.get(projectId);
+    if (writing) await writing;
     const doc = this.#snapshot.docs.get(projectId);
     const source = this.#sources.get(projectId);
     if (!doc || !source || doc.body.kind !== "text") return;
     const { generation, body } = doc;
+    const reload = Symbol();
+    this.#reloads.set(projectId, reload);
+    const current = () =>
+      this.#reloads.get(projectId) === reload &&
+      this.#snapshot.docs.get(projectId)?.generation === generation;
     try {
       const file = await source.files.read(projectId, source.path, source.scope);
-      if (this.#snapshot.docs.get(projectId)?.generation !== generation) return;
+      if (!current()) return;
       if (file.kind !== "text") {
+        this.#reloads.delete(projectId);
         this.#doc(projectId, { error: "The file can no longer be opened as text." }, generation);
         return;
       }
       const text = new TextDecoder().decode(file.bytes);
       const cm = await this.#editorChunk();
-      if (this.#snapshot.docs.get(projectId)?.generation !== generation) return;
+      if (!current()) return;
+      this.#reloads.delete(projectId);
       this.#stopComparing(projectId);
       const state = this.#replaceText(projectId, cm.replaceAll, text);
       if (state) this.#saved.set(projectId, state.doc);
@@ -1043,11 +1099,16 @@ export class EditorStore {
           gone: false,
           error: undefined,
           comparing: false,
+          compared: undefined,
           resolving: false,
+          // A save failed before: Undo brings the edits back, and only a
+          // manual save that succeeds lets auto save write them.
         },
         generation,
       );
     } catch (error) {
+      if (!current()) return;
+      this.#reloads.delete(projectId);
       this.#doc(projectId, { error: message(error, "The file could not be read.") }, generation);
     }
   }
@@ -1073,33 +1134,41 @@ export class EditorStore {
 
   /**
    * Shows the file as the host holds it now beside the text, both read-only,
-   * in `parent`. Returns the detach. It changes nothing on the host.
+   * in `parent`. Returns the detach. It changes nothing on the host. A read
+   * for an older `round` than the document's shows nothing: a newer conflict
+   * asked for another.
    */
-  async compare(projectId: string, parent: HTMLElement): Promise<() => void> {
+  async compare(projectId: string, parent: HTMLElement, round?: number): Promise<() => void> {
     const doc = this.#snapshot.docs.get(projectId);
     const source = this.#sources.get(projectId);
     const state = this.#states.get(projectId);
     if (!doc || !source || !state) return () => {};
     const { generation } = doc;
+    const compareRound = round ?? doc.compareRound;
     const [view, file] = await Promise.all([
       import("./compare.ts"),
       source.files.read(projectId, source.path, source.scope),
     ]);
     const now = this.#snapshot.docs.get(projectId);
-    if (now?.generation !== generation || file.kind !== "text") return () => {};
+    // A newer conflict asked for another read, or Compare closed meanwhile.
+    if (
+      now?.generation !== generation ||
+      now.compareRound !== compareRound ||
+      now.comparing !== true ||
+      file.kind !== "text"
+    ) {
+      return () => {};
+    }
     // Overwrite approves what Compare shows (ADR 0041): a file that changed
     // again since the conflict is the one to approve now.
     const seen = { size: file.entry.size, modified: file.entry.modified, sha256: file.sha256 };
     const { conflict } = now;
-    if (
-      conflict &&
-      seen.size !== null &&
-      (conflict.size !== seen.size ||
-        conflict.modified !== seen.modified ||
-        conflict.sha256 !== seen.sha256)
-    ) {
-      this.#doc(projectId, { conflict: seen }, generation);
-    }
+    const changed = conflict !== undefined && seen.size !== null && !sameVersion(conflict, seen);
+    this.#doc(
+      projectId,
+      { ...(changed && { conflict: seen }), compared: seen.size === null ? undefined : seen },
+      generation,
+    );
     const destroy = view.mountCompare(parent, {
       host: new TextDecoder().decode(file.bytes),
       text: (this.#views.get(projectId)?.state ?? state).doc.toString(),
@@ -1115,7 +1184,7 @@ export class EditorStore {
   /** Shows Compare in place of the text, or the text again. */
   setComparing(projectId: string, comparing: boolean): void {
     if (!comparing) this.#stopComparing(projectId);
-    this.#doc(projectId, { comparing });
+    this.#doc(projectId, { comparing, compared: undefined });
   }
 
   /**
@@ -1125,7 +1194,10 @@ export class EditorStore {
   setResolving(projectId: string, resolving: boolean): void {
     if (!this.#snapshot.docs.get(projectId)?.conflict) return;
     if (!resolving) this.#stopComparing(projectId);
-    this.#doc(projectId, resolving ? { resolving } : { resolving, comparing: false });
+    this.#doc(
+      projectId,
+      resolving ? { resolving } : { resolving, comparing: false, compared: undefined },
+    );
   }
 
   #stopComparing(projectId: string): void {
@@ -1148,21 +1220,41 @@ export class EditorStore {
    * to edit it there. Answers why the name cannot be used, or nothing once
    * the host confirmed the write.
    */
-  async saveAs(projectId: string, name: string): Promise<string | undefined> {
+  saveAs(projectId: string, name: string): Promise<string | undefined> {
     const doc = this.#snapshot.docs.get(projectId);
     const source = this.#sources.get(projectId);
     const state = this.#views.get(projectId)?.state ?? this.#states.get(projectId);
     if (!doc || !source || !state || doc.body.kind !== "text" || doc.saving) {
-      return "Wait for the file to finish loading or saving.";
+      return Promise.resolve("Wait for the file to finish loading or saving.");
     }
-    if (!whole(doc.body)) return "A file shown in ranges has no whole text to save.";
+    if (!whole(doc.body))
+      return Promise.resolve("A file shown in ranges has no whole text to save.");
     const slash = source.path.lastIndexOf("/");
     const problem = saveAsNameError(name, source.path.slice(slash + 1));
-    if (problem) return problem;
+    if (problem) return Promise.resolve(problem);
     const path = `${source.path.slice(0, slash + 1)}${name}`;
+    // The write in flight until the copy opens: Close, another open and a
+    // second Save as wait for all of it, as they wait for a save.
+    const run = this.#saveAs(projectId, path, doc, source, state.doc);
+    const write = run.then((refused) => refused === undefined);
+    this.#writing.set(projectId, write);
+    void write.then(() => {
+      if (this.#writing.get(projectId) === write) this.#writing.delete(projectId);
+    });
+    return run;
+  }
+
+  async #saveAs(
+    projectId: string,
+    path: string,
+    doc: EditorDoc,
+    source: OpenRequest,
+    written: Text,
+  ): Promise<string | undefined> {
+    if (doc.body.kind !== "text") return "Wait for the file to finish loading or saving.";
     const { body, generation } = doc;
-    const written = state.doc;
     this.#cancel(projectId);
+    this.#reloads.delete(projectId);
     this.#doc(projectId, { saving: true });
     let result: InspectorSaveView;
     try {
@@ -1211,6 +1303,8 @@ export class EditorStore {
         error: undefined,
         conflict: undefined,
         gone: false,
+        // A manual save that succeeded, to a file of its own.
+        paused: false,
       },
       generation,
     );
@@ -1275,6 +1369,7 @@ export class EditorStore {
 
   #drop(projectId: string): void {
     this.#waiting.delete(projectId);
+    this.#reloads.delete(projectId);
     this.#cancel(projectId);
     this.#again.delete(projectId);
     this.#baselines.delete(projectId);

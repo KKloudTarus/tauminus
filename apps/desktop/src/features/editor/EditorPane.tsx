@@ -21,6 +21,7 @@ import {
   type EditorSnapshot,
   type EditorStore,
   type Navigator,
+  overwriteReady,
   saveFailed,
 } from "./editor-store.ts";
 import { RangeControls } from "./RangeControls.tsx";
@@ -101,7 +102,7 @@ function DocumentView({
   const comparison = useRef<HTMLElement>(null);
   const [caret, setCaret] = useState({ line: 1, column: 1 });
   const ready = doc.body.kind === "text";
-  const { projectId, path, comparing } = doc;
+  const { projectId, path, comparing, compareRound } = doc;
   useEffect(() => {
     const parent = body.current;
     if (!ready || !parent) return undefined;
@@ -112,7 +113,8 @@ function DocumentView({
     if (!comparing || !parent) return undefined;
     let detach: (() => void) | undefined;
     let gone = false;
-    void store.compare(projectId, parent).then((destroy) => {
+    // A newer conflict counts a round: Compare reads the file again.
+    void store.compare(projectId, parent, compareRound).then((destroy) => {
       if (gone) destroy();
       else detach = destroy;
     });
@@ -120,7 +122,7 @@ function DocumentView({
       gone = true;
       detach?.();
     };
-  }, [store, projectId, comparing]);
+  }, [store, projectId, comparing, compareRound]);
 
   // Closing returns to the session the user was in.
   const leave = () => shell.focusActivePane();
@@ -408,6 +410,8 @@ function DocumentView({
               <Button
                 variant="danger"
                 busy={doc.saving}
+                disabled={!overwriteReady(doc)}
+                reason="Compare is reading the file as it is now"
                 onClick={() => void store.overwrite(projectId)}
               >
                 Overwrite
