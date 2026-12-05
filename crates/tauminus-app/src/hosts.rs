@@ -172,6 +172,27 @@ impl HostBook {
         Reading::new(self.inventory.lock().await)
     }
 
+    /// The decision whether an agent may start on `host` (ADR 0006, ADR 0038):
+    /// not where the prod guard is on, nor where its state cannot be read. The
+    /// fence is the list's revision read under the same lock as the guard: an
+    /// edit after it, a guard edit among them, bumps the revision and the
+    /// decision is stale, so a guard turned on while a start is under way is
+    /// seen before the start is sent.
+    ///
+    /// Remove with the guard that is not yet part of the launch plan (M6-06).
+    async fn admit_agent(&self, host: &HostId) -> Result<crate::ports::AdmissionFence, String> {
+        let reading = self.reading().await;
+        let guarded = reading.guarded(host).map_err(|error| error.to_string())?;
+        let mut revision = self.changes();
+        revision.borrow_and_update();
+        drop(reading);
+        if guarded {
+            Err("agents wait for the guard on guarded hosts".to_owned())
+        } else {
+            Ok(crate::ports::AdmissionFence(revision))
+        }
+    }
+
     /// Bumped on every change to the list, a sync's included.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.revision.subscribe()
@@ -767,6 +788,22 @@ fn host_from_config(id: HostId, entry: ConfigHost) -> Result<Host, HostsError> {
         .collect::<Result<Vec<_>, _>>()?;
     settings.env = env_list(vars)?;
     Ok(host)
+}
+
+impl crate::ports::AgentAdmission for HostBook {
+    fn admit<'a>(
+        &'a self,
+        host: &'a HostId,
+    ) -> crate::ports::BoxFuture<
+        'a,
+        Result<crate::ports::AdmissionFence, crate::ports::AgentRuntimeError>,
+    > {
+        Box::pin(async move {
+            self.admit_agent(host)
+                .await
+                .map_err(crate::ports::AgentRuntimeError::Unavailable)
+        })
+    }
 }
 
 #[cfg(test)]

@@ -445,6 +445,9 @@ pub struct SshHosts {
     held: Arc<Mutex<HashMap<HostId, Held>>>,
     /// `None` inside: the host runs no commands, so it is not known.
     accounts: Mutex<HashMap<HostId, Learnt<Option<Account>>>>,
+    /// What admits an agent start. Without one no agent starts: the
+    /// production guard is decided by it, at the start.
+    agent_admission: std::sync::OnceLock<Arc<dyn crate::ports::AgentAdmission>>,
 }
 
 /// What one connection told about its host. It holds for that connection
@@ -500,7 +503,13 @@ impl SshHosts {
             opens: Mutex::default(),
             held: Arc::default(),
             accounts: Mutex::default(),
+            agent_admission: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Sets what admits an agent start, once. Until it is set, none starts.
+    pub fn set_agent_admission(&self, admission: Arc<dyn crate::ports::AgentAdmission>) {
+        let _ = self.agent_admission.set(admission);
     }
 
     /// Logs in to a saved host, asking `prompter` whatever the login needs,

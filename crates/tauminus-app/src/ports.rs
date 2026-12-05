@@ -2614,6 +2614,32 @@ pub struct AgentTmuxCreated {
     pub pane: Option<tauminus_domain::PaneId>,
 }
 
+/// What decides whether an agent may start on a saved host, and for how long
+/// that decision holds. The decision is made again for every start, at the
+/// start, and a start that has not been sent when it goes stale is not sent.
+pub trait AgentAdmission: Send + Sync + 'static {
+    /// Decides now. `Ok` carries the fence of the decision. `Err` is the
+    /// reason the host takes no agent now, such as a guard that is on; a host
+    /// whose state cannot be read is refused too.
+    fn admit<'a>(
+        &'a self,
+        host: &'a tauminus_domain::HostId,
+    ) -> BoxFuture<'a, Result<AdmissionFence, AgentRuntimeError>>;
+}
+
+/// The mark of one decision of an [`AgentAdmission`]: it becomes stale when
+/// the saved hosts change after the decision was read.
+#[derive(Debug)]
+pub struct AdmissionFence(pub watch::Receiver<u64>);
+
+impl AdmissionFence {
+    /// Resolves when the decision may no longer hold.
+    pub async fn stale(mut self) {
+        // A sender that is gone leaves nothing to decide against: stale too.
+        let _ = self.0.changed().await;
+    }
+}
+
 /// The tmux of a host, as far as agent sessions need it: start one running
 /// an agent, and send a key to one by its verified key. Never attaches and
 /// never opens a shell channel, so no agent forwarding is asked for.

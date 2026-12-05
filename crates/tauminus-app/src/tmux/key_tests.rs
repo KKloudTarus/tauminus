@@ -1111,14 +1111,59 @@ struct Rig {
     topology: Topology,
     /// The pane the last agent start answered with.
     pane: StdMutex<Option<PaneId>>,
+    /// What admits an agent start: open until a test turns the guard on.
+    admission: Arc<Admission>,
+}
+
+/// The saved hosts' decision whether an agent may start: the guard is off
+/// until [`Admission::guard`] turns it on, which also bumps the revision the
+/// decision's fence watches, as an edit of the host list does.
+struct Admission {
+    guarded: StdMutex<bool>,
+    revision: tokio::sync::watch::Sender<u64>,
+}
+
+impl Admission {
+    fn guard(&self) {
+        *lock(&self.guarded) = true;
+        self.revision.send_modify(|revision| *revision += 1);
+    }
+
+    /// An edit that changes nothing that matters to an agent.
+    fn unrelated_edit(&self) {
+        self.revision.send_modify(|revision| *revision += 1);
+    }
+}
+
+impl crate::ports::AgentAdmission for Admission {
+    fn admit<'a>(
+        &'a self,
+        _host: &'a tauminus_domain::HostId,
+    ) -> BoxFuture<'a, Result<crate::ports::AdmissionFence, crate::ports::AgentRuntimeError>> {
+        Box::pin(async move {
+            if *lock(&self.guarded) {
+                return Err(crate::ports::AgentRuntimeError::Unavailable(
+                    "agents wait for the guard on guarded hosts".into(),
+                ));
+            }
+            Ok(crate::ports::AdmissionFence(self.revision.subscribe()))
+        })
+    }
 }
 
 fn rig(server: Server) -> Rig {
     let host = Host::new(server);
     let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
     let connections = Arc::new(Connections::new(Arc::new(Connector(host.clone()))));
+    let admission = Arc::new(Admission {
+        guarded: StdMutex::new(false),
+        revision: tokio::sync::watch::channel(0).0,
+    });
+    let access = SshHosts::new(Arc::new(NoLogins), Arc::clone(&connections));
+    access.set_agent_admission(Arc::clone(&admission) as Arc<dyn crate::ports::AgentAdmission>);
     Rig {
-        access: SshHosts::new(Arc::new(NoLogins), Arc::clone(&connections)),
+        access,
+        admission,
         tmuxes: TmuxSessions::new(Arc::clone(&sessions)),
         connections,
         sessions,
@@ -3663,6 +3708,93 @@ mod agent {
         let refused = AgentTmux::send_key(&rig.access, &key, None, CancelKey::Escape).await;
         assert!(
             matches!(&refused, Err(AgentRuntimeError::Unavailable(why)) if why.contains("pane")),
+            "{refused:?}"
+        );
+        assert_eq!(rig.host.seen(), []);
+    }
+
+    /// The invariant: an agent is sent to a host only if, after every wait
+    /// that came before, the host was still one that takes agents. The
+    /// decision is a fence on the whole start, not a check made first.
+    #[tokio::test]
+    async fn a_guard_turned_on_while_the_preflight_is_paused_sends_nothing() {
+        for edit in [
+            Admission::guard as fn(&Admission),
+            Admission::unrelated_edit,
+        ] {
+            let rig = Arc::new(rig(Server::new("3.4")));
+            // The check of the program and folder never answers: paused.
+            rig.host.state().stall_open_session = true;
+            let call = {
+                let rig = Arc::clone(&rig);
+                tokio::spawn(async move { rig.start_agent(&start_of(&["/usr/bin/claude"])).await })
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            edit(&rig.admission);
+            let result = tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .expect("the start ends on the edit")
+                .unwrap();
+            // Nothing was sent, and no session was made.
+            assert!(
+                matches!(result, Err(TmuxError::Connect(ConnectError::LoginChanged))),
+                "{result:?}"
+            );
+            assert!(!rig.host.created_any());
+            assert!(rig.server().sessions.is_empty());
+        }
+        // Once the guard is on, a start is refused at the decision, before the
+        // host is asked anything.
+        let rig = rig(Server::new("3.4"));
+        rig.admission.guard();
+        let refused = rig.start_agent(&start_of(&["/usr/bin/claude"])).await;
+        assert!(
+            matches!(&refused, Err(TmuxError::CheckFailed(why)) if why.contains("guard")),
+            "{refused:?}"
+        );
+        assert_eq!(rig.host.seen(), []);
+    }
+
+    /// After the send there is nothing to undo: the start is unconfirmed and
+    /// the retry settles it. A guard turned on then does not make the host
+    /// forget a session it holds.
+    #[tokio::test]
+    async fn a_guard_turned_on_after_the_send_is_an_unconfirmed_start() {
+        let rig = Arc::new(rig(Server::new("3.4")));
+        rig.host.state().hold_action_reply = true;
+        let call = {
+            let rig = Arc::clone(&rig);
+            tokio::spawn(async move { rig.start_agent(&start_of(&["/usr/bin/claude"])).await })
+        };
+        for _ in 0..400 {
+            if rig.host.created_any() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        rig.admission.guard();
+        let result = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(TmuxError::Unconfirmed)), "{result:?}");
+        assert_eq!(rig.server().sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn without_an_admission_no_agent_starts() {
+        let rig = rig(Server::new("3.4"));
+        let bare = SshHosts::new(Arc::new(NoLogins), Arc::clone(&rig.connections));
+        let link = crate::host_access::AgentLink {
+            host: rig.login.host.clone(),
+            connection: rig.link().await,
+            mode: rig.connections.gate(&rig.login.host).mode.subscribe(),
+            sign_in: None,
+        };
+        let refused = bare.start_on(&link, &start_of(&["/usr/bin/claude"])).await;
+        assert!(
+            matches!(refused, Err(TmuxError::CheckFailed(_))),
             "{refused:?}"
         );
         assert_eq!(rig.host.seen(), []);

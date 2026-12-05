@@ -711,6 +711,11 @@ fn manage_agents<R: tauri::Runtime>(
         .0
         .as_ref()
         .map(|(preflight, _)| Arc::clone(preflight));
+    // The saved hosts decide, at each start, whether the host takes an agent:
+    // the guard is read for the start itself and fences it (ADR 0006).
+    if let (Some(saved), hosts::Hosts::Ready(book)) = (saved, &*app.state::<hosts::Hosts>()) {
+        saved.set_agent_admission(Arc::clone(book) as Arc<dyn tauminus_app::ports::AgentAdmission>);
+    }
     let runtime: Arc<dyn tauminus_app::ports::AgentRuntime> = match (saved, preflight) {
         (Some(saved), Some(preflight)) => Arc::new(tauminus_agents::TmuxAgentRuntime::new(
             Arc::new(agents::PreflightInventory(preflight)),

@@ -786,11 +786,35 @@ impl SshHosts {
         link: &AgentLink,
         start: &AgentTmuxStart,
     ) -> Result<(TmuxSessionIdentity, Option<PaneId>), TmuxError> {
+        // The decision whether the host takes an agent is made here, for this
+        // start, before the host is touched, and it is a fence on the whole
+        // start: an edit of the saved hosts after it (a guard turned on among
+        // them) ends a start that was not sent yet, and a start that was sent
+        // is unconfirmed, which the retry settles. Nothing decided earlier
+        // (the early refusal of the guard wrapper) is what a send relies on.
+        let Some(admission) = self.agent_admission.get() else {
+            return Err(TmuxError::CheckFailed(
+                "nothing decides whether an agent may start on this host".into(),
+            ));
+        };
+        let fence = admission.admit(&link.host).await.map_err(|error| {
+            TmuxError::CheckFailed(match error {
+                AgentRuntimeError::Unavailable(reason)
+                | AgentRuntimeError::Failed(reason)
+                | AgentRuntimeError::MayExist(reason) => reason,
+                AgentRuntimeError::NotFound => "the host is not known".into(),
+            })
+        })?;
         let sent = Arc::new(AtomicBool::new(false));
         interruptible(
             &sent,
             link.revoked(),
-            link.sign_in_changed(),
+            async {
+                tokio::select! {
+                    () = link.sign_in_changed() => {}
+                    () = fence.stale() => {}
+                }
+            },
             self.start_agent_session(&link.host, &link.connection, start, &sent),
         )
         .await

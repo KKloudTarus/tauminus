@@ -523,6 +523,55 @@ mod runtime {
         assert_eq!(list.sessions.rows(), []);
     }
 
+    /// The saved hosts' own decision, as the start uses it: the guard is read
+    /// for each start, and an edit of the hosts after it, a guard turned on
+    /// among them, makes that decision stale before the start is sent.
+    #[test]
+    fn the_saved_hosts_decide_at_each_start_and_a_guard_edit_makes_a_decision_stale() {
+        use tauminus_app::ports::AgentAdmission as _;
+        let (app, _scratch, _tmux, _events) = app("agent-admission");
+        let hosts = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+        let book = hosts.book().unwrap();
+        let web = HostId::parse("web").unwrap();
+        tauri::async_runtime::block_on(async {
+            let fence = book
+                .admit(&web)
+                .await
+                .expect("an unguarded host takes agents");
+            // Nothing changed: the decision holds.
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), fence.stale())
+                    .await
+                    .is_err()
+            );
+
+            // The user turns the guard on while a start is under way.
+            let fence = book.admit(&web).await.unwrap();
+            book.edit(|inventory| {
+                let mut host = inventory.host(&web).unwrap().clone();
+                host.set_tags(vec![Tag::parse("prod").unwrap()]).unwrap();
+                inventory.put_host(host)
+            })
+            .await
+            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), fence.stale())
+                .await
+                .expect("the guard edit makes the decision stale");
+            // The next decision refuses, with the reason.
+            let refused = book.admit(&web).await.unwrap_err();
+            assert_eq!(
+                refused,
+                AgentRuntimeError::Unavailable("agents wait for the guard on guarded hosts".into())
+            );
+            // A host the list does not hold is refused too.
+            assert!(
+                book.admit(&HostId::parse("nowhere").unwrap())
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
     #[test]
     fn a_guarded_host_or_one_that_cannot_be_read_starts_nothing_and_sends_nothing() {
         let (app, _scratch, tmux, events) = app("agent-guarded-host");
