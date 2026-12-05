@@ -288,7 +288,8 @@ impl AgentSessions {
     ///
     /// # Errors
     /// The runtime's, and [`AgentError::Duplicate`] when the runtime gives a
-    /// key that has a record already; that record is left alone.
+    /// key that has a record already (that record is left alone) or a launch
+    /// key that does (the new session is ended).
     pub async fn start(&self, request: StartRequest) -> Result<SessionKey, AgentError> {
         let start = AgentStart {
             host: request.host.clone(),
@@ -299,7 +300,7 @@ impl AgentSessions {
             resume: None,
         };
         let started = self.runtime.start(&start).await?;
-        self.insert(
+        self.record_started(
             started.key,
             Record {
                 agent: Some(started.agent),
@@ -311,8 +312,27 @@ impl AgentSessions {
                 seen_serial: 0,
                 conversation: None,
             },
-            true,
         )
+        .await
+    }
+
+    /// Records a session the runtime just started. A record that cannot be
+    /// made because the launch key is known already leaves a running session
+    /// the list does not show: it is ended, unless the key itself has a
+    /// record, which is then that same session and stays.
+    async fn record_started(
+        &self,
+        key: SessionKey,
+        record: Record,
+    ) -> Result<SessionKey, AgentError> {
+        match self.insert(key.clone(), record, true) {
+            Err(AgentError::Duplicate) if !self.book().records.contains_key(&key) => {
+                // Best effort: the error stays the duplicate.
+                let _ = self.runtime.discard(&key).await;
+                Err(AgentError::Duplicate)
+            }
+            other => other,
+        }
     }
 
     /// Starts the conversation of `key` again in a new session, with the
@@ -340,7 +360,7 @@ impl AgentSessions {
             (start, record.project.clone())
         };
         let started = self.runtime.start(&start).await?;
-        self.insert(
+        self.record_started(
             started.key,
             Record {
                 agent: Some(started.agent),
@@ -352,8 +372,8 @@ impl AgentSessions {
                 seen_serial: 0,
                 conversation: start.resume,
             },
-            true,
         )
+        .await
     }
 
     /// Records a session found running, such as by an inventory scan,

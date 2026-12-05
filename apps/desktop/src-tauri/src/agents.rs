@@ -320,6 +320,10 @@ impl AgentRuntime for GuardedHostGate {
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         self.inner.cancel(key, cli)
     }
+
+    fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        self.inner.discard(key)
+    }
 }
 
 /// The runtime of a build where the saved hosts or the host checks could not
@@ -341,6 +345,10 @@ impl AgentRuntime for Offline {
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         Box::pin(async { Err(AgentRuntimeError::Unavailable(self.0.clone())) })
     }
+
+    fn discard<'a>(&'a self, _key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        Box::pin(async { Err(AgentRuntimeError::Unavailable(self.0.clone())) })
+    }
 }
 
 impl From<AgentError> for CommandError {
@@ -354,6 +362,7 @@ impl From<AgentError> for CommandError {
             AgentError::NoConversation => ErrorCode::NotAllowed,
             AgentError::Runtime(AgentRuntimeError::Unavailable(_)) => ErrorCode::Unsupported,
             AgentError::Runtime(AgentRuntimeError::Failed(_)) => ErrorCode::LaunchFailed,
+            AgentError::Runtime(AgentRuntimeError::MayExist(_)) => ErrorCode::Unconfirmed,
         };
         Self::new(code, error.to_string())
     }
@@ -589,7 +598,14 @@ pub(crate) async fn agent_start(
     agents: State<'_, AgentsState>,
     request: AgentStartView,
 ) -> Result<AgentKeyView, CommandError> {
-    let key = agents.sessions.start(request.try_into()?).await?;
+    let request = request.try_into()?;
+    let sessions = Arc::clone(&agents.sessions);
+    // The start runs on its own task: a call that is dropped between the
+    // host making the session and the record being made would otherwise
+    // leave a session running that the list does not show.
+    let key = tauri::async_runtime::spawn(async move { sessions.start(request).await })
+        .await
+        .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))??;
     Ok((&key).into())
 }
 
@@ -643,7 +659,12 @@ pub(crate) async fn agent_resume(
     agents: State<'_, AgentsState>,
     key: AgentKeyView,
 ) -> Result<AgentKeyView, CommandError> {
-    let key = agents.sessions.resume(&key.try_into()?).await?;
+    let old: SessionKey = key.try_into()?;
+    let sessions = Arc::clone(&agents.sessions);
+    // As a start: it runs to its record even if this call is dropped.
+    let key = tauri::async_runtime::spawn(async move { sessions.resume(&old).await })
+        .await
+        .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))??;
     Ok((&key).into())
 }
 

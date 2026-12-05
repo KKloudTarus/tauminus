@@ -44,6 +44,7 @@ struct Tmux {
     next: AtomicU8,
     starts: Mutex<Vec<(HostRef, AgentTmuxStart)>>,
     keys: Mutex<Vec<(SessionKey, CancelKey)>>,
+    discards: Mutex<Vec<SessionKey>>,
     answer: Mutex<Option<AgentRuntimeError>>,
     /// Makes the session on this host whatever host was asked.
     elsewhere: Mutex<Option<HostRef>>,
@@ -90,6 +91,14 @@ impl AgentTmux for Tmux {
         self.keys.lock().unwrap().push((session.clone(), key));
         let failed = self.answer.lock().unwrap().clone();
         Box::pin(async move { failed.map_or(Ok(()), Err) })
+    }
+
+    fn discard<'a>(
+        &'a self,
+        session: &'a SessionKey,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        self.discards.lock().unwrap().push(session.clone());
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -392,4 +401,11 @@ async fn a_cancel_of_a_session_the_host_no_longer_holds_is_not_found() {
             .await,
         Err(AgentRuntimeError::NotFound)
     );
+}
+
+#[tokio::test]
+async fn a_discard_ends_the_session_the_key_names() {
+    let world = world();
+    world.runtime.discard(&key()).await.unwrap();
+    assert_eq!(*world.tmux.discards.lock().unwrap(), [key()]);
 }

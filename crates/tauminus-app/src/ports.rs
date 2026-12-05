@@ -2100,6 +2100,11 @@ pub enum AgentRuntimeError {
     NotFound,
     #[error("the agent session could not be started: {0}")]
     Failed(String),
+    /// The request reached the host and what came of it is not known: the
+    /// session may exist. Not [`AgentRuntimeError::Unavailable`], which says
+    /// nothing was done.
+    #[error("the agent session may exist on the host: {0}")]
+    MayExist(String),
 }
 
 /// What to start: one agent CLI in a new runtime session (spec 9.1-R1).
@@ -2147,6 +2152,14 @@ pub trait AgentRuntime: Send + Sync + 'static {
         &'a self,
         key: &'a tauminus_domain::SessionKey,
         cli: Option<tauminus_domain::agent_launch::AgentCli>,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
+
+    /// Ends a session this runtime started and the use case could not record,
+    /// so none is left running that the list does not show. Bound to the
+    /// verified key like every action on a session.
+    fn discard<'a>(
+        &'a self,
+        key: &'a tauminus_domain::SessionKey,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
 }
 
@@ -2212,5 +2225,12 @@ pub trait AgentTmux: Send + Sync + 'static {
         &'a self,
         session: &'a tauminus_domain::SessionKey,
         key: CancelKey,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
+
+    /// Ends the session `session` names, after the host's server confirmed
+    /// its instance and id.
+    fn discard<'a>(
+        &'a self,
+        session: &'a tauminus_domain::SessionKey,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
 }

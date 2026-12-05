@@ -177,6 +177,10 @@ mod sessions {
                 ErrorCode::Unsupported,
             ),
             (
+                AgentError::Runtime(AgentRuntimeError::MayExist("sent".into())),
+                ErrorCode::Unconfirmed,
+            ),
+            (
                 AgentError::Runtime(AgentRuntimeError::Failed("no tmux".into())),
                 ErrorCode::LaunchFailed,
             ),
@@ -316,6 +320,13 @@ mod runtime {
             key: CancelKey,
         ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
             self.keys.lock().unwrap().push((session.clone(), key));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn discard<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+        ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
             Box::pin(async { Ok(()) })
         }
     }

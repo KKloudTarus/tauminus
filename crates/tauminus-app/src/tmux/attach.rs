@@ -306,7 +306,7 @@ impl TmuxSessions {
             });
             Ok(attached)
         };
-        let result = interruptible(&sent, revoked, login, create).await;
+        let result = interruptible(&sent, revoked, login.sign_in_changed(), create).await;
         match (result, lock(made).clone()) {
             (Err(cause), Some(identity)) => Err(TmuxError::Created {
                 key: identity.key,
@@ -411,7 +411,7 @@ impl TmuxSessions {
         interruptible(
             &sent,
             revoked,
-            login,
+            login.sign_in_changed(),
             access.run_guarded_tmux(&login.host, &connection, &identity, &action, &sent),
         )
         .await
@@ -566,10 +566,10 @@ impl TmuxSessions {
 /// `LoginChanged`, which say that nothing happened. Before the dispatch they
 /// are what they say. The cell is shared, so the branch that wins cannot
 /// forget what the operation did. ADR 0044, "Interrupted End".
-async fn interruptible<T>(
+pub(crate) async fn interruptible<T>(
     sent: &AtomicBool,
     revoked: impl Future<Output = ()>,
-    login: &Login,
+    sign_in_changed: impl Future<Output = ()>,
     operation: impl Future<Output = Result<T, TmuxError>>,
 ) -> Result<T, TmuxError> {
     let interrupted = |cause: ConnectError| {
@@ -582,7 +582,7 @@ async fn interruptible<T>(
     tokio::select! {
         biased;
         () = revoked => Err(interrupted(ConnectError::HostDisabled)),
-        () = login.sign_in_changed() => Err(interrupted(ConnectError::LoginChanged)),
+        () = sign_in_changed => Err(interrupted(ConnectError::LoginChanged)),
         result = operation => result,
     }
 }

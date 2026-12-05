@@ -170,6 +170,10 @@ impl AgentRuntime for TmuxAgentRuntime {
             self.tmux.send_key(key, key_name).await
         })
     }
+
+    fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        Box::pin(self.tmux.discard(key))
+    }
 }
 
 /// The words that make a launch resume `conversation`, or none for a new

@@ -19,6 +19,9 @@ struct FakeRuntime {
     next: AtomicU8,
     starts: Mutex<Vec<AgentStart>>,
     cancels: Mutex<Vec<(SessionKey, Option<AgentCli>)>>,
+    discards: Mutex<Vec<SessionKey>>,
+    /// Every start answers with this launch key, whatever the count.
+    same_agent: Mutex<Option<LaunchToken>>,
 }
 
 impl AgentRuntime for FakeRuntime {
@@ -29,9 +32,10 @@ impl AgentRuntime for FakeRuntime {
         Box::pin(async move {
             let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
             self.starts.lock().unwrap().push(start.clone());
+            let agent = self.same_agent.lock().unwrap().clone();
             Ok(crate::ports::AgentStarted {
                 key: key_on(&start.host, n),
-                agent: token(n),
+                agent: agent.unwrap_or_else(|| token(n)),
             })
         })
     }
@@ -42,6 +46,11 @@ impl AgentRuntime for FakeRuntime {
         cli: Option<AgentCli>,
     ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
         self.cancels.lock().unwrap().push((key.clone(), cli));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        self.discards.lock().unwrap().push(key.clone());
         Box::pin(async { Ok(()) })
     }
 }
@@ -608,4 +617,72 @@ async fn a_key_with_a_record_is_an_agent_session_and_one_without_is_not() {
     assert!(!world.agents.is_agent(&key_on(&web, 42)));
     world.agents.remove(&key).unwrap();
     assert!(!world.agents.is_agent(&key));
+}
+
+#[tokio::test]
+async fn a_session_that_cannot_be_recorded_is_ended_unless_its_key_is_the_one_recorded() {
+    let world = world();
+    let web = host("web");
+    let first = world.agents.start(request(&web)).await.unwrap();
+
+    // The runtime answers with a launch key that has a record: the new
+    // session is one nothing tracks, so it is ended and no record is made.
+    *world.runtime.same_agent.lock().unwrap() = Some(token(1));
+    let second = world.agents.start(request(&web)).await;
+    assert!(matches!(second, Err(AgentError::Duplicate)), "{second:?}");
+    assert_eq!(*world.runtime.discards.lock().unwrap(), [key_on(&web, 2)]);
+    assert_eq!(world.agents.rows().len(), 1);
+
+    // The runtime answers with a key that has a record: that is the same
+    // session, which stays.
+    let runtime = Arc::new(FakeRuntimeAnswer {
+        key: Some(first.clone()),
+        ..FakeRuntimeAnswer::default()
+    });
+    let agents = AgentSessions::new(
+        Arc::clone(&runtime) as Arc<dyn AgentRuntime>,
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        || HostTime(1),
+    );
+    agents.start(request(&web)).await.unwrap();
+    let duplicate = agents.start(request(&web)).await;
+    assert!(matches!(duplicate, Err(AgentError::Duplicate)));
+    assert!(runtime.discards.lock().unwrap().is_empty());
+}
+
+/// A runtime that always answers with one session key and a fresh launch key.
+#[derive(Default)]
+struct FakeRuntimeAnswer {
+    key: Option<SessionKey>,
+    next: AtomicU8,
+    discards: Mutex<Vec<SessionKey>>,
+}
+
+impl AgentRuntime for FakeRuntimeAnswer {
+    fn start<'a>(
+        &'a self,
+        _start: &'a AgentStart,
+    ) -> BoxFuture<'a, Result<crate::ports::AgentStarted, AgentRuntimeError>> {
+        let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let key = self.key.clone().unwrap();
+        Box::pin(async move {
+            Ok(crate::ports::AgentStarted {
+                key,
+                agent: token(n),
+            })
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _cli: Option<AgentCli>,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn discard<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+        self.discards.lock().unwrap().push(key.clone());
+        Box::pin(async { Ok(()) })
+    }
 }
