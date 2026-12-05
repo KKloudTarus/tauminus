@@ -42,6 +42,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -1275,7 +1276,41 @@ async fn run_exec_command(
         command,
         request,
         cancel,
-        pending,
+        ExecReceipt {
+            pending,
+            sent: None,
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+struct ExecReceipt<'a> {
+    pending: Option<&'a Mutex<Option<watch::Receiver<bool>>>>,
+    sent: Option<&'a AtomicBool>,
+}
+
+async fn run_command_noting(
+    channels: &ExecChannels,
+    class: OpenClass,
+    connection: &Arc<dyn SshConnection>,
+    command: &str,
+    cap: usize,
+    timeout: Duration,
+    sent: &AtomicBool,
+) -> Result<ExecOutput, ExecError> {
+    let permits = channels.admit(class)?;
+    run_admitted_exec(
+        &channels.opens,
+        permits,
+        connection,
+        command,
+        &ExecRequest::new(Vec::new()).limited(cap, timeout),
+        None,
+        ExecReceipt {
+            sent: Some(sent),
+            pending: None,
+        },
     )
     .await
 }
@@ -1287,7 +1322,7 @@ async fn run_admitted_exec(
     command: &str,
     request: &ExecRequest,
     cancel: Option<watch::Receiver<bool>>,
-    pending: Option<&Mutex<Option<watch::Receiver<bool>>>>,
+    receipt: ExecReceipt<'_>,
 ) -> Result<ExecOutput, ExecError> {
     if !connection.is_open() {
         return Err(ExecError::Unreachable("the connection was lost".into()));
@@ -1348,7 +1383,7 @@ async fn run_admitted_exec(
             && matches!(error, ExecError::Cancelled | ExecError::TimedOut)
         {
             let resolution = unsent.defer_close();
-            if let Some(pending) = pending {
+            if let Some(pending) = receipt.pending {
                 *pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(resolution);
             }
             return Err(ExecError::Unresolved(
@@ -1356,6 +1391,9 @@ async fn run_admitted_exec(
             ));
         }
         return Err(error);
+    }
+    if let Some(sent) = receipt.sent {
+        sent.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let mut stream = unsent.start(request.stdin.clone(), request.atomic_stdin);
     let read = read_exec(&mut stream.stream.events, &stream.stream.closed, request);
@@ -1369,7 +1407,7 @@ async fn run_admitted_exec(
         Err(error) => matches!(error, ExecError::Cancelled | ExecError::TimedOut),
     };
     let state = stream.close(interrupt, request.atomic_stdin).await;
-    finish_admitted_exec(stream, request, result, state, interrupt, pending)
+    finish_admitted_exec(stream, request, result, state, interrupt, receipt.pending)
 }
 
 fn finish_admitted_exec(
@@ -1580,7 +1618,10 @@ impl BoundHostExec for SshBoundExec {
                 &remote_command(&request)?,
                 &request,
                 cancel,
-                Some(&self.pending),
+                ExecReceipt {
+                    pending: Some(&self.pending),
+                    sent: None,
+                },
             )
             .await?;
             if (!request.pins.is_empty() || !request.dispatch_pins.is_empty())
@@ -1602,7 +1643,7 @@ impl BoundHostExec for SshBoundExec {
                         &remote_command(&verify)?,
                         &verify,
                         None,
-                        None,
+                        ExecReceipt::default(),
                     )
                     .await?;
                     if checked.code == Some(0) {
@@ -2350,4 +2391,7 @@ mod tests;
 mod herdr_scan;
 mod journal_scan;
 mod tmux_scan;
-pub(crate) use tmux_scan::verified_tmux_attach;
+pub(crate) use tmux_scan::{
+    Attach, Guarded, attach_acknowledgement, attach_refusal, check_create_request,
+    verified_tmux_attach,
+};
