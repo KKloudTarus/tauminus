@@ -62,6 +62,8 @@ export interface SettingsMountProps {
   onOpenHostTools?: ((host: string) => void) | undefined;
   /** Shows a toast. */
   notify?: ((text: string) => void) | undefined;
+  /** Whether the OS provides a system tray. */
+  trayAvailable?: boolean;
 }
 
 /** The one place the dialog is mounted. Renders nothing while Settings is closed. */
@@ -74,6 +76,7 @@ export function SettingsMount({
   preflight,
   onOpenHostTools,
   notify,
+  trayAvailable = true,
 }: SettingsMountProps) {
   const request = useSyncExternalStore(controller.subscribe, () => controller.request);
   if (!request) return null;
@@ -88,6 +91,7 @@ export function SettingsMount({
       preflight={preflight}
       onOpenHostTools={onOpenHostTools}
       notify={notify}
+      trayAvailable={trayAvailable}
       {...(onChange ? { onChange } : {})}
     />
   );

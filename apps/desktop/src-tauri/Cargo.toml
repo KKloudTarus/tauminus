@@ -46,7 +46,8 @@ tauminus-mosh.workspace = true
 tauminus-forge.workspace = true
 tauminus-runtime.workspace = true
 # unstable: `Window::add_child`, the child webview the preview is (ADR 0046).
-tauri = { workspace = true, features = ["specta", "unstable"] }
+# tray-icon: the OS system tray for Close-to-tray and Show/Quit (spec 10-R11).
+tauri = { workspace = true, features = ["specta", "tray-icon", "unstable"] }
 tauri-specta.workspace = true
 tauri-plugin-dialog.workspace = true
 tauri-plugin-notification.workspace = true

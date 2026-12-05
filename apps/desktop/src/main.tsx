@@ -21,6 +21,7 @@ import {
   hostsClient,
   hostLinksClient,
   layoutClient,
+  lifecycleClient,
   linkOpener,
   projectsClient,
   recentsClient,
@@ -78,6 +79,7 @@ const shell = new AppShell({
   history: await historyClient(),
   projects: await projectsClient(),
   layout: await layoutClient(),
+  lifecycle: await lifecycleClient(),
   recents: await recentsClient(),
   forwards: await forwardsClient((host, rule) => ruleLabel(host, rule), {
     list: (host) => shell.hosts.getSnapshot().view.hosts.find((h) => h.id === host)?.forwards ?? [],

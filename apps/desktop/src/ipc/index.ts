@@ -17,6 +17,7 @@ import type { SessionInventoryClient } from "./inventory.ts";
 import type { ProjectsClient } from "./projects.ts";
 import type { WorkspacesClient } from "./workspaces.ts";
 import type { LayoutClient } from "./layout.ts";
+import type { LifecycleClient } from "./lifecycle.ts";
 import type { RecentsClient } from "./recents.ts";
 import type { SnippetsClient } from "./snippets.ts";
 import type { TriggersClient } from "./triggers.ts";
@@ -183,6 +184,12 @@ export {
   MAX_FLIPPED,
   tauriLayout,
 } from "./layout.ts";
+export {
+  type LifecycleClient,
+  type LifecycleEvent,
+  type LifecycleStatus,
+  tauriLifecycle,
+} from "./lifecycle.ts";
 export { type AgentsClient, tauriAgents } from "./agents.ts";
 export { type RecentsClient, tauriRecents } from "./recents.ts";
 export {
@@ -554,6 +561,15 @@ export async function sessionInventoryClient(): Promise<SessionInventoryClient> 
     return fake;
   }
   return (await import("./inventory.ts")).tauriSessionInventory();
+}
+
+/** Window lifecycle and system tray; the `e2e` build uses an in-memory fake. */
+export async function lifecycleClient(): Promise<LifecycleClient> {
+  if (import.meta.env.MODE === "e2e") {
+    const { FakeLifecycle } = await import("./fake-lifecycle.ts");
+    return new FakeLifecycle();
+  }
+  return (await import("./lifecycle.ts")).tauriLifecycle;
 }
 
 /** Passive project Inspector. The fake never calls host processes. */

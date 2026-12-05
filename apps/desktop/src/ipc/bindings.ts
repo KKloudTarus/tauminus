@@ -702,6 +702,13 @@ export const commands = {
 	fsRename: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_rename", { projectId, from, to, replace })),
 	/**  Copies a regular file inside a project root via staged atomic rename. */
 	fsCopy: (projectId: string, from: string, to: string, replace: boolean) => typedError<FsEntryView, CommandError>(__TAURI_INVOKE("fs_copy", { projectId, from, to, replace })),
+	appLifecycleStatus: () => __TAURI_INVOKE<LifecycleStatus>("app_lifecycle_status"),
+	appLifecycleWatch: (events: Channel<LifecycleEvent>) => __TAURI_INVOKE<void>("app_lifecycle_watch", { events }),
+	appWindowMinimize: () => typedError<null, CommandError>(__TAURI_INVOKE("app_window_minimize")),
+	appWindowToggleMaximize: () => typedError<boolean, CommandError>(__TAURI_INVOKE("app_window_toggle_maximize")),
+	appWindowCloseRequest: () => typedError<null, CommandError>(__TAURI_INVOKE("app_window_close_request")),
+	appWindowRestore: () => __TAURI_INVOKE<void>("app_window_restore"),
+	appQuitConfirm: () => __TAURI_INVOKE<void>("app_quit_confirm"),
 };
 
 /* Types */
@@ -1601,6 +1608,30 @@ export type LegacyReportView = {
 export type LegacySkipView = {
 	workspace: string,
 	why: string,
+};
+
+/**  Events pushed from Rust to the main webview over `app_lifecycle_watch`. */
+export type LifecycleEvent = 
+/**  Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit). */
+{ kind: "quitRequested" } | 
+/**  The main window was hidden into the tray. */
+{ kind: "hiddenToTray" } | 
+/**  The main window was restored from the tray. */
+{ kind: "restoredFromTray" } | 
+/**  The window maximized state changed. */
+{ kind: "maximizedChanged"; maximized: boolean };
+
+/**  Current tray and window lifecycle capabilities reported to the webview. */
+export type LifecycleStatus = {
+	/**  Whether the OS desktop provides a system tray icon. */
+	trayAvailable: boolean,
+	/**
+	 *  True on Linux when no system tray is available, so Close falls back to
+	 *  minimizing and Settings explains why.
+	 */
+	linuxTrayFallback: boolean,
+	/**  Whether the main window is currently maximized. */
+	maximized: boolean,
 };
 
 export type LineEndingSpec = "lf" | "crlf" | "cr";

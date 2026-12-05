@@ -207,4 +207,11 @@ const COMMANDS: &[&str] = &[
     "fs_create",
     "fs_rename",
     "fs_copy",
+    "app_lifecycle_status",
+    "app_lifecycle_watch",
+    "app_window_minimize",
+    "app_window_toggle_maximize",
+    "app_window_close_request",
+    "app_window_restore",
+    "app_quit_confirm",
 ];

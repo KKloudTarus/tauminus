@@ -22,6 +22,7 @@ mod inspector;
 mod inventory;
 mod ipc;
 mod layout;
+mod lifecycle;
 mod links;
 mod mosh;
 mod notices;
@@ -267,6 +268,13 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         fs::fs_create,
         fs::fs_rename,
         fs::fs_copy,
+        lifecycle::app_lifecycle_status::<tauri::Wry>,
+        lifecycle::app_lifecycle_watch,
+        lifecycle::app_window_minimize::<tauri::Wry>,
+        lifecycle::app_window_toggle_maximize::<tauri::Wry>,
+        lifecycle::app_window_close_request::<tauri::Wry>,
+        lifecycle::app_window_restore::<tauri::Wry>,
+        lifecycle::app_quit_confirm::<tauri::Wry>,
     ])
 }
 
@@ -847,6 +855,7 @@ fn manage_sync<R: tauri::Runtime>(
     };
     let state = sync::SyncState::new(service);
     sync::schedule(&state);
+    app.manage(lifecycle::LifecycleState::default());
     app.manage(state);
     saved
 }
@@ -915,6 +924,7 @@ pub fn run() -> anyhow::Result<()> {
                 downloads: app.path().download_dir().ok(),
             };
             install(app, paths);
+            lifecycle::setup_tray(app);
             let notifier = app.handle().clone();
             app.state::<notices::Notices>()
                 .set_show(Box::new(move |title, body| {
@@ -934,33 +944,17 @@ pub fn run() -> anyhow::Result<()> {
                 let this = window.clone();
                 window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        // Every request waits for the save: the first asks
-                        // the view to send its last change, writes what is
-                        // pending and then closes the window; a request made
-                        // meanwhile changes nothing.
+                        // Close hides to the tray by default, minimizes on Linux
+                        // without a tray, or asks Quit when configured (spec 10-R11).
                         api.prevent_close();
-                        let Some(asked) = handle.state::<workspaces::CloseGate>().begin() else {
-                            return;
-                        };
-                        let handle = handle.clone();
-                        let window = this.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if asked {
-                                handle
-                                    .state::<workspaces::CloseGate>()
-                                    .answered(workspaces::CLOSE_WAIT)
-                                    .await;
-                            }
-                            if let workspaces::WorkspacesState::Ready(workspaces) =
-                                &*handle.state::<workspaces::WorkspacesState>()
-                                && let Err(error) = workspaces.flush().await
-                            {
-                                tracing::warn!(%error, "the workspace could not be saved");
-                            }
-                            if let Err(error) = window.destroy() {
-                                tracing::warn!(%error, "the window could not be closed");
-                            }
-                        });
+                        lifecycle::handle_close_request(&handle, &this);
+                    }
+                    if let tauri::WindowEvent::Resized(_) = event
+                        && let Ok(maximized) = this.is_maximized()
+                    {
+                        handle
+                            .state::<lifecycle::LifecycleState>()
+                            .send(lifecycle::LifecycleEvent::MaximizedChanged { maximized });
                     }
                     if let tauri::WindowEvent::Focused(focused) = event {
                         handle.state::<notices::Notices>().set_focused(*focused);
