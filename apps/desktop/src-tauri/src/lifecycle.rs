@@ -127,26 +127,65 @@ pub(crate) const fn decide_minimize(
 /// Pure decision for whether the desktop environment offers a usable system tray.
 ///
 /// On macOS and Windows a tray is part of the OS shell. On Linux:
-/// - If a `StatusNotifier` display host is registered -> usable (`true`).
-/// - If a `StatusNotifier` watcher is running with **no** registered host
-///   (such as Kubuntu/KDE without a System Tray widget, where `xembedsniproxy`
-///   owns the `XEmbed` selection with an unnamed window) -> NOT usable (`false`),
-///   because `libappindicator` registers with the SNI watcher and displays nothing.
+/// - If a `StatusNotifier` display host is registered -> usable only when the
+///   desktop is not KDE/Plasma with its System Tray widget removed
+///   (`plasma_widget_confirmed`). Plasma 6 reports `IsStatusNotifierHostRegistered`
+///   as `true` even when no System Tray applet exists, so we require affirmative
+///   confirmation of a System Tray widget on KDE/Plasma.
+/// - If a `StatusNotifier` watcher is running with **no** registered host -> `false`.
 /// - Only when no SNI watcher exists at all does a standalone (non-proxy)
 ///   `XEmbed` tray selection owner count as usable.
 pub(crate) const fn detect_tray_host_available(
     is_linux: bool,
     sni: SniWatcherState,
     xembed: XEmbedTray,
+    plasma_widget_confirmed: bool,
 ) -> bool {
     if !is_linux {
         return true;
     }
     match sni {
-        SniWatcherState::HostRegistered => true,
+        SniWatcherState::HostRegistered => plasma_widget_confirmed,
         SniWatcherState::WatcherWithoutHost => false,
         SniWatcherState::Absent => matches!(xembed, XEmbedTray::Standalone),
     }
+}
+
+/// Checks whether a KDE Plasma `plasma-org.kde.plasma.desktop-appletsrc` config
+/// contains an active System Tray widget (`plugin=org.kde.plasma.systemtray`).
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "KDE Plasma System Tray widget check")
+)]
+pub(crate) fn plasma_has_system_tray_widget(appletsrc: &str) -> bool {
+    let mut in_applet_section = false;
+    for raw in appletsrc.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_applet_section = line.contains("[Applets][");
+            continue;
+        }
+        if in_applet_section && line == "plugin=org.kde.plasma.systemtray" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Outcome of an asynchronous tray probe before hiding the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "Linux async hide transition outcome")
+)]
+pub(crate) enum HideOutcome {
+    /// Tray host is usable; hide the window into the tray.
+    HideToTray,
+    /// Tray host is unavailable while the window is visible; minimize to taskbar.
+    Minimize,
+    /// Tray host disappeared while the window was already hidden in the tray;
+    /// caller MUST `show()` the window before `minimize()` to restore a taskbar entry.
+    ShowAndMinimize,
 }
 
 /// Returns `true` when an `XEmbed` selection owner's `WM_CLASS`, `WM_NAME`, or
@@ -328,6 +367,35 @@ fn xembed_tray_status() -> XEmbedTray {
     XEmbedTray::Standalone
 }
 
+#[cfg(target_os = "linux")]
+fn is_kde_plasma_session() -> bool {
+    if std::env::var_os("KDE_FULL_SESSION").is_some() {
+        return true;
+    }
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .ok()
+        .is_some_and(|desktop| desktop.to_ascii_lowercase().contains("kde"))
+}
+
+#[cfg(target_os = "linux")]
+fn plasma_widget_confirmed() -> bool {
+    if !is_kde_plasma_session() {
+        return true;
+    }
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+        });
+    let Some(path) = config_root.map(|dir| dir.join("plasma-org.kde.plasma.desktop-appletsrc"))
+    else {
+        return false;
+    };
+    std::fs::read_to_string(path)
+        .map(|content| plasma_has_system_tray_widget(&content))
+        .unwrap_or(false)
+}
+
 /// Probes whether the current OS session provides a usable tray host.
 pub(crate) fn probe_tray_host() -> bool {
     #[cfg(target_os = "linux")]
@@ -347,11 +415,16 @@ pub(crate) fn probe_tray_host() -> bool {
         } else {
             XEmbedTray::Absent
         };
-        detect_tray_host_available(true, sni, xembed)
+        let plasma_ok = if matches!(sni, SniWatcherState::HostRegistered) {
+            plasma_widget_confirmed()
+        } else {
+            false
+        };
+        detect_tray_host_available(true, sni, xembed, plasma_ok)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        detect_tray_host_available(false, SniWatcherState::Absent, XEmbedTray::Absent)
+        detect_tray_host_available(false, SniWatcherState::Absent, XEmbedTray::Absent, true)
     }
 }
 
@@ -446,6 +519,8 @@ pub(crate) struct LifecycleState {
     linux_tray_fallback: AtomicBool,
     in_tray: AtomicBool,
     quitting: AtomicBool,
+    /// Serializes asynchronous Linux hide probes so rapid Close actions never overlap.
+    hide_probe_in_flight: AtomicBool,
     /// Set when Quit is requested before the main webview registers its channel,
     /// so confirmation is never bypassed during startup.
     pending_quit: AtomicBool,
@@ -515,6 +590,40 @@ impl LifecycleState {
     /// Marks the app as quitting. Returns `true` on the first call only.
     pub(crate) fn begin_quit(&self) -> bool {
         !self.quitting.swap(true, Ordering::SeqCst)
+    }
+
+    /// Acquires the single-flight hide-probe slot. Returns `false` if a probe is already running.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        allow(dead_code, reason = "Linux hide probe serialization")
+    )]
+    pub(crate) fn begin_hide_probe(&self) -> bool {
+        !self.hide_probe_in_flight.swap(true, Ordering::SeqCst)
+    }
+
+    /// Releases the single-flight hide-probe slot.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        allow(dead_code, reason = "Linux hide probe serialization")
+    )]
+    pub(crate) fn end_hide_probe(&self) {
+        self.hide_probe_in_flight.store(false, Ordering::SeqCst);
+    }
+
+    /// Resolves the outcome of a hide-to-tray probe, guaranteeing that an
+    /// already-hidden window is shown before minimizing if the tray disappeared.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        allow(dead_code, reason = "Linux hide probe transition")
+    )]
+    pub(crate) fn resolve_hide_probe(&self, probe_ok: bool) -> HideOutcome {
+        if probe_ok {
+            HideOutcome::HideToTray
+        } else if self.set_tray_status(false, true) {
+            HideOutcome::ShowAndMinimize
+        } else {
+            HideOutcome::Minimize
+        }
     }
 
     /// Registers the main webview's event channel and flushes any Quit request
@@ -696,21 +805,33 @@ pub(crate) fn hide_to_tray<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindo
 }
 
 /// Hides the window to tray, verifying Linux tray availability off the UI thread
-/// with a bounded timeout so an unresponsive D-Bus watcher never stalls the UI.
+/// with a bounded timeout and single-flight serialization so rapid Close actions
+/// never race or strand a hidden window without a taskbar entry.
 fn hide_to_tray_or_minimize<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
     #[cfg(target_os = "linux")]
     {
+        if !app.state::<LifecycleState>().begin_hide_probe() {
+            return;
+        }
         let app = app.clone();
         let window = window.clone();
         tauri::async_runtime::spawn(async move {
             let available = probe_with_timeout(probe_tray_host, TRAY_PROBE_TIMEOUT).await;
             let lifecycle = app.state::<LifecycleState>();
-            if available {
-                hide_to_tray(&app, &window);
-            } else {
-                let _ = lifecycle.set_tray_status(false, true);
-                if let Err(error) = window.minimize() {
-                    tracing::warn!(%error, "could not minimize window on tray fallback");
+            let outcome = lifecycle.resolve_hide_probe(available);
+            lifecycle.end_hide_probe();
+            match outcome {
+                HideOutcome::HideToTray => hide_to_tray(&app, &window),
+                HideOutcome::ShowAndMinimize => {
+                    let _ = window.show();
+                    if let Err(error) = window.minimize() {
+                        tracing::warn!(%error, "could not minimize recovered window");
+                    }
+                }
+                HideOutcome::Minimize => {
+                    if let Err(error) = window.minimize() {
+                        tracing::warn!(%error, "could not minimize window on tray fallback");
+                    }
                 }
             }
         });
@@ -947,53 +1068,112 @@ mod tests {
     }
 
     #[test]
-    fn linux_tray_availability_rejects_kde_watcher_without_host_even_with_unnamed_xembed_owner() {
+    fn linux_tray_availability_rejects_plasma6_without_widget_and_kde_watcher_without_host() {
         // Non-Linux OSes provide a native shell tray.
         assert!(detect_tray_host_available(
             false,
             SniWatcherState::Absent,
-            XEmbedTray::Absent
+            XEmbedTray::Absent,
+            false
         ));
-        // Linux with a registered StatusNotifier host.
+        // Linux with a registered StatusNotifier host and confirmed display (GNOME/Waybar or Plasma with widget).
         assert!(detect_tray_host_available(
             true,
             SniWatcherState::HostRegistered,
-            XEmbedTray::Absent
+            XEmbedTray::Absent,
+            true
+        ));
+        // Plasma 6 where watcher reports IsStatusNotifierHostRegistered = true,
+        // but the System Tray widget was removed (plasma_widget_confirmed = false).
+        assert!(!detect_tray_host_available(
+            true,
+            SniWatcherState::HostRegistered,
+            XEmbedTray::Absent,
+            false
         ));
         // Kubuntu/KDE without a System Tray widget: SNI watcher exists without a host,
         // and xembedsniproxy owns _NET_SYSTEM_TRAY_S0 with an unnamed window.
         assert!(!detect_tray_host_available(
             true,
             SniWatcherState::WatcherWithoutHost,
-            XEmbedTray::Standalone
+            XEmbedTray::Standalone,
+            false
         ));
         assert!(!detect_tray_host_available(
             true,
             SniWatcherState::WatcherWithoutHost,
-            XEmbedTray::SniProxy
+            XEmbedTray::SniProxy,
+            false
         ));
         // Standalone XEmbed tray when no SNI watcher is running.
         assert!(detect_tray_host_available(
             true,
             SniWatcherState::Absent,
-            XEmbedTray::Standalone
+            XEmbedTray::Standalone,
+            false
         ));
         // No SNI watcher and only an XEmbed proxy or no tray at all.
         assert!(!detect_tray_host_available(
             true,
             SniWatcherState::Absent,
-            XEmbedTray::SniProxy
+            XEmbedTray::SniProxy,
+            false
         ));
         assert!(!detect_tray_host_available(
             true,
             SniWatcherState::Absent,
-            XEmbedTray::Absent
+            XEmbedTray::Absent,
+            false
         ));
+
+        let with_tray = "[Containments][2][Applets][8]\nplugin=org.kde.plasma.systemtray\n";
+        let without_tray = "[Containments][2][Applets][4]\nplugin=org.kde.plasma.digitalclock\n";
+        assert!(plasma_has_system_tray_widget(with_tray));
+        assert!(!plasma_has_system_tray_widget(without_tray));
+        assert!(!plasma_has_system_tray_widget(""));
 
         assert!(is_xembed_proxy_window("xembedsniproxy\0xembedsniproxy\0"));
         assert!(is_xembed_proxy_window("XEmbedSNIProxy"));
         assert!(!is_xembed_proxy_window("trayer\0panel\0"));
         assert!(!is_xembed_proxy_window(""));
+    }
+
+    #[test]
+    fn hide_probe_serializes_rapid_requests_and_recovers_hidden_window_on_subsequent_failure() {
+        let state = LifecycleState::default();
+        assert!(!state.set_tray_status(true, false));
+
+        // First probe acquires the single-flight slot; an overlapping probe is rejected.
+        assert!(state.begin_hide_probe());
+        assert!(!state.begin_hide_probe());
+        assert_eq!(state.resolve_hide_probe(true), HideOutcome::HideToTray);
+        state.end_hide_probe();
+
+        // First close hid the window into the tray.
+        state.set_in_tray(true);
+
+        // Next probe fails after tray disappears: must ShowAndMinimize so the window
+        // returns to the taskbar rather than minimizing while still hidden.
+        let (channel, seen) = capture_channel();
+        state.set_channel(channel);
+        assert!(state.begin_hide_probe());
+        assert_eq!(
+            state.resolve_hide_probe(false),
+            HideOutcome::ShowAndMinimize
+        );
+        state.end_hide_probe();
+        assert!(!state.in_tray());
+        assert!(!state.tray_available());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                LifecycleEvent::RestoredFromTray,
+                LifecycleEvent::TrayAvailabilityChanged {
+                    tray_available: false,
+                    linux_tray_fallback: true,
+                },
+            ]
+        );
     }
 
     #[test]

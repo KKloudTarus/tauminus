@@ -998,5 +998,45 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
     });
     expect(failedAfterStop.keeping).toHaveLength(0);
     expect(failedAfterStop.unknown).toHaveLength(0);
+
+    // Conversely, a failed FIRST inventory scan (`scannedMs: null`, no prior
+    // successful scan) must NOT discard a positive tmux result from the current connection.
+    const failedFirstScanHost: HostView = makeHost("h-first-fail", "first-fail-tmux");
+    const failedFirstImpact = computeQuitImpact({
+      tabs: [],
+      specOf: () => undefined,
+      hosts: [failedFirstScanHost],
+      links: new Map<string, LinkView>([
+        ["h-first-fail", { kind: "connected", runtimes: ["tmux"], observedMs: 1_000 }],
+      ]),
+      inventory: new Map([
+        [
+          "h-first-fail",
+          {
+            scanning: false,
+            error: undefined,
+            view: {
+              scanning: false,
+              scannedMs: null,
+              runtimes: [],
+              sessions: [],
+              skipped: 0,
+              unassigned: null,
+              new: 0,
+              failure: {
+                kind: "timeout",
+                message: "first scan timed out",
+                atMs: 1_500,
+              },
+            },
+          },
+        ],
+      ]),
+      activeForwards: 0,
+      transfers: [],
+    });
+    expect(failedFirstImpact.keeping).toEqual([
+      { hostId: "h-first-fail", hostName: "first-fail-tmux", runtime: "tmux" },
+    ]);
   });
 });
