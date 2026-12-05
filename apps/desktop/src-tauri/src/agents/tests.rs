@@ -288,7 +288,8 @@ mod runtime {
     struct Tmux {
         next: AtomicU8,
         starts: Mutex<Vec<(HostRef, AgentTmuxStart)>>,
-        keys: Mutex<Vec<(SessionKey, CancelKey)>>,
+        keys: Mutex<Vec<(SessionKey, Option<PaneId>, CancelKey)>>,
+        ended: Mutex<Vec<SessionKey>>,
     }
 
     impl AgentTmux for Tmux {
@@ -310,7 +311,8 @@ mod runtime {
                         RuntimeId::parse(&format!("${id}")).unwrap(),
                     ),
                     witness: 1_700_000_100,
-                    pane: Some(PaneId(0)),
+                    // Each session has a pane of its own: `%10`, `%20`, ...
+                    pane: Some(PaneId(u32::from(id) * 10)),
                 })
             })
         }
@@ -318,17 +320,18 @@ mod runtime {
         fn send_key<'a>(
             &'a self,
             session: &'a SessionKey,
-            _pane: Option<PaneId>,
+            pane: Option<PaneId>,
             key: CancelKey,
         ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
-            self.keys.lock().unwrap().push((session.clone(), key));
+            self.keys.lock().unwrap().push((session.clone(), pane, key));
             Box::pin(async { Ok(()) })
         }
 
         fn discard<'a>(
             &'a self,
-            _session: &'a SessionKey,
+            session: &'a SessionKey,
         ) -> BoxFuture<'a, Result<(), AgentRuntimeError>> {
+            self.ended.lock().unwrap().push(session.clone());
             Box::pin(async { Ok(()) })
         }
 
@@ -622,19 +625,61 @@ mod runtime {
     }
 
     #[test]
-    fn a_cancel_by_key_sends_the_agents_cancel_key_to_that_session_only() {
-        let (app, _scratch, tmux, _events) = app("agent-cancel");
+    fn a_cancel_by_key_sends_the_agents_cancel_key_to_that_session_s_pane_only() {
+        let (app, _scratch, tmux, events) = app("agent-cancel");
         let claude = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        let codex = call(&app, "agent_start", start_request("codex", "web-app")).unwrap();
         let unknown =
             json!({ "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$42" });
 
         call(&app, "agent_cancel", json!({ "key": claude })).unwrap();
+        call(&app, "agent_cancel", json!({ "key": codex })).unwrap();
         let gone = call(&app, "agent_cancel", json!({ "key": unknown })).unwrap_err();
         assert_eq!(gone["code"], "not_found");
-        let keys = tmux.keys.lock().unwrap();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].0.runtime_id.as_str(), "$1");
-        assert_eq!(keys[0].1, CancelKey::Escape);
+        {
+            // Exactly the key, to exactly the pane each agent was started in.
+            let keys = tmux.keys.lock().unwrap();
+            let sent: Vec<_> = keys
+                .iter()
+                .map(|(session, pane, key)| (session.runtime_id.as_str().to_owned(), *pane, *key))
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    ("$1".to_owned(), Some(PaneId(10)), CancelKey::Escape),
+                    ("$2".to_owned(), Some(PaneId(20)), CancelKey::Escape),
+                ]
+            );
+        }
+        // A cancel is a key and not an end: no session was ended, and both rows
+        // are still listed.
+        assert_eq!(*tmux.ended.lock().unwrap(), []);
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        let seen = wait_for(&events, |seen| !seen.is_empty());
+        let rows = seen[0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for key in [&claude, &codex] {
+            assert!(rows.iter().any(|row| &row["key"] == key));
+        }
+    }
+
+    #[test]
+    fn a_cancel_of_an_agent_with_no_known_cancel_key_says_why_and_sends_nothing() {
+        let (app, _scratch, tmux, _events) = app("agent-cancel-custom");
+        let mut request = start_request("custom", "web-app");
+        request["request"]["executable"] = json!("/opt/agent/run");
+        let custom = call(&app, "agent_start", request).unwrap();
+        let error = call(&app, "agent_cancel", json!({ "key": custom })).unwrap_err();
+        assert_eq!(error["code"], "unsupported");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("no known cancel key"),
+            "{error}"
+        );
+        assert_eq!(*tmux.keys.lock().unwrap(), []);
+        assert_eq!(*tmux.ended.lock().unwrap(), []);
     }
 
     #[tokio::test]
