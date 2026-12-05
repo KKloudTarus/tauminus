@@ -11,7 +11,8 @@ use thiserror::Error;
 
 use crate::connections::{DialPermit, Login};
 use crate::ports::{
-    ConnectError, Credentials, OutputSink, Prompter, ScriptOutcome, SshConnector, TerminalStream,
+    ConnectError, Credentials, KeyReplacement, OutputSink, Prompter, ScriptOutcome, SshConnector,
+    TerminalStream,
 };
 use crate::session::{SessionError, SessionManager};
 
@@ -44,17 +45,25 @@ impl SshSessions {
         }
     }
 
-    /// Connects, authenticates, and starts a shell, then streams its output to
-    /// `sink`. A slot is reserved before any network work, so a full session
-    /// table fails fast and never leaves a half-open connection.
-    pub async fn open(
+    /// Signs in to `login` once and closes the connection: the test of a
+    /// host before it is saved. `replace` is the changed host key the user
+    /// chose to replace, as [`SshConnector::probe`] takes it.
+    ///
+    /// # Errors
+    /// Why the sign-in failed.
+    pub async fn probe(
         &self,
-        target: &SshTarget,
-        size: TerminalSize,
-        sink: impl OutputSink,
+        login: &Login,
         prompter: Arc<dyn Prompter>,
-    ) -> Result<SessionId, SshOpenError> {
-        self.open_with(target, size, sink, prompter, Arc::default())
+        replace: Option<&KeyReplacement>,
+    ) -> Result<(), ConnectError> {
+        self.connector
+            .probe(
+                &login.target,
+                prompter,
+                Arc::clone(&login.credentials),
+                replace,
+            )
             .await
     }
 
@@ -72,30 +81,14 @@ impl SshSessions {
             .await
     }
 
-    /// As [`SshSessions::open`], with a vault identity's credentials.
-    pub async fn open_with(
-        &self,
-        target: &SshTarget,
-        size: TerminalSize,
-        sink: impl OutputSink,
-        prompter: Arc<dyn Prompter>,
-        credentials: Arc<Credentials>,
-    ) -> Result<SessionId, SshOpenError> {
-        self.open_for(
-            target,
-            sink,
-            None,
-            self.connector
-                .connect_with(target, size, prompter, credentials),
-        )
-        .await
-    }
-
+    /// Reserves a slot before any network work, so a full session table
+    /// fails fast and never leaves a half-open connection, then streams the
+    /// shell's output to `sink`.
     async fn open_for(
         &self,
         target: &SshTarget,
         sink: impl OutputSink,
-        host: Option<SavedHost>,
+        host: SavedHost,
         connect: impl Future<Output = Result<TerminalStream, ConnectError>>,
     ) -> Result<SessionId, SshOpenError> {
         let slot = self.sessions.reserve()?;
@@ -106,7 +99,7 @@ impl SshSessions {
             sink,
             SessionMeta {
                 kind: SessionKind::Ssh,
-                host,
+                host: Some(host),
                 transfers: target.session.encoding == Encoding::Utf8,
             },
         ))
@@ -123,7 +116,7 @@ impl SshSessions {
         prompter: Arc<dyn Prompter>,
     ) -> Result<SessionId, SshOpenError> {
         let target = &login.target;
-        self.open_for(target, sink, Some(login.saved()), async {
+        self.open_for(target, sink, login.saved(), async {
             let connection = dial
                 .connect(
                     login,
@@ -249,7 +242,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_saved_host_s_session_records_its_login_and_an_ad_hoc_one_none() {
+    async fn a_saved_host_s_session_records_its_login() {
         let manager = Arc::new(SessionManager::new(SessionConfig::default()));
         let ssh = SshSessions::new(Arc::new(Shells(None)), Arc::clone(&manager));
         let connections = Connections::new(Arc::new(Shells(None)));
@@ -265,11 +258,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(manager.meta(id).unwrap().host, Some(saved.saved()));
-        let ad_hoc = ssh
-            .open(&saved.target, TerminalSize::default(), Quiet, prompter())
-            .await
-            .unwrap();
-        assert_eq!(manager.meta(ad_hoc).unwrap().host, None);
     }
 
     #[tokio::test]
