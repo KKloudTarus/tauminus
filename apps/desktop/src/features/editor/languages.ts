@@ -30,6 +30,9 @@ export interface Language {
   readonly label: string;
 }
 
+/** No grammar: a file of no known type, or one whose package did not load. */
+export const PLAIN: Language = { id: "plain", label: "Plain text" };
+
 const LABELS: Readonly<Record<LanguageId, string>> = {
   typescript: "TypeScript",
   tsx: "TypeScript JSX",

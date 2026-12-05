@@ -190,6 +190,12 @@ function DocumentView({
           {text.readOnly}
         </p>
       )}
+      {doc.plainBecause !== undefined && (
+        <p className="tm-editor-banner" role="note">
+          <Warning />
+          {doc.plainBecause}
+        </p>
+      )}
       {doc.error !== undefined && (
         <div className="tm-editor-banner tm-editor-banner-err" role="alert">
           <Warning />

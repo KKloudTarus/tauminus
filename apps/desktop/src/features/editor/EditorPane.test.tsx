@@ -17,6 +17,7 @@ import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { InspectorClient } from "@/ipc/inspector.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 
+import type * as Chunk from "./codemirror.ts";
 import { EditorStore, type EditorFiles, type Navigator, type OpenRequest } from "./editor-store.ts";
 import { EditorPane } from "./EditorPane.tsx";
 
@@ -27,7 +28,7 @@ afterEach(() => {
 
 const SOURCE = "function a() {\n  if (b) {\n    c();\n  }\n}\n";
 
-async function fixture() {
+async function fixture(load?: () => Promise<typeof Chunk>) {
   const files = new FakeProjectFilesClient();
   await files.create("p", "src", "dir");
   await files.write("p", "src/app.ts", SOURCE);
@@ -59,7 +60,7 @@ async function fixture() {
     clipboard: undefined,
   });
   shells.push(shell);
-  const store = new EditorStore();
+  const store = new EditorStore(load);
   const request = (path: string, projectId = "p"): OpenRequest => ({
     projectId,
     projectName: projectId === "p" ? "Work" : "Other",
@@ -264,6 +265,83 @@ it("closing with unsaved text asks Keep editing, Discard, or Save and close", as
     .element(page.getByRole("region", { name: "Editor: notes.txt" }))
     .not.toBeInTheDocument();
   expect(focusPane).toHaveBeenCalledTimes(3);
+});
+
+it("Save and close keeps the editor, and the text, when more is typed while it writes", async () => {
+  const f = await fixture();
+  await render(<Mounted f={f} />);
+  const focusPane = vi.spyOn(f.shell, "focusActivePane");
+  let finish!: () => void;
+  vi.mocked(f.client.write).mockImplementationOnce(
+    (project, _scope, path, text) =>
+      new Promise((resolve) => {
+        finish = () => resolve(f.files.write(project, path, text));
+      }),
+  );
+  f.store.open(f.request("src/app.ts"));
+  await toEnd("src/app.ts");
+  await userEvent.keyboard("// one");
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("button", { name: "Save and close" }).click();
+  await expect.element(page.getByText("Saving", { exact: true })).toBeVisible();
+  // The write is slow; the user goes on typing.
+  await toEnd("src/app.ts");
+  await userEvent.keyboard(" two");
+  finish();
+  await expect.element(page.getByText("Unsaved", { exact: true })).toBeVisible();
+  expect(await f.text("src/app.ts")).toBe(`${SOURCE}// one`);
+  expect((await viewOf("src/app.ts")).state.doc.toString()).toBe(`${SOURCE}// one two`);
+  await expect.element(textbox("src/app.ts")).toHaveFocus();
+  expect(focusPane).not.toHaveBeenCalled();
+
+  // The same while opening another file: the other file waits for the next open.
+  let again!: () => void;
+  vi.mocked(f.client.write).mockImplementationOnce(
+    (project, _scope, path, text) =>
+      new Promise((resolve) => {
+        again = () => resolve(f.files.write(project, path, text));
+      }),
+  );
+  f.store.open(f.request("notes.txt"));
+  await page.getByRole("button", { name: "Save and close" }).click();
+  await toEnd("src/app.ts");
+  await userEvent.keyboard(" three");
+  again();
+  await expect.element(page.getByText("Unsaved", { exact: true })).toBeVisible();
+  expect(f.store.getSnapshot().docs.get("p")?.path).toBe("src/app.ts");
+  expect(await f.text("src/app.ts")).toBe(`${SOURCE}// one two`);
+  expect((await viewOf("src/app.ts")).state.doc.toString()).toBe(`${SOURCE}// one two three`);
+});
+
+it("a language that fails to load after editing leaves the text shown, editable and savable", async () => {
+  let fail!: (error: Error) => void;
+  const f = await fixture(async () => ({
+    ...(await import("./codemirror.ts")),
+    languageEffect: () =>
+      new Promise((_resolve, reject) => {
+        fail = reject;
+      }),
+  }));
+  const view = await render(<Mounted f={f} />);
+  f.store.open(f.request("src/app.ts"));
+  await toEnd("src/app.ts");
+  await userEvent.keyboard("// typed");
+  fail(new Error("Failed to fetch dynamically imported module"));
+  const editor = page.getByRole("region", { name: "Editor: src/app.ts" });
+  await expect
+    .element(editor.getByRole("note"))
+    .toMatchTextContent("TypeScript highlighting could not load.");
+  await expect.element(editor.getByLabelText("Editor status")).toMatchTextContent(/^Plain text/u);
+  expect((await viewOf("src/app.ts")).state.doc.toString()).toBe(`${SOURCE}// typed`);
+  // Away and back, it is still there, and it saves.
+  await view.rerender(<Mounted f={f} projectId="q" />);
+  await expect.element(editor).not.toBeInTheDocument();
+  await view.rerender(<Mounted f={f} projectId="p" />);
+  const back = await toEnd("src/app.ts");
+  expect(back.state.doc.toString()).toBe(`${SOURCE}// typed`);
+  await userEvent.keyboard(`{${mod()}>}s{/${mod()}}`);
+  await expect.poll(() => f.text("src/app.ts")).toBe(`${SOURCE}// typed`);
+  await expect.element(editor.getByText(/^Saved \d\d:\d\d$/u)).toBeVisible();
 });
 
 it("opening another file over unsaved text asks first", async () => {

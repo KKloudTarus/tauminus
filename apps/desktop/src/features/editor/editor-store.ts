@@ -15,7 +15,7 @@ import type { LineEndingSpec, MetadataReasonSpec } from "@/ipc/project-files.ts"
 
 // The editor chunk's shape; its code arrives with `import()` below.
 import type * as Chunk from "./codemirror.ts";
-import { type Indent, type Language, detectIndent, languageOf } from "./languages.ts";
+import { type Indent, type Language, PLAIN, detectIndent, languageOf } from "./languages.ts";
 
 type Editor = typeof Chunk;
 
@@ -65,6 +65,8 @@ export interface EditorDoc {
   readonly savedAt?: number;
   /** Why the last save failed. A save that succeeds clears it. */
   readonly error?: string | undefined;
+  /** Why the file shows as plain text: its language package did not load. */
+  readonly plainBecause?: string;
   /** Counts opens, so a view never shows another open's state. */
   readonly generation: number;
 }
@@ -253,15 +255,40 @@ export class EditorStore {
       this.#states.set(projectId, state);
       this.#saved.set(projectId, state.doc);
       this.#doc(projectId, { body }, generation);
-      if (language.id !== "plain") {
-        const effect = await editor.languageEffect(language.id);
-        if (current()) this.#apply(projectId, effect);
-      }
+      if (language.id !== "plain") void this.#highlight(projectId, editor, language, generation);
     } catch (error) {
       if (current())
         this.#doc(
           projectId,
           { body: { kind: "none", reason: message(error, "The file could not be read.") } },
+          generation,
+        );
+    }
+  }
+
+  /**
+   * Loads the language package and applies it. The text is editable meanwhile,
+   * so a package that fails to load leaves the document as plain text, still
+   * shown and savable, and says why.
+   */
+  async #highlight(
+    projectId: string,
+    editor: Editor,
+    language: Language,
+    generation: number,
+  ): Promise<void> {
+    const current = () => this.#snapshot.docs.get(projectId)?.generation === generation;
+    try {
+      const effect = await editor.languageEffect(language.id);
+      if (current()) this.#apply(projectId, effect);
+    } catch {
+      if (current())
+        this.#doc(
+          projectId,
+          {
+            language: PLAIN,
+            plainBecause: `${language.label} highlighting could not load. The file shows as plain text; editing and saving still work.`,
+          },
           generation,
         );
     }
@@ -386,7 +413,8 @@ export class EditorStore {
   /**
    * The answer to the unsaved question. Keep editing stays. Discard drops the
    * text. Save and close writes it first and stays, text and all, if the
-   * write fails. Then the editor closes, or opens the file that asked.
+   * write fails or the text changed while it ran. Then the editor closes, or
+   * opens the file that asked.
    */
   async answer(choice: "keep" | "discard" | "save"): Promise<Answer> {
     const asking = this.#snapshot.asking;
@@ -395,7 +423,14 @@ export class EditorStore {
     const next = this.#next.get(projectId);
     this.#next.delete(projectId);
     this.#set({ asking: undefined });
-    if (choice === "keep" || (choice === "save" && !(await this.save(projectId)))) return "kept";
+    if (choice === "keep") return "kept";
+    if (choice === "save") {
+      const generation = this.#snapshot.docs.get(projectId)?.generation;
+      if (!(await this.save(projectId))) return "kept";
+      // Text typed while the write ran is not in the file: it stays, with the editor.
+      const doc = this.#snapshot.docs.get(projectId);
+      if (!doc || doc.generation !== generation || doc.dirty) return "kept";
+    }
     if (next) {
       this.#replace(next);
       return "replaced";
