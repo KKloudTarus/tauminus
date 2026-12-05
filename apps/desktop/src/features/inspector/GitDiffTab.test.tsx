@@ -285,6 +285,113 @@ it.each([
   await checkCopy(true, true);
 });
 
+it.each(["forward", "backward"])(
+  "copies %s from a unified deleted widget across virtualized lines",
+  async (direction) => {
+    const git = new FakeGitClient();
+    const tail = Array.from({ length: 250 }, (_, i) => ({
+      kind: "context" as const,
+      oldLine: i + 4,
+      newLine: i + 3,
+      text: "unchanged " + i,
+      noNewline: false,
+    }));
+    const hunks: GitDiffHunkView[] = [
+      {
+        header: "@@ -1,253 +1,252 @@",
+        oldStart: 1,
+        newStart: 1,
+        oldCount: 253,
+        newCount: 252,
+        lines: [
+          { kind: "context", oldLine: 1, newLine: 1, text: "// start", noNewline: false },
+          {
+            kind: "deletion",
+            oldLine: 2,
+            newLine: null,
+            text: "const deletedFirst = 1;",
+            noNewline: false,
+          },
+          {
+            kind: "deletion",
+            oldLine: 3,
+            newLine: null,
+            text: "const deletedSecond = 2;",
+            noNewline: false,
+          },
+          {
+            kind: "addition",
+            oldLine: null,
+            newLine: 2,
+            text: "let replacement = 0;",
+            noNewline: false,
+          },
+          ...tail,
+        ],
+      },
+      {
+        header: "@@ -500 +499 @@",
+        oldStart: 500,
+        newStart: 499,
+        oldCount: 1,
+        newCount: 1,
+        lines: [
+          { kind: "deletion", oldLine: 500, newLine: null, text: "before", noNewline: false },
+          { kind: "addition", oldLine: null, newLine: 499, text: "finish", noNewline: false },
+        ],
+      },
+    ];
+    vi.spyOn(git, "diff").mockResolvedValue({
+      path: "widget.ts",
+      origPath: null,
+      content: { kind: "patch", hunks, stats: { binary: false, additions: 2, deletions: 3 } },
+    });
+    const view = await render(
+      <div style={{ height: 320, width: 640 }}>
+        <GitDiffTab git={git} project="p" path="widget.ts" />
+        <textarea aria-label="Paste target" />
+      </div>,
+    );
+    const panel = view.getByRole("region", { name: "Diff for widget.ts" }).element();
+    const endpoint = (deleted: boolean) =>
+      vi.waitFor(() => {
+        panel.scrollTop = deleted ? 0 : panel.scrollHeight;
+        const selector = deleted
+          ? "section:first-of-type .cm-deletedChunk .cm-deletedLine:nth-child(2) del span"
+          : "section:last-of-type .cm-line";
+        const element = [...panel.querySelectorAll(selector)].find(
+          (el) => el.textContent === (deleted ? "const" : "finish"),
+        );
+        expect(element).toBeDefined();
+        return document.createTreeWalker(element!, NodeFilter.SHOW_TEXT).nextNode()!;
+      });
+    const selection = document.getSelection()!;
+    const forward = direction === "forward";
+    const anchor = await endpoint(forward);
+    selection.collapse(anchor, 2);
+    const focus = await endpoint(!forward);
+    selection.extend(focus, 2);
+    expect(selection.anchorNode).toBe(anchor);
+    expect(panel.querySelectorAll(".cm-line").length).toBeLessThan(tail.length);
+    await userEvent.keyboard("{Control>}c{/Control}");
+    const paste = view.getByRole("textbox", { name: "Paste target" });
+    await paste.click();
+    await userEvent.keyboard("{Control>}v{/Control}");
+    await expect
+      .element(paste)
+      .toHaveValue(
+        [
+          "nst deletedSecond = 2;",
+          "let replacement = 0;",
+          ...tail.map((line) => line.text),
+          hunks[1]!.header,
+          "before",
+          "fi",
+        ].join("\n"),
+      );
+  },
+);
+
 it.each(["unified", "split"])(
   "preserves Git's exact blank and newline-only records in %s mode",
   async (mode) => {

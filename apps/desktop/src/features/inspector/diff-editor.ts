@@ -125,7 +125,8 @@ export async function mountDiff(
     }
     const code = element.closest("code");
     const deleted = element.closest<HTMLElement>(".cm-deletedChunk > .cm-deletedLine");
-    const editor = EditorView.findFromDOM(element);
+    const editorRoot = element.closest<HTMLElement>(".cm-editor");
+    const editor = editorRoot && EditorView.findFromDOM(editorRoot);
     let row: number, column: number;
     if (code || deleted) {
       const line = code ?? deleted!;
@@ -256,6 +257,22 @@ export async function mountDiff(
     },
     { signal },
   );
+  function pinDeletedAnchor() {
+    const selection = document.getSelection();
+    const anchor = selection?.anchorNode;
+    const element = anchor instanceof HTMLElement ? anchor : anchor?.parentElement;
+    const widget = element?.closest<HTMLElement>(".cm-deletedChunk");
+    const root = widget?.closest<HTMLElement>(".cm-editor");
+    const editor = root && EditorView.findFromDOM(root);
+    // CodeMirror can otherwise recycle this widget inside a still-mounted
+    // hunk as the viewport moves, collapsing the browser's original anchor.
+    if (widget && editor && parent.contains(widget)) {
+      const pos = editor.posAtDOM(widget);
+      if (editor.state.selection.main.head !== pos) editor.dispatch({ selection: { anchor: pos } });
+    }
+  }
+  document.addEventListener("selectionchange", pinDeletedAnchor, { signal });
+  parent.closest(".git-diff-tab")?.addEventListener("scroll", pinDeletedAnchor, { signal });
   const observer = new IntersectionObserver(
     (entries) => {
       for (const { target, isIntersecting } of entries) {
