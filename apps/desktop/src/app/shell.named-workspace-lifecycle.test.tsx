@@ -177,3 +177,50 @@ it("counts retained shells in Quit and update Restart, then removes an exited sh
   await expect.element(restart.getByText(/1 local terminal and agent tab stop/u)).toBeVisible();
   expect(app.quitImpact().localTabs).toBe(1);
 });
+
+it("counts each opening of the same saved local tab once, including its split panes", async () => {
+  const store = fakeWorkspace();
+  makeShell(fakeHosts(), fakeSessions);
+  await app.restoreWorkspace(store);
+  const view = await render(<Root shell={app} />);
+  await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe("running"));
+  const pane = { kind: "pane", launch: { kind: "local" } } as const;
+  await store.saveNamed("Pair", {
+    activeTab: "pair",
+    tabs: [
+      {
+        id: "pair",
+        hostId: null,
+        projectId: "home",
+        title: "Pair",
+        kind: "terminal",
+        tree: { kind: "split", direction: "row", sizes: [1, 1], children: [pane, pane] },
+      },
+    ],
+  });
+  const openPair = async () => {
+    app.setWorkspaceAction("open");
+    await view.getByRole("button", { name: "Open", exact: true }).click();
+    await vi.waitFor(() => {
+      expect(app.getState().workspaceAction).toBeUndefined();
+      const statuses: string[] = [];
+      app.workspace.forEachTerminal((terminal) => statuses.push(terminal.getStatus().kind));
+      expect(statuses).toEqual(["running", "running"]);
+    });
+  };
+  await openPair();
+  await openPair();
+  expect(app.workspace.getRetainedTerminals()).toHaveLength(3);
+  app.openQuitDialog();
+  const quit = view.getByRole("dialog", { name: "Quit tauminus?" });
+  await expect
+    .element(quit.getByText("3 local terminal and agent tabs", { exact: true }))
+    .toBeVisible();
+  await quit.getByRole("button", { name: "Keep running" }).click();
+  app.settings.open({ group: "updates" });
+  await view.getByRole("button", { name: "Restart…" }).click();
+  const impact = view.getByRole("group", { name: "Restart impact" });
+  await expect
+    .element(impact.getByText("3 local terminal and agent tabs stop", { exact: true }))
+    .toBeVisible();
+});

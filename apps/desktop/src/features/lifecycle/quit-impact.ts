@@ -274,7 +274,8 @@ function confirmedNoRunningServer(
 /** Computes the Quit impact lists from current workspace, hosts, forwards, and transfers. */
 export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   const hostById = new Map(input.hosts.map((h) => [h.id, h]));
-  const localTabs = new Set<string>();
+  // A reopened snapshot can reuse tab IDs. Retained split panes share their original tab object.
+  const localTabs = new Set<Tab>();
   const plainSshCounts = new Map<string, { hostName: string; count: number }>();
   const hostsWithPersistentPanes = new Set<string>();
 
@@ -294,15 +295,14 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   }
 
   for (const tab of input.tabs) {
-    if (tab.host === null && (tab.kind === "terminal" || tab.kind === "agent"))
-      localTabs.add(tab.id);
+    if (tab.host === null && (tab.kind === "terminal" || tab.kind === "agent")) localTabs.add(tab);
     for (const paneId of paneIds(tab.root)) {
       const spec = input.specOf(paneId);
       if (spec) countSession(spec, tab);
     }
   }
   for (const { tab, terminal } of input.retained ?? []) {
-    if (terminal.spec.kind === "local" || terminal.spec.kind === "serial") localTabs.add(tab.id);
+    if (terminal.spec.kind === "local" || terminal.spec.kind === "serial") localTabs.add(tab);
     countSession(terminal.spec, tab);
   }
 
