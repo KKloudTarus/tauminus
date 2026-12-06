@@ -1257,45 +1257,51 @@ async fn shown(world: &World, id: SessionId, text: &[u8]) {
     .expect("the output reached the session tail");
 }
 
-#[tokio::test]
-async fn a_login_prompt_that_arrives_before_the_writer_decides_refuses_the_write() {
+/// A write admitted while `prompt` comes in on its way to the writer.
+async fn write_while_shown(prompt: &'static [u8]) -> (Result<(), Refusal>, bool) {
     let world = world();
     let (id, output, mut receiver) = gate_stream_with_input(&world, false);
-    let (result, ()) = tokio::join!(world.agents.write_input(id, "ls\r".into(), None), async {
-        // The caller decided and the write is admitted; the prompt comes
-        // in while it is on its way to the writer.
-        let message = receiver.recv().await.unwrap();
-        let prompt = b"$ sudo -v\r\n[sudo] password for ops: ";
-        output
-            .send(TerminalEvent::Output(prompt.to_vec()))
-            .await
-            .unwrap();
-        shown(&world, id, prompt).await;
-        assert!(message.at_writer().is_none(), "nothing is written");
-    });
-    assert_eq!(
-        result.unwrap().unwrap_err().skip.refusal,
-        Refusal::LoginPrompt
-    );
+    let (result, written) =
+        tokio::join!(world.agents.write_input(id, "ls\r".into(), None), async {
+            let message = receiver.recv().await.unwrap();
+            output
+                .send(TerminalEvent::Output(prompt.to_vec()))
+                .await
+                .unwrap();
+            shown(&world, id, prompt).await;
+            // Dropped after the first write when it is let out: reported sent.
+            message.at_writer().is_some()
+        });
+    (
+        result.unwrap().map_err(|refused| refused.skip.refusal),
+        written,
+    )
 }
 
 #[tokio::test]
-async fn output_that_asks_for_no_login_lets_the_write_out() {
-    let world = world();
-    let (id, output, mut receiver) = gate_stream_with_input(&world, false);
-    let (result, ()) = tokio::join!(world.agents.write_input(id, "ls\r".into(), None), async {
-        let message = receiver.recv().await.unwrap();
-        let line = b"$ echo password for ops:\r\npassword for ops:\r\n$ ";
-        output
-            .send(TerminalEvent::Output(line.to_vec()))
-            .await
-            .unwrap();
-        shown(&world, id, line).await;
-        let (_, delivery) = message.at_writer().expect("the write goes out");
-        // Dropped after its first write: reported sent.
-        drop(delivery);
-    });
-    assert_eq!(result.unwrap(), Ok(()));
+async fn a_secret_prompt_that_arrives_before_the_writer_decides_refuses_the_write() {
+    for prompt in [
+        &b"$ sudo -v\r\n[sudo] password for ops: "[..],
+        b"$ su -\r\nPassword: ",
+        b"login: ops\r\nPassword:",
+        b"$ mysql -u root -p\r\nEnter password: ",
+        b"Enter passphrase for key '/home/ops/.ssh/id_ed25519': ",
+    ] {
+        assert_eq!(
+            write_while_shown(prompt).await,
+            (Err(Refusal::SecretPrompt), false),
+            "{}",
+            String::from_utf8_lossy(prompt)
+        );
+    }
+}
+
+#[tokio::test]
+async fn output_that_asks_for_no_secret_lets_the_write_out() {
+    assert_eq!(
+        write_while_shown(b"$ echo password for ops:\r\npassword for ops:\r\n$ ").await,
+        (Ok(()), true)
+    );
 }
 
 #[tokio::test]

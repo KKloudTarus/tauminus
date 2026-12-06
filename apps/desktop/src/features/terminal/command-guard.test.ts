@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 
 import type { GuardFinding, GuardVerdict } from "@/ipc/index.ts";
@@ -175,19 +178,26 @@ function setup(answer = false) {
 }
 
 describe("SECRET_PROMPT", () => {
-  it.each([
-    "[sudo] password for me: ",
-    "[sudo] password for me: ****",
-    "Password for 'https://u@github.com': ",
-    "Enter MFA code for arn:aws:iam::1:mfa/me: ",
-    "Unseal Key (will be hidden): ",
-    "Enter passphrase for key '/home/me/.ssh/id': ",
-    "Password: (press TAB for no echo) ",
-  ])("knows %j asks for a secret", (line) => expect(SECRET_PROMPT.test(line)).toBe(true));
+  // The lines the domain's `secret_prompt` is tested on too, so the two
+  // rules cannot drift apart: `yes|<line>|` or `no|<line>|`.
+  const lines = readFileSync(
+    join(
+      import.meta.dirname,
+      "../../../../../crates/tauminus-domain/tests/secret_prompt/lines.txt",
+    ),
+    "utf8",
+  )
+    .split("\n")
+    .filter((entry) => entry && !entry.startsWith("#"))
+    .map((entry) => {
+      const [expected, ...rest] = entry.split("|");
+      return [rest.join("|").slice(0, -1), expected === "yes"] as const;
+    });
 
-  it.each(["me@host:~/passwords$ ", "$ echo token", "Do you want to continue? [Y/n] y"])(
-    "knows %j does not",
-    (line) => expect(SECRET_PROMPT.test(line)).toBe(false),
+  it("reads the shared lines", () => expect(lines.length).toBeGreaterThanOrEqual(30));
+
+  it.each(lines)("decides %j as the domain does (%s)", (line, secret) =>
+    expect(SECRET_PROMPT.test(line)).toBe(secret),
   );
 });
 

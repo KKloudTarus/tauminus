@@ -99,7 +99,9 @@ const COMMENT_AND_RUN = "\u001b#";
  * keyword may hold `:` itself, as git's `Password for 'https://…': ` does,
  * and a hint in parentheses may follow, as sudo-rs's does. A keyword right
  * after `/` or `\` is a path, as in a shell prompt `~/k8s/secrets> ` or
- * `PS C:\tokens> `, not a question.
+ * `PS C:\tokens> `, not a question. The backend refuses automatic input
+ * with the same rule (`tauminus_domain::secret_prompt`); both are tested on
+ * `crates/tauminus-domain/tests/secret_prompt/lines.txt`.
  */
 export const SECRET_PROMPT =
   /(?:(?<![/\\])\b(?:password|passphrase|pass phrase|passcode|passwort|pin|token|secret|otp|one-time code|verification code|authenticator code|mfa code|2fa code|unseal key|api key|access key|secret key|private key|credential)s?\b|mot de passe|contraseña|senha|mật khẩu|パスワード|密码).{0,120}[:>?](?:\s*\([^)]{0,80}\))?[\s*•●]*$/iu;

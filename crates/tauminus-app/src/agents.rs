@@ -109,7 +109,7 @@ use tauminus_domain::agent_status::{
 };
 use tauminus_domain::{
     AgentRef, HostId, HostRef, LaunchPane, ProjectId, SessionId, SessionKey, TerminalSize,
-    password_prompt,
+    at_secret_prompt,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
@@ -2066,14 +2066,14 @@ impl AgentSessions {
                         return false;
                     }
                     // The caller checked its view of the screen before the
-                    // call; a login prompt that arrived since is in this tail
-                    // first, as output is kept before the view gets it.
+                    // call; a secret prompt that arrived since is in this
+                    // tail first, as output is kept before the view gets it.
                     if agents
                         .sessions
                         .tail(id)
-                        .is_ok_and(|(tail, _)| password_prompt(&tail).is_some())
+                        .is_ok_and(|(tail, _)| at_secret_prompt(&tail))
                     {
-                        decide(Err(refused(None, Refusal::LoginPrompt)));
+                        decide(Err(refused(None, Refusal::SecretPrompt)));
                         return false;
                     }
                     // Checked after the prompt, so a changed prompt is named.
