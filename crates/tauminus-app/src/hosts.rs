@@ -335,22 +335,64 @@ impl HostBook {
     /// reconciliation's cost.
     async fn reload(&self, current: &mut Inventory) -> Result<(), HostBookError> {
         let (loaded, version) = self.store.load().await?;
-        self.adopt_loaded(current, loaded, version).await
+        self.adopt_loaded(current, loaded, version, None).await
     }
 
+    /// Takes `loaded` in as [`HostBook::reload`] does. The repair save it
+    /// may need goes by `deadline` when an import gives one: the store
+    /// admits its rename only before the deadline, so past it the repair
+    /// is never written and this fails with [`HostBookError::TimedOut`].
     async fn adopt_loaded(
         &self,
         current: &mut Inventory,
         mut loaded: Inventory,
         mut version: StoreVersion,
+        deadline: Option<&ImportDeadline>,
     ) -> Result<(), HostBookError> {
         let as_read = loaded.clone();
         loaded.adopt_policy_revisions(current)?;
         if loaded != as_read {
-            version = self.store.save(&loaded, version).await?;
+            version = match deadline {
+                None => self.store.save(&loaded, version).await?,
+                Some(deadline) => self
+                    .store
+                    .save_by(&loaded, version, deadline.clone())
+                    .await
+                    .map_err(|error| match error {
+                        StoreError::Io(error) if ImportExpired::matches(&error) => {
+                            HostBookError::TimedOut
+                        }
+                        StoreError::Io(error) if ImportPublicationUncertain::matches(&error) => {
+                            StoreError::Io(std::io::Error::other(format!(
+                                "the host list was reloaded, and the save of its reconciled policy revisions may have landed: {error}"
+                            )))
+                            .into()
+                        }
+                        other => other.into(),
+                    })?,
+            };
         }
         self.hold(current, loaded, version);
         Ok(())
+    }
+
+    /// [`HostBook::reload`] for a timed import: the load is cut off at the
+    /// deadline, which is safe as it writes nothing, and a repair save
+    /// goes through the store's rename admission (see
+    /// [`HostBook::adopt_loaded`]), never cut off once admitted.
+    async fn reload_by(
+        &self,
+        current: &mut Inventory,
+        deadline: Option<&ImportDeadline>,
+    ) -> Result<(), HostBookError> {
+        let Some(deadline) = deadline else {
+            return self.reload(current).await;
+        };
+        let (loaded, version) = tokio::time::timeout_at(deadline.at, self.store.load())
+            .await
+            .map_err(|_| HostBookError::TimedOut)??;
+        self.adopt_loaded(current, loaded, version, Some(deadline))
+            .await
     }
 
     pub async fn snapshot(&self) -> Inventory {
@@ -627,20 +669,20 @@ impl HostBook {
             if verify_unchanged {
                 // Duplicate and capacity decisions come from the cached inventory.
                 // A read witnesses a no-op import without publishing a new file.
-                let verify = async {
-                    let (loaded, version) = self.store.load().await?;
-                    if version != self.version() {
-                        self.adopt_loaded(&mut current, loaded, version).await?;
-                        return Err(HostBookError::Store(StoreError::Conflict));
-                    }
-                    Ok(())
-                };
-                if let Some(until) = at {
-                    tokio::time::timeout_at(until, verify)
+                let load = self.store.load();
+                let (loaded, version) = match at {
+                    // A load writes nothing, so cutting it off is safe.
+                    Some(until) => tokio::time::timeout_at(until, load)
                         .await
-                        .map_err(|_| HostBookError::TimedOut)??;
-                } else {
-                    verify.await?;
+                        .map_err(|_| HostBookError::TimedOut)??,
+                    None => load.await?,
+                };
+                if version != self.version() {
+                    // A repair save here is the import's write: it goes
+                    // by the import's deadline, never after it.
+                    self.adopt_loaded(&mut current, loaded, version, deadline.as_ref())
+                        .await?;
+                    return Err(HostBookError::Store(StoreError::Conflict));
                 }
             }
             return Ok(HostEdit {
@@ -653,22 +695,15 @@ impl HostBook {
         if at.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             return Err(HostBookError::TimedOut);
         }
-        let finalizing = deadline.as_ref().map(|d| Arc::clone(&d.finalizing));
-        let save = match deadline {
-            Some(until) => self.store.save_by(&next, self.version(), until),
+        let save = match &deadline {
+            Some(until) => self.store.save_by(&next, self.version(), until.clone()),
             None => self.store.save(&next, self.version()),
         };
         let version = match save.await {
             Ok(version) => version,
             Err(StoreError::Conflict) => {
-                let reload = self.reload(&mut current);
-                if let Some(until) = at {
-                    tokio::time::timeout_at(until, reload)
-                        .await
-                        .map_err(|_| HostBookError::TimedOut)??;
-                } else {
-                    reload.await?;
-                }
+                // Its repair save, if any, by the import's deadline.
+                self.reload_by(&mut current, deadline.as_ref()).await?;
                 return Err(StoreError::Conflict.into());
             }
             Err(StoreError::Io(error)) if ImportExpired::matches(&error) => {
@@ -683,8 +718,7 @@ impl HostBook {
                         &mut current,
                         next,
                         error,
-                        at.expect("timed import"),
-                        finalizing.expect("timed import"),
+                        deadline.as_ref().expect("timed import"),
                     )
                     .await;
             }
@@ -699,29 +733,40 @@ impl HostBook {
     }
 
     /// What a timed import's save that failed at or after its admitted
-    /// rename left: the file is read again to find out. Past `until`,
-    /// `finalizing` tells the caller to stop waiting, and the read goes on.
+    /// rename left: the file is read again to find out. Past the deadline,
+    /// its `finalizing` tells the caller to stop waiting, and the read goes
+    /// on. A repair save the read needs goes by the same deadline, so none
+    /// is renamed in after it.
     async fn settle_uncertain(
         &self,
         current: &mut Inventory,
         next: Inventory,
         error: std::io::Error,
-        until: tokio::time::Instant,
-        finalizing: Arc<tokio::sync::Notify>,
+        deadline: &ImportDeadline,
     ) -> Result<HostEdit, HostBookError> {
         let before = current.clone();
         let reconciled = {
-            let check = self.reload(current);
+            let check = async {
+                let (loaded, version) = self.store.load().await?;
+                self.adopt_loaded(current, loaded, version, Some(deadline))
+                    .await
+            };
             tokio::pin!(check);
             tokio::select! {
                 biased;
                 result = &mut check => result,
-                () = tokio::time::sleep_until(until) => {
-                    finalizing.notify_one();
+                () = tokio::time::sleep_until(deadline.at) => {
+                    deadline.finalizing.notify_one();
                     check.await
                 }
             }
-        };
+        }
+        .map_err(|why| match why {
+            HostBookError::TimedOut => {
+                "its policy revisions needed a save, which the import's deadline refused".to_owned()
+            }
+            other => other.to_string(),
+        });
         let published = ImportPublicationUncertain::published_version(&error);
         if let Err(why) = reconciled {
             if let Some(version) = published {
@@ -906,35 +951,41 @@ impl HostBook {
 
     /// What importing each of `entries` would do, in their order (spec
     /// 4.4-R2): the checks [`HostBook::import_entries`] makes, against the
-    /// hosts as the store holds them now. Nothing is imported. O(H + G + n),
-    /// the load included.
+    /// hosts as the store holds them now (see [`HostBook::saved_now`]).
+    /// Nothing is saved. O(H + G + n), the load included.
     ///
     /// # Errors
-    /// The store cannot be read, or another window's list cannot be taken
-    /// in (see [`HostBook::refreshed`]).
+    /// The store cannot be read.
     pub async fn config_states(
         &self,
         entries: &[ConfigHost],
     ) -> Result<Vec<ConfigState>, HostBookError> {
-        Ok(config_states_in(&*self.refreshed().await?, entries))
+        Ok(config_states_in(&self.saved_now().await?, entries))
     }
 
-    /// The list as the store holds it now, read-only, with the list's lock
-    /// held until dropped. The file is loaded again; when another window
-    /// saved since, its list is taken in as a save that lost to it would
-    /// take it, policy revisions reconciled. A preview marked against it
-    /// shows what that window added or removed. O(H + G) for the load.
+    /// The list as the store holds it now, for a preview: the file is
+    /// loaded again and nothing is saved. When another window saved since
+    /// and its list needs no repair, the book takes it in, in memory, as a
+    /// reload would. When it would need one (policy revisions this window
+    /// handed out above the file's), the book keeps its own list and
+    /// version, and the next edit reloads and repairs as it does after a
+    /// conflict. O(H + G) for the load and the comparison.
     ///
     /// # Errors
-    /// The load, or the save of reconciled policy revisions, fails; the
-    /// list and its version then stay as they were.
-    pub async fn refreshed(&self) -> Result<Reading<'_, Inventory>, HostBookError> {
+    /// The store cannot be read; the book is left as it was.
+    pub async fn saved_now(&self) -> Result<Inventory, HostBookError> {
         let mut current = self.inventory.lock().await;
         let (loaded, version) = self.store.load().await?;
         if version != self.version() {
-            self.adopt_loaded(&mut current, loaded, version).await?;
+            let mut adopted = loaded.clone();
+            let clean = adopted
+                .adopt_policy_revisions(&current)
+                .is_ok_and(|_| adopted == loaded);
+            if clean {
+                self.hold(&mut current, adopted, version);
+            }
         }
-        Ok(Reading::new(current))
+        Ok(loaded)
     }
 
     /// Adds `entries`, aliases of `~/.ssh/config`, to the group named

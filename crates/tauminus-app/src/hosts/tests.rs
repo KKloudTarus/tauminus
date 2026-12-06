@@ -123,6 +123,8 @@ struct Window {
     /// Loads and saves to let through before the one that fails.
     load_fails_after: StdMutex<Option<usize>>,
     save_fails_after: StdMutex<Option<usize>>,
+    /// How long a save waits for the writer before its rename, when set.
+    stall: StdMutex<Option<std::time::Duration>>,
 }
 
 impl Window {
@@ -131,7 +133,31 @@ impl Window {
             file: Arc::clone(file),
             load_fails_after: StdMutex::new(None),
             save_fails_after: StdMutex::new(None),
+            stall: StdMutex::new(None),
         }
+    }
+
+    /// Makes each later save wait `wait` before its rename, as a disk or
+    /// another process holding the writer lock does. An untimed save goes
+    /// on in the background when its caller stops waiting, as the store's
+    /// blocking writer does; a timed one is renamed only before its
+    /// deadline (`save_by`).
+    fn stall_saves(&self, wait: std::time::Duration) {
+        *self.stall.lock().unwrap() = Some(wait);
+    }
+
+    /// Writes `inventory` if the file is still at `read`.
+    fn commit(
+        file: &SharedFile,
+        inventory: Inventory,
+        read: StoreVersion,
+    ) -> Result<StoreVersion, StoreError> {
+        let mut file = file.file.lock().unwrap();
+        if read != StoreVersion(Some(file.0)) {
+            return Err(StoreError::Conflict);
+        }
+        *file = (file.0 + 1, Some(inventory));
+        Ok(StoreVersion(Some(file.0)))
     }
 
     /// Fails the load after the next `n`, once, as a file that does not
@@ -198,12 +224,41 @@ impl HostStore for Window {
             if Self::fails(&self.save_fails_after) {
                 return Err(StoreError::Io(std::io::Error::other("disk full")));
             }
-            let mut file = self.file.file.lock().unwrap();
-            if read != StoreVersion(Some(file.0)) {
+            let stall = *self.stall.lock().unwrap();
+            let Some(wait) = stall else {
+                return Self::commit(&self.file, inventory.clone(), read);
+            };
+            let file = Arc::clone(&self.file);
+            let inventory = inventory.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                Self::commit(&file, inventory, read)
+            })
+            .await
+            .unwrap()
+        })
+    }
+
+    fn save_by<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+        read: StoreVersion,
+        deadline: ImportDeadline,
+    ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
+        Box::pin(async move {
+            if read != StoreVersion(Some(self.file.file.lock().unwrap().0)) {
                 return Err(StoreError::Conflict);
             }
-            *file = (file.0 + 1, Some(inventory.clone()));
-            Ok(StoreVersion(Some(file.0)))
+            let stall = *self.stall.lock().unwrap();
+            if let Some(wait) = stall {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = tokio::time::sleep_until(deadline.at) => {
+                        return Err(ImportExpired::error().into());
+                    }
+                }
+            }
+            Self::commit(&self.file, inventory.clone(), read)
         })
     }
 
@@ -1280,6 +1335,92 @@ fn older_writer(file: &SharedFile, id: &HostId) {
     });
 }
 
+/// A window whose list holds revision 3 of a guarded host, and an older
+/// writer's file at revision 2 for it: taking the file in needs a repair.
+async fn behind_an_older_writer() -> (Arc<SharedFile>, Arc<Window>, HostBook, HostId) {
+    let (file, [(window, a), _]) = two_windows().await;
+    let (id, _) = guarded_host(&a).await;
+    set_deny(&a, &id, "a1").await.unwrap();
+    set_deny(&a, &id, "a2").await.unwrap();
+    assert_eq!(revision(&a, &id).await, 3);
+    older_writer(&file, &id);
+    (file, window, a, id)
+}
+
+/// A preview reads the file and writes nothing, even when taking the
+/// file in would need a repair save (ADR 0032). The book keeps its list,
+/// and the next edit reloads and repairs as after a conflict.
+#[tokio::test]
+async fn a_preview_of_a_file_that_needs_a_repair_saves_nothing() {
+    let (file, _window, a, id) = behind_an_older_writer().await;
+    let saves = file.file.lock().unwrap().0;
+    let on_disk = file.saved();
+    let held = a.snapshot().await;
+
+    let states = a
+        .config_states(&[reached("db", "vinh", "db.example.com", 22)])
+        .await
+        .unwrap();
+
+    assert_eq!(states, [ConfigState::Added("db".into())]);
+    assert_eq!(file.file.lock().unwrap().0, saves, "no save");
+    assert_eq!(file.saved(), on_disk);
+    assert_eq!(
+        a.snapshot().await,
+        held,
+        "the repaired list is not taken in"
+    );
+    let retried = relabel(&a, &id, "mine").await;
+    assert!(
+        matches!(retried, Err(HostBookError::Store(StoreError::Conflict))),
+        "{retried:?}"
+    );
+    assert_eq!(saved_deny(&file, &id), ["b"]);
+    assert_eq!(file.saved().policy_revision(&id).unwrap().get(), 4);
+}
+
+/// An import past its deadline saves nothing, its repair save included:
+/// one that would rename after the deadline is refused, and the import
+/// fails with "nothing was saved". Both the import with nothing to add
+/// (its read finds the file changed) and the one whose save conflicts
+/// reload and need the repair.
+#[tokio::test(start_paused = true)]
+async fn a_timed_import_never_renames_a_repair_after_its_deadline() {
+    for entry in [
+        reached("db", "vinh", "db.example.com", 22),
+        reached("web", "vinh", "web.internal", 22),
+    ] {
+        let (file, window, a, id) = behind_an_older_writer().await;
+        let saves = file.file.lock().unwrap().0;
+        let on_disk = file.saved();
+        let held = a.snapshot().await;
+        let wait = std::time::Duration::from_secs(5);
+        window.stall_saves(wait);
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+
+        let result = a
+            .import_entries_by(IMPORT_GROUP, vec![entry.clone()], until)
+            .await;
+
+        assert!(
+            matches!(result, Err(HostBookError::TimedOut)),
+            "{}: {result:?}",
+            entry.alias
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("nothing was saved")
+        );
+        tokio::time::sleep(wait * 2).await;
+        assert_eq!(file.file.lock().unwrap().0, saves, "{}", entry.alias);
+        assert_eq!(file.saved(), on_disk);
+        assert_eq!(a.snapshot().await, held);
+        assert_eq!(revision(&a, &id).await, 3);
+    }
+}
+
 /// A repair save that fails after a conflict leaves the book on its old
 /// list: the next edit must reload and repair again before it saves, or
 /// it would put the old guard settings back over the newer ones.
@@ -1783,7 +1924,7 @@ async fn a_config_preview_marks_against_what_another_window_saved_since() {
     let db = saved(&first, "db", "db.internal", "vinh", None);
     let db_id = db.id.clone();
     first.edit(|i| i.put_host(db)).await.unwrap();
-    other.refreshed().await.unwrap();
+    other.saved_now().await.unwrap();
     // The other window removes db and adds web; the first still holds db.
     other
         .edit(|i| i.remove_host(&db_id).map(|_| ()))
@@ -1823,7 +1964,7 @@ async fn a_config_preview_that_cannot_read_the_hosts_fails_and_keeps_the_list() 
     let db = saved(&first, "db", "db.internal", "vinh", None);
     first.edit(|i| i.put_host(db)).await.unwrap();
     let before = first.snapshot().await;
-    other.refreshed().await.unwrap();
+    other.saved_now().await.unwrap();
     let web = saved(&other, "web", "web.internal", "vinh", None);
     other.edit(|i| i.put_host(web)).await.unwrap();
     window.fail_load_after(0);
