@@ -2724,3 +2724,72 @@ mod held_tap {
         assert_eq!(held.kept(), 0);
     }
 }
+
+/// Which stream takes a record is decided under one lock by the owner epoch the
+/// slot read when it was reserved: a verified stream that took the record since
+/// then wins, and an attach that went by older evidence owns nothing.
+mod owner_epoch {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_slot_reserved_before_a_verified_stream_took_the_record_cannot_replace_it() {
+        let world = world();
+        let web = host("web");
+        let key = world.agents.start(request(&web)).await.unwrap();
+
+        // The PTY reads who owns the record, then the control stream takes it.
+        let mut pty = world.agents.reserve(&key).unwrap();
+        let mut control = world.agents.reserve(&key).unwrap();
+        control.set_verified();
+        world.agents.attach(control, SessionId::new(1)).unwrap();
+        pty.set_verified();
+        assert!(matches!(
+            world.agents.attach(pty, SessionId::new(2)),
+            Err(AgentError::Superseded)
+        ));
+        assert_eq!(
+            row(&world.agents, &key).attached,
+            Some(SessionId::new(1)),
+            "the verified stream stays the record's"
+        );
+
+        // With nothing verified in between, the attach takes the record as before.
+        let mut later = world.agents.reserve(&key).unwrap();
+        later.set_verified();
+        world.agents.attach(later, SessionId::new(3)).unwrap();
+        assert_eq!(row(&world.agents, &key).attached, Some(SessionId::new(3)));
+    }
+
+    /// The other order: the PTY registers first, and the control stream that
+    /// reserved before it loses. Exactly one wins, and the loser owns nothing.
+    #[tokio::test]
+    async fn two_verified_attaches_that_raced_have_one_winner() {
+        let world = world();
+        let web = host("web");
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let mut control = world.agents.reserve(&key).unwrap();
+        let mut pty = world.agents.reserve(&key).unwrap();
+        pty.set_verified();
+        world.agents.attach(pty, SessionId::new(1)).unwrap();
+        control.set_verified();
+        assert!(matches!(
+            world.agents.attach(control, SessionId::new(2)),
+            Err(AgentError::Superseded)
+        ));
+        assert_eq!(row(&world.agents, &key).attached, Some(SessionId::new(1)));
+    }
+
+    /// An attach that is not verified takes no ownership: slots reserved before
+    /// it are not superseded by it.
+    #[tokio::test]
+    async fn an_unverified_attach_does_not_supersede_a_slot() {
+        let world = world();
+        let web = host("web");
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let first = world.agents.reserve(&key).unwrap();
+        let second = world.agents.reserve(&key).unwrap();
+        world.agents.attach(first, SessionId::new(1)).unwrap();
+        world.agents.attach(second, SessionId::new(2)).unwrap();
+        assert_eq!(row(&world.agents, &key).attached, Some(SessionId::new(2)));
+    }
+}

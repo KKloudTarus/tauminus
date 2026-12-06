@@ -368,11 +368,18 @@ impl AgentsState {
         if !manager.meta(session).is_ok_and(|meta| meta.agent) {
             return Ok(());
         }
-        let (slot, verified) = match owner {
+        let (mut slot, verified) = match owner {
             StreamOwner::Record { slot, verified } => (slot, verified),
             StreamOwner::MarkedSession => {
                 match self.sessions.discovered(key.clone(), None, None, None) {
-                    Ok(()) | Err(AgentError::Duplicate) => {}
+                    Ok(()) => {}
+                    // A record appeared for this key while the attach opened (what
+                    // it read, that there was none, is stale): it may be owned by
+                    // a verified stream, so this PTY owns nothing.
+                    Err(AgentError::Duplicate) => {
+                        let _ = manager.set_tap(session, tauminus_app::TapKind::Agent, None);
+                        return Ok(());
+                    }
                     Err(error) => return Err(error.into()),
                 }
                 (self.sessions.reserve(key)?, true)
@@ -382,12 +389,24 @@ impl AgentsState {
                 return Ok(());
             }
         };
-        self.sessions
-            .stream_started(slot, session, stream, &*self.screens, size)?;
         if verified {
-            self.sessions.mark_stream_verified(session);
+            slot.set_verified();
         }
-        Ok(())
+        match self
+            .sessions
+            .stream_started(slot, session, stream, &*self.screens, size)
+        {
+            Ok(()) => Ok(()),
+            // A verified stream took the record while this attach was opening,
+            // and what the attach read is stale: it owns nothing, replaces and
+            // closes nothing, taps nothing, and keeps its agent protections. Its
+            // output is released from the hold for a screen model.
+            Err(AgentError::Superseded) => {
+                let _ = manager.set_tap(session, tauminus_app::TapKind::Agent, None);
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The stream of a pane of a control client, which the pane's launch tag made
@@ -472,7 +491,9 @@ impl AgentsState {
         });
         let joined = record
             .and_then(|key| self.sessions.reserve(&key).ok())
-            .is_some_and(|slot| {
+            .is_some_and(|mut slot| {
+                // The tag was checked against the pane's own process and the record.
+                slot.set_verified();
                 self.sessions
                     .stream_started_replaying(
                         slot,
@@ -484,10 +505,7 @@ impl AgentsState {
                     )
                     .is_ok()
             });
-        if joined {
-            // The tag was checked against the pane's own process and the record.
-            self.sessions.mark_stream_verified(session);
-        } else {
+        if !joined {
             held.discard();
             let _ = manager.set_tap(session, tauminus_app::TapKind::Agent, None);
         }
@@ -958,6 +976,7 @@ impl From<AgentError> for CommandError {
                 ErrorCode::NotFound
             }
             AgentError::Duplicate => ErrorCode::Internal,
+            AgentError::Superseded => ErrorCode::Cancelled,
             AgentError::NoConversation => ErrorCode::NotAllowed,
             AgentError::Runtime(AgentRuntimeError::Unavailable(_)) => ErrorCode::Unsupported,
             AgentError::Runtime(AgentRuntimeError::Failed(_)) => ErrorCode::LaunchFailed,

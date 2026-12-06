@@ -2363,6 +2363,7 @@ mod runtime {
             )
             .unwrap();
         assert_eq!(state.sessions.rows().len(), 2);
+        a_late_marked_attach_replaces_nothing(&app, &made, size);
         assert!(state.sessions.is_agent(&made));
         assert!(!state.sessions.is_agent(&other));
     }
@@ -2471,6 +2472,142 @@ mod runtime {
         a_record_that_knows_no_pane_is_owned_by_key_until_a_verified_stream_owns_it(
             &app, &key_a, size,
         );
+    }
+
+    /// The agent pane moves from A to the control session B while A's attach
+    /// waits. A's marker read said the pane is in A (stale), B enrols the verified
+    /// pane, and then A's PTY registers with that evidence: it must not replace or
+    /// close B's stream, and A's shell must not become the agent's status. With
+    /// nothing enrolled in between, the same PTY owns the record as before.
+    #[test]
+    fn a_pty_that_read_the_pane_in_its_session_before_it_moved_does_not_replace_the_verified_stream()
+     {
+        use tauminus_app::ports::TerminalEvent;
+        use tauminus_domain::agent_status::Activity;
+        let (app, _scratch, tmux, events) = app("agent-pane-moved-during-attach");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        let key_a =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let size = TerminalSize::new(100, 30).unwrap();
+        let agent = tmux.starts.lock().unwrap().last().cloned().unwrap().1.agent;
+        let key_b = SessionKey::new(
+            key_a.host.clone(),
+            key_a.instance.clone(),
+            RuntimeId::parse("$9").unwrap(),
+        );
+        let its_pane = |server: &SessionKey| tauminus_app::PaneLaunch {
+            server: server.clone(),
+            agent: agent.clone(),
+            pane: launch_pane(10),
+        };
+
+        // A's attach reads the record and the pane's place (in A), and opens.
+        let slot = state.sessions.reserve(&key_a).unwrap();
+        let before_move = [its_pane(&key_a)];
+
+        // Meanwhile the pane moved to B, whose control stream enrols it.
+        let (_b_feed, in_b, b_stream) = begin_agent_stream(&app, Quiet);
+        let held = hold_for_enrolment(&manager, in_b).unwrap();
+        state.enroll_launch(
+            &manager,
+            Some(its_pane(&key_b)),
+            in_b,
+            &b_stream,
+            size,
+            &held,
+        );
+        assert_eq!(state.sessions.rows()[0].attached, Some(in_b));
+
+        // A's PTY registers with the stale evidence: it owns nothing.
+        let owner = stream_owner(&state.sessions, &key_a, Some(slot), false, &before_move);
+        assert!(matches!(owner, StreamOwner::Record { verified: true, .. }));
+        let seen = Seen::default();
+        let (shell_feed, in_a, a_stream) = begin_agent_stream(&app, seen.clone());
+        state
+            .enroll_stream(&manager, &key_a, owner, in_a, &a_stream, size)
+            .unwrap();
+        shell_feed
+            .try_send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
+            .unwrap();
+        for _ in 0..100 {
+            if seen.text().contains("Do you want to proceed") {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            seen.text().contains("Do you want to proceed"),
+            "shown at once"
+        );
+        std::thread::park_timeout(std::time::Duration::from_millis(200));
+        let row = state.sessions.rows().remove(0);
+        assert_eq!(
+            row.attached,
+            Some(in_b),
+            "the verified stream stays current"
+        );
+        assert!(manager.meta(in_b).is_ok(), "and open");
+        assert_ne!(row.state.activity(), Activity::NeedsInput);
+        assert!(
+            manager.meta(in_a).unwrap().agent,
+            "A's stream is still protected"
+        );
+        assert_eq!(state.sessions.rows().len(), 1);
+
+        // Nothing enrolled between the read and the registration: A owns R.
+        let slot = state.sessions.reserve(&key_a).unwrap();
+        let owner = stream_owner(&state.sessions, &key_a, Some(slot), false, &before_move);
+        let (_pty_feed, pty, pty_stream) = begin_agent_stream(&app, Quiet);
+        state
+            .enroll_stream(&manager, &key_a, owner, pty, &pty_stream, size)
+            .unwrap();
+        assert_eq!(state.sessions.rows()[0].attached, Some(pty));
+        assert!(manager.meta(in_b).is_err(), "B's stream was replaced");
+    }
+
+    /// A second attach that read "no record" before the first made one owns
+    /// nothing: the record may belong to a stream that is verified by now.
+    fn a_late_marked_attach_replaces_nothing(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        made: &SessionKey,
+        size: TerminalSize,
+    ) {
+        let state = tauri::Manager::state::<AgentsState>(app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(app);
+        let first_stream = state
+            .sessions
+            .rows()
+            .iter()
+            .find(|row| &row.key == made)
+            .unwrap()
+            .attached;
+        let (_late_feed, late, late_stream) = begin_agent_stream(app, Quiet);
+        state
+            .enroll_stream(
+                &manager,
+                made,
+                StreamOwner::MarkedSession,
+                late,
+                &late_stream,
+                size,
+            )
+            .unwrap();
+        let after = state
+            .sessions
+            .rows()
+            .iter()
+            .find(|row| &row.key == made)
+            .unwrap()
+            .attached;
+        assert_eq!(after, first_stream, "the late attach replaced nothing");
+        assert!(manager.meta(late).unwrap().agent);
     }
 
     /// A record with no launch pane (made by a discovery) is owned through its key,

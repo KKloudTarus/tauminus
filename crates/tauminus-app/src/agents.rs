@@ -141,6 +141,10 @@ pub enum AgentError {
     Cap,
     #[error("no agent session has this key")]
     NotFound,
+    /// A stream that was verified to show the agent's pane took the record after
+    /// this attach read what it went by: the attach owns nothing.
+    #[error("a verified stream took the agent record since this attach began")]
+    Superseded,
     #[error("a record for this session exists already")]
     Duplicate,
     #[error("this session has no conversation to resume")]
@@ -481,6 +485,11 @@ impl HeldHost {
 
 #[derive(Debug, Default)]
 struct Book {
+    /// Per record, how many verified streams took it: bumped in the step that
+    /// replaces the stream, and read by a slot when it was reserved, so an attach
+    /// that went by what it read before a verified stream took the record cannot
+    /// replace that stream.
+    epochs: HashMap<SessionKey, u64>,
     /// The records whose current stream is verified to show the agent's own
     /// pane: a control stream whose tag a record vouched for, or a PTY that
     /// contains the record's launch pane. A stream that is not (a PTY that owns
@@ -1512,6 +1521,8 @@ impl AgentSessions {
             book: Arc::clone(&self.book),
             key: key.clone(),
             counted: !held,
+            epoch: book.epochs.get(key).copied().unwrap_or(0),
+            verified: false,
         })
     }
 
@@ -1531,6 +1542,12 @@ impl AgentSessions {
             slot.counted = false;
         }
         let key = slot.key.clone();
+        // One winner: a verified stream took the record since the slot was
+        // reserved (the slot's reading of who owns it is stale), so this attach
+        // replaces and closes nothing. Read and replaced under this lock.
+        if book.epochs.get(&key).copied().unwrap_or(0) != slot.epoch {
+            return Err(AgentError::Superseded);
+        }
         let held = book
             .records
             .get(&key)
@@ -1542,8 +1559,14 @@ impl AgentSessions {
         }
         let record = book.records.get_mut(&key).ok_or(AgentError::NotFound)?;
         let before = record.attached.replace(id);
-        // Whoever attaches next says whether the stream is verified.
-        book.verified.remove(&key);
+        // This attach says whether its stream is verified; a verified one is a new
+        // owner, which the slots reserved before it can no longer replace.
+        if slot.verified {
+            book.verified.insert(key.clone());
+            *book.epochs.entry(key.clone()).or_insert(0) += 1;
+        } else {
+            book.verified.remove(&key);
+        }
         if let Some(before) = before {
             book.by_stream.remove(&before);
         } else {
@@ -1678,15 +1701,6 @@ impl AgentSessions {
         self.update(key, |record| {
             record.seen_serial = record.state.result_serial();
         })
-    }
-
-    /// Says the stream `session`, which the record it shows has as its current
-    /// one, is verified to show the agent's own pane.
-    pub fn mark_stream_verified(&self, session: SessionId) {
-        let mut book = self.book();
-        if let Some(key) = book.current_stream_key(session) {
-            book.verified.insert(key);
-        }
     }
 
     /// Whether a PTY stream of the session `key`, whose panes that are an
@@ -2007,6 +2021,18 @@ pub struct AttachSlot {
     book: Arc<Mutex<Book>>,
     key: SessionKey,
     counted: bool,
+    /// The record's owner epoch when the slot was reserved.
+    epoch: u64,
+    /// The stream this slot attaches is verified to show the agent's pane.
+    verified: bool,
+}
+
+impl AttachSlot {
+    /// Says the stream this slot attaches is verified to show the agent's own
+    /// pane (a tag a record vouched for, or a PTY that holds the record's pane).
+    pub fn set_verified(&mut self) {
+        self.verified = true;
+    }
 }
 
 impl Drop for AttachSlot {
