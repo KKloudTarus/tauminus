@@ -570,7 +570,13 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
         // The key's own record, else the session's own marker. A tagged pane
         // that moved into an ordinary session makes the stream protected, and
         // owns nothing: see `StreamOwner`.
-        let owner = crate::agents::stream_owner(slot, attached.session_marked);
+        let owner = crate::agents::stream_owner(
+            &agents.sessions,
+            &record_key,
+            slot,
+            attached.session_marked,
+            &attached.launches,
+        );
         if let Err(error) =
             agents.enroll_stream(&sessions, &record_key, owner, *session, &stream_id, size)
         {

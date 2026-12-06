@@ -294,6 +294,7 @@ impl TmuxSessions {
             witness,
             how: AttachedHow::Pty(session),
             session_marked: false,
+            launches: Vec::new(),
             origin: Some(origin),
         })
     }

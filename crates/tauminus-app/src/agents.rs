@@ -246,6 +246,18 @@ pub enum ListEvent {
     Change(AgentChange),
 }
 
+/// What a PTY stream may do with the record of its session's key. See
+/// [`AgentSessions::pty_ownership`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PtyOwnership {
+    /// The record's own launch pane is in the session.
+    Verified,
+    /// The record knows no launch pane and no verified stream owns it.
+    Fallback,
+    /// The record's pane is elsewhere or gone, or the record is.
+    NotHere,
+}
+
 /// The most a [`HeldTap`] keeps: the capture a control client sends first holds
 /// a screen and its history, and a flood after it must not grow the buffer.
 pub const HELD_TAP_BYTES: usize = 256 * 1024;
@@ -469,6 +481,12 @@ impl HeldHost {
 
 #[derive(Debug, Default)]
 struct Book {
+    /// The records whose current stream is verified to show the agent's own
+    /// pane: a control stream whose tag a record vouched for, or a PTY that
+    /// contains the record's launch pane. A stream that is not (a PTY that owns
+    /// a pane-less record by its key) can be replaced by another; a verified one
+    /// is never replaced by a stream that cannot show the pane is in it.
+    verified: HashSet<SessionKey>,
     /// Journal items for launches that have no record yet, by host. See
     /// [`AgentSessions::journal`].
     held: HashMap<HostRef, HeldHost>,
@@ -601,6 +619,7 @@ impl Book {
         }
         record.attached = None;
         record.state = record.state.mark_stale();
+        self.verified.remove(&key);
         self.by_stream.remove(&session);
         self.attached -= 1;
         Some(key)
@@ -954,6 +973,7 @@ impl AgentSessions {
             book.attached -= 1;
         }
         book.confirmed.remove(key);
+        book.verified.remove(key);
         let _ = self.changes.send(AgentChange::Removed(key.clone()));
         Ok(())
     }
@@ -1522,6 +1542,8 @@ impl AgentSessions {
         }
         let record = book.records.get_mut(&key).ok_or(AgentError::NotFound)?;
         let before = record.attached.replace(id);
+        // Whoever attaches next says whether the stream is verified.
+        book.verified.remove(&key);
         if let Some(before) = before {
             book.by_stream.remove(&before);
         } else {
@@ -1655,6 +1677,60 @@ impl AgentSessions {
     pub fn seen(&self, key: &SessionKey) -> Result<(), AgentError> {
         self.update(key, |record| {
             record.seen_serial = record.state.result_serial();
+        })
+    }
+
+    /// Says the stream `session`, which the record it shows has as its current
+    /// one, is verified to show the agent's own pane.
+    pub fn mark_stream_verified(&self, session: SessionId) {
+        let mut book = self.book();
+        if let Some(key) = book.current_stream_key(session) {
+            book.verified.insert(key);
+        }
+    }
+
+    /// Whether a PTY stream of the session `key`, whose panes that are an
+    /// agent's launch pane now are `launches`, may own the record of `key`
+    /// (replace its current stream and feed it). It may when the record's own
+    /// launch pane is one of them ([`PtyOwnership::Verified`]), and, for a record
+    /// that knows no launch pane, when no verified stream owns it
+    /// ([`PtyOwnership::Fallback`]: the key is all there is to go by). Otherwise
+    /// the record's pane is elsewhere or gone, and the PTY owns nothing: the
+    /// session's key says nothing of where the agent's pane is now. O(launches).
+    #[must_use]
+    pub fn pty_ownership(
+        &self,
+        key: &SessionKey,
+        launches: &[crate::tmux::PaneLaunch],
+    ) -> PtyOwnership {
+        let book = self.book();
+        let Some(record) = book.records.get(key) else {
+            return PtyOwnership::NotHere;
+        };
+        let here = launches.iter().any(|launch| {
+            book.by_agent.get(&launch.agent) == Some(key)
+                && record.pane.is_none_or(|launched| launched == launch.pane)
+        });
+        if here {
+            PtyOwnership::Verified
+        } else if record.pane.is_none() && !book.verified.contains(key) {
+            PtyOwnership::Fallback
+        } else {
+            PtyOwnership::NotHere
+        }
+    }
+
+    /// The record some launch pane of `launches` belongs to, on `key`'s host and
+    /// server, if any: a session that holds another record's pane is not the
+    /// place for a bare row of its own. O(launches).
+    #[must_use]
+    pub fn launches_owner(
+        &self,
+        key: &SessionKey,
+        launches: &[crate::tmux::PaneLaunch],
+    ) -> Option<SessionKey> {
+        launches.iter().find_map(|launch| {
+            self.launch_record(&key.host, &key.instance, &launch.agent, launch.pane)
         })
     }
 

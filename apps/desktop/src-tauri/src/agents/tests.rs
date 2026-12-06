@@ -1870,7 +1870,10 @@ mod runtime {
             .enroll_stream(
                 &manager,
                 key,
-                StreamOwner::Record(slot),
+                StreamOwner::Record {
+                    slot,
+                    verified: true,
+                },
                 session,
                 stream_id,
                 TerminalSize::new(100, 30).unwrap(),
@@ -2298,7 +2301,7 @@ mod runtime {
             RuntimeId::parse("$9").unwrap(),
         );
         assert!(!state.sessions.is_agent(&other));
-        let owner = stream_owner(None, false);
+        let owner = stream_owner(&state.sessions, &other, None, false, &[]);
         assert!(matches!(owner, StreamOwner::Neither));
         let seen = Seen::default();
         let (to_app, protected, stream_id) = begin_agent_stream(&app, seen.clone());
@@ -2333,8 +2336,19 @@ mod runtime {
             key.instance.clone(),
             RuntimeId::parse("$10").unwrap(),
         );
+        // The session holds a launch pane that no record has; without one (the
+        // agent's pane is gone) the marker alone makes no row.
+        let held_pane = [tauminus_app::PaneLaunch {
+            server: made.clone(),
+            agent: LaunchToken::from_bytes([77; 16]),
+            pane: launch_pane(90),
+        }];
         assert!(matches!(
-            stream_owner(None, true),
+            stream_owner(&state.sessions, &made, None, true, &[]),
+            StreamOwner::Neither
+        ));
+        assert!(matches!(
+            stream_owner(&state.sessions, &made, None, true, &held_pane),
             StreamOwner::MarkedSession
         ));
         let (_feed, marked, marked_stream) = begin_agent_stream(&app, Quiet);
@@ -2342,7 +2356,7 @@ mod runtime {
             .enroll_stream(
                 &manager,
                 &made,
-                stream_owner(None, true),
+                stream_owner(&state.sessions, &made, None, true, &held_pane),
                 marked,
                 &marked_stream,
                 size,
@@ -2351,6 +2365,150 @@ mod runtime {
         assert_eq!(state.sessions.rows().len(), 2);
         assert!(state.sessions.is_agent(&made));
         assert!(!state.sessions.is_agent(&other));
+    }
+
+    /// The agent's shell stays in its original session A, and its pane is moved
+    /// into the control session B and shown there: the stream of B's pane is
+    /// verified and owns the record R. A is closed and opened again as a PTY. A's
+    /// key still has a record, but its pane is not in A: the PTY owns nothing. It
+    /// replaces and closes no stream, the shell's output does not become R's
+    /// status, and it is an agent's stream still (no fill). When A holds the
+    /// agent's own pane it owns R as before, and a record that knows no pane
+    /// is owned through its key only while no verified stream owns it.
+    #[test]
+    fn a_session_that_no_longer_holds_the_agent_s_pane_owns_nothing_and_replaces_no_stream() {
+        use tauminus_app::agents::PtyOwnership;
+        use tauminus_app::ports::TerminalEvent;
+        use tauminus_domain::agent_status::Activity;
+        let (app, _scratch, tmux, events) = app("agent-pane-left");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        let key_a =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let size = TerminalSize::new(100, 30).unwrap();
+        let agent = tmux.starts.lock().unwrap().last().cloned().unwrap().1.agent;
+        let key_b = SessionKey::new(
+            key_a.host.clone(),
+            key_a.instance.clone(),
+            RuntimeId::parse("$9").unwrap(),
+        );
+        let its_pane = |server: &SessionKey| tauminus_app::PaneLaunch {
+            server: server.clone(),
+            agent: agent.clone(),
+            pane: launch_pane(10),
+        };
+
+        // The agent's pane, moved into B and shown there: verified.
+        let (_b_feed, in_b, b_stream) = begin_agent_stream(&app, Quiet);
+        let held = hold_for_enrolment(&manager, in_b).unwrap();
+        state.enroll_launch(
+            &manager,
+            Some(its_pane(&key_b)),
+            in_b,
+            &b_stream,
+            size,
+            &held,
+        );
+        assert_eq!(state.sessions.rows()[0].attached, Some(in_b));
+
+        // A holds a shell now: opened again as a PTY, it owns nothing.
+        let slot = state.sessions.reserve(&key_a).unwrap();
+        assert_eq!(
+            state.sessions.pty_ownership(&key_a, &[]),
+            PtyOwnership::NotHere
+        );
+        let owner = stream_owner(&state.sessions, &key_a, Some(slot), false, &[]);
+        assert!(matches!(owner, StreamOwner::Neither));
+        let seen = Seen::default();
+        let (shell_feed, in_a, a_stream) = begin_agent_stream(&app, seen.clone());
+        state
+            .enroll_stream(&manager, &key_a, owner, in_a, &a_stream, size)
+            .unwrap();
+        shell_feed
+            .try_send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
+            .unwrap();
+        for _ in 0..100 {
+            if seen.text().contains("Do you want to proceed") {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            seen.text().contains("Do you want to proceed"),
+            "shown at once"
+        );
+        std::thread::park_timeout(std::time::Duration::from_millis(200));
+        let row = state.sessions.rows().remove(0);
+        // R's stream is still the verified one, open, and the shell is not its status.
+        assert_eq!(row.attached, Some(in_b));
+        assert!(manager.meta(in_b).is_ok(), "the verified stream stays open");
+        assert_ne!(row.state.activity(), Activity::NeedsInput);
+        // The shell's stream is an agent's stream still: no fill.
+        assert!(manager.meta(in_a).unwrap().agent);
+        assert_eq!(state.sessions.rows().len(), 1);
+
+        // The agent's own pane in A: A owns R as before, and replaces B's stream.
+        let slot = state.sessions.reserve(&key_a).unwrap();
+        let here = [its_pane(&key_a)];
+        assert_eq!(
+            state.sessions.pty_ownership(&key_a, &here),
+            PtyOwnership::Verified
+        );
+        let owner = stream_owner(&state.sessions, &key_a, Some(slot), false, &here);
+        assert!(matches!(owner, StreamOwner::Record { verified: true, .. }));
+        let (_pty_feed, pty, pty_stream) = begin_agent_stream(&app, Quiet);
+        state
+            .enroll_stream(&manager, &key_a, owner, pty, &pty_stream, size)
+            .unwrap();
+        assert_eq!(state.sessions.rows()[0].attached, Some(pty));
+
+        a_record_that_knows_no_pane_is_owned_by_key_until_a_verified_stream_owns_it(
+            &app, &key_a, size,
+        );
+    }
+
+    /// A record with no launch pane (made by a discovery) is owned through its key,
+    /// and not once a verified stream owns it.
+    fn a_record_that_knows_no_pane_is_owned_by_key_until_a_verified_stream_owns_it(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        key_a: &SessionKey,
+        size: TerminalSize,
+    ) {
+        use tauminus_app::agents::PtyOwnership;
+        let state = tauri::Manager::state::<AgentsState>(app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(app);
+        let key_c = SessionKey::new(
+            key_a.host.clone(),
+            key_a.instance.clone(),
+            RuntimeId::parse("$11").unwrap(),
+        );
+        let token_c = LaunchToken::from_bytes([11; 16]);
+        state
+            .sessions
+            .discovered(key_c.clone(), Some(token_c.clone()), None, None)
+            .unwrap();
+        assert_eq!(
+            state.sessions.pty_ownership(&key_c, &[]),
+            PtyOwnership::Fallback
+        );
+        let (_c_feed, in_c, c_stream) = begin_agent_stream(app, Quiet);
+        let held_c = hold_for_enrolment(&manager, in_c).unwrap();
+        let named = tauminus_app::PaneLaunch {
+            server: key_c.clone(),
+            agent: token_c,
+            pane: launch_pane(110),
+        };
+        state.enroll_launch(&manager, Some(named), in_c, &c_stream, size, &held_c);
+        assert_eq!(
+            state.sessions.pty_ownership(&key_c, &[]),
+            PtyOwnership::NotHere
+        );
     }
 
     /// The capture a control client sends first reaches the stream before the

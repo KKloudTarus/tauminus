@@ -1781,6 +1781,11 @@ pub(crate) struct AgentMarks {
     pub(crate) session: bool,
     /// Each pane of the session and whether it carries `@tauminus_launch`.
     pub(crate) panes: Vec<(PaneId, bool)>,
+    /// The panes whose tag is `<32 hex>:<pid>` with the pane's own current pid:
+    /// the launch key and the pane, as the launch wrapper wrote them. A pane
+    /// that is the agent's is here; one whose tag was copied from another pane,
+    /// or whose process changed, is not.
+    pub(crate) launches: Vec<(String, LaunchPane)>,
 }
 
 impl AgentMarks {
@@ -1797,9 +1802,11 @@ impl AgentMarks {
 }
 
 /// The command that prints the length of the session's `TAUMINUS_AGENT` as
-/// `A <digits>` and, one line each, the length of every pane's
-/// `@tauminus_launch` as `P %<pane> <digits>`, when the identity holds in the
-/// server's own queue.
+/// `A <digits>` and, one line each, for every pane `P %<pane> <length of the
+/// tag> <the tag's hex digits> <the pane's pid>`, when the identity holds in the
+/// server's own queue. The tag is printed with every character but `0-9a-f`
+/// removed by tmux, so what runs in the pane cannot put anything else in the
+/// reply (see `Command::PaneLaunch`).
 fn agent_marker_command(identity: &TmuxSessionIdentity) -> Result<String, TmuxError> {
     let (id, guard) = identity_guard(identity)
         .ok_or_else(|| TmuxError::CheckFailed("The session identity is not a tmux one.".into()))?;
@@ -1807,7 +1814,7 @@ fn agent_marker_command(identity: &TmuxSessionIdentity) -> Result<String, TmuxEr
     // client's current session otherwise, which may be another one. Both reads
     // are in the one branch, so the identity holds for both.
     let then = format!(
-        "display-message -p -t '{id}' 'A #{{n:#{{TAUMINUS_AGENT}}}}' ; list-panes -s -t '{id}' -F 'P #{{pane_id}} #{{n:#{{{LAUNCH_PANE_OPTION}}}}}'"
+        "display-message -p -t '{id}' 'A #{{n:#{{TAUMINUS_AGENT}}}}' ; list-panes -s -t '{id}' -F 'P #{{pane_id}} #{{n:#{{{LAUNCH_PANE_OPTION}}}}} #{{s/[^0-9a-f]//:{LAUNCH_PANE_OPTION}}} #{{pane_pid}}'"
     );
     default_tmux_command([
         "if-shell",
@@ -1848,18 +1855,46 @@ fn read_agent_marks(code: Option<i32>, text: &str) -> Result<AgentMarks, TmuxErr
         .ok_or_else(unreadable)?
         > 0;
     let mut panes = Vec::new();
+    let mut launches = Vec::new();
     for line in lines {
-        let (id, tag) = line
-            .strip_prefix("P %")
-            .and_then(|rest| rest.split_once(' '))
-            .ok_or_else(unreadable)?;
+        let rest = line.strip_prefix("P %").ok_or_else(unreadable)?;
+        let fields: Vec<&str> = rest.split(' ').collect();
+        let [id, tag, hex, pid] = fields[..] else {
+            return Err(unreadable());
+        };
         let id = Some(id)
             .filter(|id| !id.is_empty() && id.len() <= 9 && id.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|id| id.parse::<u32>().ok())
             .ok_or_else(unreadable)?;
-        panes.push((PaneId(id), length(tag).ok_or_else(unreadable)? > 0));
+        let tagged = length(tag).ok_or_else(unreadable)? > 0;
+        let pid = Some(pid)
+            .filter(|pid| !pid.starts_with('0'))
+            .and_then(length)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or_else(unreadable)?;
+        if !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(unreadable());
+        }
+        panes.push((PaneId(id), tagged));
+        // `<32 hex key><decimal pid>`: the pid the tag names is the pane's own.
+        if hex.len() > 32 && hex.is_char_boundary(32) {
+            let (key, tag_pid) = hex.split_at(32);
+            if tag_pid == pid.to_string() {
+                launches.push((
+                    key.to_owned(),
+                    LaunchPane {
+                        id: PaneId(id),
+                        pid,
+                    },
+                ));
+            }
+        }
     }
-    Ok(AgentMarks { session, panes })
+    Ok(AgentMarks {
+        session,
+        panes,
+        launches,
+    })
 }
 
 /// An action that runs only on the verified server and session.
@@ -2423,7 +2458,7 @@ mod tests {
             assert!(marks.panes.iter().all(|(_, tagged)| !tagged), "{name}");
             // The reply holds numbers and nothing of the value.
             assert!(
-                reply.1.starts_with("A ") && reply.1.lines().all(|line| line.len() <= 12),
+                reply.1.starts_with("A ") && only_numbers_and_hex(&reply.1),
                 "{reply:?}"
             );
         }
@@ -2458,14 +2493,32 @@ mod tests {
 
     #[test]
     fn the_agent_marker_reply_is_read_in_its_documented_shapes_only() {
-        let marks = |text| read_agent_marks(Some(0), text);
-        let one = marks("A 32\nP %1 0\n").unwrap();
+        const KEY: &str = "fedcba9876543210fedcba9876543210";
+        let marks = |text: &str| read_agent_marks(Some(0), text);
+        let one = marks("A 32\nP %1 0  4242\n").unwrap();
         assert!(one.session && one.agent() && one.panes == [(PaneId(1), false)]);
-        let none = marks("A 0\nP %1 0\nP %7 0\n").unwrap();
+        assert_eq!(one.launches.len(), 0);
+        let none = marks("A 0\nP %1 0  10\nP %7 0  11\n").unwrap();
         assert!(!none.agent());
-        let tagged = marks("A 0\nP %1 0\nP %7 41\n").unwrap();
+        let tagged = marks(&format!("A 0\nP %1 0  10\nP %7 41 {KEY}4242 4242\n")).unwrap();
         assert!(!tagged.session && tagged.agent());
         assert_eq!(tagged.panes, [(PaneId(1), false), (PaneId(7), true)]);
+        // The launch pane: the tag names the key and the pane's own pid.
+        assert_eq!(
+            tagged.launches,
+            [(
+                KEY.to_owned(),
+                LaunchPane {
+                    id: PaneId(7),
+                    pid: 4242
+                }
+            )]
+        );
+        // A tag with another pid, a short one and a bare key name no launch pane.
+        for hex in [format!("{KEY}77"), KEY[..31].to_owned(), KEY.to_owned()] {
+            let other = marks(&format!("A 0\nP %7 41 {hex} 4242\n")).unwrap();
+            assert!(other.agent() && other.launches.is_empty(), "{hex}");
+        }
         assert_eq!(marks("A 0\n").unwrap().panes.len(), 0);
         assert!(matches!(
             marks("MISMATCH\n"),
@@ -2485,12 +2538,17 @@ mod tests {
             "B 3\n",
             "A 3 \n",
             "A 3\nP %1\n",
-            "A 3\nP %x 1\n",
-            "A 3\nP 1 1\n",
-            "A 3\nP %1 -1\n",
-            "A 3\nP %1 1 1\n",
-            "A 3\nP %1 0",
-            "A 3\nQ %1 0\n",
+            "A 3\nP %1 0\n",
+            "A 3\nP %1 0 4242\n",
+            "A 3\nP %x 1  4242\n",
+            "A 3\nP 1 1  4242\n",
+            "A 3\nP %1 -1  4242\n",
+            "A 3\nP %1 1  4242 1\n",
+            "A 3\nP %1 1 zz 4242\n",
+            "A 3\nP %1 1  0\n",
+            "A 3\nP %1 1  x\n",
+            "A 3\nP %1 0  4242",
+            "A 3\nQ %1 0  4242\n",
         ] {
             assert!(
                 matches!(marks(text), Err(TmuxError::CheckFailed(_))),
@@ -2557,6 +2615,15 @@ mod tests {
         assert!(!real.dir.join("HACKED2").exists());
     }
 
+    /// The marker read prints lengths, hex digits and pids, whatever a pane or
+    /// the session holds: only digits `a-f`, spaces, `A`, `P`, `%` and line feeds.
+    #[cfg(unix)]
+    fn only_numbers_and_hex(reply: &str) -> bool {
+        reply
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, ' ' | 'A' | 'P' | '%' | '\n'))
+    }
+
     /// Makes a detached session of two panes on the real server, as `name`,
     /// and returns its identity and the id of its second pane.
     #[cfg(unix)]
@@ -2605,19 +2672,25 @@ mod tests {
         for method in ["move-pane", "join-pane", "break-pane"] {
             let (_, agent_pane) = session_of_two(&real, &format!("agent-{method}")).await;
             let (plain, plain_pane) = session_of_two(&real, &format!("plain-{method}")).await;
-            let tag = "fedcba9876543210fedcba9876543210:4242";
+            // As the launch wrapper writes it: the key and the pane's own pid.
+            let pane_pid = real
+                .tmux(&["display-message", "-p", "-t", &agent_pane, "#{pane_pid}"])
+                .1
+                .trim()
+                .to_owned();
+            let tag = format!("fedcba9876543210fedcba9876543210:{pane_pid}");
             let set = real.tmux(&[
                 "set-option",
                 "-p",
                 "-t",
                 &agent_pane,
                 LAUNCH_PANE_OPTION,
-                tag,
+                &tag,
             ]);
             assert_eq!(set.0, Some(0), "{set:?}");
             let marks_of = async || {
                 let reply = real.sh(&agent_marker_command(&plain).unwrap(), &[]).await;
-                assert!(reply.1.lines().all(|line| line.len() <= 12), "{reply:?}");
+                assert!(only_numbers_and_hex(&reply.1), "{reply:?}");
                 read_agent_marks(reply.0, &reply.1).unwrap()
             };
 
@@ -2641,6 +2714,13 @@ mod tests {
                 .collect();
             assert_eq!(tagged.len(), 1, "{method}");
             assert_eq!(tagged[0], agent_pane, "{method}");
+            // And it is a launch pane of the session now: its tag names its own
+            // process, so a record owns a PTY of this session through it.
+            assert_eq!(after.launches.len(), 1, "{method}: {after:?}");
+            assert_eq!(after.launches[0].0, "fedcba9876543210fedcba9876543210");
+            assert_eq!(format!("%{}", after.launches[0].1.id.0), agent_pane);
+            assert_eq!(after.launches[0].1.pid.to_string(), pane_pid);
+            assert!(before.launches.is_empty(), "{method}");
             // Selected, the moved pane is the one a client of the session shows
             // and types into: what the attach read before the move went stale.
             // (break-pane made a window of its own: it is selected first.)

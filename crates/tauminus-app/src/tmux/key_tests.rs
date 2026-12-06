@@ -104,8 +104,9 @@ struct Server {
 const NO_SERVER: &str = "no server running on /tmp/tmux-1000/default\n";
 
 /// The reply of the agent marker read: the length of the session's marker, then
-/// each pane's tag length, as the real listing prints them.
-fn marker_reply(session: &Sess) -> String {
+/// for each pane its tag's length, the tag's hex digits and the pane's pid, as
+/// the real listing prints them.
+fn marker_reply(server: &Server, session: &Sess) -> String {
     let length = session.agent.as_deref().map_or(0, str::len);
     let mut out = format!("A {length}\n");
     for n in &session.pane_ids {
@@ -113,8 +114,12 @@ fn marker_reply(session: &Sess) -> String {
             .launch_tag
             .as_ref()
             .filter(|(pane, _)| pane == n)
-            .map_or(0, |(_, tag)| tag.len());
-        writeln!(out, "P %{n} {tag}").unwrap();
+            .map_or("", |(_, tag)| tag.as_str());
+        let hex: String = tag
+            .chars()
+            .filter(|c| matches!(c, '0'..='9' | 'a'..='f'))
+            .collect();
+        writeln!(out, "P %{n} {} {hex} {}", tag.len(), server.pane_pid(*n)).unwrap();
     }
     out
 }
@@ -505,7 +510,7 @@ impl Server {
                 rest.starts_with(&format!("'${}' ", session.id)),
                 "the read names the session itself: {then}"
             );
-            return Outcome::exit(0, marker_reply(&session));
+            return Outcome::exit(0, marker_reply(self, &session));
         }
         // The panes of a session: one `K %N <pid> <state> <0|1>` line each.
         if then.starts_with("list-panes -s -t ") {
@@ -3610,6 +3615,7 @@ mod agent {
     /// user started by hand in a plain pane has no tag and keeps the plain rules.
     #[tokio::test]
     async fn a_tagged_pane_in_an_unmarked_session_makes_the_attach_an_agent_s() {
+        const LAUNCH: &str = "fedcba9876543210fedcba9876543210";
         let mut rig = rig(Server::new("3.4"));
         rig.login.target.session.forward_agent = true;
         let mut server = rig.server();
@@ -3623,14 +3629,29 @@ mod agent {
 
         // An agent's pane is moved in: the session has no marker, the pane's tag
         // is there.
-        {
+        let pane = {
             let mut state = rig.host.state();
             let pane = state.server.sessions[0].pane_ids[0];
-            state.server.sessions[0].launch_tag =
-                Some((pane, "fedcba9876543210fedcba9876543210:77".to_owned()));
+            let pid = state.server.pane_pid(pane);
+            state.server.sessions[0].launch_tag = Some((pane, format!("{LAUNCH}:{pid}")));
             assert!(state.server.sessions[0].agent.is_none());
-        }
+            pane
+        };
         let attached = rig.attach(&key, Some(witness)).await.unwrap();
+        let pid = rig.host.state().server.pane_pid(pane);
+        // The tag names the pane's own process: a launch pane of the session, the
+        // one a record's ownership of this PTY is checked against.
+        assert_eq!(
+            attached.launches,
+            [PaneLaunch {
+                server: attached.key.clone(),
+                agent: LaunchToken::parse(LAUNCH).unwrap(),
+                pane: LaunchPane {
+                    id: PaneId(pane),
+                    pid,
+                },
+            }]
+        );
         let AttachedHow::Pty(session) = attached.how else {
             panic!("a session with a tagged pane attaches on a PTY: {attached:?}");
         };
@@ -3649,6 +3670,18 @@ mod agent {
             Err(crate::FillError::AgentPane)
         ));
         rig.sessions.close(session).unwrap();
+
+        // A tag that names another pid (copied, or left by an older process) is
+        // still a tag, and protects the stream, but is no launch pane.
+        rig.host.state().server.sessions[0].launch_tag =
+            Some((pane, format!("{LAUNCH}:{}", pid + 1)));
+        let copied = rig.attach(&key, Some(witness)).await.unwrap();
+        assert_eq!(copied.launches.len(), 0);
+        let AttachedHow::Pty(stream) = copied.how else {
+            panic!("{copied:?}");
+        };
+        assert!(rig.sessions.meta(stream).unwrap().agent);
+        rig.sessions.close(stream).unwrap();
     }
 
     /// A split session attaches on tmux's own client (a PTY): it shows whichever

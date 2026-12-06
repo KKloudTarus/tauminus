@@ -216,13 +216,51 @@ pub(crate) async fn within_tag_wait<T>(read: impl Future<Output = Option<T>>) ->
         .unwrap_or(None)
 }
 
-/// Who owns the stream of a PTY attach: the record of the session's key if it
-/// has one, the session's own marker if a start made the session, and nobody
-/// otherwise. `marked` is the session's `TAUMINUS_AGENT`, never a pane's tag.
-pub(crate) fn stream_owner(slot: Option<AttachSlot>, marked: bool) -> StreamOwner {
+/// Who owns the stream of a PTY attach of the session `key`. `launches` are the
+/// panes of the session that are an agent's launch pane right now, read at the
+/// attach.
+///
+/// A record is owned through its key only when its own launch pane is in the
+/// session ([`tauminus_app::agents::PtyOwnership::Verified`]), or, for a record
+/// that knows no launch pane, when no verified stream owns it (`Fallback`). The
+/// key says only that the record was made for this session once: the agent's pane
+/// may have moved, and the session may hold a shell now. Then the PTY owns
+/// nothing, replaces and closes no stream and taps no screen, and keeps its
+/// agent protections (no fill, no forwarding) on its own.
+///
+/// A session with no record owns one bare row only if it carries
+/// `TAUMINUS_AGENT` itself (a start made it, and the app restarted) and holds a
+/// launch pane, and that pane belongs to no other record: a marked session whose
+/// agent pane is gone gets none. `marked` is the session's marker, never a pane's
+/// tag.
+pub(crate) fn stream_owner(
+    sessions: &AgentSessions,
+    key: &SessionKey,
+    slot: Option<AttachSlot>,
+    marked: bool,
+    launches: &[tauminus_app::PaneLaunch],
+) -> StreamOwner {
+    use tauminus_app::agents::PtyOwnership;
     match slot {
-        Some(slot) => StreamOwner::Record(slot),
-        None if marked => StreamOwner::MarkedSession,
+        Some(slot) => match sessions.pty_ownership(key, launches) {
+            PtyOwnership::Verified => StreamOwner::Record {
+                slot,
+                verified: true,
+            },
+            PtyOwnership::Fallback => StreamOwner::Record {
+                slot,
+                verified: false,
+            },
+            PtyOwnership::NotHere => StreamOwner::Neither,
+        },
+        None if marked
+            && !launches.is_empty()
+            && sessions
+                .launches_owner(key, launches)
+                .is_none_or(|owner| &owner == key) =>
+        {
+            StreamOwner::MarkedSession
+        }
         None => StreamOwner::Neither,
     }
 }
@@ -230,10 +268,12 @@ pub(crate) fn stream_owner(slot: Option<AttachSlot>, marked: bool) -> StreamOwne
 /// What a stream of an agent session owns, which is decided by the session it
 /// shows and never by a tag or a marker found on a pane inside it.
 pub(crate) enum StreamOwner {
-    /// The session's key has a record, and this slot was reserved for the stream.
-    Record(AttachSlot),
-    /// The session itself carries `TAUMINUS_AGENT` and has no record (the app
-    /// restarted): it gets one bare row.
+    /// The session's key has a record, whose own launch pane the session holds (or
+    /// that has none and no verified stream), and this slot was reserved for the
+    /// stream. `verified`: the pane was seen in the session.
+    Record { slot: AttachSlot, verified: bool },
+    /// The session itself carries `TAUMINUS_AGENT`, holds a launch pane and has no
+    /// record (the app restarted): it gets one bare row.
     MarkedSession,
     /// Protected as an agent's, and owns nothing.
     Neither,
@@ -328,14 +368,14 @@ impl AgentsState {
         if !manager.meta(session).is_ok_and(|meta| meta.agent) {
             return Ok(());
         }
-        let slot = match owner {
-            StreamOwner::Record(slot) => slot,
+        let (slot, verified) = match owner {
+            StreamOwner::Record { slot, verified } => (slot, verified),
             StreamOwner::MarkedSession => {
                 match self.sessions.discovered(key.clone(), None, None, None) {
                     Ok(()) | Err(AgentError::Duplicate) => {}
                     Err(error) => return Err(error.into()),
                 }
-                self.sessions.reserve(key)?
+                (self.sessions.reserve(key)?, true)
             }
             StreamOwner::Neither => {
                 let _ = manager.set_tap(session, tauminus_app::TapKind::Agent, None);
@@ -344,6 +384,9 @@ impl AgentsState {
         };
         self.sessions
             .stream_started(slot, session, stream, &*self.screens, size)?;
+        if verified {
+            self.sessions.mark_stream_verified(session);
+        }
         Ok(())
     }
 
@@ -441,7 +484,10 @@ impl AgentsState {
                     )
                     .is_ok()
             });
-        if !joined {
+        if joined {
+            // The tag was checked against the pane's own process and the record.
+            self.sessions.mark_stream_verified(session);
+        } else {
             held.discard();
             let _ = manager.set_tap(session, tauminus_app::TapKind::Agent, None);
         }

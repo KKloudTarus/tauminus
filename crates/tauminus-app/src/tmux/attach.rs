@@ -13,6 +13,7 @@
 //! anyone telling the table. Each claim and lookup is O(1).
 
 use super::*;
+use crate::host_access::AgentMarks;
 use crate::ports::SshConnection;
 
 /// What holds a key.
@@ -63,6 +64,13 @@ pub struct Attached {
     /// another session) is not marked: it owns nothing, and the pane's own
     /// record, if it has one, keeps following the pane.
     pub session_marked: bool,
+    /// The panes of the session that are an agent's launch pane right now: a
+    /// tag `<launch key>:<pid>` whose pid is the pane's own process, with the
+    /// attached session as the server's. Read in the same listing as the tags,
+    /// at the attach. A record owns a PTY of this session only if its launch pane
+    /// is one of these: the session's key alone says nothing of where the
+    /// agent's pane is now.
+    pub launches: Vec<PaneLaunch>,
     /// For a Herdr terminal: its name and space, from the record the check
     /// verified. None for a tmux session.
     pub origin: Option<HerdrOrigin>,
@@ -480,21 +488,12 @@ impl TmuxSessions {
         let marks = access
             .agent_marks(&login.host, connection, &identity)
             .await?;
-        let session_marked = marks.session;
         let request = AttachRequest {
             agent: request.agent || marks.agent(),
             ..request
         };
         match self
-            .attach_probed(
-                connection,
-                login,
-                request,
-                probe,
-                session_marked,
-                topology,
-                sink,
-            )
+            .attach_probed(connection, login, request, probe, &marks, topology, sink)
             .await
         {
             Err(
@@ -537,7 +536,7 @@ impl TmuxSessions {
         login: &Login,
         request: AttachRequest,
         probe: tauminus_domain::Probe,
-        session_marked: bool,
+        marks: &AgentMarks,
         topology: impl TopologySink,
         sink: impl OutputSink,
     ) -> Result<Attached, TmuxError> {
@@ -550,7 +549,18 @@ impl TmuxSessions {
             key: request.key.clone(),
             witness: probe.created,
             how,
-            session_marked,
+            session_marked: marks.session,
+            launches: marks
+                .launches
+                .iter()
+                .filter_map(|(key, pane)| {
+                    Some(PaneLaunch {
+                        server: request.key.clone(),
+                        agent: tauminus_domain::agent_launch::LaunchToken::parse(key).ok()?,
+                        pane: *pane,
+                    })
+                })
+                .collect(),
             origin: None,
         };
         // An agent session is one terminal: tmux's own client carries it.

@@ -2908,7 +2908,7 @@ mod tmux_scan;
 pub(crate) use herdr_cli::{
     GATE_GO, HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, herdr_attach_command, read_gate,
 };
-pub(crate) use tmux_scan::AgentLink;
+pub(crate) use tmux_scan::{AgentLink, AgentMarks};
 pub(crate) use tmux_scan::{
     Attach, Guarded, attach_acknowledgement, attach_refusal, check_create_request,
     verified_tmux_attach,
