@@ -174,12 +174,27 @@ mod tests {
     impl SshConnector for Shells {
         fn connection<'a>(
             &'a self,
-            _target: &'a SshTarget,
-            _prompter: Arc<dyn Prompter>,
-            _credentials: Arc<Credentials>,
+            target: &'a SshTarget,
+            prompter: Arc<dyn Prompter>,
+            credentials: Arc<Credentials>,
             _forward_agent: bool,
         ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
             Box::pin(async move {
+                if credentials.password.is_some() {
+                    let question = crate::ports::Prompt::UnknownHostKey {
+                        host: target.destination.host.to_string(),
+                        port: target.destination.port,
+                        algorithm: "ssh-ed25519".into(),
+                        fingerprint: "test fingerprint".into(),
+                        certificate_expected: false,
+                    };
+                    if !matches!(
+                        prompter.ask(question).await,
+                        crate::ports::Answer::TrustHostKey { .. }
+                    ) {
+                        return Err(ConnectError::Cancelled);
+                    }
+                }
                 if let Some(started) = &self.0 {
                     let (finish, result) = tokio::sync::oneshot::channel();
                     started.send(finish).unwrap();
@@ -246,6 +261,72 @@ mod tests {
         fn closed(&self) -> BoxFuture<'_, ()> {
             Box::pin(std::future::pending())
         }
+    }
+
+    #[tokio::test]
+    async fn vault_lock_retires_a_draft_probe_waiting_for_confirmation() {
+        use crate::connections::Draft;
+        use crate::vault::{
+            IdentityInput,
+            tests::{secret, vault},
+        };
+        let (_, vault) = vault();
+        vault.create(secret("test passphrase")).await.unwrap();
+        let id = vault
+            .save_identity(IdentityInput {
+                name: "Test identity".into(),
+                password: Some(secret("test credential")),
+                ..IdentityInput::default()
+            })
+            .await
+            .unwrap();
+        let base = login("db", "db.example");
+        let draft = Draft {
+            host: base.host,
+            target: base.target,
+            identity: Some(tauminus_domain::IdentityId::parse(&id).unwrap()),
+        };
+        let saved = Login::for_draft(draft.clone(), &vault).await.unwrap();
+        let without_identity = Login::for_draft(
+            Draft {
+                identity: None,
+                ..draft
+            },
+            &vault,
+        )
+        .await
+        .unwrap();
+        struct Confirm(mpsc::UnboundedSender<tokio::sync::oneshot::Sender<crate::ports::Answer>>);
+        impl Prompter for Confirm {
+            fn ask(&self, question: crate::ports::Prompt) -> BoxFuture<'_, crate::ports::Answer> {
+                assert!(matches!(
+                    question,
+                    crate::ports::Prompt::UnknownHostKey { .. }
+                ));
+                let (respond, answer) = tokio::sync::oneshot::channel();
+                self.0.send(respond).unwrap();
+                Box::pin(async { answer.await.unwrap_or(crate::ports::Answer::Cancel) })
+            }
+        }
+        let (asking, mut prompts) = mpsc::unbounded_channel();
+        let (started, mut authentication_attempts) = mpsc::unbounded_channel();
+        let ssh = SshSessions::new(
+            Arc::new(Shells(Some(started))),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+        );
+        let probe = ssh.probe(&saved, Arc::new(Confirm(asking)), None);
+        tokio::pin!(probe);
+        let confirmation = tokio::select! {
+            result = &mut probe => panic!("probe ended before confirmation: {result:?}"),
+            pending = prompts.recv() => pending.unwrap(),
+        };
+        vault.lock().await;
+        confirmation
+            .send(crate::ports::Answer::TrustHostKey { remember: true })
+            .unwrap();
+        assert!(matches!(probe.await, Err(ConnectError::LoginChanged)));
+        assert!(authentication_attempts.try_recv().is_err());
+        assert!(without_identity.sign_in_guards().is_ok());
     }
 
     #[tokio::test]
