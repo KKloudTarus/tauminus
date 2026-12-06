@@ -449,6 +449,45 @@ describe("Add host steps 3 to 5", () => {
     });
   });
 
+  it.each(["retry", "plain"] as const)(
+    "recovers from an unreadable server after successful install via %s",
+    async (path) => {
+      const reason =
+        "Could not verify the running tmux server. Retry preflight or continue without persistence.";
+      const unverified = {
+        ...WITH_TMUX,
+        probes: WITH_TMUX.probes.map((p) => (p.group === "runtimes" ? { ...p, reason } : p)),
+        tmuxControl: { enabled: false, needsUpdate: false, reason },
+      };
+      const installs = new FakeInstalls();
+      const preflight = new ScriptedPreflight(BARE, unverified, WITH_TMUX);
+      const dialog = await startInstall(installs, preflight);
+      await dialog.getByRole("button", { name: "Install tmux" }).click();
+      await button("Done").click();
+      await expect.element(page.getByRole("alert")).toHaveTextContent(reason);
+      await expect
+        .element(page.getByRole("radio", { name: /Install tmux/ }))
+        .toHaveAttribute("aria-disabled", "true");
+      expect(button("Retry install").elements()).toHaveLength(0);
+      if (path === "retry") {
+        await button("Retry preflight").click();
+      } else {
+        await page.getByRole("radio", { name: /Continue without persistence/ }).click();
+      }
+      const selected = path === "retry" ? /Reuse installed/ : /Continue without persistence/;
+      await expect.element(page.getByRole("radio", { name: selected })).toBeChecked();
+      await button("Continue").click();
+      await expect
+        .element(
+          page.getByText(path === "retry" ? "tmux 3.4" : "Plain SSH, no persistence", {
+            exact: true,
+          }),
+        )
+        .toBeVisible();
+      expect(installs.calls.filter((c) => c.startsWith("run "))).toHaveLength(1);
+    },
+  );
+
   it("never reaches Ready after a failed install", async () => {
     const installs = new FakeInstalls();
     installs.script = { end: { kind: "failed", message: "apt-get exited with 100", exit: 100 } };

@@ -157,6 +157,7 @@ export function useEnvironmentSteps({
       if (now === "reuse") return firstRuntime(done.facts);
       // Installed already, so there is nothing to install: it is reused.
       if (isInstall(now) && installedNow(done.facts, now)) return "reuse";
+      if (now === "tmux" && done.facts.tmuxCheckReason) return firstRuntime(done.facts);
       return now ?? firstRuntime(done.facts);
     });
     setStep("environment");
@@ -233,9 +234,13 @@ export function useEnvironmentSteps({
     }
     const found = installedNow(done.facts, wanted);
     if (!found) {
+      if (wanted === "tmux" && (done.facts.tmuxCheckReason || done.facts.tmuxUpdateReason)) {
+        setRuntime(firstRuntime(done.facts));
+        setFailure(done.facts.tmuxCheckReason ?? done.facts.tmuxUpdateReason);
+        return;
+      }
       setFailure(
-        (wanted === "tmux" && done.facts.tmuxUpdateReason) ||
-          `${name} was not found when ${host.label} was checked again. Retry the install, choose another runtime, or continue without persistence.`,
+        `${name} was not found when ${host.label} was checked again. Retry the install, choose another runtime, or continue without persistence.`,
       );
       return;
     }
@@ -431,7 +436,7 @@ export function useEnvironmentSteps({
           ? "Choose a default shell"
           : runtime === undefined
             ? "Choose a session runtime"
-            : undefined;
+            : choice?.unavailable;
     footer = (
       <>
         <Button
@@ -445,6 +450,17 @@ export function useEnvironmentSteps({
         >
           Back
         </Button>
+        {(facts.tmuxCheckReason || facts.tmuxUpdateReason) && (
+          <Button
+            disabled={busy !== undefined}
+            onClick={() => {
+              installIntent.current = undefined;
+              void runPreflight();
+            }}
+          >
+            Retry preflight
+          </Button>
+        )}
         {wantsInstall ? (
           <Button
             variant="primary"
