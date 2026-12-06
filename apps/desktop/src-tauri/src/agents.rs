@@ -165,9 +165,12 @@ pub(crate) struct AgentsState {
     watching: Mutex<std::collections::HashMap<HostId, tokio::task::JoinHandle<()>>>,
     /// The other two sources of status: what reads a host's panes, and what
     /// reads its hook journal.
-    sources: Sources,
+    sources: Arc<Sources>,
     /// Per host, the process check and the journal reader that run for it.
-    feeds: Mutex<std::collections::HashMap<HostId, Feeds>>,
+    feeds: Arc<Mutex<std::collections::HashMap<HostId, Feeds>>>,
+    /// The hosts whose link is watched to start their feeds when it comes up, one
+    /// task each.
+    relinking: Mutex<std::collections::HashMap<HostId, tokio::task::JoinHandle<()>>>,
 }
 
 /// List subscriptions at once: one per window is the norm.
@@ -237,7 +240,7 @@ impl HelperLocator for NoHelperKnown {
 
 /// The tasks one host has: its process check and its journal reader.
 #[derive(Default)]
-struct Feeds {
+pub(crate) struct Feeds {
     process: Option<tokio::task::JoinHandle<()>>,
     journal: Option<tokio::task::JoinHandle<()>>,
 }
@@ -253,8 +256,9 @@ impl AgentsState {
             screens,
             streams: Mutex::default(),
             watching: Mutex::default(),
-            sources,
-            feeds: Mutex::default(),
+            sources: Arc::new(sources),
+            feeds: Arc::default(),
+            relinking: Mutex::default(),
         }
     }
 
@@ -435,74 +439,29 @@ impl AgentsState {
                 );
             }
         }
-        self.start_feeds(host, status).await;
-    }
-
-    /// Starts the process check of `host` and, where a helper was verified on
-    /// it, its journal reader, once each: a task that has ended is started
-    /// again. A host with no verified helper says so on its rows, and no hook is
-    /// read. Both tasks end with the host: when its link status channel closes
-    /// (the host was removed), they are aborted, which drops an open journal
-    /// stream and so stops the helper.
-    async fn start_feeds(
-        &self,
-        host: &HostRef,
-        mut status: tokio::sync::watch::Receiver<tauminus_app::host_links::LinkStatus>,
-    ) {
-        let HostRef::Saved(id) = host else {
-            return;
-        };
-        let helper = self.sources.helper.path(host).await;
-        let reader = match (&helper, &self.sources.journal) {
-            (Some(_), Some(source)) => Some(Arc::clone(source)),
-            _ => None,
-        };
-        self.sessions.set_helper_known(host, reader.is_some());
-        let mut feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
-        let feed = feeds.entry(id.clone()).or_default();
-        let mut started = false;
-        if let Some(check) = &self.sources.process
-            && feed
-                .process
-                .as_ref()
-                .is_none_or(tokio::task::JoinHandle::is_finished)
+        // Helper discovery and the journal reader depend on the link, which may not
+        // be usable yet (a cold restore: the shared connection is still being made),
+        // so they are driven again each time it comes up.
         {
-            started = true;
-            feed.process = Some(self.sessions.follow_processes(
-                host.clone(),
-                Arc::clone(check),
-                self.sources.process_every,
-            ));
+            let mut relinking = self
+                .relinking
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            relinking.retain(|_, task| !task.is_finished());
+            if !relinking.contains_key(id) {
+                relinking.insert(
+                    id.clone(),
+                    spawn_relink(
+                        Arc::clone(&self.sessions),
+                        Arc::clone(&self.sources),
+                        Arc::clone(&self.feeds),
+                        host.clone(),
+                        status.clone(),
+                    ),
+                );
+            }
         }
-        if let Some(source) = reader
-            && feed
-                .journal
-                .as_ref()
-                .is_none_or(tokio::task::JoinHandle::is_finished)
-        {
-            started = true;
-            feed.journal = Some(tokio::spawn(read_journal(
-                Arc::downgrade(&self.sessions),
-                host.clone(),
-                source,
-                self.sources.watched.clone(),
-                self.sources.journal_retry,
-            )));
-        }
-        // The tasks go with the host.
-        if started {
-            let ends: Vec<_> = [&feed.process, &feed.journal]
-                .into_iter()
-                .flatten()
-                .map(tokio::task::JoinHandle::abort_handle)
-                .collect();
-            tokio::spawn(async move {
-                while status.changed().await.is_ok() {}
-                for end in ends {
-                    end.abort();
-                }
-            });
-        }
+        start_feeds(&self.sessions, &self.sources, &self.feeds, host, status).await;
     }
 
     /// Ends every list subscription, as when the view reloads.
@@ -652,6 +611,106 @@ async fn read_journal(
         tokio::time::sleep(wait).await;
         delay = (delay * 2).min(cap);
     }
+}
+
+/// Starts the process check of `host` and, where a helper was verified on
+/// it, its journal reader, once each: a task that has ended is started
+/// again. A host with no verified helper says so on its rows, and no hook is
+/// read. Both tasks end with the host: when its link status channel closes
+/// (the host was removed), they are aborted, which drops an open journal
+/// stream and so stops the helper.
+pub(crate) async fn start_feeds(
+    sessions: &Arc<AgentSessions>,
+    sources: &Sources,
+    feeds: &Mutex<std::collections::HashMap<HostId, Feeds>>,
+    host: &HostRef,
+    mut status: tokio::sync::watch::Receiver<tauminus_app::host_links::LinkStatus>,
+) {
+    let HostRef::Saved(id) = host else {
+        return;
+    };
+    let helper = sources.helper.path(host).await;
+    let reader = match (&helper, &sources.journal) {
+        (Some(_), Some(source)) => Some(Arc::clone(source)),
+        _ => None,
+    };
+    sessions.set_helper_known(host, reader.is_some());
+    let mut feeds = feeds.lock().unwrap_or_else(PoisonError::into_inner);
+    let feed = feeds.entry(id.clone()).or_default();
+    let mut started = false;
+    if let Some(check) = &sources.process
+        && feed
+            .process
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+    {
+        started = true;
+        feed.process =
+            Some(sessions.follow_processes(host.clone(), Arc::clone(check), sources.process_every));
+    }
+    if let Some(source) = reader
+        && feed
+            .journal
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+    {
+        started = true;
+        feed.journal = Some(tokio::spawn(read_journal(
+            Arc::downgrade(sessions),
+            host.clone(),
+            source,
+            sources.watched.clone(),
+            sources.journal_retry,
+        )));
+    }
+    // The tasks go with the host.
+    if started {
+        let ends: Vec<_> = [&feed.process, &feed.journal]
+            .into_iter()
+            .flatten()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
+        tokio::spawn(async move {
+            while status.changed().await.is_ok() {}
+            for end in ends {
+                end.abort();
+            }
+        });
+    }
+}
+
+/// Whether the link to a host can be used: up, with its state read or not.
+fn link_usable(status: &tauminus_app::host_links::LinkStatus) -> bool {
+    matches!(
+        status,
+        tauminus_app::host_links::LinkStatus::Connected(_)
+            | tauminus_app::host_links::LinkStatus::StateUnavailable(_)
+    )
+}
+
+/// Drives the feeds of `host` again each time its link becomes usable (the first
+/// time it comes up, and after each loss): the locator probes the host on the new
+/// connection, which it does at once since its verdict belongs to a connection, and
+/// the journal reader starts if a helper is verified. A feed that runs is left
+/// alone, so there is one reader per host. The task ends with the link's status
+/// channel.
+pub(crate) fn spawn_relink(
+    sessions: Arc<AgentSessions>,
+    sources: Arc<Sources>,
+    feeds: Arc<Mutex<std::collections::HashMap<HostId, Feeds>>>,
+    host: HostRef,
+    mut status: tokio::sync::watch::Receiver<tauminus_app::host_links::LinkStatus>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut was_usable = link_usable(&status.borrow_and_update());
+        while status.changed().await.is_ok() {
+            let usable = link_usable(&status.borrow_and_update());
+            if usable && !was_usable {
+                start_feeds(&sessions, &sources, &feeds, &host, status.clone()).await;
+            }
+            was_usable = usable;
+        }
+    })
 }
 
 /// The host's own record of each agent CLI, from the host check, as the

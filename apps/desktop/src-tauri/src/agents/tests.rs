@@ -1592,7 +1592,13 @@ mod runtime {
         let state = tauri::Manager::state::<AgentsState>(&app);
         let (status, link) = tokio::sync::watch::channel(LinkStatus::Idle);
         let host = HostRef::Saved(hosts.id.clone());
-        tauri::async_runtime::block_on(state.start_feeds(&host, link));
+        tauri::async_runtime::block_on(start_feeds(
+            &state.sessions,
+            &state.sources,
+            &state.feeds,
+            &host,
+            link,
+        ));
         for _ in 0..200 {
             if hosts.host.record(|s| s.journals.len() == 1) {
                 break;
@@ -2631,6 +2637,111 @@ mod runtime {
         assert_eq!(row["source"], "hook");
         assert_eq!(row["inputKind"], "permission");
         assert_eq!(state.sessions.rows().len(), 1, "no row for the other key");
+    }
+
+    /// A locator that finds the helper only once the link is up, and counts its
+    /// probes.
+    #[derive(Default)]
+    struct GatedHelper {
+        up: std::sync::atomic::AtomicBool,
+        probes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HelperLocator for GatedHelper {
+        fn path<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Option<String>> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            let up = self.up.load(Ordering::SeqCst);
+            Box::pin(async move { up.then(|| "/home/me/guard".to_owned()) })
+        }
+    }
+
+    /// A cold restore has no shared connection yet: the restore finds no usable
+    /// link and the helper locator finds no helper, so no journal reader starts.
+    /// The feeds are driven again when the link comes up: the locator probes the
+    /// host on the new connection, the reader starts, and a hook line updates the
+    /// restored row. A link that never comes up starts nothing.
+    #[tokio::test]
+    async fn a_host_whose_link_comes_up_after_the_restore_gets_its_journal_then() {
+        use tauminus_app::host_links::{IncompleteState, LinkStatus};
+        use tauminus_domain::agent_status::Activity;
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(Offline("hosts are not readable".into())),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1),
+        ));
+        let id = HostId::parse("web").unwrap();
+        let web = HostRef::Saved(id.clone());
+        let key = SessionKey::new(
+            web.clone(),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$81").unwrap(),
+        );
+        let agent = LaunchToken::from_bytes([81; 16]);
+        let helper = Arc::new(GatedHelper::default());
+        let source = Arc::new(Scripted::default());
+        let watched = Watched::default();
+        let sources = Arc::new(Sources {
+            process: None,
+            process_every: PROCESS_EVERY,
+            helper: Arc::clone(&helper) as Arc<dyn HelperLocator>,
+            journal: Some(Arc::clone(&source) as Arc<dyn AgentEventSource>),
+            journal_retry: JOURNAL_RETRY,
+            watched: watched.clone(),
+        });
+        let feeds = Arc::default();
+        let (link, status) = tokio::sync::watch::channel(LinkStatus::Connecting);
+        sessions
+            .restored(key.clone(), agent.clone(), launch_pane(810))
+            .unwrap();
+        watched.watch(agent.clone());
+        let lines = format!(
+            "{{\"start\":\"continue\"}}\n{{\"generation\":1,\"created_ms\":1}}\n\
+             {{\"agent\":\"{agent}\",\"seq\":1,\"ms\":5,\"event\":\"SessionStart\"}}\n\
+             {{\"agent\":\"{agent}\",\"seq\":2,\"ms\":6,\"event\":\"PermissionRequest\"}}\n"
+        );
+        source
+            .scripts
+            .lock()
+            .unwrap()
+            .push(vec![Act::Bytes(lines.into_bytes())]);
+
+        // The restore: the link is not usable, so no helper and no reader.
+        let relink = spawn_relink(
+            Arc::clone(&sessions),
+            Arc::clone(&sources),
+            Arc::clone(&feeds),
+            web.clone(),
+            status.clone(),
+        );
+        start_feeds(&sessions, &sources, &feeds, &web, status.clone()).await;
+        assert_eq!(helper.probes.load(Ordering::SeqCst), 1);
+        // A link that does not come up starts nothing.
+        link.send(LinkStatus::Reconnecting {
+            attempt: 1,
+            retry_at_ms: 0,
+        })
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(helper.probes.load(Ordering::SeqCst), 1);
+        assert_eq!(source.froms.lock().unwrap().len(), 0);
+
+        // The shared link connects: the helper is found and the journal read.
+        helper.up.store(true, Ordering::SeqCst);
+        link.send(LinkStatus::StateUnavailable(IncompleteState {
+            reason: "state is being read".into(),
+            tmux: None,
+        }))
+        .unwrap();
+        for _ in 0..200 {
+            if sessions.rows()[0].state.activity() == Activity::NeedsInput {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(helper.probes.load(Ordering::SeqCst), 2);
+        assert_eq!(source.froms.lock().unwrap().len(), 1);
+        assert_eq!(sessions.rows()[0].state.activity(), Activity::NeedsInput);
+        relink.abort();
     }
 
     /// A reader that already runs for agent A passes the events of agent B before
