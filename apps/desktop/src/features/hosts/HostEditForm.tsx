@@ -32,6 +32,7 @@ import {
   hostFieldsFor,
   inheritedConnection,
   list,
+  mergedEnvProblem,
   ownEnvNames,
   problemsOf,
   savedForwards,
@@ -196,6 +197,10 @@ export function HostForm({
       proxyCommand: host.settings.route?.kind === "proxyCommand",
     });
     if (typeof withOptions === "string") found.env = withOptions;
+    else if (shown.session.env) {
+      const merged = mergedEnvProblem(withOptions.env ?? [], inherited.env);
+      if (merged !== undefined) found.env = merged;
+    }
     if (check.fail(found) || typeof withOptions === "string") return;
     const forwards = shown.forwards
       ? rulesToSave(rules)

@@ -467,6 +467,21 @@ export function ownEnvNames(text: string): Set<string> {
   return names;
 }
 
+/**
+ * Why a connect would refuse the host's environment once its groups' is
+ * added, or undefined. `Inventory::session` merges the names of every level
+ * and refuses more than 32; each level alone may hold 32. O(n + m).
+ */
+export function mergedEnvProblem(
+  own: readonly EnvSpec[],
+  inherited: readonly InheritedEnv[],
+): string | undefined {
+  const names = new Set([...own, ...inherited].map((variable) => variable.name));
+  return names.size > MAX_ENV
+    ? `At most ${MAX_ENV} environment variables with those its groups set: this host would get ${names.size}`
+    : undefined;
+}
+
 /** A group and everything below it, which cannot become its parent. */
 export function descendants(groups: readonly GroupView[], id: string): Set<string> {
   const found = new Set([id]);

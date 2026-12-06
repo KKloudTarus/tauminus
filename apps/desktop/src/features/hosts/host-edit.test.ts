@@ -15,6 +15,7 @@ import {
   hostFieldsFor,
   identityAgentProblem,
   keyFilesProblem,
+  mergedEnvProblem,
   patternsProblem,
   problemsOf,
   savedForwards,
@@ -451,5 +452,21 @@ describe("field checks, as the backend parses what the form sends", () => {
       deny: `${"*".repeat(17)}: a pattern is 1 to 256 characters with no control characters and at most 16 *`,
       allow: "*: an allow pattern starts with a command name, such as rm -rf /tmp/*",
     });
+  });
+});
+
+/** `V<from>` to `V<to - 1>`, each from the group `ops`. */
+const variables = (from: number, to: number) =>
+  Array.from({ length: to - from }, (_, i) => ({ name: `V${from + i}`, value: "x", group: "ops" }));
+
+describe("mergedEnvProblem", () => {
+  it("counts each name once across the host and its groups, as Inventory::session does", () => {
+    const inherited = variables(0, 20);
+    expect(mergedEnvProblem(variables(0, 32), inherited)).toBeUndefined();
+    expect(mergedEnvProblem(variables(20, 32), inherited)).toBeUndefined();
+    expect(mergedEnvProblem(variables(20, 33), inherited)).toBe(
+      "At most 32 environment variables with those its groups set: this host would get 33",
+    );
+    expect(mergedEnvProblem([], [])).toBeUndefined();
   });
 });

@@ -121,6 +121,9 @@ interface FieldCase {
   readonly section?: string;
 }
 
+/** 30 variables, `V0` to `V29`, as a group sets them. */
+const groupEnv = Array.from({ length: 30 }, (_, i) => ({ name: `V${i}`, value: "x" }));
+
 /** The summary of the `<details>` section an element sits in. */
 function sectionOf(element: Element): string | null | undefined {
   return element.closest("details")?.querySelector("summary")?.textContent;
@@ -622,6 +625,55 @@ describe("Host tools edit form", () => {
     await screen.getByRole("button", { name: "Save" }).click();
     await expect.poll(left).toBe(true);
     expect(hosts()[0]).toMatchObject({ protocol: "telnet", settings: { user: "root" } });
+  });
+
+  it("counts a group's environment with the host's at Environment variables", async () => {
+    const client = fakeHosts();
+    await client.saveGroup({
+      name: "ops",
+      settings: { env: groupEnv },
+    });
+    const group = (await client.list()).groups[0]!.id;
+    await client.saveHost({ label: "db", address: "db.lan", group });
+    const { screen, hosts, left } = await open(client, { host: "db" });
+    await screen.getByText("Session", { exact: true }).click();
+    const env = screen.getByRole("textbox", { name: /^Environment variables/u });
+    // V0 overrides the group's, so 32 names in all: saved.
+    await env.fill("V0=y\nA=1\nB=2");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(hosts()[0]!.settings.env).toHaveLength(3);
+  });
+
+  it("refuses 33 names with the group's at Environment variables, and saves after No group", async () => {
+    const client = fakeHosts();
+    await client.saveGroup({
+      name: "ops",
+      settings: { env: groupEnv },
+    });
+    const group = (await client.list()).groups[0]!.id;
+    await client.saveHost({ label: "db", address: "db.lan", group });
+    const { screen, hosts, left } = await open(client, { host: "db" });
+    await screen.getByText("Session", { exact: true }).click();
+    const env = screen.getByRole("textbox", { name: /^Environment variables/u });
+    await env.fill("A=1\nB=2\nC=3");
+    await screen.getByText("Session", { exact: true }).click();
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.element(env).toBeVisible();
+    await expect.element(env).toHaveAttribute("aria-invalid", "true");
+    await expect.element(env).toHaveFocus();
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent(
+        "At most 32 environment variables with those its groups set: this host would get 33",
+      );
+    expect(left()).toBe(false);
+    expect(hosts()[0]!.settings.env ?? []).toEqual([]);
+
+    await screen.getByRole("combobox", { name: "Group" }).selectOptions("");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(hosts()[0]!.settings.env).toHaveLength(3);
   });
 
   it("saves an edit without dropping the route or methods", async () => {
