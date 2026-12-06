@@ -4,8 +4,6 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use specta::Type;
 use tauminus_agents::{LaunchPlan, LaunchRequest, Launcher};
@@ -22,11 +20,19 @@ use crate::ipc::{
     ChannelSink, CommandError, ErrorCode, GridSize, OutputChunk, SessionExit, SessionHandle,
 };
 
+mod windows;
+
 #[derive(Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlainAgentOpened {
     session: SessionHandle,
     key: AgentKeyView,
+}
+
+/// What starts the agent: a local process, or the exec request of a saved host.
+enum Start {
+    Local(LocalShell),
+    Remote(String),
 }
 
 fn launch_error(error: impl std::fmt::Display) -> CommandError {
@@ -37,108 +43,13 @@ fn posix_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Quote one word for CommandLineToArgvW and the Microsoft C runtime.
-fn windows_word(value: &str) -> String {
-    let mut quoted = String::from("\"");
-    let mut slashes = 0;
-    for ch in value.chars() {
-        if ch == '\\' {
-            slashes += 1;
-            continue;
-        }
-        if ch == '"' {
-            slashes = slashes * 2 + 1;
-        }
-        quoted.extend(std::iter::repeat_n('\\', slashes));
-        quoted.push(ch);
-        slashes = 0;
-    }
-    quoted.extend(std::iter::repeat_n('\\', slashes * 2));
-    quoted.push('"');
-    quoted
-}
-
-/// PowerShell receives data separately from code. Native executables receive
-/// CRT-quoted arguments unchanged, including empty words and trailing slashes.
-fn windows_payload(plan: &LaunchPlan, folder: Option<&str>) -> Result<String, CommandError> {
-    let (program, args) = plan
-        .argv
-        .split_first()
-        .ok_or_else(|| launch_error("missing executable"))?;
-    let extension = program
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase());
-    let batch = matches!(extension.as_deref(), Some("cmd" | "bat"));
-    if batch
-        && !plan.argv.iter().all(|word| {
-            word.chars()
-                .all(|c| c.is_alphanumeric() || " _.-:/\\=+@,".contains(c))
-        })
-    {
-        return Err(launch_error(
-            "The batch launcher cannot pass these arguments literally. Select a native executable or PowerShell script.",
-        ));
-    }
-    let native_line = if batch {
-        format!(
-            "/d /v:off /s /c \"{}\"",
-            plan.argv
-                .iter()
-                .map(|word| windows_word(word))
-                .collect::<Vec<_>>()
-                .join(" ")
-        )
-    } else {
-        args.iter()
-            .map(|word| windows_word(word))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let data = serde_json::json!({
-        "program": program, "args": args, "line": native_line, "batch": batch,
-        "script": extension.as_deref() == Some("ps1"), "folder": folder, "env": plan.env,
-    });
-    let encoded = STANDARD.encode(data.to_string());
-    let script = format!(
-        r#"$ErrorActionPreference = 'Stop'
-$p = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))
-if ($null -ne $p.folder) {{
-    Set-Location -LiteralPath $p.folder
-    [Environment]::CurrentDirectory = (Get-Location).ProviderPath
-}}
-foreach ($pair in $p.env) {{ [Environment]::SetEnvironmentVariable($pair[0], $pair[1], 'Process') }}
-if ($p.script) {{
-    $words = @($p.args)
-    & $p.program @words
-    exit $LASTEXITCODE
-}}
-$start = New-Object Diagnostics.ProcessStartInfo
-$start.UseShellExecute = $false
-$start.WorkingDirectory = [Environment]::CurrentDirectory
-$start.FileName = if ($p.batch) {{ [IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe') }} else {{ $p.program }}
-$start.Arguments = $p.line
-$process = [Diagnostics.Process]::Start($start)
-$process.WaitForExit()
-exit $process.ExitCode"#
-    );
-    Ok(STANDARD.encode(
-        script
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>(),
-    ))
-}
-
 fn remote_command(
     plan: &LaunchPlan,
     folder: Option<&str>,
     family: OsFamily,
 ) -> Result<String, CommandError> {
     if family == OsFamily::Windows {
-        return Ok(format!(
-            "powershell.exe -NoLogo -NoProfile -EncodedCommand {}",
-            windows_payload(plan, folder)?
-        ));
+        return windows::remote_command(plan, folder);
     }
     let mut script = String::new();
     if let Some(folder) = folder {
@@ -156,6 +67,50 @@ fn remote_command(
         write!(bytes, "\\0{byte:03o}").expect("String");
     }
     Ok(format!("sh -c 'eval \"$(printf %b \"$1\")\"' sh '{bytes}'"))
+}
+
+/// What starts `plan` on `host`, with every size limit checked. O(n) in the
+/// plan.
+fn start_of(
+    plan: LaunchPlan,
+    host: &HostRef,
+    family: OsFamily,
+    folder: Option<&str>,
+) -> Result<Start, CommandError> {
+    let HostRef::Local = host else {
+        return Ok(Start::Remote(remote_command(&plan, folder, family)?));
+    };
+    let mut env: Vec<_> = plan
+        .env
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), value.clone()))
+        .collect();
+    env.push(("SSH_AUTH_SOCK".into(), String::new()));
+    env.push(("SSH_AGENT_PID".into(), String::new()));
+    let mut argv = if family == OsFamily::Windows {
+        // The words travel in the environment, so the command line holds
+        // only the fixed script whatever their size.
+        env.push((
+            windows::LAUNCH_VAR.into(),
+            windows::local_data(&plan, folder)?,
+        ));
+        vec![
+            "powershell.exe".into(),
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-EncodedCommand".into(),
+            windows::local_command(),
+        ]
+        .into_iter()
+    } else {
+        plan.argv.into_iter()
+    };
+    Ok(Start::Local(LocalShell {
+        program: argv.next(),
+        args: argv.collect(),
+        cwd: folder.map(Into::into),
+        env,
+    }))
 }
 
 /// Opens a foreground agent on its own PTY. Its process belongs to this
@@ -216,37 +171,17 @@ pub(crate) async fn agent_open_plain(
         )
         .await
         .map_err(launch_error)?;
+    // Every size limit is checked before a session slot is taken.
+    let launch = start_of(plan, &host, family, request.folder.as_deref())?;
     let session_slot = sessions.reserve()?;
-    if link.as_ref().is_some_and(|link| link.retired()) {
+    if link
+        .as_ref()
+        .is_some_and(tauminus_app::ports::AgentLink::retired)
+    {
         return Err(launch_error("the saved host link was removed"));
     }
-    let (stream, mut meta) = match &host {
-        HostRef::Local => {
-            let mut argv = if family == OsFamily::Windows {
-                vec![
-                    "powershell.exe".into(),
-                    "-NoLogo".into(),
-                    "-NoProfile".into(),
-                    "-EncodedCommand".into(),
-                    windows_payload(&plan, request.folder.as_deref())?,
-                ]
-                .into_iter()
-            } else {
-                plan.argv.into_iter()
-            };
-            let mut env: Vec<_> = plan
-                .env
-                .into_iter()
-                .map(|(name, value)| (name.to_owned(), value))
-                .collect();
-            env.push(("SSH_AUTH_SOCK".into(), String::new()));
-            env.push(("SSH_AGENT_PID".into(), String::new()));
-            let process = LocalShell {
-                program: argv.next(),
-                args: argv.collect(),
-                cwd: request.folder.as_ref().map(Into::into),
-                env,
-            };
+    let (stream, mut meta) = match launch {
+        Start::Local(process) => {
             let local = shells.inner().clone();
             let stream =
                 tauri::async_runtime::spawn_blocking(move || local.launch_agent(&process, size))
@@ -254,12 +189,11 @@ pub(crate) async fn agent_open_plain(
                     .map_err(launch_error)??;
             (stream, SessionMeta::local())
         }
-        HostRef::Saved(_) => {
+        Start::Remote(command) => {
             let access = preflight
                 .1
                 .as_ref()
                 .ok_or_else(|| launch_error("saved host access is unavailable"))?;
-            let command = remote_command(&plan, request.folder.as_deref(), family)?;
             let stream = access
                 .open_plain_agent(&host, link.as_ref(), size, &command)
                 .await
@@ -302,41 +236,9 @@ mod tests {
     use tauminus_domain::agent_launch::AgentCli;
     use tauminus_domain::agent_status::Source;
 
-    #[test]
-    fn windows_launch_keeps_literals_out_of_the_script() {
-        let arg = "quoted \"text\" and a trailing slash\\";
-        assert_eq!(windows_word(""), "\"\"");
-        assert_eq!(
-            windows_word(arg),
-            "\"quoted \\\"text\\\" and a trailing slash\\\\\""
-        );
-        let mut plan = LaunchPlan {
-            cli: AgentCli::Custom,
-            argv: vec![r"C:\Program Files\tool.exe".into(), arg.into()],
-            env: vec![],
-            status: Source::Screen,
-        };
-        let encoded = windows_payload(&plan, Some(r"C:\Work")).unwrap();
-        let bytes = STANDARD.decode(encoded).unwrap();
-        let words = bytes
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .collect::<Vec<_>>();
-        let script = String::from_utf16(&words).unwrap();
-        assert!(!script.contains(arg));
-        let start = script.split_once("FromBase64String('").unwrap().1;
-        let data = STANDARD.decode(start.split_once("')").unwrap().0).unwrap();
-        let data: serde_json::Value = serde_json::from_slice(&data).unwrap();
-        assert_eq!(data["program"], plan.argv[0].as_str());
-        assert_eq!(data["args"][0], arg);
-        assert_eq!(data["line"], windows_word(arg));
-        plan.argv[0] = r"C:\Tools\tool.cmd".into();
-        assert!(windows_payload(&plan, None).is_err());
-    }
-
     #[cfg(unix)]
-    #[test]
-    fn plain_remote_argv_and_folder_survive_shell_metacharacters() {
+    #[tokio::test]
+    async fn plain_remote_argv_and_folder_survive_shell_metacharacters() {
         let arg = "two words ' \" $(echo wrong) ; $x";
         let plan = LaunchPlan {
             cli: AgentCli::Custom,
@@ -344,12 +246,13 @@ mod tests {
             env: vec![],
             status: Source::Screen,
         };
-        let result = std::process::Command::new("sh")
+        let result = tokio::process::Command::new("sh")
             .args([
                 "-c",
                 &remote_command(&plan, Some("/tmp"), OsFamily::Posix).unwrap(),
             ])
             .output()
+            .await
             .unwrap();
         assert!(result.status.success());
         assert_eq!(result.stdout, arg.as_bytes());
