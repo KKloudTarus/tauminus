@@ -2557,6 +2557,82 @@ mod runtime {
         assert_eq!(state.sessions.rows().len(), 1);
     }
 
+    /// After a restart the journal reader's set of launch keys is empty, and no agent
+    /// was started in this run. Attaching a surviving marked session verifies its
+    /// key (the session's marker and a pane's tag agree) and adds it to the set
+    /// before the host's journal is read: a hook line of that key updates the row,
+    /// and a line of any other key is dropped and makes no row.
+    #[test]
+    fn a_restored_row_reads_the_hook_lines_of_its_verified_key_and_no_other() {
+        use tauminus_app::ports::TerminalEvent;
+        let hosts = tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("web"));
+        hosts.host.install_helper();
+        let feed = hosts.host.next_journal();
+        let (app, _scratch, _tmux, events) = app_over("agent-restored-journal", &hosts);
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let hosts_state = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+        let links = tauri::Manager::state::<Arc<crate::host_links::SavedLinks>>(&app);
+        let key = SessionKey::new(
+            HostRef::Saved(HostId::parse("web").unwrap()),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$61").unwrap(),
+        );
+        let mine = LaunchToken::from_bytes([61; 16]);
+        let other = LaunchToken::from_bytes([62; 16]);
+        let launch = tauminus_app::PaneLaunch {
+            server: key.clone(),
+            agent: mine.clone(),
+            pane: launch_pane(610),
+        };
+        assert!(
+            !state.sources.watched.contains(&mine),
+            "empty after a restart"
+        );
+
+        tauri::async_runtime::block_on(state.restore(
+            &hosts_state,
+            &links,
+            &key,
+            Some(&mine),
+            std::slice::from_ref(&launch),
+        ));
+        assert!(state.sources.watched.contains(&mine));
+        assert!(!state.sources.watched.contains(&other));
+
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let key_json =
+            json!({ "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$61" });
+        wait_for(&events, |_| {
+            last_row(&events, &key_json).is_some_and(|row| {
+                row["tracked"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("Hook events are read"))
+            })
+        });
+        let line = |agent: &LaunchToken, seq: u64, event: &str| {
+            format!("{{\"agent\":\"{agent}\",\"seq\":{seq},\"ms\":5,\"event\":\"{event}\"}}\n")
+        };
+        for text in [
+            "{\"start\":\"continue\"}\n".to_owned(),
+            "{\"generation\":1,\"created_ms\":1}\n".to_owned(),
+            line(&other, 1, "PermissionRequest"),
+            line(&mine, 1, "SessionStart"),
+            line(&mine, 2, "PermissionRequest"),
+        ] {
+            feed.try_send(TerminalEvent::Output(text.into_bytes()))
+                .unwrap();
+        }
+        wait_for(&events, |_| {
+            last_row(&events, &key_json).is_some_and(|row| row["activity"] == "needsInput")
+        });
+        let row = last_row(&events, &key_json).unwrap();
+        assert_eq!(row["source"], "hook");
+        assert_eq!(row["inputKind"], "permission");
+        assert_eq!(state.sessions.rows().len(), 1, "no row for the other key");
+    }
+
     /// The restart discovery, then the attach: a marked session with no record and a
     /// launch pane gets one bare row that has the pane's launch key, and the
     /// control client's stream of that pane joins it.

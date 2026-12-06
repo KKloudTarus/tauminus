@@ -307,9 +307,14 @@ impl AgentsState {
         marker: Option<&LaunchToken>,
         launches: &[tauminus_app::PaneLaunch],
     ) {
-        if self.discovery_identity(key, marker, launches).is_none() {
+        let Some(token) = self.discovery_identity(key, marker, launches) else {
             return;
-        }
+        };
+        // The key the session's own marker and a pane's tag agree on is verified,
+        // and only such a key is watched: after a restart the journal reader's set
+        // is empty, and a hook line of a key that is not in it is dropped. It goes in
+        // before the host's feeds start, so no line of this agent is read first.
+        self.sources.watched.watch(token);
         self.watch_host(hosts, links, &key.host).await;
         if self.discover(key, marker, launches)
             && let HostRef::Saved(id) = &key.host
