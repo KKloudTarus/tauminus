@@ -276,7 +276,7 @@ impl Hub {
             return Reservation::TooMany;
         }
         let replaced = state.slots.remove(host).and_then(|slot| slot.abort);
-        withdraw_host(&mut state, host, &Why::GuardLinkLost);
+        withdraw_host(&mut state, host, Why::GuardLinkLost);
         let (cmd, commands) = mpsc::channel(COMMANDS);
         let retry = Arc::new(Notify::new());
         state.slots.insert(
@@ -375,7 +375,7 @@ impl Hub {
         if state.slots.get(host).is_none_or(|slot| slot.task != task) {
             return;
         }
-        withdraw_host(&mut state, host, &Why::GuardLinkLost);
+        withdraw_host(&mut state, host, Why::GuardLinkLost);
         if let Some(slot) = state.slots.get_mut(host) {
             slot.run = 0;
         }
@@ -391,7 +391,7 @@ impl Hub {
             return;
         }
         state.slots.remove(host);
-        withdraw_host(&mut state, host, &Why::GuardLinkLost);
+        withdraw_host(&mut state, host, Why::GuardLinkLost);
     }
 
     /// Removes the slot of `host` when `incarnation` is not older than its
@@ -409,7 +409,7 @@ impl Hub {
             return None;
         }
         let slot = state.slots.remove(host)?;
-        withdraw_host(&mut state, host, &Why::GuardLinkLost);
+        withdraw_host(&mut state, host, Why::GuardLinkLost);
         Some(Removed { abort: slot.abort })
     }
 
@@ -481,7 +481,7 @@ impl Hub {
 }
 
 /// Withdraws every pending approval of `host`.
-fn withdraw_host(state: &mut State, host: &HostId, why: &Why) {
+fn withdraw_host(state: &mut State, host: &HostId, why: Why) {
     let ids: Vec<ApprovalId> = state
         .pending
         .iter()
@@ -495,7 +495,7 @@ fn withdraw_host(state: &mut State, host: &HostId, why: &Why) {
             &ApprovalEvent::Withdrawn {
                 host: host.clone(),
                 id,
-                why: why.clone(),
+                why,
             },
         );
     }

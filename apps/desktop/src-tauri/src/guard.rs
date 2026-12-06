@@ -561,12 +561,12 @@ fn event_view(event: ApprovalEvent) -> GuardApprovalEventView {
             host_id: host.as_str().to_owned(),
             run: digits(id.run),
             id: digits(id.id),
-            reason: reason_text(&why).to_owned(),
+            reason: reason_text(why).to_owned(),
         },
     }
 }
 
-fn reason_text(why: &Why) -> &'static str {
+fn reason_text(why: Why) -> &'static str {
     why.text()
 }
 

@@ -564,6 +564,10 @@ impl Drop for ChannelEnd {
 
 type PolicyRead = Pin<Box<dyn Future<Output = Result<Snapshot, PolicyError>> + Send>>;
 
+/// A reply being carried out: whom to tell, the call it answers and the claim
+/// that decides whether that call is still answered.
+type HeldReply = (oneshot::Sender<Result<(), ReplyRefusal>>, u64, Arc<Claim>);
+
 struct Driver<'a> {
     broker: &'a GuardBroker,
     host: &'a HostId,
@@ -857,12 +861,7 @@ impl<'a> Driver<'a> {
     /// Carries out what the core asked for. A write that fails ends the run
     /// through the core, and what that returns is carried out too. Returns
     /// whether a reply was written, for the step that had one.
-    fn apply(
-        &mut self,
-        core: &mut Core,
-        out: Vec<Out>,
-        mut reply: Option<(oneshot::Sender<Result<(), ReplyRefusal>>, u64, Arc<Claim>)>,
-    ) {
+    fn apply(&mut self, core: &mut Core, out: Vec<Out>, mut reply: Option<HeldReply>) {
         let mut queue: VecDeque<Out> = out.into();
         let mut replied = None;
         while let Some(out) = queue.pop_front() {

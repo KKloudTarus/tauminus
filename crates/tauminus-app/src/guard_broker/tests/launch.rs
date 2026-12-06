@@ -383,7 +383,10 @@ async fn a_kept_broker_no_launch_uses_is_stopped_at_the_deadline_of_the_keep() {
     // The helper stays well: it answers every heartbeat until past the keep.
     let stopped_at = stay_live(&rig, &mut peer, KEEP_STARTING.as_secs() + 5).await;
     // Refused at START_WAIT, kept until KEEP_STARTING after the launch.
-    let keep = (KEEP_STARTING - START_WAIT).as_secs();
+    let keep = KEEP_STARTING
+        .checked_sub(START_WAIT)
+        .expect("the keep outlasts the wait")
+        .as_secs();
     let stopped_at = stopped_at.expect("the keep ended");
     assert!(
         (keep..=keep + 1).contains(&stopped_at),
@@ -441,7 +444,10 @@ async fn a_keep_ended_by_a_host_removal_never_ends_the_next_keep() {
     assert_eq!(refused, Unavailable::Starting.message());
     second.handshake(1).await;
     let stopped_at = stay_live(&rig, &mut second, KEEP_STARTING.as_secs() + 5).await;
-    let keep = (KEEP_STARTING - START_WAIT).as_secs();
+    let keep = KEEP_STARTING
+        .checked_sub(START_WAIT)
+        .expect("the keep outlasts the wait")
+        .as_secs();
     assert!(
         stopped_at.is_some_and(|at| at >= keep),
         "the second broker was stopped {stopped_at:?} s after its refusal"

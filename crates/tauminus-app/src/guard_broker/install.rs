@@ -1028,17 +1028,15 @@ impl HelperInstaller {
             // a noexec home observed before.
             self.locator.forget(&at);
             let _ = self.records.clear_unsupported(&request.host).await;
-        } else if matches!(&outcome, InstallOutcome::NoExec)
-            || matches!(&outcome, InstallOutcome::Left { cause, .. } if **cause == InstallOutcome::NoExec)
-        {
-            if self
+        } else if (matches!(&outcome, InstallOutcome::NoExec)
+            || matches!(&outcome, InstallOutcome::Left { cause, .. } if **cause == InstallOutcome::NoExec))
+            && self
                 .records
                 .mark_unsupported(&request.host, noexec_mark(&plan))
                 .await
                 .is_err()
-            {
-                tracing::warn!("a noexec home could not be recorded");
-            }
+        {
+            tracing::warn!("a noexec home could not be recorded");
         }
         outcome
     }
