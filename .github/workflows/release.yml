@@ -177,6 +177,13 @@ jobs:
           umask 077
           keychain="$RUNNER_TEMP/guard-helper.keychain-db"
           certificate="$RUNNER_TEMP/guard-helper.p12"
+          # On every exit, a failed step included: no keychain or key is left
+          # on the runner.
+          cleanup() {
+            security delete-keychain "$keychain" 2>/dev/null || true
+            rm -f "$certificate"
+          }
+          trap cleanup EXIT
           password=$(openssl rand -hex 24)
           printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$certificate"
           security create-keychain -p "$password" "$keychain"
@@ -199,7 +206,6 @@ jobs:
               exit 1
             fi
           done
-          security delete-keychain "$keychain"
 
       - name: Build, signed and notarized
         if: env.SIGN_MACOS == 'true'
