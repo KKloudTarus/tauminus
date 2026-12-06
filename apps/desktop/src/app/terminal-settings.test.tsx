@@ -413,8 +413,10 @@ describe("Terminal settings in the dialog", () => {
     await protocol.selectOptions("telnet");
     await expect.element(port).toHaveAttribute("placeholder", "23");
     expect(dialog.getByText("Inherited from Child: 2022").elements()).toHaveLength(0);
+    // Telnet keeps the Session settings it uses and drops the SSH agent.
+    await expect.element(dialog.getByRole("combobox", { name: "Character set" })).toBeVisible();
+    expect(forwarding.query()).toBeNull();
     await protocol.selectOptions("ssh");
-    await dialog.getByText("Session", { exact: true }).click();
     await port.fill("65536");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
     await expect.element(port).toHaveAttribute("aria-invalid", "true");

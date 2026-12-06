@@ -10,6 +10,7 @@ import {
   EditorDialog,
   guardFields,
   sessionFields,
+  sessionSettingsFor,
   withEdits,
   withGuard,
   withSession,
@@ -138,6 +139,31 @@ describe("withSession", () => {
   });
 });
 
+describe("sessionSettingsFor", () => {
+  it("shows each Session setting for the protocols whose connect reads it", () => {
+    expect(sessionSettingsFor("ssh")).toEqual({
+      forwardAgent: true,
+      env: true,
+      encoding: true,
+      history: true,
+    });
+    expect(sessionSettingsFor("telnet")).toEqual({
+      forwardAgent: false,
+      env: false,
+      encoding: true,
+      history: true,
+    });
+    expect(sessionSettingsFor("mosh")).toEqual({
+      forwardAgent: false,
+      env: false,
+      encoding: false,
+      history: true,
+    });
+    // A group's hosts may use any protocol.
+    expect(sessionSettingsFor(undefined)).toEqual(sessionSettingsFor("ssh"));
+  });
+});
+
 describe("EditorDialog", () => {
   it("turns the prod guard on with a deny pattern", async () => {
     const client = fakeHosts();
@@ -202,6 +228,103 @@ describe("EditorDialog", () => {
     await screen.getByRole("button", { name: "Save" }).click();
     await expect.poll(() => closed).toBe(true);
     expect(store.getSnapshot().view.hosts[0]!.startup).toEqual(["env", "tmux"]);
+  });
+
+  it("keeps a Telnet host's character set and history, with their inherited values", async () => {
+    const client = fakeHosts();
+    const ops = await client.saveGroup({
+      name: "Ops",
+      settings: { encoding: "UTF-8", history: false, env: [{ name: "LANG", value: "C" }] },
+    });
+    const opsId = ops.groups.find((g) => g.name === "Ops")!.id;
+    await client.saveHost({
+      label: "switch",
+      address: "10.0.0.2",
+      protocol: "telnet",
+      group: opsId,
+      settings: { env: [{ name: "TERM", value: "vt100" }] },
+      forwards: [
+        {
+          id: "f1",
+          label: "web",
+          kind: "local",
+          bind: "loopback",
+          port: 8080,
+          toHost: "dev-box",
+          toPort: 3000,
+          autoStart: false,
+        },
+      ],
+    });
+    const store = new HostsStore(client);
+    await store.load();
+    const host = store.getSnapshot().view.hosts[0]!;
+    let closed = false;
+    const screen = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "host", host }}
+        onClose={() => (closed = true)}
+      />,
+    );
+    await screen.getByText("Session", { exact: true }).click();
+    const history = screen.getByRole("combobox", { name: "Record commands in the history" });
+    const encoding = screen.getByRole("combobox", { name: "Character set" });
+    await expect.element(encoding).toBeVisible();
+    const chosen = (select: typeof history) =>
+      select.element().querySelector("option:checked")?.textContent;
+    expect(chosen(history)).toBe("Inherited from Ops: Off");
+    expect(chosen(encoding)).toBe("Inherited from Ops: UTF-8");
+    // Telnet connects without SSH: its agent, environment and forwards are not offered.
+    for (const absent of [
+      screen.getByRole("combobox", { name: "Forward the SSH agent (ssh -A)" }),
+      screen.getByRole("textbox", { name: /^Environment variables/u }),
+      screen.getByRole("list", { name: "Inherited environment variables" }),
+      screen.getByText(/^Port forwarding/u),
+      screen.getByLabelText(/^Jump hosts/u),
+    ]) {
+      expect(absent.query()).toBeNull();
+    }
+    await encoding.selectOptions("windows-1252");
+    await history.selectOptions("on");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(() => closed).toBe(true);
+    const saved = store.getSnapshot().view.hosts[0]!;
+    expect(saved.settings).toMatchObject({
+      encoding: "windows-1252",
+      history: true,
+      // What the form hides stays as saved.
+      env: [{ name: "TERM", value: "vt100" }],
+    });
+    expect(saved.forwards.map((rule) => rule.id)).toEqual(["f1"]);
+  });
+
+  it("offers a Mosh host only the history, and says why", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "laptop", address: "laptop.lan", protocol: "mosh" });
+    const store = new HostsStore(client);
+    await store.load();
+    const screen = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "host", host: store.getSnapshot().view.hosts[0]! }}
+        onClose={() => {}}
+      />,
+    );
+    await screen.getByText("Session", { exact: true }).click();
+    await expect
+      .element(screen.getByRole("combobox", { name: "Record commands in the history" }))
+      .toBeVisible();
+    await expect.element(screen.getByText(/A Mosh terminal is always UTF-8/u)).toBeVisible();
+    for (const absent of [
+      screen.getByRole("combobox", { name: "Character set" }),
+      screen.getByRole("combobox", { name: "Forward the SSH agent (ssh -A)" }),
+      screen.getByRole("textbox", { name: /^Environment variables/u }),
+    ]) {
+      expect(absent.query()).toBeNull();
+    }
+    // Forwards still run over SSH for a Mosh host.
+    await expect.element(screen.getByText(/^Port forwarding/u)).toBeVisible();
   });
 
   it("saves an edit without dropping the route or methods", async () => {

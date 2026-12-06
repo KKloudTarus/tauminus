@@ -547,9 +547,9 @@ export function HostForm({
       {protocol === "telnet" && (
         <p className="mb-3 text-xs text-error">
           Telnet sends everything, passwords included, as clear text. It connects on port 23 unless
-          this host sets a port; user, jump hosts, keys, the vault identity, and startup snippets
-          are not used, and a group that reaches its network through a jump host or a proxy cannot
-          hold it.
+          this host sets a port; user, jump hosts, keys, the vault identity, agent forwarding,
+          environment variables, port forwards, and startup snippets are not used, and a group that
+          reaches its network through a jump host or a proxy cannot hold it.
         </p>
       )}
       <div className="grid grid-cols-[1fr_7rem] gap-2">
@@ -677,14 +677,20 @@ export function HostForm({
             identities={identities}
             inherited={inherited.identity}
           />
-          <SessionFields value={session} onChange={setSession} inherited={inherited} />
         </>
       )}
+      <SessionFields
+        value={session}
+        onChange={setSession}
+        inherited={inherited}
+        protocol={protocol}
+      />
       <GuardFields value={guard} onChange={setGuard} inherited="Inherit (on when tagged prod)" />
       {highlightSets && (
         <HighlightFields value={triggers} sets={highlightSets} onChange={setTriggers} />
       )}
-      <ForwardFields rows={rules} onChange={setRules} />
+      {/* Forwards run over SSH, which never reaches a Telnet host; its rules stay saved. */}
+      {protocol !== "telnet" && <ForwardFields rows={rules} onChange={setRules} />}
       {snippets && protocol !== "telnet" && (
         <StartupFields value={startup} snippets={snippets} onChange={setStartup} />
       )}
@@ -872,10 +878,37 @@ function IdentityField({
   );
 }
 
+/**
+ * Which Session settings a connect over `protocol` reads; `undefined` (a
+ * group, whose hosts may use any protocol) shows them all.
+ *
+ * - Agent forwarding and environment variables: only the SSH shell
+ *   (`Connection::open_shell` in tauminus-ssh). Mosh signs in with a script
+ *   run without them, and its terminal sets only the locale.
+ * - Character set: the SSH shell and tmux attach, and `Inventory::telnet_target`.
+ *   A Mosh terminal is always UTF-8.
+ * - History: `records_history`, asked for every saved host's commands.
+ */
+export function sessionSettingsFor(protocol: ProtocolSpec | undefined): {
+  readonly forwardAgent: boolean;
+  readonly env: boolean;
+  readonly encoding: boolean;
+  readonly history: boolean;
+} {
+  const ssh = protocol === undefined || protocol === "ssh";
+  return {
+    forwardAgent: ssh,
+    env: ssh,
+    encoding: ssh || protocol === "telnet",
+    history: true,
+  };
+}
+
 function SessionFields({
   value,
   onChange,
   inherited,
+  protocol,
 }: {
   value: SessionFieldsState;
   onChange: (next: SessionFieldsState) => void;
@@ -884,7 +917,10 @@ function SessionFields({
     ReturnType<typeof inheritedConnection>,
     "forwarding" | "history" | "encoding" | "env"
   >;
+  /** The host's protocol; a group leaves it out. */
+  protocol?: ProtocolSpec;
 }) {
+  const shown = sessionSettingsFor(protocol);
   const forwarding = inherited?.forwarding;
   const history = inherited?.history;
   const encoding = inherited?.encoding;
@@ -892,27 +928,30 @@ function SessionFields({
   const own = ownEnvNames(value.env);
   const envListId = useId();
   const forwards =
-    value.forwardAgent === "on" || (value.forwardAgent === "inherit" && forwarding?.enabled);
+    shown.forwardAgent &&
+    (value.forwardAgent === "on" || (value.forwardAgent === "inherit" && forwarding?.enabled));
   const set = (patch: Partial<SessionFieldsState>) => onChange({ ...value, ...patch });
   return (
     <details className="disclosure mb-3">
       <summary className="cursor-pointer select-none">Session</summary>
       <div className="mt-2">
-        <Field label="Forward the SSH agent (ssh -A)">
-          <select
-            value={value.forwardAgent}
-            onChange={(e) => set({ forwardAgent: guardChoice(e.target.value) })}
-            className={FIELD}
-          >
-            <option value="inherit">
-              {forwarding
-                ? `Inherited from ${forwarding.group}: ${forwarding.enabled ? "On" : "Off"}`
-                : "Inherit (off by default)"}
-            </option>
-            <option value="on">On</option>
-            <option value="off">Off</option>
-          </select>
-        </Field>
+        {shown.forwardAgent && (
+          <Field label="Forward the SSH agent (ssh -A)">
+            <select
+              value={value.forwardAgent}
+              onChange={(e) => set({ forwardAgent: guardChoice(e.target.value) })}
+              className={FIELD}
+            >
+              <option value="inherit">
+                {forwarding
+                  ? `Inherited from ${forwarding.group}: ${forwarding.enabled ? "On" : "Off"}`
+                  : "Inherit (off by default)"}
+              </option>
+              <option value="on">On</option>
+              <option value="off">Off</option>
+            </select>
+          </Field>
+        )}
         {forwards && (
           <p className="mb-3 text-xs text-error">
             {value.forwardAgent === "inherit" ? "A group forwards the agent. " : ""}
@@ -934,52 +973,71 @@ function SessionFields({
             <option value="off">Off</option>
           </select>
         </Field>
-        <Field label="Character set">
-          <select
-            value={value.encoding}
-            onChange={(e) => set({ encoding: encodingChoice(e.target.value) })}
-            className={FIELD}
-          >
-            <option value="inherit">
-              {encoding
-                ? `Inherited from ${encoding.group}: ${
-                    ENCODINGS.find(([spec]) => spec === encoding.encoding)?.[1] ?? encoding.encoding
-                  }`
-                : "Inherit (UTF-8 by default)"}
-            </option>
-            {ENCODINGS.map(([spec, name]) => (
-              <option key={spec} value={spec}>
-                {name}
+        {shown.encoding && (
+          <Field label="Character set">
+            <select
+              value={value.encoding}
+              onChange={(e) => set({ encoding: encodingChoice(e.target.value) })}
+              className={FIELD}
+            >
+              <option value="inherit">
+                {encoding
+                  ? `Inherited from ${encoding.group}: ${
+                      ENCODINGS.find(([spec]) => spec === encoding.encoding)?.[1] ??
+                      encoding.encoding
+                    }`
+                  : "Inherit (UTF-8 by default)"}
               </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="Environment variables (one per line, as LANG=C.UTF-8)">
-          <textarea
-            value={value.env}
-            onChange={(e) => set({ env: e.target.value })}
-            rows={2}
-            placeholder="LC_ALL=C.UTF-8"
-            spellCheck={false}
-            aria-describedby={inheritedEnv.length > 0 ? envListId : undefined}
-            className={`${FIELD} font-mono`}
-          />
-        </Field>
-        {inheritedEnv.length > 0 && (
-          <ul id={envListId} aria-label="Inherited environment variables" className="mb-2 text-xs">
-            {inheritedEnv.map((variable) => (
-              <li key={variable.name} className={own.has(variable.name) ? "opacity-60" : undefined}>
-                {`Inherited from ${variable.group}: `}
-                <span className="font-mono">{`${variable.name}=${variable.value}`}</span>
-                {own.has(variable.name) ? ". Overridden here" : ""}
-              </li>
-            ))}
-          </ul>
+              {ENCODINGS.map(([spec, name]) => (
+                <option key={spec} value={spec}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </Field>
         )}
-        <p className="text-xs opacity-60">
-          The server keeps only the names its AcceptEnv allows. Values are saved in the host list as
-          plain text: keep secrets out of them.
-        </p>
+        {protocol === "mosh" && (
+          <p className="mb-2 text-xs opacity-60">
+            A Mosh terminal is always UTF-8 and takes no environment variables or agent forwarding.
+          </p>
+        )}
+        {shown.env && (
+          <>
+            <Field label="Environment variables (one per line, as LANG=C.UTF-8)">
+              <textarea
+                value={value.env}
+                onChange={(e) => set({ env: e.target.value })}
+                rows={2}
+                placeholder="LC_ALL=C.UTF-8"
+                spellCheck={false}
+                aria-describedby={inheritedEnv.length > 0 ? envListId : undefined}
+                className={`${FIELD} font-mono`}
+              />
+            </Field>
+            {inheritedEnv.length > 0 && (
+              <ul
+                id={envListId}
+                aria-label="Inherited environment variables"
+                className="mb-2 text-xs"
+              >
+                {inheritedEnv.map((variable) => (
+                  <li
+                    key={variable.name}
+                    className={own.has(variable.name) ? "opacity-60" : undefined}
+                  >
+                    {`Inherited from ${variable.group}: `}
+                    <span className="font-mono">{`${variable.name}=${variable.value}`}</span>
+                    {own.has(variable.name) ? ". Overridden here" : ""}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <p className="text-xs opacity-60">
+              The server keeps only the names its AcceptEnv allows. Values are saved in the host
+              list as plain text: keep secrets out of them.
+            </p>
+          </>
+        )}
       </div>
     </details>
   );
