@@ -1295,8 +1295,9 @@ export class EditorStore {
         expected: null,
       });
     } catch (error) {
-      this.#doc(projectId, { saving: false }, generation);
-      // A save asked for meanwhile is for this file, which stays.
+      // A failed write stops auto save until a manual save succeeds; a
+      // manual save asked for meanwhile is for this file, which stays.
+      this.#doc(projectId, { saving: false, paused: true }, generation);
       this.#settle(projectId);
       return error instanceof SessionCommandError && error.code === "already_exists"
         ? "That name already exists."
@@ -1304,7 +1305,7 @@ export class EditorStore {
     }
     if (this.#snapshot.docs.get(projectId)?.generation !== generation) return undefined;
     if (result.kind !== "saved") {
-      this.#doc(projectId, { saving: false }, generation);
+      this.#doc(projectId, { saving: false, paused: true }, generation);
       this.#settle(projectId);
       return "That name already exists.";
     }

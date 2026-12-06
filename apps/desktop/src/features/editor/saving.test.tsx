@@ -800,3 +800,41 @@ it("a save asked for while a refused Save as writes saves the file it was for", 
   expect(vi.mocked(f.client.write).mock.calls[1]?.[2]).toBe("notes.txt");
   await expect.element(pill(/^Saved \d\d:\d\d$/u)).toBeVisible();
 });
+
+it.each([
+  ["an error", "already_exists"],
+  ["a file found there", "conflict"],
+] as const)(
+  "a Save as the host refuses with %s stops auto save until a manual save succeeds",
+  async (_, refusal) => {
+    const f = await fixture(undefined, { autoSave: true });
+    await render(<Mounted f={f} />);
+    f.store.open(f.request("notes.txt"));
+    await toEnd("notes.txt");
+    await userEvent.keyboard(")");
+    if (refusal === "already_exists") {
+      vi.mocked(f.client.write).mockRejectedValueOnce(
+        new SessionCommandError({ code: "already_exists", message: "exists" }),
+      );
+    } else {
+      vi.mocked(f.client.write).mockResolvedValueOnce({
+        kind: "conflict",
+        observed: { size: 1, modified: null, sha256: "0".repeat(64) },
+      });
+    }
+    expect(await f.store.saveAs("p", "copy.txt")).toBe("That name already exists.");
+    // The unsaved text waits for a manual save, then and after another edit.
+    await pastDelay();
+    await userEvent.keyboard("!");
+    await pastDelay();
+    expect(f.client.write).toHaveBeenCalledTimes(1);
+    expect(await f.text("notes.txt")).toBe("list (");
+    await expect.element(manualSave()).toBeVisible();
+
+    await userEvent.keyboard(`{${mod()}>}s{/${mod()}}`);
+    await expect.poll(() => f.text("notes.txt")).toBe("list ()!");
+    // Saved by hand: auto save runs again.
+    await userEvent.keyboard("?");
+    await expect.poll(() => f.text("notes.txt"), { timeout: 3000 }).toBe("list ()!?");
+  },
+);
