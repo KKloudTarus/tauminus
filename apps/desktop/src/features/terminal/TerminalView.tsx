@@ -46,7 +46,9 @@ export function TerminalView({
   const fill = useSyncExternalStore(controller.subscribe, controller.getFill);
   const completion = useSyncExternalStore(controller.subscribe, controller.getCompletion);
   const receive = useSyncExternalStore(controller.subscribe, controller.getZmodem);
-  const remote = controller.spec.kind !== "local";
+  const remote =
+    controller.spec.kind !== "local" &&
+    !(controller.spec.kind === "plain-agent" && controller.spec.hostId === null);
   const runtime = controller.spec.kind === "runtime" || controller.spec.kind === "runtime-new";
 
   useEffect(() => {

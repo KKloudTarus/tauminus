@@ -52,8 +52,11 @@ export type {
 export type SessionSpec =
   | {
       kind: "plain-agent";
+      /** The agent's name. */
       label: string;
       hostId: string | null;
+      /** The host's name, This computer for a local agent. */
+      hostLabel: string;
       takeRequest?: () => AgentStartView | undefined;
       key?: AgentKeyView;
     }

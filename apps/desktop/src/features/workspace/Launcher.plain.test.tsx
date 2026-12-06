@@ -10,6 +10,7 @@ import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { FakeInventory } from "@/ipc/fake-preflight.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
+import type { SessionEvents } from "@/ipc/index.ts";
 import { Launcher } from "./Launcher.tsx";
 import { originOf } from "./origin.ts";
 
@@ -57,7 +58,10 @@ it.each([null, "build-id"])("opens one foreground PTY from New tab on %s", async
     expect(placement).toMatchObject({ host: hostId, kind: "agent" });
     if (spec?.kind !== "plain-agent") throw new Error("Expected the plain PTY spec");
     expect(originOf(spec, hostId)).toEqual({ kind: "plain", label: "Plain PTY" });
-    const events = { onOutput: vi.fn(), onExit: vi.fn() };
+    const events = {
+      onOutput: vi.fn<SessionEvents["onOutput"]>(),
+      onExit: vi.fn<SessionEvents["onExit"]>(),
+    };
     const opened = await fakeSessions.open(spec, { cols: 80, rows: 24 }, events);
     const row = fakeAgents.rows().find((item) => item.key === opened.agentKey);
     expect(row).toMatchObject({ activity: "starting", attached: true, cli: "codex" });

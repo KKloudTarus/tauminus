@@ -205,9 +205,13 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
         executable: null,
         args,
       };
-      const runtime = settings?.find((item) => item.id === "agents.defaultRuntime")?.value;
-      if (shell.agentRuntime(hostId, runtime?.text) === "plain") {
-        shell.openPlainAgent(request, agentTools.find(([id]) => id === group)?.[1] ?? group);
+      const defaultRuntime = settings?.find((item) => item.id === "agents.defaultRuntime")?.value;
+      if (shell.agentRuntime(hostId, defaultRuntime?.text) === "plain") {
+        shell.openPlainAgent(
+          request,
+          agentTools.find(([id]) => id === group)?.[1] ?? group,
+          current.host,
+        );
         return;
       }
       if (!hostId || !store) throw new Error("The tmux session inventory is unavailable.");

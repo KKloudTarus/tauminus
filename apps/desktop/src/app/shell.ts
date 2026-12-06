@@ -1365,7 +1365,7 @@ export class AppShell {
       : this.#defaultRuntime(host);
   }
 
-  openPlainAgent(request: AgentStartView, label: string): Opened {
+  openPlainAgent(request: AgentStartView, label: string, hostLabel: string): Opened {
     // Pane splits and retries can copy this spec. Only the first open may start a process.
     let pending: AgentStartView | undefined = request;
     return this.#opened(
@@ -1374,6 +1374,7 @@ export class AppShell {
         {
           kind: "plain-agent",
           hostId: request.hostId,
+          hostLabel,
           label,
           takeRequest() {
             const first = pending;

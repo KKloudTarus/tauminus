@@ -107,6 +107,8 @@ export function lifecycleOf(spec: SessionSpec | undefined): Lifecycle | undefine
     case "runtime":
     case "runtime-new":
       return "persistent";
+    case "plain-agent":
+      return spec.hostId === null ? "process" : "connection";
     case "unavailable":
     default:
       return undefined;

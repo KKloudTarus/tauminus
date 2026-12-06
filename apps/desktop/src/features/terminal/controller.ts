@@ -2283,6 +2283,7 @@ export class TerminalController {
             kind: "plain-agent",
             label: this.#spec.label,
             hostId: this.#spec.hostId,
+            hostLabel: this.#spec.hostLabel,
             key: opened.agentKey,
           });
         }

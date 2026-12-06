@@ -127,6 +127,7 @@ it("opens a foreground agent on its own PTY and returns its agent key", async ()
   const { opened } = savedOpen({
     kind: "plain-agent",
     hostId: null,
+    hostLabel: "This computer",
     label: "Codex",
     takeRequest: () => request,
   });
