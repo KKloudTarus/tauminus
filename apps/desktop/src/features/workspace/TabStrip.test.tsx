@@ -10,18 +10,21 @@ import { render } from "vitest-browser-react";
 import { Root } from "@/app/Root.tsx";
 import { AppShell } from "@/app/shell.ts";
 import { FAKE_SHELLS, fakeSessionsOver } from "@/ipc/fake.ts";
+import { fakeAgents } from "@/ipc/fake-agents.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { FakeSessionInventory } from "@/ipc/fake-inventory.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeRuntimeClient, fakeRuntimeControls } from "@/ipc/fake-runtime.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault, sharedFakeVault } from "@/ipc/fake-vault.ts";
-import type {
-  LocalShellView,
-  ProjectView,
-  SessionClient,
-  SessionSpec,
-  SettingsClient,
+import {
+  agentKeyId,
+  type AgentStartView,
+  type LocalShellView,
+  type ProjectView,
+  type SessionClient,
+  type SessionSpec,
+  type SettingsClient,
 } from "@/ipc/index.ts";
 
 import { NO_AGENTS, NO_PREVIEW } from "./Launcher.tsx";
@@ -77,6 +80,7 @@ async function setup({
   const inventory = new FakeSessionInventory();
   const app = new AppShell({
     sessions: { ...fakeSessionsOver(projects), ...(localShells ? { localShells } : {}) },
+    agents: () => Promise.resolve(fakeAgents),
     runtime: fakeRuntimeClient,
     inventory,
     projects,
@@ -97,6 +101,16 @@ async function setup({
   if (!home || !api) throw new Error("no projects");
   return { app, home, api, inventory };
 }
+
+/** Codex on This computer, in Home. */
+const codexHere: AgentStartView = {
+  hostId: null,
+  cli: "codex",
+  args: [],
+  projectId: null,
+  folder: "/home/me",
+  executable: null,
+};
 
 /** Room for two panes side by side at their minimum width. */
 const WIDE = 1200;
@@ -275,6 +289,39 @@ describe("TabStrip", () => {
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect.element(dialog).not.toBeInTheDocument();
     expect(app.workspace.getSnapshot().tabs.map((t) => t.id)).toEqual([a]);
+  });
+
+  it("keeps a running plain agent when its close is cancelled, and ends it on End process", async () => {
+    const { app } = await setup();
+    expect(app.openPlainAgent(codexHere, "Codex", "This computer").ok).toBe(true);
+    const id = app.workspace.activeTab!.id;
+    await show(app);
+    await running(app, id);
+    const tab = app.workspace.getSnapshot().tabs.find((t) => t.id === id)!;
+    const spec = app.workspace.terminal(tab.focused)?.spec;
+    if (spec?.kind !== "plain-agent" || !spec.key) throw new Error("no agent key");
+    const key = spec.key;
+    const row = () => fakeAgents.rows().find((item) => agentKeyId(item.key) === agentKeyId(key));
+    expect(row()).toBeDefined();
+
+    tabEl(id)!.dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true }));
+    const dialog = page.getByRole("dialog");
+    await expect
+      .element(
+        dialog.getByText("This is an agent in a local terminal. Closing the tab ends its process."),
+      )
+      .toBeVisible();
+    await expect.element(dialog.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(app.workspace.getSnapshot().tabs.map((t) => t.id)).toEqual([id]);
+    expect(app.workspace.terminal(tab.focused)?.getStatus().kind).toBe("running");
+    expect(row()).toBeDefined();
+
+    tabEl(id)!.dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true }));
+    await page.getByRole("dialog").getByRole("button", { name: "End process" }).click();
+    await expect.poll(() => app.workspace.getSnapshot().tabs.length).toBe(0);
+    await vi.waitFor(() => expect(row()).toBeUndefined());
   });
 
   it("closes from the Close button to the tab it was opened from, else the last tab", async () => {
