@@ -8,6 +8,8 @@
 // Unavailable rows stay, and Up, Down, Home and End stop on them so their
 // reasons are read (24-R4).
 
+import { tauriAgents } from "@/ipc/agents.ts";
+import { HOME_PROJECT } from "./workspace.ts";
 import { tauriLinks } from "@/ipc/links.ts";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
@@ -93,6 +95,7 @@ export function agentRows(
   toggle: () => void,
   setup: (url: string) => void,
   unavailable?: string,
+  launch?: (group: string) => void,
 ): MenuEntry[] {
   const installed: MenuEntry[] = [];
   const missing: MenuEntry[] = [];
@@ -108,9 +111,13 @@ export function agentRows(
         label,
         icon: <AgentMark />,
         ...(probe?.data[0] ? { hint: probe.data[0].path } : {}),
-        reason:
-          unavailable ??
-          (probe?.data.length ? "Agent launch is unavailable" : (probe?.reason ?? NO_AGENTS)),
+        ...(launch && !unavailable && probe?.status === "found" && probe.data.length
+          ? { run: () => launch(group) }
+          : {
+              reason:
+                unavailable ??
+                (probe?.data.length ? "Agent launch is unavailable" : (probe?.reason ?? NO_AGENTS)),
+            }),
       });
     }
   }
@@ -174,6 +181,44 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
     };
   }, [hostId, shell]);
 
+  const launch = async (group: string) => {
+    const store = shell.inventory;
+    const current = shell.launchPlace(target);
+    if (!hostId || !store || current.hostId !== hostId || current.unavailable) return;
+    const project = target.kind === "project" ? target.project.id : null;
+    try {
+      const key = await tauriAgents.start({
+        hostId,
+        projectId: project,
+        folder: current.path ?? null,
+        cli: group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group,
+        executable: null,
+        args: [],
+      });
+      if (key.hostId !== hostId) throw new Error("Started session belongs to another host");
+      await store.scan(hostId);
+      const state = store.state(hostId);
+      const row = state.view?.sessions.find(
+        (item) => item.instance === key.instance && item.id === key.runtimeId,
+      );
+      if (
+        state.error ||
+        state.view?.failure ||
+        state.confirmedScanMs === undefined ||
+        row?.witness == null
+      ) {
+        throw new Error("Agent started, but the host did not confirm its session for attachment");
+      }
+      shell.attachRuntimeSession(
+        hostId,
+        { instance: key.instance, runtimeId: key.runtimeId },
+        row.witness,
+        { host: hostId, project: project ?? HOME_PROJECT, kind: "agent" },
+      );
+    } catch (error) {
+      shell.hosts.notify(error instanceof Error ? error.message : String(error));
+    }
+  };
   const actions = {
     openShell: (path: string | undefined) => void shell.openLauncherShell(target, path),
     openHostSettings: () => shell.openHostSettings(hostId),
@@ -206,6 +251,7 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
                 void tauriLinks.open(url).catch((error) => shell.hosts.notify(String(error)));
               },
               place.unavailable,
+              hostId && shell.inventory ? (group) => void launch(group) : undefined,
             )
           : undefined,
       )}
