@@ -1700,7 +1700,7 @@ mod streams {
             .unwrap();
         assert_eq!(row(&world.agents, &key).attached, Some(session));
         world.agents.stream_ended(session);
-        assert!(world.agents.rows().is_empty());
+        assert_eq!(world.agents.rows().len(), 0);
     }
 
     #[tokio::test]
