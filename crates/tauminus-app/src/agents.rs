@@ -25,11 +25,14 @@
 //! helper on this host". Each row says by [`Tracking`] what reads for it now and
 //! why a source does not.
 //!
-//! Evidence that arrives while the host's link is down is dropped, and this
-//! use case does not keep it or replay it: a reader of the journal or a
-//! process check that is connected later has to replay what it missed after
-//! the link is back (the journal's own position gives the place), or the
-//! record stays stale until fresh evidence comes.
+//! Hook evidence is never silently dropped (see [`AgentSessions::journal`]):
+//! a line for a launch with a record is applied to it, and while the host's
+//! link is down the row stays stale; a line for a launch with no record yet is
+//! kept in a bounded store and applied when the record is made. Stream and
+//! process evidence that arrives while the link is down is dropped and not
+//! kept here: the process check ([`AgentSessions::follow_processes`]) reads the
+//! host again after the link is back, and a stream's screen is re-read when it
+//! attaches again.
 //!
 //! What the agent's own channels say is advisory. A journal line is
 //! authenticated only by the launch key, which sits in the agent's
@@ -89,7 +92,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -103,6 +106,7 @@ use tauminus_domain::{
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
+use tokio::time::Instant;
 
 use crate::host_links::LinkStatus;
 use crate::ports::{
@@ -113,6 +117,20 @@ use crate::session::{SessionManager, TapKind};
 
 /// Agent sessions attached at once (plan D52: 52 MiB in the worst case).
 pub const MAX_ATTACHED: usize = 64;
+
+/// Journal items kept for one launch that has no record yet. Past it the
+/// oldest is dropped, counted, and the launch is marked as having lost
+/// lines (a gap) when its record is made.
+pub const HELD_LINES: usize = 64;
+/// Launches of one host that have journal items kept and no record yet. Past
+/// it the launch held the longest is dropped, counted, and marked as above if
+/// it comes again.
+pub const HELD_LAUNCHES: usize = 16;
+/// How long the items of a launch are kept for its record: from the first
+/// one. A start answers within seconds, so a record that has not come in this
+/// time is not coming (the start failed after the agent wrote, or the key was
+/// forgotten).
+pub const HELD_FOR: Duration = Duration::from_secs(120);
 
 /// Changes a subscriber may fall behind by before it gets every row again.
 const CHANGES: usize = 1024;
@@ -271,8 +289,73 @@ struct Record {
     conversation: Option<AgentRef>,
 }
 
+/// One journal item kept for a launch with no record, in the order it came.
+#[derive(Debug, Clone, Copy)]
+enum Held {
+    Evidence(Evidence),
+    /// The launch's numbers skipped, or the stream that fed it ended.
+    Gap,
+    /// A verified restart of the journal.
+    Restarted,
+}
+
+/// The items kept for one launch with no record yet, oldest first.
+#[derive(Debug)]
+struct HeldLaunch {
+    /// When the first was kept: the age that expires the launch.
+    since: Instant,
+    items: VecDeque<Held>,
+    /// Items were dropped before the first one here.
+    lost_before: bool,
+}
+
+/// What one host keeps for launches with no record yet: at most
+/// [`HELD_LAUNCHES`] launches of at most [`HELD_LINES`] items, and the keys of
+/// as many launches that were dropped. O(1) memory per host.
+#[derive(Debug, Default)]
+struct HeldHost {
+    launches: HashMap<LaunchToken, HeldLaunch>,
+    dropped: VecDeque<LaunchToken>,
+}
+
+impl HeldHost {
+    /// Drops the launches older than [`HELD_FOR`]; returns how many items.
+    fn expire(&mut self, now: Instant) -> u64 {
+        let mut dropped = 0;
+        let mut gone = Vec::new();
+        self.launches.retain(|agent, launch| {
+            let keep = now.saturating_duration_since(launch.since) < HELD_FOR;
+            if !keep {
+                dropped += launch.items.len() as u64;
+                gone.push(agent.clone());
+            }
+            keep
+        });
+        for agent in gone {
+            self.remember_dropped(agent);
+        }
+        dropped
+    }
+
+    /// Remembers that the launch lost items, for [`HELD_LAUNCHES`] launches.
+    fn remember_dropped(&mut self, agent: LaunchToken) {
+        if self.dropped.contains(&agent) {
+            return;
+        }
+        if self.dropped.len() >= HELD_LAUNCHES {
+            self.dropped.pop_front();
+        }
+        self.dropped.push_back(agent);
+    }
+}
+
 #[derive(Debug, Default)]
 struct Book {
+    /// Journal items for launches that have no record yet, by host. See
+    /// [`AgentSessions::journal`].
+    held: HashMap<HostRef, HeldHost>,
+    /// Items the store could not keep: over a cap, or too old.
+    held_dropped: u64,
     records: HashMap<SessionKey, Record>,
     by_agent: HashMap<LaunchToken, SessionKey>,
     by_stream: HashMap<SessionId, SessionKey>,
@@ -296,6 +379,95 @@ struct Book {
 }
 
 impl Book {
+    /// Keeps `item` for the launch `agent` of `host`, which has no record yet.
+    /// Expired launches go first. At [`HELD_LAUNCHES`] the one held longest
+    /// goes, and at [`HELD_LINES`] the oldest item of the launch goes, each
+    /// counted and marked, so the launch shows a gap when its record is made.
+    /// O([`HELD_LAUNCHES`]).
+    fn hold(&mut self, host: &HostRef, agent: LaunchToken, item: Held) {
+        let now = Instant::now();
+        let held = self.held.entry(host.clone()).or_default();
+        let mut dropped = held.expire(now);
+        if !held.launches.contains_key(&agent) && held.launches.len() >= HELD_LAUNCHES {
+            let oldest = held
+                .launches
+                .iter()
+                .min_by_key(|(_, launch)| launch.since)
+                .map(|(agent, _)| agent.clone());
+            if let Some(oldest) = oldest
+                && let Some(launch) = held.launches.remove(&oldest)
+            {
+                dropped += launch.items.len() as u64;
+                held.remember_dropped(oldest);
+            }
+        }
+        let lost_before = held.dropped.contains(&agent);
+        let launch = held.launches.entry(agent).or_insert_with(|| HeldLaunch {
+            since: now,
+            items: VecDeque::new(),
+            lost_before,
+        });
+        if launch.items.len() >= HELD_LINES {
+            launch.items.pop_front();
+            launch.lost_before = true;
+            dropped += 1;
+        }
+        launch.items.push_back(item);
+        self.held_dropped += dropped;
+    }
+
+    /// Keeps `item` for every launch of `host` that has items kept: a gap or
+    /// a restart comes after what each of them holds.
+    fn hold_for_all(&mut self, host: &HostRef, item: Held) {
+        let now = Instant::now();
+        let Some(held) = self.held.get_mut(host) else {
+            return;
+        };
+        let mut dropped = held.expire(now);
+        for launch in held.launches.values_mut() {
+            if launch.items.len() >= HELD_LINES {
+                launch.items.pop_front();
+                launch.lost_before = true;
+                dropped += 1;
+            }
+            launch.items.push_back(item);
+        }
+        self.held_dropped += dropped;
+    }
+
+    /// What `host` kept for `agent`, removed. A launch older than [`HELD_FOR`]
+    /// gives no items and says it lost them, as one that lost items to a cap.
+    fn take_held(&mut self, host: &HostRef, agent: &LaunchToken) -> Option<HeldLaunch> {
+        let held = self.held.get_mut(host)?;
+        let launch = held.launches.remove(agent);
+        let forgotten = held.dropped.iter().position(|dropped| dropped == agent);
+        if let Some(at) = forgotten {
+            held.dropped.remove(at);
+        }
+        if held.launches.is_empty() && held.dropped.is_empty() {
+            self.held.remove(host);
+        }
+        let mut launch = match launch {
+            Some(launch) if launch.since.elapsed() >= HELD_FOR => {
+                self.held_dropped += launch.items.len() as u64;
+                HeldLaunch {
+                    since: launch.since,
+                    items: VecDeque::new(),
+                    lost_before: true,
+                }
+            }
+            Some(launch) => launch,
+            None if forgotten.is_some() => HeldLaunch {
+                since: Instant::now(),
+                items: VecDeque::new(),
+                lost_before: false,
+            },
+            None => return None,
+        };
+        launch.lost_before |= forgotten.is_some();
+        Some(launch)
+    }
+
     /// The stream `session` ends, if it is the one its record shows now: the
     /// record is detached and stale, in this one step, and its key is
     /// returned. A stream the record no longer shows (replaced by a later
@@ -615,6 +787,7 @@ impl AgentSessions {
                 existing.folder = existing.folder.take().or(record.folder);
                 existing.conversation = existing.conversation.take().or(record.conversation);
             }
+            Self::release_held(&mut book, &key);
             self.publish(&book, &key);
             return Ok(key);
         }
@@ -638,6 +811,9 @@ impl AgentSessions {
             book.by_agent.insert(agent.clone(), key.clone());
         }
         book.records.insert(key.clone(), record);
+        // The lines a hook wrote before this record was made, in order, in
+        // the same step as the insert.
+        Self::release_held(&mut book, &key);
         self.publish(&book, &key);
         Ok(key)
     }
@@ -693,33 +869,50 @@ impl AgentSessions {
     }
 
     /// Applies what the journal reader of `host` passes on. An item for a
-    /// launch with no record, or a record on another host, changes nothing.
-    /// An evidence item that comes while the host's link is down is dropped
-    /// and is not replayed here: the reader replays after the reconnect. Hook
-    /// status is advisory, since the launch key that authenticates a line is in
-    /// the agent's environment (see the module's Evidence section).
+    /// record on another host changes nothing.
+    ///
+    /// The invariant of the journal: an evidence line the reader has consumed
+    /// (its position moved on) is applied to a record, or kept in a bounded
+    /// store for a launch that will get a record, or provably irrelevant (the
+    /// reader drops a key it does not watch before any item is made). It is
+    /// never silently dropped. Here:
+    ///
+    /// - A line for a launch with a record is applied to it, in one step under
+    ///   the lock. While the host's link is down it is applied and the row
+    ///   stays stale: the line is the latest evidence there is, and it cannot
+    ///   make the row fresh, since what happened after the loss is not known.
+    ///   The next line after the link is back does.
+    /// - A line for a launch with no record yet (a hook can write between the
+    ///   runtime's start and the record being made, and the reader watches the
+    ///   key from before the start) is kept, with the gaps and restarts that
+    ///   come after it, at most [`HELD_LINES`] per launch, [`HELD_LAUNCHES`]
+    ///   launches per host, for [`HELD_FOR`]. The record's creation applies
+    ///   them in order, under the same lock as its insert, so no line falls
+    ///   between the lookup and the insert. The store holds only what the
+    ///   reader passed: the reader's watched set is the filter that keeps a key
+    ///   nobody launched out, and what a cap or the age drops is counted
+    ///   ([`Self::held_dropped`]) and shows as a gap on the launch.
     ///
     /// The launch key is the record's generation: it names one launch, so a
     /// hook line reaches the record of that launch, attached or not, and no
-    /// other. The record is found and changed in one step under the lock, and
-    /// a hook report is dropped while the host's link is down, as a stream's
-    /// is, so it cannot clear the staleness the loss set. A gap or a restart
-    /// only marks records stale and is taken whatever the link.
+    /// other. Hook status is advisory, since the launch key that authenticates
+    /// a line is in the agent's environment (see the module's Evidence
+    /// section). A gap or a restart only marks records stale and is taken
+    /// whatever the link.
     pub fn journal(&self, host: &HostRef, item: JournalItem) {
         let mut book = self.book();
         match item {
             JournalItem::Evidence {
                 agent, evidence, ..
             } => {
-                if book.lost.contains(host) {
-                    return;
-                }
+                let lost = book.lost.contains(host);
                 let Some(key) = book
                     .by_agent
                     .get(&agent)
                     .filter(|key| &key.host == host)
                     .cloned()
                 else {
+                    book.hold(host, agent, Held::Evidence(evidence));
                     return;
                 };
                 // A line that changes nothing (a repeated report, one the rules
@@ -728,7 +921,10 @@ impl AgentSessions {
                 // each would otherwise reach every subscriber of the list.
                 let mut changed = false;
                 if let Some(record) = book.records.get_mut(&key) {
-                    let state = record.state.apply(evidence);
+                    let mut state = record.state.apply(evidence);
+                    if lost {
+                        state = state.mark_stale();
+                    }
                     changed = state.shows_differently(&record.state);
                     record.state = state;
                 }
@@ -743,6 +939,7 @@ impl AgentSessions {
                     .filter(|key| &key.host == host)
                     .cloned()
                 else {
+                    book.hold(host, agent, Held::Gap);
                     return;
                 };
                 let mut changed = false;
@@ -760,12 +957,57 @@ impl AgentSessions {
             // This is the verified break after which the next hook line of each
             // launch is its new baseline (see `AgentState::resync_hook`).
             JournalItem::Restarted => {
+                book.hold_for_all(host, Held::Restarted);
                 self.mark_host(&mut book, host, |state| {
                     state.mark_gap(Source::Hook).resync_hook()
                 });
             }
             JournalItem::CaughtUp { .. } => {}
         }
+    }
+
+    /// Items the pending store could not keep since the start: dropped over
+    /// [`HELD_LINES`] or [`HELD_LAUNCHES`], or older than [`HELD_FOR`].
+    #[must_use]
+    pub fn held_dropped(&self) -> u64 {
+        self.book().held_dropped
+    }
+
+    /// Applies what was kept for the launch of `key`, in order, to its record:
+    /// the step after the record and its launch key are in the book, under the
+    /// same lock. A launch that lost items (over a cap, or dropped whole) is
+    /// marked as having a gap first, and a record made while the link is down
+    /// stays stale. Nothing is published here: the caller publishes the row.
+    fn release_held(book: &mut Book, key: &SessionKey) {
+        let Some(agent) = book
+            .records
+            .get(key)
+            .and_then(|record| record.agent.clone())
+        else {
+            return;
+        };
+        let lost = book.lost.contains(&key.host);
+        let Some(held) = book.take_held(&key.host, &agent) else {
+            return;
+        };
+        let Some(record) = book.records.get_mut(key) else {
+            return;
+        };
+        let mut state = record.state;
+        if held.lost_before {
+            state = state.mark_gap(Source::Hook);
+        }
+        for item in held.items {
+            state = match item {
+                Held::Evidence(evidence) => state.apply(evidence),
+                Held::Gap => state.mark_gap(Source::Hook),
+                Held::Restarted => state.mark_gap(Source::Hook).resync_hook(),
+            };
+        }
+        if lost {
+            state = state.mark_stale();
+        }
+        record.state = state;
     }
 
     /// Feeds the items of the journal reader of `host`, as they come, to
@@ -814,6 +1056,7 @@ impl AgentSessions {
             return;
         }
         book.journals.remove(host);
+        book.hold_for_all(host, Held::Gap);
         self.mark_host(&mut book, host, |state| state.mark_gap(Source::Hook));
         self.set_hooks(&mut book, host, false);
     }

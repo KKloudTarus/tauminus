@@ -402,14 +402,18 @@ async fn a_lost_link_marks_the_host_s_records_stale_and_removes_none() {
     assert_eq!(detached.attached, None);
     assert_eq!(world.agents.rows().len(), 3);
 
-    // A hook line that comes while the link is down is dropped: it cannot
-    // clear the staleness the loss set.
+    // A hook line that comes while the link is down is applied, not dropped
+    // (the reader's position has moved past it), and it cannot clear the
+    // staleness the loss set.
     world.agents.journal(&web, hook(1, 2, HookReport::Working));
     assert!(row(&world.agents, &on_web).state.is_stale());
-    assert_eq!(row(&world.agents, &on_web).state.activity(), Activity::Idle);
+    assert_eq!(
+        row(&world.agents, &on_web).state.activity(),
+        Activity::Working
+    );
     // The link is back: the next hook line of the session makes it fresh.
     world.agents.link_regained(&web);
-    world.agents.journal(&web, hook(1, 2, HookReport::Working));
+    world.agents.journal(&web, hook(1, 3, HookReport::Working));
     assert!(!row(&world.agents, &on_web).state.is_stale());
     assert_eq!(
         row(&world.agents, &on_web).state.activity(),
@@ -462,9 +466,12 @@ async fn a_detached_agent_s_hook_report_and_process_exit_update_its_row() {
     world.agents.journal(&web, hook(1, 1, HookReport::Working));
     assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
 
-    // The link goes: a hook line and an exit that come are dropped.
+    // The link goes: a hook line that comes is applied and the row stays
+    // stale, and an exit is dropped.
     world.agents.link_lost(&web);
     world.agents.journal(&web, hook(1, 2, HookReport::Idle));
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Idle);
+    assert!(row(&world.agents, &key).state.is_stale());
     world
         .agents
         .process(
@@ -476,7 +483,8 @@ async fn a_detached_agent_s_hook_report_and_process_exit_update_its_row() {
             ProcessReport::Exited(ExitCause::Exited { code: 1 }),
         )
         .unwrap();
-    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Working);
+    assert_eq!(row(&world.agents, &key).state.activity(), Activity::Idle);
+    assert!(!row(&world.agents, &key).state.has_exited());
     assert!(row(&world.agents, &key).state.is_stale());
 
     // The link is back: the exit ends the run, and its turn is Interrupted.
@@ -2133,4 +2141,315 @@ async fn a_row_made_while_the_link_is_down_is_stale_and_one_made_after_it_return
     let third = world.agents.start(request(&web)).await.unwrap();
     assert!(!row(&world.agents, &third).state.is_stale());
     assert!(row(&world.agents, &second).state.is_stale());
+}
+
+/// What a hook wrote between the runtime's start (the reader already watches
+/// the key) and the record being made is kept and applied at the record's
+/// creation, in order, under the insert's lock (the invariant of
+/// [`AgentSessions::journal`]).
+mod pending {
+    use super::*;
+
+    const PERMISSION: HookReport = HookReport::NeedsInput(Some(InputKind::Permission));
+
+    fn held_lines(world: &World, on: &HostRef) -> usize {
+        world.agents.book().held.get(on).map_or(0, |held| {
+            held.launches.values().map(|l| l.items.len()).sum()
+        })
+    }
+
+    fn held_launches(world: &World, on: &HostRef) -> usize {
+        world
+            .agents
+            .book()
+            .held
+            .get(on)
+            .map_or(0, |held| held.launches.len())
+    }
+
+    #[tokio::test]
+    async fn a_permission_event_before_the_row_exists_shows_on_the_row_and_the_gate_refuses() {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        // The hook of the launch the runtime is about to answer for (token 1)
+        // wrote before the record was made.
+        world.agents.journal(&web, hook(1, 1, HookReport::Working));
+        world.agents.journal(&web, hook(1, 2, PERMISSION));
+        assert_eq!(world.agents.rows().len(), 0);
+        assert_eq!(held_lines(&world, &web), 2);
+
+        let key = world.agents.start(request(&web)).await.unwrap();
+
+        let shown = row(&world.agents, &key);
+        assert_eq!(shown.state.activity(), Activity::NeedsInput);
+        assert_eq!(shown.state.input_kind(), Some(InputKind::Permission));
+        // What was kept is gone: it was applied once.
+        assert_eq!(held_lines(&world, &web), 0);
+        attach(&world.agents, &key, 1);
+        let gated = world.agents.gate(&[SessionId::new(1)]);
+        assert_eq!(gated.skipped.len(), 1);
+        assert_eq!(gated.skipped[0].refusal, Refusal::NeedsInput);
+    }
+
+    /// A restart between two lines is applied between them: the second line
+    /// carries a number the bound refuses unless the restart came first.
+    #[tokio::test]
+    async fn the_kept_items_are_applied_in_the_order_they_came() {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        world.agents.journal(&web, hook(1, 1, HookReport::Working));
+        world.agents.journal(&web, JournalItem::Restarted);
+        world.agents.journal(&web, hook(1, 5001, PERMISSION));
+
+        let key = world.agents.start(request(&web)).await.unwrap();
+
+        assert_eq!(
+            row(&world.agents, &key).state.activity(),
+            Activity::NeedsInput
+        );
+    }
+
+    /// A start that fills a bare row (the session was listed before the start
+    /// answered) takes the kept lines as a new record does.
+    #[tokio::test]
+    async fn a_start_that_fills_a_bare_row_takes_the_kept_lines() {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        let bare = key_on(&web, 1);
+        world
+            .agents
+            .discovered(bare.clone(), None, None, None)
+            .unwrap();
+        world.agents.journal(&web, hook(1, 1, PERMISSION));
+
+        let key = world.agents.start(request(&web)).await.unwrap();
+
+        assert_eq!(key, bare);
+        assert_eq!(
+            row(&world.agents, &key).state.activity(),
+            Activity::NeedsInput
+        );
+        assert_eq!(held_lines(&world, &web), 0);
+    }
+
+    #[tokio::test]
+    async fn a_gap_kept_for_a_launch_marks_the_row_until_its_next_line() {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        world.agents.journal(&web, hook(1, 1, HookReport::Working));
+        world.agents.journal(
+            &web,
+            JournalItem::Gap {
+                agent: token(1),
+                last: 1,
+                next: 4,
+            },
+        );
+
+        let key = world.agents.start(request(&web)).await.unwrap();
+
+        assert!(row(&world.agents, &key).state.is_stale());
+        world.agents.journal(&web, hook(1, 4, PERMISSION));
+        assert!(!row(&world.agents, &key).state.is_stale());
+    }
+
+    #[tokio::test]
+    async fn two_launches_interleaved_each_get_their_own_lines() {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        for n in 1..=2 {
+            world.agents.journal(&web, hook(n, 1, HookReport::Working));
+        }
+        world.agents.journal(&web, hook(2, 2, PERMISSION));
+        world.agents.journal(&web, hook(1, 2, HookReport::Idle));
+
+        let first = world.agents.start(request(&web)).await.unwrap();
+        // The first is made; the second's lines stay for its own record.
+        assert_eq!(held_launches(&world, &web), 1);
+        let second = world.agents.start(request(&web)).await.unwrap();
+
+        assert_eq!(row(&world.agents, &first).state.activity(), Activity::Idle);
+        assert_eq!(
+            row(&world.agents, &second).state.activity(),
+            Activity::NeedsInput
+        );
+        assert_eq!(held_launches(&world, &web), 0);
+    }
+
+    #[tokio::test]
+    async fn a_launch_keeps_at_most_the_cap_and_the_newest_lines_apply() {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        let total = HELD_LINES as u64 + 36;
+        for seq in 1..=total {
+            let report = if seq == total {
+                PERMISSION
+            } else {
+                HookReport::Working
+            };
+            world.agents.journal(&web, hook(1, seq, report));
+        }
+        assert_eq!(held_lines(&world, &web), HELD_LINES);
+        assert_eq!(world.agents.held_dropped(), 36);
+
+        let key = world.agents.start(request(&web)).await.unwrap();
+
+        // The newest lines were applied: the prompt shows. The lines dropped
+        // came before them, and they end the gap the drop marks.
+        let shown = row(&world.agents, &key);
+        assert_eq!(shown.state.activity(), Activity::NeedsInput);
+        assert_eq!(held_lines(&world, &web), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_keeps_at_most_the_launch_cap_and_drops_the_one_held_longest() {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        for n in 1..=u8::try_from(HELD_LAUNCHES).unwrap() + 1 {
+            world.agents.journal(&web, hook(n, 1, HookReport::Working));
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(held_launches(&world, &web), HELD_LAUNCHES);
+        assert_eq!(world.agents.held_dropped(), 1);
+
+        // Launch 1 was held longest: its record gets nothing, and says so.
+        let first = world.agents.start(request(&web)).await.unwrap();
+        assert!(row(&world.agents, &first).state.is_stale());
+        // Launch 2 kept its line.
+        let second = world.agents.start(request(&web)).await.unwrap();
+        assert_eq!(
+            row(&world.agents, &second).state.activity(),
+            Activity::Working
+        );
+        assert!(!row(&world.agents, &second).state.is_stale());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_older_than_the_age_is_dropped_and_its_row_shows_the_gap() {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        world.agents.journal(&web, hook(1, 1, PERMISSION));
+        tokio::time::advance(HELD_FOR.checked_sub(Duration::from_secs(1)).unwrap()).await;
+        // Within the age the line is still kept, and a new line of another
+        // launch does not age it.
+        world.agents.journal(&web, hook(9, 1, HookReport::Working));
+        assert_eq!(held_launches(&world, &web), 2);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        // A line of any launch of the host sweeps the expired.
+        world.agents.journal(&web, hook(9, 2, HookReport::Working));
+        assert_eq!(held_launches(&world, &web), 1);
+        assert_eq!(world.agents.held_dropped(), 1);
+
+        let key = world.agents.start(request(&web)).await.unwrap();
+
+        let shown = row(&world.agents, &key);
+        assert_ne!(shown.state.activity(), Activity::NeedsInput);
+        assert!(shown.state.is_stale());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_that_aged_out_before_the_sweep_is_dropped_at_its_record() {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        world.agents.journal(&web, hook(1, 1, PERMISSION));
+        tokio::time::advance(HELD_FOR + Duration::from_secs(1)).await;
+
+        let key = world.agents.start(request(&web)).await.unwrap();
+
+        assert_ne!(
+            row(&world.agents, &key).state.activity(),
+            Activity::NeedsInput
+        );
+        assert_eq!(world.agents.held_dropped(), 1);
+        assert_eq!(held_launches(&world, &web), 0);
+    }
+
+    /// 10 000 lines over 100 launches: the store holds at most
+    /// `HELD_LAUNCHES * HELD_LINES` items, and every item it does not hold is
+    /// counted.
+    #[tokio::test(start_paused = true)]
+    async fn memory_is_bounded_whatever_the_reader_passes() {
+        let world = world();
+        let web = host("web");
+        let mut sent = 0_u64;
+        for round in 0..100_u64 {
+            for n in 1..=100_u8 {
+                world
+                    .agents
+                    .journal(&web, hook(n, round + 1, HookReport::Working));
+                sent += 1;
+            }
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(held_launches(&world, &web) <= HELD_LAUNCHES);
+            assert!(held_lines(&world, &web) <= HELD_LAUNCHES * HELD_LINES);
+        }
+        assert_eq!(
+            world.agents.held_dropped() + held_lines(&world, &web) as u64,
+            sent
+        );
+        let dropped = world.agents.book().held.get(&web).unwrap().dropped.len();
+        assert!(dropped <= HELD_LAUNCHES);
+    }
+
+    #[tokio::test]
+    async fn a_line_kept_for_one_host_does_not_reach_a_record_of_another() {
+        let world = world();
+        let (web, db) = (host("web"), host("db"));
+        world.agents.set_tracking(&web, HOOKS);
+        world.agents.journal(&db, hook(1, 1, PERMISSION));
+
+        let key = world.agents.start(request(&web)).await.unwrap();
+
+        assert_ne!(
+            row(&world.agents, &key).state.activity(),
+            Activity::NeedsInput
+        );
+        assert_eq!(held_lines(&world, &db), 1);
+    }
+
+    #[tokio::test]
+    async fn a_record_made_while_the_link_is_down_takes_the_lines_and_stays_stale() {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        world.agents.link_lost(&web);
+        world.agents.journal(&web, hook(1, 1, PERMISSION));
+
+        let key = world.agents.start(request(&web)).await.unwrap();
+
+        let shown = row(&world.agents, &key);
+        assert_eq!(shown.state.activity(), Activity::NeedsInput);
+        assert!(shown.state.is_stale());
+        // The link is back and the next line makes the row fresh.
+        world.agents.link_regained(&web);
+        world.agents.journal(&web, hook(1, 2, HookReport::Working));
+        assert!(!row(&world.agents, &key).state.is_stale());
+    }
+
+    /// A stream that ended may have missed lines: a launch that has items kept
+    /// and is made after it shows the gap.
+    #[tokio::test]
+    async fn a_stream_that_ended_marks_what_was_kept() {
+        let world = world();
+        let web = host("web");
+        world.agents.set_tracking(&web, HOOKS);
+        let (to, feed) = mpsc::channel(8);
+        let follower = world.agents.follow_journal(web.clone(), feed);
+        to.send(hook(1, 1, HookReport::Working)).await.unwrap();
+        drop(to);
+        follower.await.unwrap();
+
+        let key = world.agents.start(request(&web)).await.unwrap();
+
+        assert!(row(&world.agents, &key).state.is_stale());
+    }
 }
