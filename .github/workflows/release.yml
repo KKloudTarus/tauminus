@@ -153,6 +153,54 @@ jobs:
           umask 077
           printf '%s\n' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/apple-api-key.p8"
 
+      # tauri signs the app, its frameworks and its sidecars, but copies the
+      # bundle's resources as they are, and notarization refuses a Mach-O
+      # anywhere in the app that a Developer ID did not sign. The two macOS
+      # guard helpers are resources, so they are signed here with the same
+      # identity, the hardened runtime and a secure timestamp before tauri
+      # bundles them. The app hashes the bundled bytes when it reads them, so
+      # the signature is part of what a host is checked against. The keychain
+      # is the job's own and is deleted before tauri makes its own.
+      - name: Sign the macOS guard helpers
+        if: env.SIGN_MACOS == 'true'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "APPLE_SIGNING_IDENTITY is empty: the guard helpers cannot be signed" >&2
+            exit 1
+          fi
+          umask 077
+          keychain="$RUNNER_TEMP/guard-helper.keychain-db"
+          certificate="$RUNNER_TEMP/guard-helper.p12"
+          password=$(openssl rand -hex 24)
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$certificate"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 900 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$certificate" -k "$keychain" -f pkcs12 \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$certificate"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" \
+            "$keychain" > /dev/null
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            helper="apps/desktop/src-tauri/guard-helper/tauminus-guard-$target"
+            codesign --force --options runtime --timestamp --keychain "$keychain" \
+              --sign "$APPLE_SIGNING_IDENTITY" "$helper"
+            codesign --verify --strict --verbose=2 "$helper"
+            # The signature adds bytes; a host takes a helper of 3 MiB at most.
+            size=$(stat -f %z "$helper")
+            if [ "$size" -gt 3145728 ]; then
+              echo "$helper is $size bytes once signed, over 3 MiB" >&2
+              exit 1
+            fi
+          done
+          security delete-keychain "$keychain"
+
       - name: Build, signed and notarized
         if: env.SIGN_MACOS == 'true'
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
