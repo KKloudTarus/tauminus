@@ -158,6 +158,7 @@ const HOOKS: Tracking = Tracking {
     screens: false,
     process: false,
     no_helper: false,
+    cli_unknown: false,
 };
 
 struct World {
@@ -922,6 +923,10 @@ async fn a_host_without_any_status_source_lists_its_sessions_as_unknown_and_says
         },
         Tracking {
             no_helper: true,
+            ..Tracking::default()
+        },
+        Tracking {
+            cli_unknown: true,
             ..Tracking::default()
         },
     ]
@@ -2800,7 +2805,7 @@ mod restore_and_link {
         let key = key_on(&web, 1);
         world
             .agents
-            .restored(key.clone(), token(1), launch_pane(10))
+            .restored(key.clone(), token(1), launch_pane(10), None)
             .unwrap();
         world.agents.link_lost(&web);
         assert!(row(&world.agents, &key).state.is_stale());

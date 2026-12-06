@@ -176,6 +176,10 @@ pub struct Tracking {
     pub process: bool,
     /// The host has no guard helper known, which is why hooks are not read.
     pub no_helper: bool,
+    /// The row has no agent CLI: a session an earlier version started does not
+    /// record it. Its screen is read with no rules, and it is view only: no cancel
+    /// key is sent and it cannot be resumed.
+    pub cli_unknown: bool,
 }
 
 impl Tracking {
@@ -205,7 +209,12 @@ impl Tracking {
         } else {
             "process exits are not checked now"
         };
-        format!("{hooks}; {screen}; {process}")
+        let cli = if self.cli_unknown {
+            "; the agent CLI is not known (an earlier version started this session), so it is view only: no cancel key, no resume"
+        } else {
+            ""
+        };
+        format!("{hooks}; {screen}; {process}{cli}")
     }
 }
 
@@ -688,6 +697,7 @@ impl Book {
             // Only a session whose pane is known can be checked.
             process: host.process && record.pane.is_some(),
             no_helper: host.no_helper,
+            cli_unknown: record.cli.is_none(),
         }
     }
 
@@ -914,9 +924,12 @@ impl AgentSessions {
     /// Records a session found running after a restart, with the launch it was
     /// verified to hold: the launch key the session's own marker and a pane's tag
     /// agree on, and that pane (its id and the pid of its own process). The row
-    /// has no CLI, project or conversation until a start finds the same launch. The
-    /// pane is what the process check, a cancel and the pane's own stream are bound
-    /// to, as for a started agent.
+    /// has no project or conversation until a start finds the same launch. `cli` is
+    /// what the session's own `TAUMINUS_AGENT_CLI` named, `None` for a session an
+    /// earlier version started: such a row has no CLI, so the screen is read with
+    /// no rules and no cancel key is sent, until a start finds the same launch.
+    /// The pane is what the process check, a cancel and the pane's own stream are
+    /// bound to, as for a started agent.
     ///
     /// # Errors
     /// [`AgentError::Duplicate`] when `key` has a record or a record has `agent`.
@@ -925,13 +938,14 @@ impl AgentSessions {
         key: SessionKey,
         agent: LaunchToken,
         pane: LaunchPane,
+        cli: Option<AgentCli>,
     ) -> Result<(), AgentError> {
         self.insert(
             key,
             Record {
                 agent: Some(agent),
                 pane: Some(pane),
-                cli: None,
+                cli,
                 project: None,
                 folder: None,
                 // After a restart the launch's numbers are far on: its first hook

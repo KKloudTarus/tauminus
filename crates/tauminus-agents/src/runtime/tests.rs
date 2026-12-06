@@ -383,6 +383,8 @@ async fn a_start_passes_the_plan_as_words_and_answers_with_the_key_the_host_gave
     // The tokens are the ones the launch carries, and the name is a label
     // made from the session's.
     assert_eq!(sent.agent.as_str(), "01".repeat(16));
+    // The session records which CLI it runs, by id, for a later run of the app.
+    assert_eq!(sent.cli, AgentCli::ClaudeCode);
     assert_eq!(sent.session.as_str(), "02".repeat(16));
     assert_eq!(sent.name.as_str(), "tauminus-agent-02020202");
     // The key is the host's: its server and the id it gave, not the name.
@@ -673,6 +675,16 @@ async fn a_cancel_of_an_agent_with_no_known_cancel_key_sends_nothing() {
         ));
     }
     assert!(world.tmux.keys.lock().unwrap().is_empty());
+    // A session that no CLI was recorded for says why: an earlier version
+    // started it.
+    let Err(AgentRuntimeError::Unavailable(why)) = world
+        .runtime
+        .cancel(&key(), None, Some(launch_pane(7)), Some(&token_of(1)))
+        .await
+    else {
+        panic!("a cancel with no CLI is unavailable");
+    };
+    assert!(why.contains("earlier version"), "{why}");
 }
 
 #[tokio::test]

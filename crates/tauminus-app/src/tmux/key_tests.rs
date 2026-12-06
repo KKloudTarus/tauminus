@@ -43,6 +43,8 @@ struct Sess {
     token: Option<String>,
     /// The `TAUMINUS_AGENT` it was made with, for an agent's session.
     agent: Option<String>,
+    /// The `TAUMINUS_AGENT_CLI` it was made with.
+    cli: Option<String>,
     /// The command it runs in place of the login shell, one word each.
     command: Vec<String>,
     /// Every pane of the session, in window order: `%N`.
@@ -113,6 +115,14 @@ fn marker_reply(server: &Server, session: &Sess) -> String {
         .filter(|c| matches!(c, '0'..='9' | 'a'..='f'))
         .collect();
     let mut out = format!("A {} {hex}\n", marker.len());
+    // The CLI line: the length of the variable and what is left of it after tmux
+    // cuts it to `a-z`, `0-9` and `-`.
+    let cli = session.cli.as_deref().unwrap_or("");
+    let cut: String = cli
+        .chars()
+        .filter(|c| matches!(c, 'a'..='z' | '0'..='9' | '-'))
+        .collect();
+    writeln!(out, "C {} {cut}", cli.len()).unwrap();
     for n in &session.pane_ids {
         let tag = session
             .launch_tag
@@ -176,6 +186,7 @@ impl Server {
             windows: windows.to_vec(),
             token: None,
             agent: None,
+            cli: None,
             command: Vec::new(),
             pane_ids: (0..windows.iter().sum::<u32>())
                 .map(|n| self.next_pane + n)
@@ -409,6 +420,7 @@ impl Server {
         };
         session.token = variable("TAUMINUS_SESSION");
         session.agent = variable("TAUMINUS_AGENT");
+        session.cli = variable("TAUMINUS_AGENT_CLI");
         // The launch wrapper: `/bin/sh -c SCRIPT tauminus-launch TMUX FOLDER KEY
         // PROGRAM...`. It enters the folder (exit 97 when it cannot), tags its
         // own pane `KEY:PID` and becomes the program.
@@ -2658,6 +2670,7 @@ async fn a_stale_key_attaches_nothing_and_says_why() {
                     windows: vec![1],
                     token: None,
                     agent: None,
+                    cli: None,
                     command: Vec::new(),
                     pane_ids: vec![900],
                     launch_tag: None,
@@ -3299,6 +3312,7 @@ mod agent {
             folder: Some("/srv/web".into()),
             session: LaunchToken::parse(SESSION).unwrap(),
             agent: LaunchToken::parse(AGENT).unwrap(),
+            cli: tauminus_domain::agent_launch::AgentCli::ClaudeCode,
             argv: argv.iter().map(|&w| w.to_owned()).collect(),
         }
     }
@@ -3416,6 +3430,9 @@ mod agent {
             &format!("TAUMINUS_SESSION={SESSION}"),
             "-e",
             &format!("TAUMINUS_AGENT={AGENT}"),
+            // Which CLI it is, by closed id, for a later run that finds it.
+            "-e",
+            "TAUMINUS_AGENT_CLI=claude-code",
             // No forwarded agent reaches the program, whatever the server has.
             "-e",
             "SSH_AUTH_SOCK=",
@@ -3772,6 +3789,7 @@ mod agent {
     /// kept running on the host: the session's own marker says what it is.
     #[tokio::test]
     async fn a_session_that_carries_the_agent_marker_is_an_agent_s_without_any_record() {
+        use tauminus_domain::agent_launch::AgentCli;
         let mut rig = rig(Server::new("3.4"));
         rig.login.target.session.forward_agent = true;
         let made = rig
@@ -3791,7 +3809,47 @@ mod agent {
             attached.session_key,
             Some(LaunchToken::parse(AGENT).unwrap())
         );
+        // And the CLI the start launched, which the start recorded in the
+        // session's environment.
+        assert_eq!(
+            rig.host.state().server.sessions[0].cli.as_deref(),
+            Some("claude-code")
+        );
+        assert_eq!(attached.session_cli, Some(AgentCli::ClaudeCode));
         rig.close(&attached);
+        // A session an earlier version started has no variable: no CLI. Anything
+        // else than exactly one id of the closed list is no CLI either.
+        let cli_of = async |rig: &mut Rig, value: Option<&str>| {
+            rig.host.state().server.sessions[0].cli = value.map(str::to_owned);
+            let attached = rig
+                .attach(&made.key, Some(made.created_seconds))
+                .await
+                .unwrap();
+            rig.close(&attached);
+            attached.session_cli
+        };
+        assert_eq!(cli_of(&mut rig, None).await, None);
+        for cli in AgentCli::ALL {
+            assert_eq!(cli_of(&mut rig, Some(cli.id())).await, Some(cli));
+        }
+        for hostile in [
+            "",
+            "Claude-Code",
+            "claude-code\n",
+            "claude-code ",
+            "claude_code",
+            "claude-code,codex",
+            "#(touch x)",
+            "#{pid}",
+            "claude-code#{pid}",
+            "unknown",
+            "agent\u{1f916}",
+            "x,y}",
+            "0",
+        ] {
+            assert_eq!(cli_of(&mut rig, Some(hostile)).await, None, "{hostile:?}");
+        }
+        rig.host.state().server.sessions[0].cli = Some("claude-code".to_owned());
         // In a split window it takes a PTY.
         rig.host.state().server.sessions[0].windows = vec![1, 2];
         let attached = rig

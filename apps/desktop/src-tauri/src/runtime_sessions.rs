@@ -573,6 +573,7 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
             &record_key,
             attached.session_key.as_ref(),
             &attached.launches,
+            attached.session_cli,
         )
         .await;
     if let Some(monitor) = monitor {

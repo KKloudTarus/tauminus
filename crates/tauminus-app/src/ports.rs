@@ -2744,6 +2744,10 @@ pub struct AgentTmuxStart {
     pub session: tauminus_domain::agent_launch::LaunchToken,
     /// `TAUMINUS_AGENT`: the launch's key in the journal.
     pub agent: tauminus_domain::agent_launch::LaunchToken,
+    /// `TAUMINUS_AGENT_CLI`: which agent CLI the session runs, by its closed id,
+    /// so a later run of the app that finds the session after a restart knows
+    /// it. Never text the user wrote.
+    pub cli: tauminus_domain::agent_launch::AgentCli,
     /// The executable first, then its arguments, as words.
     pub argv: Vec<String>,
 }

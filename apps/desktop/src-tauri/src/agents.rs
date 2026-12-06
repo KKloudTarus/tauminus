@@ -313,6 +313,7 @@ impl AgentsState {
         key: &SessionKey,
         marker: Option<&LaunchToken>,
         launches: &[tauminus_app::PaneLaunch],
+        cli: Option<AgentCli>,
     ) {
         let Some((token, _pane)) = self.discovery_identity(key, marker, launches) else {
             return;
@@ -329,7 +330,7 @@ impl AgentsState {
         // The numbers of a restored row start from its first report.
         let early = self.sources.watched.watch_and_take(&key.host, &token);
         let status = self.track_host(hosts, links, &key.host).await;
-        if self.discover(key, marker, launches)
+        if self.discover(key, marker, launches, cli)
             && status
                 .as_ref()
                 .is_some_and(|status| status.borrow().is_lost())
@@ -361,11 +362,14 @@ impl AgentsState {
         key: &SessionKey,
         marker: Option<&LaunchToken>,
         launches: &[tauminus_app::PaneLaunch],
+        cli: Option<AgentCli>,
     ) -> bool {
         let Some((token, pane)) = self.discovery_identity(key, marker, launches) else {
             return false;
         };
-        self.sessions.restored(key.clone(), token, pane).is_ok()
+        self.sessions
+            .restored(key.clone(), token, pane, cli)
+            .is_ok()
     }
 
     /// Shows `pane` of `window` of the control client `control` and enrols its

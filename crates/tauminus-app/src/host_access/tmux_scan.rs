@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use tauminus_domain::agent_launch::LaunchToken;
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::{
     Acted, CreateError, HostRef, LaunchPane, PaneId, Probe, ProbeError, RuntimeId, RuntimeInstance,
     SessionKey, SessionName, SessionVerdict, TmuxVersion, judge, read_action, read_by_token,
@@ -82,6 +82,8 @@ const MAX_LAUNCH_BYTES: usize = 32 * 1024;
 pub(crate) struct Launch<'a> {
     /// `TAUMINUS_AGENT`.
     pub(crate) agent: &'a str,
+    /// `TAUMINUS_AGENT_CLI`: the agent's closed id. `None` sets no variable.
+    pub(crate) cli: Option<AgentCli>,
     /// The executable first, then its arguments.
     pub(crate) argv: &'a [String],
     /// The absolute path of the host's `tmux`, which the wrapper runs. It is
@@ -148,6 +150,10 @@ fn check_launch(launch: &Launch<'_>) -> Result<(), TmuxError> {
     }
     Ok(())
 }
+
+/// The session variable that holds the id of the agent CLI a start launched in
+/// it. Read back by [`agent_marker_command`] as a closed id and nothing else.
+const AGENT_CLI_VARIABLE: &str = "TAUMINUS_AGENT_CLI";
 
 /// The variables through which a program reaches an SSH agent: the agent's
 /// socket and its process. An agent session gets both empty (27-R8).
@@ -227,6 +233,13 @@ fn new_session_args(
     args.push(format!("TAUMINUS_SESSION={token}"));
     if let Some(launch) = launch {
         args.extend(["-e".to_owned(), format!("TAUMINUS_AGENT={}", launch.agent)]);
+        // Which CLI it is, by id from the closed list, so a restart can tell.
+        if let Some(cli) = launch.cli {
+            args.extend([
+                "-e".to_owned(),
+                format!("{AGENT_CLI_VARIABLE}={}", cli.id()),
+            ]);
+        }
         // The agent reaches no forwarded agent, whatever the tmux server holds:
         // a server started from a login with a live `SSH_AUTH_SOCK` keeps it in
         // its global environment, and a new session inherits it unless the
@@ -780,6 +793,7 @@ impl SshHosts {
             .check_launch_on_host(host, connection, first, start.folder.as_deref())
             .await?;
         let launch = Launch {
+            cli: Some(start.cli),
             agent: start.agent.as_str(),
             argv: &start.argv,
             tmux: &tmux,
@@ -1787,6 +1801,12 @@ pub(crate) struct AgentMarks {
     /// for a marker that holds anything else (a marker is still a marker, and the
     /// session still an agent's, but it names no launch).
     pub(crate) session_key: Option<String>,
+    /// The agent CLI the session's `TAUMINUS_AGENT_CLI` names, as a start sets it
+    /// (the closed id of the CLI it launched). `None` when the variable is absent
+    /// (a session an earlier version started) or holds anything that is not
+    /// exactly one id of the closed list: the text is cut to `[a-z0-9-]` by the
+    /// host's tmux, and its length must equal the length of the original.
+    pub(crate) session_cli: Option<AgentCli>,
     /// Each pane of the session and whether it carries `@tauminus_launch`.
     pub(crate) panes: Vec<(PaneId, bool)>,
     /// The panes whose tag is `<32 hex>:<pid>` with the pane's own current pid:
@@ -1810,7 +1830,9 @@ impl AgentMarks {
 }
 
 /// The command that prints the length of the session's `TAUMINUS_AGENT` and its
-/// hex digits as `A <digits> <hex>` and, one line each, for every pane `P %<pane> <length of the
+/// hex digits as `A <digits> <hex>`, the length of its `TAUMINUS_AGENT_CLI` and
+/// the characters of it that are `a-z`, `0-9` or `-` as `C <digits> <text>`, and,
+/// one line each, for every pane `P %<pane> <length of the
 /// tag> <the tag's hex digits> <the pane's pid>`, when the identity holds in the
 /// server's own queue. The tag is printed with every character but `0-9a-f`
 /// removed by tmux, so what runs in the pane cannot put anything else in the
@@ -1822,7 +1844,7 @@ fn agent_marker_command(identity: &TmuxSessionIdentity) -> Result<String, TmuxEr
     // client's current session otherwise, which may be another one. Both reads
     // are in the one branch, so the identity holds for both.
     let then = format!(
-        "display-message -p -t '{id}' 'A #{{n:#{{TAUMINUS_AGENT}}}} #{{s/[^0-9a-f]//:TAUMINUS_AGENT}}' ; list-panes -s -t '{id}' -F 'P #{{pane_id}} #{{n:#{{{LAUNCH_PANE_OPTION}}}}} #{{s/[^0-9a-f]//:{LAUNCH_PANE_OPTION}}} #{{pane_pid}}'"
+        "display-message -p -t '{id}' 'A #{{n:#{{TAUMINUS_AGENT}}}} #{{s/[^0-9a-f]//:TAUMINUS_AGENT}}' ; display-message -p -t '{id}' 'C #{{n:#{{TAUMINUS_AGENT_CLI}}}} #{{s/[^a-z0-9-]//:TAUMINUS_AGENT_CLI}}' ; list-panes -s -t '{id}' -F 'P #{{pane_id}} #{{n:#{{{LAUNCH_PANE_OPTION}}}}} #{{s/[^0-9a-f]//:{LAUNCH_PANE_OPTION}}} #{{pane_pid}}'"
     );
     default_tmux_command([
         "if-shell",
@@ -1834,6 +1856,13 @@ fn agent_marker_command(identity: &TmuxSessionIdentity) -> Result<String, TmuxEr
         "display-message -p MISMATCH",
     ])
     .map_err(|e| exec_failure(&e))
+}
+
+/// A length as the host prints it: 1 to 9 digits.
+fn length_of(n: &str) -> Option<u64> {
+    Some(n)
+        .filter(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<u64>().ok())
 }
 
 /// Reads the reply of [`agent_marker_command`]: the session's marker is there
@@ -1849,11 +1878,7 @@ fn read_agent_marks(code: Option<i32>, text: &str) -> Result<AgentMarks, TmuxErr
         }
         _ => return Err(unreadable()),
     }
-    let length = |n: &str| {
-        Some(n)
-            .filter(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|n| n.parse::<u64>().ok())
-    };
+    let length = length_of;
     let body = text.strip_suffix('\n').ok_or_else(unreadable)?;
     let mut lines = body.split('\n');
     let first = lines
@@ -1868,13 +1893,37 @@ fn read_agent_marks(code: Option<i32>, text: &str) -> Result<AgentMarks, TmuxErr
     {
         return Err(unreadable());
     }
+    // The line of the CLI, after the marker's: the one reading of what the start
+    // set. A reply without it (the replies of the tests that predate it) names none.
+    let rest: Vec<&str> = lines.collect();
+    let (cli_line, pane_lines) = match rest.first() {
+        Some(line) if line.starts_with("C ") => (Some(&line[2..]), &rest[1..]),
+        _ => (None, &rest[..]),
+    };
+    let session_cli = match cli_line {
+        Some(line) => {
+            let (length, text) = line.split_once(' ').ok_or_else(unreadable)?;
+            let length = length_of(length).ok_or_else(unreadable)?;
+            if !text
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+            {
+                return Err(unreadable());
+            }
+            // Equal lengths: nothing but the cut text was in the variable.
+            (usize::try_from(length).is_ok_and(|length| length == text.len()))
+                .then(|| AgentCli::from_id(text))
+                .flatten()
+        }
+        None => None,
+    };
     let session = marker > 0;
     // The marker is a key only when nothing but its 32 hex digits is in it: the
     // length counts every character, the hex digits are what is left of them.
     let session_key = (marker == 32 && marker_hex.len() == 32).then(|| marker_hex.to_owned());
     let mut panes = Vec::new();
     let mut launches = Vec::new();
-    for line in lines {
+    for line in pane_lines {
         let rest = line.strip_prefix("P %").ok_or_else(unreadable)?;
         let fields: Vec<&str> = rest.split(' ').collect();
         let [id, tag, hex, pid] = fields[..] else {
@@ -1913,6 +1962,7 @@ fn read_agent_marks(code: Option<i32>, text: &str) -> Result<AgentMarks, TmuxErr
     Ok(AgentMarks {
         session,
         session_key,
+        session_cli,
         panes,
         launches,
     })
@@ -2667,6 +2717,126 @@ mod tests {
         assert!(read_agent_marks(Some(127), "A 3 abc\n").is_err());
     }
 
+    /// The CLI line of the marker reply names a CLI only when its length is the
+    /// length of the text left after tmux cut it to `a-z`, `0-9` and `-`, and
+    /// that text is exactly one id of the closed list. A reply without the line
+    /// names none, and a line that tmux could not have printed is a failed read.
+    #[test]
+    fn the_cli_line_of_the_marker_reply_names_a_cli_only_by_a_closed_id() {
+        let marks = |text: &str| read_agent_marks(Some(0), text);
+        for cli in AgentCli::ALL {
+            let id = cli.id();
+            let reply = marks(&format!("A 0 \nC {} {id}\nP %1 0  4242\n", id.len())).unwrap();
+            assert_eq!(reply.session_cli, Some(cli), "{id}");
+            assert_eq!(reply.panes.len(), 1);
+        }
+        assert_eq!(marks("A 0 \nC 0 \n").unwrap().session_cli, None);
+        assert_eq!(marks("A 0 \n").unwrap().session_cli, None);
+        // The length is the original's: anything cut away makes it no id.
+        for text in [
+            "A 0 \nC 12 claude-code\n",
+            "A 0 \nC 11 claude-codes\n",
+            "A 0 \nC 6 claude\n",
+            "A 0 \nC 4 test\n",
+            "A 0 \nC 6 codex\n",
+        ] {
+            assert_eq!(marks(text).unwrap().session_cli, None, "{text:?}");
+        }
+        for text in [
+            "A 0 \nC \n",
+            "A 0 \nC x codex\n",
+            "A 0 \nC 5 Codex\n",
+            "A 0 \nC 5 co dex\n",
+            "A 0 \nC 5\n",
+        ] {
+            assert!(
+                matches!(marks(text), Err(TmuxError::CheckFailed(_))),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// A start puts the CLI's id in the session's environment, next to the
+    /// launch key, and nothing of the user's text.
+    #[test]
+    fn a_launch_create_sets_the_cli_id_next_to_the_launch_key() {
+        let name = SessionName::parse("agent").unwrap();
+        let words = ["/usr/bin/codex".to_owned()];
+        for (cli, expected) in [
+            (Some(AgentCli::Codex), Some("TAUMINUS_AGENT_CLI=codex")),
+            (
+                Some(AgentCli::ClaudeCode),
+                Some("TAUMINUS_AGENT_CLI=claude-code"),
+            ),
+            (None, None),
+        ] {
+            let launch = Launch {
+                cli,
+                agent: "fedcba9876543210fedcba9876543210",
+                argv: &words,
+                tmux: "/usr/bin/tmux",
+            };
+            let args = new_session_args(
+                &name,
+                "00000000000000000000000000000001",
+                None,
+                Some(&launch),
+            );
+            let variables: Vec<&str> = args
+                .windows(2)
+                .filter(|pair| pair[0] == "-e")
+                .map(|pair| pair[1].as_str())
+                .filter(|variable| variable.starts_with("TAUMINUS_AGENT"))
+                .collect();
+            let mut want = vec!["TAUMINUS_AGENT=fedcba9876543210fedcba9876543210"];
+            want.extend(expected);
+            assert_eq!(variables, want);
+        }
+    }
+
+    /// The CLI variable on the real tmux: only one id of the closed list is a
+    /// CLI, and nothing else in the variable runs, reaches the reply or is read
+    /// as one.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn the_cli_variable_is_read_on_a_real_tmux_as_a_closed_id_only() {
+        let Some(real) = RealTmux::new("cli-variable").await else {
+            return;
+        };
+        let cases: [(&str, Option<&str>, Option<AgentCli>); 12] = [
+            ("absent", None, None),
+            ("empty", Some(""), None),
+            ("claude", Some("claude-code"), Some(AgentCli::ClaudeCode)),
+            ("codex", Some("codex"), Some(AgentCli::Codex)),
+            ("custom", Some("custom"), Some(AgentCli::Custom)),
+            ("upper", Some("Claude-Code"), None),
+            ("unknown", Some("unknown-cli"), None),
+            ("command", Some("#(touch HACKED)"), None),
+            ("format", Some("codex#{pid}"), None),
+            ("comma", Some("codex,}"), None),
+            ("unicode", Some("codex\u{1f916}"), None),
+            ("spaced", Some("codex "), None),
+        ];
+        for (name, value, expected) in cases {
+            let session = SessionName::parse(name).unwrap();
+            let environment = value.map(|v| format!("{AGENT_CLI_VARIABLE}={v}"));
+            let mut args = vec!["new-session", "-d", "-P", "-F", FORMAT_CREATED, "-s", name];
+            if let Some(environment) = &environment {
+                args.extend(["-e", environment]);
+            }
+            args.extend(["--", "/bin/sleep", "30"]);
+            let command = created_tmux_command(args).unwrap();
+            let identity = real.identity(&session, real.sh(&command, &[]).await);
+            let reply = real
+                .sh(&agent_marker_command(&identity).unwrap(), &[])
+                .await;
+            let marks = read_agent_marks(reply.0, &reply.1).unwrap();
+            assert_eq!(marks.session_cli, expected, "{name}: {reply:?}");
+            assert!(!marks.session, "{name}: the CLI alone is no marker");
+        }
+        assert!(!real.dir.join("HACKED").exists());
+    }
+
     /// The launch read prints only hex digits of the tag and tmux's own pane pid,
     /// whatever the pane's program wrote there: a tag with line feeds, a reply
     /// boundary or a command is one line that cannot name a launch.
@@ -2827,12 +2997,12 @@ mod tests {
     }
 
     /// The marker read prints lengths, hex digits and pids, whatever a pane or
-    /// the session holds: only digits `a-f`, spaces, `A`, `P`, `%` and line feeds.
+    /// the session holds: only digits `a-f`, spaces, `A`, `C`, `P`, `%` and line feeds.
     #[cfg(unix)]
     fn only_numbers_and_hex(reply: &str) -> bool {
         reply
             .chars()
-            .all(|c| c.is_ascii_hexdigit() || matches!(c, ' ' | 'A' | 'P' | '%' | '\n'))
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, ' ' | 'A' | 'C' | 'P' | '%' | '\n'))
     }
 
     /// Makes a detached session of two panes on the real server, as `name`,
@@ -3107,6 +3277,7 @@ mod tests {
         };
         let name = SessionName::parse("dead").unwrap();
         let launch = Launch {
+            cli: None,
             agent: "fedcba9876543210fedcba9876543210",
             argv: &["/nonexistent/agent".to_owned()],
             tmux: &tmux_path(),
@@ -3180,6 +3351,7 @@ mod tests {
         let other_out = real.dir.join("other.out");
         let name = SessionName::parse("agent").unwrap();
         let launch = Launch {
+            cli: None,
             agent: "fedcba9876543210fedcba9876543210",
             argv: &[program.clone(), agent_out.to_string_lossy().into_owned()],
             tmux: &tmux_path(),
@@ -3284,6 +3456,7 @@ mod tests {
         let name = SessionName::parse("agent").unwrap();
         let program_args = [program.clone(), agent_out.to_string_lossy().into_owned()];
         let launch = Launch {
+            cli: None,
             agent: AGENT_KEY,
             argv: &program_args,
             tmux: &tmux_path(),
@@ -3399,6 +3572,7 @@ mod tests {
         let name = SessionName::parse("agent").unwrap();
         let words = [program.clone(), agent_out.to_string_lossy().into_owned()];
         let launch = Launch {
+            cli: None,
             agent: AGENT_KEY,
             argv: &words,
             tmux: &tmux_path(),
@@ -3498,6 +3672,7 @@ mod tests {
         let lost_words = [program.clone(), lost_out.to_string_lossy().into_owned()];
         let lost_key = "0123456789abcdef0123456789abcdef";
         let lost_launch = Launch {
+            cli: None,
             agent: lost_key,
             argv: &lost_words,
             tmux: &tmux_path(),
@@ -3531,6 +3706,7 @@ mod tests {
         let name = SessionName::parse("agent").unwrap();
         let words = [program.clone(), agent_out.to_string_lossy().into_owned()];
         let launch = Launch {
+            cli: None,
             agent: AGENT_KEY,
             argv: &words,
             tmux: &tmux_path(),
@@ -3770,6 +3946,7 @@ mod tests {
         };
         let words = ["/bin/sleep".to_owned(), "60".to_owned()];
         let launch = Launch {
+            cli: None,
             agent: KEY,
             argv: &words,
             tmux: &tmux_path(),
@@ -3811,6 +3988,7 @@ mod tests {
         let second = SessionName::parse("second").unwrap();
         let words = ["/bin/sh".to_owned(), "-c".to_owned(), "exit 3".to_owned()];
         let launch = Launch {
+            cli: None,
             agent: KEY,
             argv: &words,
             tmux: &tmux_path(),
@@ -3881,6 +4059,7 @@ mod tests {
         let out = real.dir.join("agent.out");
         let words = [program, out.to_string_lossy().into_owned()];
         let launch = Launch {
+            cli: None,
             agent: KEY,
             argv: &words,
             tmux: &tmux_path(),
@@ -3924,6 +4103,7 @@ mod tests {
         let shell_out = real.dir.join("shell.out");
         let words = [program.clone(), agent_out.to_string_lossy().into_owned()];
         let launch = Launch {
+            cli: None,
             agent: KEY,
             argv: &words,
             tmux: &tmux_path(),
@@ -4014,6 +4194,7 @@ mod tests {
             ran.to_string_lossy().into_owned(),
         ];
         let launch = Launch {
+            cli: None,
             agent: KEY,
             argv: &words,
             tmux: &tmux_path(),
@@ -4137,6 +4318,7 @@ mod tests {
         let out = real.dir.join("agent.out");
         let words = [program, out.to_string_lossy().into_owned()];
         let launch = Launch {
+            cli: None,
             agent: KEY,
             argv: &words,
             tmux: &tmux_path(),
@@ -4256,6 +4438,7 @@ mod tests {
                 vec![program.clone(), out.to_string_lossy().into_owned()]
             };
             let launch = Launch {
+                cli: None,
                 agent: KEY,
                 argv: &words,
                 tmux: &tmux_path(),
@@ -4337,6 +4520,7 @@ mod tests {
         let out = real.dir.join("agent.out");
         let words = [program, out.to_string_lossy().into_owned()];
         let launch = Launch {
+            cli: None,
             agent: KEY,
             argv: &words,
             tmux: &tmux_path(),
@@ -4435,6 +4619,7 @@ mod tests {
         };
         let name = SessionName::parse("agent").unwrap();
         let launch = Launch {
+            cli: None,
             agent: "fedcba9876543210fedcba9876543210",
             argv: &["/bin/sleep".to_owned(), "30".to_owned()],
             tmux: &tmux_path(),
@@ -4484,6 +4669,7 @@ mod tests {
         let refused = |argv: &[String]| {
             matches!(
                 check_launch(&Launch {
+                    cli: None,
                     agent: "fedcba9876543210fedcba9876543210",
                     argv,
                     tmux: "/usr/bin/tmux",
@@ -4525,6 +4711,7 @@ mod tests {
         assert!(!refused(&inside));
         let name = SessionName::parse("agent").unwrap();
         let launch = Launch {
+            cli: None,
             agent: "fedcba9876543210fedcba9876543210",
             argv: &inside,
             tmux: "/usr/bin/tmux",
@@ -4700,6 +4887,7 @@ mod tests {
         let name = SessionName::parse("agent").unwrap();
         let words = [program.clone(), agent_out.to_string_lossy().into_owned()];
         let launch = Launch {
+            cli: None,
             agent: "fedcba9876543210fedcba9876543210",
             argv: &words,
             tmux: &tmux_path(),
@@ -4795,6 +4983,7 @@ mod tests {
         let name = SessionName::parse("agent").unwrap();
         let words = ["/bin/sleep".to_owned(), "60".to_owned()];
         let launch = Launch {
+            cli: None,
             agent: "fedcba9876543210fedcba9876543210",
             argv: &words,
             tmux: &tmux_path(),
@@ -4954,6 +5143,7 @@ mod tests {
         // list holds none at its end.
         let words = launch_words();
         let launch = Launch {
+            cli: None,
             agent: "fedcba9876543210fedcba9876543210",
             argv: &words,
             tmux: &tmux_path(),
@@ -5070,6 +5260,7 @@ mod tests {
             let mut command_words = vec![exe.clone()];
             command_words.extend(extra);
             let launch = Launch {
+                cli: None,
                 agent: "fedcba9876543210fedcba9876543210",
                 argv: &command_words,
                 tmux: &tmux_path(),

@@ -70,6 +70,11 @@ pub struct Attached {
     /// absent or holds anything but a key. The restart discovery binds a pane to
     /// the session only when the pane's tag has this key.
     pub session_key: Option<tauminus_domain::agent_launch::LaunchToken>,
+    /// The agent CLI the session's own `TAUMINUS_AGENT_CLI` names: a start sets it
+    /// to the closed id of the CLI it launched. `None` for a session an earlier
+    /// version started, and for anything in the variable that is not one id of the
+    /// closed list. The restart discovery gives it to the restored row.
+    pub session_cli: Option<tauminus_domain::agent_launch::AgentCli>,
     /// The panes of the session that are an agent's launch pane at the attach: a
     /// tag `<launch key>:<pid>` whose pid is the pane's own process, with the
     /// attached session as the server's. Read in the same listing as the tags. A
@@ -559,6 +564,7 @@ impl TmuxSessions {
                 .session_key
                 .as_deref()
                 .and_then(|key| tauminus_domain::agent_launch::LaunchToken::parse(key).ok()),
+            session_cli: marks.session_cli,
             launches: marks
                 .launches
                 .iter()

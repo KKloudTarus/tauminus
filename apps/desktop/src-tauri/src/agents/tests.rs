@@ -2530,6 +2530,7 @@ mod runtime {
             &key,
             Some(&launch.agent),
             std::slice::from_ref(&launch),
+            None,
         ));
 
         // The link watcher is registered with the row, with no agent started.
@@ -2562,7 +2563,7 @@ mod runtime {
             key.instance.clone(),
             RuntimeId::parse("$42").unwrap(),
         );
-        tauri::async_runtime::block_on(state.restore(&hosts, &links, &other, None, &[]));
+        tauri::async_runtime::block_on(state.restore(&hosts, &links, &other, None, &[], None));
         assert_eq!(state.sessions.rows().len(), 1);
     }
 
@@ -2605,6 +2606,7 @@ mod runtime {
             &key,
             Some(&mine),
             std::slice::from_ref(&launch),
+            None,
         ));
         assert!(state.sources.watched.contains(&mine));
         assert!(!state.sources.watched.contains(&other));
@@ -2743,7 +2745,7 @@ mod runtime {
             sessions.discovered(key.clone(), None, None, None).unwrap();
         } else {
             sessions
-                .restored(key.clone(), agent.clone(), launch_pane(610))
+                .restored(key.clone(), agent.clone(), launch_pane(610), None)
                 .unwrap();
         }
 
@@ -3095,6 +3097,7 @@ mod runtime {
                     &key,
                     Some(&agent),
                     std::slice::from_ref(&launch),
+                    None,
                 ),
             )
             .await
@@ -3147,6 +3150,7 @@ mod runtime {
             &key,
             Some(&launch.agent),
             std::slice::from_ref(&launch),
+            None,
         ));
         let watching = state.watching.lock().unwrap().len();
         let relinking = state.relinking.lock().unwrap().len();
@@ -3194,7 +3198,7 @@ mod runtime {
         let feeds = Arc::default();
         let (link, status) = tokio::sync::watch::channel(LinkStatus::Connecting);
         sessions
-            .restored(key.clone(), agent.clone(), launch_pane(810))
+            .restored(key.clone(), agent.clone(), launch_pane(810), None)
             .unwrap();
         watched.watch(agent.clone());
         let lines = format!(
@@ -3281,6 +3285,7 @@ mod runtime {
                 &key,
                 Some(&token(byte)),
                 std::slice::from_ref(&launch),
+                None,
             ));
             key
         };
@@ -3342,6 +3347,138 @@ mod runtime {
         );
     }
 
+    /// The restored session of a start of this version carries its CLI in the
+    /// session's environment, and the restart discovery gives it to the row: the
+    /// cancel sends the CLI's key to the pane the row was verified by, and the
+    /// permission prompt on the pane is read with the CLI's rules, with no start
+    /// retry (there is none after a restart).
+    #[test]
+    fn a_session_restored_with_its_cli_is_cancelled_and_read_with_its_rules() {
+        use tauminus_app::ports::TerminalEvent;
+        use tauminus_domain::agent_status::Activity;
+        let (app, _scratch, tmux, _events) = app("agent-restored-cli");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let hosts = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+        let links = tauri::Manager::state::<Arc<crate::host_links::SavedLinks>>(&app);
+        let web = HostRef::Saved(HostId::parse("web").unwrap());
+        let key = SessionKey::new(
+            web.clone(),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$61").unwrap(),
+        );
+        let agent = LaunchToken::from_bytes([61; 16]);
+        let launch = tauminus_app::PaneLaunch {
+            server: key.clone(),
+            agent: agent.clone(),
+            pane: launch_pane(610),
+        };
+        tauri::async_runtime::block_on(state.restore(
+            &hosts,
+            &links,
+            &key,
+            Some(&agent),
+            std::slice::from_ref(&launch),
+            Some(AgentCli::ClaudeCode),
+        ));
+        let row = state.sessions.rows().remove(0);
+        assert_eq!(row.cli, Some(AgentCli::ClaudeCode));
+        assert!(!row.tracking.cli_unknown);
+        assert!(!row.tracking.describe().contains("view only"));
+        // The host monitor of the test has no real link: its watcher marks the
+        // loss on its first pass, which is given time to run, and then the link is
+        // said to be back, so the pane's reports are taken.
+        for _ in 0..200 {
+            if state.sessions.rows().iter().any(|row| row.state.is_stale()) {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        std::thread::park_timeout(std::time::Duration::from_millis(400));
+        state.sessions.link_regained(&web);
+
+        // The cancel is the CLI's key, to the pane the row was verified by.
+        let key_json =
+            json!({ "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$61" });
+        call(&app, "agent_cancel", json!({ "key": key_json })).unwrap();
+        {
+            let keys = tmux.keys.lock().unwrap();
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].1, Some(launch_pane(610)));
+            assert_eq!(keys[0].2, CancelKey::Escape);
+        }
+
+        // The pane's stream joins the row, with the prompt on it: the worker was
+        // made with the CLI the row has, so the prompt is read.
+        let (feed, pane, stream) = begin_agent_stream(&app, Quiet);
+        let held = hold_for_enrolment(&manager, pane).unwrap();
+        feed.try_send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
+            .unwrap();
+        state.enroll_launch(
+            Some(launch),
+            pane,
+            &stream,
+            TerminalSize::new(100, 30).unwrap(),
+            &held,
+        );
+        for _ in 0..200 {
+            if state.sessions.rows()[0].state.activity() == Activity::NeedsInput {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        let row = state.sessions.rows().remove(0);
+        assert_eq!(row.state.activity(), Activity::NeedsInput);
+        assert_eq!(row.attached, Some(pane));
+    }
+
+    /// A session an earlier version started has no CLI variable: the row has no
+    /// CLI and is view only. The cancel is refused with the reason, nothing is
+    /// sent, and the row says so.
+    #[test]
+    fn a_session_restored_without_a_cli_is_view_only_and_says_why() {
+        let (app, _scratch, tmux, _events) = app("agent-restored-no-cli");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let hosts = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+        let links = tauri::Manager::state::<Arc<crate::host_links::SavedLinks>>(&app);
+        let key = SessionKey::new(
+            HostRef::Saved(HostId::parse("web").unwrap()),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$62").unwrap(),
+        );
+        let agent = LaunchToken::from_bytes([62; 16]);
+        let launch = tauminus_app::PaneLaunch {
+            server: key.clone(),
+            agent: agent.clone(),
+            pane: launch_pane(620),
+        };
+        tauri::async_runtime::block_on(state.restore(
+            &hosts,
+            &links,
+            &key,
+            Some(&agent),
+            std::slice::from_ref(&launch),
+            None,
+        ));
+        let row = state.sessions.rows().remove(0);
+        assert_eq!(row.cli, None);
+        assert!(row.tracking.cli_unknown);
+        assert!(row.tracking.describe().contains("view only"));
+        let key_json =
+            json!({ "hostId": "web", "instance": "tmux:4242:1700000000", "runtimeId": "$62" });
+        let refused = call(&app, "agent_cancel", json!({ "key": key_json })).unwrap_err();
+        assert_eq!(refused["code"], "unsupported");
+        assert!(
+            refused["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("earlier version")),
+            "{refused}"
+        );
+        assert!(tmux.keys.lock().unwrap().is_empty());
+    }
+
     /// A reader that already runs for agent A passes the events of agent B before
     /// B is restored, and its cursor moves on. B's events were kept (bounded) and
     /// are given to B's row when B is verified and watched, in order, with no new
@@ -3380,6 +3517,7 @@ mod runtime {
                 &key,
                 Some(&token(byte)),
                 std::slice::from_ref(&launch),
+                None,
             ));
             key
         };
@@ -3473,7 +3611,12 @@ mod runtime {
             pane: launch_pane(310),
         };
         // The attach found the marker and the pane; the discovery makes the row.
-        state.discover(&key, Some(&launch.agent), std::slice::from_ref(&launch));
+        state.discover(
+            &key,
+            Some(&launch.agent),
+            std::slice::from_ref(&launch),
+            None,
+        );
         assert_eq!(state.sessions.rows().len(), 1);
         assert_eq!(state.sessions.rows()[0].attached, None);
 
@@ -3521,7 +3664,7 @@ mod runtime {
                       launches: &[tauminus_app::PaneLaunch]| {
             let (feed, session, _stream) = begin_agent_stream(&app, Quiet);
             release_pty(&manager, session);
-            state.discover(key, marker, launches);
+            state.discover(key, marker, launches, None);
             (feed, session)
         };
         let (a, b, c) = (key("$21"), key("$22"), key("$23"));
@@ -3597,7 +3740,7 @@ mod runtime {
 
         // B's window is linked into A's session, ahead of A's own.
         let linked = [pane(&a, 8, 80), pane(&a, 7, 70)];
-        assert!(state.discover(&a, Some(&token(7)), &linked));
+        assert!(state.discover(&a, Some(&token(7)), &linked, None));
         assert_eq!(state.sessions.rows().len(), 2);
         // A's row has A's token: A's pane finds it, and B's pane finds B's row.
         let found = |agent: u8, id: u32| {
@@ -3614,10 +3757,15 @@ mod runtime {
         // No row: an unreadable marker, a key no pane has, two panes with the key,
         // and a key that another record owns.
         let c = key("$53");
-        assert!(!state.discover(&c, None, &[pane(&c, 6, 60)]));
-        assert!(!state.discover(&c, Some(&token(5)), &[pane(&c, 6, 60)]));
-        assert!(!state.discover(&c, Some(&token(6)), &[pane(&c, 6, 60), pane(&c, 6, 61)]));
-        assert!(!state.discover(&c, Some(&token(8)), &[pane(&c, 8, 80)]));
+        assert!(!state.discover(&c, None, &[pane(&c, 6, 60)], None));
+        assert!(!state.discover(&c, Some(&token(5)), &[pane(&c, 6, 60)], None));
+        assert!(!state.discover(
+            &c,
+            Some(&token(6)),
+            &[pane(&c, 6, 60), pane(&c, 6, 61)],
+            None
+        ));
+        assert!(!state.discover(&c, Some(&token(8)), &[pane(&c, 8, 80)], None));
         assert!(!state.sessions.is_agent(&c));
     }
 

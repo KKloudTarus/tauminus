@@ -295,6 +295,7 @@ impl TmuxSessions {
             how: AttachedHow::Pty(session),
             session_marked: false,
             session_key: None,
+            session_cli: None,
             launches: Vec::new(),
             origin: Some(origin),
         })

@@ -17,7 +17,9 @@
 //! `\;`, which tmux reads as a command end or rewrites) before it puts the
 //! words on a command line. Every other word reaches the agent as it is. The
 //! environment is the two tokens the plan
-//! names, `TAUMINUS_AGENT` and `TAUMINUS_SESSION`, and nothing else: no vault
+//! names, `TAUMINUS_AGENT` and `TAUMINUS_SESSION`, and the id of the agent CLI
+//! (`TAUMINUS_AGENT_CLI`, one id of the closed list, which a later run of the
+//! app reads back after a restart), and nothing else: no vault
 //! secret, and no agent forwarding, since the session is made by an exec
 //! channel and never by a shell channel that could ask for it (27-R8).
 //!
@@ -575,6 +577,7 @@ impl TmuxAgentRuntime {
                     folder: start.folder.clone(),
                     session: session.clone(),
                     agent: agent.clone(),
+                    cli: start.cli,
                     argv: plan.argv,
                 },
             )
@@ -693,8 +696,11 @@ fn cancel_key(cli: Option<AgentCli>) -> Result<CancelKey, AgentRuntimeError> {
         Some(AgentCli::ClaudeCode | AgentCli::Codex | AgentCli::OpenCode | AgentCli::GeminiCli) => {
             Ok(CancelKey::Escape)
         }
-        Some(AgentCli::Custom) | None => Err(AgentRuntimeError::Unavailable(
+        Some(AgentCli::Custom) => Err(AgentRuntimeError::Unavailable(
             "this agent has no known cancel key".into(),
+        )),
+        None => Err(AgentRuntimeError::Unavailable(
+            "the agent CLI of this session is not known (an earlier version started it and did not record it), so no cancel key is sent".into(),
         )),
     }
 }
