@@ -426,6 +426,46 @@ pub(super) fn tmux_command<'a>(
     wire: Wire,
     args: impl IntoIterator<Item = &'a str>,
 ) -> Result<String, ExecError> {
+    remote_command(&tmux_request(wire, args))
+}
+
+/// Lists the running default server's version, in the same private socket directory as a
+/// session scan. list-sessions never starts a server.
+pub(crate) fn server_version_request() -> ExecRequest {
+    let mut request = tmux_request(Wire::Listing, ["list-sessions", "-F", "#{version}"]);
+    request.live_only = true;
+    request
+}
+
+pub(crate) enum ServerVersion {
+    Stopped,
+    Running(String),
+}
+
+pub(crate) fn read_server_version(output: &ExecOutput) -> Option<ServerVersion> {
+    if output.truncated || output.stopped_at_cap || output.post_pin_error.is_some() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    if output.code == Some(1) && no_server(text) {
+        return Some(ServerVersion::Stopped);
+    }
+    let mut lines = text.lines();
+    let version = lines.next()?.trim_end_matches('\r');
+    if output.code != Some(0)
+        || version.len() > 32
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+        || TmuxVersion::parse(version).is_none()
+        || !lines.all(|s| s.trim_end_matches('\r') == version)
+    {
+        return None;
+    }
+    Some(ServerVersion::Running(version.to_owned()))
+}
+
+fn tmux_request<'a>(wire: Wire, args: impl IntoIterator<Item = &'a str>) -> ExecRequest {
     let script = match wire {
         Wire::Listing => {
             format!(r#"uid=$(id -u) || exit 125; {GUARD} exec tmux -S "$d/default" "$@" 2>&1"#)
@@ -453,7 +493,7 @@ pub(super) fn tmux_command<'a>(
     ]
     .map(str::to_owned)
     .to_vec();
-    remote_command(&request)
+    request
 }
 
 fn default_tmux_command<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<String, ExecError> {
@@ -669,6 +709,23 @@ mod tests {
             stderr: Vec::new(),
             stopped_at_cap: false,
             truncated: false,
+        }
+    }
+
+    #[test]
+    fn server_version_requires_agreement_and_a_complete_reply() {
+        assert!(
+            matches!(read_server_version(&reply("3.3a\n3.3a\n", Some(0))), Some(ServerVersion::Running(v)) if v == "3.3a")
+        );
+        assert!(matches!(
+            read_server_version(&reply(
+                "no server running on /tmp/tmux-1000/default\n",
+                Some(1)
+            )),
+            Some(ServerVersion::Stopped)
+        ));
+        for text in ["", "3.3a\n3.4\n", "version unknown"] {
+            assert!(read_server_version(&reply(text, Some(0))).is_none());
         }
     }
 

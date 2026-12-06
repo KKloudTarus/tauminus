@@ -14,6 +14,7 @@ use tauminus_domain::HostId;
 use tokio::sync::Notify;
 
 mod alpine;
+mod dependencies_test;
 mod flow;
 mod homebrew;
 mod matrix;
@@ -315,6 +316,9 @@ impl Host {
     }
 
     fn classify(request: &ExecRequest) -> Seen {
+        if request.argv == crate::host_access::server_version_request().argv {
+            return Seen::Probe("server-version".into());
+        }
         let script = request.argv.get(2).map_or("", String::as_str);
         if request.argv.iter().any(|w| *w == facts::script()) {
             return Seen::Facts;
@@ -457,6 +461,9 @@ impl Host {
                 ))
             }
             Seen::Probe(group) => {
+                if group == "server-version" {
+                    return Ok(done(0, "3.3a\n3.3a\n"));
+                }
                 if group == "runtimes" {
                     let gate = locked(&self.probe_gate).clone();
                     if let Some(gate) = gate {
@@ -976,13 +983,16 @@ fn rig(facts: &str) -> Rig {
         Arc::clone(&bind) as Arc<dyn HostBindings>,
     ));
     let runs = Arc::new(Runs::default());
-    let installs = Arc::new(HostInstalls::new(
-        Arc::clone(&leases) as Arc<dyn InstallLeases>,
-        Arc::clone(&guard) as Arc<dyn InstallGuard>,
-        Arc::clone(&preflight),
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::clone(&runs) as Arc<dyn InstallRuns>,
-    ));
+    let installs = Arc::new(
+        HostInstalls::new(
+            Arc::clone(&leases) as Arc<dyn InstallLeases>,
+            Arc::clone(&guard) as Arc<dyn InstallGuard>,
+            Arc::clone(&preflight),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::clone(&runs) as Arc<dyn InstallRuns>,
+        )
+        .with_session_scanner(Arc::new(dependencies_test::Scanner)),
+    );
     installs.observe_checks();
     Rig {
         installs,

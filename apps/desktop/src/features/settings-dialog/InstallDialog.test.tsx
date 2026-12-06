@@ -51,6 +51,7 @@ async function waiting(first: Partial<InstallStatusView>, then: Partial<InstallS
   const client: InstallClient = {
     plan: (host, runtime) => installs.plan(host, runtime),
     run: (host, id, name, on) => installs.run(host, id, name, on),
+    postpone: (host, id) => installs.postpone(host, id),
     cancel: (host) => installs.cancel(host),
     recheck: (host) => installs.recheck(host),
     dismiss: (host) => installs.dismiss(host),
@@ -76,6 +77,7 @@ function flooding(send: (emit: (event: InstallEvent) => void) => void) {
   const client: InstallClient = {
     plan: (host, runtime) => installs.plan(host, runtime),
     status: (host) => installs.status(host),
+    postpone: (host, id) => installs.postpone(host, id),
     cancel: (host) => installs.cancel(host),
     recheck: (host) => installs.recheck(host),
     dismiss: (host) => installs.dismiss(host),
@@ -267,7 +269,7 @@ describe("InstallDialog", () => {
     const installs = new FakeInstalls();
     const { onClose } = open(installs);
     await page.getByRole("button", { name: "Cancel" }).click();
-    expect(callsOf(installs, "cancel")).toHaveLength(1);
+    expect(callsOf(installs, "postpone")).toHaveLength(1);
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(callsOf(installs, "run")).toHaveLength(0);
   });
@@ -311,7 +313,10 @@ describe("InstallDialog", () => {
     await userEvent.click(page.getByRole("button", { name: "Check again" }));
     await expect.element(page.getByText(/The install was interrupted/)).toBeVisible();
     expect(callsOf(installs, "recheck")).toHaveLength(2);
-    await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
+    await expect
+      .element(page.getByText("Check dependencies again before choosing an operation."))
+      .toBeVisible();
+    expect(page.getByRole("button", { name: "Retry" }).query()).toBeNull();
     expect(page.getByRole("button", { name: "Check again" }).elements()).toHaveLength(0);
   });
 
@@ -327,6 +332,7 @@ describe("InstallDialog", () => {
     const client: InstallClient = {
       plan: (host, runtime) => installs.plan(host, runtime),
       run: (host, id, name, on) => installs.run(host, id, name, on),
+      postpone: (host, id) => installs.postpone(host, id),
       cancel: (host) => installs.cancel(host),
       status: (host) =>
         Date.now() - refusedAt < 300 ? installs.status(host) : Promise.resolve(stale),
@@ -350,7 +356,10 @@ describe("InstallDialog", () => {
     );
     await userEvent.click(page.getByRole("button", { name: "Check again" }));
     await expect.element(page.getByText(/The install was interrupted/)).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
+    await expect
+      .element(page.getByText("Check dependencies again before choosing an operation."))
+      .toBeVisible();
+    expect(page.getByRole("button", { name: "Retry" }).query()).toBeNull();
     expect(page.getByRole("button", { name: "Check again" }).elements()).toHaveLength(0);
     expect(page.getByText(/could not confirm that the installer stopped/).elements()).toHaveLength(
       0,
@@ -377,6 +386,7 @@ describe("InstallDialog", () => {
     const client: InstallClient = {
       plan: (host, runtime) => installs.plan(host, runtime),
       run: (host, id, name, on) => installs.run(host, id, name, on),
+      postpone: (host, id) => installs.postpone(host, id),
       cancel: (host) => installs.cancel(host),
       status: (host) => installs.status(host),
       recheck: () => Promise.reject(new Error("The host could not be read.")),
@@ -406,6 +416,7 @@ describe("InstallDialog", () => {
     const client: InstallClient = {
       plan: (host, runtime) => installs.plan(host, runtime),
       run: (host, id, name, on) => installs.run(host, id, name, on),
+      postpone: (host, id) => installs.postpone(host, id),
       cancel: (host) => installs.cancel(host),
       recheck: (host) => installs.recheck(host),
       dismiss: (host) => installs.dismiss(host),
@@ -458,6 +469,7 @@ describe("InstallDialog", () => {
     const client: InstallClient = {
       plan: (host, runtime) => installs.plan(host, runtime),
       run: (host, id, name, on) => installs.run(host, id, name, on),
+      postpone: (host, id) => installs.postpone(host, id),
       cancel: (host) => installs.cancel(host),
       recheck: (host) => installs.recheck(host),
       dismiss: (host) => installs.dismiss(host),
@@ -623,6 +635,7 @@ describe("InstallDialog", () => {
     const readBack: InstallClient = {
       plan: (host, runtime) => installs.plan(host, runtime),
       run: (host, id, name, on) => installs.run(host, id, name, on),
+      postpone: (host, id) => installs.postpone(host, id),
       cancel: (host) => installs.cancel(host),
       recheck: (host) => installs.recheck(host),
       dismiss: (host) => installs.dismiss(host),
