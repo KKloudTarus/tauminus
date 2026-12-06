@@ -1111,3 +1111,69 @@ async fn a_host_retargeted_after_the_consent_stops_the_install_and_is_not_record
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0].1, RunOutcome::Failed, "recorded as installed");
 }
+
+/// Makes `HOME/.local` open to others: a folder nothing under it can trust.
+fn unsafe_folder(rig: &Rig) {
+    rig.fs.set(
+        &dir(".local"),
+        Node::Dir {
+            mode: 0o777,
+            uid: UID,
+        },
+    );
+}
+
+#[tokio::test]
+async fn a_folder_made_unsafe_after_a_noexec_install_is_said_and_offers_nothing() {
+    let rig = rig();
+    *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
+    assert_eq!(install(&rig).await, InstallOutcome::NoExec);
+    unsafe_folder(&rig);
+    // What the host shows now wins over the kept mark: the user has a folder
+    // to fix, and an install would be refused.
+    assert_eq!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable {
+            why: Unavailable::UnsafeFolder,
+            offer: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_noexec_mark_of_another_login_is_not_applied_to_a_retargeted_host() {
+    let rig = rig();
+    *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
+    assert_eq!(install(&rig).await, InstallOutcome::NoExec);
+    assert_eq!(
+        rig.records
+            .unsupported
+            .lock()
+            .unwrap()
+            .get(&host())
+            .map(|mark| mark.binding.clone()),
+        Some("login-a".to_owned())
+    );
+    // The saved address now resolves to another server with the same uid, home
+    // and version: the mark was observed on the other one.
+    *rig.bindings.0.lock().unwrap() = "login-b".to_owned();
+    *rig.commands.refuse.lock().unwrap() = None;
+    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+        panic!("installed");
+    };
+    assert_eq!(why, Unavailable::NotInstalled);
+    assert!(offer.is_some());
+}
+
+#[tokio::test]
+async fn a_removed_host_drops_its_noexec_mark() {
+    let rig = rig();
+    *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
+    assert_eq!(install(&rig).await, InstallOutcome::NoExec);
+    assert!(!rig.records.unsupported.lock().unwrap().is_empty());
+    rig.installer.host_removed(&host()).await;
+    assert!(
+        rig.records.unsupported.lock().unwrap().is_empty(),
+        "the mark outlived its host"
+    );
+}

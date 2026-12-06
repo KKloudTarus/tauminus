@@ -251,10 +251,13 @@ pub enum RunOutcome {
 pub struct RecordError;
 
 /// A home that cannot run the helper, as an install observed it: bound to the
-/// account, the version and the path it was tested with, so a different
-/// account, version or path is tested again.
+/// login, the account, the version and the path it was tested with, so a host
+/// retargeted to another login, or a different account, version or path, is
+/// tested again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsupported {
+    /// The login binding the install ran under (`preflight::login_binding`).
+    pub binding: String,
     pub account: String,
     pub version: String,
     pub path: String,

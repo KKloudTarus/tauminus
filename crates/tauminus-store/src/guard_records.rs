@@ -36,6 +36,7 @@ const UNSUPPORTED: &str = "guard-helper.unsupported.";
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Mark {
+    binding: String,
     account: String,
     version: String,
     path: String,
@@ -86,6 +87,7 @@ impl GuardRecords for StateGuardRecords {
     ) -> BoxFuture<'a, Result<(), RecordError>> {
         Box::pin(async move {
             let text = serde_json::to_string(&Mark {
+                binding: mark.binding,
                 account: mark.account,
                 version: mark.version,
                 path: mark.path,
@@ -107,6 +109,7 @@ impl GuardRecords for StateGuardRecords {
                 .ok()??;
             let mark: Mark = serde_json::from_str(&text).ok()?;
             Some(Unsupported {
+                binding: mark.binding,
                 account: mark.account,
                 version: mark.version,
                 path: mark.path,
@@ -285,6 +288,7 @@ mod tests {
         let web = HostId::parse("web").unwrap();
         let db = HostId::parse("db").unwrap();
         let mark = |account: &str| Unsupported {
+            binding: "a1b2".to_owned(),
             account: account.to_owned(),
             version: "0.5.1".to_owned(),
             path: "/home/a/.local/share/tauminus/guard/0.5.1/tauminus-guard".to_owned(),

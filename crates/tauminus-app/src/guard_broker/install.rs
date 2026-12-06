@@ -815,39 +815,57 @@ impl HelperInstaller {
             Ok(seen) => seen,
             Err(why) => return HelperStatus::Unavailable { why, offer: None },
         };
-        let at = HostRef::Saved(host.clone());
-        if let Some(path) = self.locator.path(&at).await
-            && path == seen.plan.path
-        {
-            return HelperStatus::Installed {
+        match self.diagnose(&seen).await {
+            Ok(path) => HelperStatus::Installed {
                 path,
                 version: seen.plan.version.clone(),
-            };
+            },
+            // An unsafe folder is the user's to fix: no install is offered. A
+            // noexec home stays offered, since running it again is the retry.
+            Err((why, _)) if why == Unavailable::UnsafeFolder => {
+                HelperStatus::Unavailable { why, offer: None }
+            }
+            Err((why, update)) => HelperStatus::Unavailable {
+                offer: self.offer(&seen, update).await,
+                why,
+            },
         }
-        // An install that found this home unable to run the helper said so; the
-        // next read says so too, for the same account, version and path. The
-        // install stays offered: running it again is the user's retry, and its
-        // result replaces what was kept.
-        if let Some(mark) = self.records.unsupported(host).await
-            && mark
-                == (Unsupported {
-                    account: seen.plan.account.clone(),
-                    version: seen.plan.version.clone(),
-                    path: seen.plan.path.clone(),
-                })
+    }
+
+    /// The one diagnosis of a seen host, shared by `status` and the launch gate
+    /// so both say the same: the verified helper's path, or why there is none
+    /// and whether an older version is there. Read-only.
+    ///
+    /// What the host shows now comes first: an unsafe folder or a file the
+    /// check cannot place is said even when an earlier install found the home
+    /// noexec. The noexec mark is honoured only for the login, account,
+    /// version and path it was observed with.
+    async fn diagnose(&self, seen: &Seen) -> Result<String, (Unavailable, bool)> {
+        let plan = &seen.plan;
+        if let Some(path) = self.locator.path(&HostRef::Saved(plan.host.clone())).await
+            && path == plan.path
         {
-            return HelperStatus::Unavailable {
-                why: Unavailable::NoExec,
-                offer: self.offer(&seen, false).await,
-            };
+            return Ok(path);
         }
-        let (why, update) = self.why_not(&seen).await;
-        let offer = if matches!(why, Unavailable::UnsafeFolder | Unavailable::NoExec) {
-            None
-        } else {
-            self.offer(&seen, update).await
-        };
-        HelperStatus::Unavailable { why, offer }
+        let (why, update) = self.why_not(seen).await;
+        if matches!(why, Unavailable::UnsafeFolder | Unavailable::CheckFailed) {
+            return Err((why, update));
+        }
+        if let Some(mark) = self.records.unsupported(&plan.host).await
+            && mark == noexec_mark(plan)
+        {
+            return Err((Unavailable::NoExec, false));
+        }
+        Err((why, update))
+    }
+
+    /// The host is gone: what was kept of it goes too. The install records stay
+    /// (ADR 0042, "guard helper records"); the noexec mark is a verdict about a
+    /// host that no longer exists. Best effort: a failure is logged.
+    pub async fn host_removed(&self, host: &HostId) {
+        if self.records.clear_unsupported(host).await.is_err() {
+            tracing::warn!("the noexec mark of a removed host could not be cleared");
+        }
     }
 
     /// Why no verified helper is there, read-only.
@@ -1027,14 +1045,9 @@ impl HelperInstaller {
         } else if matches!(&outcome, InstallOutcome::NoExec)
             || matches!(&outcome, InstallOutcome::Left { cause, .. } if **cause == InstallOutcome::NoExec)
         {
-            let mark = Unsupported {
-                account: plan.account.clone(),
-                version: plan.version.clone(),
-                path: plan.path.clone(),
-            };
             if self
                 .records
-                .mark_unsupported(&request.host, mark)
+                .mark_unsupported(&request.host, noexec_mark(&plan))
                 .await
                 .is_err()
             {
@@ -1246,6 +1259,16 @@ impl HelperInstaller {
                 left: error.to_string().contains(crate::ports::STAGE_MAY_REMAIN),
             },
         }
+    }
+}
+
+/// The noexec mark of a plan: the login, account, version and path it holds.
+fn noexec_mark(plan: &Plan) -> Unsupported {
+    Unsupported {
+        binding: plan.binding.clone(),
+        account: plan.account.clone(),
+        version: plan.version.clone(),
+        path: plan.path.clone(),
     }
 }
 
