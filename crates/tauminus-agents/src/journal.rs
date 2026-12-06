@@ -308,11 +308,11 @@ impl Decoder {
             Dropped::count(&self.dropped.unknown_agent);
             return;
         }
-        if let Some(&last) = self.last.get(&agent) {
-            if event.seq <= last {
-                Dropped::count(&self.dropped.repeated);
-                return;
-            }
+        if let Some(&last) = self.last.get(&agent)
+            && event.seq <= last
+        {
+            Dropped::count(&self.dropped.repeated);
+            return;
         }
         // Before the number is stored: a line whose number the helper could
         // not have written must not move what later lines are judged by.
@@ -320,14 +320,14 @@ impl Decoder {
             Dropped::count(&self.dropped.bad_seq);
             return;
         }
-        if let Some(&last) = self.last.get(&agent) {
-            if event.seq > last.saturating_add(1) {
-                out.push(JournalItem::Gap {
-                    agent: agent.clone(),
-                    last,
-                    next: event.seq,
-                });
-            }
+        if let Some(&last) = self.last.get(&agent)
+            && event.seq > last.saturating_add(1)
+        {
+            out.push(JournalItem::Gap {
+                agent: agent.clone(),
+                last,
+                next: event.seq,
+            });
         }
         self.last.insert(agent.clone(), event.seq);
         let (Some(report), Some(position)) = (
