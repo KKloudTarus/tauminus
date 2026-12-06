@@ -971,6 +971,23 @@ pub trait MoshClient: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<TerminalStream, LaunchError>>;
 }
 
+/// The last time a host import may start its file rename. An admitted
+/// rename still running at that instant signals its caller to stop waiting.
+#[derive(Clone, Debug)]
+pub struct ImportDeadline {
+    pub at: tokio::time::Instant,
+    pub finalizing: Arc<tokio::sync::Notify>,
+}
+
+impl From<tokio::time::Instant> for ImportDeadline {
+    fn from(at: tokio::time::Instant) -> Self {
+        Self {
+            at,
+            finalizing: Default::default(),
+        }
+    }
+}
+
 /// Keeps the saved hosts. `save` replaces everything at once, so a crash
 /// leaves either the old list or the new one, never a mix.
 ///
@@ -997,10 +1014,10 @@ pub trait HostStore: Send + Sync + 'static {
         &'a self,
         inventory: &'a tauminus_domain::Inventory,
         read: StoreVersion,
-        deadline: tokio::time::Instant,
+        deadline: ImportDeadline,
     ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
         Box::pin(async move {
-            tokio::time::timeout_at(deadline, self.save(inventory, read))
+            tokio::time::timeout_at(deadline.at, self.save(inventory, read))
                 .await
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
         })

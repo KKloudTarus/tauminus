@@ -26,6 +26,11 @@ import { type MoveOutcome, orderHosts } from "./reorder.ts";
 
 export interface HostsState {
   readonly view: HostsView;
+  readonly sshImport?:
+    | { kind: "finalizing" }
+    | { kind: "complete"; done: SshConfigImported; count: number }
+    | { kind: "failed"; message: string }
+    | undefined;
   readonly status: "loading" | "ready" | "failed";
   /** Why the list could not load; the sidebar shows it instead of hosts. */
   readonly error: string | undefined;
@@ -266,10 +271,41 @@ export class HostsStore {
    * Imports the aliases at `chosen`, positions in the preview `token`
    * showed. The list shows the hosts saved; Add host reports the rest.
    */
-  async importSshConfig(token: number, chosen: readonly number[]): Promise<SshConfigImported> {
-    const done = await this.#client.importSshConfig(token, chosen);
-    this.#setView(done.result.view);
-    return done;
+  async importSshConfig(
+    token: number,
+    chosen: readonly number[],
+    onFinalizing?: () => void,
+  ): Promise<SshConfigImported> {
+    if (this.#state.sshImport?.kind === "finalizing")
+      throw new Error("An SSH config import is still finalizing");
+    let finalizing = false;
+    try {
+      const done = await this.#client.importSshConfig(token, chosen, () => {
+        finalizing = true;
+        this.#set({ ...this.#state, sshImport: { kind: "finalizing" } });
+        onFinalizing?.();
+      });
+      if (finalizing) {
+        this.#setView(done.result.view, {
+          sshImport: { kind: "complete", done, count: chosen.length },
+          notice: importNotice(done.result, "~/.ssh/config"),
+        });
+      } else {
+        this.#setView(done.result.view);
+      }
+      return done;
+    } catch (error) {
+      if (finalizing) {
+        const message = messageOf(error);
+        this.#set({ ...this.#state, sshImport: { kind: "failed", message }, notice: message });
+      }
+      throw error;
+    }
+  }
+
+  clearSshImportReport(): void {
+    if (this.#state.sshImport && this.#state.sshImport.kind !== "finalizing")
+      this.#set({ ...this.#state, sshImport: undefined });
   }
 
   /**

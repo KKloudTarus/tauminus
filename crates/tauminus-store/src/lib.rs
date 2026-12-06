@@ -54,8 +54,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rand::TryRng;
 use tauminus_app::ports::{
-    BoxFuture, HostStore, ProjectStore, SnippetStore, StoreError, StoreVersion, TriggerStore,
-    TrustStore,
+    BoxFuture, HostStore, ImportDeadline, ProjectStore, SnippetStore, StoreError, StoreVersion,
+    TriggerStore, TrustStore,
 };
 use tauminus_app::trust::Approvals;
 use tauminus_domain::{Inventory, Library, ProjectList};
@@ -87,6 +87,7 @@ struct JsonFile {
     /// Refuse a symlink or anything but a regular file at the path.
     strict: bool,
     pause: Pause,
+    admitted: Pause,
 }
 
 /// Runs between a save's version check and its write, in tests only, so a
@@ -121,6 +122,7 @@ impl JsonFile {
             what,
             strict: false,
             pause: Pause::default(),
+            admitted: Pause::default(),
         }
     }
 
@@ -224,7 +226,7 @@ impl JsonFile {
         bytes: Result<Vec<u8>, serde_json::Error>,
         read: StoreVersion,
         before: Option<Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>>,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<ImportDeadline>,
     ) -> Result<StoreVersion, StoreError> {
         let bytes = bytes.map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
         if bytes.len() as u64 > MAX_FILE {
@@ -238,11 +240,15 @@ impl JsonFile {
         let path = self.path.clone();
         let temp_name = new_id();
         let (what, strict, pause) = (self.what, self.strict, self.pause.clone());
-        let admission = deadline.map(|_| Arc::new(AtomicBool::new(false)));
+        let at = deadline.as_ref().map(|d| d.at);
+        let admission = at.map(|_| Arc::new(AtomicBool::new(false)));
         let writer = admission.clone();
+        let admitted = self.admitted.clone();
         let work = blocking(move || {
             let check = Check {
-                commit: deadline.zip(writer.as_deref()),
+                commit: at
+                    .zip(writer.as_deref())
+                    .map(|(at, gate)| (at, gate, &admitted)),
                 what,
                 strict,
                 expected: Some(read.0),
@@ -260,10 +266,11 @@ impl JsonFile {
         tokio::pin!(work);
         tokio::select! {
             result = &mut work => result,
-            () = tokio::time::sleep_until(until) => {
+            () = tokio::time::sleep_until(until.at) => {
                 // A timeout wins before rename, or the rename wins and its
                 // real result is returned after the directory flush.
                 if admission.swap(true, Ordering::SeqCst) {
+                    until.finalizing.notify_one();
                     work.await
                 } else {
                     Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
@@ -473,7 +480,7 @@ impl JsonHostStore {
         &'a self,
         inventory: &'a Inventory,
         read: StoreVersion,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<ImportDeadline>,
     ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
         // Serialize here, write on the blocking pool. O(H + G).
         let bytes = format::to_json(inventory);
@@ -575,7 +582,7 @@ impl HostStore for JsonHostStore {
         &'a self,
         inventory: &'a Inventory,
         read: StoreVersion,
-        deadline: tokio::time::Instant,
+        deadline: ImportDeadline,
     ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
         self.save_host(inventory, read, Some(deadline))
     }
@@ -865,7 +872,7 @@ pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs
 
 /// What a save checks before it writes.
 struct Check<'a> {
-    commit: Option<(tokio::time::Instant, &'a AtomicBool)>,
+    commit: Option<(tokio::time::Instant, &'a AtomicBool, &'a Pause)>,
     /// What the file holds, for messages.
     what: &'static str,
     strict: bool,
@@ -891,7 +898,7 @@ fn replace_if(
     let _lock = lock_writers(path, check.what)?;
     if check
         .commit
-        .is_some_and(|(until, _)| tokio::time::Instant::now() >= until)
+        .is_some_and(|(until, _, _)| tokio::time::Instant::now() >= until)
     {
         return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
     }
@@ -978,7 +985,7 @@ fn write_atomic_by(
     path: &Path,
     bytes: &[u8],
     temp_name: &str,
-    commit: Option<(tokio::time::Instant, &AtomicBool)>,
+    commit: Option<(tokio::time::Instant, &AtomicBool, &Pause)>,
 ) -> Result<(), StoreError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut builder = std::fs::DirBuilder::new();
@@ -999,10 +1006,11 @@ fn write_atomic_by(
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        if let Some((until, admission)) = commit
-            && (tokio::time::Instant::now() >= until || admission.swap(true, Ordering::SeqCst))
-        {
-            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        if let Some((until, admission, admitted)) = commit {
+            if tokio::time::Instant::now() >= until || admission.swap(true, Ordering::SeqCst) {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            }
+            admitted.run();
         }
         std::fs::rename(&temp, path)?;
         // The rename is durable only once the directory entry is on disk.

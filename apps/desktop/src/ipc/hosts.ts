@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { Channel } from "@tauri-apps/api/core";
+
 import {
   type CloudAsk,
   type CloudPreview,
@@ -23,6 +25,7 @@ import {
   type HostsView,
   type ImportKind,
   type ImportResult,
+  type ImportSettlement,
   type KeyReplacementSpec,
   type LinkLimitsSpec,
   type LoginIdentityView,
@@ -109,7 +112,11 @@ export interface HostsClient {
    * Imports the aliases at `chosen`, positions in the preview `token`
    * showed; one a saved host now repeats is skipped and reported.
    */
-  importSshConfig(token: number, chosen: readonly number[]): Promise<SshConfigImported>;
+  importSshConfig(
+    token: number,
+    chosen: readonly number[],
+    onFinalizing?: () => void,
+  ): Promise<SshConfigImported>;
   /**
    * Hosts from another client: from the file or folder the user picks in
    * the system's dialog, or PuTTY's own sessions. `null` when nothing was
@@ -155,8 +162,21 @@ export const tauriHosts: HostsClient = {
   deleteGroup: (id) => unwrap(commands.groupDelete(id)),
   configAliases: () => unwrap(commands.sshConfigAliases()),
   sshConfigPreview: () => unwrap(commands.sshConfigPreview()),
-  importSshConfig: (token, chosen) =>
-    unwrap(commands.hostsImportSshConfigChosen(token, [...chosen])),
+  importSshConfig: async (token, chosen, onFinalizing) => {
+    const channel = new Channel<ImportSettlement>();
+    // Completion can arrive on the channel before the initial IPC response.
+    const settlement = new Promise<ImportSettlement>((resolve) => {
+      channel.onmessage = resolve;
+    });
+    const immediate = await unwrap(
+      commands.hostsImportSshConfigChosen(token, [...chosen], channel),
+    );
+    if (immediate) return immediate;
+    onFinalizing?.();
+    const outcome = await settlement;
+    if (outcome.kind === "failed") throw new Error(outcome.error.message);
+    return outcome.done;
+  },
   importFrom: (kind) => unwrap(commands.hostsImportFrom(kind)),
   cloudPreview: (ask) => unwrap(commands.cloudPreview(ask)),
   cloudImport: (token) => unwrap(commands.cloudImport(token)),

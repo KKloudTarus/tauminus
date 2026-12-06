@@ -258,7 +258,7 @@ fn hosts_commands_run_against_the_managed_state() {
     let imported = call(
         &app,
         "hosts_import_ssh_config_chosen",
-        json!({"token": shown["token"], "chosen": []}),
+        json!({"token": shown["token"], "chosen": [], "onSettled": "__CHANNEL__:9"}),
     )
     .unwrap();
     assert_eq!(imported["result"]["added"], 0);

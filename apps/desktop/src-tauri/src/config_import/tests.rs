@@ -494,3 +494,52 @@ fn a_shown_name_holds_no_control_or_reordering_character_and_is_cut_to_its_lengt
     assert!(shown.ends_with("a…"));
     assert_eq!(printable("dev-box", MAX_NAME), "dev-box");
 }
+
+#[tokio::test]
+async fn an_admitted_import_returns_early_keeps_ownership_and_delivers_its_report() {
+    for fail in [false, true] {
+        let saving = Arc::new(AtomicBool::new(false));
+        let finalizing = Arc::new(Notify::new());
+        let wait = Arc::clone(&finalizing);
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let (send, received) = tokio::sync::oneshot::channel();
+        let work = async move {
+            wait.notify_one();
+            resume.await.unwrap();
+            if fail {
+                return Err(CommandError::new(ErrorCode::StoreFailed, "rename failed"));
+            }
+            let book = book().await;
+            let import = ConfigImport::default();
+            let shown = preview(&import, &book, &config()).await.unwrap();
+            save(&book, "other", "10.24.0.8", "vinh").await;
+            import_chosen(&import, &book, shown.token, vec![0, 1]).await
+        };
+        let start = run_import(Arc::clone(&saving), finalizing, work, move |outcome| {
+            let _ = send.send(outcome);
+        })
+        .await;
+        assert!(start.unwrap().is_none());
+        let duplicate = run_import(
+            Arc::clone(&saving),
+            Arc::new(Notify::new()),
+            async { panic!("duplicate write") },
+            |_| {},
+        )
+        .await;
+        assert_eq!(duplicate.unwrap_err().code, ErrorCode::Busy);
+        release.send(()).unwrap();
+        match received.await.unwrap() {
+            ImportSettlement::Failed { error } => {
+                assert!(fail);
+                assert_eq!(error.message, "rename failed");
+            }
+            ImportSettlement::Complete { done } => {
+                assert!(!fail);
+                assert_eq!(done.result.added, 1);
+                assert_eq!(done.result.skipped.len(), 1);
+            }
+        }
+        assert!(!saving.load(Ordering::Acquire));
+    }
+}

@@ -372,6 +372,65 @@ describe("An import under way", () => {
     expect(made.toasts).toEqual(["Imported 1 host. Connect to run preflight."]);
   });
 
+  it.each(["partial", "failed"])(
+    "can close a finalizing import and recover its %s result",
+    async (outcome) => {
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let writes = 0;
+      const made = await setup({
+        wrap: (client) => ({
+          ...client,
+          importSshConfig: async (token, chosen, onFinalizing) => {
+            writes += 1;
+            onFinalizing?.();
+            await waiting;
+            if (outcome === "failed") throw new Error("rename failed");
+            return client.importSshConfig(token, chosen);
+          },
+        }),
+      });
+      const first = await open(made, { mode: "sshConfig" });
+      await readConfig();
+      await row("kbd → bob@kbd.test:22").click();
+      await row("prompt → alice@prompt.test:22").click();
+      await made.app.hosts.saveHost({
+        label: "prompt",
+        address: "elsewhere.test",
+        tags: [],
+        settings: {},
+      });
+      await importButton().click();
+      await expect
+        .element(page.getByRole("status").filter({ hasText: "still finalizing" }))
+        .toBeVisible();
+      await userEvent.keyboard("{Escape}");
+      expect(made.closed).toEqual(["closed"]);
+      await first.unmount();
+      await open(made, { mode: "sshConfig" });
+      await expect.element(importButton()).toHaveAttribute("aria-disabled", "true");
+      await expect(made.app.hosts.importSshConfig(1, [0])).rejects.toThrow("still finalizing");
+      release();
+      const expected = outcome === "failed" ? "rename failed" : "prompt: already saved";
+      await expect
+        .poll(() =>
+          page
+            .getByRole("alert")
+            .all()
+            .map((item) => item.element().textContent)
+            .join(" "),
+        )
+        .toContain(expected);
+      expect(made.app.hosts.getSnapshot().notice).toContain(
+        outcome === "failed" ? "rename failed" : "already saved",
+      );
+      expect(writes).toBe(1);
+      expect(made.closed).toEqual(["closed"]);
+    },
+  );
+
   it("keeps the dialog on File or cloud while a cloud import saves", async () => {
     const release: { go?: () => void } = {};
     const made = await setup({

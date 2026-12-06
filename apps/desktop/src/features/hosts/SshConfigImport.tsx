@@ -6,7 +6,7 @@
 // importing it would do. The user chooses some; the import saves them
 // without connecting (spec 20-R5), from the reading the user saw.
 
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 
 import type { AppShell } from "@/app/shell.ts";
 import { Button } from "@/design/Button.tsx";
@@ -60,6 +60,8 @@ export function useSshConfigImport({
   const [reading, setReading] = useState<Reading>();
   const [chosen, setChosen] = useState<ReadonlySet<number>>(new Set());
   const [importing, setImporting] = useState(false);
+  const { sshImport } = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
+  const finalizing = sshImport?.kind === "finalizing";
   const [report, setReport] = useState<{ result: ImportResult; chosen: number }>();
   const rowId = useId();
   const warningId = useId();
@@ -79,6 +81,8 @@ export function useSshConfigImport({
   // `ssh -G` runs the config's Match exec lines: it runs only from here,
   // which the Read button calls, never as the mode shows.
   const read = () => {
+    if (finalizing) return;
+    shell.hosts.clearSshImportReport();
     const mine = ++asked.current;
     setReading({ kind: "reading" });
     setChosen(new Set());
@@ -90,17 +94,27 @@ export function useSshConfigImport({
     );
   };
 
-  const preview = reading?.kind === "read" ? reading.preview : undefined;
+  const preview =
+    sshImport?.kind === "complete"
+      ? sshImport.done.preview
+      : reading?.kind === "read"
+        ? reading.preview
+        : undefined;
   const picked = preview
     ? [...chosen].filter((at) => preview.hosts[at] && !configBlocked(preview.hosts[at]))
     : [];
 
   const importChosen = async () => {
-    if (!preview || picked.length === 0 || importing) return;
+    if (!preview || picked.length === 0 || importing || finalizing) return;
+    shell.hosts.clearSshImportReport();
+    let background = false;
     const mine = asked.current;
     setImporting(true);
     try {
-      const done = await shell.hosts.importSshConfig(preview.token, picked);
+      const done = await shell.hosts.importSshConfig(preview.token, picked, () => {
+        background = true;
+      });
+      if (background) return;
       if (!alive.current || mine !== asked.current) return;
       // The list as it is now, which a dialog kept open for a draft shows.
       setReading({ kind: "read", preview: done.preview });
@@ -113,9 +127,10 @@ export function useSshConfigImport({
       // Some were not saved: the dialog stays and says which, and why.
       setReport({ result: done.result, chosen: picked.length });
     } catch (error) {
-      if (mine === asked.current) setReading({ kind: "failed", message: messageOf(error) });
+      if (!background && alive.current && mine === asked.current)
+        setReading({ kind: "failed", message: messageOf(error) });
     } finally {
-      if (mine === asked.current) setImporting(false);
+      if (alive.current && mine === asked.current) setImporting(false);
     }
   };
 
@@ -133,8 +148,23 @@ export function useSshConfigImport({
         Each alias is read with <code>ssh -G</code>, as ssh reads it: Match exec lines in your
         config run too. Nothing connects, and an import only saves.
       </p>
-      {report && <Report result={report.result} chosen={report.chosen} />}
-      {reading === undefined && (
+      {finalizing && (
+        <output>
+          The saved host list is still finalizing. You can close this dialog. The import result will
+          appear in Hosts.
+        </output>
+      )}
+      {sshImport?.kind === "failed" && (
+        <p role="alert">SSH config import failed: {sshImport.message}</p>
+      )}
+      {sshImport?.kind === "complete" &&
+        (sshImport.done.result.skippedCount > 0 ? (
+          <Report result={sshImport.done.result} chosen={sshImport.count} />
+        ) : (
+          <output>{importedMessage(sshImport.done.result.added)}</output>
+        ))}
+      {!sshImport && report && <Report result={report.result} chosen={report.chosen} />}
+      {reading === undefined && !finalizing && (
         <Button size="sm" className="mt-3" aria-describedby={warningId} onClick={read}>
           Read ~/.ssh/config
         </Button>
@@ -180,7 +210,7 @@ export function useSshConfigImport({
                     <Checkbox
                       className="min-w-0 flex-1"
                       checked={!blocked && chosen.has(at)}
-                      disabled={blocked !== undefined || importing}
+                      disabled={blocked !== undefined || importing || finalizing}
                       // Why it cannot be chosen is the text beside it.
                       aria-describedby={blocked === undefined ? undefined : `${rowId}-${at}`}
                       onChange={(event) => toggle(at, event.target.checked)}
@@ -219,21 +249,21 @@ export function useSshConfigImport({
 
   const footer = (
     <>
-      <Button disabled={importing} onClick={onClose}>
-        Cancel
+      <Button disabled={importing && !finalizing} onClick={onClose}>
+        {finalizing ? "Close" : "Cancel"}
       </Button>
       <Button
         variant="primary"
-        disabled={picked.length === 0}
+        disabled={picked.length === 0 || finalizing}
         reason="Select at least one host that is not added yet"
-        busy={importing}
+        busy={importing && !finalizing}
         onClick={() => void importChosen()}
       >
         {`Import selected${picked.length > 0 ? ` (${picked.length})` : ""}`}
       </Button>
     </>
   );
-  return { body, footer, saving: importing };
+  return { body, footer, saving: importing && !finalizing };
 }
 
 /** What an import that skipped some of the chosen hosts did, and why each was skipped. */

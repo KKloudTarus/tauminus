@@ -202,7 +202,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         serial::serial_ports,
         serial::serial_open,
         config_import::ssh_config_preview,
-        config_import::hosts_import_ssh_config_chosen,
+        config_import::hosts_import_ssh_config_chosen::<tauri::Wry>,
         import::hosts_import_from::<tauri::Wry>,
         cloud::cloud_preview,
         cloud::cloud_import,

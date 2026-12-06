@@ -504,11 +504,14 @@ export const commands = {
 	/**
 	 *  Imports the aliases at `chosen`, positions in the preview `token`
 	 *  showed, into the "SSH config" group. An alias a saved host now repeats
-	 *  is skipped and reported, every one with its reason. Past 30 s before
-	 *  its save starts, it fails with `timed_out` and saves nothing; a save
-	 *  that has started ends, and the import with it.
+	 *  is skipped and reported. If the deadline expires before rename, nothing
+	 *  is saved. An admitted rename returns None at the deadline, and on_settled
+	 *  carries the complete result once the host book reconciles the write.
 	 */
-	hostsImportSshConfigChosen: (token: number, chosen: number[]) => typedError<SshConfigImported, CommandError>(__TAURI_INVOKE("hosts_import_ssh_config_chosen", { token, chosen })),
+	hostsImportSshConfigChosen: (token: number, chosen: number[], onSettled: Channel<ImportSettlement>) => typedError<{
+	result: ImportResult,
+	preview: SshConfigPreview,
+} | null, CommandError>(__TAURI_INVOKE("hosts_import_ssh_config_chosen", { token, chosen, onSettled })),
 	/**
 	 *  Imports hosts from `kind`: from the file or folder the user picks, or
 	 *  for [`ImportKind::Putty`] from PuTTY's own store. `None` when the user
@@ -1991,6 +1994,8 @@ export type ImportResult = {
 	skipped: SkippedHost[],
 	view: HostsView,
 };
+
+export type ImportSettlement = { kind: "complete"; done: SshConfigImported } | { kind: "failed"; error: CommandError };
 
 /**  What Needs input waits for. */
 export type InputKindView = "permission" | "question" | "signIn";

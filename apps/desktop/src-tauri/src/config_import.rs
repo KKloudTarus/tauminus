@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use specta::Type;
+use tauminus_app::ports::ImportDeadline;
 use tauminus_app::ports::{ConfigHost, SshConfigSource};
 use tauminus_app::{ConfigState, HostBook, HostBookError, config_states_in};
 use tauminus_domain::MAX_HOSTS;
-use tauri::State;
+use tauri::{Manager as _, State};
 
 use crate::hosts::{Hosts, ImportResult, SshConfig, import_result_listing, is_bidi_control};
 use crate::ipc::{CommandError, ErrorCode};
@@ -39,6 +40,7 @@ pub(crate) struct ConfigImport {
     pending: Mutex<Option<Pending>>,
     /// One reading at a time: each runs `ssh -G` for every alias.
     reading: AtomicBool,
+    saving: Arc<AtomicBool>,
 }
 
 /// The reading shown last, which an import must name by its token.
@@ -128,18 +130,85 @@ pub(crate) async fn ssh_config_preview(
 
 /// Imports the aliases at `chosen`, positions in the preview `token`
 /// showed, into the "SSH config" group. An alias a saved host now repeats
-/// is skipped and reported, every one with its reason. Past 30 s before
-/// its save starts, it fails with `timed_out` and saves nothing; a save
-/// that has started ends, and the import with it.
+/// is skipped and reported. If the deadline expires before rename, nothing
+/// is saved. An admitted rename returns None at the deadline, and on_settled
+/// carries the complete result once the host book reconciles the write.
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn hosts_import_ssh_config_chosen(
-    import: State<'_, ConfigImport>,
-    hosts: State<'_, Hosts>,
+pub(crate) async fn hosts_import_ssh_config_chosen<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     token: u32,
     chosen: Vec<u32>,
-) -> Result<SshConfigImported, CommandError> {
-    import_chosen(&import, hosts.book()?, token, chosen).await
+    on_settled: tauri::ipc::Channel<ImportSettlement>,
+) -> Result<Option<SshConfigImported>, CommandError> {
+    let saving = Arc::clone(&app.state::<ConfigImport>().saving);
+    let deadline = ImportDeadline::from(tokio::time::Instant::now() + READ_LIMIT);
+    let finalizing = Arc::clone(&deadline.finalizing);
+    run_import(
+        saving,
+        finalizing,
+        async move {
+            let import = app.state::<ConfigImport>();
+            let hosts = app.state::<Hosts>();
+            import_chosen_by(&import, hosts.book()?, token, chosen, deadline).await
+        },
+        move |settled| {
+            let _ = on_settled.send(settled);
+        },
+    )
+    .await
+}
+
+#[derive(Serialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum ImportSettlement {
+    Complete { done: SshConfigImported },
+    Failed { error: CommandError },
+}
+
+struct Saving(Arc<AtomicBool>);
+impl Drop for Saving {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// The task owns the host-book guard through reconciliation, independently
+/// of the IPC call or the dialog. Only the store's admitted-rename signal
+/// can return a pending result. A second window cannot dispatch another save.
+async fn run_import(
+    saving: Arc<AtomicBool>,
+    finalizing: Arc<tokio::sync::Notify>,
+    work: impl Future<Output = Result<SshConfigImported, CommandError>> + Send + 'static,
+    settled: impl FnOnce(ImportSettlement) + Send + 'static,
+) -> Result<Option<SshConfigImported>, CommandError> {
+    if saving.swap(true, Ordering::AcqRel) {
+        return Err(CommandError::new(
+            ErrorCode::Busy,
+            "an SSH config import is already saving",
+        ));
+    }
+    let guard = Saving(saving);
+    let mut task = tokio::spawn(async move {
+        let _guard = guard;
+        work.await
+    });
+    let joined = |result: Result<_, tokio::task::JoinError>| {
+        result.map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?
+    };
+    tokio::select! {
+        biased;
+        result = &mut task => joined(result).map(Some),
+        () = finalizing.notified() => {
+            tokio::spawn(async move {
+                settled(match joined(task.await) {
+                    Ok(done) => ImportSettlement::Complete { done },
+                    Err(error) => ImportSettlement::Failed { error },
+                });
+            });
+            Ok(None)
+        }
+    }
 }
 
 pub(crate) async fn preview(
@@ -193,13 +262,30 @@ pub(crate) async fn preview(
         })?
 }
 
+#[cfg(test)]
 pub(crate) async fn import_chosen(
     import: &ConfigImport,
     book: &HostBook,
     token: u32,
-    mut chosen: Vec<u32>,
+    chosen: Vec<u32>,
 ) -> Result<SshConfigImported, CommandError> {
-    let deadline = tokio::time::Instant::now() + READ_LIMIT;
+    import_chosen_by(
+        import,
+        book,
+        token,
+        chosen,
+        (tokio::time::Instant::now() + READ_LIMIT).into(),
+    )
+    .await
+}
+
+async fn import_chosen_by(
+    import: &ConfigImport,
+    book: &HostBook,
+    token: u32,
+    mut chosen: Vec<u32>,
+    deadline: ImportDeadline,
+) -> Result<SshConfigImported, CommandError> {
     if chosen.len() > MAX_HOSTS {
         return Err(CommandError::new(
             ErrorCode::InvalidArgument,

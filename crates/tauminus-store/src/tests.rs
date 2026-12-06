@@ -1370,11 +1370,47 @@ async fn timed_host_import_cannot_publish_after_the_writer_lock_is_released() {
     let (_, read) = store.load().await.unwrap();
     let held = lock_writers(&path, "host list").unwrap();
     let until = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
-    let result = store.save_by(&rich(), read, until).await;
+    let result = store.save_by(&rich(), read, until.into()).await;
     assert!(matches!(result, Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut));
     drop(held);
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn an_admitted_rename_signals_finalizing_then_reports_its_actual_result() {
+    for fail in [false, true] {
+        let dir = Dir::new();
+        let path = dir.0.join("hosts.json");
+        let mut store = JsonHostStore::new(path.clone());
+        let (release, gate) = std::sync::mpsc::channel();
+        let gate = Mutex::new(gate);
+        store.file.admitted = Pause(Some(Arc::new(move || {
+            gate.lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        })));
+        let (_, version) = store.load().await.unwrap();
+        let deadline = ImportDeadline::from(
+            tokio::time::Instant::now() + std::time::Duration::from_millis(250),
+        );
+        let finalizing = Arc::clone(&deadline.finalizing);
+        let task = tokio::spawn(async move { store.save_by(&rich(), version, deadline).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), finalizing.notified())
+            .await
+            .unwrap();
+        assert!(!task.is_finished());
+        assert!(!path.exists());
+        if fail {
+            std::fs::create_dir(&path).unwrap();
+        }
+        release.send(()).unwrap();
+        assert_eq!(task.await.unwrap().is_err(), fail);
+        if !fail {
+            assert_eq!(dir.store().load().await.unwrap(), rich());
+        }
+    }
 }
 
 /// A lock held past the wait fails the save with a time-out and writes

@@ -14,7 +14,9 @@ use thiserror::Error;
 use tokio::sync::{Mutex, watch};
 
 use crate::link_settings::LinkSettingsSource;
-use crate::ports::{ConfigHost, HostStore, SshConfigSource, StoreError, StoreVersion};
+use crate::ports::{
+    ConfigHost, HostStore, ImportDeadline, SshConfigSource, StoreError, StoreVersion,
+};
 
 #[derive(Debug, Error)]
 pub enum HostBookError {
@@ -564,16 +566,17 @@ impl HostBook {
     /// for the outcome so the caller receives the result that landed.
     async fn edit_when_by(
         &self,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<ImportDeadline>,
         change: impl FnOnce(&mut Inventory) -> Result<bool, HostsError>,
     ) -> Result<(Inventory, Inventory), HostBookError> {
-        let mut current = self.lock_by(deadline).await?;
+        let at = deadline.as_ref().map(|d| d.at);
+        let mut current = self.lock_by(at).await?;
         let mut next = current.clone();
         if !change(&mut next)? {
             return Ok((current.clone(), next));
         }
         next.carry_policy_revisions(&current)?;
-        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        if at.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             return Err(HostBookError::TimedOut);
         }
         let save = match deadline {
@@ -584,7 +587,7 @@ impl HostBook {
             Ok(version) => version,
             Err(StoreError::Conflict) => {
                 let reload = self.reload(&mut current);
-                if let Some(until) = deadline {
+                if let Some(until) = at {
                     tokio::time::timeout_at(until, reload)
                         .await
                         .map_err(|_| HostBookError::TimedOut)??;
@@ -594,7 +597,7 @@ impl HostBook {
                 return Err(StoreError::Conflict.into());
             }
             Err(StoreError::Io(error))
-                if deadline.is_some() && error.kind() == std::io::ErrorKind::TimedOut =>
+                if at.is_some() && error.kind() == std::io::ErrorKind::TimedOut =>
             {
                 return Err(HostBookError::TimedOut);
             }
@@ -782,10 +785,15 @@ impl HostBook {
         &self,
         group: &str,
         entries: Vec<ConfigHost>,
-        deadline: tokio::time::Instant,
+        deadline: impl Into<ImportDeadline>,
     ) -> Result<(ImportReport, Inventory), HostBookError> {
-        self.add_entries(group, entries, Repeats::NameOrAddress, Some(deadline))
-            .await
+        self.add_entries(
+            group,
+            entries,
+            Repeats::NameOrAddress,
+            Some(deadline.into()),
+        )
+        .await
     }
 
     async fn add_entries(
@@ -793,7 +801,7 @@ impl HostBook {
         group: &str,
         entries: Vec<ConfigHost>,
         repeats: Repeats,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<ImportDeadline>,
     ) -> Result<(ImportReport, Inventory), HostBookError> {
         let mut ids = Vec::with_capacity(entries.len() + 1);
         for _ in 0..=entries.len() {
@@ -801,7 +809,12 @@ impl HostBook {
         }
         // One id for the import's group and each folder it might make, no
         // more than the group list has room for.
-        let free_groups = MAX_GROUPS.saturating_sub(self.lock_by(deadline).await?.groups().count());
+        let free_groups = MAX_GROUPS.saturating_sub(
+            self.lock_by(deadline.as_ref().map(|d| d.at))
+                .await?
+                .groups()
+                .count(),
+        );
         let folders: usize = entries
             .iter()
             .map(|e| e.folder.len().min(MAX_FOLDERS))
