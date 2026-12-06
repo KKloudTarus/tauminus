@@ -248,15 +248,12 @@ fn claude_settings(hook: &HookCommand) -> String {
 }
 
 fn check_args(cli: AgentCli, args: &[String]) -> Result<(), LaunchError> {
-    if args.len() > MAX_ARGS {
-        return Err(LaunchError::TooManyArgs);
-    }
-    if args.iter().map(String::len).sum::<usize>() > MAX_ARG_BYTES {
-        return Err(LaunchError::ArgsTooLong);
-    }
-    if args.iter().any(|arg| arg.contains('\0')) {
-        return Err(LaunchError::Nul);
-    }
+    use tauminus_domain::agent_launch::{ArgumentError, validate_arg_list};
+    validate_arg_list(args).map_err(|why| match why {
+        ArgumentError::Count => LaunchError::TooManyArgs,
+        ArgumentError::Bytes => LaunchError::ArgsTooLong,
+        ArgumentError::Nul => LaunchError::Nul,
+    })?;
     match reserved(cli, args) {
         Some(flag) => Err(LaunchError::Reserved { cli, flag }),
         None => Ok(()),

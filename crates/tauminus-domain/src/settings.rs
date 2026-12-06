@@ -94,8 +94,6 @@ pub enum TextCheck {
     ProxyJump,
     /// Empty, or the id of a vault identity.
     IdentityRef,
-    /// A JSON array of literal CLI arguments. An empty editor means no arguments.
-    AgentArgs,
 }
 
 impl TextCheck {
@@ -104,21 +102,6 @@ impl TextCheck {
     fn run(self, text: &str) -> Result<(), &'static str> {
         match self {
             Self::Any => Ok(()),
-            Self::AgentArgs if text.is_empty() => Ok(()),
-            Self::AgentArgs => {
-                use crate::agent_launch::{MAX_ARG_BYTES, MAX_ARGS};
-                let args: Vec<String> = serde_json::from_str(text)
-                    .map_err(|_| "must be a JSON array of string arguments")?;
-                if args.len() > MAX_ARGS
-                    || args.iter().map(String::len).sum::<usize>() > MAX_ARG_BYTES
-                {
-                    return Err("exceeds the launch argument limit");
-                }
-                if args.iter().any(|arg| arg.contains('\0')) {
-                    return Err("contains a NUL argument");
-                }
-                Ok(())
-            }
             Self::ProxyJump | Self::IdentityRef if text.is_empty() => Ok(()),
             Self::ProxyJump => match Hop::parse_list(text) {
                 Ok(hops) if (1..=SshTarget::MAX_JUMPS).contains(&hops.len()) => Ok(()),
@@ -456,7 +439,7 @@ const fn agent_args(id: &'static str) -> Definition {
         group: "agents",
         kind: Kind::Text {
             max: MAX_VALUE_BYTES,
-            check: TextCheck::AgentArgs,
+            check: TextCheck::Any,
         },
         default: DefaultValue::Text(""),
         apply: ApplyMode::NewSessions,
@@ -1418,28 +1401,6 @@ mod tests {
                     .is_err(),
                 "{text:?}"
             );
-        }
-    }
-
-    #[test]
-    fn launch_arguments_preserve_literal_values_and_reject_invalid_settings() {
-        let registry = Registry::builtin();
-        for id in [
-            "agents.claudeArgs",
-            "agents.codexArgs",
-            "agents.opencodeArgs",
-            "agents.geminiArgs",
-        ] {
-            let def = registry.get(id).unwrap();
-            assert!(def.host);
-            for valid in ["", "[]", r#"["--model","a b",""]"#] {
-                def.kind.check(id, &Value::Text(valid.into())).unwrap();
-            }
-            for invalid in [r#"["--model",3]"#, r#"["\u0000"]"#, "{}", "unfinished"] {
-                assert!(def.kind.check(id, &Value::Text(invalid.into())).is_err());
-            }
-            let many = serde_json::to_string(&vec![""; 65]).unwrap();
-            assert!(def.kind.check(id, &Value::Text(many)).is_err());
         }
     }
 
