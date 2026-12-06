@@ -12,21 +12,22 @@ const replacement = "tmux:4243:1700000100";
 const witness = 1700000020;
 const key = { kind: "session", hostId: host, instance: original, runtimeId: "$0", witness };
 
-async function savedSession(page: Page) {
+async function savedSessions(page: Page) {
   return page.evaluate(() => {
     const saved: unknown = JSON.parse(sessionStorage.getItem("tauminus.e2e.workspace") ?? "null");
     if (!saved || typeof saved !== "object" || !("tabs" in saved) || !Array.isArray(saved.tabs))
-      return null;
+      return [];
     const tabs: unknown[] = saved.tabs;
+    const sessions = [];
     for (const entry of tabs) {
       if (!entry || typeof entry !== "object" || !("tree" in entry)) continue;
       const tree = entry.tree;
       if (!tree || typeof tree !== "object" || !("launch" in tree)) continue;
       const launch = tree.launch;
       if (launch && typeof launch === "object" && "kind" in launch && launch.kind === "session")
-        return launch;
+        sessions.push(launch);
     }
-    return null;
+    return sessions;
   });
 }
 
@@ -94,7 +95,7 @@ test("M4 demo follows the project session across detach, relaunch, and a tmux re
   const build = ui.tabs.filter({ has: page.getByRole("img", { name: "tmux session on dev-box" }) });
   await expect(build).toHaveCount(1);
   await expect(page.getByText("window 0: editor")).toBeVisible();
-  await expect.poll(() => savedSession(page)).toMatchObject(key);
+  await expect.poll(() => savedSessions(page)).toMatchObject([key]);
   await ui.project("Home").click();
   await palette(page).runFromHeader("Attach tmux session build");
   await expect(build).toHaveAttribute("aria-selected", "true");
@@ -111,13 +112,13 @@ test("M4 demo follows the project session across detach, relaunch, and a tmux re
   await ui.hostAction(host, "Rescan sessions");
   await proposal.getByRole("button", { name: "Attach tmux session build" }).click();
   await expect(page.getByText("window 0: editor")).toBeVisible();
-  await expect.poll(() => savedSession(page)).toMatchObject(key);
+  await expect.poll(() => savedSessions(page)).toMatchObject([key]);
 
   await quitFromTray(page);
   await page.reload();
   await expect(page.getByText("window 0: editor")).toBeVisible();
   await expect(build).toHaveCount(1);
-  await expect.poll(() => savedSession(page)).toMatchObject(key);
+  await expect.poll(() => savedSessions(page)).toMatchObject([key]);
   expect((await commands()).filter((cmd) => cmd.startsWith("attach "))).toEqual(["attach $0"]);
 
   await quitFromTray(page);
@@ -125,7 +126,7 @@ test("M4 demo follows the project session across detach, relaunch, and a tmux re
   await page.reload();
   await expect(page.getByRole("heading", { name: /This session is gone from/u })).toBeVisible();
   await expect(build).toHaveCount(1);
-  await expect.poll(() => savedSession(page)).toMatchObject(key);
+  await expect.poll(() => savedSessions(page)).toMatchObject([key]);
   await expect(page.getByRole("alert")).toContainText(
     "Nothing was attached and nothing was created",
   );
@@ -135,6 +136,24 @@ test("M4 demo follows the project session across detach, relaunch, and a tmux re
   await project.click();
   await expect(proposal).toBeVisible();
   await expect(build).toHaveCount(1);
+  const oldTab = await build.getAttribute("data-tab-id");
+  if (!oldTab) throw new Error("Changed tab has no ID");
+  await proposal.getByRole("button", { name: "Attach tmux session build" }).click();
+  await expect(build).toHaveCount(2);
+  await expect(page.getByText("window 0: editor")).toBeVisible();
+  await expect(build.and(page.locator('[aria-selected="true"]'))).not.toHaveAttribute(
+    "data-tab-id",
+    oldTab,
+  );
+  await expect
+    .poll(() => savedSessions(page))
+    .toMatchObject([key, { ...key, instance: replacement, witness: witness + 1 }]);
+  await build.and(page.locator('[aria-selected="false"]')).click();
+  await expect(page.getByRole("heading", { name: /This session is gone from/u })).toBeVisible();
+  await expect(build.and(page.locator('[aria-selected="true"]'))).toHaveAttribute(
+    "data-tab-id",
+    oldTab,
+  );
   expect(await commands()).not.toContainEqual(expect.stringMatching(/^create /u));
 });
 

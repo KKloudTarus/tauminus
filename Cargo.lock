@@ -5796,6 +5796,7 @@ dependencies = [
  "tauminus-pty",
  "tauminus-runtime",
  "tauminus-ssh",
+ "tauminus-store",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
