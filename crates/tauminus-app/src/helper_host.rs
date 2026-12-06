@@ -80,24 +80,69 @@ impl HelperHost {
         )
     }
 
-    /// Puts a helper at its place: a regular file of the account, mode 0755,
+    /// Puts a helper at its place: the folders down to it, real directories of the
+    /// account closed to others, and a regular file of the account, mode 0755,
     /// that prints the version and protocol of this app.
     pub fn install_helper(&self) {
         let path = self.helper_path();
         let mut state = self.state();
         let uid = state.uid;
+        let home = state.home.trim_end_matches('/').to_owned();
+        let local = format!("{home}/.local");
+        let share = format!("{local}/share");
+        let tauminus = format!("{share}/tauminus");
+        let guard = format!("{tauminus}/guard");
+        let version = format!("{guard}/{HELPER_VERSION}");
+        for folder in [home, local, share, tauminus, guard, version] {
+            state.files.insert(
+                folder,
+                RemoteMetadata {
+                    kind: EntryKind::Dir,
+                    mode: Some(0o040_755),
+                    owner: Some(uid),
+                    len: Some(4096),
+                    mtime: Some(1_700_000_000),
+                },
+            );
+        }
         state.files.insert(
             path,
             RemoteMetadata {
                 kind: EntryKind::File,
-                mode: Some(0o755),
+                mode: Some(0o100_755),
                 owner: Some(uid),
                 len: Some(4096),
+                mtime: Some(1_700_000_000),
             },
         );
         state.version_says =
             format!("tauminus-guard {HELPER_VERSION} protocol {HELPER_PROTOCOL}\n");
         state.version_code = 0;
+    }
+
+    /// The folders from the home down to the helper's, outermost first.
+    #[must_use]
+    pub fn helper_folders(&self) -> Vec<String> {
+        let home = self.state().home.trim_end_matches('/').to_owned();
+        let mut folders = vec![home.clone()];
+        let mut path = home;
+        for part in [".local", "share", "tauminus", "guard", HELPER_VERSION] {
+            path = format!("{path}/{part}");
+            folders.push(path.clone());
+        }
+        folders
+    }
+
+    /// Removes a path from what the host has.
+    pub fn remove_path(&self, path: &str) {
+        self.state().files.remove(path);
+    }
+
+    /// Changes what the host says of one path, as another party would.
+    pub fn change_path(&self, path: &str, change: impl FnOnce(&mut RemoteMetadata)) {
+        if let Some(meta) = self.state().files.get_mut(path) {
+            change(meta);
+        }
     }
 
     /// Changes what the host's file looks like, as another party would.

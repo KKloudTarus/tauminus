@@ -1244,6 +1244,7 @@ fn attributes(kind: EntryKind, owner: u32, mode: u32) -> Attributes {
         mode: Some(mode),
         owner: Some(owner),
         len: None,
+        mtime: None,
     })
 }
 

@@ -129,6 +129,118 @@ async fn a_file_that_is_not_a_trusted_helper_is_never_run() {
     }
 }
 
+/// A folder on the way to the helper that another party could change makes the
+/// helper no helper, and it is never run: a link, a group or other write bit,
+/// another owner, or a folder that is not there.
+#[tokio::test]
+async fn a_folder_on_the_way_that_others_could_change_leaves_no_helper() {
+    type Change = Box<dyn Fn(&mut RemoteMetadata)>;
+    let cases: [(&str, Change); 6] = [
+        ("a link", Box::new(|m| m.kind = EntryKind::Link)),
+        ("group writable", Box::new(|m| m.mode = Some(0o040_775))),
+        ("other writable", Box::new(|m| m.mode = Some(0o040_757))),
+        ("another owner", Box::new(|m| m.owner = Some(0))),
+        ("a file", Box::new(|m| m.kind = EntryKind::File)),
+        ("no mode", Box::new(|m| m.mode = None)),
+    ];
+    let probe = helper_hosts("web").await;
+    let folders = probe.host.helper_folders();
+    assert_eq!(folders.len(), 6);
+    for (n, folder) in folders.iter().enumerate() {
+        for (name, change) in &cases {
+            let hosts = helper_hosts("web").await;
+            hosts.host.install_helper();
+            hosts.host.change_path(folder, change);
+            assert_eq!(
+                HelperLocator::path(&*hosts.hosts, &reference(&hosts)).await,
+                None,
+                "{name} at {n}: {folder}"
+            );
+            assert_eq!(version_runs(&hosts), 0, "{name} at {n}: it was run");
+        }
+    }
+    // A folder that is missing.
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    hosts.host.remove_path(&hosts.host.helper_folders()[3]);
+    assert_eq!(
+        HelperLocator::path(&*hosts.hosts, &reference(&hosts)).await,
+        None
+    );
+    assert_eq!(version_runs(&hosts), 0);
+}
+
+/// A file replaced by one of the same size and mode, only with another
+/// modification time, is not the file that was verified: it is not run, and the
+/// verdict is forgotten. A file with no modification time cannot be told apart
+/// and is not used.
+#[tokio::test]
+async fn a_replaced_file_with_the_same_size_and_mode_is_not_run() {
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    let host = reference(&hosts);
+    assert!(HelperLocator::path(&*hosts.hosts, &host).await.is_some());
+    hosts.host.change_file(|m| m.mtime = m.mtime.map(|t| t + 1));
+    let _feed = hosts.host.next_journal();
+    let replaced = AgentEventSource::open(&*hosts.hosts, &host, None).await;
+    assert!(
+        matches!(replaced, Err(EventSourceError::Refused(_))),
+        "{:?}",
+        replaced.err()
+    );
+    assert!(
+        hosts.host.record(|s| s.journals.is_empty()),
+        "it was not run"
+    );
+    // Looked at again, it is a helper of this version: the new file is verified
+    // as a whole, with its own modification time.
+    assert_eq!(
+        HelperLocator::path(&*hosts.hosts, &host).await,
+        Some(hosts.host.helper_path())
+    );
+    assert_eq!(version_runs(&hosts), 2);
+
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    hosts.host.change_file(|m| m.mtime = None);
+    assert_eq!(
+        HelperLocator::path(&*hosts.hosts, &reference(&hosts)).await,
+        None
+    );
+    assert_eq!(version_runs(&hosts), 0);
+}
+
+/// A helper found is trusted for 30 s and no longer: past it the planning of a
+/// hook looks at the folders and the file again, and one that became unfit is no
+/// helper any more, though the connection is the same. One that is the same costs
+/// no second run of `version`.
+#[tokio::test(start_paused = true)]
+async fn a_verdict_is_looked_at_again_after_its_time_and_not_trusted_for_the_connection() {
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    let host = reference(&hosts);
+    assert!(HelperLocator::path(&*hosts.hosts, &host).await.is_some());
+    assert_eq!(version_runs(&hosts), 1);
+
+    // Within 30 s a change is not seen: this is the window.
+    tokio::time::advance(Duration::from_secs(29)).await;
+    hosts.host.change_file(|m| m.mode = Some(0o100_775));
+    assert!(HelperLocator::path(&*hosts.hosts, &host).await.is_some());
+    // Past it the file is looked at again, and it is no longer fit.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(HelperLocator::path(&*hosts.hosts, &host).await, None);
+    assert_eq!(version_runs(&hosts), 1, "an unfit file is not run");
+
+    // A helper that is the same after the time is kept without another run.
+    let hosts = helper_hosts("web").await;
+    hosts.host.install_helper();
+    let host = reference(&hosts);
+    assert!(HelperLocator::path(&*hosts.hosts, &host).await.is_some());
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(HelperLocator::path(&*hosts.hosts, &host).await.is_some());
+    assert_eq!(version_runs(&hosts), 1);
+}
+
 /// A home folder that is not a plain path (a space, a quote) leaves no path
 /// that can be run without quoting: no helper, and nothing run.
 #[tokio::test]

@@ -1243,6 +1243,10 @@ pub struct RemoteMetadata {
     pub mode: Option<u32>,
     pub owner: Option<u32>,
     pub len: Option<u64>,
+    /// Seconds since the epoch: when the file's content last changed. SFTP
+    /// v3 carries no inode, so this and the size are what tell a file that was
+    /// replaced from the one that was looked at.
+    pub mtime: Option<u64>,
 }
 
 #[derive(Debug, Error)]

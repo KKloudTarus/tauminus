@@ -14,21 +14,34 @@
 //!   this app is built with. Nothing is looked up on a `PATH` (`command -v`
 //!   would find what a project folder puts there), and `~` is never expanded:
 //!   the path is absolute and passes [`is_plain_path`], or no helper is known.
-//! - **What it is.** An SFTP `lstat` says a regular file of the account, with
-//!   no group or other write bit and an owner execute bit. Then `<path>
-//!   version` is run on the same authorized link, and its one line must be
-//!   `tauminus-guard <version> protocol <n>` with both equal to this app's.
-//!   Anything else, a missing file, another version or another protocol,
-//!   means no helper: it is neither run nor planned.
+//! - **What it is.** An SFTP `lstat` of each folder from the home down to the
+//!   helper's own (six) says a real directory of the account with no group or
+//!   other write bit, since whoever could write into one could replace what is
+//!   below it. An `lstat` of the file says a regular file of the account, not
+//!   empty, with an owner execute bit, no group or other write bit and a
+//!   modification time. Then `<path> version` is run on the same authorized
+//!   link, and its one line must be `tauminus-guard <version> protocol <n>` with
+//!   both equal to this app's. Anything else, a missing file, a link, another
+//!   owner, another version or protocol, means no helper: it is neither run nor
+//!   planned. (A home that is group-writable therefore has none.)
 //! - **When.** Over the link the saved host already has open and authorized.
 //!   Nothing here logs in or prompts ([`SshHosts::agent_link`]).
 //!
 //! The verdict is kept per host with the connection it was made over and the
 //! host's admission epoch, so a reconnect or an edit of the host asks again. A
-//! helper found is trusted until then, and its file is checked by `lstat`
-//! again at each journal open; "none" is asked again after
-//! [`NO_HELPER_TTL`], since an install may have happened. One probe runs per
-//! host at a time, bounded by [`PROBE_TIMEOUT`] and a 1 KiB output cap.
+//! helper found is trusted for [`RECHECK_AFTER`] (30 s): after that its
+//! folders and file are looked at again by `lstat`, including the size and the
+//! modification time, and a difference forgets the verdict and asks again. A
+//! journal open looks at once, right before it runs the file. "None" is asked
+//! again after a wait that grows ([`NO_HELPER_TTL`] doubling), since an install
+//! may have happened. One probe runs per host at a time, bounded by
+//! [`PROBE_TIMEOUT`] and a 1 KiB output cap.
+//!
+//! The trust root is the Unix account of the host: the checks keep other
+//! accounts, and a path that a folder or a link could redirect, from standing in
+//! for the helper, and they cannot keep out a program that runs as the account
+//! itself, which can replace the file between a look and a run. What the helper's
+//! journal says is advisory for the same reason (ADR 0038).
 //!
 //! The journal stream is `<path> journal [--generation <n> --offset <n>]` on
 //! one exec channel with no PTY, whose stdin stays open: the helper stops when
@@ -60,23 +73,45 @@ const NO_HELPER_TTL: Duration = Duration::from_secs(60);
 /// The version line is short.
 const VERSION_OUTPUT: usize = 1024;
 
-/// A helper found on a host: where it is, and the file as it was checked.
+/// How long a helper found is trusted before its file and its folders are
+/// looked at again: a verdict is not good for the life of a connection. The
+/// hook of a launch is planned from a verdict at most this old, so the helper
+/// can change on the host for up to this long, and a journal open looks again at
+/// once.
+const RECHECK_AFTER: Duration = Duration::from_secs(30);
+
+/// A helper found on a host: where it is, and the file as it was checked. The
+/// size and the modification time are what tell a file that was replaced (SFTP
+/// v3 has no inode).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Found {
+    home: String,
     path: String,
     uid: u32,
     mode: u32,
     len: u64,
+    mtime: u64,
 }
 
 /// A verdict that still holds: the helper found, or "none" that is not stale.
 struct Known(Option<Found>);
+
+/// What the kept verdict of a host says now.
+enum Lookup {
+    /// Good: the connection and the epoch are the same and it is not old.
+    Fresh(Known),
+    /// A helper found, past [`RECHECK_AFTER`]: look at its file again.
+    Recheck(Found),
+    Miss,
+}
 
 /// What one probe of a host said, and what it was made over.
 struct Verdict {
     connection: Weak<dyn SshConnection>,
     epoch: u64,
     at: Instant,
+    /// When the file of a helper found was last looked at.
+    checked: Instant,
     found: Option<Found>,
 }
 
@@ -100,22 +135,39 @@ impl Helpers {
         )
     }
 
-    /// The verdict that still holds for this connection and epoch, if any:
-    /// `Some(None)` is a "no helper" that is not stale.
-    fn current(
-        &self,
-        host: &HostId,
-        connection: &Arc<dyn SshConnection>,
-        epoch: u64,
-    ) -> Option<Known> {
+    /// What the verdict kept for this connection and epoch says, if there is one.
+    fn current(&self, host: &HostId, connection: &Arc<dyn SshConnection>, epoch: u64) -> Lookup {
         let verdicts = self.verdicts.lock().unwrap_or_else(PoisonError::into_inner);
-        let verdict = verdicts.get(host)?;
+        let Some(verdict) = verdicts.get(host) else {
+            return Lookup::Miss;
+        };
         let same = verdict
             .connection
             .upgrade()
             .is_some_and(|known| super::same_connection(&known, connection));
-        let fresh = verdict.found.is_some() || verdict.at.elapsed() < NO_HELPER_TTL;
-        (same && verdict.epoch == epoch && fresh).then(|| Known(verdict.found.clone()))
+        if !same || verdict.epoch != epoch {
+            return Lookup::Miss;
+        }
+        match &verdict.found {
+            Some(found) if verdict.checked.elapsed() >= RECHECK_AFTER => {
+                Lookup::Recheck(found.clone())
+            }
+            Some(_) => Lookup::Fresh(Known(verdict.found.clone())),
+            None if verdict.at.elapsed() < NO_HELPER_TTL => Lookup::Fresh(Known(None)),
+            None => Lookup::Miss,
+        }
+    }
+
+    /// The file of the helper found was looked at again and is the same.
+    fn touch(&self, host: &HostId) {
+        if let Some(verdict) = self
+            .verdicts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(host)
+        {
+            verdict.checked = Instant::now();
+        }
     }
 
     fn store(
@@ -134,6 +186,7 @@ impl Helpers {
                     connection: Arc::downgrade(connection),
                     epoch,
                     at: Instant::now(),
+                    checked: Instant::now(),
                     found,
                 },
             );
@@ -149,21 +202,69 @@ impl Helpers {
 
 /// Whether the file's attributes are those of a helper this account may run: a
 /// regular file of the account, with no group or other write bit and an owner
-/// execute bit, and not empty. O(1).
+/// execute bit, not empty, and with a modification time to tell it by. O(1).
 fn trusted(meta: &RemoteMetadata, uid: u32) -> Option<Found> {
     let mode = meta.mode?;
     let len = meta.len?;
+    let mtime = meta.mtime?;
     (meta.kind == EntryKind::File
         && meta.owner == Some(uid)
         && mode & 0o022 == 0
         && mode & 0o100 != 0
         && len > 0)
         .then_some(Found {
+            home: String::new(),
             path: String::new(),
             uid,
             mode,
             len,
+            mtime,
         })
+}
+
+/// Whether a folder on the way to the helper is one only the account can
+/// change: a real directory (lstat does not follow a link), owned by the
+/// account, with no group or other write bit. Another party that could write
+/// into it could replace what is below it. O(1).
+fn trusted_dir(meta: &RemoteMetadata, uid: u32) -> bool {
+    meta.kind == EntryKind::Dir
+        && meta.owner == Some(uid)
+        && meta.mode.is_some_and(|mode| mode & 0o022 == 0)
+}
+
+/// The folders from the home down to the helper's own: six at most.
+fn folders(home: &str) -> [String; 6] {
+    let home = home.trim_end_matches('/');
+    let local = format!("{home}/.local");
+    let share = format!("{local}/share");
+    let tauminus = format!("{share}/tauminus");
+    let guard = format!("{tauminus}/guard");
+    let version = format!("{guard}/{HELPER_VERSION}");
+    [home.to_owned(), local, share, tauminus, guard, version]
+}
+
+/// Looks at the folders and then the file of the helper under `home` by
+/// lstat, one call each (seven in all), and says what the file is if all are
+/// as they must be. A link, another owner or a group or other write bit anywhere
+/// is no helper.
+async fn check_file(
+    sftp: &dyn crate::ports::SftpPort,
+    home: &str,
+    path: &str,
+    uid: u32,
+) -> Option<Found> {
+    for folder in folders(home) {
+        let meta = sftp.snapshot_metadata(&folder).await.ok()??;
+        if !trusted_dir(&meta, uid) {
+            return None;
+        }
+    }
+    let meta = sftp.snapshot_metadata(path).await.ok()??;
+    Some(Found {
+        home: home.to_owned(),
+        path: path.to_owned(),
+        ..trusted(&meta, uid)?
+    })
 }
 
 /// The line `tauminus-guard version` prints, as this app expects it.
@@ -179,8 +280,17 @@ impl SshHosts {
         let epoch = *link.mode.borrow();
         let gate = self.helpers.gate(&link.host);
         let _one_probe = gate.lock().await;
-        if let Some(Known(known)) = self.helpers.current(&link.host, &link.connection, epoch) {
-            return known;
+        match self.helpers.current(&link.host, &link.connection, epoch) {
+            Lookup::Fresh(Known(known)) => return known,
+            // A helper trusted for [`RECHECK_AFTER`]: its folders and file are
+            // looked at again, and a difference forgets it and asks again.
+            Lookup::Recheck(found) => {
+                if self.still_the_same(link, &found).await {
+                    self.helpers.touch(&link.host);
+                    return Some(found);
+                }
+            }
+            Lookup::Miss => {}
         }
         let found = tokio::time::timeout(PROBE_TIMEOUT, self.probe_helper(link))
             .await
@@ -202,11 +312,7 @@ impl SshHosts {
         // folder of the account. `$HOME` is used for the uid only.
         let home = sftp.canonicalize(".").await.ok()?;
         let path = helper_path(&home)?;
-        let meta = sftp.snapshot_metadata(&path).await.ok()??;
-        let found = Found {
-            path: path.clone(),
-            ..trusted(&meta, env.uid)?
-        };
+        let found = check_file(sftp.as_ref(), &home, &path, env.uid).await?;
         let request =
             ExecRequest::new(vec![path, "version".into()]).limited(VERSION_OUTPUT, PROBE_TIMEOUT);
         let command = super::remote_command(&request).ok()?;
@@ -236,11 +342,7 @@ impl SshHosts {
             let sftp = super::open_sftp(&channels.opens, OpenClass::Regular, &link.connection)
                 .await
                 .ok()?;
-            let meta = sftp.snapshot_metadata(&found.path).await.ok()??;
-            let now = Found {
-                path: found.path.clone(),
-                ..trusted(&meta, found.uid)?
-            };
+            let now = check_file(sftp.as_ref(), &found.home, &found.path, found.uid).await?;
             Some(now == *found)
         };
         let same = tokio::time::timeout(PROBE_TIMEOUT, same)
