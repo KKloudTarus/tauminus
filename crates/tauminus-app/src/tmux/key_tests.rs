@@ -3564,6 +3564,8 @@ mod agent {
             panic!("a marked session attaches on a PTY, never in control mode: {attached:?}");
         };
         assert!(rig.sessions.meta(session).unwrap().agent);
+        // The session itself carries the marker: a start made it.
+        assert!(attached.session_marked);
         assert_eq!(rig.host.state().shell_forwards, [false]);
         // The fill's own rule: no password is offered to a session so
         // flagged, and none is typed when the command is called directly.
@@ -3633,6 +3635,9 @@ mod agent {
             panic!("a session with a tagged pane attaches on a PTY: {attached:?}");
         };
         assert!(rig.sessions.meta(session).unwrap().agent);
+        // Protected by the pane's tag only: the session carries no marker, so it
+        // owns no record.
+        assert!(!attached.session_marked);
         assert_eq!(rig.host.state().shell_forwards.last(), Some(&false));
         let fill = crate::fill::tests::fill_over(Arc::clone(&rig.sessions)).await;
         assert!(matches!(

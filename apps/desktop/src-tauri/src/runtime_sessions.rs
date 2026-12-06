@@ -467,17 +467,23 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
             |attached| close_attached(&tmux, &sessions, attached),
         )
         .await?;
-    if let Some(monitor) = monitor {
-        let _ = monitor.await;
-    }
+    // Before anything is awaited: a stream flagged as an agent's holds its output
+    // for a screen model for 5 s, and the decision comes first.
     if let AttachedHow::Pty(session) = &attached.how {
         let _ = stream_id.set(*session);
+        // The key's own record, else the session's own marker. A tagged pane
+        // that moved into an ordinary session makes the stream protected, and
+        // owns nothing: see `StreamOwner`.
+        let owner = crate::agents::stream_owner(slot, attached.session_marked);
         if let Err(error) =
-            agents.enroll_stream(&sessions, &record_key, slot, *session, &stream_id, size)
+            agents.enroll_stream(&sessions, &record_key, owner, *session, &stream_id, size)
         {
             close_attached(&tmux, &sessions, &attached);
             return Err(error);
         }
+    }
+    if let Some(monitor) = monitor {
+        let _ = monitor.await;
     }
     attached_view(attached)
 }

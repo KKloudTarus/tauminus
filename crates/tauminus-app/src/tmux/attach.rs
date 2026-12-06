@@ -56,6 +56,13 @@ pub struct Attached {
     pub key: SessionKey,
     pub witness: u64,
     pub how: AttachedHow,
+    /// The session itself carries `TAUMINUS_AGENT`: a start made it, by this app
+    /// or an earlier run. This is the one fact that lets a PTY stream of the
+    /// session own a record by the session's key. A session that is protected as
+    /// an agent's only because a tagged pane sits in it (a pane moved in from
+    /// another session) is not marked: it owns nothing, and the pane's own
+    /// record, if it has one, keeps following the pane.
+    pub session_marked: bool,
 }
 
 /// What a create got to, which outlives the call: a cancellation drops the
@@ -462,12 +469,21 @@ impl TmuxSessions {
         let marks = access
             .agent_marks(&login.host, connection, &identity)
             .await?;
+        let session_marked = marks.session;
         let request = AttachRequest {
             agent: request.agent || marks.agent(),
             ..request
         };
         match self
-            .attach_probed(connection, login, request, probe, topology, sink)
+            .attach_probed(
+                connection,
+                login,
+                request,
+                probe,
+                session_marked,
+                topology,
+                sink,
+            )
             .await
         {
             Err(
@@ -500,12 +516,17 @@ impl TmuxSessions {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one attach and what its probe and its marks found"
+    )]
     async fn attach_probed(
         &self,
         connection: &Arc<dyn SshConnection>,
         login: &Login,
         request: AttachRequest,
         probe: tauminus_domain::Probe,
+        session_marked: bool,
         topology: impl TopologySink,
         sink: impl OutputSink,
     ) -> Result<Attached, TmuxError> {
@@ -518,6 +539,7 @@ impl TmuxSessions {
             key: request.key.clone(),
             witness: probe.created,
             how,
+            session_marked,
         };
         // An agent session is one terminal: tmux's own client carries it.
         if !request.agent

@@ -180,6 +180,29 @@ pub(crate) const PROCESS_EVERY: std::time::Duration = std::time::Duration::from_
 /// What a journal reader waits before it opens its stream again, and the longer
 /// wait after the host refused it.
 pub(crate) const JOURNAL_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Who owns the stream of a PTY attach: the record of the session's key if it
+/// has one, the session's own marker if a start made the session, and nobody
+/// otherwise. `marked` is the session's `TAUMINUS_AGENT`, never a pane's tag.
+pub(crate) fn stream_owner(slot: Option<AttachSlot>, marked: bool) -> StreamOwner {
+    match slot {
+        Some(slot) => StreamOwner::Record(slot),
+        None if marked => StreamOwner::MarkedSession,
+        None => StreamOwner::Neither,
+    }
+}
+
+/// What a stream of an agent session owns, which is decided by the session it
+/// shows and never by a tag or a marker found on a pane inside it.
+pub(crate) enum StreamOwner {
+    /// The session's key has a record, and this slot was reserved for the stream.
+    Record(AttachSlot),
+    /// The session itself carries `TAUMINUS_AGENT` and has no record (the app
+    /// restarted): it gets one bare row.
+    MarkedSession,
+    /// Protected as an agent's, and owns nothing.
+    Neither,
+}
 /// A host that refused the stream (no verified helper) is asked this many times
 /// more rarely than one whose link dropped.
 const JOURNAL_REFUSED_FACTOR: u32 = 12;
@@ -244,15 +267,25 @@ impl AgentsState {
     /// An attached stream of an agent session joins the record's lifecycle:
     /// the row shows it attached, the pane's screen reports its status, and
     /// when the stream ends the row stays, detached and stale. A session that
-    /// is not an agent's is no business of the records. An agent session the
-    /// app has no record of (found by its marker after a restart) gets one,
-    /// with no agent known. `slot` is the stream reserved before it opened;
-    /// the cap was enforced then.
+    /// is not an agent's is no business of the records.
+    ///
+    /// A stream owns a record only by the session's own key, and `owner` says
+    /// how: [`StreamOwner::Record`] (the key has a record, from a start or an
+    /// earlier discovery, and a slot was reserved for the stream) or
+    /// [`StreamOwner::MarkedSession`] (the session itself carries
+    /// `TAUMINUS_AGENT`, so a start made it, and no record is left of it after a
+    /// restart: it gets one bare row, with no agent known). Anything else is
+    /// [`StreamOwner::Neither`]: tmux's own client on a PTY shows every pane of
+    /// a session and cannot be bound to one, so a session that is protected only
+    /// because a tagged pane moved into it owns no record and feeds none, and
+    /// the pane's own record keeps following the pane. Its stream keeps the
+    /// agent protections (no fill, no forwarding) and its output is released
+    /// from the hold that waits for a screen model.
     pub(crate) fn enroll_stream(
         &self,
         manager: &tauminus_app::SessionManager,
         key: &SessionKey,
-        slot: Option<AttachSlot>,
+        owner: StreamOwner,
         session: SessionId,
         stream: &tauminus_app::agents::StreamHandle,
         size: TerminalSize,
@@ -260,14 +293,19 @@ impl AgentsState {
         if !manager.meta(session).is_ok_and(|meta| meta.agent) {
             return Ok(());
         }
-        let slot = if let Some(slot) = slot {
-            slot
-        } else {
-            match self.sessions.discovered(key.clone(), None, None, None) {
-                Ok(()) | Err(AgentError::Duplicate) => {}
-                Err(error) => return Err(error.into()),
+        let slot = match owner {
+            StreamOwner::Record(slot) => slot,
+            StreamOwner::MarkedSession => {
+                match self.sessions.discovered(key.clone(), None, None, None) {
+                    Ok(()) | Err(AgentError::Duplicate) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                self.sessions.reserve(key)?
             }
-            self.sessions.reserve(key)?
+            StreamOwner::Neither => {
+                let _ = manager.set_tap(session, tauminus_app::TapKind::Agent, None);
+                return Ok(());
+            }
         };
         self.sessions
             .stream_started(slot, session, stream, &*self.screens, size)?;

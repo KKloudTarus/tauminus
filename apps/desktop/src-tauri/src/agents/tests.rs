@@ -1870,7 +1870,7 @@ mod runtime {
             .enroll_stream(
                 &manager,
                 key,
-                Some(slot),
+                StreamOwner::Record(slot),
                 session,
                 stream_id,
                 TerminalSize::new(100, 30).unwrap(),
@@ -2240,6 +2240,114 @@ mod runtime {
         drop(feed);
     }
 
+    /// A sink that keeps what it is shown.
+    #[derive(Clone, Default)]
+    struct Seen(Arc<Mutex<Vec<u8>>>);
+
+    impl Seen {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl tauminus_app::ports::OutputSink for Seen {
+        fn send_output(&self, batch: Vec<u8>) -> Result<(), tauminus_app::ports::SinkClosed> {
+            self.0.lock().unwrap().extend(batch);
+            Ok(())
+        }
+        fn send_exit(&self, _code: Option<u32>) {}
+    }
+
+    const PROMPT: &str = "\u{1b}[2J\u{1b}[HDo you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n\r\n Esc to cancel\r\n";
+
+    /// The agent session A has a record R. Its pane was moved into the ordinary
+    /// session B, and B is closed and opened again: B is a protected PTY (an agent's
+    /// stream, no fill) that shows many panes, so it owns no record by B's key
+    /// and feeds none. R, which follows the live pane through the control path,
+    /// is not overwritten by B's PTY, and no row is made for B. B's output is not
+    /// held for a screen model that is not coming. A session that a start made
+    /// (it carries the marker itself) still gets its one row after a restart.
+    #[test]
+    fn a_session_protected_only_by_a_moved_pane_owns_no_record_and_a_marked_one_gets_one() {
+        let (app, _scratch, _tmux, events) = app("agent-moved-session");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let size = TerminalSize::new(100, 30).unwrap();
+        // R follows its live pane.
+        let (_pane_feed, pane) = attach_agent_stream(&app, &key);
+        assert_eq!(state.sessions.rows()[0].attached, Some(pane));
+
+        // B: an ordinary session with the moved pane in it, opened again. It has
+        // no record and carries no marker of its own.
+        let other = SessionKey::new(
+            key.host.clone(),
+            key.instance.clone(),
+            RuntimeId::parse("$9").unwrap(),
+        );
+        assert!(!state.sessions.is_agent(&other));
+        let owner = stream_owner(None, false);
+        assert!(matches!(owner, StreamOwner::Neither));
+        let seen = Seen::default();
+        let (to_app, protected, stream_id) = begin_agent_stream(&app, seen.clone());
+        assert!(manager.meta(protected).unwrap().agent);
+        state
+            .enroll_stream(&manager, &other, owner, protected, &stream_id, size)
+            .unwrap();
+        to_app
+            .try_send(tauminus_app::ports::TerminalEvent::Output(
+                PROMPT.as_bytes().to_vec(),
+            ))
+            .unwrap();
+        // Shown at once: not held for a screen model that is not coming.
+        for _ in 0..100 {
+            if seen.text().contains("Do you want to proceed") {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(10));
+        }
+        assert!(seen.text().contains("Do you want to proceed"), "held");
+        // One row, R's, still on its live pane, and the prompt B shows is not R's.
+        let rows = state.sessions.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, key);
+        assert_eq!(rows[0].attached, Some(pane));
+        assert_ne!(rows[0].state.activity(), Activity::NeedsInput);
+
+        // A session a start made: the marker is the session's own. No record is
+        // left after a restart, so it gets its one row.
+        let made = SessionKey::new(
+            key.host.clone(),
+            key.instance.clone(),
+            RuntimeId::parse("$10").unwrap(),
+        );
+        assert!(matches!(
+            stream_owner(None, true),
+            StreamOwner::MarkedSession
+        ));
+        let (_feed, marked, marked_stream) = begin_agent_stream(&app, Quiet);
+        state
+            .enroll_stream(
+                &manager,
+                &made,
+                stream_owner(None, true),
+                marked,
+                &marked_stream,
+                size,
+            )
+            .unwrap();
+        assert_eq!(state.sessions.rows().len(), 2);
+        assert!(state.sessions.is_agent(&made));
+        assert!(!state.sessions.is_agent(&other));
+    }
+
     /// A view that closed ends the session without a word to the sink: the
     /// row detaches through the refused output, with the real pump.
     #[test]
@@ -2312,7 +2420,7 @@ mod runtime {
             .enroll_stream(
                 &manager,
                 &key,
-                None,
+                StreamOwner::Neither,
                 open(false),
                 &tauminus_app::agents::StreamHandle::default(),
                 size,
@@ -2323,7 +2431,7 @@ mod runtime {
             .enroll_stream(
                 &manager,
                 &key,
-                None,
+                StreamOwner::MarkedSession,
                 open(true),
                 &tauminus_app::agents::StreamHandle::default(),
                 size,
