@@ -93,7 +93,7 @@ fn hook_events_map_to_the_evidence_of_adr_0037() {
 
 #[test]
 fn a_stream_becomes_evidence_with_the_position_after_each_line() {
-    let mut decoder = Decoder::new(watched(&[AGENT]), None);
+    let mut decoder = Decoder::new(HostRef::Local, watched(&[AGENT]), None);
     let first = event(AGENT, 1, "SessionStart");
     let second = event(AGENT, 2, "UserPromptSubmit");
     let text = format!(
@@ -126,7 +126,7 @@ fn a_stream_becomes_evidence_with_the_position_after_each_line() {
 #[test]
 fn a_truncated_last_line_is_skipped_and_read_again_when_complete() {
     let start = header(1).len();
-    let mut decoder = Decoder::new(watched(&[AGENT]), Some(at(1, start)));
+    let mut decoder = Decoder::new(HostRef::Local, watched(&[AGENT]), Some(at(1, start)));
     let line = event(AGENT, 1, "Stop");
     let (head, tail) = line.split_at(20);
     // Within one stream the rest completes it.
@@ -138,7 +138,7 @@ fn a_truncated_last_line_is_skipped_and_read_again_when_complete() {
 
     // A stream that ends inside a line: the next one starts at the stored
     // offset, and the whole line is read once.
-    let mut decoder = Decoder::new(watched(&[AGENT]), Some(at(1, start)));
+    let mut decoder = Decoder::new(HostRef::Local, watched(&[AGENT]), Some(at(1, start)));
     let cut = feed(&mut decoder, &format!("{{\"start\":\"continue\"}}\n{head}"));
     assert_eq!(cut, []);
     decoder.begin();
@@ -156,7 +156,7 @@ fn a_truncated_last_line_is_skipped_and_read_again_when_complete() {
 #[test]
 fn a_long_line_or_an_unknown_key_is_dropped_and_counted() {
     let start = header(1).len();
-    let mut decoder = Decoder::new(watched(&[AGENT]), Some(at(1, start)));
+    let mut decoder = Decoder::new(HostRef::Local, watched(&[AGENT]), Some(at(1, start)));
     let long = format!("{}\n", "x".repeat(MAX_LINE));
     let stranger = event(OTHER, 1, "SessionStart");
     let malformed = "{\"agent\":1}\n";
@@ -182,7 +182,7 @@ fn a_long_line_or_an_unknown_key_is_dropped_and_counted() {
         }]
     );
     // A line of exactly the limit is read.
-    let mut decoder = Decoder::new(watched(&[AGENT]), Some(at(1, start)));
+    let mut decoder = Decoder::new(HostRef::Local, watched(&[AGENT]), Some(at(1, start)));
     let padded = format!(
         "{{\"agent\":\"{AGENT}\",\"seq\":1,\"ms\":0,\"event\":\"Stop\",\"tool\":\"{}\"}}\n",
         "t".repeat(MAX_LINE - 85)
@@ -198,7 +198,7 @@ fn a_long_line_or_an_unknown_key_is_dropped_and_counted() {
 #[test]
 fn a_repeated_number_is_dropped_and_a_skipped_one_is_a_gap() {
     let start = header(1).len();
-    let mut decoder = Decoder::new(watched(&[AGENT]), Some(at(1, start)));
+    let mut decoder = Decoder::new(HostRef::Local, watched(&[AGENT]), Some(at(1, start)));
     let text = format!(
         "{{\"start\":\"continue\"}}\n{}{}{}",
         event(AGENT, 1, "SessionStart"),
@@ -225,7 +225,7 @@ fn a_repeated_number_is_dropped_and_a_skipped_one_is_a_gap() {
 #[test]
 fn a_forged_number_is_dropped_and_never_freezes_the_launch() {
     use tauminus_domain::agent_status::{MAX_FIRST_SEQ, MAX_SEQ_JUMP};
-    let mut decoder = Decoder::new(watched(&[AGENT]), None);
+    let mut decoder = Decoder::new(HostRef::Local, watched(&[AGENT]), None);
     let text = format!(
         "{{\"start\":\"continue\"}}\n{}{}{}{}",
         header(1),
@@ -270,7 +270,7 @@ fn a_forged_number_is_dropped_and_never_freezes_the_launch() {
 
     // A launch's first line is bounded too, and the bound is the same on both
     // sides of a journal restart, which forgets the numbers.
-    let mut fresh = Decoder::new(watched(&[OTHER]), None);
+    let mut fresh = Decoder::new(HostRef::Local, watched(&[OTHER]), None);
     let first = feed(
         &mut fresh,
         &format!(
@@ -312,7 +312,7 @@ fn a_forged_number_is_dropped_and_never_freezes_the_launch() {
 #[test]
 fn after_a_restart_the_first_line_of_a_launch_is_its_baseline_at_any_number() {
     use tauminus_domain::agent_status::MAX_SEQ_JUMP;
-    let mut decoder = Decoder::new(watched(&[AGENT]), None);
+    let mut decoder = Decoder::new(HostRef::Local, watched(&[AGENT]), None);
     feed(
         &mut decoder,
         &format!(
@@ -366,7 +366,7 @@ fn after_a_restart_the_first_line_of_a_launch_is_its_baseline_at_any_number() {
     assert!(matches!(real[0], JournalItem::Evidence { .. }), "{real:?}");
 
     // A launch's baseline is its own: another launch takes one too.
-    let mut two = Decoder::new(watched(&[AGENT, OTHER]), None);
+    let mut two = Decoder::new(HostRef::Local, watched(&[AGENT, OTHER]), None);
     two.begin();
     let items = feed(
         &mut two,
@@ -387,7 +387,7 @@ fn after_a_restart_the_first_line_of_a_launch_is_its_baseline_at_any_number() {
     // What a forger gains by timing a line right after a real break: it can be the
     // baseline, and the real lines after it are then repeats. This is the known
     // limit: the same user can write the journal, and the status is advisory.
-    let mut timed = Decoder::new(watched(&[AGENT]), None);
+    let mut timed = Decoder::new(HostRef::Local, watched(&[AGENT]), None);
     timed.begin();
     let items = feed(
         &mut timed,
@@ -426,7 +426,7 @@ fn after_a_restart_the_first_line_of_a_launch_is_its_baseline_at_any_number() {
 #[test]
 fn a_rotation_resets_the_offset_and_a_restart_forgets_the_numbers() {
     let start = header(1).len();
-    let mut decoder = Decoder::new(watched(&[AGENT]), Some(at(1, start)));
+    let mut decoder = Decoder::new(HostRef::Local, watched(&[AGENT]), Some(at(1, start)));
     let text = format!(
         "{{\"start\":\"continue\"}}\n{}{}{}",
         event(AGENT, 5, "SessionStart"),
@@ -453,7 +453,7 @@ fn a_rotation_resets_the_offset_and_a_restart_forgets_the_numbers() {
 
 #[test]
 fn a_restart_while_following_forgets_the_position_and_the_numbers() {
-    let mut decoder = Decoder::new(watched(&[AGENT]), None);
+    let mut decoder = Decoder::new(HostRef::Local, watched(&[AGENT]), None);
     let text = format!(
         "{{\"start\":\"restart\"}}\n{}{}{{\"caught_up\":true}}\n",
         header(1),
@@ -687,12 +687,12 @@ async fn a_full_channel_holds_the_reader_back_and_never_the_host() {
 /// a row.
 #[test]
 fn the_events_of_a_key_watched_later_are_kept_in_order_within_the_caps() {
-    use crate::journal::{KEPT_IN_ALL, KEPT_PER_KEY};
+    use crate::journal::KEPT_PER_KEY;
     let watched = Watched::default();
-    let mut decoder = Decoder::new(watched.clone(), None);
+    let mut decoder = Decoder::new(host(), watched.clone(), None);
     let mut items = feed(&mut decoder, "{\"start\":\"continue\"}\n");
     items.extend(feed(&mut decoder, "{\"generation\":1,\"created_ms\":1}\n"));
-    // More than a key may keep, then another key's.
+    // More than a key may keep, then the prompt.
     for seq in 1..=(KEPT_PER_KEY as u64 + 10) {
         items.extend(feed(&mut decoder, &event(OTHER, seq, "UserPromptSubmit")));
     }
@@ -702,29 +702,50 @@ fn the_events_of_a_key_watched_later_are_kept_in_order_within_the_caps() {
         "nothing reaches a row for an unwatched key"
     );
     assert!(watched.kept() <= KEPT_PER_KEY);
-    let taken = watched.watch_and_take(&token(OTHER));
-    assert_eq!(taken.len(), KEPT_PER_KEY);
-    // Oldest first, the newest kept, and the last is the permission request.
-    let seqs: Vec<u64> = taken
-        .iter()
-        .map(|e| match e {
-            Evidence::Hook(stamp, _) => stamp.seq,
-            _ => 0,
-        })
-        .collect();
+    let taken = watched.watch_and_take(&host(), &token(OTHER));
+    // The cap dropped the oldest, and the row is told.
+    assert_eq!(taken.first(), Some(&Replay::Gap));
+    assert_eq!(taken.len(), KEPT_PER_KEY + 1);
+    let seqs = seqs_of(&taken);
     assert!(seqs.windows(2).all(|w| w[0] < w[1]));
     assert_eq!(*seqs.last().unwrap(), 99);
     assert_eq!(watched.kept(), 0);
     // Once watched, a line is accepted as before.
     let more = feed(&mut decoder, &event(OTHER, 100, "Stop"));
     assert_eq!(more.len(), 1);
+    // A forgotten key keeps nothing.
+    decoder.feed(event(AGENT, 1, "Stop").as_bytes(), &mut Vec::new());
+    assert_eq!(watched.kept(), 1);
+    watched.forget(&token(AGENT));
+    assert_eq!(watched.watch_and_take(&host(), &token(AGENT)).len(), 0);
+}
 
-    // The whole store is bounded across keys.
-    let mut keys = Vec::new();
-    for n in 0..40_u8 {
-        keys.push(LaunchToken::from_bytes([n; 16]));
-    }
-    for round in 0..40 {
+fn seqs_of(taken: &[Replay]) -> Vec<u64> {
+    taken
+        .iter()
+        .filter_map(|item| match item {
+            Replay::Evidence(Evidence::Hook(stamp, _)) => Some(stamp.seq),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Nothing ages out: the blocked agent's prompt is still there when the agent is
+/// restored long after, and the cap that bounds a host does not push it out for
+/// agents that write more: the key with the most events gives up its oldest first.
+#[test]
+fn a_blocked_agents_prompt_survives_other_agents_chatter() {
+    use crate::journal::{KEPT_PER_HOST, KEPT_PER_KEY};
+    let watched = Watched::default();
+    let mut decoder = Decoder::new(host(), watched.clone(), None);
+    feed(&mut decoder, "{\"start\":\"continue\"}\n");
+    feed(&mut decoder, &header(1));
+    feed(&mut decoder, &event(OTHER, 1, "PermissionRequest"));
+    // Far more than a host keeps, from 40 other agents that are never restored.
+    let keys: Vec<LaunchToken> = (0..40_u8)
+        .map(|n| LaunchToken::from_bytes([n; 16]))
+        .collect();
+    for round in 0..(KEPT_PER_KEY as u64) {
         for key in &keys {
             let line = format!(
                 "{{\"agent\":\"{key}\",\"seq\":{},\"ms\":1,\"event\":\"Stop\"}}\n",
@@ -733,8 +754,81 @@ fn the_events_of_a_key_watched_later_are_kept_in_order_within_the_caps() {
             decoder.feed(line.as_bytes(), &mut Vec::new());
         }
     }
-    assert!(watched.kept() <= KEPT_IN_ALL);
-    // A forgotten key keeps nothing.
-    watched.forget(&keys[0]);
-    assert_eq!(watched.watch_and_take(&keys[0]).len(), 0);
+    assert!(watched.kept_on(&host()) <= KEPT_PER_HOST);
+    assert!(watched.kept() <= KEPT_PER_HOST);
+    let taken = watched.watch_and_take(&host(), &token(OTHER));
+    assert_eq!(taken.len(), 1, "the blocked agent lost nothing: {taken:?}");
+    assert_eq!(seqs_of(&taken), [1]);
+    // Every chatty key still has events, none was emptied by the cap.
+    for key in &keys {
+        assert_ne!(watched.watch_and_take(&host(), key).len(), 0);
+    }
+}
+
+/// What one host's journal wrote for a key is not given to the key on another
+/// host, and each host has its own cap.
+#[test]
+fn kept_events_belong_to_the_host_whose_journal_wrote_them() {
+    use crate::journal::KEPT_PER_HOST;
+    let watched = Watched::default();
+    let other_host = HostRef::Saved(HostId::parse("db").unwrap());
+    let mut on_web = Decoder::new(host(), watched.clone(), None);
+    let mut on_db = Decoder::new(other_host.clone(), watched.clone(), None);
+    for decoder in [&mut on_web, &mut on_db] {
+        feed(decoder, "{\"start\":\"continue\"}\n");
+        feed(decoder, &header(1));
+    }
+    feed(&mut on_web, &event(OTHER, 1, "PermissionRequest"));
+    assert_eq!(watched.kept_on(&other_host), 0);
+    assert!(
+        watched
+            .watch_and_take(&other_host, &token(OTHER))
+            .is_empty(),
+        "web's line is not db's"
+    );
+    // The key was watched by that call: db's later lines are accepted, web's kept
+    // line was not taken.
+    assert_eq!(watched.kept_on(&host()), 1);
+    // A host that fills its cap does not push out another host's events.
+    let watched = Watched::default();
+    let mut on_web = Decoder::new(host(), watched.clone(), None);
+    let mut on_db = Decoder::new(other_host.clone(), watched.clone(), None);
+    for decoder in [&mut on_web, &mut on_db] {
+        feed(decoder, "{\"start\":\"continue\"}\n");
+        feed(decoder, &header(1));
+    }
+    feed(&mut on_db, &event(OTHER, 1, "PermissionRequest"));
+    for n in 0..=255_u8 {
+        for round in 1..=3_u64 {
+            let key = LaunchToken::from_bytes([n, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            let line =
+                format!("{{\"agent\":\"{key}\",\"seq\":{round},\"ms\":1,\"event\":\"Stop\"}}\n");
+            on_web.feed(line.as_bytes(), &mut Vec::new());
+        }
+    }
+    assert!(watched.kept_on(&host()) <= KEPT_PER_HOST);
+    assert_eq!(watched.kept_on(&other_host), 1);
+}
+
+/// Events that straddle a verified restart of the journal come back with the
+/// restart between them, so the events after it get a baseline of their own.
+#[test]
+fn a_restart_of_the_journal_is_marked_between_the_kept_events() {
+    let watched = Watched::default();
+    let mut decoder = Decoder::new(host(), watched.clone(), None);
+    feed(&mut decoder, "{\"start\":\"continue\"}\n");
+    feed(&mut decoder, &header(1));
+    feed(&mut decoder, &event(OTHER, 3000, "UserPromptSubmit"));
+    // A key with nothing kept gets no marker, and two restarts in a row make one.
+    let items = feed(&mut decoder, "{\"start\":\"restart\"}\n");
+    assert_eq!(items, [JournalItem::Restarted]);
+    feed(&mut decoder, "{\"start\":\"restart\"}\n");
+    feed(&mut decoder, &header(2));
+    feed(&mut decoder, &event(OTHER, 9000, "PermissionRequest"));
+    let taken = watched.watch_and_take(&host(), &token(OTHER));
+    assert_eq!(taken.len(), 3, "{taken:?}");
+    assert!(matches!(taken[0], Replay::Evidence(_)));
+    assert_eq!(taken[1], Replay::Restarted);
+    assert!(matches!(taken[2], Replay::Evidence(_)));
+    assert_eq!(seqs_of(&taken), [3000, 9000]);
 }

@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Deserialize;
-use tauminus_app::ports::{AgentEventSource, EventSourceError, JournalItem};
+use tauminus_app::ports::{AgentEventSource, EventSourceError, JournalItem, Replay};
 use tauminus_domain::HostRef;
 use tauminus_domain::agent_journal::{
     CAUGHT_UP, EVIDENCE_CAPACITY, MAX_LINE, Position, START_CONTINUE, START_RESTART,
@@ -55,29 +55,89 @@ pub fn journal_channel() -> (mpsc::Sender<JournalItem>, mpsc::Receiver<JournalIt
     mpsc::channel(EVIDENCE_CAPACITY)
 }
 
-/// The most hook events kept for one launch key that is not watched yet, the most
-/// kept in all, and how long one is kept. A key that is watched later gets what is
-/// kept for it, so an agent restored after the reader passed its events does not
-/// wait for another to arrive.
+/// The most hook events kept for one launch key that is not watched yet, and the
+/// most kept for one host. A key that is watched later gets what is kept for it,
+/// so an agent restored after the reader passed its events does not wait for
+/// another to arrive. There is no age limit: the caps bound the memory, and an
+/// agent blocked at a prompt for an hour is still blocked when it is restored.
 pub const KEPT_PER_KEY: usize = 64;
-pub const KEPT_IN_ALL: usize = 512;
-pub const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+pub const KEPT_PER_HOST: usize = 512;
 
-/// The agent keys this device watches on one host, and the hook events the reader
-/// passed for keys it did not watch, kept within [`KEPT_IN_ALL`] events,
-/// [`KEPT_PER_KEY`] for a key and [`KEPT_FOR`]. The launcher adds a key before the
+/// The agent keys this device watches, and the hook events the reader passed for
+/// keys it did not watch, kept per host and key within [`KEPT_PER_KEY`] events
+/// for a key and [`KEPT_PER_HOST`] for a host. Over the host's cap, the oldest
+/// event of the key with the most events goes first, so agents that write a lot
+/// cannot push out the one that is blocked. The launcher adds a key before the
 /// agent starts, so its first event is never unknown; a key verified after a
 /// restart is added with [`Watched::watch_and_take`], which gives back what the
-/// reader saw of it, in order, and the same lock decides for each line whether it is
-/// watched or kept, so no line falls between the two. An event for a key that is
-/// never watched is never accepted into a row: it only waits here and ages out.
+/// reader saw of it on that host, in order, with a [`Replay::Restarted`] at each
+/// verified restart of the journal in between, and the same lock decides for each
+/// line whether it is watched or kept, so no line falls between the two. An event
+/// for a key that is never watched is never accepted into a row: it only waits
+/// here.
 #[derive(Debug, Clone, Default)]
 pub struct Watched(Arc<Mutex<WatchState>>);
 
 #[derive(Debug, Default)]
 struct WatchState {
     keys: HashSet<LaunchToken>,
-    kept: std::collections::VecDeque<(std::time::Instant, LaunchToken, Evidence)>,
+    kept: HashMap<(HostRef, LaunchToken), Kept>,
+    /// Counts the keys that began to be kept, so a tie is broken by age.
+    began: u64,
+}
+
+#[derive(Debug)]
+struct Kept {
+    items: std::collections::VecDeque<Replay>,
+    /// When the key began to be kept: the order among keys of one size.
+    since: u64,
+    /// An event of the key was dropped to a cap.
+    lost: bool,
+}
+
+impl Kept {
+    fn push(&mut self, item: Replay) {
+        if self.items.len() >= KEPT_PER_KEY {
+            self.items.pop_front();
+            self.lost = true;
+        }
+        self.items.push_back(item);
+    }
+}
+
+impl WatchState {
+    /// Brings `host` within [`KEPT_PER_HOST`]: the oldest event of the key with
+    /// the most events goes, and the key says it lost one. O(keys of the host)
+    /// per event dropped.
+    fn trim(&mut self, host: &HostRef) {
+        loop {
+            let total: usize = self
+                .kept
+                .iter()
+                .filter(|((of, _), _)| of == host)
+                .map(|(_, kept)| kept.items.len())
+                .sum();
+            if total <= KEPT_PER_HOST {
+                return;
+            }
+            let Some(biggest) = self
+                .kept
+                .iter()
+                .filter(|((of, _), _)| of == host)
+                .max_by_key(|(_, kept)| (kept.items.len(), std::cmp::Reverse(kept.since)))
+                .map(|(key, _)| key.clone())
+            else {
+                return;
+            };
+            if let Some(kept) = self.kept.get_mut(&biggest) {
+                kept.items.pop_front();
+                kept.lost = true;
+                if kept.items.is_empty() {
+                    self.kept.remove(&biggest);
+                }
+            }
+        }
+    }
 }
 
 impl Watched {
@@ -89,29 +149,27 @@ impl Watched {
         self.state().keys.insert(agent);
     }
 
-    /// Watches `agent` and returns the events kept for it, oldest first.
+    /// Watches `agent` and returns what the reader of `host` kept for it, oldest
+    /// first.
     #[must_use]
-    pub fn watch_and_take(&self, agent: &LaunchToken) -> Vec<Evidence> {
+    pub fn watch_and_take(&self, host: &HostRef, agent: &LaunchToken) -> Vec<Replay> {
         let mut state = self.state();
         state.keys.insert(agent.clone());
-        let now = std::time::Instant::now();
-        let mut taken = Vec::new();
-        state.kept.retain(|(at, key, evidence)| {
-            if key != agent {
-                return true;
-            }
-            if now.duration_since(*at) < KEPT_FOR {
-                taken.push(*evidence);
-            }
-            false
-        });
+        let Some(kept) = state.kept.remove(&(host.clone(), agent.clone())) else {
+            return Vec::new();
+        };
+        let mut taken = Vec::with_capacity(kept.items.len() + 1);
+        if kept.lost {
+            taken.push(Replay::Gap);
+        }
+        taken.extend(kept.items);
         taken
     }
 
     pub fn forget(&self, agent: &LaunchToken) {
         let mut state = self.state();
         state.keys.remove(agent);
-        state.kept.retain(|(_, key, _)| key != agent);
+        state.kept.retain(|(_, key), _| key != agent);
     }
 
     #[must_use]
@@ -119,9 +177,14 @@ impl Watched {
         self.state().keys.contains(agent)
     }
 
-    /// Whether `agent` is watched; when it is not, keeps `evidence` for it, in
-    /// the same step. O([`KEPT_IN_ALL`]).
-    fn accepts_or_keeps(&self, agent: &LaunchToken, evidence: Option<Evidence>) -> bool {
+    /// Whether `agent` is watched; when it is not, keeps `evidence` for it on
+    /// `host`, in the same step. O(keys of the host).
+    fn accepts_or_keeps(
+        &self,
+        host: &HostRef,
+        agent: &LaunchToken,
+        evidence: Option<Evidence>,
+    ) -> bool {
         let mut state = self.state();
         if state.keys.contains(agent) {
             return true;
@@ -129,31 +192,61 @@ impl Watched {
         let Some(evidence) = evidence else {
             return false;
         };
-        let now = std::time::Instant::now();
-        while state
+        let state = &mut *state;
+        let began = state.began;
+        let kept = state
             .kept
-            .front()
-            .is_some_and(|(at, _, _)| now.duration_since(*at) >= KEPT_FOR)
-        {
-            state.kept.pop_front();
+            .entry((host.clone(), agent.clone()))
+            .or_insert_with(|| Kept {
+                items: std::collections::VecDeque::new(),
+                since: began,
+                lost: false,
+            });
+        if kept.items.is_empty() {
+            state.began += 1;
         }
-        let of_key = state.kept.iter().filter(|(_, key, _)| key == agent).count();
-        if of_key >= KEPT_PER_KEY
-            && let Some(at) = state.kept.iter().position(|(_, key, _)| key == agent)
-        {
-            state.kept.remove(at);
-        }
-        if state.kept.len() >= KEPT_IN_ALL {
-            state.kept.pop_front();
-        }
-        state.kept.push_back((now, agent.clone(), evidence));
+        kept.push(Replay::Evidence(evidence));
+        state.trim(host);
         false
+    }
+
+    /// The journal of `host` restarted (a verified break): each key with events
+    /// kept on that host marks the place, so the events after it get a baseline
+    /// of their own. O(keys of the host).
+    fn mark_restart(&self, host: &HostRef) {
+        let mut state = self.state();
+        for ((of, _), kept) in &mut state.kept {
+            if of == host
+                && kept
+                    .items
+                    .back()
+                    .is_some_and(|last| *last != Replay::Restarted)
+            {
+                kept.push(Replay::Restarted);
+            }
+        }
+        state.trim(host);
     }
 
     /// How many events are kept for keys that are not watched.
     #[must_use]
     pub fn kept(&self) -> usize {
-        self.state().kept.len()
+        self.state()
+            .kept
+            .values()
+            .map(|kept| kept.items.len())
+            .sum()
+    }
+
+    /// How many events are kept on `host`.
+    #[must_use]
+    pub fn kept_on(&self, host: &HostRef) -> usize {
+        self.state()
+            .kept
+            .iter()
+            .filter(|((of, _), _)| of == host)
+            .map(|(_, kept)| kept.items.len())
+            .sum()
     }
 }
 
@@ -234,6 +327,7 @@ pub fn hook_report(event: &str, kind: Option<&str>) -> Option<HookReport> {
 /// each agent's last number across streams.
 #[derive(Debug)]
 pub struct Decoder {
+    host: HostRef,
     watched: Watched,
     dropped: Arc<Dropped>,
     position: Option<Position>,
@@ -255,10 +349,11 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// `from` is the stored position, if any.
+    /// Reads the journal of `host`. `from` is the stored position, if any.
     #[must_use]
-    pub fn new(watched: Watched, from: Option<Position>) -> Self {
+    pub fn new(host: HostRef, watched: Watched, from: Option<Position>) -> Self {
         Self {
+            host,
             watched,
             dropped: Arc::default(),
             position: from,
@@ -353,6 +448,7 @@ impl Decoder {
             // the first well-formed line of each launch is its new baseline.
             self.resync = true;
             self.baselined.clear();
+            self.watched.mark_restart(&self.host);
             out.push(JournalItem::Restarted);
             return;
         }
@@ -400,7 +496,7 @@ impl Decoder {
                 report,
             )
         });
-        if !self.watched.accepts_or_keeps(&agent, kept) {
+        if !self.watched.accepts_or_keeps(&self.host, &agent, kept) {
             Dropped::count(&self.dropped.unknown_agent);
             return;
         }
@@ -493,8 +589,8 @@ impl JournalReader {
     #[must_use]
     pub fn new(host: HostRef, watched: Watched, from: Option<Position>) -> Self {
         Self {
+            decoder: Decoder::new(host.clone(), watched, from),
             host,
-            decoder: Decoder::new(watched, from),
         }
     }
 

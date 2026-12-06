@@ -118,7 +118,7 @@ use tokio::time::Instant;
 use crate::host_links::LinkStatus;
 use crate::ports::{
     AgentRuntime, AgentRuntimeError, AgentStart, JournalItem, OutputSink, PaneSignal, ProcessCheck,
-    ProcessTarget, ProcessVerdict, ScreenModel, SinkClosed,
+    ProcessTarget, ProcessVerdict, Replay, ScreenModel, SinkClosed,
 };
 use crate::session::{SessionManager, TapKind};
 
@@ -1197,6 +1197,59 @@ impl AgentSessions {
                 });
             }
             JournalItem::CaughtUp { .. } => {}
+        }
+    }
+
+    /// Gives the row of the launch `agent` on `host` what the reader of the
+    /// journal kept for it before it was watched, in order: each event as a
+    /// live line, a [`Replay::Restarted`] as a verified break of the journal
+    /// (the events after it have a baseline of their own, as for an event
+    /// held for a launch with no record), and a [`Replay::Gap`] as a lost
+    /// stretch. A launch with no record yet keeps them in the pending store,
+    /// which applies them when the record exists.
+    pub fn replay(&self, host: &HostRef, agent: &LaunchToken, items: Vec<Replay>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut book = self.book();
+        let Some(key) = book
+            .by_agent
+            .get(agent)
+            .filter(|key| &key.host == host)
+            .cloned()
+        else {
+            for item in items {
+                book.hold(
+                    host,
+                    agent.clone(),
+                    match item {
+                        Replay::Evidence(evidence) => Held::Evidence(evidence),
+                        Replay::Restarted => Held::Restarted,
+                        Replay::Gap => Held::Gap,
+                    },
+                );
+            }
+            return;
+        };
+        let lost = book.lost.contains(host);
+        let Some(record) = book.records.get_mut(&key) else {
+            return;
+        };
+        let mut state = record.state;
+        for item in items {
+            state = match item {
+                Replay::Evidence(evidence) => state.apply(evidence),
+                Replay::Restarted => state.mark_gap(Source::Hook).resync_hook(),
+                Replay::Gap => state.mark_gap(Source::Hook),
+            };
+        }
+        if lost {
+            state = state.mark_stale();
+        }
+        let changed = state.shows_differently(&record.state);
+        record.state = state;
+        if changed {
+            self.publish(&book, &key);
         }
     }
 

@@ -2888,6 +2888,101 @@ mod runtime {
         relink.abort();
     }
 
+    /// QA: kept events that straddle a verified break of the journal.
+    #[test]
+    fn a_restored_agent_whose_kept_events_straddle_a_journal_break_shows_its_prompt() {
+        use tauminus_app::ports::TerminalEvent;
+        use tauminus_domain::agent_status::Activity;
+        let hosts = tauri::async_runtime::block_on(tauminus_app::helper_host::helper_hosts("web"));
+        hosts.host.install_helper();
+        let feed = hosts.host.next_journal();
+        let (app, _scratch, _tmux, events) = app_over("agent-restored-kept-break", &hosts);
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let hosts_state = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+        let links = tauri::Manager::state::<Arc<crate::host_links::SavedLinks>>(&app);
+        let key = |id: &str| {
+            SessionKey::new(
+                HostRef::Saved(HostId::parse("web").unwrap()),
+                RuntimeInstance::tmux(4242, 1_700_000_000),
+                RuntimeId::parse(id).unwrap(),
+            )
+        };
+        let token = |byte: u8| LaunchToken::from_bytes([byte; 16]);
+        let restore = |id: &str, byte: u8| {
+            let key = key(id);
+            let launch = tauminus_app::PaneLaunch {
+                server: key.clone(),
+                agent: token(byte),
+                pane: launch_pane(u32::from(byte) * 10),
+            };
+            tauri::async_runtime::block_on(state.restore(
+                &hosts_state,
+                &links,
+                &key,
+                Some(&token(byte)),
+                std::slice::from_ref(&launch),
+            ));
+            key
+        };
+        let activity = |key: &SessionKey| {
+            state
+                .sessions
+                .rows()
+                .into_iter()
+                .find(|row| &row.key == key)
+                .map(|row| row.state.activity())
+        };
+        let line = |agent: u8, seq: u64, event: &str| {
+            format!(
+                "{{\"agent\":\"{}\",\"seq\":{seq},\"ms\":5,\"event\":\"{event}\"}}\n",
+                token(agent)
+            )
+        };
+        let send = |text: String| {
+            feed.try_send(TerminalEvent::Output(text.into_bytes()))
+                .unwrap();
+        };
+        let a = restore("$71", 71);
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        for _ in 0..200 {
+            if state.sessions.rows().iter().any(|row| row.tracking.hooks) {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        // B (unwatched): working at seq 3000, then a verified break (lost lines),
+        // then a permission prompt at seq 9000. A's line after, to know it was read.
+        send(format!(
+            "{{\"start\":\"continue\"}}\n{{\"generation\":1,\"created_ms\":1}}\n{}{}{}{}{}",
+            line(72, 3000, "UserPromptSubmit"),
+            "{\"start\":\"restart\"}\n{\"generation\":2,\"created_ms\":2}\n",
+            line(72, 9000, "PermissionRequest"),
+            line(71, 1, "SessionStart"),
+            String::from_utf8_lossy(tauminus_domain::agent_journal::CAUGHT_UP),
+        ));
+        for _ in 0..200 {
+            if activity(&a) == Some(Activity::Idle) {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(activity(&a), Some(Activity::Idle));
+        let b = restore("$72", 72);
+        for _ in 0..80 {
+            if activity(&b) == Some(Activity::NeedsInput) {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(
+            activity(&b),
+            Some(Activity::NeedsInput),
+            "B's prompt (seq 9000, after the break) must show"
+        );
+    }
+
     /// A reader that already runs for agent A passes the events of agent B before
     /// B is restored, and its cursor moves on. B's events were kept (bounded) and
     /// are given to B's row when B is verified and watched, in order, with no new
@@ -2993,7 +3088,7 @@ mod runtime {
         long.push_str(&line(71, 2, "UserPromptSubmit"));
         send(long);
         wait(&a, Activity::Working);
-        assert!(state.sources.watched.kept() <= tauminus_agents::journal::KEPT_IN_ALL);
+        assert!(state.sources.watched.kept() <= tauminus_agents::journal::KEPT_PER_HOST);
         let c = restore("$73", 73);
         wait(&c, Activity::NeedsInput);
         assert_eq!(activity(&a), Some(Activity::Working));

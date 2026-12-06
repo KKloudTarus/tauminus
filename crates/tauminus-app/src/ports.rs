@@ -2564,6 +2564,19 @@ pub enum JournalItem {
     },
 }
 
+/// What the journal reader passed for one launch before the launch was watched,
+/// kept in order and given to the row when it exists
+/// ([`crate::agents::AgentSessions::replay`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replay {
+    Evidence(Evidence),
+    /// A verified restart of the journal came here: the numbers of what
+    /// followed are a new baseline.
+    Restarted,
+    /// Events of this launch were dropped to a cap before this point.
+    Gap,
+}
+
 /// Why the runtime could not start or reach an agent session.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AgentRuntimeError {

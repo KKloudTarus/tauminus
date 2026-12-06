@@ -324,7 +324,7 @@ impl AgentsState {
         // (bounded), and they are given to the row here, in order, so an agent that
         // is still waiting at a prompt is not Unknown until another event comes.
         // The numbers of a restored row start from its first report.
-        let early = self.sources.watched.watch_and_take(&token);
+        let early = self.sources.watched.watch_and_take(&key.host, &token);
         self.watch_host(hosts, links, &key.host).await;
         if self.discover(key, marker, launches)
             && let HostRef::Saved(id) = &key.host
@@ -334,19 +334,7 @@ impl AgentsState {
         {
             self.sessions.link_lost(&key.host);
         }
-        for evidence in early {
-            self.sessions.journal(
-                &key.host,
-                tauminus_app::ports::JournalItem::Evidence {
-                    agent: token.clone(),
-                    evidence,
-                    position: tauminus_domain::agent_journal::Position {
-                        generation: 0,
-                        offset: 0,
-                    },
-                },
-            );
-        }
+        self.sessions.replay(&key.host, &token, early);
     }
 
     /// Makes the bare row of the restart discovery, if it applies: see
