@@ -238,7 +238,7 @@ fn agent_input_gate_refuses_a_vanished_stream_over_ipc() {
     .unwrap();
     assert_eq!(
         skipped,
-        json!({"kind":"skipped", "reason":"the terminal session is no longer open","confirmation":null})
+        json!({"kind":"skipped", "reason":"the terminal session is no longer open","confirmation":null,"busy":false})
     );
 }
 
