@@ -537,6 +537,40 @@ export function inheritedGroupGuardText(inherited: InheritedGuard): string {
     : "Inherit: On for hosts tagged prod";
 }
 
+/** A highlight set a level gets from a group, and that group's name. */
+export interface InheritedSet {
+  readonly id: string;
+  readonly group: string;
+}
+
+/**
+ * The highlight sets the groups from `groupId` up add to a level's `own`,
+ * as `Inventory::triggers` lists them: each group's from the nearest up,
+ * each set once, after the level's own. O(d·k).
+ */
+export function inheritedHighlightSets(
+  groups: readonly GroupView[],
+  groupId: string,
+  own: readonly string[],
+): InheritedSet[] {
+  const byId = new Map(groups.map((group) => [group.id, group]));
+  const seen = new Set<string>();
+  const listed = new Set(own);
+  const out: InheritedSet[] = [];
+  let group = byId.get(groupId);
+  while (group && !seen.has(group.id)) {
+    seen.add(group.id);
+    for (const id of group.settings.triggers ?? []) {
+      if (!listed.has(id)) {
+        listed.add(id);
+        out.push({ id, group: group.name });
+      }
+    }
+    group = group.parent ? byId.get(group.parent) : undefined;
+  }
+  return out;
+}
+
 /** An environment variable a host gets from a group, and that group's name. */
 export interface InheritedEnv {
   readonly name: string;

@@ -13,8 +13,9 @@ import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSnippets } from "@/ipc/fake-snippets.ts";
+import { fakeTriggers } from "@/ipc/fake-triggers.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
-import type { ForwardSpec, HostsClient, SnippetView } from "@/ipc/index.ts";
+import type { ForwardSpec, HostsClient, SnippetView, TriggerSetView } from "@/ipc/index.ts";
 
 import { HostToolsDialog } from "./HostToolsDialog.tsx";
 
@@ -51,14 +52,36 @@ function held() {
   return { promise, release: () => settle.resolve?.() };
 }
 
+/** A highlight set with no rules. */
+const highlightSet = (id: string, name: string): TriggerSetView => ({
+  id,
+  name,
+  rules: [],
+  rank: null,
+});
+
+/** The highlight sets the form lists as the groups'. */
+const inheritedSets = (screen: Locator) =>
+  screen
+    .getByRole("list", { name: "Then from the groups" })
+    .getByRole("listitem")
+    .elements()
+    .map((item) => item.textContent);
+
 /** Where Host tools opens: a host's edit form, or a group's form by name (`null` for a new one). */
 type At = { host: string } | { group: string | null };
 
 /**
  * Host tools over `client`, opened at `at`. `snippets` is a loaded library;
- * without one the form neither shows nor saves startup snippets.
+ * without one the form neither shows nor saves startup snippets. `sets` are
+ * loaded highlight sets; without them the form leaves highlight sets out.
  */
-async function open(client: HostsClient, at: At, snippets?: readonly SnippetView[]) {
+async function open(
+  client: HostsClient,
+  at: At,
+  snippets?: readonly SnippetView[],
+  sets?: readonly TriggerSetView[],
+) {
   const projects = fakeProjects({ home: "/home/me", folders: [{ host: null, path: "/home/me" }] });
   const app = new AppShell({
     sessions: fakeSessionsOver(projects),
@@ -69,6 +92,9 @@ async function open(client: HostsClient, at: At, snippets?: readonly SnippetView
     ...(snippets && {
       snippets: { ...fakeSnippets(() => []), list: () => Promise.resolve([...snippets]) },
     }),
+    ...(sets && {
+      triggers: { ...fakeTriggers(() => []), list: () => Promise.resolve([...sets]) },
+    }),
     userAgent: "test",
     storage: localStorage,
     root: document.documentElement,
@@ -77,6 +103,7 @@ async function open(client: HostsClient, at: At, snippets?: readonly SnippetView
   shells.push(app);
   await app.hosts.load();
   if (snippets) await app.snippets?.load();
+  if (sets) await app.triggers?.load();
   const { view } = app.hosts.getSnapshot();
   const host =
     "host" in at ? (view.hosts.find((item) => item.label === at.host)?.id ?? null) : null;
@@ -864,6 +891,42 @@ describe("Host tools edit form", () => {
     expect(hosts()[0]!.guarded).toBe(false);
   });
 
+  it("shows the highlight sets a host gets from its groups apart from its own", async () => {
+    const sets = [
+      highlightSet("s1", "Errors"),
+      highlightSet("s2", "Deploys"),
+      highlightSet("s3", "Latency"),
+    ];
+    const client = fakeHosts();
+    await client.saveGroup({ name: "all", settings: { triggers: ["s2", "s3"] } });
+    const all = (await client.list()).groups[0]!.id;
+    await client.saveGroup({ name: "ops", parent: all, settings: { triggers: ["s1", "s3"] } });
+    const ops = (await client.list()).groups.find((item) => item.name === "ops")!.id;
+    await client.saveHost({ label: "db", address: "db.lan", group: ops });
+    await client.saveHost({
+      label: "web",
+      address: "web.lan",
+      group: ops,
+      settings: { triggers: ["s1"] },
+    });
+
+    const db = await open(client, { host: "db" }, undefined, sets);
+    // Nearest group first, each set once, as `Inventory::triggers` lists them.
+    await expect
+      .poll(() => inheritedSets(db.screen))
+      .toEqual(["Errors (from ops)", "Latency (from ops)", "Deploys (from all)"]);
+    await db.rendered.unmount();
+
+    // A set the host names itself is its own, and not listed again.
+    const own = await open(client, { host: "web" }, undefined, sets);
+    await expect
+      .element(own.screen.getByRole("list", { name: "Highlight sets" }).getByText("Errors"))
+      .toBeVisible();
+    await expect
+      .poll(() => inheritedSets(own.screen))
+      .toEqual(["Latency (from ops)", "Deploys (from all)"]);
+  });
+
   it("shows no group jump host for a host with its own ProxyCommand", async () => {
     const client = fakeHosts();
     await client.saveGroup({ name: "ops", settings: { jumps: ["bastion"] } });
@@ -973,6 +1036,23 @@ describe("Host tools edit form", () => {
 });
 
 describe("Host tools group form", () => {
+  it("shows what a group gets from its parent under its own empty fields", async () => {
+    const client = fakeHosts();
+    await client.saveGroup({
+      name: "all",
+      settings: { user: "ops", port: 2222, jumps: ["bastion"] },
+    });
+    const all = (await client.list()).groups[0]!.id;
+    await client.saveGroup({ name: "eu", parent: all, settings: { port: 2200 } });
+    const { screen } = await open(client, { group: "eu" });
+    await expect.element(screen.getByText("Inherited from all: ops")).toBeVisible();
+    await expect.element(screen.getByText("Inherited from all: bastion")).toBeVisible();
+    // The group's own port hides its parent's.
+    expect(screen.getByText("Inherited from all: 2222").query()).toBeNull();
+    await screen.getByRole("textbox", { name: /^Port/u }).fill("");
+    await expect.element(screen.getByText("Inherited from all: 2222")).toBeVisible();
+  });
+
   it("edits a group that holds no host", async () => {
     const client = fakeHosts();
     await client.saveGroup({ name: "staging", settings: {} });

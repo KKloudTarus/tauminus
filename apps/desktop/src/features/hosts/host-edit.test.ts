@@ -20,6 +20,7 @@ import {
   inheritedGroupGuardText,
   inheritedGuard,
   inheritedGuardText,
+  inheritedHighlightSets,
   keyFilesProblem,
   mergedEnvProblem,
   ownsPath,
@@ -719,6 +720,35 @@ describe("mergedEntries", () => {
       "x",
       "a",
       "d",
+    ]);
+  });
+});
+
+describe("inheritedHighlightSets, as Inventory::triggers lists them", () => {
+  const groups = [
+    group("all", null, { triggers: ["errors", "deploys"] }),
+    group("ops", "all", { triggers: ["latency", "errors"] }),
+  ];
+
+  it("lists each group's sets from the nearest up, each once, after the level's own", () => {
+    expect(inheritedHighlightSets(groups, "ops", [])).toEqual([
+      { id: "latency", group: "ops" },
+      { id: "errors", group: "ops" },
+      { id: "deploys", group: "all" },
+    ]);
+    // A set the level names itself comes first there, and not again.
+    expect(inheritedHighlightSets(groups, "ops", ["errors"])).toEqual([
+      { id: "latency", group: "ops" },
+      { id: "deploys", group: "all" },
+    ]);
+    expect(inheritedHighlightSets(groups, "", ["errors"])).toEqual([]);
+  });
+
+  it("stops at a loop in the group parents", () => {
+    const loop = [group("a", "b", { triggers: ["x"] }), group("b", "a", { triggers: ["y"] })];
+    expect(inheritedHighlightSets(loop, "a", [])).toEqual([
+      { id: "x", group: "a" },
+      { id: "y", group: "b" },
     ]);
   });
 });

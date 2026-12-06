@@ -22,6 +22,7 @@ import {
   type HostFields,
   type InheritedGuard,
   type InheritedPattern,
+  type InheritedSet,
   type ProblemField,
   type Problems,
   type SessionFieldsState,
@@ -37,6 +38,7 @@ import {
   hostFieldsFor,
   inheritedConnection,
   inheritedGroupGuardText,
+  inheritedHighlightSets,
   inheritedGuard,
   inheritedGuardText,
   ownsPath,
@@ -585,7 +587,12 @@ export function HostForm({
         check={check}
       />
       {highlightSets && (
-        <HighlightFields value={triggers} sets={highlightSets} onChange={setTriggers} />
+        <HighlightFields
+          value={triggers}
+          sets={highlightSets}
+          onChange={setTriggers}
+          inherited={inheritedHighlightSets(view.groups, group, triggers)}
+        />
       )}
       {/* Forwards run over SSH, which never reaches a Telnet host; its rules stay saved. */}
       {shown.forwards && (
@@ -654,6 +661,7 @@ export function GroupForm({
   useEffect(() => onDirtyChange?.(draft !== initialDraft), [draft, initialDraft, onDirtyChange]);
   const excluded = group ? descendants(view.groups, group.id) : new Set<string>();
   const parentGuard = inheritedGuard(view.groups, parent);
+  const fromParent = inheritedConnection(view.groups, parent, identities);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -740,6 +748,7 @@ export function GroupForm({
             spellCheck={false}
             className={FIELD}
           />
+          {!user.trim() && fromParent.user && <small>{fromParent.user}</small>}
         </Field>
         <Field label="Port" {...check.error("port")}>
           <input
@@ -752,6 +761,7 @@ export function GroupForm({
             {...check.aria("port")}
             className={FIELD}
           />
+          {!portText.trim() && fromParent.port && <small>{fromParent.port}</small>}
         </Field>
       </div>
       <Field label="Jump hosts (like ssh -J)" {...check.error("jumps")}>
@@ -765,15 +775,23 @@ export function GroupForm({
           spellCheck={false}
           className={`${FIELD} font-mono`}
         />
+        {!ownsPath({ jumps, direct: false, route: group?.settings.route }) && fromParent.jumps && (
+          <small>{fromParent.jumps}</small>
+        )}
       </Field>
-      <IdentityField value={identity} onChange={setIdentity} identities={identities} />
+      <IdentityField
+        value={identity}
+        onChange={setIdentity}
+        identities={identities}
+        inherited={fromParent.identity}
+      />
       <SessionFields
         value={session}
         onChange={(next) => {
           setSession(next);
           check.clear("env");
         }}
-        inherited={inheritedConnection(view.groups, parent, identities)}
+        inherited={fromParent}
         check={check}
       />
       <GuardFields
@@ -788,7 +806,12 @@ export function GroupForm({
         check={check}
       />
       {highlightSets && (
-        <HighlightFields value={triggers} sets={highlightSets} onChange={setTriggers} />
+        <HighlightFields
+          value={triggers}
+          sets={highlightSets}
+          onChange={setTriggers}
+          inherited={inheritedHighlightSets(view.groups, parent, triggers)}
+        />
       )}
     </Form>
   );
@@ -1190,6 +1213,8 @@ function Form({
 /** Most highlight sets one host or group names, as the backend allows. */
 const MAX_SETS = 8;
 
+const NONE_INHERITED: readonly InheritedSet[] = [];
+
 /**
  * The highlight sets a host or group names, in precedence order. They add
  * up with its groups', its own first.
@@ -1198,16 +1223,20 @@ export function HighlightFields({
   value,
   sets,
   onChange,
+  inherited = NONE_INHERITED,
 }: {
   value: readonly string[];
   sets: readonly TriggerSetView[];
   onChange: (value: readonly string[]) => void;
+  /** The groups' sets that apply after these, as `inheritedHighlightSets` lists them. */
+  inherited?: readonly InheritedSet[];
 }) {
   const selectId = useId();
+  const inheritedId = useId();
   const byId = new Map(sets.map((s) => [s.id, s]));
   const left = sets.filter((s) => !value.includes(s.id));
   return (
-    <details className="disclosure mb-3" open={value.length > 0}>
+    <details className="disclosure mb-3" open={value.length > 0 || inherited.length > 0}>
       <summary className="cursor-pointer select-none">Highlight sets</summary>
       <div className="mt-2 flex flex-col gap-1">
         {value.length === 0 && (
@@ -1263,6 +1292,20 @@ export function HighlightFields({
               ))}
             </select>
           </label>
+        )}
+        {inherited.length > 0 && (
+          <>
+            <p id={inheritedId} className="mt-1 text-xs opacity-70">
+              Then from the groups
+            </p>
+            <ul aria-labelledby={inheritedId} className="flex flex-col gap-1 text-xs">
+              {inherited.map((set) => (
+                <li key={set.id}>
+                  {`${byId.get(set.id)?.name ?? `${set.id} (deleted)`} (from ${set.group})`}
+                </li>
+              ))}
+            </ul>
+          </>
         )}
       </div>
     </details>
