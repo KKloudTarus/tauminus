@@ -2184,11 +2184,13 @@ impl AgentSessions {
     /// ends with the link's status channel.
     ///
     /// A watcher follows one link incarnation (one status channel). A caller
-    /// that finds a link with another channel than the one it registered for
-    /// the host calls this again: the new watcher is the current one at once,
-    /// and the host's removal, which the replaced watcher has not told the
-    /// runtime yet, is told here. The replaced watcher then changes nothing when
-    /// it ends, whether its channel closed or it was cancelled.
+    /// that finds a newer link than the one it registered for the host calls
+    /// this again: the new watcher is the current one at once, and the replaced
+    /// watcher changes nothing when it ends, whether its channel closed or it was
+    /// cancelled. The runtime is not told of the removal at the replacement: the
+    /// restored host's own starts may be recorded already (a start precedes the
+    /// registration), and the runtime has no incarnation to tell them from the
+    /// removed host's.
     pub fn watch_link(
         self: &Arc<Self>,
         host: HostId,
@@ -2196,15 +2198,13 @@ impl AgentSessions {
     ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
         let at = HostRef::Saved(host);
-        let (mine, replaced) = {
+        let mine = {
             let mut book = self.book();
             book.watcher_count += 1;
             let mine = book.watcher_count;
-            (mine, book.watchers.insert(at.clone(), mine).is_some())
+            book.watchers.insert(at.clone(), mine);
+            mine
         };
-        if replaced {
-            self.runtime.host_removed(&at);
-        }
         // Moved into the task before it is first polled, so a task that is
         // cancelled before it ran ends the same way.
         let mut end = WatcherEnd {

@@ -3284,34 +3284,61 @@ mod follower_identity {
         new.abort();
     }
 
-    /// The removal of a host that a new watcher replaced is told when the new one
-    /// is registered, once, and not again by the old one's end, which would
-    /// otherwise forget what the restored host's own starts hold. The old
-    /// watcher's end, before or after, also leaves the registration alone.
+    /// A watcher that replaced another does not tell the runtime the host was
+    /// removed, and the old watcher's end, which is not the current one's, does
+    /// not either: what the restored host's own starts recorded before the
+    /// replacement stays.
     #[tokio::test]
-    async fn a_replaced_link_watcher_tells_the_runtime_of_the_removal_at_the_replacement() {
+    async fn a_replaced_link_watcher_leaves_the_restored_hosts_starts_alone() {
         use crate::host_links::LinkStatus;
         let world = world();
         let web = host("web");
         let id = HostId::parse("web").unwrap();
         let (old_link, old_status) = watch::channel(LinkStatus::Idle);
         let old = world.agents.watch_link(id.clone(), old_status);
-        assert!(world.runtime.removed.lock().unwrap().is_empty());
+        // The restored host starts an agent before its link is registered again.
+        world.agents.start(request(&web)).await.unwrap();
         let (_link, status) = watch::channel(LinkStatus::Idle);
         let new = world.agents.watch_link(id, status);
+        drop(old_link);
+        old.await.unwrap();
+        assert!(
+            world.runtime.removed.lock().unwrap().is_empty(),
+            "the runtime was told the restored host was removed"
+        );
+        assert_eq!(world.agents.book().watchers.len(), 1);
+        new.abort();
+    }
+
+    /// The channel of the current watcher closes (the host was removed and not
+    /// restored): the runtime is told once, the loss is ended and the registration
+    /// is gone.
+    #[tokio::test]
+    async fn the_end_of_the_current_link_watcher_tells_the_runtime_and_ends_the_loss() {
+        use crate::host_links::LinkStatus;
+        let world = world();
+        let web = host("web");
+        let id = HostId::parse("web").unwrap();
+        let (link, status) = watch::channel(LinkStatus::Reconnecting {
+            attempt: 1,
+            retry_at_ms: 0,
+        });
+        let key = key_on(&web, 1);
+        world
+            .agents
+            .restored(key.clone(), token(1), launch_pane(10), None)
+            .unwrap();
+        let watcher = world.agents.watch_link(id, status);
+        until(&world.agents, &key, |row| row.state.is_stale()).await;
+        assert!(world.agents.book().lost.contains(&web));
+        drop(link);
+        watcher.await.unwrap();
         assert_eq!(
             *world.runtime.removed.lock().unwrap(),
             std::slice::from_ref(&web)
         );
-        drop(old_link);
-        old.await.unwrap();
-        assert_eq!(
-            *world.runtime.removed.lock().unwrap(),
-            std::slice::from_ref(&web),
-            "the old watcher's end told it again"
-        );
-        assert_eq!(world.agents.book().watchers.len(), 1);
-        new.abort();
+        assert!(!world.agents.book().lost.contains(&web));
+        assert!(world.agents.book().watchers.is_empty());
     }
 
     /// A watcher that is cancelled (before it ran, or later) takes its

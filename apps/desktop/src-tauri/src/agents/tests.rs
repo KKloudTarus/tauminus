@@ -3429,7 +3429,7 @@ mod runtime {
             let (state, _helper) = counted_state(false, None);
             let (id, web, key) = web_row_state(&state);
             let (old_link, old_status) = tokio::sync::watch::channel(usable_link());
-            state.follow_link(&id, &web, &old_status);
+            state.follow_link(&id, &web, &old_status, 1);
             settle_tasks().await;
             let (new_link, new_status) = tokio::sync::watch::channel(usable_link());
             // The old watcher has not seen the removal when the restore registers.
@@ -3437,7 +3437,7 @@ mod runtime {
             if old_sender_dropped_first {
                 old_link.take();
             }
-            state.follow_link(&id, &web, &new_status);
+            state.follow_link(&id, &web, &new_status, 2);
             assert_eq!(state.watching.made.load(Ordering::SeqCst), 2);
             // The old watcher ends now, after the replacement was registered.
             old_link.take();
@@ -3468,7 +3468,7 @@ mod runtime {
         let (state, _helper) = counted_state(false, None);
         let (id, web, key) = web_row_state(&state);
         let (old_link, old_status) = tokio::sync::watch::channel(usable_link());
-        state.follow_link(&id, &web, &old_status);
+        state.follow_link(&id, &web, &old_status, 1);
         settle_tasks().await;
         assert!(state.watching.contains(&id) && state.relinking.contains(&id));
         drop(old_link);
@@ -3482,7 +3482,7 @@ mod runtime {
             "a removed host keeps a relink entry"
         );
         let (new_link, new_status) = tokio::sync::watch::channel(usable_link());
-        state.follow_link(&id, &web, &new_status);
+        state.follow_link(&id, &web, &new_status, 2);
         settle_tasks().await;
         assert!(!state.sessions.rows()[0].state.is_stale());
         new_link.send_replace(lost_link());
@@ -3506,9 +3506,9 @@ mod runtime {
         let (state, helper) = counted_state(false, None);
         let (id, web, key) = web_row_state(&state);
         let (link, status) = tokio::sync::watch::channel(usable_link());
-        state.follow_link(&id, &web, &status);
+        state.follow_link(&id, &web, &status, 1);
         // Another caller of the same link (a second start, an attach) holds a clone.
-        state.follow_link(&id, &web, &status.clone());
+        state.follow_link(&id, &web, &status.clone(), 1);
         settle_tasks().await;
         link.send_replace(lost_link());
         settle_tasks().await;
@@ -3521,7 +3521,7 @@ mod runtime {
         );
         link.send_replace(usable_link());
         settle_tasks().await;
-        state.follow_link(&id, &web, &status);
+        state.follow_link(&id, &web, &status, 1);
         assert_eq!(state.watching.made.load(Ordering::SeqCst), 1);
         assert_eq!(state.relinking.made.load(Ordering::SeqCst), 1);
         assert_eq!((state.watching.len(), state.relinking.len()), (1, 1));
@@ -3545,11 +3545,11 @@ mod runtime {
         let (state, helper) = counted_state(false, None);
         let (id, web, _key) = web_row_state(&state);
         let (old_link, old_status) = tokio::sync::watch::channel(lost_link());
-        state.follow_link(&id, &web, &old_status);
+        state.follow_link(&id, &web, &old_status, 1);
         settle_tasks().await;
         drop(old_link);
         let (new_link, new_status) = tokio::sync::watch::channel(lost_link());
-        state.follow_link(&id, &web, &new_status);
+        state.follow_link(&id, &web, &new_status, 2);
         settle_tasks().await;
         assert!(state.relinking.contains(&id));
         assert_eq!(helper.probes.load(Ordering::SeqCst), 0);
@@ -3572,7 +3572,7 @@ mod runtime {
         let (state, helper) = counted_state(true, Some(Arc::clone(&source)));
         let (id, web, _key) = web_row_state(&state);
         let (old_link, old_status) = tokio::sync::watch::channel(usable_link());
-        state.follow_link(&id, &web, &old_status);
+        state.follow_link(&id, &web, &old_status, 1);
         start_feeds(
             &state.sessions,
             &state.sources,
@@ -3592,7 +3592,7 @@ mod runtime {
         assert!(running(&state));
         drop(old_link);
         let (_new_link, new_status) = tokio::sync::watch::channel(usable_link());
-        state.follow_link(&id, &web, &new_status);
+        state.follow_link(&id, &web, &new_status, 2);
         assert!(
             !running(&state),
             "the old link's reader stands for the new link"
@@ -3633,6 +3633,96 @@ mod runtime {
         .await;
         settle_tasks().await;
         assert_eq!(source.froms.lock().unwrap().len(), 2);
+    }
+
+    /// A caller that read the link before the host was removed and restored
+    /// arrives after the restored host's link was registered: it changes nothing.
+    /// The old link's channel is open or closed, and the callers come in both orders.
+    #[tokio::test]
+    async fn a_caller_with_the_old_link_does_not_replace_the_current_one() {
+        for old_open in [true, false] {
+            for stale_first in [true, false] {
+                let (state, helper) = counted_state(false, None);
+                let (id, web, key) = web_row_state(&state);
+                let (old_link, old_status) = tokio::sync::watch::channel(usable_link());
+                let (new_link, new_status) = tokio::sync::watch::channel(usable_link());
+                let mut old_link = Some(old_link);
+                if !old_open {
+                    old_link.take();
+                }
+                if stale_first {
+                    state.follow_link(&id, &web, &old_status, 1);
+                    settle_tasks().await;
+                    state.follow_link(&id, &web, &new_status, 2);
+                } else {
+                    state.follow_link(&id, &web, &new_status, 2);
+                    settle_tasks().await;
+                    state.follow_link(&id, &web, &old_status, 1);
+                }
+                settle_tasks().await;
+                old_link.take();
+                settle_tasks().await;
+                let case = format!("old_open={old_open} stale_first={stale_first}");
+                assert!(state.watching.contains(&id), "{case}: no watcher");
+                assert!(state.relinking.contains(&id), "{case}: no relink task");
+                assert!(!state.sessions.rows()[0].state.is_stale(), "{case}");
+                new_link.send_replace(lost_link());
+                settle_tasks().await;
+                assert!(
+                    state
+                        .sessions
+                        .rows()
+                        .iter()
+                        .find(|row| row.key == key)
+                        .unwrap()
+                        .state
+                        .is_stale(),
+                    "{case}: the loss of the new link left the row fresh"
+                );
+                // The feeds are bound to the new link: its rise is probed.
+                new_link.send_replace(usable_link());
+                settle_tasks().await;
+                assert_eq!(helper.probes.load(Ordering::SeqCst), 1, "{case}");
+            }
+        }
+    }
+
+    /// A caller for a link whose host was removed and not restored registers no
+    /// watcher, relink task or feeds binding for it.
+    #[tokio::test]
+    async fn a_caller_with_a_dead_link_registers_nothing() {
+        let (state, _helper) = counted_state(false, None);
+        let (id, web, _key) = web_row_state(&state);
+        let (link, status) = tokio::sync::watch::channel(usable_link());
+        drop(link);
+        state.follow_link(&id, &web, &status, 1);
+        settle_tasks().await;
+        assert_eq!((state.watching.len(), state.relinking.len()), (0, 0));
+        assert_eq!(state.watching.made.load(Ordering::SeqCst), 0);
+        assert!(state.feeds.lock().unwrap().is_empty());
+    }
+
+    /// A runtime that is shut down cancels the task a registration makes as it
+    /// is made: the registration neither deadlocks nor panics.
+    #[test]
+    fn a_registration_after_the_runtime_shut_down_does_not_deadlock() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let tasks = LinkTasks::default();
+        let id = HostId::parse("web").unwrap();
+        drop(runtime);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _inside = handle.enter();
+            tasks.ensure(&id, 1, || tokio::spawn(async {}));
+            done.send(tasks.len()).unwrap();
+        });
+        let left = finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the registration is stuck");
+        assert_eq!(left, 0, "the cancelled task left its entry");
     }
 
     /// A cold restore has no shared connection yet: the restore finds no usable
