@@ -131,6 +131,7 @@ fn input(sym: Sym, core: &Core, shadow: &mut Shadow) -> In {
             revision: last_revision,
             choice: Choice::Allow,
             confirm: None,
+            wait_until: u64::MAX,
         },
         Sym::ReplyNamed => {
             shadow.given = Some("n".to_owned());
@@ -139,6 +140,7 @@ fn input(sym: Sym, core: &Core, shadow: &mut Shadow) -> In {
                 revision: last_revision,
                 choice: Choice::Allow,
                 confirm: Some("n".to_owned()),
+                wait_until: u64::MAX,
             }
         }
         Sym::ReplyBadRevision => In::Reply {
@@ -146,6 +148,7 @@ fn input(sym: Sym, core: &Core, shadow: &mut Shadow) -> In {
             revision: last_revision + 1,
             choice: Choice::Allow,
             confirm: None,
+            wait_until: u64::MAX,
         },
         Sym::Cancel => cancelled(last, "policy-changed"),
         Sym::CallDenied => call_record(last, revision, "denied", "no-answer"),
@@ -336,6 +339,7 @@ fn a_reply_for_an_id_never_shown_is_refused_in_every_state() {
                 revision: core.revision(),
                 choice: Choice::Allow,
                 confirm: None,
+                wait_until: u64::MAX,
             },
             shadow.now + 1,
         );

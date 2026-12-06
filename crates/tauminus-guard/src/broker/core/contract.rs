@@ -253,6 +253,7 @@ impl Pair {
             revision,
             choice,
             confirm: None,
+            wait_until: u64::MAX,
         });
         assert!(
             !self

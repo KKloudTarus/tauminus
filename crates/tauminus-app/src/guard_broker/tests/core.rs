@@ -34,6 +34,7 @@ fn reply(id: u64, revision: u64, choice: Choice) -> In {
         revision,
         choice,
         confirm: None,
+        wait_until: u64::MAX,
     }
 }
 
@@ -644,6 +645,7 @@ fn an_allow_needs_the_typed_name_when_the_policy_asks_and_a_deny_never_does() {
         revision: 1,
         choice,
         confirm: confirm.map(str::to_owned),
+        wait_until: u64::MAX,
     };
     for typed in [None, Some("prod-2"), Some("Prod-1"), Some("")] {
         let outs = core.step(ask(typed, Choice::Allow), 5);
@@ -665,6 +667,7 @@ fn an_allow_needs_the_typed_name_when_the_policy_asks_and_a_deny_never_does() {
             revision: 1,
             choice: Choice::Deny,
             confirm: None,
+            wait_until: u64::MAX,
         },
         8,
     );
@@ -681,6 +684,7 @@ fn an_allow_needs_the_typed_name_when_the_policy_asks_and_a_deny_never_does() {
             revision: 2,
             choice: Choice::Allow,
             confirm: Some("prod-1".to_owned()),
+            wait_until: u64::MAX,
         },
         12,
     );

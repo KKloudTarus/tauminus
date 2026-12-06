@@ -56,8 +56,9 @@ pub const REGISTER: u64 = 5_000;
 const MAX_ANSWERED: usize = 256;
 /// The reason of the helper's record of a call the user denied.
 const DENIED_BY_USER: &str = "denied-by-user";
-/// How long a written answer waits for the helper's record of the call. Under
-/// the replier's own wait, so the user is told what came of the answer.
+/// How long a written answer waits for the helper's record of the call at
+/// most. A reply that took longer to reach the write waits only until its
+/// replier's deadline ([`In::Reply`]), so the user is told what came of it.
 pub const DELIVERY: u64 = 4_000;
 /// The broker's limit of registered agents.
 pub const MAX_AGENTS: usize = 256;
@@ -314,6 +315,9 @@ pub enum In {
         choice: Choice,
         /// The host name the user typed, for an Allow where one is required.
         confirm: Option<String>,
+        /// When the replier stops waiting for the outcome: the answer is
+        /// settled by then, at [`DELIVERY`] after the write at the latest.
+        wait_until: u64,
     },
     Register {
         agent: Key,
@@ -539,7 +543,11 @@ impl Core {
                 revision,
                 choice,
                 confirm,
-            } => self.reply(id, revision, choice, confirm.as_deref(), now, &mut out),
+                wait_until,
+            } => {
+                let due = (now + DELIVERY).min(wait_until);
+                self.reply(id, revision, choice, confirm.as_deref(), due, &mut out);
+            }
             In::Register {
                 agent,
                 session,
@@ -654,7 +662,7 @@ impl Core {
         revision: u64,
         choice: Choice,
         confirm: Option<&str>,
-        now: u64,
+        due: u64,
         out: &mut Vec<Out>,
     ) {
         if !self.live() || self.sent != self.applied {
@@ -682,7 +690,7 @@ impl Core {
             return;
         }
         self.held.remove(id);
-        self.answered.insert(id, (choice, now + DELIVERY));
+        self.answered.insert(id, (choice, due));
         if self.answered.len() > MAX_ANSWERED
             && let Some((oldest, _)) = self.answered.pop_first()
         {

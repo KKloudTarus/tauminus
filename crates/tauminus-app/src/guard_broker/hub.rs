@@ -109,6 +109,8 @@ pub(super) enum Cmd {
         revision: u64,
         choice: Choice,
         confirm: Option<String>,
+        /// When the replier stops waiting.
+        deadline: tokio::time::Instant,
         respond: oneshot::Sender<Result<(), ReplyRefusal>>,
         claim: Arc<Claim>,
     },

@@ -737,6 +737,7 @@ async fn a_reply_the_caller_gave_up_on_is_never_written_and_a_later_deny_wins() 
         revision: 1,
         choice: Choice::Allow,
         confirm: None,
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
         respond,
         claim: Arc::default(),
     })
@@ -1431,6 +1432,43 @@ async fn an_answer_the_helper_never_confirms_is_reported_unconfirmed_and_leaves_
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_answer_written_late_is_settled_within_the_wait_of_its_replier() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    // The fence waits 1.5 s on the policy, inside its own 2 s: the answer is
+    // written 1.5 s into the replier's 5 s.
+    let held = rig.policy.1.write().await;
+    let asked = tokio::time::Instant::now();
+    let broker = Arc::clone(&rig.broker);
+    let task = tokio::spawn(async move { broker.reply(&host(), id, 1, Choice::Allow, None).await });
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    drop(held);
+    assert_eq!(peer.recv().await["type"], "answer");
+    // The helper's record never comes.
+    let event = next(&mut stream).await;
+    let settled = asked.elapsed();
+    assert!(
+        matches!(
+            event,
+            ApprovalEvent::Withdrawn {
+                why: Why::Unconfirmed,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+    assert!(
+        settled <= Duration::from_secs(5),
+        "settled {settled:?} after the reply, past the replier's wait"
+    );
+    assert_eq!(task.await.unwrap(), Err(ReplyError::Unconfirmed));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_policy_read_that_hangs_refuses_the_reply_as_busy_and_keeps_the_run() {
     let rig = rig();
     let mut stream = rig.broker.subscribe();
@@ -1481,6 +1519,7 @@ async fn a_reply_whose_caller_gave_up_during_the_fence_writes_no_answer_and_a_la
         revision: 1,
         choice: Choice::Allow,
         confirm: None,
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
         respond,
         claim: Arc::clone(&claim),
     })

@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use tauminus_domain::HostId;
 use tokio::sync::oneshot;
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use super::Unavailable;
 use super::core::{ApprovalId, Close, Core, Expected, In, Out, Ready, ReplyRefusal, Snapshot, Why};
@@ -325,17 +325,19 @@ impl GuardBroker {
         let tx = self.hub.route(host, id.run).ok_or(ReplyError::Unknown)?;
         let (respond, mut answer) = oneshot::channel();
         let claim = Arc::new(Claim::default());
+        let deadline = Instant::now() + ANSWER;
         tx.try_send(Cmd::Reply {
             run: id.run,
             id: id.id,
             revision,
             choice,
             confirm: confirm.map(str::to_owned),
+            deadline,
             respond,
             claim: Arc::clone(&claim),
         })
         .map_err(|_| ReplyError::Busy)?;
-        match timeout(ANSWER, &mut answer).await {
+        match timeout_at(deadline, &mut answer).await {
             Ok(Ok(result)) => return result.map_err(ReplyError::from),
             Ok(Err(_)) => return Err(ReplyError::Busy),
             Err(_) => {}
@@ -748,6 +750,7 @@ impl<'a> Driver<'a> {
                 revision,
                 choice,
                 confirm,
+                deadline,
                 respond,
                 claim,
             } => {
@@ -788,12 +791,16 @@ impl<'a> Driver<'a> {
                     return;
                 }
                 let now = self.now();
+                let wait_until =
+                    u64::try_from(deadline.saturating_duration_since(self.started).as_millis())
+                        .unwrap_or(u64::MAX);
                 let out = core.step(
                     In::Reply {
                         id,
                         revision,
                         choice,
                         confirm,
+                        wait_until,
                     },
                     now,
                 );
