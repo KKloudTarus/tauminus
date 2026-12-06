@@ -10,7 +10,8 @@ import { Dialog } from "@/design/Dialog.tsx";
 import type { InventoryView, PreflightClient } from "@/ipc/preflight.ts";
 
 import { AddHostDialog } from "./AddHostDialog.tsx";
-import { HostForm, inheritedConnection } from "./HostEditor.tsx";
+import { GroupForm, HostForm } from "./HostEditForm.tsx";
+import { inheritedConnection } from "./host-edit.ts";
 import { hostAxes, observedAt } from "./host-axes.ts";
 import { isProd } from "./hosts-store.ts";
 import { rescanReason } from "./inventory-store.ts";
@@ -186,11 +187,14 @@ export function HostToolsDialog({
   shell,
   initialHost,
   initialEdit = false,
+  initialGroup,
   onClose,
 }: {
   shell: AppShell;
   initialHost: string | null;
   initialEdit?: boolean;
+  /** Opens the group form: a group's id, or `null` for a new group. */
+  initialGroup?: string | null | undefined;
   onClose: () => void;
 }) {
   const { view, status, error, pendingDeletes } = useSyncExternalStore(
@@ -203,9 +207,15 @@ export function HostToolsDialog({
   const selected = useRef(target);
   const [dirty, setDirty] = useState(false);
   const leave = useRef<((then: () => void) => void) | null>(null);
-  const [editing, setEditing] = useState<"add" | "edit" | undefined>(
-    initialEdit && !pendingDeletes.has(target) ? "edit" : undefined,
+  const [editing, setEditing] = useState<"add" | "edit" | "group" | undefined>(
+    initialGroup !== undefined
+      ? "group"
+      : initialEdit && !pendingDeletes.has(target)
+        ? "edit"
+        : undefined,
   );
+  // The group the group form edits; null makes a new one.
+  const [groupId] = useState(initialGroup ?? null);
   const titleId = useId();
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
   const snippets = useSyncExternalStore(shell.snippets?.subscribe ?? noSubscribe, () =>
@@ -226,6 +236,12 @@ export function HostToolsDialog({
   const [section, setSection] = useState<Section>("Hosts");
   const [message, setMessage] = useState("");
   const host = view.hosts.find((item) => item.id === target);
+  const group = groupId === null ? undefined : view.groups.find((item) => item.id === groupId);
+  if (editing === "group" && groupId !== null && !group) {
+    // Deleted, here or on another device: back to the sections.
+    setEditing(undefined);
+    setDirty(false);
+  }
   const targetPending = target === savingFavourite || deleting;
   const identity = host?.settings.identity
     ? (vault.identities.find((item) => item.id === host.settings.identity)?.name ??
@@ -403,7 +419,18 @@ export function HostToolsDialog({
         )}
         <output>{connection}</output>
       </div>
-      {editing === "edit" && host ? (
+      {editing === "group" && (groupId === null || group) ? (
+        <GroupForm
+          store={shell.hosts}
+          group={group}
+          identities={vault.identities}
+          highlightSets={triggers?.loaded ? triggers.sets : undefined}
+          titleId={titleId}
+          onDone={finishEditing}
+          onDirtyChange={setDirty}
+          onCancel={() => leave.current?.(finishEditing)}
+        />
+      ) : editing === "edit" && host ? (
         <HostForm
           store={shell.hosts}
           host={host}

@@ -1,0 +1,570 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import "@/app/styles.css";
+
+import { afterEach, describe, expect, it } from "vitest";
+import { page } from "vitest/browser";
+import { render } from "vitest-browser-react";
+
+import { AppShell } from "@/app/shell.ts";
+import { fakeSessionsOver } from "@/ipc/fake.ts";
+import { fakeHosts } from "@/ipc/fake-hosts.ts";
+import { fakeLayout } from "@/ipc/fake-layout.ts";
+import { fakeProjects } from "@/ipc/fake-projects.ts";
+import { fakeSnippets } from "@/ipc/fake-snippets.ts";
+import { fakeVault } from "@/ipc/fake-vault.ts";
+import type { ForwardSpec, HostsClient, SnippetView } from "@/ipc/index.ts";
+
+import { HostToolsDialog } from "./HostToolsDialog.tsx";
+
+const shells: AppShell[] = [];
+afterEach(() => {
+  for (const made of shells.splice(0)) made.dispose();
+});
+
+const snippet = (id: string): SnippetView => ({
+  id,
+  name: id,
+  folder: null,
+  body: "true",
+  variables: [],
+});
+
+const web: ForwardSpec = {
+  id: "f1",
+  label: "web",
+  kind: "local",
+  bind: "loopback",
+  port: 8080,
+  toHost: "dev-box",
+  toPort: 3000,
+  autoStart: false,
+};
+
+/** Where Host tools opens: a host's edit form, or a group's form by name (`null` for a new one). */
+type At = { host: string } | { group: string | null };
+
+/**
+ * Host tools over `client`, opened at `at`. `snippets` is a loaded library;
+ * without one the form neither shows nor saves startup snippets.
+ */
+async function open(client: HostsClient, at: At, snippets?: readonly SnippetView[]) {
+  const projects = fakeProjects({ home: "/home/me", folders: [{ host: null, path: "/home/me" }] });
+  const app = new AppShell({
+    sessions: fakeSessionsOver(projects),
+    projects,
+    hosts: client,
+    layout: fakeLayout(),
+    vault: fakeVault(),
+    ...(snippets && {
+      snippets: { ...fakeSnippets(() => []), list: () => Promise.resolve([...snippets]) },
+    }),
+    userAgent: "test",
+    storage: localStorage,
+    root: document.documentElement,
+    clipboard: undefined,
+  });
+  shells.push(app);
+  await app.hosts.load();
+  if (snippets) await app.snippets?.load();
+  const { view } = app.hosts.getSnapshot();
+  const host =
+    "host" in at ? (view.hosts.find((item) => item.label === at.host)?.id ?? null) : null;
+  const group =
+    "group" in at
+      ? at.group === null
+        ? null
+        : (view.groups.find((item) => item.name === at.group)?.id ?? "missing")
+      : undefined;
+  const rendered = await render(
+    <HostToolsDialog
+      shell={app}
+      initialHost={host}
+      initialEdit={"host" in at}
+      initialGroup={group}
+      onClose={() => {}}
+    />,
+  );
+  const screen = page.getByRole("dialog", { name: "Host tools" });
+  return {
+    app,
+    rendered,
+    screen,
+    hosts: () => app.hosts.getSnapshot().view.hosts,
+    groups: () => app.hosts.getSnapshot().view.groups,
+    /** Whether the form saved, or was left, and Host tools shows its sections again. */
+    left: () => screen.getByRole("button", { name: "Add host" }).query() !== null,
+  };
+}
+
+/** The summary of the `<details>` section an element sits in. */
+function sectionOf(element: Element): string | null | undefined {
+  return element.closest("details")?.querySelector("summary")?.textContent;
+}
+
+describe("Host tools edit form", () => {
+  it("turns the prod guard on with a deny pattern", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "db", address: "db.internal" });
+    const { screen, hosts, left } = await open(client, { host: "db" });
+    expect(hosts()[0]!.guarded).toBe(false);
+    await screen.getByText("Prod guard").click();
+    await screen
+      .getByRole("combobox", { name: "Check commands before they run" })
+      .selectOptions("on");
+    await screen.getByLabelText(/Always ask before/).fill("systemctl stop *");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    const saved = hosts()[0]!;
+    expect(saved.guarded).toBe(true);
+    expect(saved.settings.guard).toEqual({ enabled: true, allow: [], deny: ["systemctl stop *"] });
+  });
+
+  it("orders startup snippets, and keeps them when the library is not loaded", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "db", address: "db.internal", startup: ["tmux"] });
+
+    // Without the library the field is not shown, and the save keeps them.
+    const blind = await open(client, { host: "db" });
+    await expect.element(blind.screen.getByText("Startup snippets")).not.toBeInTheDocument();
+    await blind.screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(blind.left).toBe(true);
+    expect(blind.hosts()[0]!.startup).toEqual(["tmux"]);
+    await blind.rendered.unmount();
+
+    const { screen, hosts, left } = await open(client, { host: "db" }, [
+      snippet("tmux"),
+      snippet("env"),
+    ]);
+    await screen.getByRole("combobox", { name: "Add" }).selectOptions("env");
+    await screen.getByRole("button", { name: "Run env earlier" }).click();
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(hosts()[0]!.startup).toEqual(["env", "tmux"]);
+  });
+
+  it("keeps a Telnet host's character set and history, with their inherited values", async () => {
+    const client = fakeHosts();
+    const ops = await client.saveGroup({
+      name: "Ops",
+      settings: { encoding: "UTF-8", history: false, env: [{ name: "LANG", value: "C" }] },
+    });
+    const opsId = ops.groups.find((g) => g.name === "Ops")!.id;
+    await client.saveHost({
+      label: "switch",
+      address: "10.0.0.2",
+      protocol: "telnet",
+      group: opsId,
+      settings: { env: [{ name: "TERM", value: "vt100" }] },
+      forwards: [web],
+    });
+    const { screen, hosts, left } = await open(client, { host: "switch" });
+    await screen.getByText("Session", { exact: true }).click();
+    const history = screen.getByRole("combobox", { name: "Record commands in the history" });
+    const encoding = screen.getByRole("combobox", { name: "Character set" });
+    await expect.element(encoding).toBeVisible();
+    const chosen = (select: typeof history) =>
+      select.element().querySelector("option:checked")?.textContent;
+    expect(chosen(history)).toBe("Inherited from Ops: Off");
+    expect(chosen(encoding)).toBe("Inherited from Ops: UTF-8");
+    // Telnet connects without SSH: its agent, environment and forwards are not offered.
+    for (const absent of [
+      screen.getByRole("combobox", { name: "Forward the SSH agent (ssh -A)" }),
+      screen.getByRole("textbox", { name: /^Environment variables/u }),
+      screen.getByRole("list", { name: "Inherited environment variables" }),
+      screen.getByText(/^Port forwarding/u),
+      screen.getByLabelText(/^Jump hosts/u),
+    ]) {
+      expect(absent.query()).toBeNull();
+    }
+    await encoding.selectOptions("windows-1252");
+    await history.selectOptions("on");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    const saved = hosts()[0]!;
+    expect(saved.settings).toMatchObject({
+      encoding: "windows-1252",
+      history: true,
+      // What the form hides stays as saved.
+      env: [{ name: "TERM", value: "vt100" }],
+    });
+    expect(saved.forwards.map((rule) => rule.id)).toEqual(["f1"]);
+  });
+
+  it("offers a Mosh host only the history, and says why", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "laptop", address: "laptop.lan", protocol: "mosh" });
+    const { screen } = await open(client, { host: "laptop" });
+    await screen.getByText("Session", { exact: true }).click();
+    await expect
+      .element(screen.getByRole("combobox", { name: "Record commands in the history" }))
+      .toBeVisible();
+    await expect.element(screen.getByText(/A Mosh terminal is always UTF-8/u)).toBeVisible();
+    for (const absent of [
+      screen.getByRole("combobox", { name: "Character set" }),
+      screen.getByRole("combobox", { name: "Forward the SSH agent (ssh -A)" }),
+      screen.getByRole("textbox", { name: /^Environment variables/u }),
+    ]) {
+      expect(absent.query()).toBeNull();
+    }
+    // Forwards still run over SSH for a Mosh host.
+    await expect.element(screen.getByText(/^Port forwarding/u)).toBeVisible();
+  });
+
+  it("saves after a switch to Telnet with an empty new forward rule, keeping saved rules", async () => {
+    const client = fakeHosts();
+    await client.saveHost({
+      label: "dev",
+      address: "dev.lan",
+      settings: { user: "alice" },
+      forwards: [web],
+    });
+    const first = await open(client, { host: "dev" });
+    await first.screen.getByRole("button", { name: "Add Local (-L)" }).click();
+    await first.screen.getByLabelText("User (blank inherits)").fill("bob");
+    await first.screen.getByRole("combobox", { name: "Protocol" }).selectOptions("telnet");
+    await first.screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(first.left).toBe(true);
+    const saved = first.hosts()[0]!;
+    expect(saved.protocol).toBe("telnet");
+    expect(saved.forwards).toEqual([web]);
+    expect(saved.settings.user).toBe("alice");
+    await first.rendered.unmount();
+
+    const { screen } = await open(client, { host: "dev" });
+    await screen.getByRole("combobox", { name: "Protocol" }).selectOptions("ssh");
+    await expect.element(screen.getByLabelText("Rule name")).toHaveValue("web");
+    expect(screen.getByLabelText("Rule name").elements()).toHaveLength(1);
+    await expect.element(screen.getByLabelText("User (blank inherits)")).toHaveValue("alice");
+  });
+
+  it("saves after a switch to Mosh with an incomplete environment line", async () => {
+    const client = fakeHosts();
+    await client.saveHost({
+      label: "dev",
+      address: "dev.lan",
+      settings: { env: [{ name: "TERM", value: "vt100" }] },
+    });
+    const first = await open(client, { host: "dev" });
+    await first.screen.getByText("Session", { exact: true }).click();
+    await first.screen
+      .getByRole("textbox", { name: /^Environment variables/u })
+      .fill("TERM=vt100\nBROKEN");
+    await first.screen.getByRole("combobox", { name: "Protocol" }).selectOptions("mosh");
+    await first.screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(first.left).toBe(true);
+    const saved = first.hosts()[0]!;
+    expect(saved.protocol).toBe("mosh");
+    expect(saved.settings.env).toEqual([{ name: "TERM", value: "vt100" }]);
+    await first.rendered.unmount();
+
+    const { screen } = await open(client, { host: "dev" });
+    await screen.getByRole("combobox", { name: "Protocol" }).selectOptions("ssh");
+    await screen.getByText("Session", { exact: true }).click();
+    await expect
+      .element(screen.getByRole("textbox", { name: /^Environment variables/u }))
+      .toHaveValue("TERM=vt100");
+  });
+
+  // Unfinished, an empty name (LANG replaced by one space), names the backend
+  // refuses, and a name listed twice, which it refuses for the whole list.
+  it.each(["LA", " =C.UTF-8", "1A=x", "A-B=x", "TERM=xterm\nTERM=vt100"])(
+    "keeps a saved environment line replaced by %j after a switch to Mosh",
+    async (draft) => {
+      const client = fakeHosts();
+      await client.saveHost({
+        label: "dev",
+        address: "dev.lan",
+        settings: { env: [{ name: "LANG", value: "C.UTF-8" }] },
+      });
+      const first = await open(client, { host: "dev" });
+      await first.screen.getByText("Session", { exact: true }).click();
+      const env = first.screen.getByRole("textbox", { name: /^Environment variables/u });
+      await expect.element(env).toHaveValue("LANG=C.UTF-8");
+      await env.fill(draft);
+      await first.screen.getByRole("combobox", { name: "Protocol" }).selectOptions("mosh");
+      await first.screen.getByRole("button", { name: "Save" }).click();
+      await expect.poll(first.left).toBe(true);
+      const saved = first.hosts()[0]!;
+      expect(saved.protocol).toBe("mosh");
+      expect(saved.settings.env).toEqual([{ name: "LANG", value: "C.UTF-8" }]);
+      await first.rendered.unmount();
+
+      const { screen } = await open(client, { host: "dev" });
+      await screen.getByRole("combobox", { name: "Protocol" }).selectOptions("ssh");
+      await screen.getByText("Session", { exact: true }).click();
+      await expect
+        .element(screen.getByRole("textbox", { name: /^Environment variables/u }))
+        .toHaveValue("LANG=C.UTF-8");
+    },
+  );
+
+  it("shows a forward rule's error in its section and clears it with the rule", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "dev", address: "dev.lan" });
+    const { screen } = await open(client, { host: "dev" });
+    await screen.getByText("Port forwarding", { exact: true }).click();
+    await screen.getByRole("button", { name: "Add Local (-L)" }).click();
+    await screen.getByRole("button", { name: "Save" }).click();
+    const rule = screen.getByRole("alert");
+    await expect.element(rule).toHaveTextContent("Give rule 1 a name");
+    expect(sectionOf(rule.element())).toBe("Port forwarding (1)");
+
+    // Closed with the same error showing: the next Save opens it again.
+    const name = screen.getByLabelText("Rule name");
+    await screen.getByText("Port forwarding (1)", { exact: true }).click();
+    await expect.element(name).not.toBeVisible();
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.element(name).toBeVisible();
+    await expect.element(name).toHaveFocus();
+    await expect.element(screen.getByRole("alert")).toHaveTextContent("Give rule 1 a name");
+    await screen.getByRole("button", { name: "Remove rule" }).click();
+    expect(screen.getByRole("alert").query()).toBeNull();
+  });
+
+  it("shows a later rule's error at the field it names", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "dev", address: "dev.lan" });
+    const { screen, left } = await open(client, { host: "dev" });
+    await screen.getByText("Port forwarding", { exact: true }).click();
+    await screen.getByRole("button", { name: "Add SOCKS (-D)" }).click();
+    await screen.getByRole("button", { name: "Add SOCKS (-D)" }).click();
+    const names = screen.getByLabelText("Rule name");
+    await names.nth(0).fill("proxy");
+    await screen.getByRole("button", { name: "Save" }).click();
+    const alert = screen.getByRole("alert");
+    await expect.element(alert).toHaveTextContent("Give rule 2 a name");
+    const second = names.nth(1);
+    await expect.element(second).toHaveAttribute("aria-invalid", "true");
+    await expect.element(second).toHaveAttribute("aria-describedby", alert.element().id);
+    await expect.element(second).toHaveFocus();
+    await expect.element(names.nth(0)).not.toHaveAttribute("aria-invalid");
+    // The message sits in the second rule's box, right under its name row.
+    const rule = second.element().closest("fieldset");
+    expect(rule?.contains(alert.element())).toBe(true);
+    expect(rule).not.toBe(names.nth(0).element().closest("fieldset"));
+
+    // The listening and destination ports name the field in their own rows.
+    await second.fill("tunnel");
+    await screen.getByRole("button", { name: "Add Local (-L)" }).click();
+    await names.nth(2).fill("db");
+    await screen.getByRole("button", { name: "Save" }).click();
+    const listen = screen.getByLabelText("Listen port").nth(2);
+    await expect.element(listen).toHaveAttribute("aria-invalid", "true");
+    await expect.element(listen).toHaveFocus();
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent("db: the listening port must be 0 to 65535");
+    await listen.fill("15432");
+    await screen.getByRole("button", { name: "Save" }).click();
+    const host = screen.getByRole("textbox", { name: "Destination, as the server sees it" });
+    const destination = screen.getByRole("textbox", { name: "Destination port" });
+    await expect.element(destination).toHaveAttribute("aria-invalid", "true");
+    await expect.element(destination).toHaveFocus();
+    await expect.element(host).not.toHaveAttribute("aria-invalid");
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent("db: the destination port must be 1 to 65535");
+    expect(left()).toBe(false);
+  });
+
+  it("shows a listen address the backend refuses at the later rule's field", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "dev", address: "dev.lan" });
+    const { screen, hosts, left } = await open(client, { host: "dev" });
+    await screen.getByText("Port forwarding", { exact: true }).click();
+    await screen.getByRole("button", { name: "Add SOCKS (-D)" }).click();
+    await screen.getByRole("button", { name: "Add SOCKS (-D)" }).click();
+    await screen.getByLabelText("Rule name").nth(0).fill("proxy");
+    await screen.getByLabelText("Rule name").nth(1).fill("tunnel");
+    await screen.getByLabelText("Listen on this machine").nth(1).selectOptions("custom");
+    const address = screen.getByLabelText("Listen address").nth(1);
+    await address.fill("server.example");
+    await screen.getByRole("button", { name: "Save" }).click();
+    const alert = screen.getByRole("alert");
+    await expect
+      .element(alert)
+      .toHaveTextContent("tunnel: listen on an IP address, as 192.168.1.5, not a host name");
+    await expect.element(address).toHaveAttribute("aria-invalid", "true");
+    await expect.element(address).toHaveAttribute("aria-describedby", alert.element().id);
+    await expect.element(address).toHaveFocus();
+    expect(address.element().closest("fieldset")?.contains(alert.element())).toBe(true);
+    await expect
+      .element(screen.getByLabelText("Listen address").nth(0))
+      .not.toHaveAttribute("aria-invalid");
+
+    // localhost is one of the words the backend takes, so the rules save.
+    await address.fill("localhost");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(hosts()[0]!.forwards?.map((rule) => rule.bind)).toEqual(["loopback", "localhost"]);
+  });
+
+  it("stops adding forward rules at the backend's 64", async () => {
+    const client = fakeHosts();
+    const forwards = Array.from({ length: 64 }, (_, n) => ({
+      ...web,
+      id: `f${n}`,
+      label: `r${n}`,
+    }));
+    await client.saveHost({ label: "dev", address: "dev.lan", forwards });
+    const { screen } = await open(client, { host: "dev" });
+    for (const name of ["Add Local (-L)", "Add Remote (-R)", "Add SOCKS (-D)"]) {
+      expect(screen.getByRole("button", { name }).element()).toHaveProperty("disabled", true);
+    }
+    await expect.element(screen.getByText(/A host keeps at most 64 rules\./u)).toBeInTheDocument();
+    await screen.getByRole("button", { name: "Remove rule" }).nth(0).click();
+    await expect.element(screen.getByRole("button", { name: "Add Local (-L)" })).toBeEnabled();
+  });
+
+  it("opens the Session section at a bad environment line", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "dev", address: "dev.lan" });
+    const { screen, left } = await open(client, { host: "dev" });
+    const session = screen.getByText("Session", { exact: true });
+    const env = screen.getByRole("textbox", { name: /^Environment variables/u });
+    await session.click();
+    await env.fill("BROKEN");
+    // Closed again before Save: the error opens it and focuses the field.
+    await session.click();
+    await screen.getByRole("button", { name: "Save" }).click();
+    const alert = screen.getByRole("alert");
+    await expect.element(alert).toHaveTextContent('"BROKEN" is not NAME=value');
+    await expect.element(env).toBeVisible();
+    await expect.element(env).toHaveAttribute("aria-invalid", "true");
+    await expect.element(env).toHaveFocus();
+    expect(sectionOf(alert.element())).toBe("Session");
+
+    // Closed with the same error showing: the next Save opens it again.
+    await session.click();
+    // Hidden fields leave the accessibility tree, so the role locator finds none.
+    await expect.poll(() => env.query()).toBeNull();
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.element(env).toBeVisible();
+    await expect.element(env).toHaveFocus();
+    expect(left()).toBe(false);
+  });
+
+  it("shows a name listed twice at Environment variables and saves nothing", async () => {
+    const client = fakeHosts();
+    await client.saveHost({
+      label: "dev",
+      address: "dev.lan",
+      settings: { env: [{ name: "LANG", value: "C.UTF-8" }] },
+    });
+    const { screen, hosts, left } = await open(client, { host: "dev" });
+    await screen.getByText("Session", { exact: true }).click();
+    const env = screen.getByRole("textbox", { name: /^Environment variables/u });
+    await env.fill("TERM=xterm\nTERM=vt100");
+    await screen.getByRole("button", { name: "Save" }).click();
+    const alert = screen.getByRole("alert");
+    await expect.element(alert).toHaveTextContent('"TERM" is listed twice');
+    expect(sectionOf(alert.element())).toBe("Session");
+    await expect.element(env).toHaveAttribute("aria-invalid", "true");
+    await expect.element(env).toHaveFocus();
+    expect(left()).toBe(false);
+    expect(hosts()[0]!.settings.env).toEqual([{ name: "LANG", value: "C.UTF-8" }]);
+  });
+
+  it("saves an edit without dropping the route or methods", async () => {
+    const client = fakeHosts();
+    await client.saveHost({
+      label: "legacy",
+      address: "legacy.internal",
+      settings: { route: { kind: "proxyCommand", command: "nc %h %p" }, methods: ["agent"] },
+    });
+    const { screen, hosts, left } = await open(client, { host: "legacy" });
+    await expect.element(screen.getByText(/Connects through ProxyCommand nc %h %p/)).toBeVisible();
+    await screen.getByLabelText("Port", { exact: true }).fill("2200");
+    await screen.getByLabelText(/Agent socket/).fill("~/secretive/socket.ssh");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(hosts()[0]!.settings).toMatchObject({
+      port: 2200,
+      identityAgent: "~/secretive/socket.ssh",
+      route: { kind: "proxyCommand", command: "nc %h %p" },
+      methods: ["agent"],
+    });
+  });
+});
+
+describe("Host tools group form", () => {
+  it("edits a group that holds no host", async () => {
+    const client = fakeHosts();
+    await client.saveGroup({ name: "staging", settings: {} });
+    const { screen, groups, left } = await open(client, { group: "staging" });
+    await expect.element(screen.getByRole("heading", { name: "Edit group staging" })).toBeVisible();
+    await expect.element(screen.getByRole("textbox", { name: "Name" })).toHaveValue("staging");
+    await screen.getByRole("textbox", { name: "Name" }).fill("stage");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(groups().map((group) => group.name)).toEqual(["stage"]);
+  });
+
+  it("deletes a group that holds no host and goes back to the sections", async () => {
+    const client = fakeHosts();
+    await client.saveGroup({ name: "staging", settings: {} });
+    const { screen, groups, left } = await open(client, { group: "staging" });
+    await screen.getByRole("button", { name: "Delete" }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    await expect.poll(groups).toEqual([]);
+    await expect.poll(left).toBe(true);
+  });
+
+  it("makes a new group, and asks before Cancel drops a typed one", async () => {
+    const client = fakeHosts();
+    const { screen, groups, left } = await open(client, { group: null });
+    await expect.element(screen.getByRole("heading", { name: "New group" })).toBeVisible();
+    await screen.getByRole("textbox", { name: "Name" }).fill("Ops");
+    await screen.getByRole("button", { name: "Cancel" }).click();
+    await screen.getByRole("button", { name: "Keep editing" }).click();
+    await expect.element(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Ops");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(groups().map((group) => group.name)).toEqual(["Ops"]);
+  });
+
+  it("opens the sections for a group that is gone", async () => {
+    const client = fakeHosts();
+    const { left } = await open(client, { group: "nowhere" });
+    await expect.poll(left).toBe(true);
+  });
+
+  it("opens a group's Session section again on each failed save", async () => {
+    const { screen, groups } = await open(fakeHosts(), { group: null });
+    await screen.getByRole("textbox", { name: "Name" }).fill("Ops");
+    const session = screen.getByText("Session", { exact: true });
+    const env = screen.getByRole("textbox", { name: /^Environment variables/u });
+    await session.click();
+    await env.fill("BROKEN");
+    // Collapse, then Save with the same bad line: the section opens every time.
+    const collapseAndSave = async () => {
+      await session.click();
+      // Hidden fields leave the accessibility tree, so the role locator finds none.
+      await expect.poll(() => env.query()).toBeNull();
+      await screen.getByRole("button", { name: "Save" }).click();
+      await expect.element(env).toBeVisible();
+      await expect.element(env).toHaveFocus();
+      await expect
+        .element(screen.getByRole("alert"))
+        .toHaveTextContent('"BROKEN" is not NAME=value');
+    };
+    await collapseAndSave();
+    await collapseAndSave();
+    expect(groups()).toHaveLength(0);
+  });
+
+  it("shows a group's bad port at its field", async () => {
+    const { screen, groups } = await open(fakeHosts(), { group: null });
+    await screen.getByRole("textbox", { name: "Name" }).fill("Ops");
+    const field = screen.getByRole("textbox", { name: /^Port/u });
+    await field.fill("22a");
+    await screen.getByRole("button", { name: "Save" }).click();
+    const alert = screen.getByRole("alert");
+    await expect.element(alert).toHaveTextContent("Port must be 1 to 65535");
+    await expect.element(field).toHaveAttribute("aria-invalid", "true");
+    expect(alert.element().closest("label")?.contains(field.element())).toBe(true);
+    expect(groups()).toHaveLength(0);
+  });
+});

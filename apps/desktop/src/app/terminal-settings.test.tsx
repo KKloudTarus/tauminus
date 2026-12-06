@@ -278,6 +278,34 @@ describe("Terminal settings in the dialog", () => {
     expect(page.getByRole("dialog", { name: "Settings" }).elements()).toHaveLength(0);
   });
 
+  it("opens a group's form inside Host tools, and a new group's, closing Settings", async () => {
+    const { app, hosts } = await start(async () => {});
+    await app.hosts.saveGroup({ name: "Ops", parent: null, settings: {} });
+    const ops = app.hosts.getSnapshot().view.groups[0]!;
+    app.editGroupInHostTools("gone");
+    expect(app.getState().hostTools).toBeUndefined();
+    app.settings.open({ group: "terminal" });
+    app.editGroupInHostTools(ops.id);
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    await expect.element(tools.getByRole("heading", { name: "Edit group Ops" })).toBeVisible();
+    expect(page.getByRole("dialog").elements()).toHaveLength(1);
+    expect(app.settings.controller.request).toBeUndefined();
+    await tools.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(tools.getByRole("button", { name: "Add host" })).toBeVisible();
+    await tools.getByRole("button", { name: "Close", exact: true }).click();
+
+    app.editGroupInHostTools(null);
+    await expect.element(tools.getByRole("heading", { name: "New group" })).toBeVisible();
+    await tools.getByRole("textbox", { name: "Name" }).fill("Edge");
+    await tools.getByRole("button", { name: "Save" }).click();
+    await vi.waitFor(async () =>
+      expect((await hosts.list()).groups.map((group) => group.name).toSorted()).toEqual([
+        "Edge",
+        "Ops",
+      ]),
+    );
+  });
+
   it("keeps the active pane when changing targets or editing inside Host tools", async () => {
     const files = fakeFiles();
     const forwards = fakeForwards((_host, rule) => rule);

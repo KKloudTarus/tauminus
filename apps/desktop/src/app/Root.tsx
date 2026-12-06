@@ -497,6 +497,7 @@ export function Root({
           shell={shell}
           initialHost={hostTools.host}
           initialEdit={hostTools.edit}
+          initialGroup={hostTools.group}
           onClose={() => shell.closeHostTools()}
         />
       )}
@@ -529,22 +530,6 @@ const noSubscribe = (): (() => void) => () => {};
 function HostSidebar({ shell }: { shell: AppShell }) {
   const { dismiss } = useFrame();
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
-  const snippets = useSyncExternalStore(
-    shell.snippets?.subscribe ?? noSubscribe,
-    // Only a loaded library: an empty one would show every startup snippet as deleted.
-    () => {
-      const state = shell.snippets?.getSnapshot();
-      return state?.loaded ? state.snippets : undefined;
-    },
-  );
-  const highlightSets = useSyncExternalStore(
-    shell.triggers?.subscribe ?? noSubscribe,
-    // Only a loaded library: an empty one would show every set as deleted.
-    () => {
-      const state = shell.triggers?.getSnapshot();
-      return state?.loaded ? state.sets : undefined;
-    },
-  );
   const reason = shell.commands.unavailableReason("app.settings");
   const keymap = useKeymap(shell);
   const settingsChord = keymap.chords("app.settings")[0];
@@ -561,8 +546,6 @@ function HostSidebar({ shell }: { shell: AppShell }) {
       {...(shell.sync ? { onOpenSync: () => shell.legacy.open("sync") } : {})}
       {...(shell.files ? { onFiles: (host: HostView) => shell.openFiles(host) } : {})}
       identities={vault.identities}
-      snippets={snippets}
-      highlightSets={highlightSets}
       footer={
         <>
           <IconButton

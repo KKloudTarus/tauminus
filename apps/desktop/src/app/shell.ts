@@ -182,7 +182,11 @@ export interface ClosePrompt {
 export type WorkspaceAction = "save" | "open" | "delete" | "retained";
 
 interface ShellState {
-  hostTools?: { host: string | null; edit: boolean } | undefined;
+  /**
+   * Host tools, at `host` or This computer. `edit` opens the host's edit
+   * form; `group` opens the group form, a group's id or `null` for a new one.
+   */
+  hostTools?: { host: string | null; edit: boolean; group?: string | null } | undefined;
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
   paletteOpen: boolean;
@@ -3521,6 +3525,18 @@ export class AppShell {
     if (id !== null && !this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) return;
     this.settings.controller.close();
     this.#set({ ...this.#state, hostTools: { host: id, edit } });
+  }
+
+  /**
+   * Opens Host tools at the form of group `id`, or of a new group when `id`
+   * is null, with `host` as the target. A group with no host is reached here.
+   */
+  editGroupInHostTools(id: string | null, host: string | null = null): void {
+    const { view } = this.hosts.getSnapshot();
+    if (id !== null && !view.groups.some((group) => group.id === id)) return;
+    if (host !== null && !view.hosts.some((item) => item.id === host)) return;
+    this.settings.controller.close();
+    this.#set({ ...this.#state, hostTools: { host, edit: false, group: id } });
   }
 
   closeHostTools(): void {

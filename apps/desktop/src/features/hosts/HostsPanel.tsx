@@ -43,19 +43,11 @@ import { paneIds } from "@/features/workspace/layout.ts";
 import { tabActions } from "@/features/workspace/TabActions.tsx";
 import { useKeymap } from "@/app/use-keymap.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
-import type {
-  HostView,
-  LinkView,
-  IdentityView,
-  ProjectView,
-  SnippetView,
-  TriggerSetView,
-} from "@/ipc/index.ts";
+import type { HostView, LinkView, IdentityView, ProjectView } from "@/ipc/index.ts";
 import type { AppShell } from "@/app/shell.ts";
 
 import { AddHostDialog } from "./AddHostDialog.tsx";
 import { CloudImportDialog } from "./CloudImportDialog.tsx";
-import { type Editing, EditorDialog } from "./HostEditor.tsx";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
 import type { HostNode } from "./host-tree.ts";
 import { HostTree } from "./HostTree.tsx";
@@ -118,8 +110,6 @@ interface HostsPanelProps {
   /** Opens a host's files; without it the host menu has no Files. */
   onFiles?: (host: HostView) => void;
   identities?: readonly IdentityView[];
-  snippets?: readonly SnippetView[] | undefined;
-  highlightSets?: readonly TriggerSetView[] | undefined;
   /** Controls at the start of the bottom bar, such as Settings. */
   footer?: ReactNode;
 }
@@ -132,8 +122,6 @@ export function HostsPanel({
   onOpenSync,
   onFiles,
   identities = NO_IDENTITIES,
-  snippets,
-  highlightSets,
   footer,
 }: HostsPanelProps) {
   const store = shell.hosts;
@@ -168,7 +156,6 @@ export function HostsPanel({
     shell.runtimeTabs.getWaitingKeys,
   );
   const [query, setQuery] = useState("");
-  const [editing, setEditing] = useState<Editing | undefined>();
   const [cloud, setCloud] = useState(false);
   const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
   const [sessionDialog, setSessionDialog] = useState<{
@@ -575,8 +562,12 @@ export function HostsPanel({
         : { run: () => shell.openHostTools(view.id, true) }),
     });
     const group = state.view.groups.find((g) => g.id === view.group);
-    if (group)
-      entries.push({ label: "Edit group", run: () => setEditing({ kind: "group", group }) });
+    if (group) {
+      entries.push({
+        label: "Edit group",
+        run: () => shell.editGroupInHostTools(group.id, view.id),
+      });
+    }
     return entries;
   };
 
@@ -599,13 +590,13 @@ export function HostsPanel({
     "sep",
     ...(onOpenVault ? [{ label: "Vault", run: onOpenVault }] : []),
     ...(onOpenSync ? [{ label: "Sync", run: onOpenSync }] : []),
-    { label: "New group", run: () => setEditing({ kind: "group", group: undefined }) },
+    { label: "New group", run: () => shell.editGroupInHostTools(null) },
     // The tree shows no groups, so every group is edited, or deleted, from
     // here, also one that holds no host. O(G log G).
     ...(groups.length > 0 ? ["sep" as const] : []),
     ...groups.map((group) => ({
       label: `Edit group ${group.name}`,
-      run: () => setEditing({ kind: "group", group }),
+      run: () => shell.editGroupInHostTools(group.id),
     })),
   ];
 
@@ -933,16 +924,6 @@ export function HostsPanel({
         />
       )}
       {cloud && <CloudImportDialog store={store} onClose={() => setCloud(false)} />}
-      {editing && (
-        <EditorDialog
-          store={store}
-          editing={editing}
-          identities={identities}
-          {...(snippets ? { snippets } : {})}
-          {...(highlightSets ? { highlightSets } : {})}
-          onClose={() => setEditing(undefined)}
-        />
-      )}
       {adding && <AddHostDialog shell={shell} identities={identities} onClose={closeAdd} />}
       {checking && (
         <AddHostDialog
