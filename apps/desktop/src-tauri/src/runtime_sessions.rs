@@ -675,22 +675,29 @@ pub(crate) async fn runtime_pane_attach(
         )
         .await?;
     let _ = stream_id.set(session);
+    // A stream flagged as an agent's holds its output until a tap is set, so the
+    // first screen (the capture the client sends) cannot be shown before this
+    // one. It keeps what the pump hands it until the tag is checked.
+    let held = crate::agents::hold_for_enrolment(&sessions, session);
     // A pane an agent was launched in can come into this session by tmux
     // (`break-pane`, `move-pane`, `join-pane`): the pane's tag makes its stream
     // an agent's (no password fill, whatever record there is), and the same tag,
     // checked against the records, says whose status it feeds. The two are
     // separate: a tag no record vouches for protects the pane and joins nothing.
-    agents
-        .enroll_pane(
-            &sessions,
-            &tmux,
-            control_id(control),
-            PaneId(pane),
-            session,
-            &stream_id,
-            size,
-        )
-        .await;
+    if let Some(held) = &held {
+        agents
+            .enroll_pane(
+                &sessions,
+                &tmux,
+                control_id(control),
+                PaneId(pane),
+                session,
+                &stream_id,
+                size,
+                held,
+            )
+            .await;
+    }
     SessionHandle::try_from(session)
 }
 

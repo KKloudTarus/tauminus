@@ -246,6 +246,124 @@ pub enum ListEvent {
     Change(AgentChange),
 }
 
+/// The most a [`HeldTap`] keeps: the capture a control client sends first holds
+/// a screen and its history, and a flood after it must not grow the buffer.
+pub const HELD_TAP_BYTES: usize = 256 * 1024;
+
+/// A tap on a stream whose enrolment is not decided yet. A stream flagged as an
+/// agent's holds its output until a tap is set (or five seconds pass), so the
+/// first screen cannot be shown before one is in place; this tap is that one,
+/// set at once. It keeps what the pump hands it, up to [`HELD_TAP_BYTES`] (past
+/// that the oldest chunks go, and the model resyncs at the pane's next
+/// redraw), until the decision: [`HeldTap::release`] gives the kept bytes to
+/// the screen model's tap in order and forwards what follows, and
+/// [`HeldTap::discard`] frees them and hears nothing more. Status is advisory,
+/// so a stream that is never enrolled loses nothing but its screen reading.
+pub struct HeldTap {
+    state: Mutex<HeldTapState>,
+}
+
+enum HeldTapState {
+    Keeping {
+        chunks: VecDeque<Vec<u8>>,
+        bytes: usize,
+        size: Option<TerminalSize>,
+    },
+    Forwarding(Arc<dyn crate::ports::OutputTap>),
+    Discarded,
+}
+
+impl std::fmt::Debug for HeldTap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldTap").finish_non_exhaustive()
+    }
+}
+
+impl HeldTap {
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(HeldTapState::Keeping {
+                chunks: VecDeque::new(),
+                bytes: 0,
+                size: None,
+            }),
+        })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, HeldTapState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hands what was kept to `tap`, oldest first, and forwards what comes
+    /// after. Under one lock, so the pump's next chunk follows the last kept one.
+    pub fn release(&self, tap: &Arc<dyn crate::ports::OutputTap>) {
+        let mut state = self.state();
+        if let HeldTapState::Keeping { chunks, size, .. } = &mut *state {
+            for chunk in chunks.drain(..) {
+                tap.output(&chunk);
+            }
+            if let Some(size) = size.take() {
+                tap.resize(size);
+            }
+        }
+        *state = HeldTapState::Forwarding(Arc::clone(tap));
+    }
+
+    /// Frees what was kept and keeps nothing more.
+    pub fn discard(&self) {
+        *self.state() = HeldTapState::Discarded;
+    }
+
+    /// How many bytes are kept now.
+    #[must_use]
+    pub fn kept(&self) -> usize {
+        match &*self.state() {
+            HeldTapState::Keeping { bytes, .. } => *bytes,
+            _ => 0,
+        }
+    }
+}
+
+impl crate::ports::OutputTap for HeldTap {
+    fn output(&self, bytes: &[u8]) {
+        let mut state = self.state();
+        match &mut *state {
+            HeldTapState::Keeping {
+                chunks,
+                bytes: kept,
+                ..
+            } => {
+                // A chunk over the cap is cut to its end: the newest bytes.
+                let bytes = &bytes[bytes.len().saturating_sub(HELD_TAP_BYTES)..];
+                chunks.push_back(bytes.to_vec());
+                *kept += bytes.len();
+                while *kept > HELD_TAP_BYTES {
+                    let Some(old) = chunks.pop_front() else { break };
+                    *kept -= old.len();
+                }
+            }
+            HeldTapState::Forwarding(tap) => tap.output(bytes),
+            HeldTapState::Discarded => {}
+        }
+    }
+
+    fn resize(&self, size: TerminalSize) {
+        let mut state = self.state();
+        match &mut *state {
+            HeldTapState::Keeping { size: last, .. } => *last = Some(size),
+            HeldTapState::Forwarding(tap) => tap.resize(size),
+            HeldTapState::Discarded => {}
+        }
+    }
+
+    fn end(&self) {
+        if let HeldTapState::Forwarding(tap) = &*self.state() {
+            tap.end();
+        }
+    }
+}
+
 /// The targets an automatic send may go to, and the rest with the reason.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Gated {
@@ -1626,6 +1744,26 @@ impl AgentSessions {
         screens: &dyn ScreenModel,
         size: TerminalSize,
     ) -> Result<(), AgentError> {
+        self.stream_started_replaying(slot, session, stream, screens, size, None)
+    }
+
+    /// As [`Self::stream_started`] for a stream that has a [`HeldTap`] on it:
+    /// what the held tap kept is handed to the screen model, in order, before
+    /// the model's tap takes the held tap's place, so the screen the stream
+    /// showed first (a control client's capture) is read by the model though
+    /// it arrived before the decision to enrol.
+    ///
+    /// # Errors
+    /// As [`Self::stream_started`].
+    pub fn stream_started_replaying(
+        self: &Arc<Self>,
+        slot: AttachSlot,
+        session: SessionId,
+        stream: &StreamHandle,
+        screens: &dyn ScreenModel,
+        size: TerminalSize,
+        held: Option<&HeldTap>,
+    ) -> Result<(), AgentError> {
         let key = slot.key.clone();
         self.attach(slot, session)?;
         // A stream that ended before it was registered had no record to
@@ -1644,6 +1782,11 @@ impl AgentSessions {
             .map_or("unknown", AgentCli::id);
         let (signals, mut heard) = tokio::sync::mpsc::channel(64);
         let tap = screens.watch(&key.host, agent, size, signals);
+        // The held tap forwards to the model from here to the swap, so no byte
+        // falls between what it kept and what the pump reads next.
+        if let Some(held) = held {
+            held.release(&tap);
+        }
         if self
             .sessions
             .set_tap(session, TapKind::Agent, Some(tap))

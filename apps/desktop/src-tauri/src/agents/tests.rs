@@ -2186,12 +2186,14 @@ mod runtime {
         let forged = forged_launches(&launch);
         for (n, bad) in forged.into_iter().map(Some).chain([None]).enumerate() {
             let (feed, stray, stream_id) = begin_agent_stream(&app, Quiet);
+            let held = hold_for_enrolment(&manager, stray).unwrap();
             state.enroll_launch(
                 &manager,
                 bad,
                 stray,
                 &stream_id,
                 TerminalSize::new(100, 30).unwrap(),
+                &held,
             );
             assert!(manager.meta(stray).unwrap().agent, "{n}");
             assert_eq!(state.sessions.rows().len(), records, "{n}");
@@ -2204,6 +2206,8 @@ mod runtime {
 
         // The pane the tag names: its stream joins the original record.
         let (feed, moved, stream_id) = begin_agent_stream(&app, Quiet);
+        // As the attach command does, before anything is asked of the host.
+        let held = hold_for_enrolment(&manager, moved).unwrap();
         feed.try_send(TerminalEvent::Output(
             "\u{1b}[2J\u{1b}[HDo you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n\r\n Esc to cancel\r\n"
                 .as_bytes()
@@ -2217,6 +2221,7 @@ mod runtime {
             moved,
             &stream_id,
             TerminalSize::new(100, 30).unwrap(),
+            &held,
         );
         assert_eq!(state.sessions.rows().len(), records, "no second record");
         assert_eq!(state.sessions.rows()[0].attached, Some(moved));
@@ -2346,6 +2351,115 @@ mod runtime {
         assert_eq!(state.sessions.rows().len(), 2);
         assert!(state.sessions.is_agent(&made));
         assert!(!state.sessions.is_agent(&other));
+    }
+
+    /// The capture a control client sends first reaches the stream before the
+    /// launch tag is answered. It is kept by the tap set before anything was asked,
+    /// shown at once, and read by the record's screen model when the stream joins
+    /// it, even when the answer takes longer than the 5 s the stream holds its
+    /// output for. A stationary prompt then shows in the list.
+    #[test]
+    fn a_capture_that_comes_before_the_tag_answers_is_read_when_the_stream_joins() {
+        use tauminus_app::ports::TerminalEvent;
+        let (app, _scratch, tmux, events) = app("agent-capture-first");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        let key =
+            SessionKey::try_from(serde_json::from_value::<AgentKeyView>(started.clone()).unwrap())
+                .unwrap();
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let row = |event: &Value| event["kind"] == "row" && event["row"]["key"] == started;
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let agent = tmux.starts.lock().unwrap().last().cloned().unwrap().1.agent;
+        let launch = tauminus_app::PaneLaunch {
+            server: key,
+            agent,
+            pane: launch_pane(10),
+        };
+
+        let seen = Seen::default();
+        let (feed, moved, stream_id) = begin_agent_stream(&app, seen.clone());
+        let held = hold_for_enrolment(&manager, moved).unwrap();
+        feed.try_send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
+            .unwrap();
+        // The screen is shown at once, before any answer.
+        for _ in 0..100 {
+            if seen.text().contains("Do you want to proceed") {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(10));
+        }
+        assert!(seen.text().contains("Do you want to proceed"));
+        assert!(held.kept() > 0);
+        // The tag answers after the stream's hold would have run out.
+        std::thread::park_timeout(std::time::Duration::from_millis(5300));
+        assert!(held.kept() > 0, "kept until the decision");
+        // The fake host has no connection behind its status, which may have gone
+        // down again in the wait: what is under test is the screen, not the link.
+        link_is_up(&app);
+        state.enroll_launch(
+            &manager,
+            Some(launch),
+            moved,
+            &stream_id,
+            TerminalSize::new(100, 30).unwrap(),
+            &held,
+        );
+        assert_eq!(held.kept(), 0);
+        wait_for(&events, |seen| {
+            seen.iter()
+                .any(|e| row(e) && e["row"]["activity"] == "needsInput")
+        });
+    }
+
+    /// A tag that is slow, cannot be read or is not vouched for joins nothing: the
+    /// held screen is dropped and taken off, no row is made, and the stream is an
+    /// agent's still, so no password is filled into it.
+    #[test]
+    fn a_tag_that_cannot_be_used_drops_what_was_held_and_the_pane_stays_protected() {
+        use tauminus_app::ports::TerminalEvent;
+        let (app, _scratch, _tmux, events) = app("agent-capture-dropped");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let started = call(&app, "agent_start", start_request("claude-code", "web-app")).unwrap();
+        link_is_up(&app);
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        let (feed, moved, stream_id) = begin_agent_stream(&app, Quiet);
+        let held = hold_for_enrolment(&manager, moved).unwrap();
+        feed.try_send(TerminalEvent::Output(PROMPT.as_bytes().to_vec()))
+            .unwrap();
+        std::thread::park_timeout(std::time::Duration::from_millis(100));
+        assert!(held.kept() > 0);
+        state.enroll_launch(
+            &manager,
+            None,
+            moved,
+            &stream_id,
+            TerminalSize::new(100, 30).unwrap(),
+            &held,
+        );
+        assert_eq!(held.kept(), 0);
+        assert_eq!(state.sessions.rows().len(), 1);
+        assert_eq!(state.sessions.rows()[0].attached, None);
+        assert!(manager.meta(moved).unwrap().agent);
+        let _ = started;
+    }
+
+    /// The read of a tag has its own wait, shorter than the 5 s the stream holds
+    /// its output for: a read that never answers is no read.
+    #[tokio::test(start_paused = true)]
+    async fn a_tag_read_that_never_answers_is_none_within_a_wait_shorter_than_the_hold() {
+        assert!(TAG_QUERY_WAIT < std::time::Duration::from_secs(5));
+        let began = tokio::time::Instant::now();
+        let read = within_tag_wait(std::future::pending::<Option<u8>>()).await;
+        assert_eq!(read, None);
+        assert_eq!(began.elapsed(), TAG_QUERY_WAIT);
+        assert_eq!(within_tag_wait(async { Some(7_u8) }).await, Some(7));
     }
 
     /// A view that closed ends the session without a word to the sink: the

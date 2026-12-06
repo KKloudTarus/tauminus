@@ -2651,3 +2651,76 @@ mod invariant {
         }
     }
 }
+
+/// The tap an enrolment waits on: it keeps what the pump hands it, in order and
+/// within a cap, and gives it to the model's tap in order, or drops it.
+mod held_tap {
+    use std::sync::Mutex as StdMutex;
+
+    use super::*;
+    use crate::ports::OutputTap;
+
+    #[derive(Default)]
+    struct Model {
+        heard: StdMutex<Vec<u8>>,
+        sizes: StdMutex<Vec<TerminalSize>>,
+    }
+
+    impl OutputTap for Model {
+        fn output(&self, bytes: &[u8]) {
+            self.heard.lock().unwrap().extend_from_slice(bytes);
+        }
+        fn resize(&self, size: TerminalSize) {
+            self.sizes.lock().unwrap().push(size);
+        }
+        fn end(&self) {}
+    }
+
+    #[test]
+    fn what_is_kept_goes_to_the_model_in_order_and_what_follows_goes_after_it() {
+        let held = HeldTap::new();
+        held.output(b"capture ");
+        held.resize(TerminalSize::new(90, 20).unwrap());
+        held.output(b"screen ");
+        let model = Arc::new(Model::default());
+        let tap: Arc<dyn OutputTap> = Arc::clone(&model) as Arc<dyn OutputTap>;
+        held.release(&tap);
+        held.output(b"live");
+        assert_eq!(*model.heard.lock().unwrap(), b"capture screen live");
+        assert_eq!(model.sizes.lock().unwrap().len(), 1);
+        assert_eq!(held.kept(), 0);
+    }
+
+    #[test]
+    fn what_is_kept_is_bounded_and_the_newest_stays() {
+        let held = HeldTap::new();
+        let chunk = vec![b'x'; HELD_TAP_BYTES / 4 + 1];
+        for n in 0..10_u8 {
+            let mut one = chunk.clone();
+            one[0] = n;
+            held.output(&one);
+            assert!(held.kept() <= HELD_TAP_BYTES);
+        }
+        // One chunk larger than the cap keeps its end.
+        let mut big = vec![b'y'; HELD_TAP_BYTES * 3];
+        *big.last_mut().unwrap() = b'!';
+        held.output(&big);
+        assert!(held.kept() <= HELD_TAP_BYTES);
+        let model = Arc::new(Model::default());
+        let tap: Arc<dyn OutputTap> = Arc::clone(&model) as Arc<dyn OutputTap>;
+        held.release(&tap);
+        let heard = model.heard.lock().unwrap();
+        assert!(heard.len() <= HELD_TAP_BYTES);
+        assert_eq!(heard.last(), Some(&b'!'));
+    }
+
+    #[test]
+    fn what_is_discarded_is_gone_and_nothing_more_is_kept() {
+        let held = HeldTap::new();
+        held.output(b"screen");
+        held.discard();
+        assert_eq!(held.kept(), 0);
+        held.output(b"later");
+        assert_eq!(held.kept(), 0);
+    }
+}
