@@ -799,6 +799,7 @@ mod runtime {
             );
             let launch = LaunchToken::from_bytes([3; 16]);
             let start = AgentStart {
+                link: None,
                 host: host.clone(),
                 cli: AgentCli::Codex,
                 args: Vec::new(),
