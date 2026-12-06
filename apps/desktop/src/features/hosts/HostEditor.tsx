@@ -18,7 +18,7 @@ import type {
 } from "@/ipc/index.ts";
 
 import { ForwardFields } from "@/features/forwards/ForwardFields.tsx";
-import { type RuleRow, ruleRow, rulesToSave } from "@/features/forwards/rules.ts";
+import { type RuleError, type RuleRow, ruleRow, rulesToSave } from "@/features/forwards/rules.ts";
 
 import { type HostsStore, messageOf } from "./hosts-store.ts";
 
@@ -390,7 +390,7 @@ export function HostForm({
   const [rules, setRules] = useState(() => (host.forwards ?? []).map(ruleRow));
   const [startup, setStartup] = useState(saved.startup);
   const [error, setError] = useState<string | undefined>();
-  const [forwardError, setForwardError] = useState<string | undefined>();
+  const [forwardError, setForwardError] = useState<RuleError | undefined>();
   const [envError, setEnvError] = useState<string | undefined>();
   const shown = hostFieldsFor(protocol);
   const [saving, setSaving] = useState(false);
@@ -440,7 +440,7 @@ export function HostForm({
     const forwards = shown.forwards
       ? rulesToSave(rules)
       : savedForwards(rules, host.forwards ?? []);
-    if (typeof forwards === "string") {
+    if (!Array.isArray(forwards)) {
       setForwardError(forwards);
       return;
     }

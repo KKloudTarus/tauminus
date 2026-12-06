@@ -577,6 +577,61 @@ describe("EditorDialog", () => {
     expect(screen.getByRole("alert").query()).toBeNull();
   });
 
+  it("shows a later rule's error at the field it names", async () => {
+    const client = fakeHosts();
+    await client.saveHost({ label: "dev", address: "dev.lan" });
+    const store = new HostsStore(client);
+    await store.load();
+    let closed = false;
+    const screen = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "host", host: store.getSnapshot().view.hosts[0]! }}
+        onClose={() => (closed = true)}
+      />,
+    );
+    await screen.getByText("Port forwarding", { exact: true }).click();
+    await screen.getByRole("button", { name: "Add SOCKS (-D)" }).click();
+    await screen.getByRole("button", { name: "Add SOCKS (-D)" }).click();
+    const names = screen.getByLabelText("Rule name");
+    await names.nth(0).fill("proxy");
+    await screen.getByRole("button", { name: "Save" }).click();
+    const alert = screen.getByRole("alert");
+    await expect.element(alert).toHaveTextContent("Give rule 2 a name");
+    const second = names.nth(1);
+    await expect.element(second).toHaveAttribute("aria-invalid", "true");
+    await expect.element(second).toHaveAttribute("aria-describedby", alert.element().id);
+    await expect.element(second).toHaveFocus();
+    await expect.element(names.nth(0)).not.toHaveAttribute("aria-invalid");
+    // The message sits in the second rule's box, right under its name row.
+    const rule = second.element().closest("fieldset");
+    expect(rule?.contains(alert.element())).toBe(true);
+    expect(rule).not.toBe(names.nth(0).element().closest("fieldset"));
+
+    // The listening and destination ports name the field in their own rows.
+    await second.fill("tunnel");
+    await screen.getByRole("button", { name: "Add Local (-L)" }).click();
+    await names.nth(2).fill("db");
+    await screen.getByRole("button", { name: "Save" }).click();
+    const listen = screen.getByLabelText("Listen port").nth(2);
+    await expect.element(listen).toHaveAttribute("aria-invalid", "true");
+    await expect.element(listen).toHaveFocus();
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent("db: the listening port must be 0 to 65535");
+    await listen.fill("15432");
+    await screen.getByRole("button", { name: "Save" }).click();
+    const host = screen.getByRole("textbox", { name: "Destination, as the server sees it" });
+    const destination = screen.getByRole("textbox", { name: "Destination port" });
+    await expect.element(destination).toHaveAttribute("aria-invalid", "true");
+    await expect.element(destination).toHaveFocus();
+    await expect.element(host).not.toHaveAttribute("aria-invalid");
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent("db: the destination port must be 1 to 65535");
+    expect(closed).toBe(false);
+  });
+
   it("opens the Session section at a bad environment line", async () => {
     const client = fakeHosts();
     await client.saveHost({ label: "dev", address: "dev.lan" });

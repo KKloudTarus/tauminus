@@ -57,20 +57,34 @@ function portOf(text: string, min: number): number | undefined {
   return value >= min && value <= 65_535 ? value : undefined;
 }
 
+/** A rule field `rulesToSave` checks. */
+export type RuleField = "label" | "port" | "bind" | "toHost" | "toPort";
+
+/**
+ * The first problem `rulesToSave` found: the rule's index, its field, and
+ * what to say there.
+ */
+export interface RuleError {
+  readonly index: number;
+  readonly field: RuleField;
+  readonly message: string;
+}
+
 /**
  * The rules to save, or the first problem found, naming the rule. The
  * backend checks everything again; this only catches typos before a round
- * trip.
+ * trip. O(n) over the rules.
  */
-export function rulesToSave(rows: readonly RuleRow[]): ForwardSpec[] | string {
+export function rulesToSave(rows: readonly RuleRow[]): ForwardSpec[] | RuleError {
   const specs: ForwardSpec[] = [];
   for (const [index, row] of rows.entries()) {
+    const fail = (field: RuleField, message: string): RuleError => ({ index, field, message });
     const name = row.label.trim() || `rule ${index + 1}`;
-    if (!row.label.trim()) return `Give ${name} a name`;
+    if (!row.label.trim()) return fail("label", `Give ${name} a name`);
     const port = portOf(row.port, 0);
-    if (port === undefined) return `${name}: the listening port must be 0 to 65535`;
+    if (port === undefined) return fail("port", `${name}: the listening port must be 0 to 65535`);
     const bind = row.bind.trim();
-    if (!bind) return `${name}: choose where it listens`;
+    if (!bind) return fail("bind", `${name}: choose where it listens`);
     if (row.kind === "dynamic") {
       specs.push({
         id: row.id,
@@ -85,9 +99,11 @@ export function rulesToSave(rows: readonly RuleRow[]): ForwardSpec[] | string {
       continue;
     }
     const toHost = row.toHost.trim();
-    if (!toHost) return `${name}: give the destination host`;
+    if (!toHost) return fail("toHost", `${name}: give the destination host`);
     const toPort = portOf(row.toPort, 1);
-    if (toPort === undefined) return `${name}: the destination port must be 1 to 65535`;
+    if (toPort === undefined) {
+      return fail("toPort", `${name}: the destination port must be 1 to 65535`);
+    }
     specs.push({
       id: row.id,
       label: row.label.trim(),

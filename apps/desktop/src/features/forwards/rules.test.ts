@@ -39,14 +39,29 @@ describe("rulesToSave", () => {
     ]);
   });
 
-  it("names the rule that has a problem", () => {
+  it("names the rule and the field that has a problem", () => {
     const good = ruleRow(local);
-    expect(rulesToSave([good, { ...good, label: " " }])).toBe("Give rule 2 a name");
-    expect(rulesToSave([{ ...good, port: "70000" }])).toMatch(/^postgres: the listening port/);
-    expect(rulesToSave([{ ...good, port: "-1" }])).toMatch(/listening port/);
-    expect(rulesToSave([{ ...good, toPort: "0" }])).toMatch(/destination port/);
-    expect(rulesToSave([{ ...good, toHost: "" }])).toMatch(/destination host/);
-    expect(rulesToSave([{ ...good, port: "0" }])).not.toBeTypeOf("string");
+    expect(rulesToSave([good, { ...good, label: " " }])).toEqual({
+      index: 1,
+      field: "label",
+      message: "Give rule 2 a name",
+    });
+    expect(rulesToSave([{ ...good, port: "70000" }])).toMatchObject({
+      index: 0,
+      field: "port",
+      message: expect.stringMatching(/^postgres: the listening port/u),
+    });
+    expect(rulesToSave([{ ...good, port: "-1" }])).toMatchObject({ field: "port" });
+    expect(rulesToSave([good, { ...good, bind: " " }])).toMatchObject({ index: 1, field: "bind" });
+    expect(rulesToSave([{ ...good, toPort: "0" }])).toMatchObject({
+      field: "toPort",
+      message: expect.stringMatching(/destination port/u),
+    });
+    expect(rulesToSave([{ ...good, toHost: "" }])).toMatchObject({
+      field: "toHost",
+      message: expect.stringMatching(/destination host/u),
+    });
+    expect(Array.isArray(rulesToSave([{ ...good, port: "0" }]))).toBe(true);
   });
 });
 
