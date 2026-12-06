@@ -1994,6 +1994,17 @@ export class TerminalController {
     }
   }
 
+  /** An ordinary shell, serial connection or agent process stays alive after its tab leaves the view.
+   * Runtime clients attach to persistent sessions and may release that attachment. */
+  get keepsProcessOnSwitch(): boolean {
+    return (
+      this.#started &&
+      this.#spec.kind !== "runtime" &&
+      this.#spec.kind !== "runtime-new" &&
+      ["starting", "running", "cached"].includes(this.getStatus().kind)
+    );
+  }
+
   /** Removes the terminal from its host. The session keeps running. */
   detach(): void {
     this.#observer?.disconnect();

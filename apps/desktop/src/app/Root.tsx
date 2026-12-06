@@ -25,6 +25,7 @@ import { Rail } from "@/features/sidebar/Rail.tsx";
 import type { PaneId } from "@/features/workspace/layout.ts";
 import { PaneTree } from "@/features/workspace/PaneTree.tsx";
 import { SplitBanner, WindowBar } from "@/features/workspace/WindowBar.tsx";
+import { NamedWorkspaceDialog } from "@/features/workspace/NamedWorkspaceDialog.tsx";
 import { TabDialogs } from "@/features/workspace/TabDialogs.tsx";
 import { TabStrip } from "@/features/workspace/TabStrip.tsx";
 import { QuitDialog } from "@/features/lifecycle/QuitDialog.tsx";
@@ -79,6 +80,7 @@ export function Root({
     maximized,
     pickedProject,
     pickedHost,
+    workspaceAction,
     quitDialogOpen,
     quitTransfers,
     hostLinks,
@@ -491,6 +493,9 @@ export function Root({
           onKeepRunning={() => shell.closeQuitDialog()}
           onConfirmQuit={() => shell.confirmQuit()}
         />
+      )}
+      {workspaceAction && (
+        <NamedWorkspaceDialog key={workspaceAction} action={workspaceAction} shell={shell} />
       )}
       <TabDialogs shell={shell} />
       <Palette shell={shell} />

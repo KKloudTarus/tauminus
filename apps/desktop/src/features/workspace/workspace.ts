@@ -182,6 +182,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     PaneId,
     { terminal: T; spec: S | undefined; unsubscribe: () => void }
   >();
+  readonly #background = new Map<PaneId, { terminal: T; unsubscribe: () => void }>();
   readonly #listeners = new Set<() => void>();
   #snapshot: WorkspaceSnapshot = { tabs: [], activeTabId: undefined };
   #byId = new Map<string, Tab>();
@@ -261,7 +262,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   }
 
   get paneCount(): number {
-    return this.#terminals.size;
+    return this.#terminals.size + this.#background.size;
   }
 
   /** What the focused pane of the active tab was opened with. O(1). */
@@ -326,7 +327,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   newTab(placement: Placement, spec?: S, options?: TabOptions): Opened {
     if (this.#disposed) return CLOSED;
-    if (this.#terminals.size >= MAX_PANES) return ALL_FULL;
+    if (this.paneCount >= MAX_PANES) return ALL_FULL;
     const paneId = this.#newPane(spec);
     this.#add(placement, pane(paneId), paneId, options);
     return OPENED;
@@ -345,7 +346,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     if (this.#disposed) return CLOSED;
     if (count === 0) return EMPTY;
     if (count > MAX_PANES_PER_TAB) return TAB_FULL;
-    if (this.#terminals.size + count > MAX_PANES) return ALL_FULL;
+    if (this.paneCount + count > MAX_PANES) return ALL_FULL;
     const root = fromTemplate(
       template,
       (spec) => this.#newPane(spec),
@@ -470,7 +471,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     if (!tab) return NO_TAB;
     if (tab.diff) return { ok: false, reason: "A diff tab cannot be split." };
     if (countPanes(tab.root) >= MAX_PANES_PER_TAB) return TAB_FULL;
-    if (this.#terminals.size >= MAX_PANES) return ALL_FULL;
+    if (this.paneCount >= MAX_PANES) return ALL_FULL;
     const paneId = this.#newPane(spec ?? this.#terminals.get(tab.focused)?.spec);
     const root = splitPane(tab.root, tab.focused, direction, paneId, this.#id("split"));
     this.#replaceTab({ ...tab, root, focused: paneId });
@@ -490,7 +491,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     const tab = this.#byId.get(tabId);
     if (!tab || !paneIds(tab.root).includes(target)) return NO_TAB;
     if (countPanes(tab.root) >= MAX_PANES_PER_TAB) return TAB_FULL;
-    if (this.#terminals.size >= MAX_PANES) return ALL_FULL;
+    if (this.paneCount >= MAX_PANES) return ALL_FULL;
     const paneId = this.#newPane(spec);
     const root = splitPane(tab.root, target, direction, paneId, this.#id("split"));
     this.#replaceTab({ ...tab, root });
@@ -510,7 +511,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     // At the pane limit a second terminal cannot exist beside the old one,
     // and the backend holds at most as many sessions as there are panes: the
     // old pane goes first, and the new one opens once its session is closed.
-    const handoff = this.#terminals.size >= MAX_PANES;
+    const handoff = this.paneCount >= MAX_PANES;
     const old = this.#terminals.get(paneId)?.terminal;
     const fresh = this.#newPane(spec);
     const root = renamePane(tab.root, paneId, fresh);
@@ -649,8 +650,45 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     for (const { terminal } of this.#terminals.values()) visit(terminal);
   }
 
+  retainedCount(keep: (terminal: T) => boolean): number {
+    let n = this.#background.size;
+    for (const { terminal } of this.#terminals.values()) if (keep(terminal)) n++;
+    return n;
+  }
+
+  /** Unmounts the old layout. A running process stays owned until it exits or the window closes. */
+  leaveLayout(keep: (terminal: T) => boolean): void {
+    for (const [id, entry] of this.#terminals) {
+      if (!keep(entry.terminal)) {
+        this.#disposePane(id);
+        continue;
+      }
+      this.#terminals.delete(id);
+      entry.unsubscribe();
+      const terminal = entry.terminal;
+      const unsubscribe = terminal.subscribe(() => {
+        const kind = terminal.getStatus().kind;
+        if (kind === "exited" || kind === "failed") {
+          this.#releaseBackground(id);
+          this.#update(this.#snapshot);
+        }
+      });
+      this.#background.set(id, { terminal, unsubscribe });
+    }
+    this.#update({ tabs: [], activeTabId: undefined });
+  }
+
+  #releaseBackground(id: PaneId): void {
+    const entry = this.#background.get(id);
+    if (!entry) return;
+    this.#background.delete(id);
+    entry.unsubscribe();
+    entry.terminal.dispose();
+  }
+
   dispose(): void {
     this.#disposed = true;
+    for (const id of this.#background.keys()) this.#releaseBackground(id);
     // Deleting the current entry while iterating a Map is safe in JavaScript.
     for (const paneId of this.#terminals.keys()) {
       this.#disposePane(paneId);

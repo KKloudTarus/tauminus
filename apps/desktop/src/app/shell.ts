@@ -179,7 +179,10 @@ export interface ClosePrompt {
   readonly answer: (answer: AnswerSpec) => void;
 }
 
+export type WorkspaceAction = "save" | "open" | "delete";
+
 interface ShellState {
+  workspaceAction?: WorkspaceAction | undefined;
   paletteOpen: boolean;
   paletteScope: PaletteScope;
   tabLauncher: TabLauncher | undefined;
@@ -343,6 +346,8 @@ export class AppShell {
   /** The panes that type together. */
   readonly broadcast = new Broadcast();
   /** Stops saving the open tabs, once restoring started it. */
+  #workspaceClient: WorkspacesClient | undefined;
+  #drainWorkspace: (() => Promise<void>) | undefined;
   #stopSaving: (() => void) | undefined;
   /** Tells the saver that what is kept of a pane changed by itself. */
   #specChanged: (() => void) | undefined;
@@ -1900,6 +1905,7 @@ export class AppShell {
    * Home; see `#openSaved` for how the kept tabs open.
    */
   async restoreWorkspace(client: WorkspacesClient, restore = true): Promise<void> {
+    this.#workspaceClient = client;
     // An empty list while it loads would read every saved host as deleted.
     if (this.hosts.getSnapshot().status === "loading") await this.hosts.load();
     let loaded: LoadedWorkspaceView | undefined;
@@ -2378,12 +2384,14 @@ export class AppShell {
         (pane) => this.runtimeTabs.isDetached(pane),
       ),
     );
+    this.#drainWorkspace = () => saver.drain();
     const stop = this.workspace.subscribe(() => saver.changed());
     this.#specChanged = () => saver.changed();
     this.runtimeTabs.onKeptChange = this.#specChanged;
     this.#stopSaving = () => {
       stop();
       this.#specChanged = undefined;
+      this.#drainWorkspace = undefined;
       this.runtimeTabs.onKeptChange = undefined;
     };
     saver.changed();
@@ -2396,6 +2404,51 @@ export class AppShell {
       .catch((error: unknown) => {
         console.warn("could not watch for the window closing", error);
       });
+  }
+
+  get namedWorkspaces(): WorkspacesClient | undefined {
+    return this.#workspaceClient;
+  }
+
+  setWorkspaceAction(action: WorkspaceAction | undefined): void {
+    this.#set({ ...this.#state, workspaceAction: action });
+  }
+
+  async saveNamedWorkspace(name: string): Promise<void> {
+    if (!this.#workspaceClient) throw new Error("Workspace storage is unavailable.");
+    await this.#workspaceClient.saveNamed(
+      name,
+      workspaceSpecOf(
+        this.workspace.getSharedSnapshot(),
+        (pane) => this.workspace.terminal(pane)?.spec,
+        (pane) => this.runtimeTabs.isDetached(pane),
+      ),
+    );
+  }
+
+  async openNamedWorkspace(id: string): Promise<void> {
+    const client = this.#workspaceClient;
+    if (!client) throw new Error("Workspace storage is unavailable.");
+    const loaded = await client.loadNamed(id);
+    if (loaded.failedTabs.length) throw new Error(loaded.failedTabs[0]!.why);
+    await this.#drainWorkspace?.();
+    if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
+    const need = loaded.workspace.tabs.reduce(
+      (sum, tab) => sum + (tab.kind === "diff" ? 0 : paneCountOf(tab.tree)),
+      0,
+    );
+    if (need + this.workspace.retainedCount(keepTerminalOnSwitch) > MAX_PANES) {
+      throw new Error(
+        "The saved workspace and the running terminals exceed the pane limit. Close a terminal before opening this workspace.",
+      );
+    }
+    this.#stopSaving?.();
+    this.#heldWorkspace = undefined;
+    this.workspace.leaveLayout(keepTerminalOnSwitch);
+    const result = this.#openSaved(loaded, undefined);
+    if (result.saving) this.#startSaving(client);
+    this.start.setRestore({ kind: "open" });
+    this.closeStart();
   }
 
   /** The history client, when this window keeps one. */
@@ -3334,6 +3387,7 @@ export class AppShell {
   }
 
   dispose(): void {
+    this.#workspaceClient = undefined;
     // Closing the tabs below is not a change to keep.
     this.#cancelClosePrompt?.();
     this.#stopSaving?.();
@@ -3796,6 +3850,10 @@ function localOsOf(userAgent: string): LocalOs {
 }
 
 /** What opens a saved host, by its protocol, or why it cannot open. */
+function keepTerminalOnSwitch(terminal: TerminalController): boolean {
+  return terminal.keepsProcessOnSwitch;
+}
+
 /** "1 tab", "2 tabs". */
 function tabCount(count: number): string {
   return `${count} tab${count === 1 ? "" : "s"}`;

@@ -110,6 +110,95 @@ function row(id: string, kind: string | null) {
 
 const attaches = () => fakeRuntimeControls.commands().filter((c) => c.startsWith("attach"));
 
+describe("named workspaces", () => {
+  it("saves and deletes a named layout from the palette and reports an invalid name in its field", async () => {
+    const store = fakeWorkspace();
+    const app = shell();
+    await app.restoreWorkspace(store);
+    const screen = await render(<Root shell={app} />);
+    app.setPaletteOpen(true);
+    await screen.getByRole("option", { name: /Save workspace as/u }).click();
+    await screen.getByRole("button", { name: "Save", exact: true }).click();
+    await expect
+      .element(screen.getByText("Enter a workspace name of 1 to 64 characters.", { exact: true }))
+      .toBeVisible();
+    await screen.getByRole("textbox", { name: "Workspace name" }).fill("Development");
+    await screen.getByRole("button", { name: "Save", exact: true }).click();
+    await vi.waitFor(async () => expect(await store.listNamed()).toHaveLength(1));
+    app.setPaletteOpen(true);
+    await screen.getByRole("option", { name: /Delete workspace/u }).click();
+    await screen.getByRole("button", { name: "Delete", exact: true }).click();
+    await vi.waitFor(async () => expect(await store.listNamed()).toEqual([]));
+    expect(app.workspace.getSharedSnapshot().tabs).toHaveLength(1);
+  });
+
+  it.each([
+    ["$0", "running"],
+    ["$99", "failed"],
+  ] as const)(
+    "opens the saved agent tab by the tmux key %s and leaves the previous shell running",
+    async (runtimeId, status) => {
+      fakeRuntimeControls.reset();
+      const hosts = fakeHosts();
+      await hosts.saveHost({ label: "work", address: "reconnect.test" });
+      const store = fakeWorkspace();
+      const closed = vi.fn<() => void>();
+      const app = shell(
+        hosts,
+        {
+          ...fakeSessions,
+          open: async (spec, size, events) => {
+            const session = await fakeSessions.open(spec, size, events);
+            if (spec.kind === "local")
+              vi.spyOn(session, "close").mockImplementation(async () => {
+                closed();
+              });
+            return session;
+          },
+        },
+        fakeRuntimeClient,
+      );
+      await app.restoreWorkspace(store);
+      const screen = await render(<Root shell={app} />);
+      const old = app.activeController()!;
+      await vi.waitFor(() => expect(old.getStatus().kind).toBe("running"));
+      const host = app.hosts.getSnapshot().view.hosts[0]!.id;
+      await store.saveNamed("Build", {
+        tabs: [
+          {
+            id: "build",
+            hostId: host,
+            projectId: "project",
+            title: "Build",
+            kind: "agent",
+            tree: {
+              kind: "pane",
+              launch: {
+                kind: "session",
+                hostId: host,
+                instance: fakeRuntimeControls.instance(host),
+                runtimeId,
+                witness: 1_700_000_100,
+              },
+            },
+          },
+        ],
+        activeTab: "build",
+      });
+      app.setPaletteOpen(true);
+      await screen.getByRole("option", { name: /Open workspace/u }).click();
+      await screen.getByRole("button", { name: "Open", exact: true }).click();
+      await vi.waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
+      await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe(status));
+      expect(fakeRuntimeControls.commands()).toContain(`attach ${runtimeId}`);
+      expect(fakeRuntimeControls.commands().filter((c) => /create|start/u.test(c))).toEqual([]);
+      expect(old.getStatus().kind).toBe("running");
+      expect(closed).not.toHaveBeenCalled();
+      expect(app.workspace.getSharedSnapshot().tabs).toHaveLength(1);
+    },
+  );
+});
+
 describe("AppShell restore outcome", () => {
   it("opens a Home terminal and keeps Restore available when the only saved tab is unreadable", async () => {
     const store = fakeWorkspace();
@@ -1202,6 +1291,7 @@ describe("AppShell workspaces", () => {
   it("opens a local tab when the backend is out of reach", async () => {
     const app = shell();
     await app.restoreWorkspace({
+      ...fakeWorkspace(),
       load: () => Promise.reject(new Error("state.db unavailable")),
       save: () => Promise.reject(new Error("state.db unavailable")),
       importLegacy: () => Promise.reject(new Error("state.db unavailable")),
