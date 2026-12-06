@@ -166,6 +166,19 @@ describe("Add host, Connection", () => {
     await expect.element(field("Name")).toHaveValue("lab");
   });
 
+  it("blocks an invalid Quick connect replacement before a previously valid host can be tried", async () => {
+    const made = await setup();
+    await open(made);
+    await quick("alice@first.test");
+    await quick("alice@other.test:");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(field("Quick connect")).toHaveAttribute("aria-invalid", "true");
+    expect(made.tried).toEqual([]);
+    await expect.element(field("Host name or IP")).toHaveValue("first.test");
+    await quick("alice@other.test:2022");
+    await expect.element(field("Host name or IP")).toHaveValue("other.test");
+  });
+
   it("shows a field's error after it is left or the form is sent, not while typing", async () => {
     const made = await setup();
     await open(made);

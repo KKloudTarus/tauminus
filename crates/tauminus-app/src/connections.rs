@@ -99,32 +99,12 @@ impl Login {
         self
     }
 
-    fn sign_in_guards(&self) -> Result<Vec<watch::Ref<'_, u64>>, ConnectError> {
+    pub(crate) fn sign_in_guards(&self) -> Result<Vec<watch::Ref<'_, u64>>, ConnectError> {
         sign_in_guards(&self.sign_in_sources)
     }
 
     pub(crate) async fn sign_in_changed(&self) {
-        let mut changes = self
-            .sign_in_sources
-            .iter()
-            .map(|source| {
-                let mut revision = source.changes.clone();
-                Box::pin(async move {
-                    let _ = revision.changed().await;
-                })
-            })
-            .collect::<Vec<_>>();
-        poll_fn(|cx| {
-            if changes
-                .iter_mut()
-                .any(|change| change.as_mut().poll(cx).is_ready())
-            {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
+        sources_changed(&self.sign_in_sources).await;
     }
 
     /// What a session opened with this login records of it.
@@ -257,43 +237,6 @@ impl Login {
             mut target,
             identity,
         } = draft;
-        let credentials = match &identity {
-            Some(identity) => vault.credentials(identity.as_str()).await?,
-            None => Credentials::default(),
-        };
-        if let Some(user) = credentials.user.as_deref() {
-            let destination = &target.destination;
-            target.destination = Endpoint::new(
-                UserName::parse(user)?,
-                destination.host.clone(),
-                destination.port,
-            )?;
-        }
-        Ok(Self::new(host, target, identity, Arc::new(credentials)))
-    }
-
-    async fn resolve_with(
-        book: &HostBook,
-        vault: &Vault,
-        host: &HostId,
-        gate: Option<&dyn LoginGate>,
-        resolve: impl FnOnce(
-            &HostBook,
-            &Inventory,
-        ) -> Result<(SshTarget, watch::Receiver<u64>), HostsError>,
-    ) -> Result<Self, LoginError> {
-        let (mut target, identity, hosts) = {
-            let inventory = book.reading().await;
-            let (target, changes) = resolve(book, &inventory)?;
-            (target, book.identity_in(&inventory, host)?, changes)
-        };
-        // Before the credentials are read, never after: a host that waits for
-        // a review, or an identity that does, reads nothing of the vault.
-        if let Some(gate) = gate {
-            gate.allow(book, host, identity.as_ref())
-                .await
-                .map_err(LoginError::Refused)?;
-        }
         let vault_revision = identity.is_some().then(|| vault.sign_in_changes());
         let credentials = match &identity {
             Some(identity) => vault.credentials(identity.as_str()).await?,
@@ -307,12 +250,46 @@ impl Login {
                 destination.port,
             )?;
         }
-        let mut login = Self::new(host.clone(), target, identity, Arc::new(credentials));
+        Ok(Self::new(host, target, identity, Arc::new(credentials))
+            .with_sign_in_sources(vault_revision))
+    }
+
+    async fn resolve_with(
+        book: &HostBook,
+        vault: &Vault,
+        host: &HostId,
+        gate: Option<&dyn LoginGate>,
+        resolve: impl FnOnce(
+            &HostBook,
+            &Inventory,
+        ) -> Result<(SshTarget, watch::Receiver<u64>), HostsError>,
+    ) -> Result<Self, LoginError> {
+        let (target, identity, hosts) = {
+            let inventory = book.reading().await;
+            let (target, changes) = resolve(book, &inventory)?;
+            (target, book.identity_in(&inventory, host)?, changes)
+        };
+        // Before the credentials are read, never after: a host that waits for
+        // a review, or an identity that does, reads nothing of the vault.
+        if let Some(gate) = gate {
+            gate.allow(book, host, identity.as_ref())
+                .await
+                .map_err(LoginError::Refused)?;
+        }
+        let mut login = Self::for_draft(
+            Draft {
+                host: host.clone(),
+                target,
+                identity,
+            },
+            vault,
+        )
+        .await?;
         login.sign_in_sources.push(SignInSource {
             changes: hosts,
             stable: true,
         });
-        Ok(login.with_sign_in_sources(vault_revision))
+        Ok(login)
     }
 }
 
@@ -336,7 +313,36 @@ pub struct LiveKey {
     sign_in_sources: Vec<SignInSource>,
 }
 
+/// Resolves once any of `sources` has a new revision.
+async fn sources_changed(sources: &[SignInSource]) {
+    let mut changes = sources
+        .iter()
+        .map(|source| {
+            let mut revision = source.changes.clone();
+            Box::pin(async move {
+                let _ = revision.changed().await;
+            })
+        })
+        .collect::<Vec<_>>();
+    poll_fn(|cx| {
+        if changes
+            .iter_mut()
+            .any(|change| change.as_mut().poll(cx).is_ready())
+        {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
 impl LiveKey {
+    /// Resolves when the sign-in this key was resolved under changes.
+    pub(crate) async fn sign_in_changed(&self) {
+        sources_changed(&self.sign_in_sources).await;
+    }
+
     /// The key a resolved login would be found under.
     pub fn of(login: &Login) -> Self {
         Self {

@@ -1107,6 +1107,35 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     .unwrap();
     let startup = call(&b, "host_startup", json!({"host": host})).unwrap();
     assert_eq!(startup["text"], "echo hello\r");
+    // The note is still present and its fingerprint is approved. Other
+    // hosts and unassigned snippets do not change this save's eligibility.
+    let accepted = crate::inspector::AutoSaveGate::new(
+        b.handle().clone(),
+        tauminus_domain::HostRef::Saved(tauminus_domain::HostId::parse(&host).unwrap()),
+    );
+    tauri::async_runtime::block_on(tauminus_app::SaveGate::check(&accepted)).unwrap();
+    let publish = tauminus_app::SaveGate::admission(&accepted);
+    call(
+        &b,
+        "snippet_save",
+        json!({"snippet": {"name": "unassigned", "body": "echo elsewhere"}}),
+    )
+    .unwrap();
+    let other = call(
+        &b,
+        "host_save",
+        json!({"host": {"label": "other", "address": "elsewhere.test"}}),
+    )
+    .unwrap();
+    let other = other["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["label"] == "other")
+        .unwrap()["id"]
+        .clone();
+    assert_eq!(publish(), Ok(()));
+    call(&b, "host_delete", json!({"id": other})).unwrap();
     // Accepted, the note stays until a sync leaves the host as it was.
     assert_eq!(
         call(&b, "sync_reviews", json!({})).unwrap(),
@@ -1116,6 +1145,40 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     assert_eq!(
         call(&b, "sync_reviews", json!({})).unwrap(),
         json!({"reviews": [], "noted": 0})
+    );
+
+    // Both eligibility checks have passed. A snippet-only sync now lands
+    // while the save is waiting for the final file hash.
+    let id = tauminus_domain::HostId::parse(&host).unwrap();
+    let pending = crate::inspector::AutoSaveGate::new(
+        b.handle().clone(),
+        tauminus_domain::HostRef::Saved(id.clone()),
+    );
+    let check = || tauri::async_runtime::block_on(tauminus_app::SaveGate::check(&pending));
+    check().unwrap();
+    check().unwrap();
+    let publish = tauminus_app::SaveGate::admission(&pending);
+    let marks = b
+        .state::<crate::hosts::Hosts>()
+        .book()
+        .unwrap()
+        .policy_marks();
+    let guard_before = marks.revision(&id);
+    let snippet = call(&a, "snippets_list", json!({})).unwrap()[0]["id"].clone();
+    call(
+        &a,
+        "snippet_save",
+        json!({"snippet": {"id": snippet, "name": "hello", "body": "echo updated"}}),
+    )
+    .unwrap();
+    sync_now(&a);
+    sync_now(&b);
+    let page = call(&b, "sync_reviews", json!({})).unwrap();
+    assert_eq!(page["reviews"][0]["startup"], "echo updated\r");
+    assert_eq!(marks.revision(&id), guard_before);
+    assert!(
+        publish().is_err(),
+        "a pending save must honour the new review"
     );
 
     // Leaving stops sync here and keeps the hosts.
@@ -1207,6 +1270,38 @@ fn a_shared_identity_syncs_and_its_change_waits_for_review() {
             .clone()
     };
     assert_eq!(install(&b), "needs_review", "its key waits too");
+    // A host with no identity currently passes. Select a pending identity
+    // through Connections settings while its save is awaiting publication.
+    let other = call(
+        &b,
+        "host_save",
+        json!({"host":{"label":"other","address":"other.test"}}),
+    )
+    .unwrap();
+    let other = other["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["label"] == "other")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let pending = crate::inspector::AutoSaveGate::new(
+        b.handle().clone(),
+        tauminus_domain::HostRef::Saved(tauminus_domain::HostId::parse(other).unwrap()),
+    );
+    let check = || tauri::async_runtime::block_on(tauminus_app::SaveGate::check(&pending));
+    check().unwrap();
+    check().unwrap();
+    let publish = tauminus_app::SaveGate::admission(&pending);
+    call(
+        &b,
+        "settings_set",
+        json!({"id":"connections.identity","value":{"text":id}}),
+    )
+    .unwrap();
+    assert!(publish().is_err());
+    assert!(check().is_err());
     let seen: Vec<_> = reviews
         .iter()
         .map(|r| json!({"host": r["host"], "fingerprint": r["fingerprint"]}))
@@ -1437,6 +1532,24 @@ fn recent_projects_round_trip_through_state_db() {
     );
     let refused = call(&app, "recent_project_note", json!({"project": "../etc"})).unwrap_err();
     assert_eq!(refused["code"], "invalid_argument");
+    for project in ["api", "api", "home"] {
+        call(&app, "recent_project_forget", json!({"project": project})).unwrap();
+    }
+    assert_eq!(
+        call(&app, "recent_projects", json!({})).unwrap(),
+        json!(["web"])
+    );
+    let refused = call(
+        &app,
+        "recent_project_forget",
+        json!({"project": "x".repeat(65)}),
+    )
+    .unwrap_err();
+    assert_eq!(refused["code"], "invalid_argument");
+    assert_eq!(
+        call(&app, "recent_projects", json!({})).unwrap(),
+        json!(["web"])
+    );
 }
 
 /// First launch in an empty config directory, through the real composition
@@ -1575,14 +1688,38 @@ fn ssh_project_folder_is_resolved_from_the_selected_saved_host() {
         path
     );
     assert!(web.target.session.folder.is_none());
+    let mut saved = in_project(&web, "api").unwrap();
+    crate::ssh::restore_folder(&mut saved, None).unwrap();
+    saved.target.session.command = Some("start-agent".into());
+    assert_eq!(
+        crate::ssh::restore_folder(&mut saved, None)
+            .unwrap_err()
+            .code,
+        crate::ipc::ErrorCode::FolderUnavailable
+    );
     let windows = login("windows");
-    assert!(
-        in_project(&windows, "reports")
-            .unwrap()
+    let mut windows_project = in_project(&windows, "reports").unwrap();
+    crate::ssh::restore_folder(&mut windows_project, None).unwrap();
+    assert_eq!(
+        windows_project
             .target
             .session
             .folder
-            .is_none()
+            .as_ref()
+            .unwrap()
+            .family(),
+        tauminus_domain::OsFamily::Windows
+    );
+    crate::ssh::restore_folder(&mut windows_project, Some(r"C:\Repaired folder")).unwrap();
+    assert_eq!(
+        windows_project
+            .target
+            .session
+            .folder
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        r"C:\Repaired folder"
     );
     assert!(matches!(
         in_project(&windows, "api").unwrap_err().code,
@@ -3781,9 +3918,18 @@ fn git_ipc_refuses_resolved_conflicts_until_their_operation_finishes() {
     }
 }
 
-#[test]
-fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
-    let (app, dir) = app_with_builder("inspector-write", |_| {}, mock_builder());
+/// A project on This computer whose `notes.txt` holds `one`, `two` with CRLF
+/// endings, and the Inspector scope it is read in.
+fn editor_project(
+    name: &str,
+) -> (
+    App<tauri::test::MockRuntime>,
+    Scratch,
+    std::path::PathBuf,
+    String,
+    Value,
+) {
+    let (app, dir) = app_with_builder(name, |_| {}, mock_builder());
     let root = dir.0.join("project");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("notes.txt"), b"one\r\ntwo\r\n").unwrap();
@@ -3812,6 +3958,21 @@ fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
             .unwrap()
             .root;
     let scope = json!({ "host": null, "root": resolved.as_str(), "context": context });
+    (app, dir, root, project_id, scope)
+}
+
+#[test]
+fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
+    let (app, _dir, root, project_id, scope) = editor_project("inspector-write");
+    let context = scope["context"].clone();
+    let resolved = scope["root"].as_str().unwrap().to_owned();
+    // What the read reported: its size and hash; no time, so only those count.
+    let opened = json!({
+        "kind": "baseline",
+        "size": 10,
+        "modified": null,
+        "sha256": "6f4792b265fe72790b344fd3ef5294701d9d087bed9fce815c0f4bbad6d2ed87"
+    });
     let meta = |scope: &Value| {
         json!({
             "projectId": project_id,
@@ -3819,7 +3980,8 @@ fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
             "path": "notes.txt",
             "encoding": "UTF-8",
             "bom": false,
-            "lineEnding": "crlf"
+            "lineEnding": "crlf",
+            "expected": opened
         })
     };
 
@@ -3850,6 +4012,7 @@ fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
         InvokeBody::Raw(b"one\ntwo\nthree\n".to_vec()),
     )
     .unwrap();
+    assert_eq!(written["kind"], "saved", "{written}");
     assert_eq!(written["bytesWritten"], json!(17.0));
     assert_eq!(
         std::fs::read(root.join("notes.txt")).unwrap(),
@@ -3863,4 +4026,267 @@ fn inspector_write_saves_in_the_scope_it_read_and_refuses_a_stale_one() {
     )
     .unwrap_err();
     assert_eq!(json_body["code"], "invalid_argument");
+}
+
+#[test]
+fn an_automatic_save_runs_only_on_a_host_whose_policy_allows_it() {
+    let (app, _dir) = app_with_builder("auto-save-gate", |_| {}, mock_builder());
+    let save = |host: Value| {
+        let saved = call(&app, "host_save", json!({ "host": host })).unwrap();
+        let label = host["label"].as_str().unwrap().to_owned();
+        saved["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["label"] == label.as_str())
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let plain = save(json!({ "label": "plain", "address": "plain.internal" }));
+    let web = save(json!({ "label": "web", "address": "web.internal", "tags": ["prod"] }));
+    let db = save(json!({
+        "label": "db",
+        "address": "db.internal",
+        "settings": { "guard": { "enabled": true } }
+    }));
+    let gate = |id: &str| {
+        crate::inspector::AutoSaveGate::new(
+            app.handle().clone(),
+            tauminus_domain::HostRef::Saved(tauminus_domain::HostId::parse(id).unwrap()),
+        )
+    };
+    let check = |gate: &crate::inspector::AutoSaveGate<tauri::test::MockRuntime>| {
+        tauri::async_runtime::block_on(tauminus_app::SaveGate::check(gate))
+    };
+
+    assert_eq!(
+        check(&gate(&web)).unwrap_err(),
+        "Auto save is off on a production host. Save by hand"
+    );
+    assert_eq!(
+        check(&gate(&db)).unwrap_err(),
+        "Auto save is off on a guarded host. Save by hand"
+    );
+    let local =
+        crate::inspector::AutoSaveGate::new(app.handle().clone(), tauminus_domain::HostRef::Local);
+    assert_eq!(check(&local), Ok(()));
+
+    // Allowed at the first check; the policy changes before the second.
+    let pending = gate(&plain);
+    assert_eq!(check(&pending), Ok(()));
+    assert_eq!(check(&pending), Ok(()), "an unchanged policy passes again");
+    // The last word, asked with nothing awaited, passes while it is as it was
+    // and refuses once a policy change was published, though no check ran.
+    let word = tauminus_app::SaveGate::admission(&pending);
+    let late = tauminus_app::SaveGate::admission(&pending);
+    assert_eq!(word(), Ok(()));
+    let never_checked = gate(&plain);
+    assert!(tauminus_app::SaveGate::admission(&never_checked)().is_err());
+    assert_eq!(tauminus_app::SaveGate::admission(&local)(), Ok(()));
+    save(json!({
+        "id": plain,
+        "label": "plain",
+        "address": "plain.internal",
+        "settings": { "guard": { "allow": ["ls *"] } }
+    }));
+    assert_eq!(
+        late().unwrap_err(),
+        "The host's policy changed during the save, so it did not finish. Save by hand"
+    );
+    assert_eq!(
+        check(&pending).unwrap_err(),
+        "The host's policy changed during the save, so it did not finish. Save by hand"
+    );
+    // The host turns guarded: a new save is refused from its first check.
+    save(json!({
+        "id": plain,
+        "label": "plain",
+        "address": "plain.internal",
+        "settings": { "guard": { "enabled": true } }
+    }));
+    assert_eq!(
+        check(&gate(&plain)).unwrap_err(),
+        "Auto save is off on a guarded host. Save by hand"
+    );
+}
+
+#[test]
+fn an_editor_save_meets_a_conflict_a_gone_file_and_save_as() {
+    let (app, _dir, root, project_id, scope) = editor_project("inspector-save-checks");
+    let opened = json!({
+        "kind": "baseline",
+        "size": 10,
+        "modified": null,
+        "sha256": "6f4792b265fe72790b344fd3ef5294701d9d087bed9fce815c0f4bbad6d2ed87"
+    });
+    let meta = |scope: &Value| {
+        json!({
+            "projectId": project_id,
+            "scope": scope,
+            "path": "notes.txt",
+            "encoding": "UTF-8",
+            "bom": false,
+            "lineEnding": "crlf",
+            "expected": opened
+        })
+    };
+    let write = |meta: &Value, text: &[u8]| {
+        call_raw_write(
+            &app,
+            "inspector_write",
+            meta,
+            InvokeBody::Raw(text.to_vec()),
+        )
+    };
+    let written = write(&meta(&scope), b"one\ntwo\nthree\n").unwrap();
+
+    // Against the opened baseline again, the file now differs: a conflict
+    // that names what it holds, and nothing written.
+    let conflict = write(&meta(&scope), b"mine\n").unwrap();
+    assert_eq!(conflict["kind"], "conflict", "{conflict}");
+    assert_eq!(conflict["observed"]["size"], json!(17.0));
+    assert_eq!(conflict["observed"]["sha256"], written["sha256"]);
+    assert_eq!(
+        std::fs::read(root.join("notes.txt")).unwrap(),
+        b"one\r\ntwo\r\nthree\r\n"
+    );
+
+    // Save as names a new file and never replaces one.
+    let save_as = |path: &str, expected: Value| {
+        let mut meta = meta(&scope);
+        meta["path"] = json!(path);
+        meta["expected"] = expected;
+        meta
+    };
+    let copy = write(&save_as("copy.txt", Value::Null), b"copy\n").unwrap();
+    assert_eq!(copy["kind"], "saved", "{copy}");
+    assert_eq!(std::fs::read(root.join("copy.txt")).unwrap(), b"copy\r\n");
+    let taken = write(&save_as("copy.txt", Value::Null), b"again\n").unwrap_err();
+    assert_eq!(taken["code"], "already_exists", "{taken}");
+    assert_eq!(std::fs::read(root.join("copy.txt")).unwrap(), b"copy\r\n");
+
+    // A file deleted since: gone, not recreated, until Recreate asks.
+    std::fs::remove_file(root.join("copy.txt")).unwrap();
+    let copied = json!({
+        "kind": "baseline",
+        "size": copy["entry"]["size"],
+        "modified": copy["entry"]["modified"],
+        "sha256": copy["sha256"]
+    });
+    let gone = write(&save_as("copy.txt", copied), b"kept\n").unwrap();
+    assert_eq!(gone["kind"], "gone", "{gone}");
+    assert!(!root.join("copy.txt").exists());
+    let recreated = write(
+        &save_as("copy.txt", json!({ "kind": "missing" })),
+        b"kept\n",
+    )
+    .unwrap();
+    assert_eq!(recreated["kind"], "saved", "{recreated}");
+    assert_eq!(std::fs::read(root.join("copy.txt")).unwrap(), b"kept\r\n");
+
+    // This computer has no host policy: an automatic save runs.
+    let baseline = |saved: &Value| {
+        json!({
+            "kind": "baseline",
+            "size": saved["entry"]["size"],
+            "modified": saved["entry"]["modified"],
+            "sha256": saved["sha256"]
+        })
+    };
+    let mut auto = save_as("copy.txt", baseline(&recreated));
+    auto["auto"] = json!(true);
+    let automatic = write(&auto, b"auto\n").unwrap();
+    assert_eq!(automatic["kind"], "saved", "{automatic}");
+    assert_eq!(std::fs::read(root.join("copy.txt")).unwrap(), b"auto\r\n");
+}
+
+#[test]
+fn named_workspaces_round_trip_through_state_db() {
+    let (app, _dir) = app("named-workspaces");
+    let workspace = json!({
+        "tabs": [{
+            "id": "t1", "hostId": "removed", "projectId": "api", "kind": "agent", "title": "Watch",
+            "tree": {"kind":"pane", "launch":{"kind":"session", "hostId":"removed",
+                "instance":"tmux:21:100", "runtimeId":"$7", "witness":123.0, "detached":false}}
+        }],
+        "activeTab":"t1", "selections":[{"projectId":"api","tabId":"t1"}]
+    });
+    call(&app, "workspace_save", json!({"workspace":workspace})).unwrap();
+    call(
+        &app,
+        "workspace_named_save",
+        json!({"name":"Review", "workspace":workspace}),
+    )
+    .unwrap();
+    let list = call(&app, "workspace_named_list", json!({})).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "Review");
+    let id = &list[0]["id"];
+    let loaded = call(&app, "workspace_named_load", json!({"id":id})).unwrap();
+    let copy = &loaded["workspace"];
+    let tab = &copy["tabs"][0];
+    assert_ne!(tab["id"], "t1");
+    assert_eq!(tab["tree"], workspace["tabs"][0]["tree"]);
+    assert_eq!(tab["kind"], "agent");
+    assert_eq!(tab["hostId"], "removed");
+    assert_eq!(tab["projectId"], "api");
+    assert_eq!(copy["activeTab"], tab["id"]);
+    assert_eq!(copy["selections"][0]["tabId"], tab["id"]);
+    assert_eq!(loaded["missingHosts"], json!(["removed"]));
+    assert_eq!(
+        call(&app, "workspace_load", json!({})).unwrap()["workspace"]["tabs"][0]["id"],
+        "t1"
+    );
+    call(&app, "workspace_save", json!({"workspace":copy})).unwrap();
+    call(&app, "workspace_named_delete", json!({"id":id})).unwrap();
+    assert_eq!(
+        call(&app, "workspace_named_list", json!({})).unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        call(&app, "workspace_load", json!({})).unwrap()["workspace"],
+        *copy
+    );
+    assert_eq!(
+        call(&app, "workspace_named_load", json!({"id":id})).unwrap_err()["code"],
+        "not_found"
+    );
+    assert!(call(&app, "workspace_named_delete", json!({"id":"current"})).is_err());
+}
+
+#[test]
+fn named_workspace_name_and_count_limits_through_state_db() {
+    let (app, _dir) = app("named-workspace-bounds");
+    let empty = json!({"tabs":[]});
+    let save = |name: &str| {
+        call(
+            &app,
+            "workspace_named_save",
+            json!({"name":name,"workspace":empty}),
+        )
+    };
+    for name in ["", " ", "a\nb", &"x".repeat(65)] {
+        assert_eq!(save(name).unwrap_err()["code"], "invalid_argument");
+    }
+    save("A").unwrap();
+    save(&"界".repeat(64)).unwrap();
+    assert_eq!(save("A").unwrap_err()["code"], "invalid_argument");
+    for i in 2..50 {
+        save(&format!("Workspace {i}")).unwrap();
+    }
+    let full = save("Workspace 51").unwrap_err();
+    assert_eq!(full["code"], "limit_reached");
+    assert!(full["message"].as_str().unwrap().contains("50"));
+    call(&app, "workspace_save", json!({"workspace":empty})).unwrap();
+    call(&app, "workspace_load", json!({})).unwrap();
+    assert_eq!(
+        call(&app, "workspace_named_list", json!({}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        50
+    );
 }
