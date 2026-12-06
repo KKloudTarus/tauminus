@@ -17,6 +17,7 @@ use crate::ipc::ErrorCode;
 #[derive(Default)]
 struct MemoryStore {
     saved: Mutex<Inventory>,
+    fail_directory_flush: bool,
     next: AtomicUsize,
     /// The next save waits until this is notified, when set: a stalled disk.
     hold: Mutex<Option<Arc<Notify>>>,
@@ -41,6 +42,12 @@ impl HostStore for MemoryStore {
                 hold.notified().await;
             }
             *self.saved.lock().unwrap() = inventory.clone();
+            if self.fail_directory_flush {
+                return Err(tauminus_app::ports::ImportPublicationUncertain::error(
+                    std::io::Error::other("directory flush failed"),
+                )
+                .into());
+            }
             Ok(tauminus_app::ports::StoreVersion(None))
         })
     }
@@ -281,6 +288,29 @@ async fn an_alias_saved_since_the_preview_is_skipped_with_its_reason() {
             ("broken", "Bad configuration option: compresion"),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_visible_write_after_a_failed_flush_returns_hosts_skips_and_a_durability_warning() {
+    let store = Arc::new(MemoryStore {
+        fail_directory_flush: true,
+        ..Default::default()
+    });
+    let book = HostBook::open(store.clone()).await.unwrap();
+    let import = ConfigImport::default();
+    let shown = preview(&import, &book, &config()).await.unwrap();
+    let done = import_chosen(&import, &book, shown.token, vec![0, 3])
+        .await
+        .unwrap();
+    let reply = serde_json::to_value(done).unwrap();
+    let warning = reply["durabilityWarning"].as_str().unwrap();
+    assert!(warning.contains("may be lost after a crash"), "{warning}");
+    assert!(warning.contains("directory flush failed"), "{warning}");
+    assert_eq!(reply["result"]["added"], 1);
+    assert_eq!(reply["result"]["skipped"][0]["alias"], "broken");
+    assert_eq!(reply["result"]["view"]["hosts"][0]["label"], "dev-box");
+    assert_eq!(reply["preview"]["hosts"][0]["state"]["kind"], "added");
+    assert_eq!(book.snapshot().await, *store.saved.lock().unwrap());
 }
 
 #[tokio::test]

@@ -12,7 +12,7 @@ import type { AppShell } from "@/app/shell.ts";
 import { Button } from "@/design/Button.tsx";
 import { Checkbox } from "@/design/Controls.tsx";
 import { Warning } from "@/design/icons.tsx";
-import type { ImportResult, SshConfigPreview } from "@/ipc/index.ts";
+import type { SshConfigImported, SshConfigPreview } from "@/ipc/index.ts";
 
 import {
   configBlocked,
@@ -62,7 +62,8 @@ export function useSshConfigImport({
   const [importing, setImporting] = useState(false);
   const { sshImport } = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   const finalizing = sshImport?.kind === "finalizing";
-  const [report, setReport] = useState<{ result: ImportResult; chosen: number }>();
+  const [report, setReport] = useState<{ done: SshConfigImported; count: number }>();
+  const completed = sshImport?.kind === "complete" ? sshImport : !sshImport ? report : undefined;
   const rowId = useId();
   const warningId = useId();
   // The reading asked last: an answer to an earlier one changes nothing.
@@ -119,13 +120,12 @@ export function useSshConfigImport({
       // The list as it is now, which a dialog kept open for a draft shows.
       setReading({ kind: "read", preview: done.preview });
       setChosen(new Set());
-      if (done.result.skippedCount === 0) {
+      if (done.result.skippedCount === 0 && !done.durabilityWarning) {
         shell.toast(importedMessage(done.result.added));
         onImported();
         return;
       }
-      // Some were not saved: the dialog stays and says which, and why.
-      setReport({ result: done.result, chosen: picked.length });
+      setReport({ done, count: picked.length });
     } catch (error) {
       if (!background && alive.current && mine === asked.current)
         setReading({ kind: "failed", message: messageOf(error) });
@@ -157,13 +157,7 @@ export function useSshConfigImport({
       {sshImport?.kind === "failed" && (
         <p role="alert">SSH config import failed: {sshImport.message}</p>
       )}
-      {sshImport?.kind === "complete" &&
-        (sshImport.done.result.skippedCount > 0 ? (
-          <Report result={sshImport.done.result} chosen={sshImport.count} />
-        ) : (
-          <output>{importedMessage(sshImport.done.result.added)}</output>
-        ))}
-      {!sshImport && report && <Report result={report.result} chosen={report.chosen} />}
+      {completed && <Report done={completed.done} chosen={completed.count} />}
       {reading === undefined && !finalizing && (
         <Button size="sm" className="mt-3" aria-describedby={warningId} onClick={read}>
           Read ~/.ssh/config
@@ -266,8 +260,11 @@ export function useSshConfigImport({
   return { body, footer, saving: importing && !finalizing };
 }
 
-/** What an import that skipped some of the chosen hosts did, and why each was skipped. */
-function Report({ result, chosen }: { result: ImportResult; chosen: number }) {
+/** The visible changes, their durability, and why each skipped host was left out. */
+function Report({ done, chosen }: { done: SshConfigImported; chosen: number }) {
+  const { result, durabilityWarning } = done;
+  if (!durabilityWarning && result.skippedCount === 0)
+    return <output>{importedMessage(result.added)}</output>;
   const shown = result.skipped.slice(0, LISTED_SKIPS);
   // The backend lists every skip of an SSH config import, at most the
   // 10,000 aliases one may choose.
@@ -279,13 +276,22 @@ function Report({ result, chosen }: { result: ImportResult; chosen: number }) {
     >
       <Warning className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden />
       <div className="min-w-0">
-        <strong>{partialImport(result, chosen)}</strong>
-        <ul aria-label="Skipped hosts" className="mt-1 mb-0 pl-4">
-          {shown.map((skip, at) => (
-            // oxlint-disable-next-line react/no-array-index-key -- aliases may repeat
-            <Skip key={at} alias={skip.alias} reason={skip.reason} />
-          ))}
-        </ul>
+        {durabilityWarning ? (
+          <>
+            <strong>{durabilityWarning}</strong>
+            <p>{`${result.added} of ${hostCount(chosen)} added; ${result.skippedCount} skipped.`}</p>
+          </>
+        ) : (
+          <strong>{partialImport(result, chosen)}</strong>
+        )}
+        {shown.length > 0 && (
+          <ul aria-label="Skipped hosts" className="mt-1 mb-0 pl-4">
+            {shown.map((skip, at) => (
+              // oxlint-disable-next-line react/no-array-index-key -- aliases may repeat
+              <Skip key={at} alias={skip.alias} reason={skip.reason} />
+            ))}
+          </ul>
+        )}
         {folded.length > 0 && (
           <details className="mt-1">
             <summary>{`${folded.length.toLocaleString("en")} more skipped`}</summary>

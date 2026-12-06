@@ -45,6 +45,14 @@ pub struct Duplicated {
 pub struct ImportReport {
     pub added: Vec<HostId>,
     pub skipped: Vec<(String, String)>,
+    /// The host list is visible, but its replacement was not confirmed durable.
+    pub durability_warning: Option<String>,
+}
+
+struct HostEdit {
+    before: Inventory,
+    after: Inventory,
+    durability_warning: Option<String>,
 }
 
 /// Name of the group that hosts imported from `~/.ssh/config` go into.
@@ -559,7 +567,8 @@ impl HostBook {
         &self,
         change: impl FnOnce(&mut Inventory) -> Result<bool, HostsError>,
     ) -> Result<(Inventory, Inventory), HostBookError> {
-        self.edit_when_by(None, change).await
+        let edit = self.edit_when_by(None, change).await?;
+        Ok((edit.before, edit.after))
     }
 
     /// A deadline covers preparation, the inventory and writer locks, and
@@ -569,12 +578,16 @@ impl HostBook {
         &self,
         deadline: Option<ImportDeadline>,
         change: impl FnOnce(&mut Inventory) -> Result<bool, HostsError>,
-    ) -> Result<(Inventory, Inventory), HostBookError> {
+    ) -> Result<HostEdit, HostBookError> {
         let at = deadline.as_ref().map(|d| d.at);
         let mut current = self.lock_by(at).await?;
         let mut next = current.clone();
         if !change(&mut next)? {
-            return Ok((current.clone(), next));
+            return Ok(HostEdit {
+                before: current.clone(),
+                after: next,
+                durability_warning: None,
+            });
         }
         next.carry_policy_revisions(&current)?;
         if at.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
@@ -625,7 +638,13 @@ impl HostBook {
                     )))
                 })?;
                 if *current == next {
-                    return Ok((before, next));
+                    return Ok(HostEdit {
+                        before,
+                        after: next,
+                        durability_warning: Some(format!(
+                            "The updated host list is visible, but the changes may be lost after a crash. The write could not be confirmed: {error}"
+                        )),
+                    });
                 }
                 return Err(StoreError::Io(std::io::Error::other(format!(
                     "the import write failed; the saved host list was reloaded and does not match the requested change: {error}"
@@ -634,7 +653,11 @@ impl HostBook {
             Err(e) => return Err(e.into()),
         };
         let before = self.hold(&mut current, next.clone(), version);
-        Ok((before, next))
+        Ok(HostEdit {
+            before,
+            after: next,
+            durability_warning: None,
+        })
     }
 
     /// The list, waited for until `deadline` at most.
@@ -856,7 +879,7 @@ impl HostBook {
         }
         let name = group.to_owned();
         let mut report = ImportReport::default();
-        let (_, inventory) = self
+        let edit = self
             .edit_when_by(deadline, |inventory| {
                 let mut fresh = group_ids.into_iter();
                 let name = Label::parse(&name)?;
@@ -931,7 +954,8 @@ impl HostBook {
                 Ok(true)
             })
             .await?;
-        Ok((report, inventory))
+        report.durability_warning = edit.durability_warning;
+        Ok((report, edit.after))
     }
 }
 

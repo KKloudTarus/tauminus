@@ -147,11 +147,15 @@ describe("HostsStore", () => {
       preview.hosts.findIndex((h) => h.state.kind === "new"),
     ]);
     await reading;
-    await store.saveHost({ label: "concurrent", address: "concurrent.test" });
-    release();
     await settling;
+    expect(store.getSnapshot().sshImport?.kind).toBe("complete");
+    await store.saveHost({ label: "concurrent", address: "concurrent.test" });
+    const current = await client.list();
+    release();
+    // Let the stale reply reach the epoch check before inspecting the view.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(store.getSnapshot()).toMatchObject({
-      view: await client.list(),
+      view: current,
       status: "ready",
       sshImport: { kind: "complete" },
     });

@@ -330,6 +330,7 @@ async fn import(
             ImportReport {
                 added: report.added,
                 skipped: report.skipped,
+                durability_warning: None,
             },
             &inventory,
         ),

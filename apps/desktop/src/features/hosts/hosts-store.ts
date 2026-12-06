@@ -295,11 +295,18 @@ export class HostsStore {
         this.#set({
           ...this.#state,
           sshImport: { kind: "complete", done, count: chosen.length },
-          notice: importNotice(done.result, "~/.ssh/config"),
+          notice: [done.durabilityWarning, importNotice(done.result, "~/.ssh/config")]
+            .filter(Boolean)
+            .join(" "),
         });
-        await this.#loadView();
+        // Another host writer can hold the list lock indefinitely. Its refresh
+        // has its own epoch and error handling; the import can settle now.
+        void this.#loadView();
       } else {
-        this.#setView(done.result.view);
+        this.#setView(
+          done.result.view,
+          done.durabilityWarning ? { notice: done.durabilityWarning } : {},
+        );
       }
       return done;
     } catch (error) {

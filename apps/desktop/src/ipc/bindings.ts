@@ -511,6 +511,7 @@ export const commands = {
 	hostsImportSshConfigChosen: (token: number, chosen: number[], onSettled: Channel<ImportSettlement>) => typedError<{
 	result: ImportResult,
 	preview: SshConfigPreview,
+	durabilityWarning: string | null,
 } | null, CommandError>(__TAURI_INVOKE("hosts_import_ssh_config_chosen", { token, chosen, onSettled })),
 	/**
 	 *  Imports hosts from `kind`: from the file or folder the user picks, or
@@ -3142,6 +3143,7 @@ export type SshConfigHost = {
 export type SshConfigImported = {
 	result: ImportResult,
 	preview: SshConfigPreview,
+	durabilityWarning: string | null,
 };
 
 /**  The config as read, for the user to choose from by `token`. */

@@ -372,6 +372,58 @@ describe("An import under way", () => {
     expect(made.toasts).toEqual(["Imported 1 host. Connect to run preflight."]);
   });
 
+  it.each([false, true])(
+    "warns when a visible import may be lost after a crash (finalizing=%s)",
+    async (finalizing) => {
+      const warning =
+        "The updated host list is visible, but the changes may be lost after a crash.";
+      let refreshStarted = false;
+      let holdRefresh = false;
+      let release!: () => void;
+      const refresh = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const made = await setup({
+        wrap: (client) => ({
+          ...client,
+          async list() {
+            if (holdRefresh) {
+              refreshStarted = true;
+              await refresh;
+            }
+            return client.list();
+          },
+          async importSshConfig(token, chosen, onFinalizing) {
+            if (finalizing) onFinalizing?.();
+            const done = await client.importSshConfig(token, chosen);
+            holdRefresh = true;
+            return { ...done, durabilityWarning: warning };
+          },
+        }),
+      });
+      await open(made, { mode: "sshConfig" });
+      await readConfig();
+      await row("kbd → bob@kbd.test:22").click();
+      await importButton().click();
+      const report = page.getByRole("alert");
+      await expect.element(report.getByText(warning, { exact: true })).toBeVisible();
+      await expect
+        .element(report.getByText("1 of 1 host added; 0 skipped.", { exact: true }))
+        .toBeVisible();
+      expect(made.app.hosts.getSnapshot().notice).toContain(warning);
+      expect(made.toasts).toEqual([]);
+      expect(made.closed).toEqual([]);
+      expect(refreshStarted).toBe(finalizing);
+      await expect.element(page.getByRole("button", { name: "Cancel" })).toBeEnabled();
+      await userEvent.keyboard("{Escape}");
+      expect(made.closed).toEqual(["closed"]);
+      release();
+      await expect
+        .poll(() => made.app.hosts.getSnapshot().view.hosts.some((h) => h.label === "kbd"))
+        .toBe(true);
+    },
+  );
+
   it.each(["partial", "failed"])(
     "can close a finalizing import and recover its %s result",
     async (outcome) => {

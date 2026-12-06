@@ -108,6 +108,7 @@ pub(crate) struct SshConfigPreview {
 pub(crate) struct SshConfigImported {
     pub(crate) result: ImportResult,
     pub(crate) preview: SshConfigPreview,
+    pub(crate) durability_warning: Option<String>,
 }
 
 /// Reads `~/.ssh/config` and shows what importing each alias would do.
@@ -323,7 +324,7 @@ async fn import_chosen_by(
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let (report, inventory) = book
+    let (mut report, inventory) = book
         .import_entries_by(tauminus_app::IMPORT_GROUP, picked, deadline)
         .await
         .map_err(|error| match error {
@@ -340,6 +341,7 @@ async fn import_chosen_by(
     // the save has landed, and the import reports it.
     let states = config_states_in(&inventory, &entries[..shown]);
     Ok(SshConfigImported {
+        durability_warning: report.durability_warning.take(),
         // Every skip, as at most 10 000 aliases are chosen.
         result: import_result_listing(report, &inventory, MAX_HOSTS),
         preview: self::shown(token, &entries, states, total),

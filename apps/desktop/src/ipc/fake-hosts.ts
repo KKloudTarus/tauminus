@@ -512,6 +512,7 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       return {
         result: { added, skipped, skippedCount: skipped.length, view: view() },
         preview: configPreview(token),
+        durabilityWarning: null,
       };
     },
   };

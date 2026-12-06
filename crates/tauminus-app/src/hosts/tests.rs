@@ -1522,6 +1522,11 @@ async fn import_reconciles_an_uncertain_rename_or_failed_directory_flush_with_th
         if landed {
             let (report, inventory) = result.unwrap();
             assert_eq!(report.added.len(), 1);
+            let warning = report
+                .durability_warning
+                .expect("a visible write is not a durable one");
+            assert!(warning.contains("may be lost after a crash"), "{warning}");
+            assert!(warning.contains("directory flush failed"), "{warning}");
             assert_eq!(book.snapshot().await, inventory);
             assert_eq!(store.saved.lock().unwrap().as_ref(), Some(&inventory));
         } else {
