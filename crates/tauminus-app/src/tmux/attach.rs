@@ -50,6 +50,17 @@ pub struct Attached {
     pub key: SessionKey,
     pub witness: u64,
     pub how: AttachedHow,
+    /// For a Herdr terminal: its name and space, from the record the check
+    /// verified. None for a tmux session.
+    pub origin: Option<HerdrOrigin>,
+}
+
+/// A Herdr terminal's name and the space its label names, as its verified
+/// record says them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HerdrOrigin {
+    pub session: String,
+    pub space: Option<String>,
 }
 
 /// What a create got to, which outlives the call: a cancellation drops the
@@ -475,6 +486,7 @@ impl TmuxSessions {
             key: request.key.clone(),
             witness: probe.created,
             how,
+            origin: None,
         };
         if choose_path(probe.version, utf8, &probe.window_panes) == AttachPath::Control {
             let command = verified_tmux_attach(&identity, Attach::Control).ok_or_else(|| {

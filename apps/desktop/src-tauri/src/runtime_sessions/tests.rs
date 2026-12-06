@@ -224,9 +224,17 @@ fn an_attach_takes_a_tmux_key_or_a_herdr_terminal_address() {
     let herdr = attach_key_of(&host, &view("herdr:core1", "t7")).unwrap();
     assert_eq!(herdr.instance.kind(), tauminus_domain::RuntimeKind::Herdr);
     assert_eq!(view_of(&herdr).runtime_id, "t7");
+    // Herdr's 20th terminal and on carry consonants (herdr-core `terminals.rs`).
+    for address in ["t1b", "t65jk"] {
+        let herdr = attach_key_of(&host, &view("herdr:core1", address)).unwrap();
+        assert_eq!(view_of(&herdr).runtime_id, address);
+    }
     for (instance, id) in [
         ("herdr:core1", "$3"),
         ("herdr:core1", "t0"),
+        ("herdr:core1", "t1a"),
+        ("herdr:core1", "t1l"),
+        ("herdr:core1", "t1B"),
         ("herdr:core1", "t"),
         ("herdr:core1", "t7 x"),
         ("herdr:", "t7"),
@@ -268,11 +276,6 @@ fn each_herdr_failure_has_the_code_the_view_acts_on_and_says_what_happened() {
             },
             ErrorCode::CheckFailed,
             "Attach failed at step 2: no terminal t7",
-        ),
-        (
-            HerdrError::JustStarted,
-            ErrorCode::CheckFailed,
-            "started during the check, perhaps because of it. Nothing is attached. Rescan",
         ),
         (
             HerdrError::Changed(HerdrChange::Reset),

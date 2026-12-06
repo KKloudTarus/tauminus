@@ -7,7 +7,7 @@
 
 use std::sync::Mutex as StdMutex;
 
-use tauminus_domain::{RuntimeId, RuntimeInstance, SessionOptions};
+use tauminus_domain::{EnvVar, RuntimeId, RuntimeInstance, SessionOptions};
 
 use super::super::tests::Sink;
 use super::*;
@@ -31,9 +31,8 @@ struct Core {
     terminals: Vec<(u32, u64, bool)>,
     /// Cores the Herdr commands started.
     starts: u32,
-    /// The running core was started by one of those commands: it reports an
-    /// uptime of 0, shorter than any time since a Rescan.
-    fresh: bool,
+    /// The running core's process: each start takes the next.
+    pid: u32,
 }
 
 impl Core {
@@ -56,7 +55,7 @@ impl Core {
             started_ms: Self::now() - 60_000,
             terminals: vec![(1, 1_700_000_000_123, true), (2, 1_700_000_000_456, false)],
             starts: 0,
-            fresh: false,
+            pid: 7,
         }
     }
 
@@ -67,7 +66,7 @@ impl Core {
             self.running = true;
             self.started_ms = Self::now();
             self.starts += 1;
-            self.fresh = true;
+            self.pid += 1;
             for terminal in &mut self.terminals {
                 terminal.1 += 1;
             }
@@ -76,14 +75,11 @@ impl Core {
 
     fn status(&self) -> String {
         format!(
-            r#"{{"core":{{"id":"{}","name":"db"}},"version":"{}","pid":7,"uptime_ms":{},"holders":[],"live":1,"finished":0}}"#,
+            r#"{{"core":{{"id":"{}","name":"db"}},"version":"{}","pid":{},"uptime_ms":{},"holders":[],"live":1,"finished":0}}"#,
             self.id,
             self.version,
-            if self.fresh {
-                0
-            } else {
-                Self::now() - self.started_ms
-            }
+            self.pid,
+            Self::now() - self.started_ms
         )
     }
 
@@ -94,7 +90,7 @@ impl Core {
             Some((_, created, live)) => (
                 0,
                 format!(
-                    r#"{{"address":"t{n}","name":"","labels":{{}},"argv":["bash"],"cwd":"/srv","state":"{}","created_ms":{created},"screen":"$ ","cols":80,"rows":24}}"#,
+                    r#"{{"address":"t{n}","name":"term{n}","labels":{{"herdr.space":"s1"}},"argv":["bash"],"cwd":"/srv","state":"{}","created_ms":{created},"screen":"$ ","cols":80,"rows":24}}"#,
                     if *live { "live" } else { "finished" }
                 ),
             ),
@@ -116,6 +112,8 @@ struct HostState {
     after_rescan: Option<Hook>,
     /// Commands the app sent: the action word or `attach tN`.
     seen: Vec<String>,
+    /// The names of the saved variables each attach's PTY was given.
+    pty_env: Vec<Vec<String>>,
     installed: bool,
 }
 
@@ -227,6 +225,9 @@ impl SshConnection for Host {
             let live = {
                 let mut state = self.state();
                 state.seen.push(format!("attach {address}"));
+                state
+                    .pty_env
+                    .push(options.env.iter().map(|v| v.name().to_owned()).collect());
                 state.core.ensure();
                 let n: u32 = address[1..].parse().unwrap();
                 state.core.terminals.iter().any(|t| t.0 == n && t.2)
@@ -362,15 +363,19 @@ fn rig(core: Core) -> Rig {
         core,
         after_rescan: None,
         seen: Vec::new(),
+        pty_env: Vec::new(),
         installed: true,
     })));
+    // The host has a saved variable that would point Herdr at another core.
+    let mut login = login("db", "db.example");
+    login.target.session.env = vec![EnvVar::parse("XDG_CONFIG_HOME", "/srv/other").unwrap()];
     let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
     let connections = Arc::new(Connections::new(Arc::new(Connector(host.clone()))));
     Rig {
         access: SshHosts::new(Arc::new(NoLogins), Arc::clone(&connections)),
         tmuxes: TmuxSessions::new(sessions),
         connections,
-        login: login("db", "db.example"),
+        login,
         host,
     }
 }
@@ -447,7 +452,17 @@ async fn a_verified_terminal_attaches_after_the_three_steps_and_shows_its_screen
     assert_eq!(attached.key, key);
     assert_eq!(attached.witness, 1_700_000_000_123);
     assert!(matches!(attached.how, AttachedHow::Pty(_)));
+    // The tab's names come from the record the check verified.
+    assert_eq!(
+        attached.origin,
+        Some(HerdrOrigin {
+            session: "term1".into(),
+            space: Some("s1".into()),
+        })
+    );
     assert_eq!(rig.seen(), ["rescan", "attach t1", "status"]);
+    // The PTY selects its core as the checks did: no saved variables.
+    assert_eq!(rig.host.state().pty_env, [Vec::<String>::new()]);
     // What the client drew from its proof on reaches the view; its
     // questions to the display before it do not.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -475,6 +490,12 @@ async fn a_key_that_no_longer_holds_attaches_nothing() {
             rig.key("core-1", "t9"),
             1_700_000_000_123,
             HerdrChange::Gone,
+        ),
+        // Another core, which lacks the address too: the reset is named.
+        (
+            rig.key("core-2", "t9"),
+            1_700_000_000_123,
+            HerdrChange::Reset,
         ),
         (
             rig.key("core-1", "t1"),
@@ -599,18 +620,33 @@ async fn an_attach_needs_a_creation_time_and_a_herdr_key() {
 }
 
 #[tokio::test]
-async fn a_core_the_rescan_itself_started_attaches_nothing() {
+async fn a_core_the_rescan_itself_started_has_other_terminals_and_attaches_nothing() {
     let mut core = Core::live();
     core.running = false;
     let rig = rig(core);
     let key = rig.key("core-1", "t1");
-    // The started core resumed t1 with a new creation time, so give the
-    // witness it now has: only the core's age stops the attach.
-    let error = rig.attach(&key, Some(1_700_000_000_124)).await.unwrap_err();
-    assert!(matches!(error, HerdrError::JustStarted), "{error}");
+    // The Rescan started the stopped core, which resumed t1 as a new shell.
+    let error = rig.attach(&key, Some(1_700_000_000_123)).await.unwrap_err();
+    assert!(
+        matches!(error, HerdrError::Changed(HerdrChange::WitnessChanged)),
+        "{error}"
+    );
     assert_eq!(rig.seen(), ["rescan"], "no client was opened");
     assert_eq!(rig.starts(), 1);
     assert!(!rig.tmuxes.is_open(&key));
+}
+
+#[tokio::test]
+async fn a_core_the_rescan_started_attaches_its_terminal_under_the_same_process() {
+    let mut core = Core::live();
+    core.running = false;
+    let rig = rig(core);
+    let key = rig.key("core-1", "t1");
+    // A key read after that start: the same process answers step 3.
+    let attached = rig.attach(&key, Some(1_700_000_000_124)).await.unwrap();
+    assert_eq!(attached.key, key);
+    assert_eq!(rig.seen(), ["rescan", "attach t1", "status"]);
+    assert_eq!(rig.starts(), 1);
 }
 
 /// A PTY stream the test feeds by hand, and the sender that feeds it.
@@ -627,49 +663,72 @@ fn hand_stream() -> (TerminalStream, mpsc::Sender<TerminalEvent>) {
     )
 }
 
-fn status(uptime_ms: u64) -> HerdrStatus {
+fn status(pid: u32, uptime_ms: u64) -> HerdrStatus {
     HerdrStatus {
         instance: RuntimeInstance::herdr("core-1").unwrap(),
         version: "0.1.22".into(),
+        pid,
         uptime_ms,
     }
 }
 
-fn answered(uptime_ms: u64) -> (Instant, Result<HerdrReply, HerdrError>) {
-    (Instant::now(), Ok(HerdrReply::Status(status(uptime_ms))))
+/// A check's answer, with when it was asked.
+type Checked =
+    std::pin::Pin<Box<dyn Future<Output = (Instant, Result<HerdrReply, HerdrError>)> + Send>>;
+
+/// A check asked now, whose answer the host read at once and which arrives
+/// `delay` later.
+fn sampled_then_delayed(pid: u32, uptime_ms: u64, delay: Duration) -> impl FnOnce() -> Checked {
+    move || {
+        Box::pin(async move {
+            let asked = Instant::now();
+            tokio::time::sleep(delay).await;
+            (asked, Ok(HerdrReply::Status(status(pid, uptime_ms))))
+        })
+    }
 }
 
-#[tokio::test]
-async fn the_restart_check_counts_until_the_status_answer_arrived() {
-    // The core answers 100 ms of uptime, 300 ms after the Rescan was asked:
-    // it started after the Rescan read it, though the check was asked at once.
+fn attached_stream() -> (TerminalStream, mpsc::Sender<TerminalEvent>) {
     let (stream, to_app) = hand_stream();
     to_app
         .try_send(TerminalEvent::Output(ATTACHED.to_vec()))
         .unwrap();
-    let slow = || async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        answered(100)
-    };
-    let error = confirm_herdr(stream, slow, Instant::now(), &status(60_000))
+    (stream, to_app)
+}
+
+#[tokio::test]
+async fn an_answer_slow_to_arrive_is_not_taken_for_a_restart() {
+    // A core 2 s old, read again at once, whose answer takes 500 ms to
+    // arrive: the same core, though more time passed than it aged.
+    let (stream, _to_app) = attached_stream();
+    let slow = sampled_then_delayed(7, 2_005, Duration::from_millis(500));
+    assert!(
+        confirm_herdr(stream, slow, Instant::now(), &status(7, 2_000))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn another_core_process_or_too_little_ageing_is_a_restart() {
+    // Another process, however long it has run.
+    let (stream, _to_app) = attached_stream();
+    let check = sampled_then_delayed(8, 90_000, Duration::ZERO);
+    let error = confirm_herdr(stream, check, Instant::now(), &status(7, 60_000))
         .await
         .err()
         .unwrap();
     assert!(matches!(error, HerdrError::Restarted), "{error}");
-    // A core up all along passes the same slow check.
-    let (stream, to_app) = hand_stream();
-    to_app
-        .try_send(TerminalEvent::Output(ATTACHED.to_vec()))
+    // The same process number, aged 10 ms over 500 ms that surely passed
+    // between the two readings: a new core that reuses the number.
+    let (stream, _to_app) = attached_stream();
+    let check = sampled_then_delayed(7, 60_010, Duration::ZERO);
+    let rescan_answered = Instant::now() - Duration::from_millis(500);
+    let error = confirm_herdr(stream, check, rescan_answered, &status(7, 60_000))
+        .await
+        .err()
         .unwrap();
-    let slow = || async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        answered(60_300)
-    };
-    assert!(
-        confirm_herdr(stream, slow, Instant::now(), &status(60_000))
-            .await
-            .is_ok()
-    );
+    assert!(matches!(error, HerdrError::Restarted), "{error}");
 }
 
 #[tokio::test]
@@ -685,9 +744,9 @@ async fn a_client_that_exits_while_the_status_runs_fails_the_attach() {
             .send(TerminalEvent::Exited { code: Some(0) })
             .await
             .unwrap();
-        answered(60_000)
+        (Instant::now(), Ok(HerdrReply::Status(status(7, 60_000))))
     };
-    let error = confirm_herdr(stream, check, Instant::now(), &status(60_000))
+    let error = confirm_herdr(stream, check, Instant::now(), &status(7, 60_000))
         .await
         .err()
         .unwrap();
@@ -704,7 +763,7 @@ async fn a_client_that_never_proves_the_attach_fails_at_step_2() {
         .try_send(TerminalEvent::Output(b"]11;?[c".to_vec()))
         .unwrap();
     let check = || async { panic!("no check before the proof") };
-    let error = confirm_herdr(stream, check, Instant::now(), &status(60_000))
+    let error = confirm_herdr(stream, check, Instant::now(), &status(7, 60_000))
         .await
         .err()
         .unwrap();
@@ -729,7 +788,7 @@ async fn a_client_that_exits_without_an_error_line_is_not_given_a_cause() {
         .try_send(TerminalEvent::Exited { code: Some(1) })
         .unwrap();
     let check = || async { panic!("no check before the proof") };
-    let error = confirm_herdr(stream, check, Instant::now(), &status(60_000))
+    let error = confirm_herdr(stream, check, Instant::now(), &status(7, 60_000))
         .await
         .err()
         .unwrap();

@@ -30,10 +30,13 @@
 //! core (ADR 0044, unverified item 3), so the reader asks only for the fields
 //! the schema marks required and that the check needs.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use tauminus_domain::{RuntimeId, RuntimeInstance, shown_text};
 
-use crate::tmux::herdr::{HerdrChange, HerdrError};
+use crate::host_links::HERDR_SPACE_LABEL;
+use crate::tmux::herdr::HerdrError;
 
 use super::{
     Arc, ExecError, ExecOutput, ExecRequest, HostId, OpenClass, SshConnection, SshHosts,
@@ -78,6 +81,8 @@ const ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 /// Most characters of a message from `hc` that are shown.
 const MAX_MESSAGE: usize = 200;
+/// Most characters of a terminal's name or space that are shown.
+const MAX_LABEL: usize = 64;
 
 /// An explicit Herdr action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,29 +111,38 @@ impl HerdrAction {
 pub(crate) struct HerdrStatus {
     pub instance: RuntimeInstance,
     pub version: String,
+    /// The core's process: a core started again has another one.
+    pub pid: u32,
+    /// How long the core had run when it answered, on the host's clock.
     pub uptime_ms: u64,
 }
 
-/// The terminal a Rescan read, as the check needs it.
+/// The terminal a Rescan read, as the check and the tab need it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HerdrTerminal {
     pub id: RuntimeId,
     /// `state` is `live`: the program still runs.
     pub live: bool,
     pub created_ms: u64,
+    /// Its name, or its address when it has none, shown safely.
+    pub name: String,
+    /// The Herdr space its label names, shown safely.
+    pub space: Option<String>,
 }
 
-/// What a Rescan read: the core, and the terminal at that moment.
+/// What a Rescan read: the core, and the terminal at that moment, or none
+/// when the core has no terminal at that address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HerdrRescan {
     pub status: HerdrStatus,
-    pub terminal: HerdrTerminal,
+    pub terminal: Option<HerdrTerminal>,
 }
 
 #[derive(Deserialize)]
 struct StatusJson {
     core: CoreJson,
     version: String,
+    pid: u32,
     uptime_ms: u64,
 }
 
@@ -137,13 +151,18 @@ struct CoreJson {
     id: String,
 }
 
-/// The fields of `terminal.get`'s `Terminal` that the check reads; the
-/// schema requires all three.
+/// The fields of `terminal.get`'s `Terminal` that the check and the tab
+/// read. The schema requires the first three; a terminal may have no name
+/// and no labels.
 #[derive(Deserialize)]
 struct TerminalJson {
     address: String,
     state: String,
     created_ms: u64,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -216,9 +235,9 @@ pub(crate) fn herdr_command(action: &HerdrAction) -> Result<String, ExecError> {
     remote_command(&request)
 }
 
-/// The PTY command that attaches terminal `id`. The id is `t` and digits,
-/// checked here again, so it needs no quoting; the user's locale stays, for
-/// the screen the client draws.
+/// The PTY command that attaches terminal `id`. The id is `t`, digits and
+/// lowercase consonants, checked here again, so it needs no quoting; the
+/// user's locale stays, for the screen the client draws.
 pub(crate) fn herdr_attach_command(id: &RuntimeId) -> Result<String, HerdrError> {
     if !terminal_id(id.as_str()) {
         return Err(HerdrError::CheckFailed(
@@ -261,23 +280,25 @@ pub(crate) fn parse(action: &HerdrAction, output: &ExecOutput) -> Result<HerdrRe
             Ok(HerdrReply::Status(status))
         }
         HerdrAction::Rescan(id) => {
+            // The core has no terminal at this address: kept as such, so the
+            // check judges the core's identity first.
             let terminal = match block(&mut rest)? {
-                Block::Answer(body) => body,
-                // The core has no terminal at this address: the session is gone.
-                Block::Failed { kind, .. } if kind == "not_found" => {
-                    return Err(HerdrError::Changed(HerdrChange::Gone));
-                }
+                Block::Answer(body) => Some(body),
+                Block::Failed { kind, .. } if kind == "not_found" => None,
                 Block::Failed { message, .. } => return Err(HerdrError::Refused(message)),
             };
             if !rest.is_empty() {
                 return Err(unreadable());
             }
-            let terminal: TerminalJson =
-                serde_json::from_slice(terminal).map_err(|_| unreadable())?;
-            Ok(HerdrReply::Rescan(HerdrRescan {
-                status,
-                terminal: read_terminal(id, &terminal)?,
-            }))
+            let terminal = match terminal {
+                Some(body) => {
+                    let json: TerminalJson =
+                        serde_json::from_slice(body).map_err(|_| unreadable())?;
+                    Some(read_terminal(id, &json)?)
+                }
+                None => None,
+            };
+            Ok(HerdrReply::Rescan(HerdrRescan { status, terminal }))
         }
     }
 }
@@ -297,6 +318,7 @@ fn read_status(status: &StatusJson) -> Result<HerdrStatus, HerdrError> {
     Ok(HerdrStatus {
         instance,
         version,
+        pid: status.pid,
         uptime_ms: status.uptime_ms,
     })
 }
@@ -306,10 +328,21 @@ fn read_terminal(id: &RuntimeId, terminal: &TerminalJson) -> Result<HerdrTermina
     if terminal.address != id.as_str() {
         return Err(unreadable());
     }
+    let shown =
+        |text: &str| Some(shown_text(text, MAX_LABEL).trim().to_owned()).filter(|t| !t.is_empty());
     Ok(HerdrTerminal {
         id: id.clone(),
         live: terminal.state == "live",
         created_ms: terminal.created_ms,
+        name: terminal
+            .name
+            .as_deref()
+            .and_then(shown)
+            .unwrap_or_else(|| id.as_str().to_owned()),
+        space: terminal
+            .labels
+            .get(HERDR_SPACE_LABEL)
+            .and_then(|space| shown(space)),
     })
 }
 
@@ -386,13 +419,9 @@ fn number<T: std::str::FromStr>(text: &str) -> Option<T> {
     if plain { text.parse().ok() } else { None }
 }
 
+/// A Herdr terminal address, as herdr-core makes them: `t7`, `t1b`.
 pub(crate) fn terminal_id(address: &str) -> bool {
-    address.strip_prefix('t').is_some_and(|id| {
-        !id.is_empty()
-            && !id.starts_with('0')
-            && id.bytes().all(|byte| byte.is_ascii_digit())
-            && id.parse::<u64>().is_ok()
-    })
+    tauminus_domain::herdr_terminal_number(address).is_some()
 }
 
 fn unreadable() -> HerdrError {

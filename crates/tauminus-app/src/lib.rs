@@ -93,7 +93,8 @@ pub use sync::{SyncRunError, SyncService, SyncServiceError, Syncer};
 pub use telnet::TelnetSessions;
 pub use tmux::herdr::{HerdrChange, HerdrError};
 pub use tmux::{
-    AttachRequest, Attached, AttachedHow, Change, ControlId, CreateProgress, EndOutcome, MAX_PAGE,
-    Opened, TabWindow, TmuxError, TmuxSessions, TopologyEvent, TopologySink, WindowPage,
+    AttachRequest, Attached, AttachedHow, Change, ControlId, CreateProgress, EndOutcome,
+    HerdrOrigin, MAX_PAGE, Opened, TabWindow, TmuxError, TmuxSessions, TopologyEvent, TopologySink,
+    WindowPage,
 };
 pub use triggers::{Prepared, TriggerBook, TriggerBookError};

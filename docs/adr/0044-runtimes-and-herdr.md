@@ -492,14 +492,22 @@ shows no kind when no source gives one.
     in a dialog first. Each tab runs its own Rescan: one Rescan reads
     `hc server status --json` and `hc get tN --json` in a single SSH command and
     verifies only that tab's key. It reads `get` because `hc ls` short rows
-    carry no `created_ms`. A core younger than the Rescan's own run started
-    during it: the attach stops there and asks for another Rescan. Step 2 counts
-    as attached only once `hc attach` wrote focus reporting on (`ESC[?1004h`),
-    which herdr-core writes after the core accepted `terminal.attach`. A client
-    that exits before then fails step 2 with its `error:` line, or with a
-    generic cause when it wrote none. Step 3 measures the core's uptime against
-    the time from the Rescan's question to the arrival of step 3's answer. A
-    client exit already queued when that answer arrives fails the attach. The
+    carry no `created_ms`. The core id is judged before the terminal, so a
+    reset core that lacks the address is named as reset. Addresses follow
+    herdr-core's allocator (`t`, a digit 1-9, then digits and consonants but
+    `l`: `t1b` is the 20th), checked by one validator for discovery and
+    attach. Step 2 counts as attached only once `hc attach` wrote focus
+    reporting on (`ESC[?1004h`), which herdr-core writes after the core
+    accepted `terminal.attach`. A client that exits before then fails step 2
+    with its `error:` line, or with a generic cause when it wrote none. The PTY
+    gets none of the host's saved environment variables, so it selects its
+    core as the two checks do (`XDG_CONFIG_HOME` and `XDG_STATE_HOME` choose
+    the socket). Step 3 finds a restart by the core's process id, and by an
+    uptime that grew less than the time surely passed between the Rescan's
+    answer and step 3's question. An answer slow to arrive is not taken for a
+    restart. A client exit already queued when that answer arrives fails the
+    attach. The tab takes its session name and space from the `get` record the
+    check verified. The
     restart message gives no HH:MM, like the tmux messages. The parser follows
     the schema and `cli.rs` (open question 3): its fixtures are not recorded
     output.

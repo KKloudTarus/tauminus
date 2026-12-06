@@ -49,14 +49,17 @@ fn a_rescan_reads_the_core_and_the_whole_record_of_its_terminal() {
         RuntimeInstance::herdr("core-1").unwrap()
     );
     assert_eq!(rescan.status.uptime_ms, 90_000);
+    assert_eq!(rescan.status.pid, 4242);
     assert_eq!(rescan.status.version, "0.1.22");
     assert_eq!(
         rescan.terminal,
-        HerdrTerminal {
+        Some(HerdrTerminal {
             id: RuntimeId::parse("t1").unwrap(),
             live: true,
             created_ms: 1_700_000_000_123,
-        }
+            name: "train".into(),
+            space: Some("s1".into()),
+        })
     );
     let finished = GET.replace(r#""state":"live""#, r#""state":"finished""#);
     let reply = parse(
@@ -64,20 +67,47 @@ fn a_rescan_reads_the_core_and_the_whole_record_of_its_terminal() {
         &output(&framed("hc", &[(0, STATUS), (0, &finished)])),
     )
     .unwrap();
-    assert!(matches!(reply, HerdrReply::Rescan(r) if !r.terminal.live));
+    assert!(matches!(reply, HerdrReply::Rescan(r) if r.terminal.as_ref().is_some_and(|t| !t.live)));
 }
 
 #[test]
-fn a_terminal_the_core_does_not_have_is_gone() {
+fn a_terminal_with_no_name_or_space_is_named_by_its_address() {
+    let bare = r#"{"address":"t1b","state":"live","created_ms":5}"#;
+    let t1b = HerdrAction::Rescan(RuntimeId::parse("t1b").unwrap());
+    let reply = parse(&t1b, &output(&framed("hc", &[(0, STATUS), (0, bare)]))).unwrap();
+    let HerdrReply::Rescan(rescan) = reply else {
+        panic!("expected a rescan");
+    };
+    let terminal = rescan.terminal.unwrap();
+    assert_eq!(terminal.name, "t1b");
+    assert_eq!(terminal.space, None);
+    // What the host names a terminal or a space is shown safely.
+    let noisy = r#"{"address":"t1","state":"live","created_ms":5,"name":"a\u001b[31mb\nc","labels":{"herdr.space":"  "}}"#;
+    let reply = parse(&t1(), &output(&framed("hc", &[(0, STATUS), (0, noisy)]))).unwrap();
+    let HerdrReply::Rescan(rescan) = reply else {
+        panic!("expected a rescan");
+    };
+    let terminal = rescan.terminal.unwrap();
+    assert!(
+        !terminal.name.chars().any(char::is_control),
+        "{:?}",
+        terminal.name
+    );
+    assert_eq!(terminal.space, None);
+}
+
+#[test]
+fn a_terminal_the_core_does_not_have_is_read_with_the_core() {
+    // The status is kept, so the check judges the core's id first.
     let missing = r#"{"error":{"kind":"not_found","message":"no terminal t1","hint":""}}"#;
-    let error = parse(
+    let reply = parse(
         &t1(),
         &output(&framed("herdr-core", &[(0, STATUS), (1, missing)])),
     )
-    .unwrap_err();
+    .unwrap();
     assert!(
-        matches!(error, HerdrError::Changed(HerdrChange::Gone)),
-        "{error}"
+        matches!(&reply, HerdrReply::Rescan(r) if r.terminal.is_none() && r.status.pid == 4242),
+        "{reply:?}"
     );
     // Any other failure of `get` is what Herdr said.
     let other = r#"{"error":{"kind":"io","message":"the core went away"}}"#;
@@ -95,7 +125,9 @@ fn a_terminal_the_core_does_not_have_is_gone() {
 #[test]
 fn a_rescan_needs_a_terminal_address() {
     assert!(herdr_command(&t1()).is_ok());
-    for bad in ["$3", "t0", "t1;x"] {
+    let t1b = HerdrAction::Rescan(RuntimeId::parse("t1b").unwrap());
+    assert!(herdr_command(&t1b).is_ok());
+    for bad in ["$3", "t0", "t1;x", "t1a"] {
         let action = HerdrAction::Rescan(RuntimeId::parse(bad).unwrap());
         assert!(herdr_command(&action).is_err(), "{bad}");
     }
@@ -204,7 +236,7 @@ fn the_attach_command_takes_only_a_terminal_address() {
     assert!(command.contains("attach"), "{command}");
     assert!(command.contains("t12"), "{command}");
     assert!(command.contains("'-u' 'HC_SOCKET'"), "{command}");
-    for bad in ["$3", "t0", "t", "t1x"] {
+    for bad in ["$3", "t0", "t", "t1a"] {
         let id = RuntimeId::parse(bad).unwrap();
         assert!(herdr_attach_command(&id).is_err(), "{bad}");
     }
@@ -272,9 +304,10 @@ esac"#,
         fake(&dir, "herdr-core", &core(&log));
         fake(&dir, "hc", "echo hc ran >> /dev/null; exit 9");
         let reply = parse(&t1(), &run(&dir, &t1()).await).unwrap();
-        assert!(
-            matches!(reply, HerdrReply::Rescan(r) if r.terminal.created_ms == 1_700_000_000_123)
-        );
+        assert!(matches!(
+            reply,
+            HerdrReply::Rescan(r) if r.terminal.as_ref().is_some_and(|t| t.created_ms == 1_700_000_000_123)
+        ));
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
             "--json server status\n--json get t1\n"
@@ -283,7 +316,7 @@ esac"#,
         let t2 = HerdrAction::Rescan(RuntimeId::parse("t2").unwrap());
         assert!(matches!(
             parse(&t2, &run(&dir, &t2).await),
-            Err(HerdrError::Changed(HerdrChange::Gone))
+            Ok(HerdrReply::Rescan(r)) if r.terminal.is_none()
         ));
         std::fs::remove_dir_all(&dir).unwrap();
     }

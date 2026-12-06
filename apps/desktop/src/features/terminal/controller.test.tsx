@@ -12,7 +12,6 @@ import {
   type SessionClient,
   SessionCommandError,
   type SessionEvents,
-  type SessionKeyView,
   type SessionSpec,
   type TerminalSession,
 } from "@/ipc/index.ts";
@@ -26,7 +25,7 @@ import { loadKeymap } from "@/features/keymap/editing.ts";
 import { ENTER_GUARD_MS } from "@/design/focus.ts";
 
 import { ACK_THRESHOLD_BYTES } from "./ack-batcher.ts";
-import { type HerdrOrigin, TerminalController, mostUrgent } from "./controller.ts";
+import { TerminalController, mostUrgent } from "./controller.ts";
 import { OutputScheduler } from "./output-scheduler.ts";
 import type { RecordedCommand } from "./recorder.ts";
 import { ZmodemHub, SETTLE } from "./zmodem.ts";
@@ -1944,26 +1943,27 @@ describe("a Herdr session whose link comes back", () => {
     controller.dispose();
   });
 
-  it("takes its session and space from a scan of this very terminal once it attached", async () => {
-    const herdrOrigin = vi.fn<(key: SessionKeyView, witness: number) => HerdrOrigin | undefined>(
-      (_key, witness) =>
-        witness === HERDR.witness ? { session: "train", space: "s1" } : undefined,
-    );
+  it("takes its session and space from the record its attach verified", async () => {
     const specChanged = vi.fn<() => void>();
-    const { sessions, controller } = setup({ spec: HERDR, herdrOrigin, specChanged });
+    const { sessions, controller } = setup({ spec: HERDR, specChanged });
     await mount(controller);
     expect(controller.spec).not.toHaveProperty("session");
-    sessions.opened[0]?.events.runtime?.attached({
-      key: { instance: "herdr:core", runtimeId: "t1" },
-      witness: HERDR.witness,
-      path: "pty",
-    });
-    expect(herdrOrigin).toHaveBeenCalledWith(
-      { instance: "herdr:core", runtimeId: "t1" },
-      1_700_000_000_123,
-    );
+    const attached = (herdr: { session: string; space?: string }) =>
+      sessions.opened[0]?.events.runtime?.attached({
+        key: { instance: "herdr:core", runtimeId: "t1" },
+        witness: HERDR.witness,
+        path: "pty",
+        herdr,
+      });
+    attached({ session: "train", space: "s1" });
     expect(controller.spec).toMatchObject({ session: "train", space: "s1" });
     expect(specChanged).toHaveBeenCalledOnce();
+    // The same names change nothing; a terminal out of its space loses it.
+    attached({ session: "train", space: "s1" });
+    expect(specChanged).toHaveBeenCalledOnce();
+    attached({ session: "train" });
+    expect(controller.spec).toMatchObject({ session: "train" });
+    expect(controller.spec).not.toHaveProperty("space");
     controller.dispose();
   });
 });

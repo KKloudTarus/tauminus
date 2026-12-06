@@ -132,26 +132,6 @@ export type Discovery =
 
 export type InventorySnapshot = ReadonlyMap<string, HostInventory>;
 
-/**
- * The session name and space of the Herdr terminal `key` in the last scan
- * of `host`: only when that scan read its metadata and its creation time is
- * `witness`, so the names are this terminal's. O(S).
- */
-export function herdrOriginOf(
-  snapshot: InventorySnapshot | undefined,
-  host: string,
-  key: SessionKeyView,
-  witness: number,
-): { session: string; space?: string } | undefined {
-  const session = snapshot
-    ?.get(host)
-    ?.view?.sessions.find((s) => s.instance === key.instance && s.id === key.runtimeId);
-  if (!session || session.metadataUnavailable || session.witness !== witness) return undefined;
-  return session.space === null
-    ? { session: session.name }
-    : { session: session.name, space: session.space };
-}
-
 /** What a host row says about its sessions in `snapshot`. O(1). */
 export function discoveryOf(snapshot: InventorySnapshot, host: string): Discovery | undefined {
   const state = snapshot.get(host) ?? NONE;

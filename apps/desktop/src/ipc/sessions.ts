@@ -143,7 +143,11 @@ export type RuntimeAttached = {
   key: SessionKeyView;
   witness: number;
 } & (
-  | { path: "pty" }
+  | {
+      path: "pty";
+      /** A Herdr terminal's name and space, from the record its check read. */
+      herdr?: { session: string; space?: string };
+    }
   | {
       path: "control";
       control: number;
@@ -475,7 +479,20 @@ async function openRuntime(
   if (view.path === "pty") {
     receive = publish;
     adopted = true;
-    runtime?.attached({ path: "pty", key: view.key, witness: view.witness ?? 0 });
+    const { herdr } = view;
+    runtime?.attached({
+      path: "pty",
+      key: view.key,
+      witness: view.witness ?? 0,
+      ...(herdr
+        ? {
+            herdr: {
+              session: herdr.session,
+              ...(herdr.space === null ? {} : { space: herdr.space }),
+            },
+          }
+        : {}),
+    });
     return { status: "ok", data: view.session };
   }
   const { control, windows, total } = view;

@@ -1570,6 +1570,11 @@ export type GuardVerdict = {
 	class: GuardClass,
 };
 
+/**
+ *  A Herdr terminal's name, and the space its label names.
+ */
+export type HerdrOriginView = { session: string; space: string | null }
+
 export type HistoryHitSpec = {
 	/**  Pass to `history_output` for the full output. */
 	id: number,
@@ -2375,7 +2380,9 @@ export type RuntimeAttachedView =
 /**  How many windows the session has: `windows` lists the first 256. */
 total: number } | 
 /**  tmux's own client on a PTY: one session streams to the channels given. */
-{ path: "pty"; key: SessionKeyView; witness: number | null; session: SessionHandle };
+{ path: "pty"; key: SessionKeyView; witness: number | null; session: SessionHandle; 
+/**  A Herdr terminal's name and space, from the record its check read. */
+herdr: HerdrOriginView | null };
 
 /**
  *  A failed create. When the host had made the session already, `created`

@@ -753,8 +753,8 @@ describe("a Herdr space", () => {
   it("asks before a terminal attaches, since the Herdr command starts a stopped core", async () => {
     const { app, host } = await withSpace();
     fakeRuntimeControls.herdr(host.id, [
-      { id: "t1", name: "t1", witness: 1_700_000_000 },
-      { id: "t2", name: "t2", witness: 1_700_000_000 },
+      { id: "t1", name: "t1", space: "s1", witness: 1_700_000_000 },
+      { id: "t2", name: "t2", space: "s1", witness: 1_700_000_000 },
     ]);
     await page.getByRole("button", { name: "Show tabs in train" }).click();
     const before = tabs(app).length;

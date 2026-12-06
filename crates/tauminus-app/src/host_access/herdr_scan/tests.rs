@@ -143,6 +143,11 @@ fn builds_local_session_keys_and_leaves_relayed_sessions_with_their_machine() {
     assert_eq!(session.created_ms, Some(1234));
     assert!(parse(["t7", "t7"]).is_err());
     assert!(parse(["t7", "invalid"]).is_err());
+    // From the 20th terminal on, an address carries consonants.
+    let sessions = parse(["t1b", "t65jk"]).unwrap();
+    let ids: Vec<&str> = sessions.iter().map(|s| s.key.runtime_id.as_str()).collect();
+    assert_eq!(ids, ["t1b", "t65jk"]);
+    assert!(parse(["t7", "t1a"]).is_err());
 }
 
 #[test]

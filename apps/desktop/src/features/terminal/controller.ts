@@ -25,7 +25,6 @@ import {
   type LinkView,
   type PromptKind,
   type SessionClient,
-  type SessionKeyView,
   SessionCommandError,
   type SessionSpec,
   type SettingView,
@@ -244,9 +243,6 @@ export class TerminalController {
   readonly #retryByKey: (() => boolean) | undefined;
   readonly #mayReattach: (() => boolean) | undefined;
   readonly #specChanged: (() => void) | undefined;
-  readonly #herdrOrigin:
-    | ((key: SessionKeyView, witness: number) => HerdrOrigin | undefined)
-    | undefined;
   /** Settles once this terminal's session is closed; at once when it had none. */
   closed: Promise<void> = Promise.resolve();
   #openGate: Promise<unknown> | undefined;
@@ -437,11 +433,6 @@ export class TerminalController {
       /** Starts a new session in this pane's place, offered once its session is gone. */
       newSession?: () => void;
       rescan?: () => void;
-      /**
-       * For a Herdr pane: the session name and space the host's last scan
-       * read for this key and creation time, if it read them.
-       */
-      herdrOrigin?: (key: SessionKeyView, witness: number) => HerdrOrigin | undefined;
       /** Runs Start core on the host of this pane's Herdr session, asking SSH questions through `ask`. */
       startHerdr?: (
         ask: (prompt: PromptKind, withdrawn?: AbortSignal) => Promise<AnswerSpec>,
@@ -498,7 +489,6 @@ export class TerminalController {
     this.#runtime = options.runtime;
     this.newSession = options.newSession;
     this.rescan = options.rescan;
-    this.#herdrOrigin = options.herdrOrigin;
     const startHerdr = options.startHerdr;
     this.startHerdr = startHerdr
       ? () => startHerdr((prompt, withdrawn) => this.#ask(prompt, withdrawn))
@@ -878,12 +868,11 @@ export class TerminalController {
         ...(spec.project === undefined ? {} : { project: spec.project }),
       };
       this.#specChanged?.();
-    } else if (spec.kind === "runtime" && isHerdr(spec) && spec.session === undefined) {
-      // Restored with its key only: the names come from a scan of this very
-      // terminal, or stay unknown.
-      const origin = this.#herdrOrigin?.(info.key, info.witness);
-      if (origin) {
-        this.#spec = withOrigin(spec, origin);
+    } else if (spec.kind === "runtime" && isHerdr(spec) && info.path === "pty" && info.herdr) {
+      // The names come from the record the attach's check verified.
+      const { session, space } = info.herdr;
+      if (spec.session !== session || spec.space !== space) {
+        this.#spec = withOrigin(spec, info.herdr);
         this.#specChanged?.();
       }
     }

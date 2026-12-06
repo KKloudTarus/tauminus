@@ -98,7 +98,6 @@ impl From<HerdrError> for CommandError {
             // attached, and trying again is safe.
             HerdrError::CheckFailed(_)
             | HerdrError::Refused(_)
-            | HerdrError::JustStarted
             | HerdrError::AttachFailed { .. } => ErrorCode::CheckFailed,
             HerdrError::Changed(HerdrChange::Reset) => {
                 return changed(
@@ -309,7 +308,17 @@ pub(crate) enum RuntimeAttachedView {
         key: SessionKeyView,
         witness: f64,
         session: SessionHandle,
+        /// A Herdr terminal's name and space, from the record its check read.
+        herdr: Option<HerdrOriginView>,
     },
+}
+
+/// A Herdr terminal's name, and the space its label names.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HerdrOriginView {
+    session: String,
+    space: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Type)]
@@ -352,11 +361,7 @@ fn attach_key_of(host: &HostId, view: &SessionKeyView) -> Result<SessionKey, Com
     if instance.kind() != tauminus_domain::RuntimeKind::Herdr {
         return key_of(host, view);
     }
-    let address = view.runtime_id.strip_prefix('t').unwrap_or_default();
-    let terminal = !address.is_empty()
-        && !address.starts_with('0')
-        && address.bytes().all(|b| b.is_ascii_digit())
-        && address.parse::<u64>().is_ok();
+    let terminal = tauminus_domain::herdr_terminal_number(&view.runtime_id).is_some();
     let runtime_id = terminal
         .then(|| tauminus_domain::RuntimeId::parse(&view.runtime_id).ok())
         .flatten()
@@ -418,6 +423,10 @@ fn attached_view(attached: tauminus_app::Attached) -> Result<RuntimeAttachedView
             key,
             witness,
             session: SessionHandle::try_from(session)?,
+            herdr: attached.origin.map(|origin| HerdrOriginView {
+                session: origin.session,
+                space: origin.space,
+            }),
         },
     })
 }

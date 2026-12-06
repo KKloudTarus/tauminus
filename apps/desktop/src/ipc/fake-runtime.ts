@@ -104,6 +104,8 @@ function onLoss(hostId: string, lose: () => void): () => void {
 export interface FakeHerdrTerminal {
   id: string;
   name: string;
+  /** The Herdr space its label names. */
+  space?: string;
   /** Its creation time, in milliseconds, as Herdr reports it. */
   witness: number;
 }
@@ -688,6 +690,10 @@ function herdrAttach(
     path: "pty",
     key: { instance: core.instance, runtimeId: found.id },
     witness: found.witness,
+    herdr: {
+      session: found.name,
+      ...(found.space === undefined ? {} : { space: found.space }),
+    },
   });
   return shell;
 }

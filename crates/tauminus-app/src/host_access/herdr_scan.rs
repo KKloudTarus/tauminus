@@ -508,11 +508,7 @@ impl Listing {
 }
 
 fn terminal_id(address: &str) -> bool {
-    address.strip_prefix('t').is_some_and(|id| {
-        !id.starts_with('0')
-            && id.bytes().all(|byte| byte.is_ascii_digit())
-            && id.parse::<u64>().is_ok()
-    })
+    super::herdr_cli::terminal_id(address)
 }
 
 fn unavailable(reason: &str) -> ExecError {
