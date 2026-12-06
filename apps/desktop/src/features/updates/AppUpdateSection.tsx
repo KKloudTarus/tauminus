@@ -72,7 +72,7 @@ export function AppUpdateSection({
     (state.phase === "available" ||
       state.phase === "downloading" ||
       state.phase === "ready" ||
-      (state.phase === "failed" && state.failed === "install"));
+      ((state.phase === "failed" || state.phase === "offline") && state.failed === "install"));
 
   const notes = state.update?.notes.trim();
   const transfersLoading = impact.transfersStatus.kind === "loading";
@@ -117,7 +117,7 @@ export function AppUpdateSection({
           </p>
         )}
 
-        {state.phase === "offline" && (
+        {state.phase === "offline" && state.failed !== "install" && (
           <p className="tm-set-upd-line">
             <Offline className="tm-upd-muted" />
             <span>Offline: could not reach the update server.</span>
@@ -167,6 +167,16 @@ export function AppUpdateSection({
                 />
                 <small>Downloading {state.progress}%</small>
               </div>
+            )}
+
+            {state.phase === "offline" && state.failed === "install" && (
+              <p className="tm-set-upd-line">
+                <Offline className="tm-upd-muted" />
+                <span>Offline: could not reach the update server.</span>
+                <Button size="sm" onClick={() => void store.download()}>
+                  Retry
+                </Button>
+              </p>
             )}
 
             {state.phase === "failed" && state.failed === "install" && (

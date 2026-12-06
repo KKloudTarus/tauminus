@@ -228,6 +228,49 @@ describe("AppUpdateSection", () => {
     await expect.element(screen.getByText("Up to date.")).toBeVisible();
   });
 
+  it("shows Offline on download connection failure and retries Download without re-checking", async () => {
+    let checks = 0;
+    let downloads = 0;
+    let failOffline = true;
+    const store = new UpdatesStore(
+      {
+        version: async () => ({ current: "0.14.0", ready: null }),
+        check: async () => {
+          checks += 1;
+          return { current: "0.14.0", update: RELEASE };
+        },
+        install: async (progress) => {
+          downloads += 1;
+          if (failOffline) {
+            throw new SessionCommandError({
+              code: "connect_failed",
+              message: "the download stopped: no data for 60 s",
+            });
+          }
+          progress(100);
+        },
+        postpone: async () => {},
+        restart: async () => {},
+      },
+      undefined,
+      Date.now,
+      "0.14.0",
+    );
+    await store.check(true);
+
+    const screen = await render(<AppUpdateSection store={store} />);
+    await screen.getByRole("button", { name: "Download 0.15.0" }).click();
+    await expect
+      .element(screen.getByText("Offline: could not reach the update server."))
+      .toBeVisible();
+
+    failOffline = false;
+    await screen.getByRole("button", { name: "Retry" }).click();
+    await expect.element(screen.getByText("Ready to restart.")).toBeVisible();
+    expect(checks).toBe(1);
+    expect(downloads).toBe(2);
+  });
+
   it("has no control that updates the app and a host together", async () => {
     const store = new UpdatesStore(
       {

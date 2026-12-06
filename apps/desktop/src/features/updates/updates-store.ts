@@ -189,7 +189,7 @@ export class UpdatesStore {
   async download(): Promise<void> {
     const canDownload =
       this.#state.phase === "available" ||
-      (this.#state.phase === "failed" &&
+      ((this.#state.phase === "failed" || this.#state.phase === "offline") &&
         this.#state.failed === "install" &&
         this.#state.update !== undefined);
     if (!canDownload) return;
@@ -215,9 +215,10 @@ export class UpdatesStore {
         failed: undefined,
       });
     } catch (error) {
+      const offline = isOfflineError(error);
       this.#set({
         ...this.#state,
-        phase: "failed",
+        phase: offline ? "offline" : "failed",
         failed: "install",
         asked: true,
         error: messageOf(error),
@@ -244,8 +245,13 @@ export class UpdatesStore {
     try {
       await this.#client.restart();
     } catch (error) {
+      // `store_failed` means disarming `staged.json` failed before launch, so
+      // the on-disk postponed flag is still armed. Any launch/install failure
+      // happened after disarming, so clear `postponed` to match disk state.
+      const stillPostponed = this.#state.postponed && errorCodeOf(error) === "store_failed";
       this.#set({
         ...this.#state,
+        postponed: stillPostponed,
         error: messageOf(error),
       });
     }
@@ -280,13 +286,16 @@ export function updateStatusLabel(state: UpdatesState): string | undefined {
   }
 }
 
+function errorCodeOf(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
 function isOfflineError(error: unknown): boolean {
-  if (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === "connect_failed"
-  ) {
+  if (errorCodeOf(error) === "connect_failed") {
     return true;
   }
   if (

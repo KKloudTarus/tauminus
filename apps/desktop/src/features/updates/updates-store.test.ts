@@ -253,6 +253,90 @@ describe("UpdatesStore", () => {
     expect(events).toEqual(["install", "install"]);
   });
 
+  it("maps download connection failures to Offline and retries download without re-checking", async () => {
+    let checks = 0;
+    let downloads = 0;
+    let failOffline = true;
+    const store = new UpdatesStore(
+      {
+        version: async () => ({ current: "0.5.0", ready: null }),
+        check: async () => {
+          checks += 1;
+          return { current: "0.5.0", update: NEW };
+        },
+        install: async (progress) => {
+          downloads += 1;
+          if (failOffline) {
+            throw new SessionCommandError({
+              code: "connect_failed",
+              message: "the download stopped: no data for 60 s",
+            });
+          }
+          progress(100);
+        },
+        postpone: async () => {},
+        restart: async () => {},
+      },
+      memory(),
+    );
+
+    await store.check(true);
+    expect(checks).toBe(1);
+
+    await store.download();
+    expect(store.getSnapshot().phase).toBe("offline");
+    expect(store.getSnapshot().failed).toBe("install");
+    expect(store.getSnapshot().update).toEqual(NEW);
+
+    failOffline = false;
+    await store.download();
+    expect(checks).toBe(1);
+    expect(downloads).toBe(2);
+    expect(store.getSnapshot().phase).toBe("ready");
+  });
+
+  it("clears postponed when Restart fails after disarm, but retains it when disarm itself fails", async () => {
+    let restartError: SessionCommandError = new SessionCommandError({
+      code: "store_failed",
+      message: "could not disarm postponed update before launch: disk read-only",
+    });
+    const store = new UpdatesStore(
+      {
+        version: async () => ({
+          current: "0.14.0",
+          ready: { version: "0.15.0", current: "0.14.0", error: null },
+        }),
+        check: async () => ({ current: "0.14.0", update: null }),
+        install: async () => {},
+        postpone: async () => {},
+        restart: async () => {
+          throw restartError;
+        },
+      },
+      memory(),
+    );
+
+    await store.loadVersion();
+    expect(await store.postpone()).toBe(true);
+    expect(store.getSnapshot().postponed).toBe(true);
+
+    // Disarm failure (`store_failed`): on-disk postponed flag is still armed.
+    await store.restart();
+    expect(store.getSnapshot().phase).toBe("ready");
+    expect(store.getSnapshot().postponed).toBe(true);
+    expect(store.getSnapshot().error).toContain("could not disarm");
+
+    // Launch failure after disarm (`launch_failed`): on-disk flag is disarmed, so clear postponed.
+    restartError = new SessionCommandError({
+      code: "launch_failed",
+      message: "failed to spawn staged installer",
+    });
+    await store.restart();
+    expect(store.getSnapshot().phase).toBe("ready");
+    expect(store.getSnapshot().postponed).toBe(false);
+    expect(store.getSnapshot().error).toBe("failed to spawn staged installer");
+  });
+
   it("reports download progress and stops in Ready to restart when finished", async () => {
     let step: ((percent: number) => void) | undefined;
     let finish: (() => void) | undefined;
