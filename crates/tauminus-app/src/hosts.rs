@@ -79,21 +79,28 @@ struct Witness {
     unconfirmed: Vec<(HostId, String)>,
 }
 
-/// Reads the whole change from `before` to `intended` back from `loaded`.
-/// An added host must be there as intended; a changed host must hold every
-/// field the import set; a removed host must be gone. A host whose group
-/// the import set also needs that group chain as intended. Unrelated
-/// concurrent edits stay in the reloaded list. O(H + G): each group's
-/// chain is judged once, and hosts in a judged group reuse its verdict.
+/// Reads the whole change from `before` to `intended` back from `loaded`,
+/// as deltas: an added host must be there with every field the import
+/// wrote; a changed host must hold every change the import made; a removed
+/// host must be gone. A host whose group the import set also needs that
+/// group chain. What another edit changed and the import did not is never
+/// compared (see [`fields_held`]). O(H + G): each group's chain is judged
+/// once, and hosts in a judged group reuse its verdict.
 fn witness(before: &Inventory, intended: &Inventory, loaded: &Inventory) -> Witness {
     let mut out = Witness::default();
     let mut group_verdicts = HashMap::new();
     for host in intended.hosts() {
         let held = match before.host(&host.id) {
-            None => {
-                loaded.host(&host.id) == Some(host)
+            None => loaded.host(&host.id).is_some_and(|now| {
+                // A new host's label and address are always written; every
+                // other field is compared to a bare host, so one the
+                // import left at its default is not the import's.
+                let bare = Host::new(host.id.clone(), host.label.clone(), host.address.clone());
+                now.label == host.label
+                    && now.address == host.address
+                    && fields_held(&bare, host, now)
                     && groups_held(intended, loaded, host, &mut group_verdicts)
-            }
+            }),
             Some(old) if old == host => continue,
             Some(old) => loaded.host(&host.id).is_some_and(|now| {
                 fields_held(old, host, now)
@@ -119,20 +126,82 @@ fn witness(before: &Inventory, intended: &Inventory, loaded: &Inventory) -> Witn
     out
 }
 
-/// Every field `intended` changed from `old` has its new value in `now`.
+/// A field `intended` changed from `old` holds its new value in `now`. A
+/// field the change left alone is never compared.
+fn held<T: PartialEq + ?Sized>(old: &T, intended: &T, now: &T) -> bool {
+    old == intended || now == intended
+}
+
+/// A set-like field holds the change from `old` to `intended` in `now`:
+/// each member added is present and each member removed is absent. Other
+/// members, added or removed by another edit, are not the import's.
+/// O(n²) for n at most [`tauminus_domain::MAX_FORWARDS`], the largest such
+/// list.
+fn members_held<T: PartialEq>(old: &[T], intended: &[T], now: &[T]) -> bool {
+    intended
+        .iter()
+        .filter(|member| !old.contains(member))
+        .all(|member| now.contains(member))
+        && old
+            .iter()
+            .filter(|member| !intended.contains(member))
+            .all(|member| !now.contains(member))
+}
+
+/// Every change `intended` made to `old` holds in `now`. Scalar fields and
+/// ordered lists, whose order is part of the value (jump hosts, auth
+/// methods, identity files, trigger sets, startup snippets), compare the
+/// value written. Sets (tags, forwards, env, guard patterns) compare the
+/// members added and removed.
 fn fields_held(old: &Host, intended: &Host, now: &Host) -> bool {
-    fn held<T: PartialEq + ?Sized>(old: &T, intended: &T, now: &T) -> bool {
-        old == intended || now == intended
-    }
     held(&old.label, &intended.label, &now.label)
         && held(&old.address, &intended.address, &now.address)
         && held(&old.origin, &intended.origin, &now.origin)
         && held(&old.group, &intended.group, &now.group)
-        && held(old.tags(), intended.tags(), now.tags())
-        && held(&old.settings, &intended.settings, &now.settings)
-        && held(&old.forwards, &intended.forwards, &now.forwards)
+        && members_held(old.tags(), intended.tags(), now.tags())
+        && settings_held(&old.settings, &intended.settings, &now.settings)
+        && members_held(&old.forwards, &intended.forwards, &now.forwards)
         && held(&old.startup, &intended.startup, &now.startup)
         && held(&old.protocol, &intended.protocol, &now.protocol)
+}
+
+/// As [`fields_held`], per setting. The pattern names every field, so a
+/// new setting must choose how it is compared before this compiles.
+fn settings_held(old: &Settings, intended: &Settings, now: &Settings) -> bool {
+    let Settings {
+        user,
+        port,
+        jumps,
+        route,
+        methods,
+        identity_files,
+        identities_only,
+        identity_agent,
+        guard,
+        forward_agent,
+        env,
+        identity,
+        history,
+        encoding,
+        triggers,
+    } = intended;
+    held(&old.user, user, &now.user)
+        && held(&old.port, port, &now.port)
+        && held(&old.jumps, jumps, &now.jumps)
+        && held(&old.route, route, &now.route)
+        && held(&old.methods, methods, &now.methods)
+        && held(&old.identity_files, identity_files, &now.identity_files)
+        && held(&old.identities_only, identities_only, &now.identities_only)
+        && held(&old.identity_agent, identity_agent, &now.identity_agent)
+        && held(&old.guard.enabled, &guard.enabled, &now.guard.enabled)
+        && members_held(old.guard.allow(), guard.allow(), now.guard.allow())
+        && members_held(old.guard.deny(), guard.deny(), now.guard.deny())
+        && held(&old.forward_agent, forward_agent, &now.forward_agent)
+        && members_held(&old.env, env, &now.env)
+        && held(&old.identity, identity, &now.identity)
+        && held(&old.history, history, &now.history)
+        && held(&old.encoding, encoding, &now.encoding)
+        && held(&old.triggers, triggers, &now.triggers)
 }
 
 /// The destination group of `host` and its parents are in `loaded` as
@@ -158,8 +227,19 @@ fn groups_held<'a>(
         if path.len() > MAX_GROUP_DEPTH {
             break false;
         }
-        match intended.group(id) {
-            Some(group) if loaded.group(id) == Some(group) => at = group.parent.as_ref(),
+        // A destination is its name and place. Its settings are not the
+        // import's to witness: a new group gets none.
+        let Some(Group {
+            id: _,
+            name,
+            parent,
+            settings: _,
+        }) = intended.group(id)
+        else {
+            break false;
+        };
+        match loaded.group(id) {
+            Some(now) if now.name == *name && now.parent == *parent => at = parent.as_ref(),
             _ => break false,
         }
     };

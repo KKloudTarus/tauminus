@@ -2390,3 +2390,162 @@ async fn hosts_in_one_import_group_share_its_verdict_after_an_unconfirmed_write(
         assert_eq!(Some(book.snapshot().await), *store.saved.lock().unwrap());
     }
 }
+
+fn add_tag(list: &mut Inventory, label: &str, tag: &str) {
+    let mut host = by_label(list, label).clone();
+    let mut tags = host.tags().to_vec();
+    tags.push(tauminus_domain::Tag::parse(tag).unwrap());
+    host.set_tags(tags).unwrap();
+    list.put_host(host).unwrap();
+}
+
+/// A cloud import that only brings a host back removes its gone tag. The
+/// witness checks that removal, not the whole tag list: a tag another
+/// instance added meanwhile is not the import's, and a gone tag it put
+/// back undoes the import's change.
+#[tokio::test]
+async fn a_back_only_cloud_import_is_witnessed_by_its_tag_change_alone() {
+    #[derive(Clone, Copy, Debug)]
+    enum Later {
+        OtherTagAdded,
+        GoneTagAddedBack,
+    }
+    for later in [Later::OtherTagAdded, Later::GoneTagAddedBack] {
+        let (store, book) = book().await;
+        let both = cloud_listing(&[("i-1", "web", "203.0.113.7"), ("i-2", "db", "203.0.113.8")]);
+        book.import_cloud(&both, crate::cloud::Address::Public)
+            .await
+            .unwrap();
+        let only_web = cloud_listing(&[("i-1", "web", "203.0.113.7")]);
+        let (report, list) = book
+            .import_cloud(&only_web, crate::cloud::Address::Public)
+            .await
+            .unwrap();
+        let db = by_label(&list, "db").id.clone();
+        assert_eq!(report.gone, std::slice::from_ref(&db));
+        // A rename that landed: the report comes from what the list shows.
+        *store.import_fault.lock().unwrap() = Some(match later {
+            Later::OtherTagAdded => ImportFault::LostRenameReply,
+            Later::GoneTagAddedBack => ImportFault::DirectoryFlush,
+        });
+        *store.after_publish.lock().unwrap() = Some(Box::new(move |list| match later {
+            Later::OtherTagAdded => add_tag(list, "db", "mine"),
+            Later::GoneTagAddedBack => add_tag(list, "db", crate::cloud::GONE_TAG),
+        }));
+
+        let (report, list) = book
+            .import_cloud_by(
+                &both,
+                crate::cloud::Address::Public,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+
+        let tags: Vec<&str> = list
+            .host(&db)
+            .unwrap()
+            .tags()
+            .iter()
+            .map(tauminus_domain::Tag::as_str)
+            .collect();
+        match later {
+            Later::OtherTagAdded => {
+                assert_eq!(report.back, std::slice::from_ref(&db));
+                assert_eq!(report.skipped, Vec::<(String, String)>::new());
+                assert_eq!(tags, ["mine"]);
+            }
+            Later::GoneTagAddedBack => {
+                assert_eq!(report.back, Vec::<HostId>::new());
+                assert_eq!(report.skipped, [("db".into(), UNCONFIRMED.into())]);
+                assert_eq!(tags, [crate::cloud::GONE_TAG]);
+            }
+        }
+        assert!(report.durability_warning.is_some(), "{later:?}");
+        assert_eq!(Some(book.snapshot().await), *store.saved.lock().unwrap());
+    }
+}
+
+/// A new cloud host's tags are a set the import wrote: a tag another
+/// instance added is not the import's, a planned tag it removed is.
+#[tokio::test]
+async fn a_new_cloud_host_is_witnessed_by_the_tags_the_import_wrote() {
+    for removed in [false, true] {
+        let (store, book) = book().await;
+        let mut listing = cloud_listing(&[("i-1", "web", "203.0.113.7")]);
+        listing.instances[0].tags = vec!["frontend".into()];
+        *store.import_fault.lock().unwrap() = Some(ImportFault::DirectoryFlush);
+        *store.after_publish.lock().unwrap() = Some(Box::new(move |list| {
+            let mut host = by_label(list, "web").clone();
+            let tags = if removed {
+                Vec::new()
+            } else {
+                let mut tags = host.tags().to_vec();
+                tags.push(tauminus_domain::Tag::parse("mine").unwrap());
+                tags
+            };
+            host.set_tags(tags).unwrap();
+            list.put_host(host).unwrap();
+        }));
+
+        let (report, _) = book
+            .import_cloud_by(
+                &listing,
+                crate::cloud::Address::Public,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+
+        if removed {
+            assert_eq!(report.added, Vec::<HostId>::new());
+            assert_eq!(report.skipped, [("web".into(), UNCONFIRMED.into())]);
+        } else {
+            assert_eq!(report.added.len(), 1, "{report:?}");
+        }
+    }
+}
+
+/// `SetEnv` values a config import wrote are members of the host's env: a
+/// variable another instance added is not the import's, a value it changed
+/// is.
+#[tokio::test]
+async fn an_imported_host_is_witnessed_by_the_env_vars_it_wrote() {
+    for changed in [false, true] {
+        let (store, book) = book().await;
+        *store.import_fault.lock().unwrap() = Some(ImportFault::DirectoryFlush);
+        *store.after_publish.lock().unwrap() = Some(Box::new(move |list| {
+            let mut host = by_label(list, "db").clone();
+            host.settings.env = if changed {
+                vec![EnvVar::parse("APP_MODE", "other").unwrap()]
+            } else {
+                vec![
+                    EnvVar::parse("APP_MODE", "test").unwrap(),
+                    EnvVar::parse("MINE", "1").unwrap(),
+                ]
+            };
+            list.put_host(host).unwrap();
+        }));
+        let entry = ConfigHost {
+            set_env: vec![("APP_MODE".into(), "test".into())],
+            ..reached("db", "ops", "db.internal", 22)
+        };
+
+        let (report, _) = book
+            .import_entries_by(
+                IMPORT_GROUP,
+                vec![entry],
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+
+        if changed {
+            assert_eq!(report.added, Vec::<HostId>::new());
+            assert_eq!(report.skipped, [("db".into(), UNCONFIRMED.into())]);
+        } else {
+            assert_eq!(report.added.len(), 1, "{report:?}");
+            assert_eq!(report.skipped, Vec::<(String, String)>::new());
+        }
+    }
+}
