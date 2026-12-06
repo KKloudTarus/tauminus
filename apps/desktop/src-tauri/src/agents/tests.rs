@@ -142,6 +142,7 @@ mod sessions {
                     generation: 1,
                     offset: 1,
                 },
+                restart: 0,
             },
         );
         agents.link_lost(&web);
@@ -3091,6 +3092,102 @@ mod runtime {
         }
     }
 
+    /// A locator whose first probe waits to be released and finds no helper (its
+    /// connection is gone by then), and whose later probes find it.
+    struct Staggered {
+        calls: std::sync::atomic::AtomicUsize,
+        first_began: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl HelperLocator for Staggered {
+        fn path<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Option<String>> {
+            let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            if first {
+                self.first_began.notify_one();
+            }
+            Box::pin(async move {
+                if first {
+                    self.release.notified().await;
+                    None
+                } else {
+                    Some("/home/me/guard".to_owned())
+                }
+            })
+        }
+    }
+
+    /// Two probes in flight that finish out of order: the older one's "no helper"
+    /// does not overwrite the newer one's "found", and does not start or stop
+    /// anything.
+    #[tokio::test]
+    async fn a_probe_that_finishes_after_a_newer_one_changes_nothing() {
+        let sessions = Arc::new(AgentSessions::new(
+            Arc::new(Offline("hosts are not readable".into())),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+            || HostTime(1),
+        ));
+        let web = HostRef::Saved(HostId::parse("web").unwrap());
+        let key = SessionKey::new(
+            web.clone(),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$31").unwrap(),
+        );
+        sessions
+            .restored(
+                key,
+                LaunchToken::from_bytes([31; 16]),
+                launch_pane(310),
+                None,
+            )
+            .unwrap();
+        let locator = Arc::new(Staggered {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            first_began: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let source = Arc::new(Asked {
+            opens: std::sync::atomic::AtomicUsize::new(0),
+            opened: tokio::sync::Notify::new(),
+        });
+        let sources = Arc::new(Sources {
+            process: None,
+            process_every: PROCESS_EVERY,
+            helper: Arc::clone(&locator) as Arc<dyn HelperLocator>,
+            journal: Some(Arc::clone(&source) as Arc<dyn AgentEventSource>),
+            journal_retry: JOURNAL_RETRY,
+            watched: Watched::default(),
+        });
+        let feeds: Arc<Mutex<std::collections::HashMap<HostId, Feeds>>> = Arc::default();
+        let (_link, status) =
+            tokio::sync::watch::channel(tauminus_app::host_links::LinkStatus::Idle);
+        let older = {
+            let (sessions, sources, feeds, web, status) = (
+                Arc::clone(&sessions),
+                Arc::clone(&sources),
+                Arc::clone(&feeds),
+                web.clone(),
+                status.clone(),
+            );
+            tokio::spawn(async move {
+                start_feeds(&sessions, &sources, &feeds, &web, status).await;
+            })
+        };
+        reached(&locator.first_began).await;
+        // The newer probe begins and finishes: the helper is there.
+        start_feeds(&sessions, &sources, &feeds, &web, status).await;
+        reached(&source.opened).await;
+        assert!(!sessions.rows()[0].tracking.no_helper);
+        // The older one finishes with "no helper".
+        locator.release.notify_one();
+        older.await.unwrap();
+        assert!(
+            !sessions.rows()[0].tracking.no_helper,
+            "the older answer did not overwrite the newer"
+        );
+        assert_eq!(source.opens.load(Ordering::SeqCst), 1);
+    }
+
     /// The restore of a session does not wait for the host: with a locator that
     /// does not answer, it returns at once, the row exists and its key is watched;
     /// the feeds start when the locator answers.
@@ -3579,6 +3676,107 @@ mod runtime {
             .find(|row| row.key == key_b)
             .unwrap();
         assert_eq!(row.state.activity(), Activity::NeedsInput);
+    }
+
+    /// The restart the follower delivers is host wide and comes whenever the follower
+    /// gets to it, which can be after a row was made from the lines the reader kept
+    /// for it. The reader's decoder and the use case are driven by hand here, so the
+    /// follower's delivery is a step of the test and not a race. A row that a line
+    /// decoded after the restart has reached is past it and stays fresh; a row that
+    /// no such line reached goes stale, as the break lost what it had.
+    #[tokio::test]
+    async fn a_restart_delivered_after_the_restore_marks_only_a_row_no_later_line_reached() {
+        use tauminus_domain::agent_status::Activity;
+        let web = HostRef::Saved(HostId::parse("web").unwrap());
+        let key = SessionKey::new(
+            web.clone(),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$81").unwrap(),
+        );
+        let agent = LaunchToken::from_bytes([81; 16]);
+        let launch = tauminus_app::PaneLaunch {
+            server: key.clone(),
+            agent: agent.clone(),
+            pane: launch_pane(810),
+        };
+        let line = |seq: u64, event: &str| {
+            format!("{{\"agent\":\"{agent}\",\"seq\":{seq},\"ms\":5,\"event\":\"{event}\"}}\n")
+        };
+        let restart = |n: u64| {
+            format!("{{\"start\":\"restart\"}}\n{{\"generation\":{n},\"created_ms\":2}}\n")
+        };
+        // What the reader decoded of an agent nobody watches yet, then the restore of
+        // that agent, and the delivery of what the follower had not given the use case
+        // yet, in the order `restore_first` says: (activity, stale) of the row.
+        let run = async |text: String, restore_first: bool| {
+            let (_manager, state) = enrolment_world();
+            let mut decoder = tauminus_agents::journal::Decoder::new(
+                web.clone(),
+                state.sources.watched.clone(),
+                None,
+            );
+            let mut items = Vec::new();
+            decoder.feed(b"{\"start\":\"continue\"}\n", &mut items);
+            decoder.feed(b"{\"generation\":1,\"created_ms\":1}\n", &mut items);
+            decoder.feed(text.as_bytes(), &mut items);
+            let restore = || {
+                assert!(state.verify(&key, Some(&agent), std::slice::from_ref(&launch)));
+                state.adopt(
+                    &key,
+                    Some(&agent),
+                    std::slice::from_ref(&launch),
+                    None,
+                    false,
+                );
+            };
+            let deliver = |items: Vec<tauminus_app::ports::JournalItem>| {
+                for item in items {
+                    state.sessions.journal(&web, item);
+                }
+            };
+            if restore_first {
+                restore();
+                deliver(items);
+            } else {
+                deliver(items);
+                restore();
+            }
+            let row = state.sessions.rows().remove(0);
+            (row.state.activity(), row.state.is_stale())
+        };
+        let waiting = (Activity::NeedsInput, false);
+        // B had no line before the restart: its history has no marker, and its
+        // permission request came after the restart.
+        let after = format!("{}{}", restart(2), line(2, "PermissionRequest"));
+        assert_eq!(run(after.clone(), true).await, waiting);
+        assert_eq!(run(after, false).await, waiting);
+        // Lines before the restart as well: the marker is in the history.
+        let both = format!(
+            "{}{}{}",
+            line(900, "UserPromptSubmit"),
+            restart(2),
+            line(2, "PermissionRequest")
+        );
+        assert_eq!(run(both.clone(), true).await, waiting);
+        assert_eq!(run(both, false).await, waiting);
+        // Two restarts with lines between.
+        let twice = format!(
+            "{}{}{}{}{}",
+            line(900, "UserPromptSubmit"),
+            restart(2),
+            line(5, "UserPromptSubmit"),
+            restart(3),
+            line(2, "PermissionRequest")
+        );
+        assert_eq!(run(twice.clone(), true).await, waiting);
+        assert_eq!(run(twice, false).await, waiting);
+        // A restart no line of B followed: B's state is from before the break.
+        let before = format!("{}{}", line(7, "PermissionRequest"), restart(2));
+        assert_eq!(
+            run(before.clone(), true).await,
+            (Activity::NeedsInput, true)
+        );
+        assert_eq!(run(before, false).await, (Activity::NeedsInput, true));
     }
 
     /// A reader that already runs for agent A passes the events of agent B before

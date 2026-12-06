@@ -248,6 +248,10 @@ pub(crate) struct Feeds {
     /// Wakes the journal reader out of its wait between two streams: the link
     /// came back, so the stream is opened now.
     nudge: Arc<tokio::sync::Notify>,
+    /// Counts the probes of the host's helper that began: an answer is taken only
+    /// if no probe began after its own, since a probe that began later asked a
+    /// newer connection.
+    probes: u64,
 }
 
 impl AgentsState {
@@ -699,14 +703,25 @@ pub(crate) async fn start_feeds(
     let HostRef::Saved(id) = host else {
         return;
     };
+    let ticket = {
+        let mut feeds = feeds.lock().unwrap_or_else(PoisonError::into_inner);
+        let feed = feeds.entry(id.clone()).or_default();
+        feed.probes += 1;
+        feed.probes
+    };
     let helper = sources.helper.path(host).await;
     let reader = match (&helper, &sources.journal) {
         (Some(_), Some(source)) => Some(Arc::clone(source)),
         _ => None,
     };
-    sessions.set_helper_known(host, reader.is_some());
     let mut feeds = feeds.lock().unwrap_or_else(PoisonError::into_inner);
     let feed = feeds.entry(id.clone()).or_default();
+    // A probe that began later answers for a newer connection: this answer is
+    // older than the one that is in hand or on its way, and says nothing.
+    if feed.probes != ticket {
+        return;
+    }
+    sessions.set_helper_known(host, reader.is_some());
     let mut started = false;
     if let Some(check) = &sources.process
         && feed

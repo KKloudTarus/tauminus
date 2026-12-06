@@ -173,6 +173,10 @@ enum Ev {
     Track,
     /// The third: the row is made, with the queue applied in order.
     Insert,
+    /// The follower takes what the reader decoded since the last time and gives it to
+    /// the use case, in order: until it does, a line or a restart the reader passed
+    /// is not yet anywhere the row can see it.
+    Deliver,
     LinkDown,
     LinkUp,
     WatcherRuns,
@@ -190,9 +194,9 @@ const CORE: [Ev; 9] = [
     Ev::Register,
     Ev::Track,
     Ev::Insert,
+    Ev::Deliver,
     Ev::LinkDown,
     Ev::LinkUp,
-    Ev::WatcherRuns,
     Ev::BPerm,
     Ev::BWork,
     Ev::Break,
@@ -202,7 +206,7 @@ const WITH_SESSIONS: [Ev; 9] = [
     Ev::Register,
     Ev::Track,
     Ev::Insert,
-    Ev::LinkDown,
+    Ev::Deliver,
     Ev::BPerm,
     Ev::Break,
     Ev::StartRetry,
@@ -212,9 +216,11 @@ const WITH_SESSIONS: [Ev; 9] = [
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tok {
-    /// A line, and whether it says the agent waits.
-    Line(bool),
-    Break,
+    /// A line, whether it says the agent waits, and the restarts the reader had
+    /// passed when it decoded it.
+    Line { waiting: bool, after: u64 },
+    /// The restart that is number `.0`.
+    Break(u64),
 }
 
 /// What the rules say the row is, written from the rules and not from the code.
@@ -242,17 +248,53 @@ struct Reference {
     /// What the newest line applied says: the agent waits.
     waiting: bool,
     stale_evidence: bool,
-    gap: bool,
-    pending: Vec<Tok>,
+    /// What the reader decoded of B before B was watched: kept, in order.
+    kept: Vec<Tok>,
+    /// What the use case holds for B before its row exists, in order.
+    held: Vec<Tok>,
+    /// What the reader decoded after B was watched and the follower has not given
+    /// to the use case yet.
+    queue: Vec<Tok>,
+    /// The restarts the reader has passed.
+    restarts: u64,
+    /// Every restart that reached the row, and the restarts every line that
+    /// reached it was decoded after: the row is behind a restart exactly when no
+    /// line decoded after it has reached the row.
+    received_breaks: Vec<u64>,
+    received_lines: Vec<u64>,
     enrolled: Option<SessionId>,
     taps: usize,
 }
 
 impl Reference {
-    fn lines_after_restore_clear(&mut self) {
+    /// A line reaches the row.
+    fn line(&mut self, waiting: bool, after: u64) {
+        self.applied = true;
+        self.waiting = waiting;
+        self.received_lines.push(after);
         if !self.lost {
             self.stale_evidence = false;
-            self.gap = false;
+        }
+    }
+
+    /// Whether a restart reached the row that no line decoded after it has.
+    fn behind_a_restart(&self) -> bool {
+        self.received_breaks
+            .iter()
+            .any(|restart| !self.received_lines.iter().any(|after| after >= restart))
+    }
+
+    /// The queue the follower delivers, in order.
+    fn deliver(&mut self) {
+        for token in std::mem::take(&mut self.queue) {
+            match token {
+                Tok::Line { waiting, after } if self.restored => self.line(waiting, after),
+                Tok::Line { .. } => self.held.push(token),
+                Tok::Break(restart) if self.restored => self.received_breaks.push(restart),
+                // A restart is kept for the launches that have something held.
+                Tok::Break(_) if !self.held.is_empty() => self.held.push(token),
+                Tok::Break(_) => {}
+            }
         }
     }
 
@@ -279,6 +321,8 @@ struct Run {
     seq: u64,
     generation: u64,
     open: Vec<SessionId>,
+    /// What the reader decoded and the follower has not delivered.
+    queue: Vec<JournalItem>,
     reference: Reference,
 }
 
@@ -321,13 +365,8 @@ impl Run {
             seq: 0,
             generation: 1,
             open: Vec::new(),
+            queue: Vec::new(),
             reference: Reference::default(),
-        }
-    }
-
-    fn pass_items(&self, items: Vec<JournalItem>) {
-        for item in items {
-            self.sessions.journal(&web(), item);
         }
     }
 
@@ -378,7 +417,26 @@ impl Run {
                         .verify(&key_b(), Some(&token_b()), std::slice::from_ref(&launch)),
                     "the identity of B is verified"
                 );
-                self.reference.registered = true;
+                let reference = &mut self.reference;
+                reference.registered = true;
+                // What the reader kept goes to the front of the use case's queue.
+                let kept = std::mem::take(&mut reference.kept);
+                if reference.restored {
+                    for token in kept {
+                        match token {
+                            Tok::Line { waiting, after } => reference.line(waiting, after),
+                            Tok::Break(restart) => reference.received_breaks.push(restart),
+                        }
+                    }
+                } else {
+                    reference.held.extend(kept);
+                }
+            }
+            Ev::Deliver => {
+                for item in std::mem::take(&mut self.queue) {
+                    self.sessions.journal(&web(), item);
+                }
+                self.reference.deliver();
             }
             Ev::Track => {
                 if self.reference.registered && self.reference.watcher.is_none() {
@@ -402,14 +460,10 @@ impl Run {
                 }
                 // The queue of the key, in arrival order: what the reader kept, then
                 // what came after the key was watched.
-                for token in std::mem::take(&mut reference.pending) {
+                for token in std::mem::take(&mut reference.held) {
                     match token {
-                        Tok::Line(waiting) => {
-                            reference.applied = true;
-                            reference.waiting = waiting;
-                            reference.lines_after_restore_clear();
-                        }
-                        Tok::Break => reference.gap = true,
+                        Tok::Line { waiting, after } => reference.line(waiting, after),
+                        Tok::Break(restart) => reference.received_breaks.push(restart),
                     }
                 }
             }
@@ -437,14 +491,16 @@ impl Run {
                     self.seq
                 );
                 let items = feed(&mut self.decoder, &line);
-                self.pass_items(items);
+                self.queue.extend(items);
                 let reference = &mut self.reference;
-                if reference.restored {
-                    reference.applied = true;
-                    reference.waiting = waiting;
-                    reference.lines_after_restore_clear();
+                let token = Tok::Line {
+                    waiting,
+                    after: reference.restarts,
+                };
+                if reference.registered {
+                    reference.queue.push(token);
                 } else {
-                    reference.pending.push(Tok::Line(waiting));
+                    reference.kept.push(token);
                 }
             }
             Ev::Break => {
@@ -454,13 +510,17 @@ impl Run {
                     self.generation
                 );
                 let items = feed(&mut self.decoder, &text);
-                self.pass_items(items);
+                self.queue.extend(items);
                 let reference = &mut self.reference;
-                if reference.restored {
-                    reference.gap = true;
-                } else if matches!(reference.pending.last(), Some(Tok::Line(_))) {
-                    reference.pending.push(Tok::Break);
+                reference.restarts += 1;
+                let restart = reference.restarts;
+                // The reader marks the restart in what it kept for a key that has
+                // events kept, and passes it on to the follower whatever the keys.
+                if !reference.registered && matches!(reference.kept.last(), Some(Tok::Line { .. }))
+                {
+                    reference.kept.push(Tok::Break(restart));
                 }
+                reference.queue.push(Tok::Break(restart));
             }
             Ev::StartRetry => {
                 if !self.reference.restored {
@@ -547,7 +607,7 @@ impl Run {
             return Err(format!("one row expected: {rows:?}"));
         };
         // (a) stale exactly while the link is down or evidence was lost.
-        let stale = reference.lost || reference.stale_evidence || reference.gap;
+        let stale = reference.lost || reference.stale_evidence || reference.behind_a_restart();
         if row.state.is_stale() != stale {
             return Err(format!(
                 "(a) stale is {} and the rules say {stale}",
@@ -644,7 +704,13 @@ fn explore(events: &[Ev], depth: usize, cli: Option<AgentCli>) -> usize {
                 // the watcher's first pass (a task that runs soon after it is
                 // registered) has run: the checks are of that state, whatever
                 // happened between the steps.
-                for event in [Ev::Register, Ev::Track, Ev::Insert, Ev::WatcherRuns] {
+                for event in [
+                    Ev::Register,
+                    Ev::Track,
+                    Ev::Insert,
+                    Ev::Deliver,
+                    Ev::WatcherRuns,
+                ] {
                     run.apply(event, cli).await;
                 }
                 let verdict = early.and_then(|()| run.check(cli));

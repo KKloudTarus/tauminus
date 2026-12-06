@@ -484,17 +484,22 @@ struct Record {
     state: AgentState,
     attached: Option<SessionId>,
     seen_serial: u64,
+    /// The highest restart of the journal that a line applied to this row was
+    /// decoded after, or that was applied to it: the row is past every restart up to
+    /// it, and a delivery of one of those marks nothing.
+    applied_restart: u64,
     conversation: Option<AgentRef>,
 }
 
 /// One journal item kept for a launch with no record, in the order it came.
 #[derive(Debug, Clone, Copy)]
 enum Held {
-    Evidence(Evidence),
+    /// A line, and the restarts of the journal passed when it was decoded.
+    Evidence(Evidence, u64),
     /// The launch's numbers skipped, or the stream that fed it ended.
     Gap,
-    /// A verified restart of the journal.
-    Restarted,
+    /// The verified restart of the journal that is number `.0`.
+    Restarted(u64),
 }
 
 /// The items kept for one launch with no record yet, oldest first.
@@ -819,6 +824,7 @@ impl AgentSessions {
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                applied_restart: 0,
                 conversation: started.conversation,
             },
         )
@@ -850,6 +856,7 @@ impl AgentSessions {
                             state: AgentState::launched(HostTime::default()),
                             attached: None,
                             seen_serial: 0,
+                            applied_restart: 0,
                             conversation: found.started.conversation,
                         },
                         true,
@@ -908,6 +915,7 @@ impl AgentSessions {
                 state: AgentState::launched(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                applied_restart: 0,
                 conversation: started.conversation.or(start.resume),
             },
         )
@@ -938,6 +946,7 @@ impl AgentSessions {
                 state: AgentState::discovered(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                applied_restart: 0,
                 conversation: None,
             },
             false,
@@ -975,6 +984,7 @@ impl AgentSessions {
                 state: AgentState::discovered(HostTime::default()),
                 attached: None,
                 seen_serial: 0,
+                applied_restart: 0,
                 conversation: None,
             },
             false,
@@ -1201,7 +1211,10 @@ impl AgentSessions {
         let mut book = self.book();
         match item {
             JournalItem::Evidence {
-                agent, evidence, ..
+                agent,
+                evidence,
+                restart,
+                ..
             } => {
                 let lost = book.lost.contains(host);
                 let Some(key) = book
@@ -1210,7 +1223,7 @@ impl AgentSessions {
                     .filter(|key| &key.host == host)
                     .cloned()
                 else {
-                    book.hold(host, agent, Held::Evidence(evidence));
+                    book.hold(host, agent, Held::Evidence(evidence, restart));
                     return;
                 };
                 // A line that changes nothing (a repeated report, one the rules
@@ -1220,6 +1233,8 @@ impl AgentSessions {
                 let mut changed = false;
                 if let Some(record) = book.records.get_mut(&key) {
                     let mut state = record.state.apply(evidence);
+                    // The row is past every restart this line was decoded after.
+                    record.applied_restart = record.applied_restart.max(restart);
                     if lost {
                         state = state.mark_stale();
                     }
@@ -1254,12 +1269,29 @@ impl AgentSessions {
             // lost lines to a rotation: the numbers of what was lost cannot be told.
             // This is the verified break after which the next hook line of each
             // launch is its new baseline (see `AgentState::resync_hook`).
-            JournalItem::Restarted => {
+            //
+            // A row that applied a line decoded after this restart is already past
+            // it, whatever order this item reached the use case in (a row made from
+            // the history the reader kept may hold such a line before the follower
+            // delivers the restart): only the rows behind it are marked.
+            JournalItem::Restarted { restart } => {
                 book.restarted.insert(host.clone());
-                book.hold_for_all(host, Held::Restarted);
-                self.mark_host(&mut book, host, |state| {
-                    state.mark_gap(Source::Hook).resync_hook()
-                });
+                book.hold_for_all(host, Held::Restarted(restart));
+                let mut keys = Vec::new();
+                for (key, record) in &mut book.records {
+                    if &key.host != host || record.applied_restart >= restart {
+                        continue;
+                    }
+                    let state = record.state.mark_gap(Source::Hook).resync_hook();
+                    record.applied_restart = restart;
+                    if state.shows_differently(&record.state) {
+                        keys.push(key.clone());
+                    }
+                    record.state = state;
+                }
+                for key in &keys {
+                    self.publish(&book, key);
+                }
             }
             JournalItem::CaughtUp { .. } => {}
         }
@@ -1288,8 +1320,8 @@ impl AgentSessions {
                     host,
                     agent.clone(),
                     match item {
-                        Replay::Evidence(evidence) => Held::Evidence(evidence),
-                        Replay::Restarted => Held::Restarted,
+                        Replay::Evidence(evidence, restart) => Held::Evidence(evidence, restart),
+                        Replay::Restarted(restart) => Held::Restarted(restart),
                         Replay::Gap => Held::Gap,
                     },
                 );
@@ -1303,8 +1335,15 @@ impl AgentSessions {
         let mut state = record.state;
         for item in items {
             state = match item {
-                Replay::Evidence(evidence) => state.apply(evidence),
-                Replay::Restarted => state.mark_gap(Source::Hook).resync_hook(),
+                Replay::Evidence(evidence, restart) => {
+                    record.applied_restart = record.applied_restart.max(restart);
+                    state.apply(evidence)
+                }
+                Replay::Restarted(restart) if restart > record.applied_restart => {
+                    record.applied_restart = restart;
+                    state.mark_gap(Source::Hook).resync_hook()
+                }
+                Replay::Restarted(_) => state,
                 Replay::Gap => state.mark_gap(Source::Hook),
             };
         }
@@ -1361,9 +1400,16 @@ impl AgentSessions {
             }
             for item in held.items {
                 state = match item {
-                    Held::Evidence(evidence) => state.apply(evidence),
+                    Held::Evidence(evidence, restart) => {
+                        record.applied_restart = record.applied_restart.max(restart);
+                        state.apply(evidence)
+                    }
                     Held::Gap => state.mark_gap(Source::Hook),
-                    Held::Restarted => state.mark_gap(Source::Hook).resync_hook(),
+                    Held::Restarted(restart) if restart > record.applied_restart => {
+                        record.applied_restart = restart;
+                        state.mark_gap(Source::Hook).resync_hook()
+                    }
+                    Held::Restarted(_) => state,
                 };
             }
         }

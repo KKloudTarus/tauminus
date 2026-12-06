@@ -201,7 +201,7 @@ impl Watched {
         &self,
         host: &HostRef,
         agent: &LaunchToken,
-        evidence: Option<Evidence>,
+        evidence: Option<(Evidence, u64)>,
     ) -> bool {
         let mut state = self.state();
         if state.keys.contains(agent) {
@@ -223,7 +223,7 @@ impl Watched {
         if kept.items.is_empty() {
             state.began += 1;
         }
-        kept.push(Replay::Evidence(evidence));
+        kept.push(Replay::Evidence(evidence.0, evidence.1));
         state.trim(host);
         false
     }
@@ -231,16 +231,16 @@ impl Watched {
     /// The journal of `host` restarted (a verified break): each key with events
     /// kept on that host marks the place, so the events after it get a baseline
     /// of their own. O(keys of the host).
-    fn mark_restart(&self, host: &HostRef) {
+    fn mark_restart(&self, host: &HostRef, restart: u64) {
         let mut state = self.state();
         for ((of, _), kept) in &mut state.kept {
             if of == host
                 && kept
                     .items
                     .back()
-                    .is_some_and(|last| *last != Replay::Restarted)
+                    .is_some_and(|last| !matches!(last, Replay::Restarted(_)))
             {
-                kept.push(Replay::Restarted);
+                kept.push(Replay::Restarted(restart));
             }
         }
         state.trim(host);
@@ -358,6 +358,9 @@ pub struct Decoder {
     skipped: u64,
     /// The next line is the stream's start line.
     at_start: bool,
+    /// How many verified restarts of the journal were passed: the number each
+    /// line is decoded under and each restart carries.
+    restarts: u64,
     /// A restart of the journal was passed (the reader lost lines to a rotation:
     /// a verified break): the first well-formed line of each watched launch
     /// since is its new baseline, at any number, once. See [`Decoder::line`].
@@ -380,6 +383,7 @@ impl Decoder {
             skipping: false,
             skipped: 0,
             at_start: true,
+            restarts: 0,
             resync: false,
             baselined: HashSet::new(),
         }
@@ -454,20 +458,30 @@ impl Decoder {
         }
     }
 
+    /// A verified restart of the journal: the numbers of what was lost cannot be
+    /// told, so the first well-formed line of each launch is its new baseline, and
+    /// the restart is counted, marked in what is kept and passed on.
+    fn restart(&mut self, out: &mut Vec<JournalItem>) {
+        self.at_start = false;
+        self.position = None;
+        self.last.clear();
+        // A verified break: the numbers of what was lost cannot be told, so
+        // the first well-formed line of each launch is its new baseline.
+        self.resync = true;
+        self.baselined.clear();
+        self.restarts += 1;
+        self.watched.mark_restart(&self.host, self.restarts);
+        out.push(JournalItem::Restarted {
+            restart: self.restarts,
+        });
+    }
+
     /// One complete line, its newline included.
     fn line(&mut self, line: &[u8], out: &mut Vec<JournalItem>) {
         // A restart can also come while following, when the generation
         // after the one being read was rotated away.
         if line == START_RESTART {
-            self.at_start = false;
-            self.position = None;
-            self.last.clear();
-            // A verified break: the numbers of what was lost cannot be told, so
-            // the first well-formed line of each launch is its new baseline.
-            self.resync = true;
-            self.baselined.clear();
-            self.watched.mark_restart(&self.host);
-            out.push(JournalItem::Restarted);
+            self.restart(out);
             return;
         }
         if self.at_start {
@@ -506,12 +520,15 @@ impl Decoder {
         // A key that is not watched yet may be watched later (an agent restored after
         // a restart): its events are kept, bounded, for that.
         let kept = hook_report(&event.event, event.kind.as_deref()).map(|report| {
-            Evidence::Hook(
-                Stamp {
-                    seq: event.seq,
-                    at: HostTime(event.ms),
-                },
-                report,
+            (
+                Evidence::Hook(
+                    Stamp {
+                        seq: event.seq,
+                        at: HostTime(event.ms),
+                    },
+                    report,
+                ),
+                self.restarts,
             )
         });
         if !self.watched.accepts_or_keeps(&self.host, &agent, kept) {
@@ -571,6 +588,7 @@ impl Decoder {
                 report,
             ),
             position,
+            restart: self.restarts,
         });
     }
 }

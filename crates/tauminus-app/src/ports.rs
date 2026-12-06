@@ -2553,6 +2553,9 @@ pub enum JournalItem {
         agent: tauminus_domain::agent_launch::LaunchToken,
         evidence: Evidence,
         position: tauminus_domain::agent_journal::Position,
+        /// How many verified restarts of the journal the reader had passed when
+        /// it decoded this line: a row that applied it is past those restarts.
+        restart: u64,
     },
     /// Numbers were skipped before this agent's next line: evidence was
     /// lost. The session is stale, with the gap named, until that next line
@@ -2563,8 +2566,11 @@ pub enum JournalItem {
         next: u64,
     },
     /// The journal is read again from the start: per-agent numbers may
-    /// restart, and the host's sessions are stale until their next event.
-    Restarted,
+    /// restart, and the host's sessions are stale until their next event. `restart`
+    /// is the count of verified restarts this one made, which a row compares with
+    /// the restarts its applied lines were decoded after: a row whose lines
+    /// followed this restart is already past it.
+    Restarted { restart: u64 },
     /// Every line since the stored position is read, and with it each
     /// session's last state (4.6-R11): what follows is new.
     CaughtUp {
@@ -2577,10 +2583,12 @@ pub enum JournalItem {
 /// ([`crate::agents::AgentSessions::replay`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Replay {
-    Evidence(Evidence),
-    /// A verified restart of the journal came here: the numbers of what
-    /// followed are a new baseline.
-    Restarted,
+    /// A line, and how many restarts of the journal had been passed when it was
+    /// decoded.
+    Evidence(Evidence, u64),
+    /// The verified restart of the journal that is number `.0`: the numbers of
+    /// what followed are a new baseline.
+    Restarted(u64),
     /// Events of this launch were dropped to a cap before this point.
     Gap,
 }

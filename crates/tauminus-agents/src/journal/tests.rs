@@ -104,16 +104,18 @@ fn a_stream_becomes_evidence_with_the_position_after_each_line() {
     assert_eq!(
         feed(&mut decoder, &text),
         [
-            JournalItem::Restarted,
+            JournalItem::Restarted { restart: 1 },
             JournalItem::Evidence {
                 agent: token(AGENT),
                 evidence: hook(1, HookReport::Idle),
                 position: at(1, header(1).len() + first.len()),
+                restart: 1,
             },
             JournalItem::Evidence {
                 agent: token(AGENT),
                 evidence: hook(2, HookReport::Working),
                 position: at(1, end),
+                restart: 1,
             },
             JournalItem::CaughtUp {
                 position: at(1, end)
@@ -149,6 +151,7 @@ fn a_truncated_last_line_is_skipped_and_read_again_when_complete() {
             agent: token(AGENT),
             evidence: hook(1, HookReport::TurnEnded(Outcome::Completed)),
             position: at(1, start + line.len()),
+            restart: 0,
         }]
     );
 }
@@ -179,6 +182,7 @@ fn a_long_line_or_an_unknown_key_is_dropped_and_counted() {
             agent: token(AGENT),
             evidence: hook(1, HookReport::Idle),
             position: at(1, end),
+            restart: 0,
         }]
     );
     // A line of exactly the limit is read.
@@ -293,7 +297,7 @@ fn a_forged_number_is_dropped_and_never_freezes_the_launch() {
             event(OTHER, 1, "PermissionRequest"),
         ),
     );
-    assert_eq!(restart[0], JournalItem::Restarted);
+    assert_eq!(restart[0], JournalItem::Restarted { restart: 1 });
     let landed = restart
         .iter()
         .filter(|item| matches!(item, JournalItem::Evidence { .. }))
@@ -342,7 +346,7 @@ fn after_a_restart_the_first_line_of_a_launch_is_its_baseline_at_any_number() {
             event(AGENT, 5002, "PostToolUse"),
         ),
     );
-    assert_eq!(items[0], JournalItem::Restarted);
+    assert_eq!(items[0], JournalItem::Restarted { restart: 1 });
     let seqs: Vec<u64> = items
         .iter()
         .filter_map(|item| match item {
@@ -446,7 +450,7 @@ fn a_rotation_resets_the_offset_and_a_restart_forgets_the_numbers() {
         event(AGENT, 1, "SessionStart"),
     );
     let items = feed(&mut decoder, &text);
-    assert_eq!(items[0], JournalItem::Restarted);
+    assert_eq!(items[0], JournalItem::Restarted { restart: 1 });
     assert!(matches!(items[1], JournalItem::Evidence { .. }));
     assert_eq!(decoder.dropped().repeated.load(Ordering::Relaxed), 0);
 }
@@ -470,7 +474,7 @@ fn a_restart_while_following_forgets_the_position_and_the_numbers() {
     );
     let items = feed(&mut decoder, &text);
     let position = at(4, header(4).len() + event(AGENT, 8, "Stop").len());
-    assert_eq!(items[0], JournalItem::Restarted);
+    assert_eq!(items[0], JournalItem::Restarted { restart: 2 });
     // No gap from 1 to 7: the numbers before the restart are forgotten.
     assert!(
         !items
@@ -620,7 +624,7 @@ async fn events_written_while_the_link_was_down_arrive_in_order_after_reconnect(
     let mut reader = JournalReader::new(host(), watched(&[AGENT]), None);
     assert_eq!(reader.read(&host_journal, &tx).await, ReadEnd::Ended);
     let first = drain(&mut rx);
-    assert_eq!(first[0], JournalItem::Restarted);
+    assert_eq!(first[0], JournalItem::Restarted { restart: 1 });
     assert_eq!(seqs(&first), [1]);
     assert!(matches!(first.last(), Some(JournalItem::CaughtUp { .. })));
 
@@ -632,7 +636,11 @@ async fn events_written_while_the_link_was_down_arrive_in_order_after_reconnect(
 
     assert_eq!(reader.read(&host_journal, &tx).await, ReadEnd::Ended);
     let second = drain(&mut rx);
-    assert!(!second.contains(&JournalItem::Restarted));
+    assert!(
+        !second
+            .iter()
+            .any(|item| matches!(item, JournalItem::Restarted { .. }))
+    );
     assert_eq!(seqs(&second), [2, 3, 4]);
     // The second stream asked for the stored position, one generation back.
     let opened = host_journal.opened.lock().unwrap().clone();
@@ -724,7 +732,7 @@ fn seqs_of(taken: &[Replay]) -> Vec<u64> {
     taken
         .iter()
         .filter_map(|item| match item {
-            Replay::Evidence(Evidence::Hook(stamp, _)) => Some(stamp.seq),
+            Replay::Evidence(Evidence::Hook(stamp, _), _) => Some(stamp.seq),
             _ => None,
         })
         .collect()
@@ -821,14 +829,14 @@ fn a_restart_of_the_journal_is_marked_between_the_kept_events() {
     feed(&mut decoder, &event(OTHER, 3000, "UserPromptSubmit"));
     // A key with nothing kept gets no marker, and two restarts in a row make one.
     let items = feed(&mut decoder, "{\"start\":\"restart\"}\n");
-    assert_eq!(items, [JournalItem::Restarted]);
+    assert_eq!(items, [JournalItem::Restarted { restart: 1 }]);
     feed(&mut decoder, "{\"start\":\"restart\"}\n");
     feed(&mut decoder, &header(2));
     feed(&mut decoder, &event(OTHER, 9000, "PermissionRequest"));
     let taken = watched.watch_and_take(&host(), &token(OTHER));
     assert_eq!(taken.len(), 3, "{taken:?}");
-    assert!(matches!(taken[0], Replay::Evidence(_)));
-    assert_eq!(taken[1], Replay::Restarted);
-    assert!(matches!(taken[2], Replay::Evidence(_)));
+    assert!(matches!(taken[0], Replay::Evidence(..)));
+    assert_eq!(taken[1], Replay::Restarted(1));
+    assert!(matches!(taken[2], Replay::Evidence(..)));
     assert_eq!(seqs_of(&taken), [3000, 9000]);
 }

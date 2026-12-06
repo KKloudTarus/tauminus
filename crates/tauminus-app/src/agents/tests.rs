@@ -184,6 +184,11 @@ fn world() -> World {
 
 /// A hook line of launch `n` with sequence number `seq`.
 fn hook(n: u8, seq: u64, report: HookReport) -> JournalItem {
+    hook_after(n, seq, report, 0)
+}
+
+/// A line decoded after `restart` restarts of the journal.
+fn hook_after(n: u8, seq: u64, report: HookReport, restart: u64) -> JournalItem {
     JournalItem::Evidence {
         agent: token(n),
         evidence: Evidence::Hook(
@@ -197,6 +202,7 @@ fn hook(n: u8, seq: u64, report: HookReport) -> JournalItem {
             generation: 1,
             offset: seq.saturating_mul(100),
         },
+        restart,
     }
 }
 
@@ -1263,7 +1269,9 @@ async fn journal_items_reach_only_the_launch_they_name_on_its_own_host() {
     assert_eq!(row(&world.agents, &on_web).state.activity(), Activity::Idle);
 
     // A restart makes every session of that host stale, none elsewhere.
-    world.agents.journal(&web, JournalItem::Restarted);
+    world
+        .agents
+        .journal(&web, JournalItem::Restarted { restart: 1 });
     assert!(row(&world.agents, &on_web).state.is_stale());
     assert!(!row(&world.agents, &on_db).state.is_stale());
 
@@ -2203,7 +2211,9 @@ mod pending {
         let web = host("web");
         world.agents.set_tracking(&web, HOOKS);
         world.agents.journal(&web, hook(1, 1, HookReport::Working));
-        world.agents.journal(&web, JournalItem::Restarted);
+        world
+            .agents
+            .journal(&web, JournalItem::Restarted { restart: 1 });
         world.agents.journal(&web, hook(1, 5001, PERMISSION));
 
         let key = world.agents.start(request(&web)).await.unwrap();
@@ -2246,7 +2256,9 @@ mod pending {
         let world = world();
         let web = host("web");
         world.agents.set_tracking(&web, HOOKS);
-        world.agents.journal(&web, JournalItem::Restarted);
+        world
+            .agents
+            .journal(&web, JournalItem::Restarted { restart: 1 });
         let key = world.agents.start(request(&web)).await.unwrap();
         world.agents.journal(&web, hook(1, 5001, PERMISSION));
         assert_eq!(
@@ -2552,6 +2564,7 @@ mod invariant {
         world.agents.set_tracking(&web, HOOKS);
         let mut model = Model::default();
         let mut seq = 0_u64;
+        let mut restarts = 0_u64;
         let mut key = None;
         for &step in order {
             match step {
@@ -2568,7 +2581,9 @@ mod invariant {
                     } else {
                         HookReport::Idle
                     };
-                    world.agents.journal(&web, hook(1, seq, report));
+                    world
+                        .agents
+                        .journal(&web, hook_after(1, seq, report, restarts));
                     if model.made {
                         model.stale = model.lost;
                     } else {
@@ -2605,7 +2620,10 @@ mod invariant {
                     }
                 }
                 Step::Restart => {
-                    world.agents.journal(&web, JournalItem::Restarted);
+                    restarts += 1;
+                    world
+                        .agents
+                        .journal(&web, JournalItem::Restarted { restart: restarts });
                     model.jump = true;
                     if model.made {
                         model.stale = true;
@@ -2856,91 +2874,191 @@ mod restore_and_link {
 /// watched) goes to the use case first, and every live line of the key after it:
 /// the row, when it is made, takes them as one list in arrival order. A restart
 /// marker in the history must not reset the baseline after a newer line was
-/// applied.
+/// applied, and the restart item the follower delivers (it is host wide, and
+/// comes whenever the follower gets to it) marks only the rows that no line
+/// decoded after that restart has reached.
 mod retained_then_live {
     use super::*;
 
     const PERMISSION: HookReport = HookReport::NeedsInput(Some(InputKind::Permission));
 
-    fn evidence(seq: u64, report: HookReport) -> Replay {
-        Replay::Evidence(Evidence::Hook(
-            Stamp {
-                seq,
-                at: HostTime(seq),
-            },
-            report,
-        ))
+    /// A line decoded after `restart` restarts of the journal.
+    fn evidence(seq: u64, report: HookReport, restart: u64) -> Replay {
+        Replay::Evidence(
+            Evidence::Hook(
+                Stamp {
+                    seq,
+                    at: HostTime(seq),
+                },
+                report,
+            ),
+            restart,
+        )
     }
 
-    /// `retained`, then `live` (items of the journal, held for the row), then the
-    /// row: what its activity is.
-    fn activity_after(retained: Vec<Replay>, live: Vec<JournalItem>) -> Activity {
+    fn live(seq: u64, report: HookReport, restart: u64) -> JournalItem {
+        JournalItem::Evidence {
+            agent: token(1),
+            evidence: Evidence::Hook(
+                Stamp {
+                    seq,
+                    at: HostTime(seq),
+                },
+                report,
+            ),
+            position: Position {
+                generation: 1,
+                offset: seq,
+            },
+            restart,
+        }
+    }
+
+    fn restarted(restart: u64) -> JournalItem {
+        JournalItem::Restarted { restart }
+    }
+
+    /// The retained history, then the items that reach the use case before the row
+    /// is made, then the row, then the items that reach it after: its activity and
+    /// whether it is stale.
+    fn row_after(
+        retained: Vec<Replay>,
+        before_row: Vec<JournalItem>,
+        after_row: Vec<JournalItem>,
+    ) -> (Activity, bool) {
         let world = world();
         let web = host("web");
         let key = key_on(&web, 1);
         world.agents.replay(&web, &token(1), retained);
-        for item in live {
+        for item in before_row {
             world.agents.journal(&web, item);
         }
         world
             .agents
             .restored(key.clone(), token(1), launch_pane(10), None)
             .unwrap();
-        row(&world.agents, &key).state.activity()
+        for item in after_row {
+            world.agents.journal(&web, item);
+        }
+        let row = row(&world.agents, &key);
+        (row.state.activity(), row.state.is_stale())
     }
 
-    /// The case of the review: [restart, older Working], and a permission request
-    /// that comes while the restore is between taking the history and making the
-    /// row.
+    /// The case of the first review: [restart, older Working], and a permission
+    /// request that comes while the restore is between taking the history and
+    /// making the row.
     #[test]
     fn a_live_permission_after_a_retained_restart_and_an_older_working_line_wins() {
-        let activity = activity_after(
-            vec![Replay::Restarted, evidence(5, HookReport::Working)],
-            vec![hook(1, 6, PERMISSION)],
+        let (activity, _) = row_after(
+            vec![Replay::Restarted(1), evidence(5, HookReport::Working, 1)],
+            vec![live(6, PERMISSION, 1)],
+            Vec::new(),
         );
         assert_eq!(activity, Activity::NeedsInput);
     }
 
     #[test]
     fn the_newest_of_the_retained_and_the_live_lines_is_what_the_row_says() {
-        use crate::ports::JournalItem::Restarted;
         // Two live lines: the newer one wins, whichever it says.
-        assert_eq!(
-            activity_after(
-                vec![evidence(3000, HookReport::Working), Replay::Restarted],
-                vec![hook(1, 2, PERMISSION), hook(1, 3, HookReport::Working)],
-            ),
-            Activity::Working
+        let (activity, _) = row_after(
+            vec![evidence(3000, HookReport::Working, 0), Replay::Restarted(1)],
+            vec![live(2, PERMISSION, 1), live(3, HookReport::Working, 1)],
+            Vec::new(),
         );
-        assert_eq!(
-            activity_after(
-                vec![evidence(3000, HookReport::Working)],
-                vec![
-                    hook(1, 3001, HookReport::Working),
-                    hook(1, 3002, PERMISSION)
-                ],
-            ),
-            Activity::NeedsInput
+        assert_eq!(activity, Activity::Working);
+        let (activity, _) = row_after(
+            vec![evidence(3000, HookReport::Working, 0)],
+            vec![
+                live(3001, HookReport::Working, 0),
+                live(3002, PERMISSION, 0),
+            ],
+            Vec::new(),
         );
+        assert_eq!(activity, Activity::NeedsInput);
         // A restart that comes live while the row is not made yet: the line after
         // it is a baseline of its own, and it is newer than the history.
-        assert_eq!(
-            activity_after(
-                vec![evidence(3000, HookReport::Working)],
-                vec![Restarted, hook(1, 2, PERMISSION)],
-            ),
-            Activity::NeedsInput
+        let (activity, _) = row_after(
+            vec![evidence(3000, HookReport::Working, 0)],
+            vec![restarted(1), live(2, PERMISSION, 1)],
+            Vec::new(),
         );
+        assert_eq!(activity, Activity::NeedsInput);
         // Nothing retained: the live lines alone.
-        assert_eq!(
-            activity_after(Vec::new(), vec![hook(1, 1, PERMISSION)]),
-            Activity::NeedsInput
-        );
+        let (activity, _) = row_after(Vec::new(), vec![live(1, PERMISSION, 0)], Vec::new());
+        assert_eq!(activity, Activity::NeedsInput);
         // The history alone, with a restart in it that no line follows: the row
         // keeps what the line before it said, and says the break lost events.
-        assert_eq!(
-            activity_after(vec![evidence(7, PERMISSION), Replay::Restarted], Vec::new()),
-            Activity::NeedsInput
+        let (activity, stale) = row_after(
+            vec![evidence(7, PERMISSION, 0), Replay::Restarted(1)],
+            Vec::new(),
+            Vec::new(),
         );
+        assert_eq!((activity, stale), (Activity::NeedsInput, true));
+    }
+
+    /// The restart item the follower delivers after the row was made from history
+    /// that holds a line decoded after that restart: the row is past it, and is not
+    /// marked stale. B had no kept event before the restart, so its history has
+    /// no marker: only the generation of its line says so.
+    #[test]
+    fn a_restart_delivered_after_the_row_has_a_line_that_followed_it_marks_nothing() {
+        let (activity, stale) = row_after(
+            vec![evidence(2, PERMISSION, 1)],
+            Vec::new(),
+            vec![restarted(1)],
+        );
+        assert_eq!((activity, stale), (Activity::NeedsInput, false));
+        // With the marker in the history too (B had events before it).
+        let (activity, stale) = row_after(
+            vec![
+                evidence(900, HookReport::Working, 0),
+                Replay::Restarted(1),
+                evidence(2, PERMISSION, 1),
+            ],
+            Vec::new(),
+            vec![restarted(1)],
+        );
+        assert_eq!((activity, stale), (Activity::NeedsInput, false));
+        // The restart was applied before the row was made: the row is not stale.
+        let (activity, stale) = row_after(
+            vec![evidence(2, PERMISSION, 1)],
+            vec![restarted(1)],
+            Vec::new(),
+        );
+        assert_eq!((activity, stale), (Activity::NeedsInput, false));
+    }
+
+    #[test]
+    fn two_restarts_with_lines_between_are_each_ignored_once_the_row_is_past_them() {
+        let history = vec![
+            evidence(900, HookReport::Working, 0),
+            Replay::Restarted(1),
+            evidence(5, HookReport::Working, 1),
+            Replay::Restarted(2),
+            evidence(2, PERMISSION, 2),
+        ];
+        let (activity, stale) = row_after(history, Vec::new(), vec![restarted(1), restarted(2)]);
+        assert_eq!((activity, stale), (Activity::NeedsInput, false));
+        // Past the first, behind the second: the second marks it.
+        let (activity, stale) = row_after(
+            vec![evidence(5, HookReport::Working, 1)],
+            Vec::new(),
+            vec![restarted(1), restarted(2)],
+        );
+        assert_eq!((activity, stale), (Activity::Working, true));
+    }
+
+    /// A restart with no line for the row after it: the row's state is from before
+    /// the break, so it goes stale, as it did.
+    #[test]
+    fn a_restart_no_line_of_the_row_followed_marks_it_stale() {
+        let (activity, stale) = row_after(
+            vec![evidence(7, PERMISSION, 0)],
+            Vec::new(),
+            vec![restarted(1)],
+        );
+        assert_eq!((activity, stale), (Activity::NeedsInput, true));
+        let (_, stale) = row_after(Vec::new(), Vec::new(), vec![restarted(1)]);
+        assert!(stale);
     }
 }
