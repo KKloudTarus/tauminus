@@ -54,8 +54,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rand::TryRng;
 use tauminus_app::ports::{
-    BoxFuture, HostStore, ProjectStore, SnippetStore, StoreError, StoreVersion, TriggerStore,
-    TrustStore,
+    BoxFuture, HostStore, ImportDeadline, ImportExpired, ImportPublicationUncertain, ProjectStore,
+    SnippetStore, StoreError, StoreVersion, TriggerStore, TrustStore,
 };
 use tauminus_app::trust::Approvals;
 use tauminus_domain::{Inventory, Library, ProjectList};
@@ -87,6 +87,7 @@ struct JsonFile {
     /// Refuse a symlink or anything but a regular file at the path.
     strict: bool,
     pause: Pause,
+    admitted: Pause,
 }
 
 /// Runs between a save's version check and its write, in tests only, so a
@@ -121,6 +122,7 @@ impl JsonFile {
             what,
             strict: false,
             pause: Pause::default(),
+            admitted: Pause::default(),
         }
     }
 
@@ -173,6 +175,7 @@ impl JsonFile {
             let check = Check {
                 what,
                 strict,
+                commit: None,
                 expected: *seen,
                 pause: &pause,
                 before: None,
@@ -223,6 +226,7 @@ impl JsonFile {
         bytes: Result<Vec<u8>, serde_json::Error>,
         read: StoreVersion,
         before: Option<Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>>,
+        deadline: Option<ImportDeadline>,
     ) -> Result<StoreVersion, StoreError> {
         let bytes = bytes.map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
         if bytes.len() as u64 > MAX_FILE {
@@ -236,8 +240,15 @@ impl JsonFile {
         let path = self.path.clone();
         let temp_name = new_id();
         let (what, strict, pause) = (self.what, self.strict, self.pause.clone());
-        blocking(move || {
+        let at = deadline.as_ref().map(|d| d.at);
+        let admission = at.map(|_| Arc::new(AtomicBool::new(false)));
+        let writer = admission.clone();
+        let admitted = self.admitted.clone();
+        let work = blocking(move || {
             let check = Check {
+                commit: at
+                    .zip(writer.as_deref())
+                    .map(|(at, gate)| (at, gate, &admitted)),
                 what,
                 strict,
                 expected: Some(read.0),
@@ -248,8 +259,24 @@ impl JsonFile {
             };
             replace_if(&path, &check, &bytes, &temp_name)?;
             Ok(StoreVersion(Some(fingerprint(&bytes))))
-        })
-        .await
+        });
+        let Some((until, admission)) = deadline.zip(admission) else {
+            return work.await;
+        };
+        tokio::pin!(work);
+        tokio::select! {
+            result = &mut work => result,
+            () = tokio::time::sleep_until(until.at) => {
+                // A timeout wins before rename, or the rename wins and its
+                // real result is returned after the directory flush.
+                if admission.swap(true, Ordering::SeqCst) {
+                    until.finalizing.notify_one();
+                    work.await
+                } else {
+                    Err(ImportExpired::error().into())
+                }
+            }
+        }
     }
 }
 
@@ -448,6 +475,52 @@ impl JsonHostStore {
     }
 }
 
+impl JsonHostStore {
+    fn save_host<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+        read: StoreVersion,
+        deadline: Option<ImportDeadline>,
+    ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
+        // Serialize here, write on the blocking pool. O(H + G).
+        let bytes = format::to_json(inventory);
+        let sidecar = self.sidecar.clone();
+        let notice = Arc::clone(&self.notice);
+        let fail = Arc::clone(&self.fail_host_write);
+        let now = Arc::clone(&self.clock);
+        Box::pin(async move {
+            // The file is about to lose the settings an older version held:
+            // what the notice still needs goes beside it first, under the
+            // same lock and after the version check, so a writer whose file
+            // changed under it never replaces a newer report. Which report
+            // is by generation alone: the newest of this process's and the
+            // one beside the file is written, and the process carries it on.
+            // The file it was saved with does not matter, so a host write
+            // that then fails leaves a report that any process finds.
+            // Look up the pending migration notice inside the timed blocking
+            // worker. A previous writer may still hold it across sidecar I/O.
+            let before: Arc<dyn Fn() -> std::io::Result<()> + Send + Sync> = Arc::new(move || {
+                let mut notice = notice.lock().unwrap_or_else(PoisonError::into_inner);
+                if notice.unstored.is_none() {
+                    return Ok(());
+                }
+                if let Some(kept) = read_notice_sidecar(&sidecar, now()) {
+                    notice.adopt_if_newer(&kept);
+                }
+                if let Some(report) = &notice.unstored {
+                    write_notice_sidecar(&sidecar, report)?;
+                }
+                drop(notice);
+                if fail.swap(false, Ordering::SeqCst) {
+                    return Err(std::io::Error::other("the host file could not be written"));
+                }
+                Ok(())
+            });
+            self.file.save_at(bytes, read, Some(before), deadline).await
+        })
+    }
+}
+
 impl HostStore for JsonHostStore {
     fn load(&self) -> BoxFuture<'_, Result<(Inventory, StoreVersion), StoreError>> {
         let notice = Arc::clone(&self.notice);
@@ -497,47 +570,16 @@ impl HostStore for JsonHostStore {
         inventory: &'a Inventory,
         read: StoreVersion,
     ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
-        // Serialize here, write on the blocking pool. O(H + G).
-        let bytes = format::to_json(inventory);
-        let sidecar = self.sidecar.clone();
-        let notice = Arc::clone(&self.notice);
-        let fail = Arc::clone(&self.fail_host_write);
-        let now = Arc::clone(&self.clock);
-        let has_report = notice
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .unstored
-            .is_some();
-        Box::pin(async move {
-            // The file is about to lose the settings an older version held:
-            // what the notice still needs goes beside it first, under the
-            // same lock and after the version check, so a writer whose file
-            // changed under it never replaces a newer report. Which report
-            // is by generation alone: the newest of this process's and the
-            // one beside the file is written, and the process carries it on.
-            // The file it was saved with does not matter, so a host write
-            // that then fails leaves a report that any process finds.
-            let before: Option<Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>> = has_report
-                .then(|| {
-                    Arc::new(move || {
-                        let mut notice = notice.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(kept) = read_notice_sidecar(&sidecar, now()) {
-                            notice.adopt_if_newer(&kept);
-                        }
-                        if let Some(report) = &notice.unstored {
-                            write_notice_sidecar(&sidecar, report)?;
-                        }
-                        drop(notice);
-                        if fail.swap(false, Ordering::SeqCst) {
-                            return Err(std::io::Error::other(
-                                "the host file could not be written",
-                            ));
-                        }
-                        Ok(())
-                    }) as Arc<_>
-                });
-            self.file.save_at(bytes, read, before).await
-        })
+        self.save_host(inventory, read, None)
+    }
+
+    fn save_by<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+        read: StoreVersion,
+        deadline: ImportDeadline,
+    ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
+        self.save_host(inventory, read, Some(deadline))
     }
 
     fn new_id(&self) -> String {
@@ -713,6 +755,7 @@ impl TrustStore for JsonTrustStore {
             let bytes = bytes.map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
             blocking(move || {
                 let check = Check {
+                    commit: None,
                     what: "sync review list",
                     strict: false,
                     expected: Some(read.0),
@@ -824,6 +867,7 @@ pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs
 
 /// What a save checks before it writes.
 struct Check<'a> {
+    commit: Option<(tokio::time::Instant, &'a AtomicBool, &'a Pause)>,
     /// What the file holds, for messages.
     what: &'static str,
     strict: bool,
@@ -847,6 +891,12 @@ fn replace_if(
     temp_name: &str,
 ) -> Result<(), StoreError> {
     let _lock = lock_writers(path, check.what)?;
+    if check
+        .commit
+        .is_some_and(|(until, _, _)| tokio::time::Instant::now() >= until)
+    {
+        return Err(ImportExpired::error().into());
+    }
     if let Some(expected) = check.expected
         && read_with(path, check.strict)?.as_deref().map(fingerprint) != expected
     {
@@ -856,7 +906,7 @@ fn replace_if(
     if let Some(before) = check.before {
         before()?;
     }
-    write_atomic(path, bytes, temp_name)
+    write_atomic_by(path, bytes, temp_name, check.commit, sync_directory)
 }
 
 /// An exclusive lock on `<path>.lock`, held until the handle drops; every
@@ -923,6 +973,22 @@ pub(crate) fn lock_writers(path: &Path, what: &str) -> std::io::Result<std::fs::
 /// The temporary file has an unguessable name and is created exclusively,
 /// which also refuses to follow a symlink planted at that name.
 fn write_atomic(path: &Path, bytes: &[u8], temp_name: &str) -> Result<(), StoreError> {
+    write_atomic_by(path, bytes, temp_name, None, sync_directory)
+}
+
+fn sync_directory(_dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(_dir)?.sync_all()?;
+    Ok(())
+}
+
+fn write_atomic_by(
+    path: &Path,
+    bytes: &[u8],
+    temp_name: &str,
+    commit: Option<(tokio::time::Instant, &AtomicBool, &Pause)>,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), StoreError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -942,11 +1008,28 @@ fn write_atomic(path: &Path, bytes: &[u8], temp_name: &str) -> Result<(), StoreE
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp, path)?;
-        // The rename is durable only once the directory entry is on disk.
-        #[cfg(unix)]
-        std::fs::File::open(dir)?.sync_all()?;
-        Ok(())
+        if let Some((until, admission, admitted)) = commit {
+            if tokio::time::Instant::now() >= until || admission.swap(true, Ordering::SeqCst) {
+                return Err(ImportExpired::error());
+            }
+            admitted.run();
+        }
+        // A reported rename failure can be a lost acknowledgement. Once
+        // rename succeeded, any directory flush failure can leave the new file visible.
+        std::fs::rename(&temp, path).map_err(|error| {
+            if commit.is_some() {
+                ImportPublicationUncertain::error(error)
+            } else {
+                error
+            }
+        })?;
+        sync(dir).map_err(|error| {
+            if commit.is_some() {
+                ImportPublicationUncertain::after_rename(error)
+            } else {
+                error
+            }
+        })
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);

@@ -13,7 +13,7 @@ describe("HostsStore", () => {
     const store = new HostsStore(fakeHosts());
     expect(store.getSnapshot().status).toBe("loading");
     await store.load();
-    expect(store.getSnapshot()).toMatchObject({ status: "ready", configAliases: 3 });
+    expect(store.getSnapshot()).toMatchObject({ status: "ready", configAliases: 4 });
   });
 
   it("shows only what the backend returned after a change", async () => {
@@ -26,6 +26,139 @@ describe("HostsStore", () => {
     expect(store.groupName(host)).toBe("prod");
     await store.deleteGroup(group.id);
     expect(store.groupName(store.getSnapshot().view.hosts[0]!)).toBe("");
+  });
+
+  it.each(["save", "delete"])(
+    "keeps a later %s when a finalizing import settles",
+    async (mutation) => {
+      const client = fakeHosts();
+      const existing = (await client.saveHost({ label: "existing", address: "existing.test" }))
+        .hosts[0]!;
+      let committed!: () => void;
+      const written = new Promise<void>((done) => {
+        committed = done;
+      });
+      let release!: () => void;
+      const held = new Promise<void>((done) => {
+        release = done;
+      });
+      const store = new HostsStore({
+        ...client,
+        async importSshConfig(token, chosen, finalizing) {
+          finalizing?.();
+          const stale = await client.importSshConfig(token, chosen);
+          committed();
+          await held;
+          return stale;
+        },
+      });
+      await store.load();
+      const preview = await store.sshConfigPreview();
+      const selected = preview.hosts.findIndex((h) => h.state.kind === "new");
+      const saving = store.importSshConfig(preview.token, [selected]);
+      await written;
+      if (mutation === "save") await store.saveHost({ label: "later", address: "later.test" });
+      else await store.deleteHost(existing.id);
+      release();
+      await saving;
+      expect(store.getSnapshot().view).toEqual(await client.list());
+      expect(store.getSnapshot().sshImport?.kind).toBe("complete");
+      expect(store.getSnapshot().notice).toContain("Imported 1 host");
+    },
+  );
+
+  it("publishes a settled import while an alias count from an earlier load is still pending", async () => {
+    const client = fakeHosts();
+    let release!: (count: number) => void;
+    const aliases = new Promise<number>((resolve) => {
+      release = resolve;
+    });
+    let probes = 0;
+    const store = new HostsStore({
+      ...client,
+      configAliases: () => {
+        probes += 1;
+        return aliases;
+      },
+      async importSshConfig(token, chosen, finalizing) {
+        finalizing?.();
+        return client.importSshConfig(token, chosen);
+      },
+    });
+    const loading = store.load();
+    const preview = await store.sshConfigPreview();
+    await store.importSshConfig(preview.token, [
+      preview.hosts.findIndex((h) => h.state.kind === "new"),
+    ]);
+    expect(probes).toBe(1);
+    expect(store.getSnapshot()).toMatchObject({
+      status: "ready",
+      sshImport: { kind: "complete" },
+      view: await client.list(),
+    });
+    release(7);
+    await loading;
+    expect(store.getSnapshot().configAliases).toBe(7);
+  });
+
+  it("ignores a stale alias probe that finishes after a newer load", async () => {
+    const client = fakeHosts();
+    let release!: (count: number) => void;
+    const first = new Promise<number>((resolve) => {
+      release = resolve;
+    });
+    let probes = 0;
+    const store = new HostsStore({
+      ...client,
+      configAliases: () => (++probes === 1 ? first : Promise.resolve(8)),
+    });
+    const loading = store.load();
+    await store.load();
+    release(3);
+    await loading;
+    expect(store.getSnapshot().configAliases).toBe(8);
+  });
+
+  it("preserves a host saved while the finalization refresh is waiting to reply", async () => {
+    const client = fakeHosts();
+    let captured!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      captured = resolve;
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const store = new HostsStore({
+      ...client,
+      async list() {
+        const snapshot = await client.list();
+        captured();
+        await held;
+        return snapshot;
+      },
+      async importSshConfig(token, chosen, finalizing) {
+        finalizing?.();
+        return client.importSshConfig(token, chosen);
+      },
+    });
+    const preview = await store.sshConfigPreview();
+    const settling = store.importSshConfig(preview.token, [
+      preview.hosts.findIndex((h) => h.state.kind === "new"),
+    ]);
+    await reading;
+    await settling;
+    expect(store.getSnapshot().sshImport?.kind).toBe("complete");
+    await store.saveHost({ label: "concurrent", address: "concurrent.test" });
+    const current = await client.list();
+    release();
+    // Let the stale reply reach the epoch check before inspecting the view.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(store.getSnapshot()).toMatchObject({
+      view: current,
+      status: "ready",
+      sshImport: { kind: "complete" },
+    });
   });
 
   it("keeps the old list when a save fails", async () => {
@@ -57,16 +190,38 @@ describe("HostsStore", () => {
     });
   });
 
-  it("summarizes an import, including what it skipped", async () => {
+  it("imports the aliases chosen from a reading of ~/.ssh/config, and shows them saved", async () => {
     const store = new HostsStore(fakeHosts());
     await store.load();
-    await store.importConfig();
-    expect(store.getSnapshot().notice).toBe("Imported 3 hosts from ~/.ssh/config");
-    await store.importConfig();
-    expect(store.getSnapshot().notice).toMatch(
-      /^Imported 0 hosts from ~\/\.ssh\/config; skipped 3: prompt \(already saved\)/,
-    );
-    store.dismissNotice();
+    const preview = await store.sshConfigPreview();
+    expect(preview.hosts.map((h) => [h.alias, h.state.kind])).toEqual([
+      ["prompt", "new"],
+      ["kbd", "new"],
+      ["changed", "new"],
+      ["legacy", "problem"],
+    ]);
+    const done = await store.importSshConfig(preview.token, [1, 0]);
+    expect(done.result).toMatchObject({ added: 2, skippedCount: 0 });
+    expect(
+      store
+        .getSnapshot()
+        .view.hosts.map((h) => h.label)
+        .toSorted(),
+    ).toEqual(["kbd", "prompt"]);
+    expect(done.preview.hosts.slice(0, 2).map((h) => h.state)).toEqual([
+      { kind: "added", label: "prompt" },
+      { kind: "added", label: "kbd" },
+    ]);
+    const again = await store.importSshConfig(preview.token, [0, 3]);
+    expect(again.result).toMatchObject({
+      added: 0,
+      skippedCount: 2,
+      skipped: [
+        { alias: "prompt", reason: "already saved" },
+        { alias: "legacy", reason: "Bad configuration option: compresion" },
+      ],
+    });
+    // Add host reports it: the sidebar notice is for imports run elsewhere.
     expect(store.getSnapshot().notice).toBeUndefined();
   });
 
@@ -74,7 +229,7 @@ describe("HostsStore", () => {
     const client = fakeHosts();
     const store = new HostsStore(client);
     await store.load();
-    await store.importFrom("mobaXterm");
+    expect(await store.importFrom("mobaXterm")).toMatchObject({ added: 1, skippedCount: 1 });
     const state = store.getSnapshot();
     expect(state.notice).toBe(
       "Imported 1 host from MobaXterm; skipped 1: desk (a RDP session, not SSH)",
@@ -86,7 +241,7 @@ describe("HostsStore", () => {
     const picked: HostsClient = { ...client, importFrom: async () => null };
     const cancelled = new HostsStore(picked);
     await cancelled.load();
-    await cancelled.importFrom("csv");
+    expect(await cancelled.importFrom("csv")).toBeNull();
     expect(cancelled.getSnapshot().notice).toBeUndefined();
   });
 

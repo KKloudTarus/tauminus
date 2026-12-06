@@ -14,7 +14,10 @@ use thiserror::Error;
 use tokio::sync::{Mutex, watch};
 
 use crate::link_settings::LinkSettingsSource;
-use crate::ports::{ConfigHost, HostStore, SshConfigSource, StoreError, StoreVersion};
+use crate::ports::{
+    ConfigHost, HostStore, ImportDeadline, ImportExpired, ImportPublicationUncertain,
+    SshConfigSource, StoreError, StoreVersion,
+};
 
 #[derive(Debug, Error)]
 pub enum HostBookError {
@@ -24,6 +27,9 @@ pub enum HostBookError {
     Store(#[from] StoreError),
     #[error("could not read {what}: {error}")]
     Config { what: String, error: std::io::Error },
+    /// The deadline passed before the save started: nothing was written.
+    #[error("took longer than it allows: nothing was saved")]
+    TimedOut,
 }
 
 /// A rule copied, and the inventory before and after the save.
@@ -39,10 +45,98 @@ pub struct Duplicated {
 pub struct ImportReport {
     pub added: Vec<HostId>,
     pub skipped: Vec<(String, String)>,
+    /// The host list is visible, but its replacement was not confirmed durable.
+    pub durability_warning: Option<String>,
+}
+
+struct HostEdit {
+    before: Inventory,
+    after: Inventory,
+    durability_warning: Option<String>,
 }
 
 /// Name of the group that hosts imported from `~/.ssh/config` go into.
 pub const IMPORT_GROUP: &str = "SSH config";
+
+/// What importing one config entry would do, as the hosts are saved now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigState {
+    /// No saved host repeats it: an import adds it.
+    New,
+    /// The name of the saved host it repeats: one named as its alias, or
+    /// one at its address. An import skips it.
+    Added(String),
+    /// Why it cannot be saved. An import skips it with this reason.
+    Problem(String),
+}
+
+/// What importing each of `entries` would do to `inventory`, in their order
+/// (spec 4.4-R2): the checks [`HostBook::import_entries`] makes. O(H + n).
+pub fn config_states_in(inventory: &Inventory, entries: &[ConfigHost]) -> Vec<ConfigState> {
+    let saved = Saved::of(inventory);
+    let labels: std::collections::HashSet<&str> =
+        inventory.hosts().map(|h| h.label.as_str()).collect();
+    // An entry is only read here; the id it would get is made on import.
+    let placeholder = HostId::parse("preview");
+    entries
+        .iter()
+        .map(|entry| {
+            if let Some(problem) = &entry.problem {
+                return ConfigState::Problem(problem.clone());
+            }
+            match placeholder
+                .clone()
+                .and_then(|id| host_from_config(id, entry.clone()))
+            {
+                Err(reason) => ConfigState::Problem(reason.to_string()),
+                Ok(host) if labels.contains(host.label.as_str()) => {
+                    ConfigState::Added(host.label.as_str().to_owned())
+                }
+                Ok(host) => saved.find(&host).map_or(ConfigState::New, |label| {
+                    ConfigState::Added(label.to_owned())
+                }),
+            }
+        })
+        .collect()
+}
+
+/// Which saved hosts an imported entry repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repeats {
+    /// One with its name: another client's file (ADR 0029).
+    Name,
+    /// One with its name, or one at its address (spec 4.4-R2): an alias of
+    /// `~/.ssh/config`.
+    NameOrAddress,
+}
+
+/// The saved hosts by address in lower case, each with the name of the
+/// first one there. Entries of one import never repeat each other this
+/// way: aliases sharing an address stay apart.
+struct Saved {
+    by_address: HashMap<String, String>,
+}
+
+impl Saved {
+    /// O(H).
+    fn of(inventory: &Inventory) -> Self {
+        let mut by_address = HashMap::new();
+        for host in inventory.hosts() {
+            by_address
+                .entry(host.address.as_str().to_ascii_lowercase())
+                .or_insert_with(|| host.label.as_str().to_owned());
+        }
+        Self { by_address }
+    }
+
+    /// The name of a saved host at `host`'s address, whatever its user,
+    /// port or route. O(1).
+    fn find(&self, host: &Host) -> Option<&str> {
+        self.by_address
+            .get(&host.address.as_str().to_ascii_lowercase())
+            .map(String::as_str)
+    }
+}
 
 /// A book's contents, read under its lock, never written through.
 pub struct Reading<'a, T>(tokio::sync::MutexGuard<'a, T>);
@@ -473,22 +567,110 @@ impl HostBook {
         &self,
         change: impl FnOnce(&mut Inventory) -> Result<bool, HostsError>,
     ) -> Result<(Inventory, Inventory), HostBookError> {
-        let mut current = self.inventory.lock().await;
+        let edit = self.edit_when_by(None, change).await?;
+        Ok((edit.before, edit.after))
+    }
+
+    /// A deadline covers preparation, the inventory and writer locks, and
+    /// preparation of the replacement file. Once its rename is admitted, wait
+    /// for the outcome so the caller receives the result that landed.
+    async fn edit_when_by(
+        &self,
+        deadline: Option<ImportDeadline>,
+        change: impl FnOnce(&mut Inventory) -> Result<bool, HostsError>,
+    ) -> Result<HostEdit, HostBookError> {
+        let at = deadline.as_ref().map(|d| d.at);
+        let mut current = self.lock_by(at).await?;
         let mut next = current.clone();
         if !change(&mut next)? {
-            return Ok((current.clone(), next));
+            return Ok(HostEdit {
+                before: current.clone(),
+                after: next,
+                durability_warning: None,
+            });
         }
         next.carry_policy_revisions(&current)?;
-        let version = match self.store.save(&next, self.version()).await {
+        if at.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Err(HostBookError::TimedOut);
+        }
+        let finalizing = deadline.as_ref().map(|d| Arc::clone(&d.finalizing));
+        let save = match deadline {
+            Some(until) => self.store.save_by(&next, self.version(), until),
+            None => self.store.save(&next, self.version()),
+        };
+        let version = match save.await {
             Ok(version) => version,
             Err(StoreError::Conflict) => {
-                self.reload(&mut current).await?;
+                let reload = self.reload(&mut current);
+                if let Some(until) = at {
+                    tokio::time::timeout_at(until, reload)
+                        .await
+                        .map_err(|_| HostBookError::TimedOut)??;
+                } else {
+                    reload.await?;
+                }
                 return Err(StoreError::Conflict.into());
+            }
+            Err(StoreError::Io(error)) if ImportExpired::matches(&error) => {
+                return Err(HostBookError::TimedOut);
+            }
+            Err(StoreError::Io(error))
+                if at.is_some() && ImportPublicationUncertain::matches(&error) =>
+            {
+                // The rename or its durability flush failed after admission.
+                let before = current.clone();
+                let reconciled = {
+                    let check = self.reload(&mut current);
+                    tokio::pin!(check);
+                    let until = at.expect("timed import");
+                    tokio::select! {
+                        biased;
+                        result = &mut check => result,
+                        () = tokio::time::sleep_until(until) => {
+                            finalizing.expect("timed import").notify_one();
+                            check.await
+                        }
+                    }
+                };
+                reconciled.map_err(|why| {
+                    StoreError::Io(std::io::Error::other(format!(
+                        "the import write failed ({error}) and its outcome could not be verified: {why}"
+                    )))
+                })?;
+                if ImportPublicationUncertain::renamed(&error) || *current == next {
+                    return Ok(HostEdit {
+                        before,
+                        after: current.clone(),
+                        durability_warning: Some(format!(
+                            "The updated host list is visible, but the changes may be lost after a crash. The write could not be confirmed: {error}"
+                        )),
+                    });
+                }
+                return Err(StoreError::Io(std::io::Error::other(format!(
+                    "the import write failed; the saved host list was reloaded and does not match the requested change: {error}"
+                ))).into());
             }
             Err(e) => return Err(e.into()),
         };
         let before = self.hold(&mut current, next.clone(), version);
-        Ok((before, next))
+        Ok(HostEdit {
+            before,
+            after: next,
+            durability_warning: None,
+        })
+    }
+
+    /// The list, waited for until `deadline` at most.
+    async fn lock_by(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<tokio::sync::MutexGuard<'_, Inventory>, HostBookError> {
+        match deadline {
+            None => Ok(self.inventory.lock().await),
+            Some(deadline) => tokio::time::timeout_at(deadline, self.inventory.lock())
+                .await
+                .map_err(|_| HostBookError::TimedOut),
+        }
     }
 
     /// Replaces the inventory with `next` if it is still `expected`, and
@@ -608,9 +790,9 @@ impl HostBook {
 
     /// Adds the hosts `source` defines to its group (`source.group()`), in
     /// one save, each in groups for the folder it was kept in. A host whose
-    /// alias is already a saved name is skipped, so importing twice adds
-    /// nothing. Aliases sharing an address stay apart: they often differ in
-    /// user or jump host. O(H + G + n·d) for n entries d folders deep.
+    /// name is already saved is skipped, so importing twice adds nothing;
+    /// hosts at a saved address are added, as other clients' profiles often
+    /// differ in key or user. O(H + G + n·d) for n entries d folders deep.
     pub async fn import(
         &self,
         source: &dyn SshConfigSource,
@@ -622,13 +804,70 @@ impl HostBook {
                 what: source.what().to_owned(),
                 error,
             })?;
+        self.add_entries(source.group(), entries, Repeats::Name, None)
+            .await
+    }
+
+    /// What importing each of `entries` would do, in their order (spec
+    /// 4.4-R2): the checks [`HostBook::import_entries`] makes, against the
+    /// hosts as saved now. Nothing is saved. O(H + n).
+    pub async fn config_states(&self, entries: &[ConfigHost]) -> Vec<ConfigState> {
+        config_states_in(&*self.inventory.lock().await, entries)
+    }
+
+    /// Adds `entries`, aliases of `~/.ssh/config`, to the group named
+    /// `group`, in one save. An entry is skipped when its alias is already a
+    /// saved name, so importing twice adds nothing, or when a host saved
+    /// before is at its address (spec 4.4-R2), whatever its user, port or
+    /// jump host. Aliases of one import sharing an address stay apart.
+    /// O(H + G + n·d) for n entries d folders deep.
+    pub async fn import_entries(
+        &self,
+        group: &str,
+        entries: Vec<ConfigHost>,
+    ) -> Result<(ImportReport, Inventory), HostBookError> {
+        self.add_entries(group, entries, Repeats::NameOrAddress, None)
+            .await
+    }
+
+    /// As [`HostBook::import_entries`], by `deadline`: past it before the
+    /// save starts, nothing is saved and the import fails with
+    /// [`HostBookError::TimedOut`]. A save that has started ends, and the
+    /// import with it.
+    pub async fn import_entries_by(
+        &self,
+        group: &str,
+        entries: Vec<ConfigHost>,
+        deadline: impl Into<ImportDeadline>,
+    ) -> Result<(ImportReport, Inventory), HostBookError> {
+        self.add_entries(
+            group,
+            entries,
+            Repeats::NameOrAddress,
+            Some(deadline.into()),
+        )
+        .await
+    }
+
+    async fn add_entries(
+        &self,
+        group: &str,
+        entries: Vec<ConfigHost>,
+        repeats: Repeats,
+        deadline: Option<ImportDeadline>,
+    ) -> Result<(ImportReport, Inventory), HostBookError> {
         let mut ids = Vec::with_capacity(entries.len() + 1);
         for _ in 0..=entries.len() {
             ids.push(self.new_host_id()?);
         }
         // One id for the import's group and each folder it might make, no
         // more than the group list has room for.
-        let free_groups = MAX_GROUPS.saturating_sub(self.inventory.lock().await.groups().count());
+        let free_groups = MAX_GROUPS.saturating_sub(
+            self.lock_by(deadline.as_ref().map(|d| d.at))
+                .await?
+                .groups()
+                .count(),
+        );
         let folders: usize = entries
             .iter()
             .map(|e| e.folder.len().min(MAX_FOLDERS))
@@ -638,10 +877,10 @@ impl HostBook {
         for _ in 0..=folders {
             group_ids.push(self.new_group_id()?);
         }
-        let name = source.group().to_owned();
+        let name = group.to_owned();
         let mut report = ImportReport::default();
-        let inventory = self
-            .edit(|inventory| {
+        let edit = self
+            .edit_when_by(deadline, |inventory| {
                 let mut fresh = group_ids.into_iter();
                 let name = Label::parse(&name)?;
                 // The import's own group is a top-level one: a folder of the
@@ -655,6 +894,7 @@ impl HostBook {
                     .hosts()
                     .map(|h| h.label.as_str().to_owned())
                     .collect();
+                let saved = (repeats == Repeats::NameOrAddress).then(|| Saved::of(inventory));
                 for (mut entry, id) in entries.into_iter().zip(ids) {
                     let alias = entry.alias.clone();
                     if let Some(problem) = entry.problem {
@@ -669,10 +909,17 @@ impl HostBook {
                             continue;
                         }
                     };
-                    if !labels.insert(host.label.as_str().to_owned()) {
+                    if labels.contains(host.label.as_str()) {
                         report.skipped.push((alias, "already saved".into()));
                         continue;
                     }
+                    if let Some(label) = saved.as_ref().and_then(|saved| saved.find(&host)) {
+                        report
+                            .skipped
+                            .push((alias, format!("already added as {label}")));
+                        continue;
+                    }
+                    labels.insert(host.label.as_str().to_owned());
                     // Groups are made for a host that is saved, not before.
                     if inventory.hosts().count() >= MAX_HOSTS {
                         report.skipped.push((alias, "the host list is full".into()));
@@ -704,10 +951,11 @@ impl HostBook {
                         Err(e) => return Err(e),
                     }
                 }
-                Ok(())
+                Ok(true)
             })
             .await?;
-        Ok((report, inventory))
+        report.durability_warning = edit.durability_warning;
+        Ok((report, edit.after))
     }
 }
 

@@ -130,6 +130,7 @@ fn putty_s_unix_sessions_read_from_its_folder() {
 #[test]
 fn a_long_skipped_list_is_cut_and_its_text_cleaned() {
     let report = tauminus_app::ImportReport {
+        durability_warning: None,
         added: vec![],
         skipped: (0..60)
             .map(|i| (format!("h{i}\u{202e}"), "x".repeat(200)))

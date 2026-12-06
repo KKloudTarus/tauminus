@@ -18,12 +18,19 @@ import type {
   KeyReplacementSpec,
   LinkLimitsSpec,
   PromptHandler,
+  SshConfigImported,
+  SshConfigPreview,
 } from "@/ipc/index.ts";
 
 import { type MoveOutcome, orderHosts } from "./reorder.ts";
 
 export interface HostsState {
   readonly view: HostsView;
+  readonly sshImport?:
+    | { kind: "finalizing" }
+    | { kind: "complete"; done: SshConfigImported; count: number }
+    | { kind: "failed"; message: string }
+    | undefined;
   readonly status: "loading" | "ready" | "failed";
   /** Why the list could not load; the sidebar shows it instead of hosts. */
   readonly error: string | undefined;
@@ -52,7 +59,8 @@ export const IMPORT_SOURCES: Record<ImportKind, string> = {
   secureCrt: "SecureCRT",
 };
 
-function importNotice(result: ImportResult, from: string): string {
+/** What an import did, in a sentence: what it added, and each skip and why. */
+export function importNotice(result: ImportResult, from: string): string {
   const skipped = result.skippedCount;
   const unlisted = skipped - result.skipped.length;
   const listed = result.skipped.map((s) => `${s.alias} (${s.reason})`).join(", ");
@@ -83,6 +91,7 @@ export class HostsStore {
   #guarded = new Map<string, boolean>();
   #hosts = new Map<string, HostView>();
   #epoch = 0;
+  #aliasEpoch = 0;
   #moveQueue: Promise<unknown> = Promise.resolve();
 
   constructor(client: HostsClient) {
@@ -102,23 +111,26 @@ export class HostsStore {
   getSnapshot = (): HostsState => this.#state;
 
   async load(): Promise<void> {
-    const epoch = ++this.#epoch;
-    try {
-      const [view, configAliases] = await Promise.all([
-        this.#client.list(),
-        this.#client.configAliases().catch((error: unknown) => {
-          // The import offer is optional; the list still loads.
+    const aliases = ++this.#aliasEpoch;
+    await Promise.all([
+      this.#loadView(),
+      this.#client
+        .configAliases()
+        .catch((error: unknown) => {
           console.warn("could not read ~/.ssh/config", error);
           return 0;
+        })
+        .then((configAliases) => {
+          if (aliases === this.#aliasEpoch) this.#set({ ...this.#state, configAliases });
         }),
-      ]);
-      // A mutation or newer load already landed while aliases were probing;
-      // keep the newer host list and update only the alias count.
-      if (epoch !== this.#epoch) {
-        this.#set({ ...this.#state, configAliases });
-        return;
-      }
-      this.#setView(view, { status: "ready", error: undefined, configAliases }, false);
+    ]);
+  }
+
+  async #loadView(): Promise<void> {
+    const epoch = ++this.#epoch;
+    try {
+      const view = await this.#client.list();
+      if (epoch === this.#epoch) this.#setView(view, {}, false);
     } catch (error) {
       if (epoch !== this.#epoch) return;
       this.#set({ ...this.#state, status: "failed", error: messageOf(error) });
@@ -254,19 +266,72 @@ export class HostsStore {
     this.#setView(await this.#client.deleteGroup(id));
   }
 
-  async importConfig(): Promise<void> {
-    const result = await this.#client.importConfig();
-    this.#setView(result.view, { notice: importNotice(result, "~/.ssh/config") });
+  /** What importing each alias of `~/.ssh/config` would do; nothing is saved. */
+  sshConfigPreview(): Promise<SshConfigPreview> {
+    return this.#client.sshConfigPreview();
+  }
+
+  /**
+   * Imports the aliases at `chosen`, positions in the preview `token`
+   * showed. The list shows the hosts saved; Add host reports the rest.
+   */
+  async importSshConfig(
+    token: number,
+    chosen: readonly number[],
+    onFinalizing?: () => void,
+  ): Promise<SshConfigImported> {
+    if (this.#state.sshImport?.kind === "finalizing")
+      throw new Error("An SSH config import is still finalizing");
+    let finalizing = false;
+    try {
+      const done = await this.#client.importSshConfig(token, chosen, () => {
+        finalizing = true;
+        this.#set({ ...this.#state, sshImport: { kind: "finalizing" } });
+        onFinalizing?.();
+      });
+      if (finalizing) {
+        // The committed snapshot can precede another mutation already shown
+        // in this window. Keep the complete report and read today's list.
+        this.#set({
+          ...this.#state,
+          sshImport: { kind: "complete", done, count: chosen.length },
+          notice: [done.durabilityWarning, importNotice(done.result, "~/.ssh/config")]
+            .filter(Boolean)
+            .join(" "),
+        });
+        // Another host writer can hold the list lock indefinitely. Its refresh
+        // has its own epoch and error handling; the import can settle now.
+        void this.#loadView();
+      } else {
+        this.#setView(
+          done.result.view,
+          done.durabilityWarning ? { notice: done.durabilityWarning } : {},
+        );
+      }
+      return done;
+    } catch (error) {
+      if (finalizing) {
+        const message = messageOf(error);
+        this.#set({ ...this.#state, sshImport: { kind: "failed", message }, notice: message });
+      }
+      throw error;
+    }
+  }
+
+  clearSshImportReport(): void {
+    if (this.#state.sshImport && this.#state.sshImport.kind !== "finalizing")
+      this.#set({ ...this.#state, sshImport: undefined });
   }
 
   /**
    * Imports from another client's file, which the backend asks the user
-   * for; picking nothing changes nothing.
+   * for; picking nothing changes nothing and gives `null`.
    */
-  async importFrom(kind: ImportKind): Promise<void> {
+  async importFrom(kind: ImportKind): Promise<ImportResult | null> {
     const result = await this.#client.importFrom(kind);
-    if (!result) return;
+    if (!result) return null;
     this.#setView(result.view, { notice: importNotice(result, IMPORT_SOURCES[kind] ?? kind) });
+    return result;
   }
 
   /** What importing a cloud account would do, as its CLI lists it now. */
@@ -302,7 +367,7 @@ export class HostsStore {
     this.#groupNames = new Map(view.groups.map((g) => [g.id, g.name]));
     this.#guarded = new Map(view.hosts.map((h) => [h.id, h.guarded]));
     this.#hosts = new Map(view.hosts.map((h) => [h.id, h]));
-    this.#set({ ...this.#state, ...extra, view });
+    this.#set({ ...this.#state, status: "ready", error: undefined, ...extra, view });
   }
 
   #set(state: HostsState): void {

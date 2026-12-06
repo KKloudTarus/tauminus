@@ -10,11 +10,16 @@ use super::*;
 
 #[derive(Default)]
 struct MemoryStore {
+    write_timeout: AtomicBool,
+    timeout_after_write: AtomicBool,
+    concurrent_host: StdMutex<Option<Host>>,
     saved: StdMutex<Option<Inventory>>,
     fail: AtomicBool,
     /// The next save reports that another window changed the list.
     conflict: AtomicBool,
     next: AtomicUsize,
+    /// How long each save takes, in milliseconds: a slow disk.
+    slow: std::sync::atomic::AtomicU64,
 }
 
 impl HostStore for MemoryStore {
@@ -29,13 +34,41 @@ impl HostStore for MemoryStore {
         _read: StoreVersion,
     ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
         Box::pin(async move {
+            let slow = self.slow.load(Ordering::Relaxed);
+            if slow > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+            }
             if self.fail.load(Ordering::Relaxed) {
                 return Err(StoreError::Io(std::io::Error::other("disk full")));
             }
             if self.conflict.swap(false, Ordering::Relaxed) {
                 return Err(StoreError::Conflict);
             }
+            if self.write_timeout.load(Ordering::Relaxed)
+                && !self.timeout_after_write.load(Ordering::Relaxed)
+            {
+                return Err(
+                    ImportPublicationUncertain::error(std::io::ErrorKind::TimedOut.into()).into(),
+                );
+            }
             *self.saved.lock().unwrap() = Some(inventory.clone());
+            if self.write_timeout.load(Ordering::Relaxed) {
+                if let Some(host) = self.concurrent_host.lock().unwrap().take() {
+                    self.saved
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .put_host(host)
+                        .unwrap();
+                }
+                return Err(
+                    ImportPublicationUncertain::after_rename(std::io::Error::other(
+                        "directory flush failed",
+                    ))
+                    .into(),
+                );
+            }
             Ok(StoreVersion(None))
         })
     }
@@ -1433,4 +1466,230 @@ async fn a_command_that_cannot_be_queued_at_once_is_busy_and_leaves_the_decision
     let busy = fence.enqueue(std::future::pending::<()>());
     assert_eq!(busy, Err(crate::ports::Withheld::Busy));
     assert_eq!(fence.enqueue(async {}), Ok(()));
+}
+
+/// A saved host as Add host would make it: a name, an address, a user and
+/// a port.
+fn saved(book: &HostBook, label: &str, address: &str, user: &str, port: Option<u16>) -> Host {
+    let mut host = Host::new(
+        book.new_host_id().unwrap(),
+        Label::parse(label).unwrap(),
+        HostName::parse(address).unwrap(),
+    );
+    host.settings.user = Some(UserName::parse(user).unwrap());
+    host.settings.port = port;
+    host
+}
+
+fn reached(alias: &str, user: &str, hostname: &str, port: u16) -> ConfigHost {
+    ConfigHost {
+        user: Some(user.into()),
+        port: Some(port),
+        ..entry(alias, hostname)
+    }
+}
+
+#[tokio::test]
+async fn a_config_import_past_its_deadline_saves_nothing() {
+    let (store, book) = book().await;
+    let entries = vec![reached("db", "vinh", "db.internal", 22)];
+
+    // The deadline passes once the change is made, before the save.
+    let late = book
+        .import_entries_by(IMPORT_GROUP, entries.clone(), tokio::time::Instant::now())
+        .await;
+    assert!(matches!(late, Err(HostBookError::TimedOut)), "{late:?}");
+    // Or while another edit holds the list.
+    let held = book.inventory.lock().await;
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        book.import_entries_by(
+            IMPORT_GROUP,
+            entries,
+            tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+        ),
+    )
+    .await
+    .expect("the import waited past its deadline");
+    drop(held);
+    assert!(matches!(waited, Err(HostBookError::TimedOut)), "{waited:?}");
+
+    assert!(store.saved.lock().unwrap().is_none());
+    assert_eq!(book.snapshot().await, Inventory::default());
+}
+
+#[tokio::test]
+async fn import_reconciles_an_uncertain_rename_or_failed_directory_flush_with_the_actual_file() {
+    for landed in [false, true] {
+        let (store, book) = book().await;
+        store.write_timeout.store(true, Ordering::Relaxed);
+        store.timeout_after_write.store(landed, Ordering::Relaxed);
+        if landed {
+            *store.concurrent_host.lock().unwrap() =
+                Some(saved(&book, "other", "other.internal", "ops", None));
+        }
+        let result = book
+            .import_entries_by(
+                IMPORT_GROUP,
+                vec![
+                    reached("db", "user", "db.internal", 22),
+                    reached("db", "ops", "different.internal", 22),
+                ],
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await;
+        if landed {
+            let (report, inventory) = result.unwrap();
+            assert_eq!(report.added.len(), 1);
+            assert!(inventory.hosts().any(|h| h.label.as_str() == "other"));
+            assert_eq!(report.skipped, [("db".into(), "already saved".into())]);
+            assert_eq!(inventory.hosts().count(), 2);
+            let warning = report
+                .durability_warning
+                .expect("a visible write is not a durable one");
+            assert!(warning.contains("may be lost after a crash"), "{warning}");
+            assert!(warning.contains("directory flush failed"), "{warning}");
+            assert_eq!(book.snapshot().await, inventory);
+            assert_eq!(store.saved.lock().unwrap().as_ref(), Some(&inventory));
+        } else {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("reloaded"), "{message}");
+            assert!(!message.contains("nothing was saved"), "{message}");
+            assert_eq!(book.snapshot().await, Inventory::default());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_config_import_whose_store_waits_past_the_deadline_saves_nothing() {
+    let (store, book) = book().await;
+    store.slow.store(300, Ordering::Relaxed);
+    let result = book
+        .import_entries_by(
+            IMPORT_GROUP,
+            vec![reached("db", "vinh", "db.internal", 22)],
+            tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+        )
+        .await;
+    assert!(matches!(result, Err(HostBookError::TimedOut)));
+    assert!(store.saved.lock().unwrap().is_none());
+    assert_eq!(book.snapshot().await, Inventory::default());
+}
+
+#[tokio::test]
+async fn a_config_preview_marks_what_an_import_would_skip_and_saves_nothing() {
+    let (store, book) = book().await;
+    let db = saved(&book, "db", "db.internal", "vinh", Some(22));
+    book.edit(|i| i.put_host(db)).await.unwrap();
+    let ids = store.next.load(Ordering::Relaxed);
+    let mut jumped = reached("db-via-bastion", "vinh", "db.internal", 22);
+    jumped.proxy_jump = Some("bastion".into());
+    let mut refused = entry("broken", "broken.internal");
+    refused.problem = Some("ssh -G failed".into());
+    let entries = vec![
+        reached("db-alias", "vinh", "DB.internal", 22),
+        reached("db", "root", "other.internal", 22),
+        reached("db-root", "root", "db.internal", 22),
+        reached("db-2222", "vinh", "db.internal", 2222),
+        jumped,
+        reached("web", "vinh", "web.internal", 22),
+        refused,
+        entry("bad", "bad host"),
+    ];
+
+    let states = book.config_states(&entries).await;
+
+    assert_eq!(
+        [
+            // At the address of the host saved as db, in any case.
+            ConfigState::Added("db".into()),
+            // The name is taken.
+            ConfigState::Added("db".into()),
+            // At db's address as another user, on another port, or through
+            // a jump host: the address is what counts (spec 4.4-R2).
+            ConfigState::Added("db".into()),
+            ConfigState::Added("db".into()),
+            ConfigState::Added("db".into()),
+            ConfigState::New,
+            ConfigState::Problem("ssh -G failed".into()),
+        ],
+        states[..7]
+    );
+    assert!(
+        matches!(&states[7], ConfigState::Problem(reason) if reason.contains("bad host")),
+        "{:?}",
+        states[7]
+    );
+    let saved = store.saved.lock().unwrap().clone().unwrap();
+    assert_eq!(saved.hosts().count(), 1, "a preview saves nothing");
+    assert_eq!(store.next.load(Ordering::Relaxed), ids, "nor makes an id");
+}
+
+#[tokio::test]
+async fn a_config_import_skips_an_alias_at_an_address_saved_before() {
+    let (_, book) = book().await;
+    let db = saved(&book, "db", "db.internal", "vinh", None);
+    book.edit(|i| i.put_host(db)).await.unwrap();
+    let entries = vec![
+        reached("db-alias", "vinh", "db.internal", 22),
+        reached("db-root", "root", "DB.internal", 2222),
+        // Two aliases at one address in one config are both kept.
+        reached("pair-a", "vinh", "pair.internal", 22),
+        reached("pair-b", "root", "pair.internal", 22),
+    ];
+
+    let (report, inventory) = book
+        .import_entries(IMPORT_GROUP, entries.clone())
+        .await
+        .unwrap();
+
+    let added: Vec<_> = report
+        .added
+        .iter()
+        .map(|id| inventory.host(id).unwrap().label.as_str())
+        .collect();
+    assert_eq!(added, ["pair-a", "pair-b"]);
+    assert_eq!(
+        report.skipped,
+        [
+            ("db-alias".to_owned(), "already added as db".to_owned()),
+            ("db-root".to_owned(), "already added as db".to_owned()),
+        ]
+    );
+    // What the import skipped, a preview now marks; the rest is saved.
+    let states = book.config_states(&entries).await;
+    assert_eq!(
+        states,
+        [
+            ConfigState::Added("db".into()),
+            ConfigState::Added("db".into()),
+            ConfigState::Added("pair-a".into()),
+            ConfigState::Added("pair-b".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn another_clients_import_skips_only_a_name_saved_before() {
+    let (_, book) = book().await;
+    let db = saved(&book, "db", "db.internal", "vinh", None);
+    book.edit(|i| i.put_host(db)).await.unwrap();
+    // The same endpoint under another name, with its own key: kept, as
+    // imports from other clients always kept it (ADR 0029).
+    let mut keyed = reached("db-deploy", "vinh", "db.internal", 22);
+    keyed.identity_files = vec!["/keys/deploy".into()];
+    let putty = Putty(vec![keyed, reached("db", "root", "elsewhere.internal", 22)]);
+
+    let (report, inventory) = book.import(&putty).await.unwrap();
+
+    let added: Vec<_> = report
+        .added
+        .iter()
+        .map(|id| inventory.host(id).unwrap().label.as_str())
+        .collect();
+    assert_eq!(added, ["db-deploy"]);
+    assert_eq!(
+        report.skipped,
+        [("db".to_owned(), "already saved".to_owned())]
+    );
 }

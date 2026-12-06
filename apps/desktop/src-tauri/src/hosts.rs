@@ -355,7 +355,9 @@ pub(crate) struct SkippedHost {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ImportResult {
     pub(crate) added: u32,
-    /// How many were skipped; `skipped` lists the first 50.
+    /// How many were skipped; `skipped` lists the first 50 for another
+    /// client's file or a cloud, and every one for `~/.ssh/config`, whose
+    /// import takes at most 10 000 chosen aliases.
     pub(crate) skipped_count: u32,
     pub(crate) skipped: Vec<SkippedHost>,
     pub(crate) view: HostsView,
@@ -366,6 +368,7 @@ impl From<HostBookError> for CommandError {
         let code = match &error {
             HostBookError::Hosts(_) => ErrorCode::InvalidArgument,
             HostBookError::Store(_) | HostBookError::Config { .. } => ErrorCode::StoreFailed,
+            HostBookError::TimedOut => ErrorCode::TimedOut,
         };
         Self::new(code, error.to_string())
     }
@@ -1304,24 +1307,6 @@ pub(crate) async fn ssh_config_aliases(config: State<'_, SshConfig>) -> Result<u
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
-/// Imports `~/.ssh/config` into the "SSH config" group. Hosts already saved
-/// are skipped, so importing again adds only new ones.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn hosts_import_ssh_config(
-    hosts: State<'_, Hosts>,
-    config: State<'_, SshConfig>,
-) -> Result<ImportResult, CommandError> {
-    let config = config.0.as_ref().ok_or_else(|| {
-        CommandError::new(
-            ErrorCode::StoreFailed,
-            "no home directory to read ~/.ssh/config from",
-        )
-    })?;
-    let (report, inventory) = hosts.book()?.import(config).await?;
-    Ok(import_result(report, &inventory))
-}
-
 /// Skipped hosts listed to the view, and the longest name or reason shown:
 /// a file may skip thousands, each with text it chose.
 const MAX_SKIPPED: usize = 50;
@@ -1330,6 +1315,15 @@ const MAX_SKIPPED_TEXT: usize = 128;
 /// What an import did, for the view. Past 50 skipped hosts, the rest are
 /// counted, not listed.
 pub(crate) fn import_result(report: ImportReport, inventory: &Inventory) -> ImportResult {
+    import_result_listing(report, inventory, MAX_SKIPPED)
+}
+
+/// As [`import_result`], listing up to `listed` skipped hosts.
+pub(crate) fn import_result_listing(
+    report: ImportReport,
+    inventory: &Inventory,
+    listed: usize,
+) -> ImportResult {
     let cut = |text: String| -> String {
         let shown: String = text
             .chars()
@@ -1346,7 +1340,7 @@ pub(crate) fn import_result(report: ImportReport, inventory: &Inventory) -> Impo
     let skipped: Vec<SkippedHost> = report
         .skipped
         .into_iter()
-        .take(MAX_SKIPPED)
+        .take(listed)
         .map(|(alias, reason)| SkippedHost {
             alias: cut(alias),
             reason: cut(reason),
