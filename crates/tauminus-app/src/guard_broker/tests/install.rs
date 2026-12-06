@@ -1009,3 +1009,62 @@ async fn a_failed_rename_whose_cleanup_failed_too_names_the_partial() {
     assert!(outcome.message().contains("was removed"));
     assert!(rig.fs.partials().is_empty());
 }
+
+#[tokio::test]
+async fn a_noexec_home_stays_unsupported_on_the_next_status_until_a_retry_works() {
+    let rig = rig();
+    *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
+    assert_eq!(install(&rig).await, InstallOutcome::NoExec);
+    // The next read says the same, not "not installed", and still offers the
+    // install: running it again is the user's retry.
+    let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
+        panic!("installed");
+    };
+    assert_eq!(why, Unavailable::NoExec);
+    assert!(why.message().contains("noexec"));
+    let offer = offer.expect("a retry is offered");
+    // The retry fails the same way and keeps the mark.
+    assert_eq!(
+        rig.installer.install(request(&offer), Origin::User).await,
+        InstallOutcome::NoExec
+    );
+    assert!(matches!(
+        rig.installer.status(&host()).await,
+        HelperStatus::Unavailable {
+            why: Unavailable::NoExec,
+            ..
+        }
+    ));
+    // The home allows running programs now: the retry installs and clears it.
+    *rig.commands.refuse.lock().unwrap() = None;
+    assert!(
+        rig.installer
+            .install(request(&offer), Origin::User)
+            .await
+            .installed()
+    );
+    assert!(
+        rig.records.unsupported.lock().unwrap().is_empty(),
+        "the mark stayed"
+    );
+    // A mark is about the account, the version and the path it was tested with.
+    let rig = self::rig();
+    *rig.commands.refuse.lock().unwrap() = Some((126, "sh: Permission denied".to_owned()));
+    install(&rig).await;
+    *rig.commands.uid.lock().unwrap() = 1001;
+    rig.fs.set(
+        HOME,
+        Node::Dir {
+            mode: 0o755,
+            uid: 1001,
+        },
+    );
+    let HelperStatus::Unavailable { why, .. } = rig.installer.status(&host()).await else {
+        panic!("installed");
+    };
+    assert_ne!(
+        why,
+        Unavailable::NoExec,
+        "a mark of another account applied"
+    );
+}

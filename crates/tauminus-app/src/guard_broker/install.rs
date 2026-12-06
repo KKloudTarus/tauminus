@@ -51,7 +51,7 @@ use tauminus_domain::{HostId, HostRef, OsFamily};
 use super::Unavailable;
 use super::ports::{
     Bundled, ConsentRecord, ExpectedHelper, GuardRecords, HelperSource, RunOutcome, Target,
-    expected, hex,
+    Unsupported, expected, hex,
 };
 use crate::host_install::InstallGuard;
 use crate::ports::{
@@ -796,6 +796,23 @@ impl HelperInstaller {
                 version: seen.plan.version.clone(),
             };
         }
+        // An install that found this home unable to run the helper said so; the
+        // next read says so too, for the same account, version and path. The
+        // install stays offered: running it again is the user's retry, and its
+        // result replaces what was kept.
+        if let Some(mark) = self.records.unsupported(host).await
+            && mark
+                == (Unsupported {
+                    account: seen.plan.account.clone(),
+                    version: seen.plan.version.clone(),
+                    path: seen.plan.path.clone(),
+                })
+        {
+            return HelperStatus::Unavailable {
+                why: Unavailable::NoExec,
+                offer: self.offer(&seen, false).await,
+            };
+        }
         let (why, update) = self.why_not(&seen).await;
         let offer = if matches!(why, Unavailable::UnsafeFolder | Unavailable::NoExec) {
             None
@@ -959,8 +976,26 @@ impl HelperInstaller {
             }
         }
         if outcome.installed() {
-            // A verdict of "no helper" kept for the host is stale now.
+            // A verdict of "no helper" kept for the host is stale now, and so is
+            // a noexec home observed before.
             self.locator.forget(&at);
+            let _ = self.records.clear_unsupported(&request.host).await;
+        } else if matches!(&outcome, InstallOutcome::NoExec)
+            || matches!(&outcome, InstallOutcome::Left { cause, .. } if **cause == InstallOutcome::NoExec)
+        {
+            let mark = Unsupported {
+                account: plan.account.clone(),
+                version: plan.version.clone(),
+                path: plan.path.clone(),
+            };
+            if self
+                .records
+                .mark_unsupported(&request.host, mark)
+                .await
+                .is_err()
+            {
+                tracing::warn!("a noexec home could not be recorded");
+            }
         }
         outcome
     }

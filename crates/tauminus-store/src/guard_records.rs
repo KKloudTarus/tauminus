@@ -20,13 +20,26 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tauminus_app::guard_broker::{ConsentRecord, GuardRecords, RecordError, RunOutcome};
+use tauminus_app::guard_broker::{
+    ConsentRecord, GuardRecords, RecordError, RunOutcome, Unsupported,
+};
 use tauminus_app::ports::BoxFuture;
 use tauminus_app::state::StateStore;
 use tauminus_domain::HostId;
 
 /// The settings key prefix of the rows.
 const PREFIX: &str = "guard-helper.install.";
+/// The prefix of the row that keeps a home observed unable to run the helper.
+const UNSUPPORTED: &str = "guard-helper.unsupported.";
+
+/// What the row of a noexec home holds: no secret, no text of the host.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Mark {
+    account: String,
+    version: String,
+    path: String,
+}
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -66,6 +79,51 @@ fn key(host: &HostId) -> String {
 }
 
 impl GuardRecords for StateGuardRecords {
+    fn mark_unsupported<'a>(
+        &'a self,
+        host: &'a HostId,
+        mark: Unsupported,
+    ) -> BoxFuture<'a, Result<(), RecordError>> {
+        Box::pin(async move {
+            let text = serde_json::to_string(&Mark {
+                account: mark.account,
+                version: mark.version,
+                path: mark.path,
+            })
+            .map_err(|_| RecordError)?;
+            self.state
+                .put_setting(format!("{UNSUPPORTED}{}", host.as_str()), text)
+                .await
+                .map_err(|_| RecordError)
+        })
+    }
+
+    fn unsupported<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Option<Unsupported>> {
+        Box::pin(async move {
+            let text = self
+                .state
+                .setting(format!("{UNSUPPORTED}{}", host.as_str()))
+                .await
+                .ok()??;
+            let mark: Mark = serde_json::from_str(&text).ok()?;
+            Some(Unsupported {
+                account: mark.account,
+                version: mark.version,
+                path: mark.path,
+            })
+        })
+    }
+
+    fn clear_unsupported<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<(), RecordError>> {
+        Box::pin(async move {
+            self.state
+                .delete_setting(format!("{UNSUPPORTED}{}", host.as_str()))
+                .await
+                .map(drop)
+                .map_err(|_| RecordError)
+        })
+    }
+
     fn begin(&self, record: ConsentRecord) -> BoxFuture<'_, Result<(), RecordError>> {
         Box::pin(async move {
             let row = Row {
@@ -219,5 +277,28 @@ mod tests {
         let mut big = record("a1", "web");
         big.steps = vec!["x".repeat(20_000)];
         assert_eq!(records.begin(big).await, Err(RecordError));
+    }
+
+    #[tokio::test]
+    async fn a_noexec_home_is_kept_per_host_replaced_and_cleared() {
+        let (records, _store) = adapter();
+        let web = HostId::parse("web").unwrap();
+        let db = HostId::parse("db").unwrap();
+        let mark = |account: &str| Unsupported {
+            account: account.to_owned(),
+            version: "0.5.1".to_owned(),
+            path: "/home/a/.local/share/tauminus/guard/0.5.1/tauminus-guard".to_owned(),
+        };
+        assert_eq!(records.unsupported(&web).await, None);
+        records.mark_unsupported(&web, mark("1000")).await.unwrap();
+        assert_eq!(records.unsupported(&web).await, Some(mark("1000")));
+        assert_eq!(records.unsupported(&db).await, None);
+        // A retry that finds it again replaces the row.
+        records.mark_unsupported(&web, mark("1001")).await.unwrap();
+        assert_eq!(records.unsupported(&web).await, Some(mark("1001")));
+        records.clear_unsupported(&web).await.unwrap();
+        assert_eq!(records.unsupported(&web).await, None);
+        // Clearing what is not there is not an error.
+        records.clear_unsupported(&web).await.unwrap();
     }
 }

@@ -15,6 +15,7 @@ use tokio::sync::Notify;
 use crate::guard_broker::install::{HelperInstaller, InstallerDeps, expected_version_line};
 use crate::guard_broker::ports::{
     Bundled, ConsentRecord, GuardRecords, HelperSource, RecordError, RunOutcome, Target,
+    Unsupported,
 };
 use crate::host_install::{GuardRead, InstallGuard};
 use crate::ports::{
@@ -627,6 +628,8 @@ pub(super) struct Records {
     pub(super) begun: Mutex<Vec<ConsentRecord>>,
     pub(super) finished: Mutex<Vec<(String, RunOutcome)>>,
     pub(super) fail: Mutex<bool>,
+    /// What an install observed about a host that cannot run the helper.
+    pub(super) unsupported: Mutex<BTreeMap<HostId, Unsupported>>,
     /// Closing a record fails.
     pub(super) fail_finish: Mutex<bool>,
     /// Holds `begin` until released, to keep an install in flight.
@@ -664,6 +667,40 @@ impl GuardRecords for Records {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(record);
+            Ok(())
+        })
+    }
+
+    fn mark_unsupported<'a>(
+        &'a self,
+        host: &'a HostId,
+        mark: Unsupported,
+    ) -> BoxFuture<'a, Result<(), RecordError>> {
+        Box::pin(async move {
+            self.unsupported
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(host.clone(), mark);
+            Ok(())
+        })
+    }
+
+    fn unsupported<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Option<Unsupported>> {
+        Box::pin(async move {
+            self.unsupported
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(host)
+                .cloned()
+        })
+    }
+
+    fn clear_unsupported<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<(), RecordError>> {
+        Box::pin(async move {
+            self.unsupported
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(host);
             Ok(())
         })
     }

@@ -250,6 +250,16 @@ pub enum RunOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordError;
 
+/// A home that cannot run the helper, as an install observed it: bound to the
+/// account, the version and the path it was tested with, so a different
+/// account, version or path is tested again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsupported {
+    pub account: String,
+    pub version: String,
+    pub path: String,
+}
+
 /// Where installs are recorded. A write that fails is an `Err`, and an
 /// install whose first write fails never starts.
 pub trait GuardRecords: Send + Sync + 'static {
@@ -262,4 +272,15 @@ pub trait GuardRecords: Send + Sync + 'static {
         id: &'a str,
         outcome: RunOutcome,
     ) -> BoxFuture<'a, Result<(), RecordError>>;
+    /// Keeps that `host` could not run the helper (a `noexec` home), replacing
+    /// what was kept.
+    fn mark_unsupported<'a>(
+        &'a self,
+        host: &'a HostId,
+        mark: Unsupported,
+    ) -> BoxFuture<'a, Result<(), RecordError>>;
+    /// What was kept about `host`, `None` when nothing or when it cannot be read.
+    fn unsupported<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Option<Unsupported>>;
+    /// Forgets it: an install worked.
+    fn clear_unsupported<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<(), RecordError>>;
 }

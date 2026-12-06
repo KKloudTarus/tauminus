@@ -109,7 +109,7 @@ pub use self::install::{
 pub use self::ports::{
     BrokerTransport, Bundled, ConsentRecord, ExpectedHelper, GuardRecords, HelperSource,
     MAX_HELPER_BYTES, OpenError, Opened, PolicyError, PolicySource, RecordError, RunOutcome,
-    Target,
+    Target, Unsupported,
 };
 pub use self::run::{
     GuardBroker, GuardDeps, RegisterError, ReplyError, STABLE_RUN, StartResult, backoff,
