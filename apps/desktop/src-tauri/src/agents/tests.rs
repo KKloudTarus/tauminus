@@ -1620,6 +1620,21 @@ mod runtime {
         let state = tauri::Manager::state::<AgentsState>(&app);
         let (status, link) = tokio::sync::watch::channel(LinkStatus::Idle);
         let host = HostRef::Saved(hosts.id.clone());
+        // A row of the host, which outlives the host's removal.
+        let key = SessionKey::new(
+            host.clone(),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$21").unwrap(),
+        );
+        state
+            .sessions
+            .restored(
+                key.clone(),
+                LaunchToken::from_bytes([21; 16]),
+                launch_pane(210),
+                None,
+            )
+            .unwrap();
         tauri::async_runtime::block_on(start_feeds(
             &state.sessions,
             &state.sources,
@@ -1639,6 +1654,8 @@ mod runtime {
             "a stream is open"
         );
         assert_eq!(hosts.host.record(|s| s.terminated), 0);
+        // The reader waits for data and the row says hooks are read.
+        tauri::async_runtime::block_on(row_where(&state.sessions, |row| row.tracking.hooks));
         drop(status);
         for _ in 0..200 {
             if hosts.host.record(|s| s.terminated == 1) {
@@ -1650,6 +1667,18 @@ mod runtime {
             hosts.host.record(|s| s.terminated),
             1,
             "the helper was asked to stop"
+        );
+        // The row stays listed, stale, and no longer says hooks are read, though the
+        // reader's task was aborted while it waited: its end ran all the same.
+        let shown = tauri::async_runtime::block_on(row_where(&state.sessions, |row| {
+            !row.tracking.hooks && row.state.is_stale()
+        }));
+        assert_eq!(shown.key, key);
+        assert!(
+            !shown
+                .tracking
+                .describe()
+                .starts_with("Hook events are read")
         );
         // No new stream follows: the reader is gone.
         std::thread::park_timeout(std::time::Duration::from_millis(150));

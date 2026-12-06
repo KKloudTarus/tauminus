@@ -194,6 +194,9 @@ enum Ev {
     /// The follower that the replaced reader had keeps draining what was buffered: a
     /// gap, a caught-up mark, a line and a restart, all of the older reader.
     OldDrains,
+    /// The host is removed while its reader waits for data: the reader's task is
+    /// aborted, and the follower's end runs.
+    RemoveHost,
     StartRetry,
     PaneEnrols,
     PtyRegisters,
@@ -208,7 +211,20 @@ const CORE: [Ev; 9] = [
     Ev::BWork,
     Ev::Break,
     Ev::ReplaceReader,
+    Ev::RemoveHost,
+];
+
+/// The followers of a host against its rows: a replaced reader's follower keeps
+/// draining, and a removed host's follower ends.
+const FOLLOWERS: [Ev; 8] = [
+    Ev::Register,
+    Ev::Track,
+    Ev::Insert,
+    Ev::Deliver,
+    Ev::BPerm,
+    Ev::ReplaceReader,
     Ev::OldDrains,
+    Ev::RemoveHost,
 ];
 
 /// The link and the watcher against the journal.
@@ -240,6 +256,8 @@ enum Tok {
     /// A line, whether it says the agent waits, and the restarts the reader had
     /// passed when it decoded it.
     Line { waiting: bool, after: u64 },
+    /// The follower ended: what the row may have missed.
+    Gap,
     /// The restart that is number `.0`.
     Break(u64),
 }
@@ -278,6 +296,10 @@ struct Reference {
     queue: Vec<Tok>,
     /// The restarts the reader has passed.
     restarts: u64,
+    /// Whether the current reader's follower is the host's current one, and so
+    /// whether rows say hooks are read: false from a removal until a reader is
+    /// replaced.
+    hooks: bool,
     /// Every restart that reached the row, and the restarts every line that
     /// reached it was decoded after: the row is behind a restart exactly when no
     /// line decoded after it has reached the row.
@@ -307,6 +329,11 @@ impl Reference {
 
     /// The queue the follower delivers, in order.
     fn deliver(&mut self) {
+        // The follower that was removed with its host delivers nothing.
+        if !self.hooks {
+            self.queue.clear();
+            return;
+        }
         for token in std::mem::take(&mut self.queue) {
             match token {
                 Tok::Line { waiting, after } if self.restored => self.line(waiting, after),
@@ -314,7 +341,7 @@ impl Reference {
                 Tok::Break(restart) if self.restored => self.received_breaks.push(restart),
                 // A restart is kept for the launches that have something held.
                 Tok::Break(_) if !self.held.is_empty() => self.held.push(token),
-                Tok::Break(_) => {}
+                Tok::Break(_) | Tok::Gap => {}
             }
         }
     }
@@ -393,7 +420,10 @@ impl Run {
             queue: Vec::new(),
             follower,
             old_follower: None,
-            reference: Reference::default(),
+            reference: Reference {
+                hooks: true,
+                ..Reference::default()
+            },
         }
     }
 
@@ -453,6 +483,7 @@ impl Run {
                         match token {
                             Tok::Line { waiting, after } => reference.line(waiting, after),
                             Tok::Break(restart) => reference.received_breaks.push(restart),
+                            Tok::Gap => reference.stale_evidence = true,
                         }
                     }
                 } else {
@@ -491,6 +522,7 @@ impl Run {
                     match token {
                         Tok::Line { waiting, after } => reference.line(waiting, after),
                         Tok::Break(restart) => reference.received_breaks.push(restart),
+                        Tok::Gap => reference.stale_evidence = true,
                     }
                 }
             }
@@ -534,6 +566,7 @@ impl Run {
                 if event == Ev::ReplaceReader {
                     self.old_follower = Some(self.follower);
                     self.follower = self.sessions.install_follower(&web());
+                    self.reference.hooks = true;
                     self.decoder = Decoder::new(web(), self.state.sources.watched.clone(), None)
                         .open_is_a_break();
                 }
@@ -556,6 +589,18 @@ impl Run {
                     reference.kept.push(Tok::Break(restart));
                 }
                 reference.queue.push(Tok::Break(restart));
+            }
+            Ev::RemoveHost => {
+                self.sessions.journal_ended(&web(), self.follower);
+                let reference = &mut self.reference;
+                if reference.hooks {
+                    reference.hooks = false;
+                    if reference.restored {
+                        reference.stale_evidence = true;
+                    } else if !reference.held.is_empty() {
+                        reference.held.push(Tok::Gap);
+                    }
+                }
             }
             Ev::OldDrains => {
                 // What the replaced follower delivers is dropped whole: no reference
@@ -678,6 +723,14 @@ impl Run {
         let [row] = rows.as_slice() else {
             return Err(format!("one row expected: {rows:?}"));
         };
+        // After a host's removal no row says hooks are read; until a reader is
+        // replaced, and then they do.
+        if row.tracking.hooks != reference.hooks {
+            return Err(format!(
+                "(f) the row says hooks are read: {}, the rules say {}",
+                row.tracking.hooks, reference.hooks
+            ));
+        }
         // (a) stale exactly while the link is down or evidence was lost.
         let stale = reference.lost || reference.stale_evidence || reference.behind_a_restart();
         if row.state.is_stale() != stale {
@@ -803,6 +856,7 @@ fn every_ordering_of_the_restore_the_link_and_the_journal_keeps_the_rules() {
     // The CLI does not matter to what the journal and the link do to a row.
     count += explore(&CORE, 5, None);
     count += explore(&LINK, 5, None);
+    count += explore(&FOLLOWERS, 5, None);
     assert!(count > 90_000, "{count}");
 }
 

@@ -587,6 +587,10 @@ struct Book {
     /// dropped.
     watchers: HashMap<HostRef, u64>,
     watcher_count: u64,
+    /// The process poller that is the current one of each host, and how many were
+    /// made.
+    pollers: HashMap<HostRef, u64>,
+    poller_count: u64,
 }
 
 impl Book {
@@ -1487,15 +1491,21 @@ impl AgentSessions {
     ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
         let follower = self.install_follower(&host);
+        // Owned by the task's future, made before the task exists: its drop is the
+        // end of the follower whether the channel closed, the task was aborted (the
+        // host removed) or it was dropped before it ever ran.
+        let end = FollowerEnd {
+            sessions: weak.clone(),
+            host: host.clone(),
+            follower,
+        };
         tokio::spawn(async move {
+            let _end = end;
             while let Some(item) = items.recv().await {
                 let Some(sessions) = weak.upgrade() else {
                     return;
                 };
                 sessions.journal_from(&host, follower, item);
-            }
-            if let Some(sessions) = weak.upgrade() {
-                sessions.journal_ended(&host, follower);
             }
         })
     }
@@ -1504,7 +1514,7 @@ impl AgentSessions {
     /// one, hooks are no longer tracked and every record of the host may have
     /// missed events: a gap marks it stale until the next line of its launch.
     /// All in one step under the lock.
-    fn journal_ended(&self, host: &HostRef, follower: u64) {
+    pub fn journal_ended(&self, host: &HostRef, follower: u64) {
         let mut book = self.book();
         if book.journals.get(host) != Some(&follower) {
             return;
@@ -1583,7 +1593,20 @@ impl AgentSessions {
         every: Duration,
     ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
+        let poller = {
+            let mut book = self.book();
+            book.poller_count += 1;
+            let poller = book.poller_count;
+            book.pollers.insert(host.clone(), poller);
+            poller
+        };
+        let end = PollerEnd {
+            sessions: weak.clone(),
+            host: host.clone(),
+            poller,
+        };
         tokio::spawn(async move {
+            let _end = end;
             // What each record has been told: Running, or ended for good.
             let mut told: HashMap<SessionKey, bool> = HashMap::new();
             loop {
@@ -1599,6 +1622,10 @@ impl AgentSessions {
                     let Some(sessions) = weak.upgrade() else {
                         return;
                     };
+                    // A poller that another replaced applies nothing.
+                    if sessions.book().pollers.get(&host) != Some(&poller) {
+                        return;
+                    }
                     match answer {
                         Ok(verdicts) => {
                             sessions.set_process(&host, true);
@@ -2431,6 +2458,46 @@ impl<S: OutputSink> OutputSink for StreamSink<S> {
     fn send_lost(&self) {
         self.inner.send_lost();
         self.ended();
+    }
+}
+
+/// The end of a journal follower, run by its drop: the cleanup is the use case's
+/// `journal_ended`, which is synchronous (a std lock, nothing awaited) and checks
+/// under it that the follower is still the host's current one, so it runs
+/// the same when the task ended, was aborted or never started, and an older follower's
+/// end after a newer one was installed is a no-op.
+struct FollowerEnd {
+    sessions: std::sync::Weak<AgentSessions>,
+    host: HostRef,
+    follower: u64,
+}
+
+impl Drop for FollowerEnd {
+    fn drop(&mut self) {
+        if let Some(sessions) = self.sessions.upgrade() {
+            sessions.journal_ended(&self.host, self.follower);
+        }
+    }
+}
+
+/// The end of a process poller, run by its drop: when it is still the host's
+/// current poller, the rows stop saying that process exits are checked.
+struct PollerEnd {
+    sessions: std::sync::Weak<AgentSessions>,
+    host: HostRef,
+    poller: u64,
+}
+
+impl Drop for PollerEnd {
+    fn drop(&mut self) {
+        let Some(sessions) = self.sessions.upgrade() else {
+            return;
+        };
+        let mut book = sessions.book();
+        if book.pollers.get(&self.host) == Some(&self.poller) {
+            book.pollers.remove(&self.host);
+            sessions.set_process_in(&mut book, &self.host, false);
+        }
     }
 }
 

@@ -3283,4 +3283,98 @@ mod follower_identity {
         assert!(world.agents.book().lost.contains(&web));
         new.abort();
     }
+
+    /// The host is removed while its verified reader waits for data: the reader's
+    /// task is aborted, and the follower's end runs all the same. The row stays
+    /// listed, hooks are not tracked, and it is stale; a row made for the host
+    /// afterwards, with no helper, does not say hooks are read.
+    #[tokio::test]
+    async fn aborting_a_waiting_follower_ends_it_all_the_same() {
+        let world = world();
+        let web = host("web");
+        let key = key_on(&web, 1);
+        world
+            .agents
+            .restored(key.clone(), token(1), launch_pane(10), None)
+            .unwrap();
+        let (tx, rx) = mpsc::channel(16);
+        let follower = world.agents.follow_journal(web.clone(), rx);
+        until(&world.agents, &key, |row| row.tracking.hooks).await;
+        assert!(!row(&world.agents, &key).state.is_stale());
+        follower.abort();
+        assert!(follower.await.unwrap_err().is_cancelled());
+        let shown = row(&world.agents, &key);
+        assert!(!shown.tracking.hooks, "hooks are still said to be read");
+        assert!(shown.state.is_stale());
+        let again = key_on(&web, 2);
+        world
+            .agents
+            .restored(again.clone(), token(2), launch_pane(20), None)
+            .unwrap();
+        assert!(!row(&world.agents, &again).tracking.hooks);
+        drop(tx);
+    }
+
+    /// A follower aborted before it ever ran ends the same way, and one that a newer
+    /// follower replaced ends as a no-op: the newer one's tracking stands.
+    #[tokio::test]
+    async fn a_follower_never_started_or_replaced_ends_by_its_identity() {
+        let world = world();
+        let web = host("web");
+        let key = key_on(&web, 1);
+        world
+            .agents
+            .restored(key.clone(), token(1), launch_pane(10), None)
+            .unwrap();
+        let (_tx, rx) = mpsc::channel(16);
+        let never = world.agents.follow_journal(web.clone(), rx);
+        never.abort();
+        let _ = never.await;
+        assert!(!row(&world.agents, &key).tracking.hooks);
+        assert!(row(&world.agents, &key).state.is_stale());
+        // A fresh row for a replaced follower's end.
+        let other = key_on(&web, 2);
+        world
+            .agents
+            .restored(other.clone(), token(2), launch_pane(20), None)
+            .unwrap();
+        let (_old_tx, old_rx) = mpsc::channel(16);
+        let old = world.agents.follow_journal(web.clone(), old_rx);
+        let (_new_tx, new_rx) = mpsc::channel(16);
+        let new = world.agents.follow_journal(web.clone(), new_rx);
+        old.abort();
+        let _ = old.await;
+        let shown = row(&world.agents, &other);
+        assert!(shown.tracking.hooks, "the old end did not undo the new one");
+        assert!(!shown.state.is_stale());
+        new.abort();
+        let _ = new.await;
+        assert!(!row(&world.agents, &other).tracking.hooks);
+    }
+
+    /// An aborted process poller stops the rows saying process exits are checked,
+    /// unless a newer poller of the host is the current one.
+    #[tokio::test]
+    async fn an_aborted_process_poller_stops_the_rows_saying_exits_are_checked() {
+        let world = world();
+        let web = host("web");
+        let key = world.agents.start(request(&web)).await.unwrap();
+        let check = Arc::new(FakeCheck::default());
+        let old = world
+            .agents
+            .follow_processes(web.clone(), Arc::clone(&check) as _, EVERY);
+        until(&world.agents, &key, |row| row.tracking.process).await;
+        let new = world
+            .agents
+            .follow_processes(web.clone(), Arc::clone(&check) as _, EVERY);
+        old.abort();
+        let _ = old.await;
+        assert!(
+            row(&world.agents, &key).tracking.process,
+            "the replaced poller's end undid the current one"
+        );
+        new.abort();
+        let _ = new.await;
+        assert!(!row(&world.agents, &key).tracking.process);
+    }
 }
