@@ -12,6 +12,7 @@ use super::*;
 struct MemoryStore {
     write_timeout: AtomicBool,
     timeout_after_write: AtomicBool,
+    concurrent_host: StdMutex<Option<Host>>,
     saved: StdMutex<Option<Inventory>>,
     fail: AtomicBool,
     /// The next save reports that another window changed the list.
@@ -52,10 +53,21 @@ impl HostStore for MemoryStore {
             }
             *self.saved.lock().unwrap() = Some(inventory.clone());
             if self.write_timeout.load(Ordering::Relaxed) {
-                return Err(ImportPublicationUncertain::error(std::io::Error::other(
-                    "directory flush failed",
-                ))
-                .into());
+                if let Some(host) = self.concurrent_host.lock().unwrap().take() {
+                    self.saved
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .put_host(host)
+                        .unwrap();
+                }
+                return Err(
+                    ImportPublicationUncertain::after_rename(std::io::Error::other(
+                        "directory flush failed",
+                    ))
+                    .into(),
+                );
             }
             Ok(StoreVersion(None))
         })
@@ -1512,16 +1524,26 @@ async fn import_reconciles_an_uncertain_rename_or_failed_directory_flush_with_th
         let (store, book) = book().await;
         store.write_timeout.store(true, Ordering::Relaxed);
         store.timeout_after_write.store(landed, Ordering::Relaxed);
+        if landed {
+            *store.concurrent_host.lock().unwrap() =
+                Some(saved(&book, "other", "other.internal", "ops", None));
+        }
         let result = book
             .import_entries_by(
                 IMPORT_GROUP,
-                vec![reached("db", "user", "db.internal", 22)],
+                vec![
+                    reached("db", "user", "db.internal", 22),
+                    reached("db", "ops", "different.internal", 22),
+                ],
                 tokio::time::Instant::now() + std::time::Duration::from_secs(3),
             )
             .await;
         if landed {
             let (report, inventory) = result.unwrap();
             assert_eq!(report.added.len(), 1);
+            assert!(inventory.hosts().any(|h| h.label.as_str() == "other"));
+            assert_eq!(report.skipped, [("db".into(), "already saved".into())]);
+            assert_eq!(inventory.hosts().count(), 2);
             let warning = report
                 .durability_warning
                 .expect("a visible write is not a durable one");

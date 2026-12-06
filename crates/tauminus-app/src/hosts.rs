@@ -637,10 +637,10 @@ impl HostBook {
                         "the import write failed ({error}) and its outcome could not be verified: {why}"
                     )))
                 })?;
-                if *current == next {
+                if ImportPublicationUncertain::renamed(&error) || *current == next {
                     return Ok(HostEdit {
                         before,
-                        after: next,
+                        after: current.clone(),
                         durability_warning: Some(format!(
                             "The updated host list is visible, but the changes may be lost after a crash. The write could not be confirmed: {error}"
                         )),

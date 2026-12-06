@@ -82,7 +82,7 @@ export function useSshConfigImport({
   // `ssh -G` runs the config's Match exec lines: it runs only from here,
   // which the Read button calls, never as the mode shows.
   const read = () => {
-    if (finalizing) return;
+    if (importing || finalizing) return;
     shell.hosts.clearSshImportReport();
     const mine = ++asked.current;
     setReading({ kind: "reading" });
@@ -115,7 +115,11 @@ export function useSshConfigImport({
       const done = await shell.hosts.importSshConfig(preview.token, picked, () => {
         background = true;
       });
-      if (background) return;
+      if (background) {
+        if (done.result.skippedCount === 0 && !done.durabilityWarning)
+          shell.toast(importedMessage(done.result.added));
+        return;
+      }
       if (!alive.current || mine !== asked.current) return;
       // The list as it is now, which a dialog kept open for a draft shows.
       setReading({ kind: "read", preview: done.preview });
@@ -159,7 +163,13 @@ export function useSshConfigImport({
       )}
       {completed && <Report done={completed.done} chosen={completed.count} />}
       {reading === undefined && !finalizing && (
-        <Button size="sm" className="mt-3" aria-describedby={warningId} onClick={read}>
+        <Button
+          size="sm"
+          disabled={importing}
+          className="mt-3"
+          aria-describedby={warningId}
+          onClick={read}
+        >
           Read ~/.ssh/config
         </Button>
       )}
@@ -175,7 +185,7 @@ export function useSshConfigImport({
           <div className="min-w-0">
             <strong>Could not read ~/.ssh/config</strong>
             <p className="mt-1 mb-0 break-words">{reading.message}</p>
-            <Button size="sm" className="mt-2" onClick={read}>
+            <Button size="sm" disabled={importing || finalizing} className="mt-2" onClick={read}>
               Read again
             </Button>
           </div>

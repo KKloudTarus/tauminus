@@ -424,6 +424,68 @@ describe("An import under way", () => {
     },
   );
 
+  it("keeps Read disabled during the next foreground save after recovering a preview", async () => {
+    let release!: () => void;
+    let writes = 0;
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        async importSshConfig(token, chosen, onFinalizing) {
+          if (++writes === 1) onFinalizing?.();
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          return client.importSshConfig(token, chosen);
+        },
+      }),
+    });
+    const first = await open(made, { mode: "sshConfig" });
+    await readConfig();
+    await row("kbd → bob@kbd.test:22").click();
+    await importButton().click();
+    await userEvent.keyboard("{Escape}");
+    await first.unmount();
+    release();
+    await expect.poll(() => made.toasts).toEqual(["Imported 1 host. Connect to run preflight."]);
+    await open(made, { mode: "sshConfig" });
+    await row("prompt → alice@prompt.test:22").click();
+    await importButton().click();
+    const read = page.getByRole("button", { name: "Read ~/.ssh/config" });
+    await expect.element(read).toHaveAttribute("aria-disabled", "true");
+    await read.click({ force: true });
+    release();
+    await expect.poll(() => made.closed).toEqual(["closed", "closed"]);
+    expect(writes).toBe(2);
+  });
+
+  it("reports a delayed complete three-host import once after Add host closes", async () => {
+    let release!: () => void;
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        async importSshConfig(token, chosen, onFinalizing) {
+          onFinalizing?.();
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          return client.importSshConfig(token, chosen);
+        },
+      }),
+    });
+    const first = await open(made, { mode: "sshConfig" });
+    await readConfig();
+    await row("prompt → alice@prompt.test:22").click();
+    await row("kbd → bob@kbd.test:22").click();
+    await row("changed → me@changed.test:22").click();
+    await importButton().click();
+    await userEvent.keyboard("{Escape}");
+    await first.unmount();
+    release();
+    await expect.poll(() => made.toasts).toEqual(["Imported 3 hosts. Connect to run preflight."]);
+    await open(made, { mode: "sshConfig" });
+    expect(made.toasts).toHaveLength(1);
+  });
+
   it.each(["partial", "failed"])(
     "can close a finalizing import and recover its %s result",
     async (outcome) => {

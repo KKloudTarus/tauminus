@@ -989,12 +989,40 @@ impl ImportExpired {
 /// A failure at the host-file rename or its durability flush. Reading the
 /// saved list is necessary to determine whether the requested change landed.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct ImportPublicationUncertain(#[source] std::io::Error);
+#[error("{cause}")]
+pub struct ImportPublicationUncertain {
+    #[source]
+    cause: std::io::Error,
+    renamed: bool,
+}
 
 impl ImportPublicationUncertain {
     pub fn error(cause: std::io::Error) -> std::io::Error {
-        std::io::Error::new(cause.kind(), Self(cause))
+        std::io::Error::new(
+            cause.kind(),
+            Self {
+                cause,
+                renamed: false,
+            },
+        )
+    }
+
+    /// The rename completed before syncing the parent directory failed.
+    pub fn after_rename(cause: std::io::Error) -> std::io::Error {
+        std::io::Error::new(
+            cause.kind(),
+            Self {
+                cause,
+                renamed: true,
+            },
+        )
+    }
+
+    pub fn renamed(error: &std::io::Error) -> bool {
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<Self>())
+            .is_some_and(|failure| failure.renamed)
     }
 
     pub fn matches(error: &std::io::Error) -> bool {

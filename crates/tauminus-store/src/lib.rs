@@ -1016,15 +1016,20 @@ fn write_atomic_by(
         }
         // A reported rename failure can be a lost acknowledgement. Once
         // rename succeeded, any directory flush failure can leave the new file visible.
-        std::fs::rename(&temp, path)
-            .and_then(|()| sync(dir))
-            .map_err(|error| {
-                if commit.is_some() {
-                    ImportPublicationUncertain::error(error)
-                } else {
-                    error
-                }
-            })
+        std::fs::rename(&temp, path).map_err(|error| {
+            if commit.is_some() {
+                ImportPublicationUncertain::error(error)
+            } else {
+                error
+            }
+        })?;
+        sync(dir).map_err(|error| {
+            if commit.is_some() {
+                ImportPublicationUncertain::after_rename(error)
+            } else {
+                error
+            }
+        })
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);

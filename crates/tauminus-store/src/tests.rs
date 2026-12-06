@@ -1481,7 +1481,7 @@ fn a_directory_flush_error_reports_possible_publication_and_leaves_the_new_file(
         Some((until, &gate, &Pause::default())),
         |_| Err(std::io::Error::other("directory flush failed")),
     );
-    assert!(matches!(result, Err(StoreError::Io(e)) if ImportPublicationUncertain::matches(&e)));
+    assert!(matches!(result, Err(StoreError::Io(e)) if ImportPublicationUncertain::renamed(&e)));
     assert_eq!(std::fs::read(&path).unwrap(), b"new list");
 }
 
