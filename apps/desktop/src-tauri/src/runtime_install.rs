@@ -88,9 +88,9 @@ impl InstallGuard for Guard {
                     revision: 0,
                 });
             };
-            let policy = self.book.guard_policy(id).await.map_err(|_| ())?;
-            let inventory = self.book.snapshot().await;
-            let name = inventory.host(id).ok_or(())?.label.as_str().to_owned();
+            // One read of the host book: the revision and the name to type
+            // belong to the same saved list.
+            let (policy, name) = self.book.guard_policy_named(id).await.map_err(|_| ())?;
             // The guard on, or the `prod` tag: the typed host name.
             let asks = policy.active || policy.prod;
             Ok(GuardRead {

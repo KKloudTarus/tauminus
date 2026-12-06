@@ -1125,6 +1125,100 @@ async fn a_host_retargeted_after_the_consent_stops_the_install_and_is_not_record
     assert_eq!(finished[0].1, RunOutcome::Failed, "recorded as installed");
 }
 
+/// Holds the consent record of an install of the rig's host while `change`
+/// runs, then lets it be stored: what the install ended with.
+async fn with_consent_held(
+    rig: &Rig,
+    asked: InstallRequest,
+    change: impl FnOnce(),
+) -> InstallOutcome {
+    let gate = Arc::new(Notify::new());
+    *rig.records.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let installer = Arc::clone(&rig.installer);
+    let task = tokio::spawn(async move { installer.install(asked, Origin::User).await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        rig.records.reached.notified(),
+    )
+    .await
+    .expect("the install reached its consent record");
+    change();
+    gate.notify_one();
+    task.await.unwrap()
+}
+
+#[tokio::test]
+async fn a_policy_saved_while_the_consent_is_stored_stops_the_install_before_any_write() {
+    // The guard is off when the user confirms, and turned on (a new revision
+    // that asks for the typed host name) while the consent record is stored.
+    let rig = rig();
+    let asked = request(&offer(&rig).await);
+    let outcome = with_consent_held(&rig, asked, || {
+        let mut guard = rig.guard.0.lock().unwrap();
+        guard.revision += 1;
+        guard.confirm_name = Some("web".to_owned());
+    })
+    .await;
+    assert_eq!(outcome, InstallOutcome::Rejected(Rejected::PolicyChanged));
+    assert!(
+        outcome.message().contains("policy"),
+        "{}",
+        outcome.message()
+    );
+    // The consent was stored, and no folder, upload or command reached the host.
+    assert_eq!(rig.records.begun.lock().unwrap().len(), 1);
+    assert!(rig.fs.writes().is_empty(), "{:?}", rig.fs.writes());
+    assert!(
+        rig.log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|line| line == "record:begin"),
+        "{:?}",
+        rig.log.lock().unwrap()
+    );
+    let finished = rig.records.finished.lock().unwrap().clone();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].1, RunOutcome::Failed, "recorded as installed");
+
+    // The same revision, now asking for a typed name the confirmation did
+    // not carry (a guard whose name is read apart from its revision): refused
+    // as well, with nothing written.
+    let rig = self::rig();
+    let asked = request(&offer(&rig).await);
+    let outcome = with_consent_held(&rig, asked, || {
+        rig.guard.0.lock().unwrap().confirm_name = Some("web".to_owned());
+    })
+    .await;
+    assert_eq!(outcome, InstallOutcome::Rejected(Rejected::Name));
+    assert!(rig.fs.writes().is_empty(), "{:?}", rig.fs.writes());
+}
+
+#[tokio::test]
+async fn a_policy_saved_during_the_install_stops_it_before_the_next_write() {
+    // The upload is done; the guard changes while the folder is looked at
+    // again before the publish: the partial is removed and nothing is renamed.
+    let rig = rig();
+    let asked = request(&offer(&rig).await);
+    let guard = Arc::clone(&rig.guard);
+    rig.fs.state().on_lstat = Some((
+        helper_path(),
+        Box::new(move || guard.0.lock().unwrap().revision += 1),
+    ));
+    let outcome = rig.installer.install(asked, Origin::User).await;
+    assert_eq!(outcome, InstallOutcome::Rejected(Rejected::PolicyChanged));
+    assert!(rig.fs.node(&helper_path()).is_none(), "published");
+    assert!(rig.fs.partials().is_empty(), "{:?}", rig.fs.partials());
+    assert!(
+        !rig.fs
+            .writes()
+            .iter()
+            .any(|write| write.starts_with("publish")),
+        "{:?}",
+        rig.fs.writes()
+    );
+}
+
 #[tokio::test]
 async fn a_host_retargeted_while_the_sweep_looks_at_a_partial_removes_nothing_on_the_new_one() {
     use super::fake_host::NOW;

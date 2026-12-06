@@ -38,6 +38,11 @@
 //!    never over a connection looked up again by the host's id. Before each
 //!    step that reaches the host, the host must still resolve to the login the
 //!    offer was for.
+//! 9. Before each step that reaches the host, the first write after the
+//!    consent record included, the host's guard is read again (the policy and
+//!    the name in one read): a revision other than the one the user confirmed
+//!    under, or a typed name the guard asks for now and the confirmation did
+//!    not carry, ends the install with nothing more written.
 //!
 //! One deviation from the ADR text: a folder this install creates gets the
 //! host's default mode (the filesystem port has no `chmod` for a folder), and is
@@ -197,6 +202,8 @@ pub enum Rejected {
     Busy,
     /// The install was not asked for by a click.
     NotAsked,
+    /// The host's guard policy changed after the user confirmed.
+    PolicyChanged,
     Unavailable(Unavailable),
 }
 
@@ -264,6 +271,10 @@ impl InstallOutcome {
             }
             Self::Rejected(Rejected::NotAsked) => {
                 "The helper is installed only when you ask for it.".to_owned()
+            }
+            Self::Rejected(Rejected::PolicyChanged) => {
+                "The guard policy of this host changed after you confirmed. Review the install again."
+                    .to_owned()
             }
             Self::Rejected(Rejected::Unavailable(why)) => why.message(),
             Self::Corrupted => format!("{} It was removed.", self.reason()),
@@ -668,6 +679,16 @@ impl Drop for BusyGuard {
     }
 }
 
+/// What the user confirmed an install under: the login the host resolved
+/// to, the guard's revision and the host name typed. Checked again before each
+/// step that reaches the host.
+struct Confirmed {
+    host: HostId,
+    binding: String,
+    revision: u64,
+    typed: Option<String>,
+}
+
 /// A host seen over its live link: what the steps work on, and the one
 /// connection they go over.
 struct Seen {
@@ -713,6 +734,28 @@ impl HelperInstaller {
             self.bindings.current(&HostRef::Saved(host.clone())).await,
             Ok(Some(now)) if now == binding
         )
+    }
+
+    /// Whether what the user confirmed still holds: the host resolves to the
+    /// same login, and its guard (policy and name, one read) is at the same
+    /// revision and asks for no typed name other than the one given. A guard
+    /// that cannot be read refuses. O(1) reads.
+    async fn still_confirmed(&self, confirmed: &Confirmed) -> Result<(), Rejected> {
+        if !self.on_target(&confirmed.host, &confirmed.binding).await {
+            return Err(Rejected::Differs);
+        }
+        let read = self
+            .guard
+            .read(&HostRef::Saved(confirmed.host.clone()))
+            .await
+            .map_err(|()| Rejected::Unavailable(Unavailable::NoPolicy))?;
+        if read.revision != confirmed.revision {
+            return Err(Rejected::PolicyChanged);
+        }
+        match &read.confirm_name {
+            Some(name) if confirmed.typed.as_ref() != Some(name) => Err(Rejected::Name),
+            _ => Ok(()),
+        }
     }
 
     /// What the host is and what an install would write, read-only: the link
@@ -942,10 +985,16 @@ impl HelperInstaller {
         {
             return InstallOutcome::Rejected(Rejected::Name);
         }
+        let confirmed = Confirmed {
+            host: request.host.clone(),
+            binding: plan.binding.clone(),
+            revision: read.revision,
+            typed: request.confirm_name.clone(),
+        };
         // The connection was taken for this login; a host that resolves to
         // another one since gets no consent record.
-        if !self.on_target(&request.host, &plan.binding).await {
-            return InstallOutcome::Rejected(Rejected::Differs);
+        if let Err(why) = self.still_confirmed(&confirmed).await {
+            return InstallOutcome::Rejected(why);
         }
         let mut machine = Install::new(plan.clone(), origin);
         // One install per host.
@@ -965,19 +1014,21 @@ impl HelperInstaller {
         let mut outcome = loop {
             // Every step goes over the connection `see` took. Before each one
             // that reaches the host, the host still resolves to the login the
-            // offer was for: a host retargeted meanwhile is refused, and nothing
-            // more is written. Removing this install's own partial is not
-            // refused: it goes over the same connection to the same host.
+            // offer was for and its guard is the one the user confirmed under:
+            // a host retargeted meanwhile, or a policy saved while the consent
+            // record was being stored, is refused, and nothing more is written.
+            // Removing this install's own partial is not refused: it goes over
+            // the same connection to the same host.
             let reaches_host = !matches!(step, Step::Done(_) | Step::Consent | Step::Discard);
-            if reaches_host && !self.on_target(&request.host, &plan.binding).await {
-                break InstallOutcome::Rejected(Rejected::Differs);
+            if reaches_host && let Err(why) = self.still_confirmed(&confirmed).await {
+                break InstallOutcome::Rejected(why);
             }
             let event = match step {
                 Step::Done(outcome) => break outcome,
                 Step::Consent => Event::Consented(self.consent(&plan, &mut record).await),
                 Step::Folder(folder) => self.folder(&seen, &folder).await,
                 Step::Sweep => {
-                    self.sweep(&seen).await;
+                    self.sweep(&seen, &confirmed).await;
                     Event::Swept
                 }
                 Step::Upload => self.upload(&seen, &mut stage).await,
@@ -1158,7 +1209,7 @@ impl HelperInstaller {
     /// old, in the version folder: regular files of the account that carry the
     /// partial name, each looked at with `lstat` first and never followed. A
     /// failure leaves the file for the next install. Best effort.
-    async fn sweep(&self, seen: &Seen) {
+    async fn sweep(&self, seen: &Seen, confirmed: &Confirmed) {
         let plan = &seen.plan;
         let Some(version_dir) = plan.folders.last() else {
             return;
@@ -1184,9 +1235,10 @@ impl HelperInstaller {
                 .modified
                 .is_some_and(|modified| now.saturating_sub(modified) >= PARTIAL_AGE_SECS);
             // The removal goes over the connection the file was looked at on,
-            // and only while the host still resolves to the login consented to.
+            // and only while what the user confirmed holds: the same login and
+            // the same guard.
             if stat.entry.kind == EntryKind::File && file_owned(&stat, &plan.account) && old {
-                if !self.on_target(&plan.host, &plan.binding).await {
+                if self.still_confirmed(confirmed).await.is_err() {
                     return;
                 }
                 let _ = Self::run(seen.link.as_ref(), &["rm", "-f", "--", &path]).await;
