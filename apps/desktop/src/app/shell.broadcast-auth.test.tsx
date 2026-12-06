@@ -15,6 +15,7 @@ import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type {
+  AgentInputGuardView,
   AgentsClient,
   HostLinkClient,
   LinkView,
@@ -85,11 +86,15 @@ const ghost = () => document.querySelector(".terminal-history-suggestion")?.text
 
 /**
  * Streams whose native write waits until the test answers it: taken, or busy
- * (the transport could not take it at once and sent nothing).
+ * (the transport could not take it at once and sent nothing). A write the
+ * transport takes is refused, as the backend refuses it, when a pane it was
+ * decided on reported a newer input epoch first.
  */
 function heldWrites() {
   const writes = new Map<number, string[]>();
   const calls = new Map<number, number>();
+  const guarded = new Map<number, (readonly AgentInputGuardView[])[]>();
+  const epochs = new Map<number, number>();
   const held = new Map<number, { answer: (take?: boolean) => void }>();
   const sessions: SessionClient = {
     async open(spec, size, events) {
@@ -99,13 +104,24 @@ function heldWrites() {
       stream.write = async (data) => {
         bytes.push(data);
       };
-      stream.writeAutomatic = (data) => {
+      stream.inputChanged = (epoch) => {
+        epochs.set(stream.id, Math.max(epochs.get(stream.id) ?? 0, epoch));
+      };
+      stream.writeAutomatic = (data, _confirmed, guards) => {
         calls.set(stream.id, (calls.get(stream.id) ?? 0) + 1);
+        guarded.set(stream.id, [...(guarded.get(stream.id) ?? []), guards]);
         return new Promise((resolve) => {
           held.set(stream.id, {
             answer: (take = true) => {
               held.delete(stream.id);
-              if (take) {
+              if (take && guards.some((g) => (epochs.get(g.session) ?? 0) > g.epoch))
+                resolve({
+                  kind: "skipped",
+                  reason: "the pane's broadcast or sign-in state changed before the input was sent",
+                  confirmation: null,
+                  busy: false,
+                });
+              else if (take) {
                 bytes.push(data);
                 resolve({ kind: "allowed" });
               } else
@@ -122,7 +138,7 @@ function heldWrites() {
       return stream;
     },
   };
-  return { sessions, writes, calls, held };
+  return { sessions, writes, calls, guarded, held };
 }
 
 describe("broadcast at authentication prompts", () => {
@@ -645,6 +661,62 @@ describe("broadcast at authentication prompts", () => {
       expect(writes.get(two.sessionId!)).toEqual([]);
     },
   );
+
+  it.each(["peer leaves the group", "peer shows a sign-in prompt", "source leaves the group"])(
+    "refuses a first write at its handoff when the %s after it was asked",
+    async (change) => {
+      const { sessions, writes, calls, guarded, held } = heldWrites();
+      const { app, one, two } = await twoPanes(undefined, { sessions });
+      const [left, right] = paneIds(app.workspace.activeTab!.root);
+      broadcastTab(app);
+      one.terminal.input("x");
+      await vi.waitFor(() => expect(held.has(two.sessionId!)).toBe(true));
+      expect(guarded.get(two.sessionId!)).toEqual([
+        [
+          { session: two.sessionId, epoch: two.inputEpoch, seen: null },
+          { session: one.sessionId, epoch: one.inputEpoch, seen: null },
+        ],
+      ]);
+      // The renderer has handed the write over; only the backend can stop it.
+      if (change === "peer leaves the group") app.broadcast.toggle(right!);
+      else if (change === "source leaves the group") app.broadcast.toggle(left!);
+      else await write(two, "\r\nPassword: ");
+      // The writer becomes ready and takes it at once.
+      held.get(two.sessionId!)!.answer(true);
+      await vi.waitFor(() =>
+        expect(app.automaticInput.getSnapshot()).toMatchObject([
+          {
+            action: "Broadcast",
+            session: two.sessionId,
+            reason: "the pane's broadcast or sign-in state changed before the input was sent",
+          },
+        ]),
+      );
+      expect(calls.get(two.sessionId!)).toBe(1);
+      expect(writes.get(two.sessionId!)).toEqual([]);
+    },
+  );
+
+  it("carries the source's parsed output with a completion and its peer copies", async () => {
+    const { sessions, guarded, held } = heldWrites();
+    const { app, one, two } = await twoPanes(undefined, { sessions });
+    app.workspace.focusPane(paneIds(app.workspace.activeTab!.root)[0]!);
+    broadcastTab(app);
+    await write(one, "\r\n\x1b]133;A\x07$ \x1b]133;B\x07git sta");
+    expect(await one.complete()).toBe(true);
+    const seen = one.outputSeen;
+    expect(seen).toBeGreaterThan(0);
+    one.acceptCompletion(one.getCompletion()!.items.findIndex((item) => item.name === "status"));
+    await vi.waitFor(() => expect(held.has(one.sessionId!)).toBe(true));
+    const source = { session: one.sessionId, epoch: one.inputEpoch, seen };
+    expect(guarded.get(one.sessionId!)).toEqual([[source]]);
+    held.get(one.sessionId!)!.answer();
+    await vi.waitFor(() => expect(held.has(two.sessionId!)).toBe(true));
+    expect(guarded.get(two.sessionId!)).toEqual([
+      [{ session: two.sessionId, epoch: two.inputEpoch, seen: null }, source],
+    ]);
+    held.get(two.sessionId!)!.answer();
+  });
 
   it("sends nothing for a busy completion once the source's prompt changed and keeps it from peers", async () => {
     const { sessions, writes, calls, held } = heldWrites();

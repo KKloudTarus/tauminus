@@ -76,7 +76,7 @@ describe("Automatic input", () => {
       false,
     ]);
     expect(check).toHaveBeenCalledExactlyOnceWith(42, null);
-    expect(write).toHaveBeenCalledExactlyOnceWith("text", token);
+    expect(write).toHaveBeenCalledExactlyOnceWith("text", token, []);
     expect(deliver).toHaveBeenCalledOnce();
   });
 
@@ -154,8 +154,23 @@ describe("Automatic input", () => {
     );
     const store = new AutomaticInput(async () => allowed);
     const deliver = vi.fn<() => void>();
-    expect(await store.send(target(write), "Broadcast keys", deliver)).toBe(true);
+    const guards = [{ session: 7, epoch: 2, seen: 120 }];
+    expect(
+      await store.send(
+        target(write),
+        "Broadcast keys",
+        deliver,
+        undefined,
+        false,
+        false,
+        false,
+        undefined,
+        guards,
+      ),
+    ).toBe(true);
     expect(write).toHaveBeenCalledTimes(3);
+    // Each try carries what the write was decided on.
+    for (const call of write.mock.calls) expect(call).toEqual(["text", null, guards]);
     expect(deliver).toHaveBeenCalledOnce();
     expect(store.getSnapshot()).toEqual([]);
   });

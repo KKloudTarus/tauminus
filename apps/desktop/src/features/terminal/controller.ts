@@ -990,6 +990,29 @@ export class TerminalController {
     this.#onInput = listener;
   }
 
+  #inputEpoch = 0;
+
+  /**
+   * Counts the changes to what this pane's automatic input was decided on:
+   * a broadcast it left or joined, a sign-in prompt. A native write carries
+   * the count it was decided at, and the backend refuses it once told of a
+   * newer one.
+   */
+  get inputEpoch(): number {
+    return this.#inputEpoch;
+  }
+
+  /** Bytes of this session's output the terminal has parsed. */
+  get outputSeen(): number {
+    return this.#parsedBytes;
+  }
+
+  /** Raises {@link inputEpoch} and tells the backend. O(1). */
+  invalidateInput(): void {
+    this.#inputEpoch += 1;
+    this.#session?.inputChanged?.(this.#inputEpoch);
+  }
+
   /** Whether the shell is asking for a password or another secret now. */
   get atSecretPrompt(): boolean {
     return atSecretPrompt(this.terminal.buffer.active);

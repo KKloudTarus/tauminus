@@ -4,6 +4,7 @@
 import type {
   AgentInputConfirmationView,
   AgentInputGateView,
+  AgentInputGuardView,
   TerminalSession,
 } from "@/ipc/index.ts";
 
@@ -148,6 +149,7 @@ export class AutomaticInput {
     action: string,
     deliver: () => void,
     valid = () => true,
+    guards: readonly AgentInputGuardView[] = [],
   ): Promise<boolean> {
     // Earlier keys not yet sent must not follow it.
     this.#epochs.set(controller, (this.#epochs.get(controller) ?? 0) + 1);
@@ -156,7 +158,7 @@ export class AutomaticInput {
     // whether the pane's writer can take it, refusing it as busy otherwise.
     const session = controller.sessionId;
     if (session !== undefined) this.#tails.delete(session);
-    return this.send(controller, action, deliver, valid, false, false, true);
+    return this.send(controller, action, deliver, valid, false, false, true, undefined, guards);
   }
 
   send(
@@ -168,6 +170,9 @@ export class AutomaticInput {
     reportSent = false,
     priority = false,
     afterSource?: Promise<boolean>,
+    // What `valid` reads that the backend must see too: checked again where
+    // the transport takes the write.
+    guards: readonly AgentInputGuardView[] = [],
   ): Promise<boolean> {
     const session = controller.sessionId;
     const target = controller.title || controller.defaultTitle || "Terminal";
@@ -242,7 +247,7 @@ export class AutomaticInput {
               let verdict: AgentInputGateView;
               try {
                 // oxlint-disable-next-line no-await-in-loop -- a retry follows a busy answer
-                verdict = await stream.writeAutomatic(data, confirmed);
+                verdict = await stream.writeAutomatic(data, confirmed, guards);
               } catch {
                 reported = true;
                 return skip("Automatic write could not be verified");

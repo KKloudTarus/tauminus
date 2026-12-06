@@ -537,6 +537,33 @@ impl SessionManager {
         ))
     }
 
+    /// Whether the output after its first `seen` bytes holds a line feed
+    /// or a prompt mark (OSC 133;A), or more of it came than is kept: the
+    /// line the view had when it parsed `seen` bytes may be gone.
+    /// O(`RECENT_OUTPUT`).
+    pub fn moved_on(&self, id: SessionId, seen: u64) -> Result<bool, SessionError> {
+        const MARK: &[u8] = b"\x1b]133;A";
+        let control = self.control(id)?;
+        let recent = lock(&control.recent);
+        let received = control.received.load(Ordering::Relaxed);
+        let Some(gap) = received.checked_sub(seen).filter(|gap| *gap > 0) else {
+            return Ok(false);
+        };
+        let Ok(gap) = usize::try_from(gap) else {
+            return Ok(true);
+        };
+        if gap > RECENT_OUTPUT {
+            return Ok(true);
+        }
+        // A mark that began before `seen` and ends after it counts too.
+        let reach = usize::try_from(received)
+            .unwrap_or(usize::MAX)
+            .min(gap + MARK.len() - 1);
+        let after = recent.last(reach);
+        Ok(after[after.len() - gap..].contains(&b'\n')
+            || after.windows(MARK.len()).any(|window| window == MARK))
+    }
+
     /// The last [`RECENT_OUTPUT`] bytes of output, kept in memory only.
     /// O(`RECENT_OUTPUT`).
     pub fn recent(&self, id: SessionId) -> Result<Vec<u8>, SessionError> {
@@ -989,10 +1016,15 @@ impl<S: OutputSink> Pump<S> {
         if chunk.is_empty() {
             return Step::Continue;
         }
-        self.control
-            .received
-            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        lock(&self.control.recent).push(&chunk);
+        {
+            // Counted under the ring's lock, so a reader of both sees the
+            // same output.
+            let mut recent = lock(&self.control.recent);
+            self.control
+                .received
+                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            recent.push(&chunk);
+        }
         for batch in self.batcher.push(chunk) {
             if matches!(self.deliver(batch), Step::Stop) {
                 return Step::Stop;

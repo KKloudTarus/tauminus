@@ -226,6 +226,7 @@ export {
 export {
   type AgentInputConfirmationView,
   type AgentInputGateView,
+  type AgentInputGuardView,
   type AgentKeyView,
   type AgentListEventView,
   type AgentRowView,

@@ -114,6 +114,7 @@ import type {
   TextClipboard,
   VaultClient,
   SettingsClient,
+  AgentInputGuardView,
 } from "@/ipc/index.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 
@@ -161,6 +162,8 @@ interface Route {
   readonly sourceSession: number | undefined;
   readonly sourceAdmission?: Promise<boolean>;
   readonly acceptance?: boolean;
+  /** The source's output parsed when a completion was accepted: its line. */
+  readonly sourceSeen?: number;
 }
 
 /** A key held after a line went out, with the route it had when typed. */
@@ -788,6 +791,7 @@ export class AppShell {
         controller.terminal.onWriteParsed(() => {
           if (this.broadcast.has(paneId) && controller.atSecretPrompt) {
             this.#authRevision.set(controller, (this.#authRevision.get(controller) ?? 0) + 1);
+            controller.invalidateInput();
           }
         });
         controller.setInputListener(
@@ -796,11 +800,21 @@ export class AppShell {
             if (!this.#acceptTarget(paneId, true)) return undefined;
             const { reached, paused } = this.#reachOf(paneId);
             const route = this.#inputRoute(paneId, paused ? [] : reached, true);
+            const session = controller.sessionId;
+            // The native write refuses it once the line it was accepted on
+            // is gone, as `valid` does here.
             const sourceAdmission = this.automaticInput.send(
               controller,
               "Completion",
               deliver,
               () => valid() && this.#acceptTarget(paneId, true),
+              false,
+              false,
+              false,
+              undefined,
+              session === undefined
+                ? []
+                : [{ session, epoch: controller.inputEpoch, seen: route.sourceSeen ?? null }],
             );
             // Peers type the suffix only once it reached this pane's shell
             // at the prompt it was accepted for.
@@ -850,6 +864,18 @@ export class AppShell {
     void this.migration?.load();
     this.tabNames = new TabNames(this.workspace);
     this.workspace.subscribe(() => this.#syncWatched());
+    // A pane that leaves or joins a broadcast changes what its automatic
+    // input was decided on: the backend is told before any later handoff.
+    // O(P), P ≤ 64.
+    let members = new Map<PaneId, number | undefined>();
+    this.broadcast.subscribe(() => {
+      const now = new Map(
+        [...this.broadcast.getSnapshot()].map((pane) => [pane, this.broadcast.membership(pane)]),
+      );
+      for (const pane of new Set([...members.keys(), ...now.keys()]))
+        if (members.get(pane) !== now.get(pane)) this.workspace.terminal(pane)?.invalidateInput();
+      members = now;
+    });
     // A closed pane leaves the broadcast. Read from the layout, which
     // changes before the pane is disposed. O(P), P ≤ 64.
     this.workspace.subscribe(() => {
@@ -1780,6 +1806,7 @@ export class AppShell {
       sourceMembership: this.broadcast.membership(from),
       sourceSession: source?.sessionId,
       ...(pending ? { sourceAdmission: pending } : {}),
+      ...(acceptance && source ? { sourceSeen: source.outputSeen } : {}),
       acceptance,
     };
   }
@@ -1882,6 +1909,18 @@ export class AppShell {
         const sourceSession = route.sourceSession;
         const sourceRevision = source && this.#authRevision.get(source);
         const targetRevision = this.#authRevision.get(controller);
+        // What `valid` reads, as the backend checks it where the transport
+        // takes the write: each pane's broadcast and sign-in changes, and
+        // for a completion the source's line.
+        const guards: AgentInputGuardView[] = [];
+        if (controller.sessionId !== undefined)
+          guards.push({ session: controller.sessionId, epoch: controller.inputEpoch, seen: null });
+        if (source && sourceSession !== undefined)
+          guards.push({
+            session: sourceSession,
+            epoch: source.inputEpoch,
+            seen: route.sourceSeen ?? null,
+          });
         const valid = () =>
           source !== undefined &&
           sourceSession !== undefined &&
@@ -1903,6 +1942,7 @@ export class AppShell {
             "Broadcast interrupt",
             () => controller.interrupt(),
             valid,
+            guards,
           );
         else
           void this.automaticInput.send(
@@ -1914,6 +1954,7 @@ export class AppShell {
             false,
             false,
             route.sourceAdmission,
+            guards,
           );
       }
     }
@@ -1993,7 +2034,9 @@ export class AppShell {
   #latch(pane: PaneId): void {
     if (this.#secret.has(pane)) return;
     const row = this.#cursorRow(pane);
-    if (row !== undefined) this.#secret.set(pane, row);
+    if (row === undefined) return;
+    this.#secret.set(pane, row);
+    this.workspace.terminal(pane)?.invalidateInput();
   }
 
   /** Whether `pane` is still in the secret it started: same row, not ended. */

@@ -856,6 +856,44 @@ async fn the_tail_keeps_the_last_output_across_chunks_and_counts_it_all() {
     assert!(h.sessions.mark_filled(id, after).unwrap());
 }
 
+#[tokio::test(start_paused = true)]
+async fn output_after_what_the_view_parsed_moves_the_prompt_on_only_with_a_new_line() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    output(&remote, b"$ ").await;
+    settle().await;
+    let seen = h.sessions.received(id).unwrap();
+    assert!(!h.sessions.moved_on(id, seen).unwrap());
+    // The echo of typed keys keeps the line.
+    output(&remote, b"ls -l").await;
+    settle().await;
+    assert!(!h.sessions.moved_on(id, seen).unwrap());
+    // A view ahead of the count, as after a reopen, holds nothing back.
+    assert!(!h.sessions.moved_on(id, seen + 1000).unwrap());
+    output(&remote, b"\r\n").await;
+    settle().await;
+    assert!(h.sessions.moved_on(id, seen).unwrap());
+    // A prompt drawn over the line without a line feed.
+    let seen = h.sessions.received(id).unwrap();
+    output(&remote, b"\r\x1b[K\x1b]133;A\x07$ ").await;
+    settle().await;
+    assert!(h.sessions.moved_on(id, seen).unwrap());
+    // A mark split at what the view parsed.
+    let seen = h.sessions.received(id).unwrap();
+    output(&remote, b"\x1b]13").await;
+    settle().await;
+    let split = h.sessions.received(id).unwrap();
+    output(&remote, b"3;A\x07$ ").await;
+    settle().await;
+    assert!(h.sessions.moved_on(id, split).unwrap());
+    assert!(h.sessions.moved_on(id, seen).unwrap());
+    // More output than is kept: what came may hold a new line.
+    let seen = h.sessions.received(id).unwrap();
+    output(&remote, &vec![b'x'; RECENT_OUTPUT + 1]).await;
+    settle().await;
+    assert!(h.sessions.moved_on(id, seen).unwrap());
+}
+
 #[test]
 fn recent_output_keeps_the_last_bytes_in_order_across_the_wrap() {
     let mut recent = Recent::default();

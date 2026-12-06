@@ -1602,6 +1602,48 @@ pub(crate) struct AgentInputConfirmationView {
     stamp: String,
 }
 
+/// What the view decided an automatic write on, for one pane's session:
+/// its input epoch then, and the output it had parsed when the write
+/// belongs to the line shown.
+#[derive(Debug, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentInputGuardView {
+    session: SessionHandle,
+    epoch: u32,
+    /// Bytes of output parsed; a count below 2^53.
+    seen: Option<f64>,
+}
+
+impl TryFrom<AgentInputGuardView> for tauminus_app::agents::InputGuard {
+    type Error = CommandError;
+
+    fn try_from(view: AgentInputGuardView) -> Result<Self, Self::Error> {
+        let seen = view
+            .seen
+            .map(|seen| {
+                if seen.is_finite() && seen >= 0.0 && seen.fract() == 0.0 {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "checked whole, non-negative and finite; bytes stay far below 2^53"
+                    )]
+                    Ok(seen as u64)
+                } else {
+                    Err(CommandError::new(
+                        ErrorCode::InvalidArgument,
+                        "output seen is a count of bytes",
+                    ))
+                }
+            })
+            .transpose()?;
+        Ok(Self {
+            session: view.session.into(),
+            epoch: u64::from(view.epoch),
+            seen,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum AgentInputGateView {
@@ -1633,8 +1675,9 @@ pub(crate) fn agent_gate_input(
 }
 
 /// Admits one automatic write to the live session. It goes out only if its
-/// transport takes it at once; a busy refusal says so, and the caller checks
-/// its target again before it retries.
+/// transport takes it at once and its `guards` still hold there; a busy
+/// refusal says so, and the caller checks its target again before it
+/// retries.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn agent_write_input(
@@ -1642,14 +1685,35 @@ pub(crate) async fn agent_write_input(
     session: SessionHandle,
     data: String,
     confirmed: Option<AgentInputConfirmationView>,
+    guards: Vec<AgentInputGuardView>,
 ) -> Result<AgentInputGateView, CommandError> {
     let confirmed = input_confirmation(confirmed)?;
+    let guards = guards
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(input_verdict(
         agents
             .sessions
-            .write_input(session.into(), data, confirmed.as_ref())
+            .write_input(session.into(), data, confirmed.as_ref(), guards)
             .await?,
     ))
+}
+
+/// The pane of `session` left or joined a broadcast, or its sign-in state
+/// changed: an automatic write the view decided before `epoch` is refused
+/// where its transport takes it.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn agent_input_changed(
+    agents: State<'_, AgentsState>,
+    session: SessionHandle,
+    epoch: u32,
+) {
+    agents
+        .sessions
+        .input_changed(session.into(), u64::from(epoch));
 }
 
 fn input_confirmation(

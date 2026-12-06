@@ -7,6 +7,7 @@ import {
   type AgentCapabilitiesView,
   type AgentInputConfirmationView,
   type AgentInputGateView,
+  type AgentInputGuardView,
   type AgentKeyView,
   type AgentListEventView,
   type AgentRowView,
@@ -20,6 +21,7 @@ import { SessionCommandError } from "./sessions.ts";
 export type {
   AgentInputConfirmationView,
   AgentInputGateView,
+  AgentInputGuardView,
   AgentKeyView,
   AgentListEventView,
   AgentRowView,

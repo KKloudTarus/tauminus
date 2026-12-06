@@ -473,6 +473,18 @@ pub struct InputConfirmation {
     pub stamp: String,
 }
 
+/// What the view decided an automatic write on, for one session. The
+/// view counts an `epoch` per pane and raises it when the pane leaves or
+/// joins a broadcast, or its sign-in state changes, and tells
+/// [`AgentSessions::input_changed`]; `seen` is the output the view had
+/// parsed, when the write belongs to the line it showed then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputGuard {
+    pub session: SessionId,
+    pub epoch: u64,
+    pub seen: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 struct PromptTicket {
     offer: InputConfirmation,
@@ -595,6 +607,9 @@ struct Book {
     by_stream: HashMap<SessionId, SessionKey>,
     prompt_tickets: HashMap<SessionId, PromptTicket>,
     next_ticket: u64,
+    /// The newest input epoch the view told or a write carried, per
+    /// session: a write decided at an older one is refused.
+    input_epochs: HashMap<SessionId, u64>,
     tracking: HashMap<HostRef, Tracking>,
     /// The hosts whose link is down now. A row made while its host is here is
     /// stale from the start, and `watch_link` is what keeps this set: it is
@@ -1991,18 +2006,61 @@ impl AgentSessions {
         self.check_locked(&mut self.book(), id, confirmed)
     }
 
+    /// The view's input epoch of `id` is now `epoch`: a write it decided at
+    /// an older one is refused where its transport takes it. Kept as the
+    /// newest seen, so a late call changes nothing. O(1), and O(n) over the
+    /// sessions kept when `id` is new, which drops the closed ones.
+    pub fn input_changed(&self, id: SessionId, epoch: u64) {
+        let mut book = self.book();
+        if !book.input_epochs.contains_key(&id) {
+            book.input_epochs
+                .retain(|session, _| self.sessions.meta(*session).is_ok());
+            if self.sessions.meta(id).is_err() {
+                return;
+            }
+        }
+        let kept = book.input_epochs.entry(id).or_default();
+        *kept = (*kept).max(epoch);
+    }
+
+    /// Whether each guard still holds: its pane's epoch is not newer than
+    /// the one the write carries, which becomes the pane's own, and the
+    /// output since `seen` shows no new line. Under the record lock.
+    /// O(guards × [`crate::session::RECENT_OUTPUT`]).
+    fn guards_hold(&self, book: &mut Book, guards: &[InputGuard]) -> Result<(), Refusal> {
+        for guard in guards {
+            if self.sessions.meta(guard.session).is_err() {
+                return Err(Refusal::Retargeted);
+            }
+            let kept = book.input_epochs.entry(guard.session).or_default();
+            if *kept > guard.epoch {
+                return Err(Refusal::Retargeted);
+            }
+            *kept = guard.epoch;
+        }
+        for guard in guards {
+            if let Some(seen) = guard.seen
+                && self.sessions.moved_on(guard.session, seen).unwrap_or(true)
+            {
+                return Err(Refusal::PromptMoved);
+            }
+        }
+        Ok(())
+    }
+
     /// Reserves capacity without holding the record lock, then validates and
     /// enqueues before any other evidence or confirmation can intervene. The
     /// write is decided once more where its transport takes the first byte,
     /// under the record lock: it goes out only if the transport takes it at
-    /// once, within [`HANDOFF`], and the agent still allows it. Otherwise it
-    /// is refused, as busy when only the transport or the time stood in the
-    /// way, and nothing of it is sent.
+    /// once, within [`HANDOFF`], the agent still allows it and its `guards`
+    /// still hold. Otherwise it is refused, as busy when only the transport
+    /// or the time stood in the way, and nothing of it is sent.
     pub async fn write_input(
         self: &Arc<Self>,
         id: SessionId,
         text: String,
         confirmed: Option<&InputConfirmation>,
+        guards: Vec<InputGuard>,
     ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
         let refused = move |key, refusal| {
             Box::new(InputRefused {
@@ -2031,6 +2089,9 @@ impl AgentSessions {
             if let Err(refused) = self.check_locked(&mut book, id, confirmed) {
                 return Ok(Err(refused));
             }
+            if let Err(refusal) = self.guards_hold(&mut book, &guards) {
+                return Ok(Err(refused(None, refusal)));
+            }
             let ticket = confirmed.and_then(|_| book.prompt_tickets.get(&id).cloned());
             let agents = Arc::downgrade(self);
             let decide = answer.clone();
@@ -2041,28 +2102,24 @@ impl AgentSessions {
                     };
                     let mut book = agents.book();
                     let result = if let Some(ticket) = &ticket {
-                        let same = book.current_stream_key(id).as_ref() == Some(&ticket.offer.key)
-                            && book
-                                .prompt_tickets
-                                .get(&id)
-                                .is_some_and(|current| current.offer == ticket.offer)
-                            && agents.sessions.meta(id).is_ok()
-                            && book.records.get(&ticket.offer.key).is_some_and(|record| {
-                                let state = record.state;
-                                agent_gate::check(&state) == Err(Refusal::NeedsInput)
-                                    && ticket.revision == state.prompt_revision()
-                                    && ticket.changed_at == state.changed_at()
-                                    && ticket.kind == state.input_kind()
-                                    && Some(ticket.source) == state.source()
-                            });
-                        same.then_some(()).ok_or_else(|| {
-                            refused(Some(ticket.offer.key.clone()), Refusal::Changed)
-                        })
+                        agents
+                            .ticket_holds(&book, id, ticket)
+                            .then_some(())
+                            .ok_or_else(|| {
+                                refused(Some(ticket.offer.key.clone()), Refusal::Changed)
+                            })
                     } else {
                         agents.check_locked(&mut book, id, None)
                     };
                     if let Err(refusal) = result {
                         decide(Err(refusal));
+                        return false;
+                    }
+                    // The view's facts as the handoff finds them: a pane
+                    // that left the broadcast, or a prompt that moved on,
+                    // after the view asked.
+                    if let Err(refusal) = agents.guards_hold(&mut book, &guards) {
+                        decide(Err(refused(None, refusal)));
                         return false;
                     }
                     // The caller checked its view of the screen before the
@@ -2106,6 +2163,26 @@ impl AgentSessions {
         written
             .await
             .map_err(|_| crate::session::SessionError::NotFound(id))
+    }
+
+    /// Whether the prompt a confirmation was offered for still stands: the
+    /// stream shows the same agent, the offer is current, and the prompt's
+    /// revision, time, kind and source are unchanged. Under the record lock.
+    fn ticket_holds(&self, book: &Book, id: SessionId, ticket: &PromptTicket) -> bool {
+        book.current_stream_key(id).as_ref() == Some(&ticket.offer.key)
+            && book
+                .prompt_tickets
+                .get(&id)
+                .is_some_and(|current| current.offer == ticket.offer)
+            && self.sessions.meta(id).is_ok()
+            && book.records.get(&ticket.offer.key).is_some_and(|record| {
+                let state = record.state;
+                agent_gate::check(&state) == Err(Refusal::NeedsInput)
+                    && ticket.revision == state.prompt_revision()
+                    && ticket.changed_at == state.changed_at()
+                    && ticket.kind == state.input_kind()
+                    && Some(ticket.source) == state.source()
+            })
     }
 
     fn check_locked(

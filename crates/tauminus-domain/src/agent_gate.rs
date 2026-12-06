@@ -50,6 +50,12 @@ pub enum Refusal {
     /// A serial line under XON/XOFF: the device can hold a write it took
     /// until a later prompt shows, and nothing here can see that.
     SoftwareFlow,
+    /// The pane left the broadcast it was typed for, or its sign-in state
+    /// changed, after the input was decided and before it was sent.
+    Retargeted,
+    /// The pane the input was decided at showed a new line or prompt
+    /// before it was sent.
+    PromptMoved,
     /// Only the agent or its pane reported the status.
     Advisory,
     /// Only screen rules gave the status.
@@ -72,6 +78,10 @@ impl Refusal {
             Self::SoftwareFlow => {
                 "the serial line uses XON/XOFF flow control, which can hold input for a later prompt"
             }
+            Self::Retargeted => {
+                "the pane's broadcast or sign-in state changed before the input was sent"
+            }
+            Self::PromptMoved => "the prompt moved on before the input was sent",
             Self::Advisory => "the agent reports its own status; type in this pane",
             Self::Inferred => "the agent's status is read from its screen only",
         }
