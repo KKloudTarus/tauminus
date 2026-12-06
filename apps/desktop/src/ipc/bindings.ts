@@ -28,6 +28,11 @@ export const commands = {
 	preflightRun: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("preflight_run", { hostId })),
 	inventoryGet: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("inventory_get", { hostId })),
 	inventoryScan: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_scan", { hostId })),
+	/**
+	 *  Space IDs from the desktop window of one restored project's host. No window,
+	 *  no usable connection or an unreadable listing leaves existence unconfirmed.
+	 */
+	inventoryHerdrSpaces: (hostId: string) => typedError<string[] | null, CommandError>(__TAURI_INVOKE("inventory_herdr_spaces", { hostId })),
 	inventorySessionsGet: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_sessions_get", { hostId })),
 	inventorySetMapping: (hostId: string, key: SessionKeyView, projectId: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("inventory_set_mapping", { hostId, key, projectId })),
 	hostDefaultShellSet: (hostId: string | null, path: string) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("host_default_shell_set", { hostId, path })),
@@ -496,7 +501,7 @@ export const commands = {
 	 */
 	updateRestart: () => typedError<null, CommandError>(__TAURI_INVOKE("update_restart")),
 	/**  Connects to a saved host, with its settings and its groups' applied. */
-	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, folder: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, folder, onOutput, onExit, onPrompt })),
+	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, folder: { kind: "project" } | { kind: "path"; path: string } | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, folder, onOutput, onExit, onPrompt })),
 	/**
 	 *  Starts a saved rule, reusing a live connection to its host or logging
 	 *  in, with any question on `on_prompt`. Returns the port listening. A
@@ -2396,6 +2401,9 @@ export type ReportView = {
 	repairs: string[],
 	notices: string[],
 };
+
+/**  The working directory a restored pane must enter on its own shell channel. */
+export type RestoredSshFolder = { kind: "project" } | { kind: "path"; path: string };
 
 /**  What a resume of a paused or failed transfer would do. */
 export type ResumeSpec = 

@@ -63,6 +63,8 @@ export type SessionSpec =
       plain?: boolean;
       project?: string;
       folder?: string;
+      /** A restored project shell must actually enter its saved directory. */
+      restoreProjectFolder?: boolean;
     }
   /** A saved Telnet host: clear text, no host key, no prompts. */
   | { kind: "telnet"; hostId: string; label: string }
@@ -384,7 +386,11 @@ export const tauriSessions: SessionClient = {
           spec.plain ?? null,
           size,
           spec.project ?? null,
-          spec.folder ?? null,
+          spec.folder !== undefined
+            ? { kind: "path", path: spec.folder }
+            : spec.restoreProjectFolder
+              ? { kind: "project" }
+              : null,
           ...channels(),
           prompts(),
         ),

@@ -201,7 +201,6 @@ export function scanSummary(label: string, view: SessionInventoryView): string {
 interface Watch {
   unsubscribe: () => void;
   up: boolean;
-  generation: number;
 }
 
 export class InventoryStore {
@@ -211,6 +210,11 @@ export class InventoryStore {
   readonly #listeners = new Set<() => void>();
   #state: InventorySnapshot = new Map();
   readonly #flights = new Map<string, Promise<void>>();
+  readonly #flightGeneration = new Map<string, number | undefined>();
+  // A restore reads each host once, even if several projects refer to that desktop.
+  readonly #spaceChecks = new Map<string, { names?: Set<string> }>();
+  readonly #attempted = new Set<string>();
+  readonly #linkStates = new Map<string, { kind: LinkView["kind"]; generation: number }>();
   /** Counts the starts and ends of scans per host: rule 4. */
   readonly #activity = new Map<string, number>();
   /** Counts the times a host left the tree: rule 5. */
@@ -275,7 +279,7 @@ export class InventoryStore {
     }
     for (const host of hosts) {
       if (this.#watch.has(host)) continue;
-      const watch: Watch = { unsubscribe: () => {}, up: false, generation: 0 };
+      const watch: Watch = { unsubscribe: () => {}, up: false };
       this.#watch.set(host, watch);
       void this.read(host);
       if (!this.#links) continue;
@@ -298,8 +302,13 @@ export class InventoryStore {
     const up = linkIsUp(link);
     const was = watch.up;
     watch.up = up;
-    if (was && !up) {
-      watch.generation++;
+
+    const before = this.#linkStates.get(host);
+    if (before?.kind === link.kind) return;
+    this.#linkStates.set(host, { kind: link.kind, generation: (before?.generation ?? 0) + 1 });
+    if (before) {
+      if (linkIsUp(link)) this.#attempted.delete(host);
+      this.#spaceChecks.delete(host);
       this.#update(host, { confirmedScanMs: undefined });
     }
     if (up && !was) void this.scan(host);
@@ -309,6 +318,10 @@ export class InventoryStore {
     this.#epoch.set(host, (this.#epoch.get(host) ?? 0) + 1);
     this.#activity.set(host, (this.#activity.get(host) ?? 0) + 1);
     this.#flights.delete(host);
+    this.#spaceChecks.delete(host);
+    this.#attempted.delete(host);
+    this.#flightGeneration.delete(host);
+    this.#linkStates.delete(host);
     const next = new Map(this.#state);
     next.delete(host);
     this.#set(next);
@@ -366,16 +379,58 @@ export class InventoryStore {
     this.#update(host, { view: { ...view, new: 0 } });
   }
 
+  /** An idle restore may need the host's first inventory. A connect or an
+   * existing scan supplies it otherwise. The separate desktop read never scans sessions. */
+  async checkRestoredSpaces(host: string): Promise<void> {
+    if (!this.#client.desktopSpaces || this.#spaceChecks.has(host)) return;
+    const scanning = this.#attempted.has(host) ? this.#flights.get(host) : this.scan(host);
+    const check: { names?: Set<string> } = {};
+    this.#spaceChecks.set(host, check);
+    await scanning;
+    if (this.#spaceChecks.get(host) !== check || !this.#confirmed(host)) return;
+    const spaces = await this.#client.desktopSpaces(host).catch(() => null);
+    if (this.#spaceChecks.get(host) !== check || !spaces || !this.#confirmed(host)) return;
+    check.names = new Set(spaces);
+    this.#update(host, {});
+  }
+
+  #confirmed(host: string): boolean {
+    const state = this.state(host);
+    return (
+      !state.scanning &&
+      !state.error &&
+      !!state.view &&
+      !state.view.failure &&
+      state.confirmedScanMs !== undefined &&
+      state.confirmedScanMs === state.view.scannedMs
+    );
+  }
+
+  inventoryForMissingSpace(host: string, space: string): SessionInventoryView | undefined {
+    const names = this.#spaceChecks.get(host)?.names;
+    return names && !names.has(space) && this.#confirmed(host) ? this.state(host).view : undefined;
+  }
+
   /**
    * Asks the host for its sessions. A scan already running is joined. With
    * `announce` the result is noted in the notices under `label`.
    */
   scan(host: string, announce?: { readonly label: string }): Promise<void> {
+    const generation = this.#linkStates.get(host)?.generation;
     const running = this.#flights.get(host);
-    if (running) return running;
+    if (running) {
+      if (this.#flightGeneration.get(host) === generation) return running;
+      // A reconnect can race the tail of the previous connection's scan.
+      return running.then(() => {
+        if (this.#linkStates.get(host)?.generation === generation) return this.scan(host, announce);
+        return undefined;
+      });
+    }
+    this.#flightGeneration.set(host, generation);
+    this.#attempted.add(host);
+    this.#spaceChecks.delete(host);
     const epoch = this.#epoch.get(host) ?? 0;
     this.#bump(host);
-    const generation = this.#watch.get(host)?.generation;
     this.#update(host, { scanning: true, error: undefined, confirmedScanMs: undefined });
     const flight = this.#client.scan(host).then(
       (view) => this.#finish(host, epoch, { view }, announce, generation),
@@ -395,8 +450,11 @@ export class InventoryStore {
     if ((this.#epoch.get(host) ?? 0) !== epoch) return;
     this.#flights.delete(host);
     this.#bump(host);
-    const watch = this.#watch.get(host);
-    const sameLink = !this.#links || (watch?.up && watch.generation === generation);
+    const link = this.#linkStates.get(host);
+    const sameLink =
+      !this.#links ||
+      (link?.generation === generation &&
+        (link?.kind === "idle" || link?.kind === "connected" || link?.kind === "stateUnavailable"));
     this.#update(host, {
       scanning: false,
       view: answer.view,

@@ -367,6 +367,22 @@ impl Connection {
                 .map_err(protocol)?,
             (None, None) => channel.request_shell(true).await.map_err(protocol)?,
         }
+        if options.command.is_none() && options.folder.is_some() {
+            let mut opening = CloseOnDrop {
+                channel: Some(channel),
+                runtime: self.runtime.clone(),
+            };
+            let initial =
+                tokio::time::timeout(Duration::from_secs(15), folder_reply(opening.channel()))
+                    .await
+                    .map_err(|_| protocol("timed out waiting for the working directory"))??;
+            return Ok(bridge::spawn_shell(
+                opening.channel.take().expect("open shell channel"),
+                self.lease(),
+                options.encoding,
+                initial,
+            ));
+        }
         Ok(bridge::spawn(channel, self.lease(), options.encoding, true))
     }
 
@@ -592,11 +608,92 @@ pub(crate) fn encode_shell_path(path: &str) -> String {
     encoded
 }
 
+// Confirm the actual cd on the shell's PTY, before the interactive shell runs.
+const FOLDER_CD: &str = r#"dir=$(printf %b "$1"); if cd -- "$dir" 2>/dev/null; then printf "\000tmdir:0\000"; else if [ ! -e "$dir" ]; then e=1; elif [ ! -d "$dir" ]; then e=2; else e=3; fi; printf "\000tmdir:%s\000" "$e"; exit 1; fi"#;
+const FOLDER_MARKER: &[u8] = b"\0tmdir:";
+
+async fn folder_reply(channel: &mut Channel<Msg>) -> Result<Vec<u8>, ConnectError> {
+    let mut bytes = Vec::new();
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                let from = bytes.len().saturating_sub(FOLDER_MARKER.len() + 1);
+                bytes.extend_from_slice(&data);
+                if let Some(offset) = bytes[from..]
+                    .windows(FOLDER_MARKER.len())
+                    .position(|w| w == FOLDER_MARKER)
+                {
+                    let start = from + offset;
+                    let code = start + FOLDER_MARKER.len();
+                    if let Some(reply) = bytes.get(code..code + 2) {
+                        match reply {
+                            b"0\0" => {
+                                bytes.drain(start..code + 2);
+                                return Ok(bytes);
+                            }
+                            b"1\0" => {
+                                return Err(ConnectError::FolderUnavailable(
+                                    "is missing or inaccessible",
+                                ));
+                            }
+                            b"2\0" => {
+                                return Err(ConnectError::FolderUnavailable("is not a directory"));
+                            }
+                            b"3\0" => {
+                                return Err(ConnectError::FolderUnavailable(
+                                    "could not be entered",
+                                ));
+                            }
+                            _ => return Err(protocol("invalid working directory reply")),
+                        }
+                    }
+                }
+                if bytes.len() > 65536 {
+                    return Err(protocol("working directory reply exceeded its limit"));
+                }
+            }
+            ChannelMsg::Failure
+            | ChannelMsg::Close
+            | ChannelMsg::Eof
+            | ChannelMsg::ExitStatus { .. }
+            | ChannelMsg::ExitSignal { .. } => break,
+            _ => {}
+        }
+    }
+    Err(protocol(
+        "the shell closed before confirming its working directory",
+    ))
+}
+
 fn project_shell(folder: &HostPath) -> String {
     let encoded = encode_shell_path(folder.as_str());
-    format!(
-        r#"sh -c 'if cd -- "$(printf %b "$1")"; then exec "${{SHELL:-/bin/sh}}" -l; fi; printf "%s\n" "Could not open the project folder." >&2; exit 1' sh '{encoded}'"#
-    )
+    format!(r#"sh -c '{FOLDER_CD}; exec "${{SHELL:-/bin/sh}}" -l' sh '{encoded}'"#)
+}
+
+#[cfg(all(unix, test))]
+#[tokio::test]
+async fn failed_cd_reports_the_cause_before_starting_either_shell() {
+    let current = std::env::current_exe().unwrap();
+    let missing = current.with_extension("missing-directory");
+    for (path, reply) in [(current, b"\0tmdir:2\0"), (missing, b"\0tmdir:1\0")] {
+        let path =
+            HostPath::parse(tauminus_domain::OsFamily::Posix, path.to_str().unwrap()).unwrap();
+        let options = SessionOptions {
+            shell: Some(("/bin/echo".into(), vec!["unexpected shell".into()])),
+            folder: Some(path.clone()),
+            ..Default::default()
+        };
+        for command in [project_shell(&path), selected_shell(&options)] {
+            let output = tokio::process::Command::new("/bin/sh")
+                .args(["-c", &command])
+                .env("SHELL", "/bin/echo")
+                .output()
+                .await
+                .unwrap();
+            assert!(!output.status.success());
+            assert_eq!(output.stdout.as_slice(), reply.as_slice());
+        }
+    }
 }
 
 #[cfg(all(unix, test))]
@@ -640,7 +737,13 @@ fn project_shell_keeps_the_folder_literal_across_login_shells() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim_end(),
+            String::from_utf8_lossy(
+                output
+                    .stdout
+                    .strip_prefix(b"\0tmdir:0\0")
+                    .expect("cd acknowledged")
+            )
+            .trim_end(),
             canonical.display().to_string(),
             "{outer}"
         );
@@ -668,7 +771,14 @@ fn selected_shell(options: &SessionOptions) -> String {
     // A selected shell, given by absolute path, that is no longer an executable file here (removed after the
     // inventory saved it) falls back to the account's login shell, as a connection without a
     // selection starts it, so the terminal still opens.
-    let script = r#"sh -c 'folder=$1; shift; n=$#; while [ "$n" -gt 0 ]; do word=$1; shift; set -- "$@" "$(printf %b "$word")"; n=$((n-1)); done; if [ -n "$folder" ]; then cd -- "$(printf %b "$folder")" || exit 1; fi; case "$1" in /*) [ -f "$1" ] && [ -x "$1" ] || set -- "${SHELL:-/bin/sh}" -l;; esac; exec "$@"' sh"#;
+    let cd = if options.folder.is_some() {
+        FOLDER_CD
+    } else {
+        ":"
+    };
+    let script = format!(
+        r#"sh -c '{cd}; shift; n=$#; while [ "$n" -gt 0 ]; do word=$1; shift; set -- "$@" "$(printf %b "$word")"; n=$((n-1)); done; case "$1" in /*) [ -f "$1" ] && [ -x "$1" ] || set -- "${{SHELL:-/bin/sh}}" -l;; esac; exec "$@"' sh"#
+    );
 
     let folder = options.folder.as_ref().map_or("", HostPath::as_str);
 

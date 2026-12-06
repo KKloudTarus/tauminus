@@ -287,6 +287,8 @@ pub enum ConnectError {
     },
     #[error("cancelled")]
     Cancelled,
+    #[error("The saved working directory {0}.")]
+    FolderUnavailable(&'static str),
     #[error("SSH protocol error: {0}")]
     Protocol(String),
     #[error(transparent)]

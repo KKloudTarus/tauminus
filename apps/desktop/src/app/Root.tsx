@@ -499,7 +499,11 @@ export function Root({
       {restorePath && (
         <ProjectDialog
           shell={shell}
-          mode={{ kind: "path", project: restorePath.project }}
+          mode={{
+            kind: "path",
+            project: restorePath.project,
+            onPathConfirmed: () => shell.finishRestorePath(true),
+          }}
           onClose={() => shell.finishRestorePath()}
         />
       )}
@@ -700,6 +704,17 @@ function MissingSpaceBanner({ shell, project }: { shell: AppShell; project: Proj
     },
     [shell],
   );
+  const eligible = useSyncExternalStore(subscribe, () => shell.canCheckRestoredSpace(project));
+  const link = useSyncExternalStore(subscribe, () =>
+    project.host ? shell.getState().hostLinks.get(project.host) : undefined,
+  );
+  const inventory = useSyncExternalStore(subscribe, () =>
+    project.host ? shell.inventory?.state(project.host) : undefined,
+  );
+  useEffect(() => {
+    if (eligible && !inventory?.scanning) shell.checkRestoredSpace(project);
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- a new connection or inventory invalidates the previous desktop observation.
+  }, [shell, project, eligible, link, inventory?.view, inventory?.scanning]);
   const count = useSyncExternalStore(subscribe, () => shell.missingSpaceSessions(project)?.length);
   if (count === undefined || project.origin.kind !== "herdr") return null;
   return (

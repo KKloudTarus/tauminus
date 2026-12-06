@@ -5,8 +5,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { Root } from "./Root.tsx";
 import { AppShell } from "./shell.ts";
-import type { ProjectView, SessionInventoryView } from "@/ipc/index.ts";
+import type { HostLinkClient, LinkView, ProjectView, SessionInventoryView } from "@/ipc/index.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
+import { fakeHostLinks } from "@/ipc/fake-host-links.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeRecents } from "@/ipc/fake-recents.ts";
@@ -23,7 +24,10 @@ function expectNoHerdrStart() {
   );
 }
 
-async function restored(freshScan = true) {
+async function restored(
+  desktopListsSpace: boolean | null = false,
+  links: HostLinkClient | null = fakeHostLinks,
+) {
   fakeRuntimeControls.reset();
   const hosts = fakeHosts();
   const { id: host } = (await hosts.saveHost({ label: "Work", address: "work.test" })).hosts[0]!;
@@ -70,17 +74,22 @@ async function restored(freshScan = true) {
     new: 0,
   };
   const scan = async (next: Partial<SessionInventoryView>) => {
-    view = { ...view, ...next };
+    view = { ...view, scannedMs: (view.scannedMs ?? 0) + 1, ...next };
     await app.inventory!.scan(host);
   };
+  const readHost = vi.fn<(host: string) => Promise<SessionInventoryView>>(async () => view);
+  const desktopSpaces = vi.fn<(host: string) => Promise<string[] | null>>(async () =>
+    desktopListsSpace === null ? null : desktopListsSpace ? ["s1"] : [],
+  );
   app = new AppShell({
+    ...(links ? { hostLinks: links } : {}),
     hosts,
     projects,
     recents,
     runtime: fakeRuntimeClient,
     sessions: fakeSessions,
     vault: fakeVault(),
-    inventory: { get: async () => view, scan: async () => view },
+    inventory: { get: async () => view, scan: readHost, desktopSpaces },
     storage: localStorage,
     root: document.documentElement,
     userAgent: "test",
@@ -112,20 +121,58 @@ async function restored(freshScan = true) {
     ],
   });
   await app.restoreWorkspace(store);
-  if (freshScan) await scan({});
-  else await app.inventory!.read(host);
+  await app.hosts.load();
+  await app.inventory!.read(host);
   const screen = await render(<Root shell={app} />);
-  return { project, other, recents, screen, session, scan };
+  return { project, other, recents, screen, session, scan, readHost, desktopSpaces };
 }
 
-it("waits for a fresh scan before declaring a saved space missing", async () => {
-  const { project, scan, screen } = await restored(false);
+it("checks only the restored project on a cold idle link and leaves an unreadable desktop unconfirmed", async () => {
+  const { project, desktopSpaces, screen } = await restored(null);
+  await vi.waitFor(() => expect(desktopSpaces).toHaveBeenCalledWith(project.host));
+  expect(app.getState().hostLinks.get(project.host!)?.kind).toBe("idle");
   expect(app.missingSpaceSessions(project)).toBeUndefined();
   await expect
     .element(screen.getByRole("region", { name: "Restore Reports" }))
     .not.toBeInTheDocument();
-  await scan({});
+  expectNoHerdrStart();
+});
+
+it("waits for the initial status and then checks an idle restored host once", async () => {
+  const listeners = new Set<(link: LinkView) => void>();
+  const links: HostLinkClient = {
+    ...fakeHostLinks,
+    subscribe(_id, status) {
+      listeners.add(status);
+      return () => {
+        listeners.delete(status);
+      };
+    },
+  };
+  const { project, screen, readHost, desktopSpaces } = await restored(false, links);
+  expect(app.getState().hostLinks.has(project.host!)).toBe(false);
+  expect(readHost).not.toHaveBeenCalled();
+  expect(desktopSpaces).not.toHaveBeenCalled();
+  for (const status of listeners) status({ kind: "idle" });
   await expect.element(screen.getByRole("region", { name: "Restore Reports" })).toBeVisible();
+  expect(readHost).toHaveBeenCalledTimes(1);
+  expect(desktopSpaces).toHaveBeenCalledTimes(1);
+});
+
+it("checks a cold restored project when no link client was supplied", async () => {
+  const { screen, readHost, desktopSpaces } = await restored(false, null);
+  await expect.element(screen.getByRole("region", { name: "Restore Reports" })).toBeVisible();
+  expect(readHost).toHaveBeenCalledTimes(1);
+  expect(desktopSpaces).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a mod-only space when it exists in the desktop but has no labelled terminals", async () => {
+  const { project, desktopSpaces, screen } = await restored(true);
+  await vi.waitFor(() => expect(desktopSpaces).toHaveBeenCalledWith(project.host));
+  expect(app.missingSpaceSessions(project)).toBeUndefined();
+  await expect
+    .element(screen.getByRole("region", { name: "Restore Reports" }))
+    .not.toBeInTheDocument();
 });
 
 it("keeps recovery out of another project's work area and restores it on return", async () => {
@@ -150,7 +197,7 @@ it("offers only saved tmux sessions whose host, instance, id and witness still m
       { ...session, id: "$7" },
     ],
   });
-  expect(app.missingSpaceSessions(project)).toEqual([]);
+  await vi.waitFor(() => expect(app.missingSpaceSessions(project)).toEqual([]));
   await expect.element(button).not.toBeInTheDocument();
   await scan({ sessions: [session] });
   await button.click();
@@ -173,7 +220,7 @@ it("does not announce a missing space from a partial listing or when its session
   expect(app.missingSpaceSessions(project)).toBeUndefined();
   await scan({
     skipped: 0,
-    runtimes: [{ kind: "herdr", state: "unconfirmed", reason: "lost", version: null }],
+    failure: { message: "unavailable", atMs: 12 },
   });
   expect(app.missingSpaceSessions(project)).toBeUndefined();
 });

@@ -76,6 +76,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         preflight::preflight_run,
         preflight::inventory_get,
         inventory::inventory_scan,
+        inventory::inventory_herdr_spaces,
         inventory::inventory_sessions_get,
         inventory::inventory_set_mapping,
         preflight::host_default_shell_set,

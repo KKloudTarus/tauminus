@@ -250,6 +250,22 @@ impl std::fmt::Debug for PreflightLease {
     }
 }
 impl PreflightLease {
+    /// Space IDs from the running Herdr desktop window. The v0.1.18
+    /// `ls` control client only reads an existing window. An unavailable or
+    /// incomplete reply cannot establish absence.
+    pub async fn herdr_desktop_spaces(&self) -> Option<Vec<String>> {
+        if self.family != OsFamily::Posix {
+            return None;
+        }
+        let mut request = ExecRequest::new(vec!["herdr-app".into(), "ls".into()]);
+        request.max_output = 1024 * 1024;
+        let output = self.run(&self.host, request).await.ok()?;
+        if output.code != Some(0) || output.truncated {
+            return None;
+        }
+        herdr_scan::desktop_spaces(&output.stdout)
+    }
+
     async fn run_lease(
         &self,
         host: &HostRef,

@@ -34,6 +34,7 @@ function shell(
   sessions: SessionClient = fakeSessions,
   runtime?: RuntimeClient,
   projects?: ReturnType<typeof fakeProjects>,
+  snippets = fakeSnippets(() => []),
 ): AppShell {
   const made = new AppShell({
     sessions,
@@ -41,7 +42,7 @@ function shell(
     ...(runtime ? { runtime } : {}),
     hosts,
     vault: fakeVault(),
-    snippets: fakeSnippets(() => []),
+    snippets,
     userAgent: "test",
     storage: localStorage,
     root: document.documentElement,
@@ -157,6 +158,9 @@ describe("AppShell restore outcome", () => {
           "running",
         ),
       );
+      await expect
+        .element(view.getByText("The previous local shell ended. A new shell is running."))
+        .toBeVisible();
       expect(made.workspace.activeTab?.id).toBe("kept");
       await vi.waitFor(() =>
         expect(store.saved?.tabs[0]?.tree).toMatchObject({
@@ -180,71 +184,157 @@ describe("AppShell restore outcome", () => {
     },
   );
 
-  it("repairs a saved project's folder and uses its new path on the next launch", async () => {
-    const projects = fakeProjects({
-      home: "/home",
-      folders: [
-        { host: null, path: "/old" },
-        { host: null, path: "/fixed" },
-      ],
+  it.each(["/old", "/fixed"])(
+    "repairs an explicit folder when the current project path is %s",
+    async (projectPath) => {
+      const projects = fakeProjects({
+        home: "/home",
+        folders: [
+          { host: null, path: "/old" },
+          { host: null, path: "/fixed" },
+        ],
+      });
+      const { added: project } = await projects.add({
+        host: null,
+        path: projectPath,
+        name: "Work",
+      });
+      const store = fakeWorkspace();
+      await store.save({
+        activeTab: "work",
+        tabs: [
+          {
+            id: "work",
+            title: "Work",
+            projectId: project.id,
+            hostId: null,
+            kind: "terminal",
+            folder: "/old",
+            tree: { kind: "pane", launch: { kind: "local" } },
+          },
+        ],
+      });
+      const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+        if (spec.kind === "local" && spec.folder === "/old")
+          throw new SessionCommandError({
+            code: "folder_unavailable",
+            message: "Saved project folder is gone",
+          });
+        return fakeSessions.open(spec, size, events);
+      });
+      const make = () => shell(undefined, { ...fakeSessions, open }, undefined, projects);
+      const first = make();
+      await first.projects.load();
+      await first.restoreWorkspace(store);
+      const view = await render(<Root shell={first} />);
+      await view.getByRole("button", { name: "Choose another folder" }).click();
+      await expect.element(view.getByRole("dialog", { name: "Change path of Work" })).toBeVisible();
+      // Cancelling must not apply the existing project path to the saved pane.
+      await view.getByRole("button", { name: "Cancel", exact: true }).click();
+      expect(open.mock.lastCall?.[0]).toMatchObject({ folder: "/old" });
+      await view.getByRole("button", { name: "Choose another folder" }).click();
+      const folder = view.getByRole("textbox", { name: "Folder", exact: true });
+      await folder.fill("/fixed");
+      await view.getByRole("button", { name: "Save", exact: true }).click();
+      await vi.waitFor(() =>
+        expect(open.mock.lastCall?.[0]).toMatchObject({ folder: "/fixed", project: project.id }),
+      );
+      await vi.waitFor(() =>
+        expect(store.saved?.tabs[0]).toMatchObject({
+          folder: "/fixed",
+          tree: { launch: { folder: "/fixed" } },
+        }),
+      );
+      first.dispose();
+      await view.unmount();
+      const second = make();
+      await second.projects.load();
+      await second.restoreWorkspace(store);
+      const next = await render(<Root shell={second} />);
+      await expect
+        .element(next.getByText("The previous local shell ended. A new shell is running."))
+        .toBeVisible();
+      expect(open.mock.lastCall?.[0]).toEqual({
+        kind: "local",
+        folder: "/fixed",
+        project: project.id,
+      });
+    },
+  );
+
+  it("opens two cold SSH panes on their own channels and skips startup on folder repair", async () => {
+    const hosts = fakeHosts();
+    const snippets = fakeSnippets(() => ["snippet-1"]);
+    await snippets.save({ name: "Agent", body: "start-agent" });
+    const startup = vi.spyOn(snippets, "startup");
+    const {
+      hosts: [host],
+    } = await hosts.saveHost({
+      label: "Build",
+      address: "reconnect.test",
+      startup: ["snippet-1"],
     });
-    const { added: project } = await projects.add({ host: null, path: "/old", name: "Work" });
+    const hostId = host!.id;
+    const projects = fakeProjects({
+      hosts: () => [hostId],
+      folders: [{ host: hostId, path: "/fixed" }],
+    });
+    const { added: project } = await projects.add({
+      host: hostId,
+      path: "/fixed",
+      name: "Build files",
+    });
+    const check = vi.spyOn(projects, "check");
+    const checkPath = vi.spyOn(projects, "checkPath");
     const store = fakeWorkspace();
+    const pane = { kind: "pane", launch: { kind: "host", hostId, transport: "plainSsh" } } as const;
     await store.save({
-      activeTab: "work",
+      activeTab: "split",
       tabs: [
         {
-          id: "work",
-          title: "Work",
-          projectId: project.id,
-          hostId: null,
+          id: "split",
+          title: "Remote",
           kind: "terminal",
-          folder: "/old",
-          tree: { kind: "pane", launch: { kind: "local" } },
+          projectId: project.id,
+          hostId,
+          folder: "/gone",
+          tree: { kind: "split", direction: "row", sizes: [0.5, 0.5], children: [pane, pane] },
         },
       ],
     });
     const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
-      if (spec.kind === "local" && spec.folder === "/old")
+      if (spec.kind === "host" && spec.folder === "/gone") {
         throw new SessionCommandError({
           code: "folder_unavailable",
-          message: "Saved project folder is gone",
+          message: "Could not enter /gone",
         });
+      }
       return fakeSessions.open(spec, size, events);
     });
-    const make = () => shell(undefined, { ...fakeSessions, open }, undefined, projects);
-    const first = make();
-    await first.projects.load();
-    await first.restoreWorkspace(store);
-    const view = await render(<Root shell={first} />);
-    await view.getByRole("button", { name: "Choose another folder" }).click();
-    await expect.element(view.getByRole("dialog", { name: "Change path of Work" })).toBeVisible();
-    // The picker writes through the project store before reporting that it closed.
-    await first.projects.setPath(project.id, "/fixed");
-    first.finishRestorePath();
-    await vi.waitFor(() =>
-      expect(open.mock.lastCall?.[0]).toMatchObject({ folder: "/fixed", project: project.id }),
-    );
-    await vi.waitFor(() =>
-      expect(store.saved?.tabs[0]).toMatchObject({
-        folder: "/fixed",
-        tree: { launch: { folder: "/fixed" } },
-      }),
-    );
-    first.dispose();
-    await view.unmount();
-    const second = make();
-    await second.projects.load();
-    await second.restoreWorkspace(store);
-    const next = await render(<Root shell={second} />);
-    await expect
-      .element(next.getByText("The previous local shell ended. A new shell is running."))
-      .toBeVisible();
-    expect(open.mock.lastCall?.[0]).toEqual({
-      kind: "local",
-      folder: "/fixed",
-      project: project.id,
+    const app = shell(hosts, { ...fakeSessions, open }, undefined, projects, snippets);
+    await app.projects.load();
+    await app.restoreWorkspace(store);
+    const view = await render(<Root shell={app} />);
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(2));
+    const destination = { kind: "host", hostId, project: project.id };
+    expect(open.mock.calls.map(([spec]) => spec)).toMatchObject([
+      { ...destination, folder: "/gone" },
+      { ...destination, folder: "/gone" },
+    ]);
+    expect(check).not.toHaveBeenCalled();
+    expect(checkPath).not.toHaveBeenCalled();
+    await view.getByRole("button", { name: "Choose another folder" }).first().click();
+    const save = view.getByRole("button", { name: "Save", exact: true });
+    await expect.element(save).toBeEnabled();
+    await save.click();
+    await vi.waitFor(() => {
+      const statuses: string[] = [];
+      app.workspace.forEachTerminal((terminal) => statuses.push(terminal.getStatus().kind));
+      expect(statuses.toSorted()).toEqual(["failed", "running"]);
     });
+    expect(open).toHaveBeenCalledTimes(3);
+    expect(open.mock.lastCall?.[0]).toMatchObject({ ...destination, folder: "/fixed" });
+    expect(startup).not.toHaveBeenCalled();
   });
 
   it("starts a fresh local process and explains what happened to the previous shell", async () => {

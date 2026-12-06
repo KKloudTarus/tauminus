@@ -819,3 +819,17 @@ async fn a_configured_socket_wins_over_the_runtime_dir() {
     reason(scan_with(files, &conn, &env()).await);
     assert_eq!(*conn.opened.lock().unwrap(), ["/custom/herdr.sock"]);
 }
+
+#[test]
+fn desktop_listing_includes_mod_only_spaces_and_requires_a_complete_reply() {
+    let world = br#"{"spaces":[{"id":"s1","tabs":[{"terminals":[]}]}],"recent":[]}"#;
+    assert_eq!(desktop_spaces(world), Some(vec!["s1".into()]));
+    assert_eq!(desktop_spaces(br#"{"spaces":[]}"#), Some(vec![]));
+    for failed in [
+        br#"{"error":"no open window"}"#.as_slice(),
+        br#"{"spaces":[{}]}"#,
+        b"partial",
+    ] {
+        assert_eq!(desktop_spaces(failed), None);
+    }
+}

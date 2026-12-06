@@ -645,45 +645,26 @@ export class AppShell {
             : undefined;
         const controller = new TerminalController(options.sessions, {
           restoredLocal: this.#openingSaved && spec?.kind === "local",
-          ...((spec?.kind === "local" || spec?.kind === "host") && spec.folder !== undefined
-            ? {
-                ...(chooseProjectFolder
-                  ? { chooseFolder: chooseProjectFolder }
-                  : {
-                      changeSavedFolder: (folder: string) => {
-                        this.workspace.setPaneTabFolder(paneId, folder);
-                        this.workspace.replacePane(paneId, { ...spec, folder });
-                      },
-                    }),
-                ...(spec.kind === "host" && options.projects
-                  ? {
-                      checkRestoreFolder: async () => {
-                        const checked = await options.projects!.checkPath(
-                          { kind: "host", host: spec.hostId },
-                          spec.folder!,
-                        );
-                        if (checked.kind === "invalid")
-                          throw new RestoreFolderError(checked.message);
-                        const problem =
-                          checked.kind === "taken"
-                            ? (await options.projects!.check(checked.project.id)).problem
-                            : checked.kind === "problem"
-                              ? checked.problem
-                              : null;
-                        checkRestoredProblem(problem);
-                      },
-                    }
-                  : {}),
-              }
-            : restoredProject && restoredProject !== HOME_PROJECT && options.projects
+          ...(chooseProjectFolder
+            ? { chooseFolder: chooseProjectFolder }
+            : (spec?.kind === "local" || spec?.kind === "host") && spec.folder !== undefined
               ? {
-                  checkRestoreFolder: async () => {
-                    const checked = await options.projects!.check(restoredProject);
-                    checkRestoredProblem(checked.problem);
-                  },
-                  ...(chooseProjectFolder ? { chooseFolder: chooseProjectFolder } : {}),
+                  changeSavedFolder: (folder: string) =>
+                    this.#replaceRestoredFolder(paneId, { ...spec, folder }),
                 }
               : {}),
+          ...(spec?.kind === "local" &&
+          spec.folder === undefined &&
+          restoredProject &&
+          restoredProject !== HOME_PROJECT &&
+          options.projects
+            ? {
+                checkRestoreFolder: async () => {
+                  const checked = await options.projects!.check(restoredProject);
+                  checkRestoredProblem(checked.problem);
+                },
+              }
+            : {}),
           suggestions: this.#suggestionsFor(paneId, spec),
           onCommandEnded: () => {
             const owner = this.workspace
@@ -992,43 +973,37 @@ export class AppShell {
   >();
   readonly #dismissedSpaces = new Set<string>();
 
+  canCheckRestoredSpace(project: ProjectView): boolean {
+    if (
+      !this.inventory ||
+      !project.host ||
+      project.origin.kind !== "herdr" ||
+      this.#dismissedSpaces.has(project.id) ||
+      this.#restoredProjects.get(project.id)?.host !== project.host
+    )
+      return false;
+    const link = this.#state.hostLinks.get(project.host);
+    return !this.hostLinks || link?.kind === "idle" || link?.kind === "connected";
+  }
+
+  checkRestoredSpace(project: ProjectView): void {
+    if (project.host && this.canCheckRestoredSpace(project))
+      void this.inventory?.checkRestoredSpaces(project.host);
+  }
+
   missingSpaceSessions(
     project: ProjectView,
   ): readonly { key: SessionKeyView; witness: number }[] | undefined {
-    const host = project.host;
-    if (host === null || project.origin.kind !== "herdr" || this.#dismissedSpaces.has(project.id))
+    if (!this.canCheckRestoredSpace(project) || !project.host || project.origin.kind !== "herdr")
       return undefined;
     const saved = this.#restoredProjects.get(project.id);
-    if (saved?.host !== host) return undefined;
-    const link = this.#state.hostLinks.get(host);
-    if (this.hostLinks && link?.kind !== "connected") return undefined;
-    const state = this.inventory?.state(host);
-    const view = state?.view;
-    if (
-      !view ||
-      state?.error ||
-      state?.scanning ||
-      view.scanning ||
-      view.failure ||
-      view.scannedMs === null ||
-      state?.confirmedScanMs !== view.scannedMs ||
-      view.skipped !== 0
-    )
-      return undefined;
-    const herdr = view.runtimes.find((r) => r.kind === "herdr");
     const space = project.origin.space;
+    const view = this.inventory?.inventoryForMissingSpace(project.host, space);
     if (
-      herdr?.state !== "running" ||
-      view.spaces.some((s) => s.space === space) ||
-      view.sessions.some(
-        (s) => s.runtime === "herdr" && (s.metadataUnavailable || s.space === space),
-      )
-    )
-      return undefined;
-    if (
-      link?.kind === "connected" &&
-      link.observedMs != null &&
-      (herdr.observedMs ?? view.scannedMs) < link.observedMs
+      !saved ||
+      !view ||
+      view.skipped !== 0 ||
+      view.sessions.some((s) => s.runtime === "herdr" && s.space === space)
     )
       return undefined;
     if (!view.runtimes.some((r) => r.kind === "tmux" && r.state === "running")) return [];
@@ -2243,23 +2218,31 @@ export class AppShell {
   /** Start stays open while Restore session opens tabs and decides its outcome. */
   #keepStart = false;
 
-  finishRestorePath(): void {
+  #replaceRestoredFolder(
+    pane: PaneId,
+    spec: Extract<SessionSpec, { kind: "local" | "host" }> & { folder: string },
+  ): void {
+    this.workspace.setPaneTabFolder(pane, spec.folder);
+    const opening = this.#openingSaved;
+    this.#openingSaved = true;
+    try {
+      this.workspace.replacePane(pane, spec);
+    } finally {
+      this.#openingSaved = opening;
+    }
+  }
+
+  finishRestorePath(confirmed = false): void {
     const repair = this.#state.restorePath;
     this.#set({ ...this.#state, restorePath: undefined });
-    if (!repair) return;
+    if (!repair || !confirmed) return;
     const saved = this.projects.getSnapshot().projects.find((p) => p.id === repair.project.id);
-    if (saved && saved.host === repair.project.host && saved.path !== repair.project.path) {
-      const terminal = this.workspace.terminal(repair.pane);
-      const spec = terminal?.spec;
-      if (
-        (spec?.kind === "local" || spec?.kind === "host") &&
-        spec.folder !== undefined &&
-        saved.path !== null
-      ) {
-        this.workspace.setPaneTabFolder(repair.pane, saved.path);
-        this.workspace.replacePane(repair.pane, { ...spec, folder: saved.path });
-      } else terminal?.retry();
-    }
+    if (!saved?.path || saved.host !== repair.project.host) return;
+    const terminal = this.workspace.terminal(repair.pane);
+    const spec = terminal?.spec;
+    if ((spec?.kind === "local" || spec?.kind === "host") && spec.folder !== undefined) {
+      this.#replaceRestoredFolder(repair.pane, { ...spec, folder: saved.path });
+    } else terminal?.retry();
   }
 
   /**
@@ -2418,6 +2401,9 @@ export class AppShell {
             return {
               ...spec,
               project: placement.project,
+              ...(tabFolder == null && placement.project !== HOME_PROJECT
+                ? { restoreProjectFolder: true }
+                : {}),
               ...(tabFolder != null ? { folder: tabFolder } : {}),
             };
           }
@@ -3598,9 +3584,10 @@ export class AppShell {
   }
 
   #syncHostLinks(): void {
-    if (!this.hostLinks) return;
     const hosts = this.hosts.getSnapshot().view.hosts;
     const activeIds = new Set(hosts.filter((h) => h.protocol === "ssh").map((h) => h.id));
+    this.inventory?.sync([...activeIds]);
+    if (!this.hostLinks) return;
     for (const [id, unsub] of this.#linkUnsubs) {
       if (!activeIds.has(id)) {
         unsub();

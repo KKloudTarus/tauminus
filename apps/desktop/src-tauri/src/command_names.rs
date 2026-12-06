@@ -12,6 +12,7 @@ const COMMANDS: &[&str] = &[
     "preflight_run",
     "inventory_get",
     "inventory_scan",
+    "inventory_herdr_spaces",
     "inventory_sessions_get",
     "inventory_set_mapping",
     "host_default_shell_set",

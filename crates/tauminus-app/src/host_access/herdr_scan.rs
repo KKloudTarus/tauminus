@@ -32,6 +32,23 @@ const HELLO: &str =
 const LIST: &str =
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"terminal.list\",\"params\":{\"all\":false}}\n";
 
+/// The v0.1.18 desktop window's model, including spaces containing only mods.
+pub(super) fn desktop_spaces(bytes: &[u8]) -> Option<Vec<String>> {
+    #[derive(Deserialize)]
+    struct World {
+        spaces: Vec<Space>,
+    }
+    #[derive(Deserialize)]
+    struct Space {
+        id: String,
+    }
+    let world: World = serde_json::from_slice(bytes).ok()?;
+    if world.spaces.iter().any(|space| space.id.is_empty()) {
+        return None;
+    }
+    Some(world.spaces.into_iter().map(|space| space.id).collect())
+}
+
 pub(super) async fn scan_herdr(
     host: &HostId,
     connection: &Arc<dyn SshConnection>,

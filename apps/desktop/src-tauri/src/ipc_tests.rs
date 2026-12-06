@@ -1468,7 +1468,23 @@ fn ssh_project_folder_is_resolved_from_the_selected_saved_host() {
         path
     );
     assert!(web.target.session.folder.is_none());
+    let mut saved = in_project(&web, "api").unwrap();
+    crate::ssh::restore_folder(&mut saved, None).unwrap();
+    saved.target.session.command = Some("start-agent".into());
+    assert_eq!(
+        crate::ssh::restore_folder(&mut saved, None)
+            .unwrap_err()
+            .code,
+        crate::ipc::ErrorCode::FolderUnavailable
+    );
     let windows = login("windows");
+    let mut windows_project = in_project(&windows, "reports").unwrap();
+    assert_eq!(
+        crate::ssh::restore_folder(&mut windows_project, None)
+            .unwrap_err()
+            .code,
+        crate::ipc::ErrorCode::FolderUnavailable
+    );
     assert!(
         in_project(&windows, "reports")
             .unwrap()
