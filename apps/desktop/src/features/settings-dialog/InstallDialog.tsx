@@ -187,7 +187,11 @@ export function InstallDialog({
     (requested = operation) => {
       client.plan(host, runtime, requested).then(
         (reply) => {
-          if (!alive.current) return;
+          if (!alive.current) {
+            if (reply.kind === "offered")
+              void client.postpone(host, reply.plan.id).catch(() => undefined);
+            return;
+          }
           setView(
             reply.kind === "offered"
               ? { step: "review", plan: reply.plan }
@@ -591,7 +595,7 @@ function Running({ view, quiet }: { view: Extract<View, { step: "running" }>; qu
 function Ended({ status, unidentified }: { status: InstallStatusView; unidentified: boolean }) {
   const outcome = status.outcome;
   if (!outcome) return null;
-  if (status.ready) return <output>{outcome.message}</output>;
+  if (status.ready || !outcome.retry) return <output>{outcome.message}</output>;
   return (
     <div role="alert">
       <p>{outcome.message}</p>
@@ -692,7 +696,7 @@ function Footer({
       </>
     );
   }
-  if (view.step === "ended" && !view.status.ready && !unidentified) {
+  if (view.step === "ended" && view.status.outcome?.retry && !unidentified) {
     return (
       <>
         <Button onClick={onClose}>Close</Button>

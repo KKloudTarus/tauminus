@@ -42,6 +42,8 @@ struct Document {
 #[serde(remote = "TmuxPackage")]
 struct Package {
     #[serde(default)]
+    server_version: Option<String>,
+    #[serde(default)]
     last_version: Option<String>,
     source: Option<String>,
     permission: Option<String>,
@@ -228,6 +230,7 @@ mod tests {
         let store = StateInventory::new(state.clone());
         let inventory = HostInventory {
             tmux_package: Some(TmuxPackage {
+                server_version: Some("3.1".into()),
                 last_version: Some("3.4".into()),
                 source: Some("apt-get".into()),
                 installed: Some("3.4-1".into()),

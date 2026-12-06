@@ -430,9 +430,9 @@ pub(super) fn tmux_command<'a>(
 }
 
 /// Lists the running default server's version, in the same private socket directory as a
-/// session scan. list-sessions never starts a server.
+/// session scan. Query the server directly, including when it has no sessions.
 pub(crate) fn server_version_request() -> ExecRequest {
-    let mut request = tmux_request(Wire::Listing, ["list-sessions", "-F", "#{version}"]);
+    let mut request = tmux_request(Wire::Listing, ["display-message", "-p", "#{version}"]);
     request.live_only = true;
     request
 }
@@ -440,6 +440,15 @@ pub(crate) fn server_version_request() -> ExecRequest {
 pub(crate) enum ServerVersion {
     Stopped,
     Running(String),
+}
+
+impl ServerVersion {
+    pub(crate) fn running(&self) -> Option<&str> {
+        match self {
+            Self::Running(version) => Some(version),
+            Self::Stopped => None,
+        }
+    }
 }
 
 pub(crate) fn read_server_version(output: &ExecOutput) -> Option<ServerVersion> {
@@ -456,9 +465,9 @@ pub(crate) fn read_server_version(output: &ExecOutput) -> Option<ServerVersion> 
         || version.len() > 32
         || !version
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
         || TmuxVersion::parse(version).is_none()
-        || !lines.all(|s| s.trim_end_matches('\r') == version)
+        || lines.next().is_some()
     {
         return None;
     }
@@ -713,9 +722,9 @@ mod tests {
     }
 
     #[test]
-    fn server_version_requires_agreement_and_a_complete_reply() {
+    fn server_version_requires_one_valid_server_reply() {
         assert!(
-            matches!(read_server_version(&reply("3.3a\n3.3a\n", Some(0))), Some(ServerVersion::Running(v)) if v == "3.3a")
+            matches!(read_server_version(&reply("3.3a\n", Some(0))), Some(ServerVersion::Running(v)) if v == "3.3a")
         );
         assert!(matches!(
             read_server_version(&reply(

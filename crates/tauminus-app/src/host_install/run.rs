@@ -81,7 +81,7 @@ pub(super) fn publication(
     }
 }
 
-async fn checked_server(
+pub(super) async fn checked_server(
     host: &HostRef,
     lease: &InstallLease,
 ) -> Option<crate::host_access::ServerVersion> {
@@ -113,6 +113,52 @@ fn verified_runtime(
         }
     }
     verdict(inventory)
+}
+
+fn server_publication(
+    failure: Option<(FailCause, Option<i32>)>,
+    binary: &Verified,
+    server: Option<&crate::host_access::ServerVersion>,
+) -> Publication {
+    let mut result = publication(failure, binary);
+    if let Outcome::Succeeded { version } = &result.outcome
+        && let Some(crate::host_access::ServerVersion::Running(server)) = server
+        && TmuxVersion::parse(server).is_some_and(|v| v < TmuxVersion::MIN)
+    {
+        result.outcome = Outcome::ServerTooOld {
+            version: version.clone(),
+            server: server.clone(),
+        };
+    }
+    result
+}
+
+fn log_verification(
+    outcome: &Outcome,
+    claimed: &Claimed,
+    server: Option<&crate::host_access::ServerVersion>,
+    events: &dyn InstallEvents,
+) {
+    if let Outcome::Succeeded { version }
+    | Outcome::TooOld { version }
+    | Outcome::ServerTooOld { version, .. } = outcome
+    {
+        if let Some(update) = &claimed.plan.update {
+            let server_note = match server {
+                Some(crate::host_access::ServerVersion::Running(version)) => {
+                    format!("The running tmux server reports {version}.")
+                }
+                _ => "No default tmux server is running.".to_owned(),
+            };
+            let line = locked(&claimed.log).note(&format!(
+                "Verified package tmux {}. {server_note}",
+                update.candidate
+            ));
+            events.log(&line);
+        }
+        let line = locked(&claimed.log).note(&format!("Verified tmux {version}"));
+        events.log(&line);
+    }
 }
 
 /// What the check right before a command decides.
@@ -472,16 +518,17 @@ impl HostInstalls {
         } else {
             Some(crate::host_access::ServerVersion::Stopped)
         };
-        let checked_verdict = |inventory: &HostInventory| {
-            verified_runtime(
+        let result = |inventory: &HostInventory| {
+            let verified = verified_runtime(
                 inventory,
                 plan,
                 package.as_ref().and_then(|p| p.as_ref().ok()),
                 server.is_some(),
-            )
+            );
+            server_publication(failure, &verified, server.as_ref())
         };
         let decide = |inventory: &mut HostInventory| {
-            let decided = publication(failure, &checked_verdict(inventory));
+            let decided = result(inventory);
             if !decided.publish {
                 return false;
             }
@@ -492,6 +539,14 @@ impl HostInstalls {
                     slot.committing = true;
                     if let Some(package) = &package {
                         dependencies::record_package(inventory, package, at);
+                        if plan.update.is_some()
+                            && let Some(package) = inventory.tmux_package.as_mut()
+                        {
+                            package.server_version = server
+                                .as_ref()
+                                .and_then(crate::host_access::ServerVersion::running)
+                                .map(str::to_owned);
+                        }
                     }
                     true
                 }
@@ -526,29 +581,13 @@ impl HostInstalls {
                 });
             }
         };
-        let decided = publication(failure, &checked_verdict(&inventory));
+        let decided = result(&inventory);
         if !decided.publish {
             // Diagnosis only: what the fresh probe saw is in the log, and nothing is stored.
             let line = locked(&claimed.log).note(diagnosis(&verdict(&inventory)));
             events.log(&line);
         }
-        if let Outcome::Succeeded { version } | Outcome::TooOld { version } = &decided.outcome {
-            if let Some(update) = &plan.update {
-                let server_note = match &server {
-                    Some(crate::host_access::ServerVersion::Running(version)) => {
-                        format!("The running tmux server reports {version}.")
-                    }
-                    _ => "No default tmux server is running.".to_owned(),
-                };
-                let line = locked(&claimed.log).note(&format!(
-                    "Verified package tmux {}. {server_note}",
-                    update.candidate
-                ));
-                events.log(&line);
-            }
-            let line = locked(&claimed.log).note(&format!("Verified tmux {version}"));
-            events.log(&line);
-        }
+        log_verification(&decided.outcome, claimed, server.as_ref(), events);
         decided.outcome
     }
 

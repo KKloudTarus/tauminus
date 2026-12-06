@@ -255,6 +255,7 @@ fn refusal_view(refused: Refused) -> RefusalView {
 fn outcome_view(view: tauminus_app::host_install::OutcomeView) -> OutcomeView {
     let (kind, exit, version) = match &view.outcome {
         Outcome::Succeeded { version } => ("succeeded", None, Some(version.clone())),
+        Outcome::ServerTooOld { version, .. } => ("serverTooOld", None, Some(version.clone())),
         Outcome::TooOld { version } => ("tooOld", None, Some(version.clone())),
         Outcome::CheckFailed => ("checkFailed", None, None),
         Outcome::Failed { exit, .. } => ("failed", *exit, None),

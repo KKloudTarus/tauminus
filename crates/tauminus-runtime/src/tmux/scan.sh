@@ -15,13 +15,15 @@ sock="${TMUX_TMPDIR:-/tmp}/tmux-$uid/default"
 nl=$(printf '\n_'); nl=${nl%_}
 exec 3>&1
 out=$( { tmux -u -S "$sock" \
-  list-sessions -F 'S #{pid} #{start_time} #{session_id} #{session_created} #{session_windows} #{session_attached} #{session_name}' ';' \
-  list-sessions -F 'D #{session_id} #{session_path}' ';' \
-  display-message -p '=W=' ';' \
-  list-windows -a -F 'W #{session_id} #{window_id} #{window_index} #{window_panes} #{window_name}' ';' \
-  display-message -p '=P=' ';' \
-  list-panes -a -F 'P #{session_id} #{window_id} #{window_index} #{pane_index} #{pane_id} #{pane_pid} #{pane_dead} #{pane_current_path}' ';' \
-  list-panes -a -F 'Q #{pane_id} #{pane_start_path}' >&3 2>&4
+  if-shell -F '#{==:#{server_sessions},0}' \
+    "display-message -p 'E #{server_sessions} #{pid}'" \
+    "list-sessions -F 'S #{pid} #{start_time} #{session_id} #{session_created} #{session_windows} #{session_attached} #{session_name}' ; \
+    list-sessions -F 'D #{session_id} #{session_path}' ; \
+    display-message -p '=W=' ; \
+    list-windows -a -F 'W #{session_id} #{window_id} #{window_index} #{window_panes} #{window_name}' ; \
+    display-message -p '=P=' ; \
+    list-panes -a -F 'P #{session_id} #{window_id} #{window_index} #{pane_index} #{pane_id} #{pane_pid} #{pane_dead} #{pane_current_path}' ; \
+    list-panes -a -F 'Q #{pane_id} #{pane_start_path}'" >&3 2>&4
   printf '\nrc=%s\n' "$?"; } 4>&1 | head -c 600 )
 exec 3>&-
 rc=${out##*rc=}

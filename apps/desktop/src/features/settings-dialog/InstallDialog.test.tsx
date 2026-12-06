@@ -265,6 +265,49 @@ describe("InstallDialog", () => {
     }
   });
 
+  it("withdraws a late offer when the user closes a loading review", async () => {
+    const installs = new FakeInstalls();
+    const gate = deferred();
+    const make = installs.plan.bind(installs);
+    const planning = vi.spyOn(installs, "plan").mockImplementation(async (...args) => {
+      await gate.promise;
+      return make(...args);
+    });
+    const { view, onClose } = open(installs);
+    await expect.poll(() => planning.mock.calls.length).toBe(1);
+    await page.getByRole("button", { name: "Close", exact: true }).last().click();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await (await view).unmount();
+    gate.release();
+    await expect.poll(() => callsOf(installs, "postpone")).toEqual(["postpone h1 plan-1"]);
+    expect((await installs.status("h1")).phase).toBe("idle");
+  });
+
+  it("keeps the package result visible without a Retry when only the live server is too old", async () => {
+    const installs = new FakeInstalls();
+    const offer = await installs.plan("h1", "tmux", "update");
+    if (offer.kind !== "offered") throw new Error("Missing update plan");
+    const saved = await installs.status("h1");
+    const description =
+      "tmux 3.4 was installed. Existing sessions are still running on server 3.1.";
+    vi.spyOn(installs, "status").mockResolvedValue({
+      ...saved,
+      phase: "ended",
+      ready: false,
+      outcome: {
+        kind: "serverTooOld",
+        message: description,
+        version: "3.4",
+        exit: null,
+        retry: false,
+      },
+    });
+    open(installs);
+    await expect.element(page.getByText(description)).toBeVisible();
+    expect(page.getByRole("button", { name: "Retry" }).query()).toBeNull();
+    await expect.element(page.getByRole("button", { name: "Done" })).toBeVisible();
+  });
+
   it("closes a result and frees the slot, and withdraws an offer on Cancel", async () => {
     const installs = new FakeInstalls();
     const { onClose } = open(installs);

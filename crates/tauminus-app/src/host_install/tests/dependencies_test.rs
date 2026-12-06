@@ -218,3 +218,79 @@ async fn postpone_releases_only_the_same_unclaimed_offer() {
     );
     assert_eq!(r.installs.status(&r.web).phase, PhaseName::Running);
 }
+
+#[tokio::test]
+async fn a_check_retires_only_an_unclaimed_offer_on_the_old_endpoint_or_past_its_expiry() {
+    for repointed in [true, false] {
+        let r = rig(FACTS_APT_USER).checked().await;
+        let offer = r.plan().await.unwrap();
+        if repointed {
+            *locked(&r.bind.0) = Some("b2".into());
+            *locked(&r.leases.binding) = Some("b2".into());
+        } else {
+            r.clock.0.fetch_add(PLAN_TTL_MS + 1, Ordering::SeqCst);
+        }
+        assert!(r.installs.check_dependencies(&r.web).await.is_ok());
+        assert_eq!(r.installs.status_now(&r.web).await.phase, PhaseName::Idle);
+        assert_eq!(
+            r.installs.postpone(&r.web, &offer.id),
+            Err(Refusal::PlanGone)
+        );
+    }
+    let r = rig(FACTS_APT_USER).checked().await;
+    let expired = r.plan().await.unwrap();
+    r.clock.0.fetch_add(PLAN_TTL_MS + 1, Ordering::SeqCst);
+    assert_eq!(r.installs.status_now(&r.web).await.phase, PhaseName::Idle);
+    assert_eq!(
+        r.installs.postpone(&r.web, &expired.id),
+        Err(Refusal::PlanGone)
+    );
+    let offered = r.plan().await.unwrap();
+    let _run = r.installs.claim(&r.web, &offered.id, None).unwrap();
+    *locked(&r.bind.0) = Some("b2".into());
+    *locked(&r.leases.binding) = Some("b2".into());
+    assert_eq!(
+        r.installs.check_dependencies(&r.web).await.unwrap_err(),
+        Refusal::InProgress
+    );
+    assert_eq!(r.installs.status(&r.web).phase, PhaseName::Running);
+}
+
+#[tokio::test]
+async fn an_updated_binary_does_not_make_the_existing_old_server_ready() {
+    let r = rig(&facts("3.4-1", "3.4-2", "newer"));
+    r.host.set_runtimes(Ok(TMUX_34));
+    *locked(&r.host.server) = "3.1c\n".into();
+    r.installs.check_dependencies(&r.web).await.unwrap();
+    let plan = r
+        .installs
+        .update_plan(&r.web, InstallRuntime::Tmux)
+        .await
+        .unwrap();
+    let host = Arc::downgrade(&r.host);
+    r.host.on_step(move |args| {
+        if args.iter().any(|a| a == "--only-upgrade") {
+            host.upgrade()
+                .unwrap()
+                .set_facts(&facts("3.4-2", "3.4-2", "equal"));
+        }
+        Reply::Exit(0, "")
+    });
+    let end = r.run(&plan.id).await.unwrap();
+    assert!(!end.ready);
+    let outcome = end.outcome.unwrap();
+    assert!(matches!(outcome.outcome, Outcome::ServerTooOld { .. }));
+    assert!(outcome.message.contains("3.4") && outcome.message.contains("3.1c"));
+    assert!(!outcome.retry);
+    let saved = r.installs.dependency_inventory(&r.web).await.unwrap();
+    assert!(saved.tmux_control().needs_update);
+    assert_eq!(
+        dependencies(&saved)[0].status,
+        DependencyStatus::Unsupported
+    );
+    r.installs.dismiss(&r.web).unwrap();
+    *locked(&r.host.server) = "3.4\n".into();
+    let checked = r.installs.check_dependencies(&r.web).await.unwrap();
+    assert_eq!(dependencies(&checked)[0].status, DependencyStatus::UpToDate);
+    assert!(!checked.tmux_control().needs_update);
+}

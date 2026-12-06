@@ -77,6 +77,8 @@ pub struct ProbeResult {
 /// Last read of the tmux package database and the user's installation authority.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TmuxPackage {
+    /// Version reported by the running default server at the dependency check.
+    pub server_version: Option<String>,
     pub last_version: Option<String>,
     pub source: Option<String>,
     pub permission: Option<String>,
@@ -161,6 +163,19 @@ impl HostInventory {
         };
         if version < crate::TmuxVersion::MIN {
             return Self::capability(true, false, "tmux control mode requires tmux 3.2 or later");
+        }
+        if self
+            .tmux_package
+            .as_ref()
+            .and_then(|p| p.server_version.as_deref())
+            .and_then(crate::TmuxVersion::parse)
+            .is_some_and(|v| v < crate::TmuxVersion::MIN)
+        {
+            return Self::capability(
+                true,
+                false,
+                "the running tmux server requires version 3.2 or later",
+            );
         }
         Self::capability(
             false,

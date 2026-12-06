@@ -268,6 +268,25 @@ impl Drop for Isolated {
 }
 
 #[tokio::test]
+async fn the_real_scan_keeps_an_empty_running_server_distinct_from_no_server() {
+    if !tmux_installed() {
+        skip("tmux is not installed");
+        return;
+    }
+    let mut tmux = Isolated::new();
+    let work = tmux.dir("empty");
+    let id = tmux.session("last", &work).await;
+    tmux.tmux(&["set-option", "-s", "exit-empty", "off"]).await;
+    tmux.tmux(&["kill-session", "-t", &id]).await;
+    let output = run_script("/usr/bin:/bin", tmux.scratch.path()).await;
+    tmux.tmux(&["set-option", "-s", "exit-empty", "on"]).await;
+    let facts = parse(&output).unwrap();
+    assert_eq!(facts.runtimes[0].state, RuntimeState::Running);
+    assert_eq!(facts.sessions.len(), 0);
+    assert_eq!(facts.skipped, 0);
+}
+
+#[tokio::test]
 async fn a_real_tmux_with_odd_names_and_splits_reads_into_sessions_windows_and_panes() {
     if !tmux_installed() {
         skip("tmux is not installed");
@@ -280,7 +299,7 @@ async fn a_real_tmux_with_odd_names_and_splits_reads_into_sessions_windows_and_p
     let build = tmux.session("build", &api).await;
     let tabbed = tmux.session("tab\there", &notes).await;
     tmux.session("quote\"s'", &notes).await;
-    tmux.session("dự án", &api).await;
+    tmux.session("dá»± Ã¡n", &api).await;
     tmux.session(&long, &api).await;
     tmux.session("bell\u{7}", &api).await;
     tmux.tmux(&[
@@ -323,7 +342,7 @@ async fn a_real_tmux_with_odd_names_and_splits_reads_into_sessions_windows_and_p
         .map(|s| s.session.name.as_str())
         .collect();
     assert!(
-        names.contains(&"build") && names.contains(&"dự án"),
+        names.contains(&"build") && names.contains(&"dá»± Ã¡n"),
         "{names:?}"
     );
     // tmux writes the tab as an escape, which is plain text here.

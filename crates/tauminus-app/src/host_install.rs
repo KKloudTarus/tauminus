@@ -455,6 +455,9 @@ fn verdict(inventory: &HostInventory) -> Verified {
 fn outcome_message(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Succeeded { version } => format!("tmux {version} is installed and checked."),
+        Outcome::ServerTooOld { version, server } => format!(
+            "tmux {version} was installed. Existing sessions are still running on server {server}. Control mode requires server 3.2 or later."
+        ),
         Outcome::TooOld { version } => format!(
             "tmux {version} was installed, which is older than 3.2. Tabs that use control mode stay off."
         ),
@@ -746,6 +749,19 @@ impl HostInstalls {
     /// interruption on another endpoint is named, and leaves the host's own state alone.
     pub async fn status_now(&self, host: &HostRef) -> StatusView {
         let current = self.preflight.current_binding(host).await;
+        {
+            let mut slots = locked(&self.slots);
+            if let Some(slot) = slots.get_mut(host)
+                && matches!(slot.phase, Phase::Offered { .. })
+                && slot
+                    .plan
+                    .as_ref()
+                    .is_some_and(|p| self.clock.unix_ms().saturating_sub(p.built_ms) > PLAN_TTL_MS)
+            {
+                slot.phase = Phase::Idle;
+                slot.plan = None;
+            }
+        }
         self.status_for(host, current.as_ref(), None)
     }
 

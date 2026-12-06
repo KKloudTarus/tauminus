@@ -59,6 +59,7 @@ enum Seen {
 type StepTable = Arc<dyn Fn(&[String]) -> Reply + Send + Sync>;
 
 struct Host {
+    server: Mutex<String>,
     facts: Mutex<String>,
     runtimes: Mutex<Result<String, ExecError>>,
     steps: Mutex<StepTable>,
@@ -173,6 +174,7 @@ fn cut(code: i32, text: &str, cap: usize, streamed: bool) -> ExecOutput {
 impl Host {
     fn new(facts: &str) -> Arc<Self> {
         Arc::new(Self {
+            server: Mutex::new("3.3a\n".into()),
             facts: Mutex::new(facts.to_owned()),
             runtimes: Mutex::new(Ok(String::new())),
             steps: Mutex::new(Arc::new(|_| Reply::Exit(0, "ok\n"))),
@@ -462,7 +464,7 @@ impl Host {
             }
             Seen::Probe(group) => {
                 if group == "server-version" {
-                    return Ok(done(0, "3.3a\n3.3a\n"));
+                    return Ok(done(0, &locked(&self.server)));
                 }
                 if group == "runtimes" {
                     let gate = locked(&self.probe_gate).clone();

@@ -62,7 +62,7 @@ fn dependency(inventory: &HostInventory, id: &'static str) -> HostDependency {
     let probe = inventory.probe(if runtime { "runtimes" } else { id });
     let binary = probe.and_then(|p| p.data.iter().find(|d| d.name == name));
     let version = binary.and_then(|d| d.version.clone());
-    let mut status = match probe.map(|p| p.status) {
+    let status = match probe.map(|p| p.status) {
         Some(CheckStatus::Failed) => S::CheckFailed,
         Some(CheckStatus::Unsupported) => S::Unsupported,
         Some(CheckStatus::NotFound | CheckStatus::Found) if binary.is_none() => S::NotInstalled,
@@ -107,6 +107,14 @@ fn dependency(inventory: &HostInventory, id: &'static str) -> HostDependency {
         }
         return row;
     }
+    tmux_dependency(inventory, row)
+}
+
+fn tmux_dependency(inventory: &HostInventory, mut row: HostDependency) -> HostDependency {
+    use DependencyStatus as S;
+    let mut status = row.status;
+    let probe = inventory.probe("runtimes");
+    let installed = probe.is_some_and(|p| p.data.iter().any(|d| d.name == "tmux"));
     row.compatibility = match verdict(inventory) {
         Verified::Current(_) => Some("Meets tmux 3.2 minimum.".into()),
         Verified::TooOld(_) => Some("Control mode requires tmux 3.2 or later.".into()),
@@ -137,7 +145,7 @@ fn dependency(inventory: &HostInventory, id: &'static str) -> HostDependency {
         row.reason = row.reason.or_else(|| package.reason.clone());
     } else if package_current {
         row.reason.clone_from(&package.reason);
-        if binary.is_some() {
+        if installed {
             status = match package.newer {
                 Some(true) => S::UpdateAvailable,
                 Some(false) if matches!(verdict(inventory), Verified::TooOld(_)) => S::Unsupported,
@@ -155,7 +163,23 @@ fn dependency(inventory: &HostInventory, id: &'static str) -> HostDependency {
         }
     }
     row.status = status;
+    if let Some(server) = &package.server_version {
+        show_server(&mut row, server);
+    }
     row
+}
+
+fn show_server(row: &mut HostDependency, server: &str) {
+    let binary = row.version.as_deref().unwrap_or("unknown");
+    row.compatibility = Some(format!(
+        "Installed tmux {binary}. Running server {server}. Control mode requires tmux 3.2 or later."
+    ));
+    if TmuxVersion::parse(server).is_some_and(|v| v < TmuxVersion::MIN)
+        && row.status == DependencyStatus::UpToDate
+    {
+        row.status = DependencyStatus::Unsupported;
+        row.reason = Some("The package is current. The running server predates tmux 3.2; its sessions are still active.".into());
+    }
 }
 
 fn checks_candidate(manager: PackageManager) -> bool {
@@ -200,6 +224,7 @@ fn package_facts(facts: &HostFacts, at: i64) -> TmuxPackage {
     });
     TmuxPackage {
         last_version: None,
+        server_version: None,
         source: if manual {
             Some("Manual installation".into())
         } else if packaged || facts.tmux.is_empty() {
@@ -313,24 +338,39 @@ impl HostInstalls {
     }
 
     pub async fn check_dependencies(&self, host: &HostRef) -> Result<HostInventory, Refusal> {
-        {
-            let mut slots = locked(&self.slots);
-            let slot = slots.entry(host.clone()).or_insert_with(Slot::new);
-            if slot.checking
-                || slot.phase.holds_slot()
-                || matches!(slot.phase, Phase::Offered { .. })
-            {
-                return Err(Refusal::InProgress);
-            }
-            slot.checking = true;
-        }
-        let _check = Check(self, host);
-        let at = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
+        // Resolve the endpoint outside the slot lock. A newly offered plan which won
+        // that race belongs to another review and must not be withdrawn.
+        let before = locked(&self.slots).get(host).and_then(|s| s.plan.clone());
         let attempted = self
             .preflight
             .current_binding(host)
             .await
             .ok_or(Refusal::HostChanged)?;
+        {
+            let mut slots = locked(&self.slots);
+            let slot = slots.entry(host.clone()).or_insert_with(Slot::new);
+            if slot.checking || slot.phase.holds_slot() {
+                return Err(Refusal::InProgress);
+            }
+            if let Phase::Offered { binding, .. } = &slot.phase {
+                if !before
+                    .as_ref()
+                    .zip(slot.plan.as_ref())
+                    .is_some_and(|(old, new)| Arc::ptr_eq(old, new))
+                    || binding == &attempted
+                        && slot.plan.as_ref().is_some_and(|p| {
+                            self.clock.unix_ms().saturating_sub(p.built_ms) <= PLAN_TTL_MS
+                        })
+                {
+                    return Err(Refusal::InProgress);
+                }
+                slot.phase.apply(Event::Cancel)?;
+                slot.plan = None;
+            }
+            slot.checking = true;
+        }
+        let _check = Check(self, host);
+        let at = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
         let Ok(lease) = self.leases.lease(host).await else {
             return self
                 .preflight
@@ -351,6 +391,12 @@ impl HostInstalls {
         } else {
             Err(Refusal::NoMethod)
         };
+        let probe_server = result.as_ref().is_ok_and(|facts| !facts.tmux.is_empty());
+        let server = if probe_server {
+            run::checked_server(host, &lease).await
+        } else {
+            None
+        };
         self.preflight
             .run_gated(
                 host,
@@ -359,7 +405,21 @@ impl HostInstalls {
                 lease.binding,
                 &*lease.exec,
                 &|inventory| {
+                    let prior_server = inventory
+                        .tmux_package
+                        .as_ref()
+                        .and_then(|p| p.server_version.clone());
                     record_package(inventory, &result, at);
+                    if let Some(package) = inventory.tmux_package.as_mut() {
+                        if let Some(server) = &server {
+                            package.server_version = server.running().map(str::to_owned);
+                        } else if probe_server {
+                            package.server_version = prior_server;
+                            package.failed = true;
+                            package.reason =
+                                Some("Could not verify the running tmux server.".into());
+                        }
+                    }
                     true
                 },
             )
@@ -379,6 +439,7 @@ impl HostInstalls {
         let cached = inventory.tmux_package.as_ref().ok_or(Refusal::NeedsCheck)?;
         let mut now = package_facts(facts, cached.checked_ms);
         now.last_version.clone_from(&cached.last_version);
+        now.server_version.clone_from(&cached.server_version);
         if !checks_candidate(manager) || now.reason.is_some() {
             return Err(Refused {
                 refusal: Refusal::NoMethod,
