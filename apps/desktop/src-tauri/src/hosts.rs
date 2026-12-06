@@ -940,11 +940,12 @@ pub(crate) async fn host_test(
     }
     let mut draft = draft_of(book, host).await?;
     apply_limits(limits.unwrap_or_default(), &mut draft.target.tuning)?;
-    // Before the credentials are read: an identity waiting for review
-    // reads nothing of the vault.
-    if let Some(identity) = &draft.identity {
-        gate.check_identity(identity.as_str()).await?;
-    }
+    // Before the credentials are read or anything is dialled, as every login
+    // does: a saved host that waits for a review, or an identity that does,
+    // reads nothing of the vault and reaches nothing. A host not saved yet
+    // has nothing noted.
+    gate.check_with(book, &draft.host, draft.identity.as_ref())
+        .await?;
     let login = tauminus_app::Login::for_draft(draft, &vault)
         .await
         .map_err(|error| match error {

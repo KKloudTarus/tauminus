@@ -982,6 +982,23 @@ fn held_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str) {
     assert_eq!(recorded, json!("dropped"));
 }
 
+/// Check environment on a saved host waiting for review: refused before a
+/// credential is read or a connection is tried.
+fn check_environment_refused_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str) {
+    let checked = call(
+        b,
+        "host_test",
+        json!({
+            "host": {"id": host, "label": "db", "address": "db.internal"},
+            "limits": null,
+            "replace": null,
+            "onPrompt": "__CHANNEL__:1"
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(checked["code"], "needs_review", "{checked}");
+}
+
 /// A project command on a host waiting for review: refused when it logs in
 /// to look at the folder, before any connection is made.
 fn project_refused_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str) {
@@ -1046,6 +1063,7 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     )
     .unwrap_err();
     assert_eq!(login["code"], "needs_review", "{login}");
+    check_environment_refused_until_reviewed(&b, &host);
     project_refused_until_reviewed(&b, &host);
     held_until_reviewed(&b, &host);
     let page = call(&b, "sync_reviews", json!({})).unwrap();
