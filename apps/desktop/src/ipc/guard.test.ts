@@ -41,6 +41,7 @@ function approval(id: string, patch: Partial<ApprovalView> = {}): ApprovalView {
     run: "7",
     id,
     revision: "3",
+    confirmRequired: false,
     agent: "0123456789abcdef0123456789abcdef",
     session: null,
     cwd: "/srv",
@@ -57,33 +58,33 @@ const offer: InstallOfferView = {
   account: "1000",
   path: "/home/a/.local/share/tauminus/guard/0.5.0/tauminus-guard",
   steps: [],
-  confirmName: "web",
-  policyRevision: "4",
+  confirmRequired: true,
+  digest: "cd".repeat(32),
   update: false,
 };
 
 describe("the guard requests", () => {
-  it("builds the install request from the offer as it was shown, and the typed name", () => {
+  it("builds the install request from the digest of the offer as it was shown, and the typed name", () => {
     expect(installRequest("web", offer, "web")).toEqual({
       hostId: "web",
-      version: "0.5.0",
-      sha256: "ab".repeat(32),
-      account: "1000",
-      path: offer.path,
-      policyRevision: "4",
+      digest: "cd".repeat(32),
       confirmName: "web",
     });
     expect(installRequest("web", offer).confirmName).toBeNull();
+    // The offer holds no name to echo, only that one is wanted.
+    expect(JSON.stringify(offer)).not.toContain('"web"');
   });
 
-  it("answers an approval under the run, the id and the revision it named", () => {
+  it("answers an approval under the run, the id and the revision it named, with the typed name for an Allow", () => {
     expect(replyTo(approval("9", { revision: "5" }), "deny")).toEqual({
       hostId: "web",
       run: "7",
       id: "9",
       revision: "5",
       decision: "deny",
+      confirmName: null,
     });
+    expect(replyTo(approval("9"), "allow", "prod-db").confirmName).toBe("prod-db");
   });
 
   it("names a call by host, run and id, so two runs never share a name", () => {
@@ -207,6 +208,11 @@ describe("tauriGuard", () => {
     channel?.onmessage({ kind: "request", approval: approval("3") });
     expect(first).toHaveLength(3);
     expect(second).toHaveLength(4);
+
+    // A ping shows the channel is alive and is told to nobody.
+    const heard = second.length;
+    channel?.onmessage({ kind: "alive" });
+    expect(second).toHaveLength(heard);
 
     // The backend dropped the subscription: listeners hear it, and the next
     // listener opens another stream.

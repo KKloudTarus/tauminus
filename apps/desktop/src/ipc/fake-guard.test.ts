@@ -49,7 +49,7 @@ it("offers the install of a host with no helper, with the reason and the action"
     code: "not-installed",
     action: "install",
   });
-  expect(await offer()).toMatchObject({ sha256: SHA256, update: false, confirmName: null });
+  expect(await offer()).toMatchObject({ sha256: SHA256, update: false, confirmRequired: false });
 });
 
 it("offers an update when an older helper is there, and keeps the older one", async () => {
@@ -72,33 +72,34 @@ it("records the consent before the first byte is written, and writes nothing wit
 
 it("refuses an install that is not what the user saw, and writes and records nothing", async () => {
   const shown = await offer();
-  const changes = [
-    { sha256: "cd".repeat(32) },
-    { version: "9.9.9" },
-    { account: "0" },
-    { path: "/tmp/x" },
-    { policyRevision: "99" },
-  ];
-  const results = await Promise.all(
-    changes.map((change) => guard.installHelper({ ...installRequest("web", shown), ...change })),
-  );
-  for (const result of results) {
-    expect(result).toMatchObject({ installed: false, kind: "rejected" });
-  }
+  // Another digest, or the policy changed after the offer.
+  const forged = await guard.installHelper({
+    ...installRequest("web", shown),
+    digest: "0".repeat(64),
+  });
+  expect(forged).toMatchObject({ installed: false, kind: "rejected" });
+  guard.changePolicy("web");
+  const stale = await guard.installHelper(installRequest("web", shown));
+  expect(stale).toMatchObject({ installed: false, kind: "rejected" });
   expect(guard.consents).toEqual([]);
   expect(guard.written).toEqual([]);
 });
 
-it("asks for the typed host name of a guarded host", async () => {
-  guard.setHost("web", { confirmName: "web" });
+it("asks for the typed host name of a guarded host and never hands it out", async () => {
+  guard.setHost("web", { confirmName: "prod-web-1" });
   const shown = await offer();
-  expect(shown.confirmName).toBe("web");
+  expect(shown.confirmRequired).toBe(true);
+  expect(JSON.stringify(shown)).not.toContain("prod-web-1");
   const results = await Promise.all(
-    [null, "db", "WEB"].map((typed) => guard.installHelper(installRequest("web", shown, typed))),
+    [null, "db", "PROD-WEB-1"].map((typed) =>
+      guard.installHelper(installRequest("web", shown, typed)),
+    ),
   );
   expect(results.map((result) => result.kind)).toEqual(["rejected", "rejected", "rejected"]);
   expect(guard.written).toEqual([]);
-  expect((await guard.installHelper(installRequest("web", shown, "web"))).installed).toBe(true);
+  expect((await guard.installHelper(installRequest("web", shown, "prod-web-1"))).installed).toBe(
+    true,
+  );
 });
 
 it("removes an upload whose checksum differs and reports it", async () => {
@@ -133,11 +134,7 @@ it("says on a Windows host that agents are unavailable on guarded hosts and why"
   expect(WINDOWS_REASON).toContain("guarded Windows host");
   const result = await guard.installHelper({
     hostId: "pc",
-    version: "0.5.0",
-    sha256: SHA256,
-    account: "1000",
-    path: "/x",
-    policyRevision: "1",
+    digest: "0".repeat(64),
     confirmName: null,
   });
   expect(result).toMatchObject({ installed: false, kind: "rejected" });
@@ -223,16 +220,51 @@ it("withdraws every call when the channel closes and replays nothing on a new on
   expect(fresh.run).not.toBe(held.run);
 });
 
-it("holds at most 16 calls per host and caps the subscriptions", async () => {
+it("holds at most 16 calls per host", async () => {
   await installed();
   guard.startBroker("web");
   for (let n = 0; n < MAX_HELD; n += 1) guard.hold("web", call);
   expect(() => guard.hold("web", call)).toThrow("16 calls already wait");
-  const streams = new FakeGuard();
-  await Promise.all(Array.from({ length: MAX_STREAMS }, () => streams.approvals(() => undefined)));
-  await expect(streams.approvals(() => undefined)).rejects.toMatchObject({
-    code: "limit_reached",
-  });
+});
+
+it("replaces the oldest subscription at the limit, and the newest gets what waits", async () => {
+  await installed();
+  guard.startBroker("web");
+  const held = guard.hold("web", call);
+  const heard: GuardApprovalEventView[][] = [];
+  // More subscriptions than the limit, with no event between them: none is refused.
+  for (let n = 0; n < MAX_STREAMS * 3; n += 1) {
+    const mine: GuardApprovalEventView[] = [];
+    heard.push(mine);
+    // oxlint-disable-next-line no-await-in-loop -- each subscription is made after the one before
+    await guard.approvals((event) => mine.push(event));
+  }
+  expect(heard.at(-1)).toEqual([{ kind: "request", approval: held }]);
+  // The oldest were told they were replaced.
+  expect(heard[1]?.at(-1)).toEqual({ kind: "closed" });
+  // The newest hears the next call.
+  guard.hold("web", call);
+  expect(heard.at(-1)).toHaveLength(2);
+});
+
+it("asks for the typed name on an Allow where the host asks for it, and never on a Deny", async () => {
+  guard.setHost("web", { confirmName: "prod-web-1" });
+  const shown = await offer();
+  await guard.installHelper(installRequest("web", shown, "prod-web-1"));
+  guard.startBroker("web");
+  const held = guard.hold("web", call);
+  expect(held.confirmRequired).toBe(true);
+  for (const typed of [null, "web", "PROD-WEB-1"]) {
+    // oxlint-disable-next-line no-await-in-loop -- one refusal after the other
+    await expect(guard.reply(replyTo(held, "allow", typed))).rejects.toMatchObject({
+      code: "needs_confirmation",
+    });
+  }
+  expect(guard.answers).toEqual([]);
+  await guard.reply(replyTo(held, "allow", "prod-web-1"));
+  const second = guard.hold("web", call);
+  await guard.reply(replyTo(second, "deny"));
+  expect(guard.answers.map((answer) => answer.decision)).toEqual(["allow", "deny"]);
 });
 
 it("tells every listener when the backend drops the subscriptions", async () => {

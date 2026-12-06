@@ -159,6 +159,7 @@ export class FakeGuard implements GuardClient {
       run: String(state.run),
       id: String(state.nextId),
       revision: String(state.policyRevision),
+      confirmRequired: state.confirmName !== null,
       agent: call.agent,
       session: call.session ?? null,
       cwd: call.cwd,
@@ -192,6 +193,15 @@ export class FakeGuard implements GuardClient {
     for (const listener of listeners) listener({ kind: "closed" });
   }
 
+  /** A view subscribed again and the backend made room: the oldest is told. */
+  evictOldest(): void {
+    const [oldest] = this.#listeners;
+    if (oldest) {
+      this.#listeners.delete(oldest);
+      oldest({ kind: "closed" });
+    }
+  }
+
   #withdrawAll(hostId: string, state: HostState, reason: string): void {
     for (const approval of state.held.values()) {
       this.#emit({ kind: "withdrawn", hostId, run: approval.run, id: approval.id, reason });
@@ -219,8 +229,8 @@ export class FakeGuard implements GuardClient {
         `rename ${path}.partial-0 ${path}`,
         `${path} version`,
       ],
-      confirmName: state.confirmName,
-      policyRevision: String(state.policyRevision),
+      confirmRequired: state.confirmName !== null,
+      digest: `offer:${state.policyRevision}:${state.older ?? "-"}:${SHA256}`,
       update: state.older !== null,
     };
   }
@@ -273,13 +283,7 @@ export class FakeGuard implements GuardClient {
     const state = this.#host(request.hostId);
     if (state.windows) return outcome("rejected", WINDOWS_REASON);
     const offer = this.#offer(state);
-    if (
-      request.version !== offer.version ||
-      request.sha256 !== offer.sha256 ||
-      request.account !== offer.account ||
-      request.path !== offer.path ||
-      request.policyRevision !== offer.policyRevision
-    ) {
+    if (request.digest !== offer.digest) {
       return outcome("rejected", "What you confirmed no longer matches. Review the install again.");
     }
     if (state.confirmName !== null && request.confirmName !== state.confirmName) {
@@ -288,10 +292,10 @@ export class FakeGuard implements GuardClient {
     // The consent is recorded before the first byte is written.
     this.consents.push({
       hostId: request.hostId,
-      version: request.version,
-      sha256: request.sha256,
-      account: request.account,
-      path: request.path,
+      version: offer.version,
+      sha256: offer.sha256,
+      account: offer.account,
+      path: offer.path,
     });
     this.consentedBeforeWrite.push(this.consents.length > 0);
     if (this.#corrupt) {
@@ -326,6 +330,16 @@ export class FakeGuard implements GuardClient {
         failure("not_allowed", "The policy changed. The agent has to ask again."),
       );
     }
+    // An Allow where the host asks for its name carries the name; a Deny never.
+    if (
+      reply.decision === "allow" &&
+      state.confirmName !== null &&
+      reply.confirmName !== state.confirmName
+    ) {
+      return Promise.reject(
+        failure("needs_confirmation", "Type the host name to allow this call."),
+      );
+    }
     state.held.delete(reply.id);
     this.answers.push(reply);
     // The other windows' dialogs close.
@@ -340,9 +354,8 @@ export class FakeGuard implements GuardClient {
   }
 
   approvals(onEvent: (event: GuardApprovalEventView) => void): Promise<() => void> {
-    if (this.#listeners.size >= MAX_STREAMS) {
-      return Promise.reject(failure("limit_reached", "Too many approval subscriptions"));
-    }
+    // At the limit the oldest makes room: a reload replaces its old viewer.
+    while (this.#listeners.size >= MAX_STREAMS) this.evictOldest();
     // What waits now, once, in the order of the ids.
     const waiting = new Map<string, ApprovalView>();
     for (const state of this.#hosts.values()) {

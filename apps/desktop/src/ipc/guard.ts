@@ -43,16 +43,20 @@ export interface GuardClient {
    */
   helperStatus(hostId: string): Promise<GuardHelperStatusView>;
   /**
-   * Installs the helper after the user's yes. `request` is the offer as it was
-   * shown, with the host name typed when the offer asks for it: the backend
-   * reads the host again and installs only if it still is what the user saw.
-   * Nothing is written to a host by any other call.
+   * Installs the helper after the user's yes. `request` carries the digest of
+   * the offer as it was shown, and the host name typed when the offer asks for it
+   * (`confirmRequired`; the name is not in the offer): the backend reads the host
+   * again, recomputes the digest and installs only if it still is what the user
+   * saw. Nothing is written to a host by any other call. The call itself is the
+   * consent: a native confirmation is not part of it.
    */
   installHelper(request: InstallRequestView): Promise<GuardInstallResultView>;
   /**
    * Answers a call that waits. Refused when the call ended (`not_found`), when
    * the revision is not the one it was held under (`not_allowed`: the policy
-   * changed and the agent has to ask again) or when the guard is not running.
+   * changed and the agent has to ask again), when the guard is not running, or
+   * when an Allow lacks the typed host name the call asks for
+   * (`needs_confirmation`, see `confirmRequired`); a Deny never needs it.
    */
   reply(reply: GuardReplyView): Promise<void>;
   /**
@@ -70,13 +74,18 @@ export function approvalId(call: { hostId: string; run: string; id: string }): s
 }
 
 /** The reply that answers `approval` with `decision`, under the revision it was held under. */
-export function replyTo(approval: ApprovalView, decision: GuardDecisionView): GuardReplyView {
+export function replyTo(
+  approval: ApprovalView,
+  decision: GuardDecisionView,
+  confirmName: string | null = null,
+): GuardReplyView {
   return {
     hostId: approval.hostId,
     run: approval.run,
     id: approval.id,
     revision: approval.revision,
     decision,
+    confirmName,
   };
 }
 
@@ -89,15 +98,7 @@ export function installRequest(
   offer: InstallOfferView,
   typedName: string | null = null,
 ): InstallRequestView {
-  return {
-    hostId,
-    version: offer.version,
-    sha256: offer.sha256,
-    account: offer.account,
-    path: offer.path,
-    policyRevision: offer.policyRevision,
-    confirmName: typedName,
-  };
+  return { hostId, digest: offer.digest, confirmName: typedName };
 }
 
 /** The pending calls after `event`, in a map by {@link approvalId}. O(1) per event. */
@@ -107,7 +108,7 @@ export function applyApprovalEvent(
 ): Map<string, ApprovalView> {
   if (event.kind === "request") pending.set(approvalId(event.approval), event.approval);
   else if (event.kind === "withdrawn") pending.delete(approvalId(event));
-  else pending.clear();
+  else if (event.kind === "closed") pending.clear();
   return pending;
 }
 
@@ -141,6 +142,8 @@ function share(): Shared {
     pending: new Map(),
   };
   channel.onmessage = (event) => {
+    // A ping only shows the channel is alive.
+    if (event.kind === "alive") return;
     created.pending = applyApprovalEvent(created.pending, event);
     // The backend dropped this subscription: the next listener opens another.
     if (event.kind === "closed" && shared === created) shared = undefined;
