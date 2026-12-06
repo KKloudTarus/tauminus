@@ -2505,6 +2505,14 @@ pub trait ProjectStage: Send + Sync + 'static {
             ))
         })
     }
+    /// Flushes and closes the write handle now, rather than at publication. A
+    /// file that is open for writing cannot be run on Linux (`ETXTBSY`), so a
+    /// staged program is run only after this. The stage can still be published
+    /// and discarded by its path afterwards. Applying permissions needs the
+    /// handle, so it comes first. A filesystem with no such handle has nothing to do.
+    fn finish_writing(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn discard(self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>>;
 }
 

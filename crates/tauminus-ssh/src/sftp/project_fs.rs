@@ -923,6 +923,14 @@ impl SftpStage {
         if self.stat().entry.mode == Some(mode) {
             return Ok(());
         }
+        // The permissions are set through the open handle, so a stage whose
+        // writer was closed already must have had them applied first.
+        if self.pending.handle.is_none() {
+            return Err(cannot_replace(
+                from,
+                "the staged file was closed before its permissions were applied",
+            ));
+        }
         self.pending.alternate_mode = Some(mode);
         self.fs.set_handle_mode(from, self.handle(), mode).await?;
         let stat = self.fs.file_stat(from, self.handle()).await?;
@@ -1150,12 +1158,10 @@ impl SftpStage {
                 self.apply_desired_mode(&from).await?;
                 // CLOSE can report deferred write failures. Once publication
                 // begins, cleanup must only address the unpublished pathname.
-                let handle = self
-                    .pending
-                    .handle
-                    .take()
-                    .expect("stage owns the open handle");
-                self.fs.close(&self.path, handle).await?;
+                // Already closed when the writer was finished early.
+                if let Some(handle) = self.pending.handle.take() {
+                    self.fs.close(&self.path, handle).await?;
+                }
                 self.check_publish(&from, &to, expected).await?;
                 // The last word, with nothing awaited between it and the
                 // rename: a host guarded since the policy was read keeps the
@@ -1227,6 +1233,17 @@ impl ProjectStage for SftpStage {
         Box::pin(async move {
             let from = self.fs.checked_entry(&self.path).await?;
             self.apply_desired_mode(&from).await
+        })
+    }
+
+    fn finish_writing(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
+        Box::pin(async move {
+            // CLOSE can report a deferred write failure: it is this call's error,
+            // and the stage stays for cleanup by its path.
+            match self.pending.handle.take() {
+                Some(handle) => self.fs.close(&self.path, handle).await,
+                None => Ok(()),
+            }
         })
     }
 

@@ -5,7 +5,7 @@
 //! test turns on, a command runner, the records and the other ports of
 //! `HelperInstaller`. Fakes of our own ports only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tauminus_domain::agent_journal::{HELPER_FILE, HELPER_FOLDER};
@@ -65,6 +65,8 @@ pub(super) struct FsState {
     pub(super) fail_publish: bool,
     /// Removing a staged file fails.
     pub(super) fail_discard: bool,
+    /// The staged files whose write handle is open: such a file cannot be run.
+    pub(super) open_writers: BTreeSet<String>,
     /// The seconds since the epoch each path was last changed; `NOW` when absent.
     pub(super) mtimes: BTreeMap<String, u64>,
     /// The commands that ran: the path of each `<path> version`.
@@ -209,6 +211,7 @@ impl Stage {
         let exists = state.nodes.contains_key(to);
         let refuse = state.fail_publish || (exists && !replace);
         let node = state.nodes.remove(&self.path);
+        state.open_writers.remove(&self.path);
         if refuse {
             // A failed publish removes the staged file itself.
             drop(state);
@@ -252,6 +255,14 @@ impl ProjectStage for Stage {
         Box::pin(async move { (*self).finish(&to, false) })
     }
 
+    fn finish_writing(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
+        Box::pin(async move {
+            self.fs.state().open_writers.remove(&self.path);
+            self.fs.log_only(&format!("close {}", self.path));
+            Ok(())
+        })
+    }
+
     fn apply_permissions(&mut self) -> BoxFuture<'_, Result<(), FsError>> {
         Box::pin(async move {
             if let Some(mode) = self.desired
@@ -271,6 +282,7 @@ impl ProjectStage for Stage {
                 return Err(FsError::Unsupported("link dropped".into()));
             }
             self.fs.state().nodes.remove(&self.path);
+            self.fs.state().open_writers.remove(&self.path);
             self.fs.note(format!("discard {}", self.path));
             Ok(())
         })
@@ -370,6 +382,7 @@ impl ProjectFs for FakeFs {
                     uid: UID,
                 },
             );
+            self.state().open_writers.insert(staged_path.to_owned());
             self.note(format!("write {staged_path} {}", data.len()));
             let node = self.node(staged_path).unwrap();
             Ok(Box::new(Stage {
@@ -560,6 +573,10 @@ impl HostExec for Commands {
                 }
                 [path, "version"] => {
                     self.fs.log_only(&format!("exec {path}"));
+                    // A file open for writing is busy, as `ETXTBSY` is on Linux.
+                    if self.fs.state().open_writers.contains(path) {
+                        return Ok(out(126, "", "sh: Text file busy"));
+                    }
                     // A real host refuses to run a file without its execute bit.
                     match self.fs.node(path) {
                         None => return Ok(out(127, "", "not found")),

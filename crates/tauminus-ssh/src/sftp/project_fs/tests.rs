@@ -3193,3 +3193,47 @@ async fn a_folder_made_with_a_mode_is_created_with_it_and_a_plain_one_keeps_the_
         Err(FsError::AlreadyExists(_))
     ));
 }
+
+#[tokio::test]
+async fn a_stage_whose_writer_was_finished_early_is_still_published_and_discarded_by_its_path() {
+    let peer = Peer::new(true, false);
+    let fs = connect(peer).await;
+    let mut stage = fs
+        .write_staged("/project/staged", b"program", Some(0o700))
+        .await
+        .unwrap();
+    stage.apply_permissions().await.unwrap();
+    stage.finish_writing().await.unwrap();
+    // Twice is once.
+    stage.finish_writing().await.unwrap();
+    assert_eq!(
+        fs.lstat("/project/staged").await.unwrap().entry.mode,
+        Some(0o700)
+    );
+    stage.publish_no_replace("/project/program").await.unwrap();
+    assert_eq!(read_file(&fs, "/project/program").await, b"program");
+    assert!(fs.lstat("/project/staged").await.is_err());
+    // A discard after the writer was closed removes the file by its path.
+    let mut stage = fs
+        .write_staged("/project/staged", b"program", Some(0o700))
+        .await
+        .unwrap();
+    stage.apply_permissions().await.unwrap();
+    stage.finish_writing().await.unwrap();
+    stage.discard().await.unwrap();
+    assert!(fs.lstat("/project/staged").await.is_err());
+}
+
+#[tokio::test]
+async fn permissions_cannot_be_applied_after_the_writer_was_closed() {
+    let peer = Peer::new(true, false);
+    let fs = connect(peer).await;
+    let mut stage = fs
+        .write_staged("/project/staged", b"program", Some(0o700))
+        .await
+        .unwrap();
+    stage.finish_writing().await.unwrap();
+    assert!(stage.apply_permissions().await.is_err());
+    stage.discard().await.unwrap();
+    assert!(fs.lstat("/project/staged").await.is_err());
+}

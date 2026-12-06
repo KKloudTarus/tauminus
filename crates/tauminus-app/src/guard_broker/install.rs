@@ -447,6 +447,13 @@ pub fn exec_verdict(version: &str, code: Option<i32>, stdout: &[u8], stderr: &[u
             || text.contains("operation not permitted")
             || text.contains("noexec")
     };
+    // A file still open for writing is busy, not forbidden.
+    if String::from_utf8_lossy(stderr)
+        .to_lowercase()
+        .contains("text file busy")
+    {
+        return ExecVerdict::Bad;
+    }
     // 126 is the shell's "found, cannot execute".
     if code == Some(126) || refused(stderr) {
         return ExecVerdict::NoExec;
@@ -1006,6 +1013,14 @@ impl HelperInstaller {
         // without an execute bit cannot be run to ask its version.
         if let Some(held) = stage.as_mut()
             && held.apply_permissions().await.is_err()
+        {
+            return Event::UploadFailed;
+        }
+        // And a file open for writing cannot be run (`ETXTBSY` on Linux): the
+        // writer is flushed and closed before anything runs the file. A deferred
+        // write failure the close reports is the upload's failure.
+        if let Some(held) = stage.as_mut()
+            && held.finish_writing().await.is_err()
         {
             return Event::UploadFailed;
         }

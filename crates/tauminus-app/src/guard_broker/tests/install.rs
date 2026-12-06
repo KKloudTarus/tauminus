@@ -952,3 +952,35 @@ async fn an_install_whose_record_could_not_be_closed_says_so() {
     assert!(rig.fs.node(&helper_path()).is_some());
     assert!(rig.records.finished.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn the_writer_is_closed_before_the_partial_is_run() {
+    let rig = rig();
+    assert!(install(&rig).await.installed());
+    let log = rig.log.lock().unwrap().clone();
+    let partial = rig
+        .commands
+        .ran
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|argv| argv[0].contains(".partial-"))
+        .unwrap()[0]
+        .clone();
+    let close = log.iter().position(|e| e == &format!("fs:close {partial}"));
+    let exec = log.iter().position(|e| e == &format!("fs:exec {partial}"));
+    assert!(close.unwrap() < exec.unwrap(), "{log:?}");
+}
+
+#[test]
+fn a_file_still_open_for_writing_is_busy_and_not_a_noexec_home() {
+    use crate::guard_broker::install::ExecVerdict;
+    assert_eq!(
+        exec_verdict(VERSION, Some(126), b"", b"sh: Text file busy"),
+        ExecVerdict::Bad
+    );
+    assert_eq!(
+        exec_verdict(VERSION, Some(126), b"", b"sh: Permission denied"),
+        ExecVerdict::NoExec
+    );
+}
