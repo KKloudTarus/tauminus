@@ -910,6 +910,45 @@ Where the plan or the spec and an ADR disagree, the ADR records the decision.
 - An agent the user starts by typing its command in a pane has no hook. The
   pane guard checks the line that starts it, never its tool calls.
 
+## Amendment: the install and the broker in the desktop (`M6-05`)
+
+Amended 2026-12-06 for issue #166. Where this ADR and
+[ADR 0043](0043-host-installs.md) name a mechanism that the code reaches
+another way, the code's way is recorded here.
+
+- The install is one request, not a plan and a claim. The view sends the offer
+  it showed (host, version, SHA-256, account, path and policy revision, and the
+  typed host name on a guarded host). The backend reads the host again and
+  installs only if every field is what it would install now, or answers with a
+  rejection and nothing written. Two installs of one host never run together.
+  A plan id and its 5 minute expiry add nothing here: the recompute is the
+  check the ADR asks for.
+- The install record is a row of the device settings keyed
+  `guard-helper.install.<host id>`, with the fields of the `install_runs` row
+  this ADR names. `install_runs` belongs to the tmux install machine, which
+  locks every install when it reads a row it cannot parse, so a helper row left
+  by a stop mid-upload would lock them. The record is written before the first
+  folder is made and closed with the outcome.
+- The version is run once on the verified partial file before the rename. A home
+  folder mounted `noexec` ends the install there with nothing left on the host,
+  and the host shows agents as unavailable with that reason. The run of
+  `<path> version` after the rename stays.
+- A folder this install creates gets the host's default mode: the filesystem
+  port has no `chmod` for a folder. Every folder from the home down must be a
+  real directory of the account with no group or other write bit, the rule
+  `HelperLocator` applies, and the install is refused otherwise. The file is 0700.
+- `<device>` in the socket name is the first 16 hex digits of the SHA-256 of an
+  id this desktop makes at first use and keeps in `state.db` (`guard.device`).
+  The sync device id has no accessor in the code.
+- The approval stream has a command of its own, `guard_approvals`, beside
+  `guard_helper_status`, `guard_helper_install` and `guard_reply`, since a
+  Tauri channel is opened by a command. Run numbers, request ids and revisions
+  reach the view as decimal strings.
+- The helper binaries are read from `guard-helper/` in the app's resource
+  folder, one `tauminus-guard-<target>` file each, as `cargo xtask guard-helper`
+  writes them. A build with none says so and offers no install. The release
+  bundle does not carry them yet.
+
 ## Still open
 
 - The three items of "What keeps Claude Code unavailable" (`M6-06`).
