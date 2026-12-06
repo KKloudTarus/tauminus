@@ -4,21 +4,34 @@
 //! Starts a planned agent argv on a Windows host through `PowerShell`, which
 //! reads every word as data.
 //!
-//! Each argument appears once in the launch data, already quoted the way its
-//! target process reads it. On This computer the data travels in
-//! [`LAUNCH_VAR`] and the command line holds only the fixed script. Over SSH
-//! the data sits in a single-quoted here-string of the encoded script, and the
-//! whole command must fit cmd.exe, the shell Windows `OpenSSH` runs an exec
-//! request with unless the host chose another one.
+//! Each argument travels once, already quoted the way its target process
+//! reads it, and never on a command line of its own:
 //!
+//! - On This computer each field is one environment variable of the
+//!   `PowerShell` process, as it is, behind a one-character prefix that keeps
+//!   an empty field from deleting its variable. The command line holds only
+//!   the fixed script.
+//! - Over SSH the fields are JSON in a private file of the host's temporary
+//!   folder. A channel with no PTY writes the file from its stdin, and the
+//!   agent's exec request only names the file, so both requests fit cmd.exe,
+//!   the shell Windows `OpenSSH` runs them with, whatever the arguments.
+//!
+//! What remains is the limit of the process that receives the words: a
+//! native executable's command line, or cmd.exe's for a batch launcher.
 //! Every limit is checked before anything starts, and a refusal names sizes
 //! only, never argument contents.
 
+use std::collections::hash_map::RandomState;
+use std::fmt::Write as _;
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::iter::repeat_n;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use tauminus_agents::LaunchPlan;
+use tauminus_app::PlainStaging;
+use tauminus_domain::agent_launch::{MAX_ARG_BYTES, MAX_ARGS};
 
 use super::launch_error;
 use crate::ipc::CommandError;
@@ -30,19 +43,20 @@ pub(super) const PROCESS_LINE: usize = 32_698;
 pub(super) const CMD_LINE: usize = 8_191;
 /// The longest value of one environment variable, in UTF-16 units.
 pub(super) const ENV_VALUE: usize = 32_766;
-/// Carries a local launch's data to `PowerShell` outside its command line.
-pub(super) const LAUNCH_VAR: &str = "TAUMINUS_LAUNCH";
+/// Names the environment variables of a local launch.
+const LAUNCH_PREFIX: &str = "TAUMINUS_LAUNCH_";
+/// Room on a native command line for the executable's path and the words
+/// the launch plan adds to the user's.
+const PLAN_ROOM: usize = 8 * 1024;
 
-/// The `PowerShell` that starts the launch data in `$data`. Errors print a
-/// fixed sentence and the exception's message, never the script's lines.
-const SCRIPT: &str = r"$ErrorActionPreference = 'Stop'
-try {
-    $p = ConvertFrom-Json $data
-} catch {
-    [Console]::Error.WriteLine('Tauminus could not read the agent launch data.')
-    exit 1
-}
-try {
+// The arguments Settings accepts always fit a native executable: quoting
+// at most doubles a word and adds two quotes and a space, and a UTF-8 text
+// has at least as many bytes as UTF-16 units.
+const _: () = assert!(2 * MAX_ARG_BYTES + 3 * MAX_ARGS + PLAN_ROOM <= PROCESS_LINE);
+
+/// The `PowerShell` that starts the launch fields in `$p`. Errors print a
+/// fixed sentence and the exception's message, never the fields.
+const SCRIPT: &str = r"try {
     if ($null -ne $p.folder) {
         Set-Location -LiteralPath $p.folder
         [Environment]::CurrentDirectory = (Get-Location).ProviderPath
@@ -65,6 +79,24 @@ try {
     [Console]::Error.WriteLine('Tauminus could not start the agent: ' + $_.Exception.Message)
     exit 1
 }";
+
+/// Reads the fields of a local launch from the environment and clears them
+/// before anything starts.
+const LOCAL_FIELDS: &str = r"$ErrorActionPreference = 'Stop'
+function Take([string] $name) {
+    $key = 'TAUMINUS_LAUNCH_' + $name
+    $value = [Environment]::GetEnvironmentVariable($key, 'Process')
+    [Environment]::SetEnvironmentVariable($key, $null, 'Process')
+    if ($null -ne $value) { $value.Substring(1) }
+}
+$count = [int](Take 'COUNT')
+$p = [pscustomobject]@{
+    mode = Take 'MODE'
+    program = Take 'PROGRAM'
+    line = Take 'LINE'
+    args = @(for ($i = 0; $i -lt $count; $i++) { Take ('ARG_' + $i) })
+}
+";
 
 fn units(text: &str) -> usize {
     text.encode_utf16().count()
@@ -156,13 +188,39 @@ fn batch_line(script: &str, args: &[String]) -> Result<String, CommandError> {
     Ok(line)
 }
 
-/// The launch data as JSON: the program, its words once as the target reads
-/// them, the folder and the environment. O(n) in the plan.
+/// A folder cmd.exe cannot start in: it would run in the Windows folder
+/// instead. The SSH terminal refuses the same folders for cmd.exe
+/// (`windows_folder.ps1`).
+fn network_folder(folder: &str) -> bool {
+    folder.starts_with(['\\', '/'])
+}
+
+/// What runs the plan's program: `PowerShell` itself for a script, cmd.exe
+/// with its whole command for a batch file, or the program with its quoted
+/// words.
+#[derive(Debug, PartialEq, Eq)]
+enum Target<'a> {
+    Script {
+        program: &'a str,
+        args: &'a [String],
+    },
+    Batch {
+        line: String,
+    },
+    Process {
+        program: &'a str,
+        line: String,
+    },
+}
+
+/// The target of `plan` started in `folder`, with the limit of the process
+/// that receives the words checked. O(n) in the plan.
 ///
 /// # Errors
-/// A plan without an executable, a word cmd.exe cannot take, or a command
-/// line over its process's limit.
-pub(super) fn launch_data(plan: &LaunchPlan, folder: Option<&str>) -> Result<String, CommandError> {
+/// A plan without an executable, a batch launcher in a network folder or
+/// with a word cmd.exe cannot take, or a command line over its process's
+/// limit.
+fn target<'a>(plan: &'a LaunchPlan, folder: Option<&str>) -> Result<Target<'a>, CommandError> {
     let (program, args) = plan
         .argv
         .split_first()
@@ -170,15 +228,20 @@ pub(super) fn launch_data(plan: &LaunchPlan, folder: Option<&str>) -> Result<Str
     let extension = program
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase());
-    let target = match extension.as_deref() {
-        Some("ps1") => serde_json::json!({ "mode": "script", "program": program, "args": args }),
+    match extension.as_deref() {
+        Some("ps1") => Ok(Target::Script { program, args }),
         Some("cmd" | "bat") => {
+            if folder.is_some_and(network_folder) {
+                return Err(launch_error(
+                    "A .cmd or .bat launcher cannot start in a network folder: cmd.exe would run it in the Windows folder instead. Open the project from a drive letter, or set the agent's command in Settings to its executable.",
+                ));
+            }
             let line = batch_line(program, args)?;
             let length = units(&line);
             if length > CMD_LINE {
                 return Err(too_long("batch command", length, CMD_LINE));
             }
-            serde_json::json!({ "mode": "batch", "line": line })
+            Ok(Target::Batch { line })
         }
         _ => {
             let line = args
@@ -191,19 +254,9 @@ pub(super) fn launch_data(plan: &LaunchPlan, folder: Option<&str>) -> Result<Str
             if length > PROCESS_LINE {
                 return Err(too_long("Windows command line", length, PROCESS_LINE));
             }
-            serde_json::json!({ "mode": "process", "program": program, "line": line })
+            Ok(Target::Process { program, line })
         }
-    };
-    let mut data = target;
-    data["folder"] = folder.into();
-    data["env"] = serde_json::json!(plan.env);
-    // JSON escapes CR and LF. A here-string must also never meet a character
-    // a reader could take for a line break.
-    Ok(data
-        .to_string()
-        .replace('\u{85}', "\\u0085")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029"))
+    }
 }
 
 fn encode(script: &str) -> String {
@@ -215,57 +268,177 @@ fn encode(script: &str) -> String {
     )
 }
 
-/// The `-EncodedCommand` of a local launch, which reads its data from
-/// [`LAUNCH_VAR`] and clears it before anything starts.
+fn powershell(flags: &str, script: &str) -> String {
+    format!(
+        "powershell.exe -NoLogo -NoProfile{flags} -EncodedCommand {}",
+        encode(script)
+    )
+}
+
+/// The `-EncodedCommand` of a local launch, which reads its fields from
+/// the variables of [`local_env`].
 pub(super) fn local_command() -> String {
-    encode(&format!(
-        "$data = $env:{LAUNCH_VAR}\n[Environment]::SetEnvironmentVariable('{LAUNCH_VAR}', $null, 'Process')\n{SCRIPT}"
-    ))
+    encode(&format!("{LOCAL_FIELDS}{SCRIPT}"))
 }
 
-/// The environment value of a local launch.
+/// The environment variables that carry a local launch's fields. The
+/// plan's own variables go to the process as they are. The folder is the
+/// process's working directory.
 ///
 /// # Errors
-/// Data over the limit of one environment variable.
-pub(super) fn local_data(plan: &LaunchPlan, folder: Option<&str>) -> Result<String, CommandError> {
-    let data = launch_data(plan, folder)?;
-    let length = units(&data);
-    if length > ENV_VALUE {
-        return Err(too_long("launch environment value", length, ENV_VALUE));
-    }
-    Ok(data)
-}
-
-/// The exec request of a launch over SSH.
-///
-/// # Errors
-/// What [`launch_data`] refuses, or a command over cmd.exe's limit.
-pub(super) fn remote_command(
+/// What [`target`] refuses, or a field over the limit of one variable.
+pub(super) fn local_env(
     plan: &LaunchPlan,
     folder: Option<&str>,
-) -> Result<String, CommandError> {
-    let data = launch_data(plan, folder)?;
-    let command = format!(
-        "powershell.exe -NoLogo -NoProfile -EncodedCommand {}",
-        encode(&format!("$data = @'\n{data}\n'@\n{SCRIPT}"))
-    );
-    let length = command.len();
-    if length > CMD_LINE {
-        return Err(too_long(
-            "command for the host's SSH shell",
-            length,
-            CMD_LINE,
-        ));
+) -> Result<Vec<(String, String)>, CommandError> {
+    let mut fields = Vec::new();
+    let mut put = |name: &str, value: &str| {
+        fields.push((format!("{LAUNCH_PREFIX}{name}"), format!(".{value}")));
+    };
+    match target(plan, folder)? {
+        Target::Script { program, args } => {
+            put("MODE", "script");
+            put("PROGRAM", program);
+            put("COUNT", &args.len().to_string());
+            for (index, arg) in args.iter().enumerate() {
+                put(&format!("ARG_{index}"), arg);
+            }
+        }
+        Target::Batch { line } => {
+            put("MODE", "batch");
+            put("LINE", &line);
+        }
+        Target::Process { program, line } => {
+            put("MODE", "process");
+            put("PROGRAM", program);
+            put("LINE", &line);
+        }
     }
-    Ok(command)
+    if let Some(length) = fields
+        .iter()
+        .map(|(_, value)| units(value))
+        .find(|&length| length > ENV_VALUE)
+    {
+        return Err(too_long("launch environment value", length, ENV_VALUE));
+    }
+    Ok(fields)
+}
+
+/// The fields of a launch over SSH as JSON. O(n) in the plan.
+fn remote_data(plan: &LaunchPlan, folder: Option<&str>) -> Result<Vec<u8>, CommandError> {
+    let mut data = match target(plan, folder)? {
+        Target::Script { program, args } => {
+            serde_json::json!({ "mode": "script", "program": program, "args": args })
+        }
+        Target::Batch { line } => serde_json::json!({ "mode": "batch", "line": line }),
+        Target::Process { program, line } => {
+            serde_json::json!({ "mode": "process", "program": program, "line": line })
+        }
+    };
+    data["folder"] = folder.into();
+    data["env"] = serde_json::json!(plan.env);
+    Ok(data.to_string().into_bytes())
+}
+
+/// A file name for one launch's data. It only has to be unique: the file's
+/// access list keeps it to the account that wrote it.
+pub(super) fn file_name() -> String {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let mut name = String::from("tauminus-launch-");
+    for _ in 0..2 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(COUNT.fetch_add(1, Ordering::Relaxed));
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos()),
+        );
+        write!(name, "{:016x}", hasher.finish()).expect("String");
+    }
+    name.push_str(".json");
+    name
+}
+
+fn temp_path(name: &str) -> String {
+    format!("[IO.Path]::Combine([IO.Path]::GetTempPath(), '{name}')")
+}
+
+/// The launch over SSH: the agent's exec request and the staging that
+/// writes its data to `name` in the host's temporary folder first. Every
+/// command has the same size whatever the plan.
+///
+/// # Errors
+/// What [`target`] refuses.
+pub(super) fn remote_launch(
+    plan: &LaunchPlan,
+    folder: Option<&str>,
+    name: &str,
+) -> Result<(String, PlainStaging), CommandError> {
+    let data = remote_data(plan, folder)?;
+    let path = temp_path(name);
+    // The transport ends complete data with the byte `1` (`atomic_stdin`):
+    // data without it was cut short and is never saved. Only this account
+    // may open the file, and CreateNew never takes over a file that is
+    // there already.
+    let write = format!(
+        r"$ErrorActionPreference = 'Stop'
+$path = {path}
+$made = $false
+try {{
+    $buffer = New-Object IO.MemoryStream
+    [Console]::OpenStandardInput().CopyTo($buffer)
+    $bytes = $buffer.ToArray()
+    if ($bytes.Length -eq 0 -or $bytes[$bytes.Length - 1] -ne 49) {{ throw 'incomplete' }}
+    $security = New-Object Security.AccessControl.FileSecurity
+    $security.SetAccessRuleProtection($true, $false)
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($user, 'FullControl', 'Allow')))
+    $file = New-Object IO.FileStream($path, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $security)
+    $made = $true
+    try {{ $file.Write($bytes, 0, $bytes.Length - 1) }} finally {{ $file.Dispose() }}
+}} catch {{
+    if ($made) {{ Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }}
+    [Console]::Error.WriteLine('Tauminus could not save the agent launch data.')
+    exit 1
+}}
+exit 0"
+    );
+    // The agent reads the file and removes it before anything starts.
+    let read = format!(
+        r"$ErrorActionPreference = 'Stop'
+$path = {path}
+try {{
+    $p = ConvertFrom-Json ([IO.File]::ReadAllText($path, [Text.Encoding]::UTF8))
+}} catch {{
+    $p = $null
+}} finally {{
+    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+}}
+if ($null -eq $p) {{
+    [Console]::Error.WriteLine('Tauminus could not read the agent launch data.')
+    exit 1
+}}
+{SCRIPT}"
+    );
+    let remove = format!("Remove-Item -LiteralPath ({path}) -Force -ErrorAction SilentlyContinue");
+    Ok((
+        powershell("", &read),
+        PlainStaging {
+            write: powershell(" -NonInteractive", &write),
+            data,
+            remove: powershell(" -NonInteractive", &remove),
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use tauminus_domain::agent_launch::AgentCli;
-    use tauminus_domain::agent_launch::MAX_ARG_BYTES;
     use tauminus_domain::agent_status::Source;
+
+    const NAME: &str = "tauminus-launch-0123456789abcdef0123456789abcdef.json";
 
     fn plan(program: &str, args: &[&str]) -> LaunchPlan {
         LaunchPlan {
@@ -279,8 +452,11 @@ mod tests {
         }
     }
 
-    fn script_of(encoded: &str) -> String {
-        let bytes = STANDARD.decode(encoded).unwrap();
+    /// The script of an `-EncodedCommand`, or of a command that ends in one.
+    fn script_of(command: &str) -> String {
+        let bytes = STANDARD
+            .decode(command.rsplit(' ').next().unwrap())
+            .unwrap();
         let words = bytes
             .as_chunks::<2>()
             .0
@@ -290,8 +466,25 @@ mod tests {
         String::from_utf16(&words).unwrap()
     }
 
-    fn data(text: &str) -> serde_json::Value {
-        serde_json::from_str(text).unwrap()
+    /// The fields of a local launch as the script reads them back.
+    fn fields(vars: &[(String, String)]) -> BTreeMap<String, String> {
+        vars.iter()
+            .map(|(name, value)| {
+                (
+                    name.strip_prefix(LAUNCH_PREFIX).unwrap().to_owned(),
+                    value.strip_prefix('.').unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn remote(
+        launch: &LaunchPlan,
+        folder: Option<&str>,
+    ) -> (String, PlainStaging, serde_json::Value) {
+        let (command, staging) = remote_launch(launch, folder, NAME).unwrap();
+        let data = serde_json::from_slice(&staging.data).unwrap();
+        (command, staging, data)
     }
 
     #[test]
@@ -325,111 +518,252 @@ mod tests {
     #[test]
     fn a_batch_launcher_takes_a_percent_sign_and_refuses_only_a_line_break() {
         let argument = "Use 100% of the input";
-        let text = launch_data(
-            &plan(r"C:\npm\claude.cmd", &["--append-system-prompt", argument]),
-            None,
-        )
-        .unwrap();
+        let launch = plan(r"C:\npm\claude.cmd", &["--append-system-prompt", argument]);
         assert_eq!(
-            data(&text)["line"],
-            r#"/e:ON /v:OFF /d /c ""C:\npm\claude.cmd" --append-system-prompt "Use 100%%cd:~,% of the input"""#
+            target(&launch, None).unwrap(),
+            Target::Batch {
+                line: r#"/e:ON /v:OFF /d /c ""C:\npm\claude.cmd" --append-system-prompt "Use 100%%cd:~,% of the input"""#.into()
+            }
         );
-        assert_eq!(data(&text)["mode"], "batch");
-        let error = launch_data(&plan(r"C:\npm\claude.cmd", &["two\nlines"]), None).unwrap_err();
+        let error = target(&plan(r"C:\npm\claude.cmd", &["two\nlines"]), None).unwrap_err();
         assert!(!error.message.contains("two"));
     }
 
     #[test]
-    fn each_word_appears_once_in_the_launch_data() {
+    fn a_batch_launcher_never_starts_in_a_network_folder() {
+        let launch = plan(r"C:\npm\codex.cmd", &["--model", "o4"]);
+        for folder in [r"\\files\projects\app", "//files/projects/app"] {
+            let error = local_env(&launch, Some(folder)).unwrap_err();
+            assert!(
+                error.message.contains("network folder"),
+                "{}",
+                error.message
+            );
+            assert!(!error.message.contains("files"));
+            assert!(remote_launch(&launch, Some(folder), NAME).is_err());
+            // PowerShell and a native executable keep a network folder.
+            for program in [r"C:\Tools\codex.exe", r"C:\Tools\codex.ps1"] {
+                let (_, _, data) = remote(&plan(program, &[]), Some(folder));
+                assert_eq!(data["folder"], folder);
+                assert!(local_env(&plan(program, &[]), Some(folder)).is_ok());
+            }
+        }
+        // A drive letter is where cmd.exe starts.
+        let (_, _, data) = remote(&launch, Some(r"C:\Work"));
+        assert_eq!(data["mode"], "batch");
+        assert_eq!(data["folder"], r"C:\Work");
+    }
+
+    #[test]
+    fn local_fields_round_trip_every_word_once() {
+        let words = ["", "two words", "say \"hi\"", "trailing\\", "100% $(x) '@"];
+        let script = fields(&local_env(&plan(r"C:\Tools\tool.ps1", &words), None).unwrap());
+        assert_eq!(script["MODE"], "script");
+        assert_eq!(script["PROGRAM"], r"C:\Tools\tool.ps1");
+        assert_eq!(script["COUNT"], words.len().to_string());
+        for (index, word) in words.iter().enumerate() {
+            assert_eq!(script[&format!("ARG_{index}")], *word);
+        }
+        let native = fields(&local_env(&plan(r"C:\Tools\tool.exe", &words), None).unwrap());
+        assert_eq!(native["MODE"], "process");
+        assert_eq!(
+            native["LINE"],
+            words
+                .iter()
+                .map(|w| windows_word(w))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        // An empty field still has a variable.
+        assert!(
+            local_env(&plan(r"C:\Tools\tool.ps1", &[""]), None)
+                .unwrap()
+                .iter()
+                .all(|(_, value)| !value.is_empty())
+        );
+        // The plan's variables go to the process as they are, not here.
+        assert!(native.keys().all(|name| name != "TAUMINUS_AGENT"));
+    }
+
+    #[test]
+    fn remote_data_round_trips_and_no_command_carries_it() {
         let marker = "only-once-marker";
-        for program in [
-            r"C:\Tools\tool.exe",
-            r"C:\Tools\tool.cmd",
-            r"C:\Tools\tool.ps1",
-        ] {
-            let text = local_data(&plan(program, &[marker]), Some(r"C:\Work")).unwrap();
-            assert_eq!(text.matches(marker).count(), 1, "{program}");
-            let command = remote_command(&plan(program, &[marker]), Some(r"C:\Work")).unwrap();
-            let script = script_of(command.rsplit_once(' ').unwrap().1);
-            assert_eq!(script.matches(marker).count(), 1, "{program}");
+        let words = [
+            marker,
+            "it's $(not) run'@\u{2028}'@",
+            "two\nlines",
+            "\"quoted\"",
+        ];
+        let (command, staging, data) =
+            remote(&plan(r"C:\Tools\tool.ps1", &words), Some(r"C:\Work"));
+        assert_eq!(data["mode"], "script");
+        assert_eq!(data["args"], serde_json::json!(words));
+        assert_eq!(data["env"][0], serde_json::json!(["TAUMINUS_AGENT", "key"]));
+        let (_, _, native) = remote(&plan(r"C:\Tools\tool.exe", &words), None);
+        assert_eq!(
+            native["line"],
+            words
+                .iter()
+                .map(|w| windows_word(w))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&staging.data)
+                .matches(marker)
+                .count(),
+            1
+        );
+        for command in [&command, &staging.write, &staging.remove] {
+            let script = script_of(command);
+            assert!(!script.contains(marker));
+            assert!(script.contains(NAME));
         }
         assert!(!script_of(&local_command()).contains(marker));
     }
 
     #[test]
-    fn the_remote_script_reads_its_data_from_a_literal_here_string() {
-        let argument = "it's $(not) run'@\u{2028}'@";
-        let command = remote_command(&plan(r"C:\Tools\tool.exe", &[argument]), None).unwrap();
-        let script = script_of(command.rsplit_once(' ').unwrap().1);
-        let body = script
-            .strip_prefix("$data = @'\n")
-            .and_then(|rest| rest.split_once("\n'@\n"))
-            .unwrap()
-            .0;
-        assert!(!body.contains(['\n', '\r', '\u{2028}']));
-        assert_eq!(data(body)["line"], windows_word(argument));
-        assert_eq!(data(body)["env"][0][1], "key");
+    fn the_remote_commands_have_one_size_whatever_the_plan() {
+        let small = remote_launch(&plan(r"C:\a.exe", &[]), None, NAME).unwrap();
+        let quotes = "\"".repeat(MAX_ARG_BYTES);
+        let large = remote_launch(&plan(r"C:\a.exe", &[&quotes]), Some(r"C:\Work"), NAME).unwrap();
+        assert_eq!(small.0.len(), large.0.len());
+        assert_eq!(small.1.write, large.1.write);
+        assert_eq!(small.1.remove, large.1.remove);
+        for command in [&large.0, &large.1.write, &large.1.remove] {
+            assert!(command.len() <= CMD_LINE, "{}", command.len());
+        }
+        assert!(local_command().len() <= CMD_LINE);
+        // The file is created for this account alone, and read once.
+        let write = script_of(&large.1.write);
+        assert!(write.contains("[IO.FileMode]::CreateNew"));
+        assert!(write.contains("SetAccessRuleProtection($true, $false)"));
+        let read = script_of(&large.0);
+        assert!(read.contains("} finally {\n    Remove-Item -LiteralPath $path"));
     }
 
     #[test]
-    fn the_largest_accepted_arguments_start_a_local_native_executable() {
-        // MAX_ARG_BYTES of ASCII in one word, and spread over many.
-        let one = "x".repeat(MAX_ARG_BYTES);
-        let many = vec!["--flag"; MAX_ARG_BYTES / "--flag".len()];
-        for args in [vec![one.as_str()], many] {
-            let launch = plan(r"C:\Program Files\agent\agent.exe", &args);
-            let text = local_data(&launch, Some(r"C:\Work")).unwrap();
-            let line = data(&text)["line"].as_str().unwrap().to_owned();
-            assert!(units(&line) <= PROCESS_LINE);
-            assert!(units(&text) <= ENV_VALUE);
+    fn file_names_are_unique_and_need_no_quoting() {
+        let first = file_name();
+        let second = file_name();
+        assert_ne!(first, second);
+        for name in [first, second] {
+            let middle = name
+                .strip_prefix("tauminus-launch-")
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .unwrap();
+            assert_eq!(middle.len(), 32);
+            assert!(middle.bytes().all(|b| b.is_ascii_hexdigit()));
         }
-        // The fixed command line holds no argument.
-        assert!(local_command().len() < CMD_LINE);
+    }
+
+    #[test]
+    fn the_largest_accepted_arguments_fit_both_transports() {
+        // The cases of the review: 8,180 quote marks on This computer, 4,000
+        // bytes of ASCII on a saved host.
+        let review_quotes = "\"".repeat(8_180);
+        let review_ascii = "x".repeat(4_000);
+        // What Settings accepts at most, in one word and in many.
+        let longest = "\"".repeat(MAX_ARG_BYTES);
+        let piece = "\"".repeat(MAX_ARG_BYTES / MAX_ARGS);
+        let cases: [Vec<&str>; 4] = [
+            vec![&review_quotes],
+            vec![&review_ascii],
+            vec![&longest],
+            vec![&piece; MAX_ARGS],
+        ];
+        for args in cases {
+            assert!(
+                tauminus_domain::agent_launch::validate_arg_list(
+                    &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>()
+                )
+                .is_ok()
+            );
+            let launch = plan(r"C:\Program Files\agent\agent.exe", &args);
+            let vars = local_env(&launch, Some(r"C:\Work")).unwrap();
+            assert!(vars.iter().all(|(_, value)| units(value) <= ENV_VALUE));
+            let line = &fields(&vars)["LINE"];
+            assert!(units(line) <= PROCESS_LINE);
+            let (_, _, data) = remote(&launch, Some(r"C:\Work"));
+            assert_eq!(data["line"], line.as_str());
+        }
     }
 
     #[test]
     fn launches_over_a_limit_are_refused_by_size_without_their_contents() {
         let quotes = "\"".repeat(MAX_ARG_BYTES);
         let percents = "%".repeat(2000);
-        let long = "y".repeat(MAX_ARG_BYTES);
-        for (launch, remote) in [
+        for launch in [
             // Every quote mark needs a backslash before it on the command line.
-            (plan(r"C:\a.exe", &[&quotes, &quotes, &quotes]), false),
-            (plan(r"C:\a.cmd", &[&percents]), false),
-            (plan(r"C:\a.exe", &[&long]), true),
+            plan(r"C:\a.exe", &[&quotes, &quotes, &quotes]),
+            plan(r"C:\a.cmd", &[&percents]),
         ] {
-            let error = if remote {
-                remote_command(&launch, None).unwrap_err()
-            } else {
-                local_data(&launch, None).unwrap_err()
-            };
-            let message = error.message;
-            assert!(message.contains("characters"), "{message}");
-            assert!(
-                !message.contains("yyyy") && !message.contains("%%") && !message.contains("\"\"")
-            );
+            for error in [
+                local_env(&launch, None).unwrap_err(),
+                remote_launch(&launch, None, NAME).unwrap_err(),
+            ] {
+                let message = error.message;
+                assert!(message.contains("characters"), "{message}");
+                assert!(!message.contains("%%") && !message.contains("\"\""));
+            }
         }
     }
 
     #[cfg(windows)]
-    fn run_local(launch: &LaunchPlan) -> std::process::ExitStatus {
+    fn run_local(launch: &LaunchPlan, folder: &std::path::Path) -> std::process::ExitStatus {
         std::process::Command::new("powershell.exe")
             .args(["-NoLogo", "-NoProfile", "-EncodedCommand", &local_command()])
-            .env(LAUNCH_VAR, local_data(launch, None).unwrap())
+            .envs(local_env(launch, None).unwrap())
+            .current_dir(folder)
             .status()
             .unwrap()
+    }
+
+    /// Runs a launch as Windows `OpenSSH` would: each request through
+    /// `cmd.exe /c`, the staging with its data on stdin.
+    #[cfg(windows)]
+    fn run_remote(launch: &LaunchPlan, folder: &std::path::Path) -> std::process::ExitStatus {
+        use std::io::Write as _;
+        use std::os::windows::process::CommandExt as _;
+        let shell = |command: &str| {
+            let mut shell = std::process::Command::new("cmd.exe");
+            shell.raw_arg("/c").raw_arg(command);
+            shell
+        };
+        let name = file_name();
+        let (command, staging) =
+            remote_launch(launch, Some(folder.to_str().unwrap()), &name).unwrap();
+        let mut write = shell(&staging.write)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = write.stdin.take().unwrap();
+        // The SSH transport ends complete data with `1`.
+        stdin.write_all(&staging.data).unwrap();
+        stdin.write_all(b"1").unwrap();
+        drop(stdin);
+        assert!(write.wait().unwrap().success());
+        let status = shell(&command).status().unwrap();
+        assert!(!std::env::temp_dir().join(&name).exists());
+        status
+    }
+
+    #[cfg(windows)]
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tauminus-plain-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        dir
     }
 
     #[cfg(windows)]
     #[test]
     fn a_batch_launcher_receives_percent_signs_literally() {
-        let dir = std::env::temp_dir().join(format!("tauminus-plain-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("percent");
         let script = dir.join("echo.cmd");
         std::fs::write(&script, "@echo off\r\n>\"%~dp0out.txt\" echo(%*\r\n").unwrap();
         let argument = "Use 100% of %PATH% now";
         let script = script.to_str().unwrap();
-        assert!(run_local(&plan(script, &["--append-system-prompt", argument])).success());
+        assert!(run_local(&plan(script, &["--append-system-prompt", argument]), &dir).success());
         let echoed = std::fs::read_to_string(dir.join("out.txt")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
@@ -440,20 +774,52 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_native_executable_receives_the_largest_accepted_argument() {
+    fn a_batch_launcher_runs_in_the_project_folder() {
+        let dir = scratch("folder");
+        let work = dir.join("work");
+        let script = dir.join("cd.cmd");
+        std::fs::write(&script, "@echo off\r\n>>\"%~dp0cd.txt\" echo(%CD%\r\n").unwrap();
+        let launch = plan(script.to_str().unwrap(), &[]);
+        assert!(run_local(&launch, &work).success());
+        assert!(run_remote(&launch, &work).success());
+        let seen = std::fs::read_to_string(dir.join("cd.txt")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let seen = seen.lines().collect::<Vec<_>>();
+        assert_eq!(seen.len(), 2);
+        for line in seen {
+            assert!(line.eq_ignore_ascii_case(work.to_str().unwrap()), "{line}");
+        }
+    }
+
+    /// Starts Windows `PowerShell`, a native executable, with `last` as its
+    /// last word; it exits 0 only when that word arrived unchanged.
+    #[cfg(windows)]
+    fn receives(run: impl Fn(&LaunchPlan) -> std::process::ExitStatus, mark: char, count: usize) {
         let root = std::env::var("SystemRoot").unwrap();
         let powershell = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
         // `-Command` joins the words; the last one is a comment there.
-        let last = format!("#{}", "x".repeat(MAX_ARG_BYTES - 1));
-        let status = run_local(&plan(
+        let last = format!("#{}", mark.to_string().repeat(count - 1));
+        let check = format!(
+            "if ([Environment]::GetCommandLineArgs()[-1] -ceq ('#' + [string][char]{} * {})) {{ exit 0 }}; exit 1",
+            u32::from(mark),
+            count - 1
+        );
+        let status = run(&plan(
             &powershell,
-            &[
-                "-NoProfile",
-                "-Command",
-                "exit ([Environment]::GetCommandLineArgs()[-1].Length)",
-                &last,
-            ],
+            &["-NoProfile", "-Command", &check, &last],
         ));
-        assert_eq!(status.code(), Some(i32::try_from(MAX_ARG_BYTES).unwrap()));
+        assert!(status.success(), "{mark:?} x {count}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_native_executable_receives_the_reviewed_arguments_unchanged() {
+        let dir = scratch("native");
+        let work = dir.join("work");
+        receives(|launch| run_local(launch, &work), '"', 8_180);
+        receives(|launch| run_remote(launch, &work), 'x', 4_000);
+        receives(|launch| run_local(launch, &work), 'x', MAX_ARG_BYTES - 64);
+        receives(|launch| run_remote(launch, &work), '"', MAX_ARG_BYTES - 64);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

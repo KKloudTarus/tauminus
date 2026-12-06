@@ -8,7 +8,7 @@ use serde::Serialize;
 use specta::Type;
 use tauminus_agents::{LaunchPlan, LaunchRequest, Launcher};
 use tauminus_app::agents::{AgentError, StartRequest};
-use tauminus_app::{LocalShells, SessionManager};
+use tauminus_app::{LocalShells, PlainStaging, SessionManager};
 use tauminus_domain::{HostRef, LocalShell, OsFamily, SessionKind, SessionMeta, TerminalSize};
 use tauri::State;
 use tauri::ipc::Channel;
@@ -29,10 +29,11 @@ pub(crate) struct PlainAgentOpened {
     key: AgentKeyView,
 }
 
-/// What starts the agent: a local process, or the exec request of a saved host.
+/// What starts the agent: a local process, or the exec request of a saved
+/// host with the launch data it reads, when that goes first.
 enum Start {
     Local(LocalShell),
-    Remote(String),
+    Remote(String, Option<PlainStaging>),
 }
 
 fn launch_error(error: impl std::fmt::Display) -> CommandError {
@@ -43,14 +44,8 @@ fn posix_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn remote_command(
-    plan: &LaunchPlan,
-    folder: Option<&str>,
-    family: OsFamily,
-) -> Result<String, CommandError> {
-    if family == OsFamily::Windows {
-        return windows::remote_command(plan, folder);
-    }
+/// The exec request of a POSIX host, which carries the whole launch.
+fn posix_command(plan: &LaunchPlan, folder: Option<&str>) -> String {
     let mut script = String::new();
     if let Some(folder) = folder {
         writeln!(script, "cd -- {} || exit 1", posix_literal(folder)).expect("String");
@@ -66,7 +61,7 @@ fn remote_command(
     for byte in script.bytes() {
         write!(bytes, "\\0{byte:03o}").expect("String");
     }
-    Ok(format!("sh -c 'eval \"$(printf %b \"$1\")\"' sh '{bytes}'"))
+    format!("sh -c 'eval \"$(printf %b \"$1\")\"' sh '{bytes}'")
 }
 
 /// What starts `plan` on `host`, with every size limit checked. O(n) in the
@@ -78,7 +73,12 @@ fn start_of(
     folder: Option<&str>,
 ) -> Result<Start, CommandError> {
     let HostRef::Local = host else {
-        return Ok(Start::Remote(remote_command(&plan, folder, family)?));
+        return Ok(if family == OsFamily::Windows {
+            let (command, staging) = windows::remote_launch(&plan, folder, &windows::file_name())?;
+            Start::Remote(command, Some(staging))
+        } else {
+            Start::Remote(posix_command(&plan, folder), None)
+        });
     };
     let mut env: Vec<_> = plan
         .env
@@ -90,10 +90,7 @@ fn start_of(
     let mut argv = if family == OsFamily::Windows {
         // The words travel in the environment, so the command line holds
         // only the fixed script whatever their size.
-        env.push((
-            windows::LAUNCH_VAR.into(),
-            windows::local_data(&plan, folder)?,
-        ));
+        env.extend(windows::local_env(&plan, folder)?);
         vec![
             "powershell.exe".into(),
             "-NoLogo".into(),
@@ -189,13 +186,13 @@ pub(crate) async fn agent_open_plain(
                     .map_err(launch_error)??;
             (stream, SessionMeta::local())
         }
-        Start::Remote(command) => {
+        Start::Remote(command, staging) => {
             let access = preflight
                 .1
                 .as_ref()
                 .ok_or_else(|| launch_error("saved host access is unavailable"))?;
             let stream = access
-                .open_plain_agent(&host, link.as_ref(), size, &command)
+                .open_plain_agent(&host, link.as_ref(), size, &command, staging.as_ref())
                 .await
                 .map_err(AgentError::Runtime)?;
             (stream, SessionMeta::of(SessionKind::Ssh))
@@ -247,10 +244,7 @@ mod tests {
             status: Source::Screen,
         };
         let result = tokio::process::Command::new("sh")
-            .args([
-                "-c",
-                &remote_command(&plan, Some("/tmp"), OsFamily::Posix).unwrap(),
-            ])
+            .args(["-c", &posix_command(&plan, Some("/tmp"))])
             .output()
             .await
             .unwrap();
