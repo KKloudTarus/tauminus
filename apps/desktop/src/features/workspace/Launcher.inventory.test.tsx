@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { expect, it, vi } from "vitest";
+import { InventoryStore } from "@/features/hosts/inventory-store.ts";
+import { FAKE_SESSIONS } from "@/ipc/fake-inventory.ts";
+import type { SessionInventoryView } from "@/ipc/index.ts";
 import { FakeInventory } from "@/ipc/fake-preflight.ts";
 import type { MenuItem } from "@/design/Menu.tsx";
 import { render } from "vitest-browser-react";
@@ -26,7 +29,7 @@ it("lists the installed executable and discloses missing agents with their setup
   expanded.find((row) => row.label === "Setup Claude Code")!.run!();
   expect(setup).toHaveBeenCalledExactlyOnceWith("https://code.claude.com/docs/en/setup");
 });
-it("starts once from the installed menu row and attaches only the returned host, instance and id", async () => {
+it("retries attachment after a stale shared scan and a full workspace without starting twice", async () => {
   const inventory = await new FakeInventory().run(null);
   const read = { subscribe: () => () => {}, getSnapshot: () => null };
   type Key = { hostId: string; instance: string; runtimeId: string };
@@ -35,7 +38,35 @@ it("starts once from the installed menu row and attaches only the returned host,
     finish = resolve;
   });
   const start = vi.spyOn(tauriAgents, "start").mockReturnValueOnce(opened);
-  const scan = vi.fn(async () => {});
+  let releaseScan!: (view: SessionInventoryView) => void;
+  const older = new Promise<SessionInventoryView>((resolve) => {
+    releaseScan = resolve;
+  });
+  const empty: SessionInventoryView = {
+    scanning: false,
+    scannedMs: 41,
+    runtimes: [],
+    sessions: [],
+    skipped: 0,
+    unassigned: 0,
+    new: 0,
+    failure: null,
+    spaces: [],
+  };
+  const scan = vi
+    .fn<(host: string) => Promise<SessionInventoryView>>()
+    .mockReturnValueOnce(older)
+    .mockResolvedValue({
+      ...empty,
+      scannedMs: 42,
+      sessions: [
+        { ...FAKE_SESSIONS[0]!, instance: "other", id: "1", witness: 2 },
+        { ...FAKE_SESSIONS[0]!, instance: "tmux", id: "1", witness: 17 },
+      ],
+    });
+  const store = new InventoryStore({ scan, get: async () => empty });
+  const earlierScan = store.scan("build-id");
+  const observeScans = vi.spyOn(store, "scan");
   const attachRuntimeSession = vi
     .fn()
     .mockReturnValueOnce({ ok: false, reason: "Pane limit" })
@@ -49,19 +80,7 @@ it("starts once from the installed menu row and attaches only the returned host,
     settings: { available: true },
     preflight: { get: async () => inventory },
     closeTabLauncher: () => {},
-    inventory: {
-      scan,
-      state: () => ({
-        confirmedScanMs: 42,
-        view: {
-          scannedMs: 42,
-          sessions: [
-            { instance: "other", id: "1", witness: 2 },
-            { instance: "tmux", id: "1", witness: 17 },
-          ],
-        },
-      }),
-    },
+    inventory: store,
     attachRuntimeSession,
   };
   try {
@@ -86,8 +105,17 @@ it("starts once from the installed menu row and attaches only the returned host,
       folder: "/work",
       executable: null,
     });
-    expect(scan).not.toHaveBeenCalled();
+    expect(observeScans).not.toHaveBeenCalled();
     finish({ hostId: "build-id", instance: "tmux", runtimeId: "1" });
+    await vi.waitFor(() => expect(observeScans).toHaveBeenCalledOnce());
+    expect(scan).toHaveBeenCalledOnce();
+    releaseScan(empty);
+    await earlierScan;
+    await vi.waitFor(() =>
+      expect(shell.hosts.notify).toHaveBeenCalledWith(expect.stringContaining("retry attaching")),
+    );
+    expect(attachRuntimeSession).not.toHaveBeenCalled();
+    await view.getByRole("menuitem", { name: "Codex", exact: true }).click();
     await vi.waitFor(() =>
       expect(attachRuntimeSession).toHaveBeenCalledExactlyOnceWith(
         "build-id",
@@ -96,11 +124,12 @@ it("starts once from the installed menu row and attaches only the returned host,
         { host: "build-id", project: "proj", kind: "agent" },
       ),
     );
-    expect(scan).toHaveBeenCalledExactlyOnceWith("build-id");
+    expect(scan.mock.calls).toEqual([["build-id"], ["build-id"]]);
     await view.getByRole("menuitem", { name: "Codex", exact: true }).click();
     await vi.waitFor(() => expect(attachRuntimeSession).toHaveBeenCalledTimes(2));
     expect(start).toHaveBeenCalledOnce();
   } finally {
     start.mockRestore();
+    store.dispose();
   }
 });
