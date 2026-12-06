@@ -1,0 +1,250 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! What the guard broker and the helper install need from the outside.
+
+use std::fmt;
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+use tauminus_domain::HostId;
+
+use super::core::{Expected, Snapshot};
+use crate::ports::{BoxFuture, TerminalStream};
+
+/// The largest helper a host gets (ADR 0045, "Where the helper comes from").
+pub const MAX_HELPER_BYTES: usize = 3 << 20;
+
+/// A host's operating system and architecture, as the helper is built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Target {
+    LinuxX86_64,
+    LinuxAarch64,
+    MacX86_64,
+    MacAarch64,
+}
+
+impl Target {
+    /// The target for `uname -s` and `uname -m`, `None` for any other. O(1).
+    #[must_use]
+    pub fn from_uname(system: &str, machine: &str) -> Option<Self> {
+        match (system, machine) {
+            ("Linux", "x86_64" | "amd64") => Some(Self::LinuxX86_64),
+            ("Linux", "aarch64" | "arm64") => Some(Self::LinuxAarch64),
+            ("Darwin", "x86_64") => Some(Self::MacX86_64),
+            ("Darwin", "arm64" | "aarch64") => Some(Self::MacAarch64),
+            _ => None,
+        }
+    }
+
+    /// The Rust target triple of the helper build.
+    #[must_use]
+    pub const fn triple(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "x86_64-unknown-linux-musl",
+            Self::LinuxAarch64 => "aarch64-unknown-linux-musl",
+            Self::MacX86_64 => "x86_64-apple-darwin",
+            Self::MacAarch64 => "aarch64-apple-darwin",
+        }
+    }
+
+    /// `std::env::consts::OS` of the helper, which its `hello` reports.
+    #[must_use]
+    pub const fn os(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 | Self::LinuxAarch64 => "linux",
+            Self::MacX86_64 | Self::MacAarch64 => "macos",
+        }
+    }
+
+    /// `std::env::consts::ARCH` of the helper, which its `hello` reports.
+    #[must_use]
+    pub const fn arch(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 | Self::MacX86_64 => "x86_64",
+            Self::LinuxAarch64 | Self::MacAarch64 => "aarch64",
+        }
+    }
+}
+
+/// The helper this app ships for one target: its bytes and their SHA-256.
+/// The digest is taken here, from the bytes that will be written, so the
+/// checksum is of what this app holds and never of anything the host says.
+#[derive(Clone)]
+pub struct Bundled {
+    version: String,
+    bytes: Arc<[u8]>,
+    sha256: String,
+}
+
+impl fmt::Debug for Bundled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bundled")
+            .field("version", &self.version)
+            .field("len", &self.bytes.len())
+            .field("sha256", &self.sha256)
+            .finish()
+    }
+}
+
+/// Why bytes are not a helper this app may upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleError {
+    Empty,
+    /// Over [`MAX_HELPER_BYTES`].
+    TooLarge,
+}
+
+impl Bundled {
+    /// O(n) for the digest.
+    ///
+    /// # Errors
+    /// [`BundleError`] for no bytes or more than [`MAX_HELPER_BYTES`].
+    pub fn new(version: &str, bytes: Vec<u8>) -> Result<Self, BundleError> {
+        if bytes.is_empty() {
+            return Err(BundleError::Empty);
+        }
+        if bytes.len() > MAX_HELPER_BYTES {
+            return Err(BundleError::TooLarge);
+        }
+        Ok(Self {
+            version: version.to_owned(),
+            sha256: hex(&Sha256::digest(&bytes)),
+            bytes: bytes.into(),
+        })
+    }
+
+    #[must_use]
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[must_use]
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+}
+
+/// Lower-case hex of `bytes`. O(n).
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+}
+
+/// Where the helper binaries come from: the app bundle in production, a fixed
+/// set in tests. Reading it never touches a host.
+pub trait HelperSource: Send + Sync + 'static {
+    /// The helper for `target`, `None` when this build has none (no cross
+    /// build was bundled).
+    fn helper(&self, target: Target) -> Option<Bundled>;
+}
+
+/// Why a broker channel could not be opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    /// The host's link is not up.
+    NoLink,
+    /// No verified helper of this app's version and protocol is on the host.
+    NoHelper,
+    /// The channel could not be opened, with a fixed reason.
+    Failed(&'static str),
+}
+
+/// Opens the exec channel of a broker: the verified helper's
+/// `broker --socket <path>` on one channel with no PTY, stdin left open. The
+/// adapter checks the helper again right before it runs it (ADR 0045,
+/// "Installing and checking the version") and computes the socket path.
+pub trait BrokerTransport: Send + Sync + 'static {
+    fn open<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<TerminalStream, OpenError>>;
+}
+
+/// Why a policy could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyError {
+    /// The host is not in the saved hosts: it was removed.
+    NoSuchHost,
+    Unavailable,
+}
+
+/// The host's effective guard policy as it is now (ADR 0006), cut to what one
+/// `policy` frame carries.
+pub trait PolicySource: Send + Sync + 'static {
+    fn snapshot<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Snapshot, PolicyError>>;
+}
+
+/// What the helper on `host` must be for a broker to be accepted, from the
+/// host's target and the bundled helper for it.
+pub trait ExpectedHelper: Send + Sync + 'static {
+    fn expected<'a>(
+        &'a self,
+        host: &'a HostId,
+    ) -> BoxFuture<'a, Result<Expected, super::Unavailable>>;
+}
+
+/// The expected helper for a target, from a bundled one. O(1).
+#[must_use]
+pub fn expected(target: Target, bundled: &Bundled) -> Expected {
+    Expected {
+        version: bundled.version().to_owned(),
+        protocol: tauminus_domain::agent_journal::HELPER_PROTOCOL,
+        sha256: bundled.sha256().to_owned(),
+        os: target.os().to_owned(),
+        arch: target.arch().to_owned(),
+    }
+}
+
+/// What the user's yes recorded (ADR 0042, "guard helper records"): written
+/// before the first byte reaches the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentRecord {
+    /// Unique per install.
+    pub id: String,
+    pub host: HostId,
+    /// The effective account, `id -u`.
+    pub account: String,
+    pub version: String,
+    /// The SHA-256 of the bundled helper, lower-case hex.
+    pub sha256: String,
+    pub path: String,
+    /// The steps the dialog showed.
+    pub steps: Vec<String>,
+    /// SHA-256 of the steps, joined by newlines.
+    pub steps_digest: String,
+    pub started_ms: u64,
+}
+
+/// How an install ended, as the record keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Succeeded,
+    Failed,
+}
+
+/// Why a record could not be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordError;
+
+/// Where installs are recorded. A write that fails is an `Err`, and an
+/// install whose first write fails never starts.
+pub trait GuardRecords: Send + Sync + 'static {
+    /// Writes the consent. Nothing reaches the host before it returns `Ok`.
+    fn begin(&self, record: ConsentRecord) -> BoxFuture<'_, Result<(), RecordError>>;
+    /// Marks the install `id` of `host` ended.
+    fn finish<'a>(
+        &'a self,
+        host: &'a HostId,
+        id: &'a str,
+        outcome: RunOutcome,
+    ) -> BoxFuture<'a, Result<(), RecordError>>;
+}

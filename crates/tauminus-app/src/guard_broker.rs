@@ -88,9 +88,126 @@
 
 pub mod core;
 pub mod held;
+pub(crate) mod hub;
+pub mod ports;
+mod run;
 pub mod wire;
 
 #[cfg(test)]
 mod tests;
 
 pub use self::core::{Approval, ApprovalId, Expected, Snapshot, Why};
+pub use self::hub::{ApprovalEvent, ApprovalStream, Availability, BrokerState, LiveInfo};
+pub use self::ports::{
+    BrokerTransport, Bundled, ConsentRecord, ExpectedHelper, GuardRecords, HelperSource,
+    MAX_HELPER_BYTES, OpenError, PolicyError, PolicySource, RecordError, RunOutcome, Target,
+};
+pub use self::run::{GuardBroker, GuardDeps, RegisterError, ReplyError, StartResult, backoff};
+
+/// Why agents are unavailable on a guarded host, with the action that cures it.
+/// Every message is fixed text: nothing the host said is in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unavailable {
+    /// The host's link is not up: nothing is asked of it.
+    NoLink,
+    /// No helper exists for Windows (ADR 0045, "Where the helper comes from").
+    WindowsHost,
+    /// An operating system or architecture the helper is not built for.
+    UnsupportedTarget,
+    /// The home folder is mounted `noexec`: the helper cannot run there.
+    NoExec,
+    /// A folder on the way to the helper is a link, another account's or open
+    /// to others, so nothing under it could be trusted.
+    UnsafeFolder,
+    /// The home folder's path has a character a command line would need to
+    /// quote.
+    PathNotPlain,
+    /// This build holds no helper for the host's target.
+    NoBundledHelper,
+    /// No helper of any version: **Install helper**.
+    NotInstalled,
+    /// Only an older version: **Update helper**. Versions are parsed numbers.
+    TooOld { have: String, need: String },
+    /// A file is there and cannot be used: **Install helper** again.
+    CheckFailed,
+    /// The broker is starting: the launch waits.
+    Starting,
+    /// The channel ended and is tried again.
+    BrokerLost(&'static str),
+    /// A retry cannot cure it: **Retry guard**.
+    NeedsAttention(&'static str),
+    /// The host's policy could not be read.
+    NoPolicy,
+}
+
+/// What the user can do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Install,
+    Update,
+    Retry,
+}
+
+impl Unavailable {
+    /// The sentence the launcher shows: why, in plain words.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::NoLink => "The host is not connected.".to_owned(),
+            Self::WindowsHost => {
+                "Agents are unavailable on a guarded Windows host: the guard helper has no Windows build."
+                    .to_owned()
+            }
+            Self::UnsupportedTarget => {
+                "Agents are unavailable on this guarded host: the guard helper is not built for its system."
+                    .to_owned()
+            }
+            Self::NoExec => {
+                "Agents are unavailable on this guarded host: its home folder does not allow running programs (noexec). A sudo-free install has nowhere else to go."
+                    .to_owned()
+            }
+            Self::UnsafeFolder => {
+                "Agents are unavailable on this guarded host: a folder on the way to the helper is a link, belongs to another account or is open to others."
+                    .to_owned()
+            }
+            Self::PathNotPlain => {
+                "Agents are unavailable on this guarded host: its home folder path has a space or a quote."
+                    .to_owned()
+            }
+            Self::NoBundledHelper => {
+                "This build of Tauminus does not include the guard helper for this host's system."
+                    .to_owned()
+            }
+            Self::NotInstalled => {
+                "The guard helper is not installed on this host. Install it to use agents here."
+                    .to_owned()
+            }
+            Self::TooOld { have, need } => format!(
+                "This app needs guard helper {need}; the host has {have}. Update the helper to use agents here."
+            ),
+            Self::CheckFailed => {
+                "The guard helper on this host cannot be used: its file, folders or version are not what this app expects. Install it again."
+                    .to_owned()
+            }
+            Self::Starting => "Starting the guard on this host.".to_owned(),
+            Self::BrokerLost(why) => {
+                format!("The guard on this host stopped ({why}). Tauminus is starting it again.")
+            }
+            Self::NeedsAttention(why) => {
+                format!("The guard on this host needs attention ({why}). Retry the guard.")
+            }
+            Self::NoPolicy => "The guard policy of this host could not be read.".to_owned(),
+        }
+    }
+
+    /// The action that cures it, if the user has one.
+    #[must_use]
+    pub const fn action(&self) -> Option<Action> {
+        match self {
+            Self::NotInstalled | Self::CheckFailed => Some(Action::Install),
+            Self::TooOld { .. } => Some(Action::Update),
+            Self::NeedsAttention(_) => Some(Action::Retry),
+            _ => None,
+        }
+    }
+}

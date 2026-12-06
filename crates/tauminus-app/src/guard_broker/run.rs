@@ -1,0 +1,773 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! [`GuardBroker`]: the task of each guarded host, around [`Core`].
+//!
+//! One task per host owns one exec channel at a time. It reads the policy,
+//! asks which helper to expect, opens the channel, runs a [`Core`] on it until
+//! the core closes, and then waits (a doubling wait, 1 s to 60 s, with 25%
+//! jitter) before it opens another. A reason a retry cannot cure parks the
+//! task until [`GuardBroker::retry`]. Each channel is a new run with a number
+//! no earlier run had, an empty table of held calls, the first policy again
+//! and no registered agent: nothing a run decided is carried over.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tauminus_domain::HostId;
+use tokio::sync::oneshot;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+
+use super::Unavailable;
+use super::core::{ApprovalId, Close, Core, Expected, In, Out, ReplyRefusal, Snapshot, Why};
+use super::hub::{
+    ApprovalStream, Availability, BrokerState, Cmd, Hub, LiveInfo, Reservation, TaskEnd,
+};
+use super::ports::{BrokerTransport, ExpectedHelper, OpenError, PolicyError, PolicySource};
+use super::wire::{self, Choice, DESKTOP_FRAME, Decoder, Key};
+use crate::ports::{TerminalEvent, TerminalInput, TerminalStream, Terminator};
+
+/// How long the exec channel may take to open.
+const OPEN: Duration = Duration::from_secs(20);
+/// How long a caller waits for the task to answer a reply or a registration.
+const ANSWER: Duration = Duration::from_secs(5);
+/// The longest wait between two runs.
+const BACKOFF_CAP: Duration = Duration::from_secs(60);
+
+/// What the broker is built from.
+pub struct GuardDeps {
+    pub transport: Arc<dyn BrokerTransport>,
+    pub policy: Arc<dyn PolicySource>,
+    pub helper: Arc<dyn ExpectedHelper>,
+    /// A number in `[0, 1)` for the retry jitter.
+    pub jitter: Arc<dyn Fn() -> f64 + Send + Sync>,
+}
+
+impl std::fmt::Debug for GuardDeps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardDeps").finish_non_exhaustive()
+    }
+}
+
+/// The wait before the retry after `attempt` failed runs in a row: 1 s doubling
+/// to 60 s, then spread by 25% either way with `unit` in `[0, 1)`. O(1).
+#[must_use]
+pub fn backoff(attempt: u32, unit: f64) -> Duration {
+    let base = Duration::from_secs(1)
+        .saturating_mul(1_u32 << attempt.min(10))
+        .min(BACKOFF_CAP);
+    let spread = 0.75 + 0.5 * unit.clamp(0.0, 1.0);
+    base.mul_f64(spread)
+}
+
+/// Why a reply was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyError {
+    /// No such call: it ended, never existed, or belongs to another run.
+    Unknown,
+    /// The revision is not the one the call was held under.
+    Revision,
+    /// The broker is not live.
+    NotLive,
+    /// The host's task did not take or answer it.
+    Busy,
+}
+
+impl From<ReplyRefusal> for ReplyError {
+    fn from(refusal: ReplyRefusal) -> Self {
+        match refusal {
+            ReplyRefusal::Unknown => Self::Unknown,
+            ReplyRefusal::Revision => Self::Revision,
+            ReplyRefusal::NotLive => Self::NotLive,
+        }
+    }
+}
+
+/// Why an agent was not registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterError {
+    /// A key is not 32 lower-case hex digits.
+    BadKey,
+    /// The broker is not live, refused it (256 agents) or did not answer.
+    Refused,
+}
+
+/// What `start` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartResult {
+    Started,
+    /// A task of this link incarnation holds the host's one channel.
+    Running,
+    /// A later incarnation is registered: nothing changed.
+    Stale,
+    TooMany,
+}
+
+pub struct GuardBroker {
+    deps: GuardDeps,
+    hub: Arc<Hub>,
+    tasks: AtomicU64,
+    runs: AtomicU64,
+}
+
+impl std::fmt::Debug for GuardBroker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardBroker").finish_non_exhaustive()
+    }
+}
+
+/// How a task's run ended.
+enum Ended {
+    /// The channel ran and ended.
+    Run { live: bool, close: Close },
+    /// No channel could be opened, for a reason that waits for the user.
+    Blocked(Unavailable),
+    /// No channel could be opened now.
+    Failed(&'static str),
+    /// The host is gone: the task ends.
+    Gone,
+}
+
+impl GuardBroker {
+    /// A broker with no host. Run numbers start at `seed`, so a view that
+    /// outlives a restart cannot name a run of the new process.
+    #[must_use]
+    pub fn new(deps: GuardDeps, seed: u64) -> Arc<Self> {
+        Arc::new(Self {
+            deps,
+            hub: Arc::new(Hub::default()),
+            tasks: AtomicU64::new(0),
+            runs: AtomicU64::new(seed),
+        })
+    }
+
+    /// Opens the one exec channel of `host` for the link of `incarnation`,
+    /// unless an entry of a later incarnation exists (the caller is behind),
+    /// or a task of this incarnation holds the channel. An entry of an earlier
+    /// incarnation, or one that ended, is replaced. Must be called inside a
+    /// tokio runtime. O(1).
+    pub fn start(self: &Arc<Self>, host: &HostId, incarnation: u64) -> StartResult {
+        let task = self.tasks.fetch_add(1, Ordering::Relaxed) + 1;
+        let reserved = match self.hub.reserve(host, incarnation, task) {
+            Reservation::Stale => return StartResult::Stale,
+            Reservation::Running => return StartResult::Running,
+            Reservation::TooMany => return StartResult::TooMany,
+            Reservation::Made(reserved) => reserved,
+        };
+        if let Some(old) = reserved.replaced {
+            old.abort();
+        }
+        // The guard is in the future before it is first polled, so a task
+        // aborted before it ran ends its slot the same way.
+        let end = TaskEnd {
+            hub: Arc::downgrade(&self.hub),
+            host: host.clone(),
+            task,
+        };
+        let me = Arc::clone(self);
+        let name = host.clone();
+        let handle = tokio::spawn(async move {
+            let _end = end;
+            me.supervise(name, task, reserved.commands, reserved.retry)
+                .await;
+        });
+        if !self.hub.attach(host, task, handle.abort_handle()) {
+            handle.abort();
+        }
+        StartResult::Started
+    }
+
+    /// Ends the broker of `host` when `incarnation` is not older than the
+    /// entry's: its channel closes, so every held call is denied. `None`
+    /// ends whatever is there (the host was deleted). Whether an entry went.
+    pub fn stop(&self, host: &HostId, incarnation: Option<u64>) -> bool {
+        self.hub.remove(host, incarnation).is_some_and(|removed| {
+            if let Some(abort) = removed.abort {
+                abort.abort();
+            }
+            true
+        })
+    }
+
+    /// Starts a parked or waiting task again now.
+    pub fn retry(&self, host: &HostId) {
+        if let Some(retry) = self.hub.retry_handle(host) {
+            retry.notify_one();
+        }
+    }
+
+    /// Whether the check on `host` can answer. Fail-closed: only a live
+    /// channel is [`Availability::Live`]. O(1).
+    #[must_use]
+    pub fn availability(&self, host: &HostId) -> Availability {
+        match self.hub.state_of(host) {
+            Some(BrokerState::Live(info)) => Availability::Live(info),
+            Some(BrokerState::Starting) => Availability::Unavailable(Unavailable::Starting),
+            Some(BrokerState::Waiting(why)) => {
+                Availability::Unavailable(Unavailable::BrokerLost(why))
+            }
+            Some(BrokerState::NeedsAttention(why)) => {
+                Availability::Unavailable(Unavailable::NeedsAttention(why))
+            }
+            Some(BrokerState::Blocked(why)) => Availability::Unavailable(why),
+            None => Availability::Unavailable(Unavailable::NoLink),
+        }
+    }
+
+    /// The hosts that have a broker, live or not.
+    #[must_use]
+    pub fn hosts(&self) -> Vec<HostId> {
+        self.hub.hosts()
+    }
+
+    /// The link incarnation `host`'s entry was made for.
+    #[must_use]
+    pub fn incarnation(&self, host: &HostId) -> Option<u64> {
+        self.hub.incarnation_of(host)
+    }
+
+    /// The host's policy may have changed: its task reads it again and writes a
+    /// new snapshot when the revision is higher. Never waits.
+    pub fn policy_changed(&self, host: &HostId) {
+        if let Some(tx) = self.hub.route(host, 0) {
+            let _ = tx.try_send(Cmd::PolicyChanged);
+        }
+    }
+
+    /// [`Self::policy_changed`] for every host with a broker.
+    pub fn policy_changed_all(&self) {
+        for host in self.hub.hosts() {
+            self.policy_changed(&host);
+        }
+    }
+
+    /// The approvals waiting now, then every later one once. `None` past 16
+    /// subscribers.
+    #[must_use]
+    pub fn subscribe(&self) -> Option<ApprovalStream> {
+        self.hub.subscribe()
+    }
+
+    /// Answers a held call: written to the broker only if `id` names a call of
+    /// the run that is live now and `revision` is the one the call was held
+    /// under, the last written and the last applied.
+    ///
+    /// # Errors
+    /// [`ReplyError`], with nothing written.
+    pub async fn reply(
+        &self,
+        host: &HostId,
+        id: ApprovalId,
+        revision: u64,
+        choice: Choice,
+    ) -> Result<(), ReplyError> {
+        if id.run == 0 {
+            return Err(ReplyError::Unknown);
+        }
+        let tx = self.hub.route(host, id.run).ok_or(ReplyError::Unknown)?;
+        let (respond, answer) = oneshot::channel();
+        tx.try_send(Cmd::Reply {
+            run: id.run,
+            id: id.id,
+            revision,
+            choice,
+            respond,
+        })
+        .map_err(|_| ReplyError::Busy)?;
+        match timeout(ANSWER, answer).await {
+            Ok(Ok(result)) => result.map_err(ReplyError::from),
+            _ => Err(ReplyError::Busy),
+        }
+    }
+
+    /// Registers an agent with the live broker of `host`, before its launch.
+    ///
+    /// # Errors
+    /// [`RegisterError`].
+    pub async fn register(
+        &self,
+        host: &HostId,
+        agent: &str,
+        session: Option<&str>,
+        name: &str,
+    ) -> Result<(), RegisterError> {
+        let agent = Key::new(agent).ok_or(RegisterError::BadKey)?;
+        let session = match session {
+            Some(token) => Some(Key::new(token).ok_or(RegisterError::BadKey)?),
+            None => None,
+        };
+        let name: String = name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(wire::MAX_NAME)
+            .collect();
+        let Availability::Live(info) = self.availability(host) else {
+            return Err(RegisterError::Refused);
+        };
+        let tx = self
+            .hub
+            .route(host, info.run)
+            .ok_or(RegisterError::Refused)?;
+        let (respond, answer) = oneshot::channel();
+        tx.try_send(Cmd::Register {
+            run: info.run,
+            agent,
+            session,
+            name,
+            respond,
+        })
+        .map_err(|_| RegisterError::Refused)?;
+        match timeout(ANSWER, answer).await {
+            Ok(Ok(true)) => Ok(()),
+            _ => Err(RegisterError::Refused),
+        }
+    }
+
+    /// Takes an agent back from the live broker: its held calls are denied.
+    pub fn unregister(&self, host: &HostId, agent: &str) {
+        let Some(agent) = Key::new(agent) else {
+            return;
+        };
+        if let Availability::Live(info) = self.availability(host)
+            && let Some(tx) = self.hub.route(host, info.run)
+        {
+            let _ = tx.try_send(Cmd::Unregister {
+                run: info.run,
+                agent,
+            });
+        }
+    }
+
+    // -- the task of a host --
+
+    async fn supervise(
+        &self,
+        host: HostId,
+        task: u64,
+        mut commands: tokio::sync::mpsc::Receiver<Cmd>,
+        retry: Arc<tokio::sync::Notify>,
+    ) {
+        let mut attempt: u32 = 0;
+        loop {
+            let ended = self.one_run(&host, task, &mut commands).await;
+            let wait = match ended {
+                Ended::Gone => return,
+                Ended::Run { live, close } => {
+                    if live {
+                        attempt = 0;
+                    }
+                    self.hub.run_ended(&host, task);
+                    if close.fatal() {
+                        self.hub.set_state(
+                            &host,
+                            task,
+                            0,
+                            BrokerState::NeedsAttention(close.code()),
+                        );
+                        None
+                    } else {
+                        self.hub
+                            .set_state(&host, task, 0, BrokerState::Waiting(close.code()));
+                        Some(backoff(attempt, (self.deps.jitter)()))
+                    }
+                }
+                Ended::Blocked(why) => {
+                    self.hub.run_ended(&host, task);
+                    let transient = matches!(why, Unavailable::NoLink | Unavailable::NoPolicy);
+                    if transient {
+                        let code = if why == Unavailable::NoLink {
+                            "no link"
+                        } else {
+                            "policy unavailable"
+                        };
+                        self.hub
+                            .set_state(&host, task, 0, BrokerState::Waiting(code));
+                        Some(backoff(attempt, (self.deps.jitter)()))
+                    } else {
+                        self.hub
+                            .set_state(&host, task, 0, BrokerState::Blocked(why));
+                        None
+                    }
+                }
+                Ended::Failed(why) => {
+                    self.hub.run_ended(&host, task);
+                    self.hub
+                        .set_state(&host, task, 0, BrokerState::Waiting(why));
+                    Some(backoff(attempt, (self.deps.jitter)()))
+                }
+            };
+            attempt = attempt.saturating_add(1);
+            // Parked or waiting: commands are refused meanwhile, and a retry
+            // or the end of the wait starts the next run.
+            let mut sleeper: Pin<Box<dyn Future<Output = ()> + Send>> = match wait {
+                Some(wait) => Box::pin(sleep(wait)),
+                None => Box::pin(std::future::pending()),
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut sleeper => break,
+                    () = retry.notified() => {
+                        attempt = 0;
+                        break;
+                    }
+                    cmd = commands.recv() => match cmd {
+                        Some(cmd) => refuse(cmd),
+                        None => return,
+                    },
+                }
+            }
+        }
+    }
+
+    async fn one_run(
+        &self,
+        host: &HostId,
+        task: u64,
+        commands: &mut tokio::sync::mpsc::Receiver<Cmd>,
+    ) -> Ended {
+        let run = self.runs.fetch_add(1, Ordering::Relaxed) + 1;
+        self.hub.set_state(host, task, run, BrokerState::Starting);
+        let first = match self.deps.policy.snapshot(host).await {
+            Ok(snapshot) => snapshot,
+            Err(PolicyError::NoSuchHost) => return Ended::Gone,
+            Err(PolicyError::Unavailable) => return Ended::Blocked(Unavailable::NoPolicy),
+        };
+        let expected = match self.deps.helper.expected(host).await {
+            Ok(expected) => expected,
+            Err(why) => return Ended::Blocked(why),
+        };
+        let stream = match timeout(OPEN, self.deps.transport.open(host)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(OpenError::NoLink)) => return Ended::Blocked(Unavailable::NoLink),
+            Ok(Err(OpenError::NoHelper)) => return Ended::Blocked(Unavailable::NotInstalled),
+            Ok(Err(OpenError::Failed(why))) => return Ended::Failed(why),
+            Err(_) => return Ended::Failed("the channel did not open in time"),
+        };
+        Driver::new(self, host, task, run, stream)
+            .drive(expected, first, commands)
+            .await
+    }
+}
+
+/// Answers a command nobody can serve now.
+fn refuse(cmd: Cmd) {
+    match cmd {
+        Cmd::Reply { respond, .. } => {
+            let _ = respond.send(Err(ReplyRefusal::NotLive));
+        }
+        Cmd::Register { respond, .. } => {
+            let _ = respond.send(false);
+        }
+        Cmd::Unregister { .. } | Cmd::PolicyChanged => {}
+    }
+}
+
+/// Ends the exec channel when dropped, so a run that is cancelled or ends by
+/// any path closes the helper's stdin and the broker denies and exits.
+struct ChannelEnd(Box<dyn Terminator>);
+
+impl Drop for ChannelEnd {
+    fn drop(&mut self) {
+        self.0.terminate();
+    }
+}
+
+type PolicyRead = Pin<Box<dyn Future<Output = Result<Snapshot, PolicyError>> + Send>>;
+
+struct Driver<'a> {
+    broker: &'a GuardBroker,
+    host: &'a HostId,
+    task: u64,
+    run: u64,
+    input: tokio::sync::mpsc::Sender<TerminalInput>,
+    events: tokio::sync::mpsc::Receiver<TerminalEvent>,
+    _end: ChannelEnd,
+    started: Instant,
+    decoder: Decoder,
+    waiters: HashMap<Key, oneshot::Sender<bool>>,
+    live: bool,
+    closed: Option<Close>,
+    gone: bool,
+}
+
+impl<'a> Driver<'a> {
+    fn new(
+        broker: &'a GuardBroker,
+        host: &'a HostId,
+        task: u64,
+        run: u64,
+        stream: TerminalStream,
+    ) -> Self {
+        Self {
+            broker,
+            host,
+            task,
+            run,
+            input: stream.input,
+            events: stream.events,
+            _end: ChannelEnd(stream.terminator),
+            started: Instant::now(),
+            decoder: Decoder::new(),
+            waiters: HashMap::new(),
+            live: false,
+            closed: None,
+            gone: false,
+        }
+    }
+
+    fn now(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn read_policy(&self) -> PolicyRead {
+        let policy = Arc::clone(&self.broker.deps.policy);
+        let host = self.host.clone();
+        Box::pin(async move { policy.snapshot(&host).await })
+    }
+
+    async fn drive(
+        mut self,
+        expected: Expected,
+        first: Snapshot,
+        commands: &mut tokio::sync::mpsc::Receiver<Cmd>,
+    ) -> Ended {
+        let (mut core, start) = Core::start(self.run, expected, first, 0);
+        self.apply(&mut core, start, None);
+        let mut reading: Option<PolicyRead> = None;
+        let mut again = false;
+        while self.closed.is_none() {
+            let deadline = core
+                .next_deadline()
+                .map(|ms| self.started + Duration::from_millis(ms));
+            tokio::select! {
+                biased;
+                event = self.events.recv() => {
+                    self.on_event(&mut core, event);
+                }
+                cmd = commands.recv() => match cmd {
+                    Some(Cmd::PolicyChanged) => {
+                        if reading.is_some() {
+                            again = true;
+                        } else {
+                            reading = Some(self.read_policy());
+                        }
+                    }
+                    Some(cmd) => self.on_command(&mut core, cmd),
+                    None => {
+                        let now = self.now();
+                        let out = core.step(In::Stop, now);
+                        self.apply(&mut core, out, None);
+                        self.gone = true;
+                    }
+                },
+                result = async { reading.as_mut().expect("guarded").await }, if reading.is_some() => {
+                    reading = None;
+                    let input = match result {
+                        Ok(snapshot) => In::Policy(snapshot),
+                        Err(PolicyError::NoSuchHost) => {
+                            self.gone = true;
+                            In::Stop
+                        }
+                        Err(PolicyError::Unavailable) => In::PolicyUnavailable,
+                    };
+                    let now = self.now();
+                    let out = core.step(input, now);
+                    self.apply(&mut core, out, None);
+                    if again {
+                        again = false;
+                        reading = Some(self.read_policy());
+                    }
+                }
+                () = async { sleep_until(deadline.expect("guarded")).await }, if deadline.is_some() => {
+                    let now = self.now();
+                    let out = core.step(In::Tick, now);
+                    self.apply(&mut core, out, None);
+                    // Heartbeats double as the poll for a policy change the
+                    // nudge missed.
+                    if reading.is_none() && !core.closed() {
+                        reading = Some(self.read_policy());
+                    }
+                }
+            }
+        }
+        if self.gone {
+            return Ended::Gone;
+        }
+        Ended::Run {
+            live: self.live,
+            close: self.closed.take().unwrap_or(Close::ChannelLost),
+        }
+    }
+
+    fn on_event(&mut self, core: &mut Core, event: Option<TerminalEvent>) {
+        let now = self.now();
+        match event {
+            Some(TerminalEvent::Output(bytes)) => {
+                self.decoder.push(&bytes);
+                loop {
+                    match self.decoder.frame() {
+                        Ok(Some(frame)) => {
+                            let out = core.step(In::Frame(frame), now);
+                            self.apply(core, out, None);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            let out = core.step(In::Violation, now);
+                            self.apply(core, out, None);
+                            break;
+                        }
+                    }
+                    if core.closed() {
+                        break;
+                    }
+                }
+            }
+            Some(TerminalEvent::Exited { .. } | TerminalEvent::Closed | TerminalEvent::Lost)
+            | None => {
+                let out = core.step(In::Lost, now);
+                self.apply(core, out, None);
+            }
+        }
+    }
+
+    fn on_command(&mut self, core: &mut Core, cmd: Cmd) {
+        let now = self.now();
+        match cmd {
+            Cmd::Reply {
+                run,
+                id,
+                revision,
+                choice,
+                respond,
+            } => {
+                if run != self.run {
+                    let _ = respond.send(Err(ReplyRefusal::Unknown));
+                    return;
+                }
+                let out = core.step(
+                    In::Reply {
+                        id,
+                        revision,
+                        choice,
+                    },
+                    now,
+                );
+                let answered = ApprovalId { run, id };
+                let replied = self.apply(core, out, Some(respond));
+                if replied == Some(true) {
+                    self.broker
+                        .hub
+                        .withdraw(self.host, self.task, answered, Why::Answered);
+                }
+            }
+            Cmd::Register {
+                run,
+                agent,
+                session,
+                name,
+                respond,
+            } => {
+                if run != self.run || self.waiters.contains_key(&agent) {
+                    let _ = respond.send(false);
+                    return;
+                }
+                self.waiters.insert(agent.clone(), respond);
+                let out = core.step(
+                    In::Register {
+                        agent,
+                        session,
+                        name,
+                    },
+                    now,
+                );
+                self.apply(core, out, None);
+            }
+            Cmd::Unregister { run, agent } => {
+                if run == self.run {
+                    let out = core.step(In::Unregister { agent }, now);
+                    self.apply(core, out, None);
+                }
+            }
+            Cmd::PolicyChanged => {}
+        }
+    }
+
+    /// Carries out what the core asked for. A write that fails ends the run
+    /// through the core, and what that returns is carried out too. Returns
+    /// whether a reply was written, for the step that had one.
+    fn apply(
+        &mut self,
+        core: &mut Core,
+        out: Vec<Out>,
+        mut reply: Option<oneshot::Sender<Result<(), ReplyRefusal>>>,
+    ) -> Option<bool> {
+        let mut queue: VecDeque<Out> = out.into();
+        let mut replied = None;
+        while let Some(out) = queue.pop_front() {
+            match out {
+                Out::Write(frame) => {
+                    if core.closed() {
+                        continue;
+                    }
+                    let failed = match wire::encode(&frame, DESKTOP_FRAME) {
+                        Err(_) => Some(In::PolicyUnavailable),
+                        Ok(bytes) => self
+                            .input
+                            .try_send(TerminalInput::Data(bytes))
+                            .is_err()
+                            .then_some(In::Lost),
+                    };
+                    if let Some(input) = failed {
+                        let now = self.now();
+                        queue.extend(core.step(input, now));
+                    }
+                }
+                Out::Approval(approval) => {
+                    self.broker.hub.deliver(self.host, self.task, approval);
+                }
+                Out::Withdrawn { id, why } => {
+                    self.broker.hub.withdraw(self.host, self.task, id, why);
+                }
+                Out::Replied(result) => {
+                    replied = Some(result.is_ok());
+                    if let Some(tx) = reply.take() {
+                        let _ = tx.send(result);
+                    }
+                }
+                Out::Ready(ready) => {
+                    self.live = true;
+                    self.broker.hub.set_state(
+                        self.host,
+                        self.task,
+                        self.run,
+                        BrokerState::Live(LiveInfo {
+                            run: self.run,
+                            socket: ready.socket,
+                            spool: ready.spool,
+                        }),
+                    );
+                }
+                Out::Registered(agent) => {
+                    if let Some(waiter) = self.waiters.remove(&agent) {
+                        let _ = waiter.send(true);
+                    }
+                }
+                Out::RegisterRefused(agent) => {
+                    if let Some(waiter) = self.waiters.remove(&agent) {
+                        let _ = waiter.send(false);
+                    }
+                }
+                Out::Probe(_) => {}
+                Out::Close(why) => {
+                    self.closed = Some(why);
+                }
+            }
+        }
+        replied
+    }
+}
