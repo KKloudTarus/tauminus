@@ -158,6 +158,8 @@ interface Route {
     { session: number | undefined; membership: number | undefined }
   >;
   readonly sourceMembership: number | undefined;
+  readonly sourceSession: number | undefined;
+  readonly sourceAdmission?: Promise<boolean>;
   readonly acceptance?: boolean;
 }
 
@@ -791,19 +793,16 @@ export class AppShell {
             if (!this.#acceptTarget(paneId, true)) return;
             const { reached, paused } = this.#reachOf(paneId);
             const route = this.#inputRoute(paneId, paused ? [] : reached, true);
-            void this.automaticInput
-              .send(
-                controller,
-                "Completion",
-                deliver,
-                () => valid() && this.#acceptTarget(paneId, true),
-              )
-              .then((sent) => {
-                if (sent) {
-                  close();
-                  this.#route(paneId, data, route);
-                }
-              });
+            const sourceAdmission = this.automaticInput.send(
+              controller,
+              "Completion",
+              deliver,
+              () => valid() && this.#acceptTarget(paneId, true),
+            );
+            this.#route(paneId, data, { ...route, sourceAdmission });
+            void sourceAdmission.then((sent) => {
+              if (sent && route.sourceSession === controller.sessionId) close();
+            });
           },
         );
         // A secret typed into a session that went away ends with it: the next
@@ -816,7 +815,10 @@ export class AppShell {
         // Not over Telnet: it reports running once TCP connects, and the text
         // would go to the device's login prompt.
         // Restoring the layout must not replay a startup snippet that launches an agent.
-        if (!this.#openingSaved && (spec?.kind === "host" || spec?.kind === "mosh"))
+        if (
+          !this.#openingSaved &&
+          (spec?.kind === "host" || spec?.kind === "mosh" || spec?.kind === "runtime-new")
+        )
           this.#startupOn(controller, spec.hostId);
         return controller;
       },
@@ -1771,6 +1773,7 @@ export class AppShell {
         ]),
       ),
       sourceMembership: this.broadcast.membership(from),
+      sourceSession: this.workspace.terminal(from)?.sessionId,
       acceptance,
     };
   }
@@ -1870,7 +1873,7 @@ export class AppShell {
           `Broadcast skipped ${controller.title || "a pane"}: waiting for authentication`,
         );
       } else {
-        const sourceSession = source?.sessionId;
+        const sourceSession = route.sourceSession;
         const sourceRevision = source && this.#authRevision.get(source);
         const targetRevision = this.#authRevision.get(controller);
         const valid = () =>
@@ -1901,6 +1904,10 @@ export class AppShell {
             "Broadcast",
             () => controller.typeShared(data),
             valid,
+            false,
+            false,
+            false,
+            route.sourceAdmission,
           );
       }
     }

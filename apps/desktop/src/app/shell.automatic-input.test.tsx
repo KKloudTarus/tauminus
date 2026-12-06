@@ -12,7 +12,7 @@ import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { AgentsClient } from "@/ipc/agents.ts";
 import { fakeTriggers } from "@/ipc/fake-triggers.ts";
-import type { HostLinkClient, SessionClient } from "@/ipc/index.ts";
+import type { HostLinkClient, LinkView, SessionClient } from "@/ipc/index.ts";
 import { AppShell, specFor } from "./shell.ts";
 
 const shells: AppShell[] = [];
@@ -56,10 +56,12 @@ async function mount(shell: AppShell) {
   return controllers;
 }
 const allowed = { kind: "allowed" } as const;
-it("checks current peer status for each broadcast after the group was selected", async () => {
+it("broadcasts to two peers and names the third peer that now needs input", async () => {
   let denied: number | undefined;
   const shell = make((id) =>
-    id === denied ? { kind: "skipped", reason: "Status stale", confirmation: null } : allowed,
+    id === denied
+      ? { kind: "skipped", reason: "Waiting for an answer", confirmation: null }
+      : allowed,
   );
   shell.workspace.newTab(HOME_TERMINAL);
   for (let i = 0; i < 3; i++) shell.commands.run("pane.splitRight");
@@ -69,10 +71,20 @@ it("checks current peer status for each broadcast after the group was selected",
   source!.terminal.input("x");
   await vi.waitFor(() => expect(writes.map((s) => s.mock.calls.length)).toEqual([1, 1, 1]));
   denied = peers[1]!.sessionId;
+  await new Promise<void>((resolve) =>
+    peers[1]!.terminal.write("\x1b]2;Review agent\x07", resolve),
+  );
   source!.terminal.input("y");
   await vi.waitFor(() => expect(writes.map((s) => s.mock.calls.length)).toEqual([2, 1, 2]));
   expect(shell.automaticInput.getSnapshot()).toMatchObject([
-    { session: denied, action: "Broadcast", reason: "Status stale", count: 1, confirmable: false },
+    {
+      session: denied,
+      target: "Review agent",
+      action: "Broadcast",
+      reason: "Waiting for an answer",
+      count: 1,
+      confirmable: false,
+    },
   ]);
 });
 it("reports each of four snippet targets and rechecks a single confirmation once", async () => {
@@ -167,8 +179,12 @@ it("reports the current prompt when native admission refuses a snippet or its co
   expect(chunks).toEqual(["pwd\r"]);
 });
 
-it("counts repeated trigger refusals from separate terminal output lines", async () => {
-  const shell = make(() => ({ kind: "skipped", reason: "Unknown status", confirmation: null }));
+it("counts trigger refusals without typing into an agent that needs input", async () => {
+  const shell = make(() => ({
+    kind: "skipped",
+    reason: "Waiting for an answer",
+    confirmation: null,
+  }));
   await shell.triggers!.save({
     name: "questions",
     rules: [
@@ -181,7 +197,7 @@ it("counts repeated trigger refusals from separate terminal output lines", async
     ],
   });
   await shell.triggers!.setDefault(shell.triggers!.getSnapshot().sets[0]!.id, true);
-  shell.workspace.newTab(HOME_TERMINAL);
+  shell.workspace.newTab({ ...HOME_TERMINAL, kind: "agent" });
   const [pane] = await mount(shell);
   const delivery = vi.spyOn(pane!, "sendFromTrigger");
   for (const count of [1, 2]) {
@@ -190,12 +206,66 @@ it("counts repeated trigger refusals from separate terminal output lines", async
     await vi.waitFor(
       () =>
         expect(shell.automaticInput.getSnapshot()).toMatchObject([
-          { action: "Trigger", reason: "Unknown status", count, confirmable: false },
+          { action: "Trigger", reason: "Waiting for an answer", count, confirmable: false },
         ]),
       { timeout: 3500 },
     );
   }
   expect(delivery).not.toHaveBeenCalled();
+});
+
+it("runs startup on a newly created runtime and reattaches after link recovery without rerunning it", async () => {
+  const hosts = fakeHosts();
+  const snippets = fakeSnippets(() => ["snippet-1"]);
+  await snippets.save({ name: "Startup", body: "startup-probe" });
+  const {
+    hosts: [host],
+  } = await hosts.saveHost({ label: "Build", address: "reconnect.test", startup: ["snippet-1"] });
+  const key = { instance: "tmux:123:456", runtimeId: "$1" };
+  let status: ((value: LinkView) => void) | undefined;
+  let drop: (() => void) | undefined;
+  const kinds: string[] = [];
+  const attachedKeys: (typeof key)[] = [];
+  const writes: number[] = [];
+  const sessions: SessionClient = {
+    async open(spec, size, events) {
+      kinds.push(spec.kind);
+      if (spec.kind === "runtime-new") events.runtime?.created({ key, witness: 500 });
+      if (spec.kind === "runtime") attachedKeys.push(spec.key);
+      const session = await fakeSessions.open({ kind: "local", project: "home" }, size, events);
+      drop = () => events.onExit(null, true);
+      session.writeAutomatic = async (data) => {
+        if (data.includes("startup-probe")) writes.push(session.id);
+        return allowed;
+      };
+      return session;
+    },
+  };
+  const startup = vi.spyOn(snippets, "startup");
+  const shell = make(() => allowed, hosts, snippets, sessions, {
+    subscribe: (_id, listener) => {
+      status = listener;
+      return () => {};
+    },
+    reconnect: async () => {},
+    cancel: async () => {},
+    disable: async () => {},
+  });
+  await shell.hosts.load();
+  shell.workspace.newTab(HOME_TERMINAL, { kind: "runtime-new", hostId: host!.id, label: "Build" });
+  const [pane] = await mount(shell);
+  const first = pane!.sessionId;
+  await vi.waitFor(() => expect(writes).toEqual([first]));
+  drop!();
+  expect(pane!.getStatus().kind).toBe("cached");
+  status!({ kind: "reconnecting", attempt: 1, retryAtMs: Date.now() });
+  status!({ kind: "connected" });
+  await vi.waitFor(() => expect(pane!.getStatus().kind).toBe("running"));
+  expect(pane!.sessionId).not.toBe(first);
+  expect(kinds).toEqual(["runtime-new", "runtime"]);
+  expect(attachedKeys).toEqual([key]);
+  expect(startup).toHaveBeenCalledOnce();
+  expect(writes).toEqual([first]);
 });
 
 it.each([false, true])(

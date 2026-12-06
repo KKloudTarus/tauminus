@@ -149,6 +149,7 @@ export class AutomaticInput {
     confirmable = false,
     reportSent = false,
     priority = false,
+    afterSource?: Promise<boolean>,
   ): Promise<boolean> {
     const session = controller.sessionId;
     const target = controller.title || controller.defaultTitle || "Terminal";
@@ -168,6 +169,9 @@ export class AutomaticInput {
     if (this.#disposed || session === undefined || blocked)
       return Promise.resolve(skip(blocked ?? "Session unavailable"));
     const run = async (confirmed: AgentInputConfirmationView | null): Promise<boolean> => {
+      // Reserve this position at acceptance. Later peer input stays behind the
+      // suffix, and a refusal on its source cancels this copy.
+      if (afterSource && !(await afterSource)) return false;
       const before = invalid();
       if (this.#disposed || before) return skip(before ?? "Session unavailable");
       const refuse = (

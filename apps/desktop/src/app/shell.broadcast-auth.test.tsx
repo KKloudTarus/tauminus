@@ -14,7 +14,13 @@ import { fakeHistory } from "@/ipc/fake-history.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
-import type { AgentsClient } from "@/ipc/index.ts";
+import type {
+  AgentsClient,
+  HostLinkClient,
+  LinkView,
+  SessionClient,
+  SessionSpec,
+} from "@/ipc/index.ts";
 import { AppShell } from "./shell.ts";
 
 const shells: AppShell[] = [];
@@ -23,10 +29,14 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function twoPanes(gateInput: AgentsClient["gateInput"] = () => ({ kind: "allowed" })) {
+async function twoPanes(
+  gateInput: AgentsClient["gateInput"] = () => ({ kind: "allowed" }),
+  options: { sessions?: SessionClient; spec?: SessionSpec; hostLinks?: HostLinkClient } = {},
+) {
   const app = new AppShell({
     gateInput,
-    sessions: fakeSessions,
+    sessions: options.sessions ?? fakeSessions,
+    ...(options.hostLinks ? { hostLinks: options.hostLinks } : {}),
     hosts: fakeHosts(),
     vault: fakeVault(),
     snippets: fakeSnippets(() => []),
@@ -36,8 +46,8 @@ async function twoPanes(gateInput: AgentsClient["gateInput"] = () => ({ kind: "a
     clipboard: undefined,
   });
   shells.push(app);
-  app.workspace.newTab(HOME_TERMINAL);
-  app.commands.run("pane.splitRight");
+  app.workspace.newTab(HOME_TERMINAL, options.spec);
+  expect(app.workspace.split("row", { kind: "local", project: "home" }).ok).toBe(true);
   const [left, right] = paneIds(app.workspace.activeTab!.root);
   await render(
     <div style={{ width: 1200, height: 800 }}>
@@ -282,6 +292,74 @@ describe("broadcast at authentication prompts", () => {
     expect(source).not.toHaveBeenCalled();
     expect(peer).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    "orders completion before later peer input and discards it on source replacement (recovered=%s)",
+    async (recovered) => {
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let sourceId: number | undefined;
+      let drop: (() => void) | undefined;
+      let status: ((value: LinkView) => void) | undefined;
+      const writes: string[] = [];
+      let awaitingReply = false;
+      const sessions: SessionClient = {
+        async open(spec, size, events) {
+          if (spec.kind === "runtime-new")
+            events.runtime?.created({
+              key: { instance: "tmux:123:456", runtimeId: "$1" },
+              witness: 500,
+            });
+          const stream = await fakeSessions.open({ kind: "local", project: "home" }, size, events);
+          if (spec.kind === "runtime-new") {
+            sourceId = stream.id;
+            drop = () => events.onExit(null, true);
+          }
+          stream.writeAutomatic = async (data) => {
+            if (stream.id === sourceId) {
+              awaitingReply = true;
+              await held;
+            } else writes.push(data);
+            return { kind: "allowed" };
+          };
+          return stream;
+        },
+      };
+      const { app, one } = await twoPanes(undefined, {
+        sessions,
+        spec: { kind: "runtime-new", hostId: "db", label: "Database" },
+        hostLinks: {
+          subscribe: (_host, listener) => {
+            status = listener;
+            return () => {};
+          },
+          reconnect: async () => {},
+          cancel: async () => {},
+          disable: async () => {},
+        },
+      });
+      app.workspace.focusPane(paneIds(app.workspace.activeTab!.root)[0]!);
+      broadcastTab(app);
+      await write(one, "\r\n\x1b]133;A\x07$ \x1b]133;B\x07git sta");
+      expect(await one.complete()).toBe(true);
+      one.acceptCompletion(one.getCompletion()!.items.findIndex((item) => item.name === "status"));
+      await vi.waitFor(() => expect(awaitingReply).toBe(true));
+      if (recovered) {
+        drop!();
+        status!({ kind: "reconnecting", attempt: 1, retryAtMs: Date.now() });
+        status!({ kind: "connected" });
+      }
+      await vi.waitFor(() => expect(one.getStatus().kind).toBe("running"));
+      expect(one.sessionId === sourceId).toBe(!recovered);
+      one.terminal.input("x");
+      one.terminal.input("\r");
+      expect(writes).toEqual([]);
+      release();
+      await vi.waitFor(() => expect(writes.join("")).toBe(recovered ? "x\r" : "tus x\r"));
+    },
+  );
 
   it("keeps a password typed at the source's real sudo prompt in that pane", async () => {
     const { app, one, two } = await twoPanes();
