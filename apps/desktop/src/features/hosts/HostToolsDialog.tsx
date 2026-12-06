@@ -490,6 +490,12 @@ export function HostToolsDialog({
                       <dd>{axes.runtime}</dd>
                       <dt>Freshness</dt>
                       <dd>{axes.freshness}</dd>
+                      {axes.state !== undefined && (
+                        <>
+                          <dt>Host state</dt>
+                          <dd>{axes.state}</dd>
+                        </>
+                      )}
                     </dl>
                   )}
                   {host && (

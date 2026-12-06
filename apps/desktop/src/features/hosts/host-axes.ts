@@ -8,7 +8,8 @@
  * from its newest observation, the link snapshot or a session scan, and
  * while the link is down reads the last known one as Unverifiable. Freshness
  * says whether the facts are live or when they were last read, so cached
- * facts after a disconnect carry their time.
+ * facts after a disconnect carry their time. A host state the link could not
+ * read (an unreadable agent journal) is reported on its own line.
  */
 
 import type { LinkView } from "@/ipc/index.ts";
@@ -19,6 +20,8 @@ export interface HostAxes {
   readonly connection: string;
   readonly runtime: string;
   readonly freshness: string;
+  /** Why the link could not read the host's state, apart from its runtimes. */
+  readonly state?: string;
 }
 
 export interface HostAxesInput {
@@ -166,6 +169,17 @@ function scanNote(inventory: HostInventory | undefined, readMs: number | undefin
   return `. Latest rescan failed: ${failure}`;
 }
 
+/** Whether the inventory holds a successful scan made on the current link. */
+function confirmedOnLink(inventory: HostInventory | undefined): boolean {
+  const view = inventory?.view;
+  return (
+    inventory?.confirmedScanMs !== undefined &&
+    !!view &&
+    !view.failure &&
+    view.scannedMs === inventory.confirmedScanMs
+  );
+}
+
 export function hostAxes(input: HostAxesInput): HostAxes {
   const { protocol, link, nowMs, inventory } = input;
   if (protocol === null) return { connection: "Local", runtime: "Local shells", freshness: "Live" };
@@ -178,19 +192,19 @@ export function hostAxes(input: HostAxesInput): HostAxes {
     };
   }
   const connection = connectionText(link, nowMs);
-  if (link?.kind === "connected") {
-    const { running, issues, readMs } = runtimeEvidence(snapshotOf(link), inventory);
+  // SSH is up but the host state did not read: a session scan still can.
+  const unread = link?.kind === "stateUnavailable";
+  const state = unread ? { state: `Could not be read: ${link.reason}` } : {};
+  if (link?.kind === "connected" || (unread && confirmedOnLink(inventory))) {
+    const snapshot = link?.kind === "connected" ? snapshotOf(link) : undefined;
+    const { running, issues, readMs } = runtimeEvidence(snapshot, inventory);
     const parts = running.length > 0 ? [`Running ${runtimeList(running)}`, ...issues] : issues;
     const runtime = parts.length > 0 ? parts.join(". ") : "No tmux or Herdr running";
     const at = readMs === undefined ? "Live" : `Live, read at ${observedAt(readMs, nowMs)}`;
-    return { connection, runtime, freshness: at + scanNote(inventory, readMs) };
+    return { connection, runtime, freshness: at + scanNote(inventory, readMs), ...state };
   }
   const { running, readMs } = runtimeEvidence(input.lastLive, inventory);
-  const freshness =
-    readMs === undefined ? "Not read yet" : `Cached at ${observedAt(readMs, nowMs)}`;
-  if (link?.kind === "stateUnavailable") {
-    return { connection, runtime: `Check failed: ${link.reason}`, freshness };
-  }
+  const cached = readMs === undefined ? "Not read yet" : `Cached at ${observedAt(readMs, nowMs)}`;
   // A lost link never proves a runtime stopped: it reads Unverifiable (spec 25).
   const runtime =
     running.length > 0
@@ -198,5 +212,7 @@ export function hostAxes(input: HostAxesInput): HostAxes {
       : readMs === undefined
         ? "Not checked yet"
         : "Unverifiable";
-  return { connection, runtime, freshness };
+  // With SSH up a rescan can run, so its progress or failure is news here too.
+  const freshness = unread ? cached + scanNote(inventory, readMs) : cached;
+  return { connection, runtime, freshness, ...state };
 }

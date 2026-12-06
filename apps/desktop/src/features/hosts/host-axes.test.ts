@@ -87,19 +87,46 @@ describe("hostAxes", () => {
     expect(second.freshness).toBe(first.freshness);
   });
 
-  it("keeps Connected when the host state cannot be read and reports it on the runtime axis", () => {
+  it("keeps Connected when the host state cannot be read and reports it on its own line", () => {
     expect(
       hostAxes({
         protocol: "ssh",
         link: { kind: "stateUnavailable", reason: "Current remote state is unavailable." },
-        lastLive: { observedMs: at(9, 5), runtimes: [] },
+        lastLive: { observedMs: at(9, 5), runtimes: ["tmux"] },
         nowMs,
       }),
     ).toEqual({
       connection: "Connected",
-      runtime: "Check failed: Current remote state is unavailable.",
+      runtime: "Unverifiable, last seen running tmux",
       freshness: "Cached at 09:05",
+      state: "Could not be read: Current remote state is unavailable.",
     });
+  });
+
+  it("reads a Rescan on the link while the host state stays unreadable", () => {
+    const link: LinkView = { kind: "stateUnavailable", reason: "The agent journal is malformed." };
+    const rescan: HostInventory = {
+      ...scanned(at(14, 50), [herdr("absent"), tmux("running")]),
+      confirmedScanMs: at(14, 50),
+    };
+    const lastLive = { observedMs: at(9, 5), runtimes: ["herdr", "tmux"] };
+    expect(hostAxes({ protocol: "ssh", link, lastLive, inventory: rescan, nowMs })).toEqual({
+      connection: "Connected",
+      runtime: "Running tmux",
+      freshness: "Live, read at 14:50",
+      state: "Could not be read: The agent journal is malformed.",
+    });
+    // A scan kept from an earlier link is not confirmed on this one.
+    const earlier = scanned(at(14, 50), [tmux("running")]);
+    expect(hostAxes({ protocol: "ssh", link, lastLive, inventory: earlier, nowMs })).toMatchObject({
+      runtime: "Unverifiable, last seen running tmux",
+      freshness: "Cached at 14:50",
+    });
+    // While the rescan runs the cached facts stay, marked as such.
+    const running = { ...earlier, scanning: true };
+    expect(hostAxes({ protocol: "ssh", link, lastLive, inventory: running, nowMs }).freshness).toBe(
+      "Cached at 14:50, rescan running",
+    );
   });
 
   it("reports a runtime that needs an update on a connected host", () => {

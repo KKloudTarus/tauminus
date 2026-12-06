@@ -723,11 +723,10 @@ describe("Terminal settings in the dialog", () => {
       .element(dialog.getByText("Unreachable since 14:33: Connection refused").first())
       .toBeVisible();
     emit({ kind: "stateUnavailable", reason: "Current remote state is unavailable." });
-    await axes(
-      "Connected",
-      "Check failed: Current remote state is unavailable.",
-      "Cached at 14:32",
-    );
+    await axes("Connected", "Unverifiable, last seen running tmux", "Cached at 14:32");
+    await expect
+      .element(dialog.getByText("Could not be read: Current remote state is unavailable."))
+      .toBeVisible();
   });
 
   it("keeps Connected and follows a Rescan that finds Herdr gone while tmux stays", async () => {
@@ -750,6 +749,35 @@ describe("Terminal settings in the dialog", () => {
     await axes("Connected", "Running Herdr and tmux", "Live, read at 14:33");
     await dialog.getByRole("button", { name: "Rescan sessions" }).click();
     await axes("Connected", "Running tmux", "Live, read at 14:42");
+    expect(scan).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads a Rescan while the host state stays unreadable and reports that apart", async () => {
+    const links = linkHub();
+    const readAt = todayAt(14, 32);
+    const scan = vi
+      .fn<SessionInventoryClient["scan"]>()
+      .mockResolvedValueOnce(scanOf(readAt + 60_000, "running"))
+      .mockResolvedValueOnce(scanOf(readAt + 10 * 60_000, "absent"));
+    const { app, web } = await start(async () => {}, {
+      hostLinks: links.client,
+      inventory: { get: async () => scanOf(null, "absent"), scan },
+    });
+    app.openHostTools(web);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    const axes = statusAxes(dialog);
+    links.emit(web, { kind: "connected", runtimes: ["herdr", "tmux"], observedMs: readAt });
+    await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(1));
+    await axes("Connected", "Running Herdr and tmux", "Live, read at 14:33");
+    const journal = "The agent journal is malformed.";
+    links.emit(web, { kind: "stateUnavailable", reason: journal });
+    await axes("Connected", "Unverifiable, last seen running Herdr and tmux", "Cached at 14:33");
+    const state = dialog.getByText(`Could not be read: ${journal}`, { exact: true });
+    await expect.element(state).toBeVisible();
+    await dialog.getByRole("button", { name: "Rescan sessions" }).click();
+    await axes("Connected", "Running tmux", "Live, read at 14:42");
+    // The journal still does not read; that stays on its own line.
+    await expect.element(state).toBeVisible();
     expect(scan).toHaveBeenCalledTimes(2);
   });
 
