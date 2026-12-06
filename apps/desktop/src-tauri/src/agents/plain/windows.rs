@@ -28,30 +28,39 @@
 //!    script and a `node.exe` is beside it or on `PATH`, that `node.exe`
 //!    starts with the script and the quoted words, in the folder.
 //! 2. Any other batch launcher runs through the cmd.exe command line a
-//!    drive letter uses, started by an outer cmd.exe that maps a free drive
-//!    letter to the folder with `pushd` first and removes it with `popd`
-//!    after. The outer cmd.exe takes the folder, the command line and a
+//!    drive letter uses, from a letter that maps the folder's share. A
+//!    letter that maps the share already, the user's or one an earlier
+//!    launch left, is used as it is, and the launch never removes it. Else
+//!    an outer cmd.exe maps a free letter with `pushd` and runs the line
+//!    from it. The outer cmd.exe takes the folder, the command line and a
 //!    marker path from environment variables with delayed expansion, which
 //!    never parses a value again, so the words reach the batch launcher as
 //!    they do from a drive letter. The batch launcher sees those variables
 //!    too. cmd.exe's limits on the words apply here and are checked only
 //!    once this rule is chosen: a launcher (1) starts takes what a native
 //!    executable takes.
-//! 3. When `pushd` maps no letter, the `.ps1` launcher of the same name runs
-//!    instead if the execution policy runs scripts; else the launch is
-//!    refused with a sentence that says why.
+//! 3. When no letter maps the share and `pushd` maps none, the `.ps1`
+//!    launcher of the same name runs instead if the execution policy runs
+//!    scripts; else the launch is refused with a sentence that says why.
 //!
-//! The marker of (2) is a file in the temporary folder that the outer
-//! cmd.exe creates once `pushd` has mapped a letter, so the script can
-//! tell (2) from (3). The letter is removed only by the outer cmd.exe's own
-//! `popd`, which runs when the batch launcher returns for any reason,
-//! including a kill of the batch launcher or its cmd.exe. When the outer
-//! cmd.exe or the script is killed before `popd`, as a stop does, the
-//! letter stays mapped. Nothing removes it later: Windows gives a mapping
-//! no identity of its own, so a letter that still maps the share cannot be
-//! told from one the user disconnected and mapped again to the same share,
-//! and a leaked temporary letter does less harm than disconnecting the
-//! user's work.
+//! The marker of (2) is a file in the temporary folder where the outer
+//! cmd.exe writes the letter `pushd` mapped, before the batch launcher
+//! runs; without it the script takes (3). Once the outer cmd.exe has
+//! exited, the script removes that letter only when it still maps the
+//! share, is not a remembered connection, and has no open file: the removal
+//! is never forced. Windows gives a mapping no identity of its own, so a
+//! letter the user disconnected and mapped again to the same share passes
+//! these checks too when it is idle and not remembered, and is removed with
+//! nothing open on it. `popd` is not used: Windows does not document how it
+//! removes the letter, and a forced removal would close the user's files.
+//!
+//! On This computer a stop asks the script first, through a named pipe
+//! only this account can open: the script ends the outer cmd.exe's process
+//! tree, then removes the letter as above. When the script is killed before
+//! that, as a stop over SSH or one the script does not answer in time
+//! does, the letter stays mapped, since no other process can tell it from
+//! the user's, and the next launch from that share uses it by (2) instead
+//! of mapping another.
 //!
 //! A staged file the agent never read, because the connection dropped
 //! between the two requests, lives until the next launch on that host
@@ -62,12 +71,13 @@ use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::iter::repeat_n;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use tauminus_agents::LaunchPlan;
 use tauminus_app::PlainStaging;
+use tauminus_app::ports::Terminator;
 use tauminus_domain::agent_launch::{MAX_ARG_BYTES, MAX_ARGS};
 
 use super::launch_error;
@@ -106,14 +116,13 @@ const SHIM_BYTES: usize = 4096;
 /// network folder. It holds no `%`, `^` or user text: the folder, the
 /// quoted cmd.exe, the drive-letter command line and the marker expand
 /// from `TAUMINUS_LAUNCH_*` with delayed expansion, after cmd.exe has
-/// split the line, and are never parsed again. The marker is created only
-/// when `pushd` succeeded, and the batch launcher runs only once the marker
-/// exists, so a missing marker means it never ran. `popd` runs after the
-/// batch launcher returns, also when it was killed; it is the only removal
-/// of the letter (see the module's notes on a killed launch). The outer
-/// cmd.exe exits with the batch launcher's code. No `call`, which would
-/// expand `%` once more. A `PowerShell` string: it holds no `'`.
-const OUTER: &str = r#"/d /e:ON /v:ON /s /c "pushd "!TAUMINUS_LAUNCH_DIR!" && (>>"!TAUMINUS_LAUNCH_MARKER!" echo(&& !TAUMINUS_LAUNCH_CMD! !TAUMINUS_LAUNCH_LINE!& set "TAUMINUS_LAUNCH_CODE=!errorlevel!"& popd& exit !TAUMINUS_LAUNCH_CODE!)""#;
+/// split the line, and are never parsed again. The marker gets the letter
+/// only when `pushd` succeeded, and the batch launcher runs only once the
+/// marker has it, so a missing marker means it never ran. The outer
+/// cmd.exe exits with the batch launcher's code and leaves the letter to
+/// the script. No `call`, which would expand `%` once more. A `PowerShell`
+/// string: it holds no `'`.
+const OUTER: &str = r#"/d /e:ON /v:ON /s /c "pushd "!TAUMINUS_LAUNCH_DIR!" && (>>"!TAUMINUS_LAUNCH_MARKER!" echo(!CD:~0,2!&& !TAUMINUS_LAUNCH_CMD! !TAUMINUS_LAUNCH_LINE!)""#;
 /// Room on the outer cmd.exe's line for the quoted path of cmd.exe, at most
 /// `MAX_PATH`, and the space before the drive-letter command line.
 const CMD_PATH_ROOM: usize = 263;
@@ -146,6 +155,7 @@ const SCRIPT: &str = r#"try {
     $folder = [Environment]::CurrentDirectory
     $cmd = [IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe')
     $marker = $null
+    $stop = $null
     if ($p.mode -eq 'batch') { $program = $cmd }
     if ($p.mode -eq 'network') {
         $file = New-Object IO.FileInfo([IO.Path]::GetFullPath($program))
@@ -178,12 +188,35 @@ const SCRIPT: &str = r#"try {
                 [Console]::Error.WriteLine($p.refusal)
                 exit 1
             }
-            $marker = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'tauminus-drive-' + [guid]::NewGuid().ToString('N') + '.txt')
-            $outer = @{ DIR = $folder; CMD = '"' + $cmd + '"'; LINE = $p.batch; MARKER = $marker }
-            foreach ($name in $outer.Keys) { [Environment]::SetEnvironmentVariable('TAUMINUS_LAUNCH_' + $name, $outer[$name], 'Process') }
             $program = $cmd
-            $line = 'OUTER_LINE'
-            $folder = [Environment]::SystemDirectory
+            $line = $p.batch
+            $share = [regex]::Match($folder, '^\\\\[^\\]+\\[^\\]+').Value
+            $below = $folder.Substring($share.Length).TrimEnd('\') + '\'
+            $drives = @()
+            try {
+                $network = New-Object -ComObject WScript.Network
+                $drives = @($network.EnumNetworkDrives())
+            } catch { }
+            $reuse = ''
+            for ($i = 0; $i + 1 -lt $drives.Count; $i += 2) {
+                if (-not $reuse -and $drives[$i] -match '^[A-Z]:$' -and $drives[$i + 1] -eq $share -and [IO.Directory]::Exists($drives[$i] + $below)) { $reuse = $drives[$i] + $below }
+            }
+            if ($reuse) {
+                $folder = $reuse
+            } else {
+                $marker = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'tauminus-drive-' + [guid]::NewGuid().ToString('N') + '.txt')
+                $outer = @{ DIR = $folder; CMD = '"' + $cmd + '"'; LINE = $p.batch; MARKER = $marker }
+                foreach ($name in $outer.Keys) { [Environment]::SetEnvironmentVariable('TAUMINUS_LAUNCH_' + $name, $outer[$name], 'Process') }
+                if ($p.stop) {
+                    try {
+                        $security = New-Object IO.Pipes.PipeSecurity
+                        $security.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, 'ReadWrite', 'Allow')))
+                        $stop = New-Object IO.Pipes.NamedPipeServerStream($p.stop, 'In', 1, 'Byte', 'Asynchronous', 0, 0, $security)
+                    } catch { $stop = $null }
+                }
+                $line = 'OUTER_LINE'
+                $folder = [Environment]::SystemDirectory
+            }
         }
     }
     $start = New-Object Diagnostics.ProcessStartInfo
@@ -193,10 +226,24 @@ const SCRIPT: &str = r#"try {
     $start.Arguments = $line
     $process = [Diagnostics.Process]::Start($start)
     if ($marker) { foreach ($name in $outer.Keys) { [Environment]::SetEnvironmentVariable('TAUMINUS_LAUNCH_' + $name, $null, 'Process') } }
+    if ($stop) {
+        $exited = New-Object Threading.ManualResetEvent($false)
+        $exited.SafeWaitHandle = New-Object Microsoft.Win32.SafeHandles.SafeWaitHandle($process.Handle, $false)
+        $asked = $stop.BeginWaitForConnection($null, $null)
+        if ([Threading.WaitHandle]::WaitAny([Threading.WaitHandle[]] @($exited, $asked.AsyncWaitHandle)) -eq 1) {
+            $kill = New-Object Diagnostics.ProcessStartInfo([IO.Path]::Combine([Environment]::SystemDirectory, 'taskkill.exe'), ('/F /T /PID ' + $process.Id))
+            $kill.UseShellExecute = $false
+            $kill.RedirectStandardOutput = $true
+            $kill.RedirectStandardError = $true
+            $null = [Diagnostics.Process]::Start($kill).WaitForExit(1000)
+        }
+    }
     $process.WaitForExit()
     $code = $process.ExitCode
     if ($marker) {
         $mapped = [IO.File]::Exists($marker)
+        $letter = ''
+        try { $letter = [IO.File]::ReadAllText($marker).Trim() } catch { }
         Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
         if (-not $mapped) {
             $companion = [IO.Path]::ChangeExtension($p.program, '.ps1')
@@ -208,6 +255,21 @@ const SCRIPT: &str = r#"try {
             [Console]::Error.WriteLine('NO_DRIVE')
             exit 1
         }
+        [Environment]::CurrentDirectory = [Environment]::SystemDirectory
+        try {
+            for ($try = 0; $try -lt 4; $try++) {
+                $same = $false
+                $drives = @($network.EnumNetworkDrives())
+                for ($i = 0; $i + 1 -lt $drives.Count; $i += 2) {
+                    if ($letter -match '^[A-Z]:$' -and $drives[$i] -eq $letter -and $drives[$i + 1] -eq $share -and -not (Test-Path -LiteralPath ('HKCU:\Network\' + $letter[0]))) { $same = $true }
+                }
+                if (-not $same) { break }
+                try {
+                    $network.RemoveNetworkDrive($letter, $false, $false)
+                    break
+                } catch { Start-Sleep -Milliseconds 250 }
+            }
+        } catch { }
     }
     exit $code
 } catch {
@@ -231,6 +293,7 @@ $p = [pscustomobject]@{
     line = Take 'LINE'
     batch = Take 'BATCH'
     refusal = Take 'REFUSAL'
+    stop = Take 'STOP'
     head = Take 'HEAD'
     tail = Take 'TAIL'
     safe = Take 'SAFE'
@@ -589,11 +652,10 @@ fn remote_data(plan: &LaunchPlan, folder: Option<&str>) -> Result<Vec<u8>, Comma
     Ok(data.to_string().into_bytes())
 }
 
-/// A file name for one launch's data. It only has to be unique: the file's
-/// access list keeps it to the account that wrote it.
-pub(super) fn file_name() -> String {
+/// 32 hex digits no other call returns.
+fn unique() -> String {
     static COUNT: AtomicU64 = AtomicU64::new(0);
-    let mut name = String::from("tauminus-launch-");
+    let mut name = String::new();
     for _ in 0..2 {
         let mut hasher = RandomState::new().build_hasher();
         hasher.write_u64(COUNT.fetch_add(1, Ordering::Relaxed));
@@ -604,8 +666,63 @@ pub(super) fn file_name() -> String {
         );
         write!(name, "{:016x}", hasher.finish()).expect("String");
     }
-    name.push_str(".json");
     name
+}
+
+/// A file name for one launch's data. It only has to be unique: the file's
+/// access list keeps it to the account that wrote it.
+pub(super) fn file_name() -> String {
+    format!("tauminus-launch-{}.json", unique())
+}
+
+/// The pipe a local launch's script listens on for a stop, as a path, and
+/// the variable that gives it its name. The script opens it only for (2)
+/// with a letter `pushd` mapped, and only this account may connect.
+pub(super) fn local_stop() -> (String, (String, String)) {
+    let name = format!("tauminus-stop-{}", unique());
+    (
+        format!(r"\\.\pipe\{name}"),
+        (format!("{LAUNCH_PREFIX}STOP"), format!(".{name}")),
+    )
+}
+
+/// Ends a local launch through its script first, so the script can end the
+/// outer cmd.exe and remove the letter `pushd` mapped. Connecting to the
+/// pipe is the request. When no script listens, or on a second request,
+/// the terminal ends the launch at once; a script that does not exit is
+/// killed when the session's close grace runs out.
+pub(super) struct StopFirst {
+    pipe: String,
+    asked: AtomicBool,
+    inner: Box<dyn Terminator>,
+}
+
+impl StopFirst {
+    pub(super) fn new(pipe: String, inner: Box<dyn Terminator>) -> Self {
+        Self {
+            pipe,
+            asked: AtomicBool::new(false),
+            inner,
+        }
+    }
+}
+
+impl Terminator for StopFirst {
+    fn terminate(&self) {
+        if !self.asked.swap(true, Ordering::SeqCst)
+            && std::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.pipe)
+                .is_ok()
+        {
+            return;
+        }
+        self.inner.terminate();
+    }
+
+    fn kill(&self) {
+        self.inner.kill();
+    }
 }
 
 fn temp_path(name: &str) -> String {
@@ -1015,30 +1132,27 @@ mod tests {
         assert!(!OUTER.contains(['%', '^', '\'']));
         assert!(!OUTER.to_ascii_lowercase().contains("call"));
         assert!(OUTER.starts_with(r#"/d /e:ON /v:ON /s /c ""#) && OUTER.ends_with(r#")""#));
-        // The folder is current through a mapped letter, the marker exists
-        // only once `pushd` succeeded, and the batch launcher runs as from a
-        // drive letter: the quoted cmd.exe and its line, each a value of its
-        // own.
+        // The folder is current through a mapped letter, the marker gets
+        // that letter, expanded once `pushd` changed the folder, only once
+        // `pushd` succeeded, and the batch launcher runs as from a drive
+        // letter only once the marker has it: the quoted cmd.exe and its
+        // line, each a value of its own. Its code is the outer cmd.exe's.
         let pushd = OUTER.find(r#"pushd "!TAUMINUS_LAUNCH_DIR!" && ("#).unwrap();
         let marker = OUTER
-            .find(r#">>"!TAUMINUS_LAUNCH_MARKER!" echo(&& !TAUMINUS_LAUNCH_CMD!"#)
+            .find(r#">>"!TAUMINUS_LAUNCH_MARKER!" echo(!CD:~0,2!&& !TAUMINUS_LAUNCH_CMD!"#)
             .unwrap();
         let run = OUTER
-            .find("& !TAUMINUS_LAUNCH_CMD! !TAUMINUS_LAUNCH_LINE!&")
+            .find("&& !TAUMINUS_LAUNCH_CMD! !TAUMINUS_LAUNCH_LINE!)")
             .unwrap();
-        let code = OUTER
-            .find(r#"set "TAUMINUS_LAUNCH_CODE=!errorlevel!"&"#)
-            .unwrap();
-        // `popd` runs whatever the batch launcher's end, in the process that
-        // mapped the letter.
-        let popd = OUTER.find("& popd& exit").unwrap();
-        let exit = OUTER.find("exit !TAUMINUS_LAUNCH_CODE!)").unwrap();
-        assert!(pushd < marker && marker < run && run < code && code < popd && popd < exit);
+        assert!(pushd < marker && marker < run);
+        // The letter is the script's to remove.
+        for absent in ["popd", "exit", "errorlevel", "set "] {
+            assert!(!OUTER.to_ascii_lowercase().contains(absent), "{absent}");
+        }
         // Every variable it reads is one the script sets, and clears after.
         let mut read = OUTER
             .split('!')
             .filter_map(|part| part.strip_prefix(LAUNCH_PREFIX))
-            .filter(|name| *name != "CODE")
             .collect::<Vec<_>>();
         read.sort_unstable();
         read.dedup();
@@ -1070,7 +1184,7 @@ mod tests {
         let outer = OUTER
             .replace("!TAUMINUS_LAUNCH_CMD!", &format!("\"{system}\""))
             .replace("!TAUMINUS_LAUNCH_LINE!", &batch);
-        assert!(outer.contains(&format!("& \"{system}\" {line}&")));
+        assert!(outer.contains(&format!("&& \"{system}\" {line})")));
     }
 
     #[test]
@@ -1128,37 +1242,222 @@ mod tests {
         assert!(script.contains("$start.Arguments = $line"));
     }
 
+    /// The text of [`SCRIPT`] from `from` to the end of the first block
+    /// that opens there, by brace count; a `}` before it is skipped. O(n).
+    fn block<'a>(script: &'a str, from: &str) -> &'a str {
+        let start = script.find(from).unwrap();
+        let mut depth = 0_usize;
+        for (index, c) in script[start..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &script[start..=start + index];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("no end for {from}");
+    }
+
     #[test]
-    fn only_popd_removes_a_letter_and_a_killed_launch_leaves_its_letter() {
-        // `popd` in the outer cmd.exe is the one removal, once.
-        assert_eq!(OUTER.matches("popd").count(), 1);
-        // Nothing else unmaps, lists drives, or reads what another launch
-        // left: a mapping has no identity that tells the launch's letter
-        // from the user's on the same share.
+    fn a_letter_that_maps_the_share_already_is_used_and_never_removed() {
         let script = script();
+        // The share is the folder's first two parts, and the folder below
+        // it is joined to the letter that maps it.
+        assert!(script.contains(r"$share = [regex]::Match($folder, '^\\\\[^\\]+\\[^\\]+').Value"));
+        assert!(script.contains(r"$below = $folder.Substring($share.Length).TrimEnd('\') + '\'"));
+        // A letter is used only when it maps exactly that share and the
+        // folder is there through it; the first such letter wins.
+        assert!(script.contains(
+            r"if (-not $reuse -and $drives[$i] -match '^[A-Z]:$' -and $drives[$i + 1] -eq $share -and [IO.Directory]::Exists($drives[$i] + $below)) { $reuse = $drives[$i] + $below }"
+        ));
+        // Listing the drives may fail; then a letter is mapped as before.
+        assert!(script.contains(
+            "try {\n                $network = New-Object -ComObject WScript.Network\n                $drives = @($network.EnumNetworkDrives())\n            } catch { }"
+        ));
+        // The used letter runs cmd.exe as a drive letter does, with no
+        // marker: the removal is only under `if ($marker)`, and no pipe
+        // asks the script to end anything.
+        let used = script
+            .find("if ($reuse) {\n                $folder = $reuse\n            } else {\n                $marker = ")
+            .unwrap();
+        let refuse = script.find("if ($p.refusal) {").unwrap();
+        let program = script
+            .find("$program = $cmd\n            $line = $p.batch")
+            .unwrap();
+        assert!(refuse < program && program < used);
+        let mapped = block(&script, "} else {\n                $marker = ");
+        for inside in ["$marker = ", "$outer = @{", "NamedPipeServerStream"] {
+            assert!(mapped.contains(inside), "{inside}");
+        }
+        assert!(mapped.contains(&format!("$line = '{OUTER}'")));
+        let removal = block(&script, "if ($marker) {\n        $mapped");
+        assert!(removal.contains("RemoveNetworkDrive"));
+        assert_eq!(script.matches("RemoveNetworkDrive").count(), 1);
+        assert_eq!(script.matches("$marker = ").count(), 2);
+    }
+
+    #[test]
+    fn the_script_removes_only_the_letter_pushd_mapped_and_never_by_force() {
+        let script = script();
+        // Nothing else unmaps or reads what another launch left.
         for absent in [
-            "RemoveNetworkDrive",
-            "EnumNetworkDrives",
-            "WScript.Network",
             "net use",
             "Get-ChildItem",
             "tauminus-drive-*",
             "CreateNoWindow",
+            "MapNetworkDrive",
         ] {
             assert!(!script.contains(absent), "{absent}");
         }
-        // The marker only tells (2) from (3): the script reads whether it
-        // exists once the outer cmd.exe has exited, then removes it.
+        // Once the outer cmd.exe has exited, the marker gives the letter
+        // `pushd` mapped, and goes.
         let start = script.find("[Diagnostics.Process]::Start($start)").unwrap();
         let wait = script.find("$process.WaitForExit()").unwrap();
         let exists = script.find("$mapped = [IO.File]::Exists($marker)").unwrap();
-        let remove = script
+        let letter = script
+            .find("try { $letter = [IO.File]::ReadAllText($marker).Trim() } catch { }")
+            .unwrap();
+        let gone = script
             .find("Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue")
             .unwrap();
-        assert!(start < wait && wait < exists && exists < remove);
+        let unmapped = script.find("if (-not $mapped) {").unwrap();
+        // The script's own folder is off the share, then the letter goes
+        // only while it maps the same share, is not remembered, and has
+        // nothing open: `RemoveNetworkDrive` with force and profile off,
+        // which fails while a file is open on the letter.
+        let off = script
+            .find("[Environment]::CurrentDirectory = [Environment]::SystemDirectory\n        try {")
+            .unwrap();
+        let check = script
+            .find(r"if ($letter -match '^[A-Z]:$' -and $drives[$i] -eq $letter -and $drives[$i + 1] -eq $share -and -not (Test-Path -LiteralPath ('HKCU:\Network\' + $letter[0]))) { $same = $true }")
+            .unwrap();
+        let first_try = script.find("if (-not $same) { break }").unwrap();
+        let remove = script
+            .find("$network.RemoveNetworkDrive($letter, $false, $false)\n                    break")
+            .unwrap();
+        assert!(
+            start < wait
+                && wait < exists
+                && exists < letter
+                && letter < gone
+                && gone < unmapped
+                && unmapped < off
+                && off < check
+                && check < first_try
+                && first_try < remove
+        );
+        // A removal that fails, as with a file open, is tried four times in
+        // a second, each after the drives are listed again, then left.
+        let tries = block(&script, "for ($try = 0; $try -lt 4; $try++) {");
+        assert!(tries.contains("$drives = @($network.EnumNetworkDrives())"));
+        assert!(tries.contains("} catch { Start-Sleep -Milliseconds 250 }"));
         assert!(script.contains(
             "$marker = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'tauminus-drive-' + [guid]::NewGuid().ToString('N') + '.txt')"
         ));
+    }
+
+    #[test]
+    fn a_stop_ends_the_outer_cmd_s_tree_then_the_script_removes_the_letter() {
+        let script = script();
+        // The pipe exists only for a letter `pushd` maps, and only this
+        // account may connect to it. It is made before the outer cmd.exe
+        // starts, so a stop that comes once the process is there finds it.
+        let mapped = block(&script, "} else {\n                $marker = ");
+        let pipe = block(mapped, "if ($p.stop) {");
+        assert!(pipe.contains(
+            "$security.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, 'ReadWrite', 'Allow')))"
+        ));
+        assert!(pipe.contains(
+            "$stop = New-Object IO.Pipes.NamedPipeServerStream($p.stop, 'In', 1, 'Byte', 'Asynchronous', 0, 0, $security)"
+        ));
+        assert!(pipe.contains("} catch { $stop = $null }"));
+        // The script waits for the outer cmd.exe or a stop. A stop ends the
+        // outer cmd.exe's whole tree by process, never with a console
+        // Ctrl+C, which would ask "Terminate batch job (Y/N)?".
+        let start = script.find("[Diagnostics.Process]::Start($start)").unwrap();
+        let waits = script.find("if ($stop) {").unwrap();
+        let wait = script.find("$process.WaitForExit()").unwrap();
+        assert!(start < waits && waits < wait);
+        let stop = block(&script, "if ($stop) {");
+        assert!(stop.contains(
+            "if ([Threading.WaitHandle]::WaitAny([Threading.WaitHandle[]] @($exited, $asked.AsyncWaitHandle)) -eq 1) {"
+        ));
+        assert!(stop.contains(
+            "New-Object Diagnostics.ProcessStartInfo([IO.Path]::Combine([Environment]::SystemDirectory, 'taskkill.exe'), ('/F /T /PID ' + $process.Id))"
+        ));
+        assert!(stop.contains("$null = [Diagnostics.Process]::Start($kill).WaitForExit(1000)"));
+        for absent in [
+            "GenerateConsoleCtrlEvent",
+            "CTRL_C",
+            "/C /PID",
+            "Stop-Process",
+        ] {
+            assert!(!script.contains(absent), "{absent}");
+        }
+        // The pipe's name comes in its own field, cleared before anything
+        // starts, so the agent never sees it.
+        assert!(LOCAL_FIELDS.contains("stop = Take 'STOP'"));
+        let (path, (variable, value)) = local_stop();
+        assert_eq!(variable, format!("{LAUNCH_PREFIX}STOP"));
+        let name = value.strip_prefix('.').unwrap();
+        assert_eq!(path, format!(r"\\.\pipe\{name}"));
+        let hex = name.strip_prefix("tauminus-stop-").unwrap();
+        assert_eq!(hex.len(), 32);
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(local_stop().0, path);
+    }
+
+    /// A terminator that records what it was asked.
+    struct Recorded(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    impl Terminator for Recorded {
+        fn terminate(&self) {
+            self.0.lock().unwrap().push("terminate");
+        }
+
+        fn kill(&self) {
+            self.0.lock().unwrap().push("kill");
+        }
+    }
+
+    fn stop_first(
+        pipe: &std::path::Path,
+    ) -> (
+        StopFirst,
+        std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    ) {
+        let calls = std::sync::Arc::default();
+        let stop = StopFirst::new(
+            pipe.to_str().unwrap().to_owned(),
+            Box::new(Recorded(std::sync::Arc::clone(&calls))),
+        );
+        (stop, calls)
+    }
+
+    #[test]
+    fn a_stop_asks_the_script_once_and_then_ends_the_launch_itself() {
+        // A file this test may write stands in for a pipe a script listens
+        // on: opening it for writing is the request.
+        let listening = std::env::temp_dir().join(format!("tauminus-stop-test-{}", unique()));
+        std::fs::write(&listening, b"").unwrap();
+        let (stop, calls) = stop_first(&listening);
+        stop.terminate();
+        assert!(calls.lock().unwrap().is_empty());
+        // A second request, as from a view that closed too, ends it at once,
+        // and the close grace's kill reaches the process.
+        stop.terminate();
+        stop.kill();
+        assert_eq!(*calls.lock().unwrap(), ["terminate", "kill"]);
+        let _ = std::fs::remove_file(&listening);
+        // No script listens, as for every other launch: the terminal ends
+        // the launch at once.
+        let (stop, calls) = stop_first(&listening);
+        stop.terminate();
+        assert_eq!(*calls.lock().unwrap(), ["terminate"]);
     }
 
     #[test]
@@ -1390,9 +1689,21 @@ mod tests {
 
     #[cfg(windows)]
     fn spawn_local(launch: &LaunchPlan, folder: &std::path::Path) -> std::process::Child {
+        spawn_stoppable(launch, folder, None)
+    }
+
+    /// Starts a local launch as the app does; with `stop`, with the pipe
+    /// variable the app gives it.
+    #[cfg(windows)]
+    fn spawn_stoppable(
+        launch: &LaunchPlan,
+        folder: &std::path::Path,
+        stop: Option<&(String, String)>,
+    ) -> std::process::Child {
         std::process::Command::new("powershell.exe")
             .args(["-NoLogo", "-NoProfile", "-EncodedCommand", &local_command()])
             .envs(local_env(launch, folder.to_str()).unwrap())
+            .envs(stop.cloned())
             .env(NO_SCRIPTS.0, NO_SCRIPTS.1)
             .current_dir(folder)
             .spawn()
@@ -1804,15 +2115,18 @@ mod tests {
         }
     }
 
-    /// A network launch of a batch launcher that waits to be killed, once
-    /// it runs in its mapped letter: the scratch folder, the launch, and
-    /// the (letter, share) it mapped.
+    /// A network launch of a batch launcher that waits, once it runs in a
+    /// letter that maps the share, until it is killed or a `go` file
+    /// appears next to it (then it exits with 0), for two minutes at most:
+    /// the scratch folder, the launch, the (letter, share) it runs in, and
+    /// the pipe that stops it.
     #[cfg(windows)]
     struct Waiting {
         dir: std::path::PathBuf,
         child: std::process::Child,
         drive: (String, String),
         share: String,
+        pipe: String,
     }
 
     #[cfg(windows)]
@@ -1822,10 +2136,11 @@ mod tests {
         let waits = dir.join("waits.cmd");
         std::fs::write(
             &waits,
-            "@echo off\r\nrem Waits to be killed.\r\n>\"%~dp0cd.tmp\" echo(%CD%\r\nmove /y \"%~dp0cd.tmp\" \"%~dp0cd.txt\" >nul\r\nping -n 120 127.0.0.1 >nul\r\n",
+            "@echo off\r\nrem Waits to be killed or told to end.\r\n>\"%~dp0cd.tmp\" echo(%CD%\r\nmove /y \"%~dp0cd.tmp\" \"%~dp0cd.txt\" >nul\r\nfor /l %%i in (1,1,120) do (\r\n  if exist \"%~dp0go\" exit /b 0\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\nexit /b 1\r\n",
         )
         .unwrap();
-        let child = spawn_local(&plan(waits.to_str().unwrap(), &[]), &share);
+        let (pipe, variable) = local_stop();
+        let child = spawn_stoppable(&plan(waits.to_str().unwrap(), &[]), &share, Some(&variable));
         let mut cd = String::new();
         eventually("the launcher never ran", || {
             cd = std::fs::read_to_string(dir.join("cd.txt")).unwrap_or_default();
@@ -1838,12 +2153,72 @@ mod tests {
             child,
             drive,
             share: share.to_str().unwrap().to_owned(),
+            pipe,
         }
+    }
+
+    /// Lets a waiting launch's batch launcher end with 0 and waits for the
+    /// launch.
+    #[cfg(windows)]
+    fn finish(run: &mut Waiting) -> std::process::ExitStatus {
+        std::fs::write(run.dir.join("go"), b"").unwrap();
+        run.child.wait().unwrap()
+    }
+
+    #[cfg(windows)]
+    fn map(letter: &str, share: &str, remembered: bool) {
+        ps(&format!(
+            "(New-Object -ComObject WScript.Network).MapNetworkDrive('{letter}', '{share}', ${remembered})"
+        ));
+    }
+
+    /// Removes a letter by force, and its remembered connection with
+    /// `remembered`.
+    #[cfg(windows)]
+    fn unmap(letter: &str, remembered: bool) {
+        ps(&format!(
+            "(New-Object -ComObject WScript.Network).RemoveNetworkDrive('{letter}', $true, ${remembered})"
+        ));
+    }
+
+    /// The letters no drive uses, from `Z:` down, as `pushd` takes them.
+    #[cfg(windows)]
+    fn free_letters() -> Vec<String> {
+        let used = mapped();
+        ('D'..='Z')
+            .rev()
+            .map(|c| format!("{c}:"))
+            .filter(|letter| {
+                !std::path::Path::new(&format!(r"{letter}\")).exists()
+                    && !used.iter().any(|(drive, _)| drive == letter)
+            })
+            .collect()
+    }
+
+    /// Runs a batch launcher in `work` and returns the letter it ran from.
+    #[cfg(windows)]
+    fn letter_of_run(dir: &std::path::Path, work: &std::path::Path, remote: bool) -> String {
+        let cd = dir.join("ran.txt");
+        let _ = std::fs::remove_file(&cd);
+        let ran = dir.join("ran.cmd");
+        std::fs::write(
+            &ran,
+            "@echo off\r\n>\"%~dp0ran.txt\" echo(%CD%\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        let launch = plan(ran.to_str().unwrap(), &[]);
+        let status = if remote {
+            run_remote(&launch, work)
+        } else {
+            run_local(&launch, work)
+        };
+        assert!(status.success());
+        std::fs::read_to_string(&cd).unwrap()[..2].to_ascii_uppercase()
     }
 
     #[cfg(windows)]
     #[test]
-    fn a_killed_batch_launcher_s_letter_is_removed_by_the_outer_cmd() {
+    fn a_killed_batch_launcher_s_letter_is_removed_by_the_script() {
         let _launches = one_launcher();
         let before = (mapped(), markers());
         let mut run = start_waiting("child");
@@ -1859,11 +2234,13 @@ mod tests {
         assert_eq!(after, before);
     }
 
-    /// Stops a waiting launch as a stop does, the script and then the
-    /// console's processes, before the outer cmd.exe reaches `popd`. With
-    /// `replace`, the person first disconnects the letter and maps it again
-    /// to the same share. Returns whether the letter was mapped after the
-    /// stop and after three later launches, and the markers the stop left.
+    /// Stops a waiting launch as a stop the script does not answer does,
+    /// the script and then the console's processes, before the script can
+    /// remove the letter. With `replace`, the person first disconnects the
+    /// letter and maps it again to the same share. Returns whether the
+    /// letter was mapped after the stop and after three later launches, and
+    /// the markers the stop left. The later batch launches run from that
+    /// letter.
     #[cfg(windows)]
     fn stopped(tag: &str, replace: bool) -> ([bool; 2], [bool; 3], usize) {
         let _launches = one_launcher();
@@ -1897,6 +2274,8 @@ mod tests {
             run_local(&plan(ok.to_str().unwrap(), &[]), &work).success(),
             run_remote(&plan(ok.to_str().unwrap(), &[]), &work).success(),
         ];
+        assert_eq!(letter_of_run(&run.dir, &work, false), letter);
+        assert_eq!(letter_of_run(&run.dir, &work, true), letter);
         let after_later = mapped().contains(&run.drive);
         ps(&format!(
             "(New-Object -ComObject WScript.Network).RemoveNetworkDrive('{letter}', $true, $false)"
@@ -1925,6 +2304,157 @@ mod tests {
         assert_eq!(results, [true; 3]);
         assert_eq!(kept, [true; 2]);
         assert_eq!(left, 1);
+    }
+
+    /// Stops and launches again with one free letter: a stop the script does
+    /// not answer leaves the letter, the next launch runs from it, and a
+    /// stop the script answers removes the letter it mapped, so the next
+    /// launch maps it again. Every other free letter maps another name of
+    /// the same folder, which a launch never uses.
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_and_a_relaunch_work_with_one_free_letter() {
+        let _launches = one_launcher();
+        let before = (mapped(), markers());
+        let free = free_letters();
+        let (last, others) = free.split_last().unwrap();
+        let dir = scratch("one-letter");
+        let work = unc(&dir.join("work"));
+        let elsewhere = work
+            .to_str()
+            .unwrap()
+            .replacen(r"\\localhost\", r"\\127.0.0.1\", 1);
+        let elsewhere_share = share_of(std::path::Path::new(&elsewhere));
+        for letter in others {
+            map(letter, &elsewhere_share, false);
+        }
+        assert_eq!(free_letters(), [last.clone()]);
+        // A stop the script does not answer, as over SSH.
+        let mut first = start_waiting("one-letter-first");
+        assert_eq!(&first.drive.0, last);
+        let script = first.child.id();
+        let outer = child_named(script, "cmd.exe");
+        kill(script, false);
+        let _ = first.child.wait();
+        kill(outer, true);
+        eventually("the outer cmd.exe never exited", || {
+            children(script).is_empty()
+        });
+        assert!(mapped().contains(&first.drive));
+        assert!(free_letters().is_empty());
+        // The launch after it runs from the letter the stop left, and leaves
+        // it as it found it.
+        let mut second = start_waiting("one-letter-second");
+        assert_eq!(second.drive, first.drive);
+        assert!(finish(&mut second).success());
+        assert!(mapped().contains(&first.drive));
+        // Without it, a launch maps the one free letter again, and a stop
+        // through its pipe ends the outer cmd.exe's tree and removes it.
+        unmap(last, false);
+        let mut third = start_waiting("one-letter-third");
+        assert_eq!(&third.drive.0, last);
+        let script = third.child.id();
+        let outer = child_named(script, "cmd.exe");
+        let batch = child_named(outer, "cmd.exe");
+        let (stop, calls) = stop_first(std::path::Path::new(&third.pipe));
+        stop.terminate();
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "the script did not take the stop"
+        );
+        eventually("the stopped launch never exited", || {
+            third.child.try_wait().unwrap().is_some()
+        });
+        let alive = ps(&format!(
+            "@(Get-CimInstance Win32_Process -Filter 'ProcessId={outer} or ProcessId={batch}').Count"
+        ));
+        assert_eq!(alive, ["0"]);
+        assert_eq!(free_letters(), [last.clone()]);
+        // So a launch after it maps the letter and runs.
+        assert_eq!(letter_of_run(&dir, &work, false), *last);
+        for letter in others {
+            unmap(letter, false);
+        }
+        for run in [&first, &second, &third] {
+            let _ = std::fs::remove_dir_all(&run.dir);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let left = markers()
+            .into_iter()
+            .filter(|marker| !before.1.contains(marker))
+            .collect::<Vec<_>>();
+        // The first stop's marker is the only one left.
+        assert_eq!(left.len(), 1);
+        for marker in &left {
+            let _ = std::fs::remove_file(marker);
+        }
+        assert_eq!((mapped(), markers()), before);
+    }
+
+    /// Ends a waiting launch normally after the person disconnected its
+    /// letter and mapped it again to the same share, `remembered` or with
+    /// a file open on it. Returns whether the replacement is still there
+    /// and the folder is still reachable through it.
+    #[cfg(windows)]
+    fn replaced_during_a_run(tag: &str, remembered: bool) -> bool {
+        let _launches = one_launcher();
+        let before = (mapped(), markers());
+        let mut run = start_waiting(tag);
+        let (letter, share) = run.drive.clone();
+        ps(&format!(
+            "(New-Object -ComObject WScript.Network).RemoveNetworkDrive('{letter}', $true, $false)"
+        ));
+        map(&letter, &share, remembered);
+        let below = &run.share[share.len()..];
+        let open = (!remembered).then(|| {
+            let file = format!(r"{letter}{below}\held.txt");
+            std::fs::write(&file, b"held").unwrap();
+            std::fs::File::open(&file).unwrap()
+        });
+        let status = finish(&mut run);
+        let kept = mapped().contains(&run.drive)
+            && std::path::Path::new(&format!(r"{letter}{below}")).is_dir();
+        drop(open);
+        unmap(&letter, remembered);
+        let _ = std::fs::remove_dir_all(&run.dir);
+        assert!(status.success());
+        assert_eq!((mapped(), markers()), before);
+        kept
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_remembered_mapping_made_during_a_run_survives_its_normal_end() {
+        assert!(replaced_during_a_run("remembered", true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_mapping_in_use_made_during_a_run_survives_its_normal_end() {
+        assert!(replaced_during_a_run("in-use", false));
+    }
+
+    /// A letter the person mapped to the share is used by local and SSH
+    /// launches, and stays mapped after them.
+    #[cfg(windows)]
+    #[test]
+    fn a_letter_a_launch_used_is_never_removed() {
+        let _launches = one_launcher();
+        let before = (mapped(), markers());
+        let dir = scratch("reused");
+        let work = unc(&dir.join("work"));
+        let share = share_of(&work);
+        let letter = free_letters()[0].clone();
+        map(&letter, &share, false);
+        assert_eq!(letter_of_run(&dir, &work, false), letter);
+        assert_eq!(letter_of_run(&dir, &work, true), letter);
+        let kept = mapped().contains(&(letter.clone(), share));
+        let left = markers();
+        unmap(&letter, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(kept);
+        assert_eq!(left, before.1);
+        assert_eq!((mapped(), markers()), before);
     }
 
     #[cfg(windows)]

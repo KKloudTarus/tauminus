@@ -29,10 +29,11 @@ pub(crate) struct PlainAgentOpened {
     key: AgentKeyView,
 }
 
-/// What starts the agent: a local process, or the exec request of a saved
-/// host with the launch data it reads, when that goes first.
+/// What starts the agent: a local process with the pipe its script takes a
+/// stop on, if any, or the exec request of a saved host with the launch data
+/// it reads, when that goes first.
 enum Start {
-    Local(LocalShell),
+    Local(LocalShell, Option<String>),
     Remote(String, Option<PlainStaging>),
 }
 
@@ -87,10 +88,14 @@ fn start_of(
         .collect();
     env.push(("SSH_AUTH_SOCK".into(), String::new()));
     env.push(("SSH_AGENT_PID".into(), String::new()));
+    let mut stop = None;
     let mut argv = if family == OsFamily::Windows {
         // The words travel in the environment, so the command line holds
         // only the fixed script whatever their size.
         env.extend(windows::local_env(&plan, folder)?);
+        let (pipe, variable) = windows::local_stop();
+        env.push(variable);
+        stop = Some(pipe);
         vec![
             "powershell.exe".into(),
             "-NoLogo".into(),
@@ -102,12 +107,15 @@ fn start_of(
     } else {
         plan.argv.into_iter()
     };
-    Ok(Start::Local(LocalShell {
-        program: argv.next(),
-        args: argv.collect(),
-        cwd: folder.map(Into::into),
-        env,
-    }))
+    Ok(Start::Local(
+        LocalShell {
+            program: argv.next(),
+            args: argv.collect(),
+            cwd: folder.map(Into::into),
+            env,
+        },
+        stop,
+    ))
 }
 
 /// Opens a foreground agent on its own PTY. Its process belongs to this
@@ -178,12 +186,15 @@ pub(crate) async fn agent_open_plain(
         return Err(launch_error("the saved host link was removed"));
     }
     let (stream, mut meta) = match launch {
-        Start::Local(process) => {
+        Start::Local(process, stop) => {
             let local = shells.inner().clone();
-            let stream =
+            let mut stream =
                 tauri::async_runtime::spawn_blocking(move || local.launch_agent(&process, size))
                     .await
                     .map_err(launch_error)??;
+            if let Some(pipe) = stop {
+                stream.terminator = Box::new(windows::StopFirst::new(pipe, stream.terminator));
+            }
             (stream, SessionMeta::local())
         }
         Start::Remote(command, staging) => {
