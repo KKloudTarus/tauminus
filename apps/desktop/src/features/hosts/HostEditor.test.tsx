@@ -13,6 +13,7 @@ import {
   EditorDialog,
   type HostDraft,
   envEntry,
+  envList,
   guardFields,
   hostFieldsFor,
   savedForwards,
@@ -152,11 +153,36 @@ describe("withSession", () => {
 
   it("refuses what the backend's EnvVar and env_list refuse, at the line", () => {
     expect(withEnv("A-B=x")).toMatch(/^"A-B" must be 1 to 64 letters/u);
-    expect(withEnv(`V0=x\n${Array.from({ length: 32 }, (_, n) => `V${n}=x`).join("\n")}`)).toEqual(
-      expect.objectContaining({ env: expect.any(Array) }),
-    );
-    const many = Array.from({ length: 33 }, (_, n) => `V${n}=x`).join("\n");
-    expect(withEnv(many)).toBe("At most 32 environment variables");
+    expect(withEnv("TERM=xterm\nTERM=vt100")).toBe('"TERM" is listed twice');
+  });
+});
+
+/** `count` distinct `NAME=value` lines. */
+const vars = (count: number) => Array.from({ length: count }, (_, n) => `V${n}=x`);
+
+describe("envList", () => {
+  it("takes up to 32 lines with distinct names, in their order", () => {
+    expect(envList(vars(32))).toHaveLength(32);
+    expect(envList(["B=2", "A=1"])).toEqual([
+      { name: "B", value: "2" },
+      { name: "A", value: "1" },
+    ]);
+    expect(envList([])).toEqual([]);
+  });
+
+  it("counts every line, as the backend counts the list before it removes repeats", () => {
+    expect(envList(vars(33))).toBe("At most 32 environment variables");
+    // 33 lines naming 32 variables: still too many, and the count comes first.
+    expect(envList([...vars(32), "V0=y"])).toBe("At most 32 environment variables");
+    expect(envList([...vars(32), "BAD"])).toBe("At most 32 environment variables");
+  });
+
+  it("refuses a name listed twice, after the first line it cannot read", () => {
+    expect(envList(["TERM=xterm", "LANG=C", "TERM=vt100"])).toBe('"TERM" is listed twice');
+    expect(envList([" TERM =a", "TERM=b"])).toBe('"TERM" is listed twice');
+    // Names differ by case, as the backend compares them.
+    expect(envList(["term=a", "TERM=b"])).toHaveLength(2);
+    expect(envList(["TERM=a", "TERM=a", "LA"])).toBe('"LA" is not NAME=value');
   });
 });
 
@@ -284,9 +310,19 @@ describe("withHiddenSaved", () => {
   });
 
   it("drops a hidden environment line only when every drafted line is finished", () => {
-    // LANG=C replaced by an unfinished LA, an empty name or a name the
-    // backend refuses: the saved value wins.
-    const drafts = ["TERM=vt100\nLA", "=C\nTERM=xterm", "TERM=vt100\n =C", "1A=x", "A-B=x"];
+    // LANG=C replaced by an unfinished LA, an empty name, a name the backend
+    // refuses, or a list it refuses: every saved value wins.
+    const drafts = [
+      "TERM=vt100\nLA",
+      "=C\nTERM=xterm",
+      "TERM=vt100\n =C",
+      "1A=x",
+      "A-B=x",
+      // A repeated name, which the backend refuses for the whole list.
+      "TERM=vt100\nTERM=xterm",
+      // 33 lines, more than the backend takes.
+      Array.from({ length: 33 }, (_, n) => (n === 0 ? "LANG=C" : `V${n}=x`)).join("\n"),
+    ];
     expect(drafts.map(hide)).toEqual(drafts.map(() => "TERM=vt100\nLANG=C"));
     // Every line finished: LANG was deleted, and TERM keeps its saved value.
     expect(hide("TERM=xterm\n\nFOO=1")).toBe("TERM=vt100");
@@ -547,8 +583,9 @@ describe("EditorDialog", () => {
       .toHaveValue("TERM=vt100");
   });
 
-  // Unfinished, an empty name (LANG replaced by one space), and names the backend refuses.
-  it.each(["LA", " =C.UTF-8", "1A=x", "A-B=x"])(
+  // Unfinished, an empty name (LANG replaced by one space), names the backend
+  // refuses, and a name listed twice, which it refuses for the whole list.
+  it.each(["LA", " =C.UTF-8", "1A=x", "A-B=x", "TERM=xterm\nTERM=vt100"])(
     "keeps a saved environment line replaced by %j after a switch to Mosh",
     async (draft) => {
       const client = fakeHosts();
@@ -780,6 +817,38 @@ describe("EditorDialog", () => {
     await expect.element(env).toBeVisible();
     await expect.element(env).toHaveFocus();
     expect(closed).toBe(false);
+  });
+
+  it("shows a name listed twice at Environment variables and saves nothing", async () => {
+    const client = fakeHosts();
+    await client.saveHost({
+      label: "dev",
+      address: "dev.lan",
+      settings: { env: [{ name: "LANG", value: "C.UTF-8" }] },
+    });
+    const store = new HostsStore(client);
+    await store.load();
+    let closed = false;
+    const screen = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "host", host: store.getSnapshot().view.hosts[0]! }}
+        onClose={() => (closed = true)}
+      />,
+    );
+    await screen.getByText("Session", { exact: true }).click();
+    const env = screen.getByRole("textbox", { name: /^Environment variables/u });
+    await env.fill("TERM=xterm\nTERM=vt100");
+    await screen.getByRole("button", { name: "Save" }).click();
+    const alert = screen.getByRole("alert");
+    await expect.element(alert).toHaveTextContent('"TERM" is listed twice');
+    expect(sectionOf(alert.element())).toBe("Session");
+    await expect.element(env).toHaveAttribute("aria-invalid", "true");
+    await expect.element(env).toHaveFocus();
+    expect(closed).toBe(false);
+    expect(store.getSnapshot().view.hosts[0]!.settings.env).toEqual([
+      { name: "LANG", value: "C.UTF-8" },
+    ]);
   });
 
   it("opens a group's Session section again on each failed save", async () => {

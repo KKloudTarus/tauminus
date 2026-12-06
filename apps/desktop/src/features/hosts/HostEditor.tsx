@@ -194,19 +194,33 @@ export function envEntry(line: string): EnvSpec | string {
 }
 
 /**
- * The session fields over `base`. Returns an error message for a line
- * `envEntry` refuses, or for more than the backend's 32 names.
+ * An environment field's lines (`entries`) as the backend's `env_vars` takes
+ * the list, checked in its order: more than 32 lines, then the first line
+ * `envEntry` refuses, then a name listed twice. O(n) in the text.
  */
-export function withSession(base: SettingsSpec, fields: SessionFieldsState): SettingsSpec | string {
+export function envList(entries: readonly string[]): EnvSpec[] | string {
+  if (entries.length > MAX_ENV) return `At most ${MAX_ENV} environment variables`;
   const env: EnvSpec[] = [];
-  for (const line of envLines(fields.env)) {
+  for (const line of entries) {
     const entry = envEntry(line);
     if (typeof entry === "string") return entry;
     env.push(entry);
   }
-  if (new Set(env.map((entry) => entry.name)).size > MAX_ENV) {
-    return `At most ${MAX_ENV} environment variables`;
+  const names = new Set<string>();
+  for (const { name } of env) {
+    if (names.has(name)) return `"${name}" is listed twice`;
+    names.add(name);
   }
+  return env;
+}
+
+/**
+ * The session fields over `base`, or the message `envList` gives for the
+ * environment field.
+ */
+export function withSession(base: SettingsSpec, fields: SessionFieldsState): SettingsSpec | string {
+  const env = envList(envLines(fields.env));
+  if (typeof env === "string") return env;
   return {
     ...base,
     forwardAgent: fields.forwardAgent === "inherit" ? null : fields.forwardAgent === "on",
@@ -1047,16 +1061,13 @@ function hidden<T>(draft: T, saved: T, cleared: boolean): T {
 
 /**
  * The saved `NAME=value` lines whose names the draft still has. A draft
- * with a line `envEntry` refuses keeps every saved line: that line may stand
+ * `envList` refuses keeps every saved line: a bad or repeated line may stand
  * where a saved one was, and the saved value wins. O(n + m).
  */
 function keptEnv(draft: string, saved: string): string {
-  const names = new Set<string>();
-  for (const line of envLines(draft)) {
-    const entry = envEntry(line);
-    if (typeof entry === "string") return saved;
-    names.add(entry.name);
-  }
+  const env = envList(envLines(draft));
+  if (typeof env === "string") return saved;
+  const names = new Set(env.map((entry) => entry.name));
   return envLines(saved)
     .filter((line) => {
       const entry = envEntry(line);
@@ -1070,7 +1081,7 @@ function keptEnv(draft: string, saved: string): string {
  * field saves nothing the form did not check. A field cleared before the
  * protocol changed stays cleared: a host can drop its jump hosts on its way
  * to Telnet. Entries added or edited there are dropped, and an environment
- * line the backend would refuse keeps every saved variable. O(n + m) over
+ * list the backend would refuse keeps every saved variable. O(n + m) over
  * the environment lines and startup snippets.
  */
 export function withHiddenSaved(
