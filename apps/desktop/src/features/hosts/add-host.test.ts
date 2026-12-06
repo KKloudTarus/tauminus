@@ -465,6 +465,18 @@ describe("the backend's field rules", () => {
     expect(hopProblem("[::1")).toBe("[::1: missing ]");
   });
 
+  it("refuses a hop of an earlier IPv6 shape on save, as Hop::parse does", () => {
+    // `Hop::parse_stored` loads these from a saved list; `settings` reads what
+    // a save sends with `Hop::parse`, which refuses them, so they are named.
+    for (const hop of ["1:2:3", "[1:2:3]:22", "ops@[1:2:3:4:5:6:7]:2222", "::ffff:192.0.2.01"]) {
+      expect(hopProblem(hop)).toMatch(/: use a host name, an IPv4 address or an IPv6 address$/u);
+    }
+    // Hop's Display form of each valid shape reads back unchanged.
+    for (const hop of ["ops@[2001:db8::1]:2222", "2001:db8::1", "[::1]", "bastion:22"]) {
+      expect(hopProblem(hop)).toBeUndefined();
+    }
+  });
+
   it("takes at most 8 hops, and none beside a ProxyCommand", () => {
     expect(jumpsProblem(hops(8), false)).toBeUndefined();
     expect(jumpsProblem(hops(9), false)).toBe("At most 8 jump hosts");

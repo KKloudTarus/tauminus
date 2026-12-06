@@ -676,6 +676,36 @@ describe("Host tools edit form", () => {
     expect(hosts()[0]!.settings.env).toHaveLength(3);
   });
 
+  it("saves the jump hosts the backend shows unchanged, and names one of an earlier shape", async () => {
+    const client = fakeHosts();
+    const jumps = ["ops@[2001:db8::1]:2222", "2001:db8::2", "bastion.lan:22"];
+    await client.saveHost({ label: "db", address: "db.lan", settings: { jumps } });
+    await client.saveHost({
+      label: "old",
+      address: "old.lan",
+      settings: { jumps: ["[1:2:3]:22"] },
+    });
+    const current = await open(client, { host: "db" });
+    await current.screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(current.left).toBe(true);
+    expect(current.hosts().find((host) => host.label === "db")?.settings.jumps).toEqual(jumps);
+    await current.rendered.unmount();
+
+    // Loaded, but refused on save by `Hop::parse`: the field says which.
+    const { screen, hosts, left } = await open(client, { host: "old" });
+    const field = screen.getByRole("textbox", { name: /^Jump hosts/u });
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expectFieldError(
+      field,
+      "[1:2:3]:22: use a host name, an IPv4 address or an IPv6 address",
+    );
+    expect(left()).toBe(false);
+    await field.fill("[1:2::3]:22");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    expect(hosts().find((host) => host.label === "old")?.settings.jumps).toEqual(["[1:2::3]:22"]);
+  });
+
   it("saves an edit without dropping the route or methods", async () => {
     const client = fakeHosts();
     await client.saveHost({
