@@ -1081,3 +1081,40 @@ async fn a_view_that_reloads_replaces_its_old_subscription_and_the_newest_gets_w
     let later = next(&mut last).await;
     assert_eq!(id_of(&later).id, 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_allow_queued_before_the_policy_refresh_is_refused_and_the_old_answer_is_never_written() {
+    let rig = rig();
+    let mut stream = rig.broker.subscribe();
+    let mut peer = live(&rig).await;
+    register(&rig, &mut peer, AGENT).await;
+    peer.send(&held_json(1, 1, AGENT)).await;
+    let id = id_of(&next(&mut stream).await);
+    // The edit committed and the notification has not been seen: the host's
+    // policy is revision 2 and the driver has not been nudged.
+    rig.policy.set(Ok(snapshot(2)));
+    let result = rig.broker.reply(&host(), id, 1, Choice::Allow, None).await;
+    assert_eq!(result, Err(ReplyError::NotLive), "the old Allow was admitted");
+    // The helper got the new policy and never the old answer.
+    let mut frames = Vec::new();
+    while let Some(frame) = peer.try_recv() {
+        frames.push(frame);
+    }
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["type"], "policy");
+    assert_eq!(frames[0]["revision"], 2);
+    // The call was withdrawn with the sentence for the agent and the dialog.
+    assert!(matches!(
+        next(&mut stream).await,
+        ApprovalEvent::Withdrawn {
+            why: Why::PolicyChanged,
+            ..
+        }
+    ));
+    // A late nudge changes nothing: no answer follows.
+    rig.broker.policy_changed(&host());
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(peer.try_recv().is_none(), "an answer was written");
+}

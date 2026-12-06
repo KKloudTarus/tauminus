@@ -611,7 +611,7 @@ impl<'a> Driver<'a> {
                             reading = Some(self.read_policy());
                         }
                     }
-                    Some(cmd) => self.on_command(&mut core, cmd),
+                    Some(cmd) => self.on_command(&mut core, cmd).await,
                     None => {
                         let now = self.now();
                         let out = core.step(In::Stop, now);
@@ -692,8 +692,7 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn on_command(&mut self, core: &mut Core, cmd: Cmd) {
-        let now = self.now();
+    async fn on_command(&mut self, core: &mut Core, cmd: Cmd) {
         match cmd {
             Cmd::Reply {
                 run,
@@ -713,6 +712,16 @@ impl<'a> Driver<'a> {
                     let _ = respond.send(Err(ReplyRefusal::Unknown));
                     return;
                 }
+                // The fence: a reply is admitted against the host's policy as it
+                // is now, not as the last notification said. A policy edit that
+                // committed while the call was held is written first, which
+                // withdraws every held call, so the old Allow finds nothing and
+                // the helper gets the new Policy before any Answer.
+                if !self.fence(core).await {
+                    let _ = respond.send(Err(ReplyRefusal::NotLive));
+                    return;
+                }
+                let now = self.now();
                 let out = core.step(
                     In::Reply {
                         id,
@@ -737,6 +746,7 @@ impl<'a> Driver<'a> {
                 name,
                 respond,
             } => {
+                let now = self.now();
                 if respond.is_closed() || run != self.run || self.waiters.contains_key(&agent) {
                     let _ = respond.send(false);
                     return;
@@ -753,6 +763,7 @@ impl<'a> Driver<'a> {
                 self.apply(core, out, None);
             }
             Cmd::Unregister { run, agent } => {
+                let now = self.now();
                 if run == self.run {
                     let out = core.step(In::Unregister { agent }, now);
                     self.apply(core, out, None);
@@ -760,6 +771,27 @@ impl<'a> Driver<'a> {
             }
             Cmd::PolicyChanged => {}
         }
+    }
+
+    /// Reads the host's policy and, when it is newer than the one the helper
+    /// was told, steps it into the core now. `false` when the policy cannot be
+    /// read or the host is gone: the run ends and nothing is admitted.
+    async fn fence(&mut self, core: &mut Core) -> bool {
+        let read = self.broker.deps.policy.snapshot(self.host).await;
+        let now = self.now();
+        let input = match read {
+            Ok(snapshot) if snapshot.revision > core.revision() => In::Policy(snapshot),
+            Ok(_) => return true,
+            Err(PolicyError::NoSuchHost) => {
+                self.gone = true;
+                In::Stop
+            }
+            Err(PolicyError::Unavailable) => In::PolicyUnavailable,
+        };
+        let refuse = matches!(input, In::Stop | In::PolicyUnavailable);
+        let out = core.step(input, now);
+        self.apply(core, out, None);
+        !refuse
     }
 
     /// Carries out what the core asked for. A write that fails ends the run
