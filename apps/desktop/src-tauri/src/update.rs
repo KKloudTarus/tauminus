@@ -385,8 +385,21 @@ where
         }
         PostponedOutcome::Rejected(reason)
     };
-    let Ok(manifest_raw) = std::fs::read(&manifest_path) else {
-        return PostponedOutcome::None;
+    let manifest_raw = match std::fs::read(&manifest_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return PostponedOutcome::None;
+        }
+        Err(err) => {
+            // Preserve staged files on transient/locking read errors (e.g. a
+            // Windows sharing violation) and warn that the next-start schedule
+            // is not yet known to be cleared.
+            let reason = format!(
+                "Could not read the staged update manifest ({err}); any postponed update may still launch on a later start."
+            );
+            tracing::warn!(%reason, "staged update manifest could not be read on startup");
+            return record_rejection(reason);
+        }
     };
     let Ok(mut manifest) = serde_json::from_slice::<StagedManifest>(&manifest_raw) else {
         clear_staged_files(staging_dir);
@@ -396,9 +409,19 @@ where
         clear_staged_files(staging_dir);
         return PostponedOutcome::AlreadyInstalled;
     }
-    let Ok(bytes) = std::fs::read(&bundle_path) else {
-        clear_staged_files(staging_dir);
-        return record_rejection("staged update bundle is missing".to_owned());
+    let bytes = match std::fs::read(&bundle_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            clear_staged_files(staging_dir);
+            return record_rejection("staged update bundle is missing".to_owned());
+        }
+        Err(err) => {
+            let reason = format!(
+                "Could not read the staged update bundle ({err}); any postponed update may still launch on a later start."
+            );
+            tracing::warn!(%reason, version = %manifest.version, "staged update bundle could not be read on startup");
+            return record_rejection(reason);
+        }
     };
     if let Err(reason) = verify_fn(&bytes, &manifest) {
         tracing::warn!(%reason, version = %manifest.version, "refusing tampered staged update");

@@ -961,6 +961,56 @@ mod signed {
         let _ = std::fs::remove_dir_all(&staging_dir);
     }
 
+    #[test]
+    fn unreadable_staged_manifest_preserves_files_and_surfaces_startup_error() {
+        let staging_dir = std::env::temp_dir().join(format!(
+            "tauminus-update-read-err-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        // Making `staged.json` a directory triggers a non-NotFound read error on all OSes.
+        std::fs::create_dir(staging_dir.join("staged.json")).unwrap();
+        std::fs::write(staging_dir.join("staged.bin"), b"staged-bytes").unwrap();
+
+        let updates = Updates::default();
+        updates.set_staging_dir(staging_dir.clone());
+        let outcome = apply_postponed_from_dir(
+            &staging_dir,
+            "0.14.0",
+            text("signer.key.pub").trim(),
+            Some(&updates),
+            |_, _| panic!("must not launch when manifest cannot be read"),
+        );
+        match outcome {
+            PostponedOutcome::Rejected(reason) => {
+                assert!(
+                    reason.contains("Could not read the staged update manifest"),
+                    "{reason}"
+                );
+                assert!(
+                    reason.contains("may still launch on a later start"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+        // Staged files are preserved and the error is surfaced to Settings.
+        assert!(staging_dir.join("staged.json").exists());
+        assert!(staging_dir.join("staged.bin").exists());
+        assert!(
+            updates
+                .0
+                .lock()
+                .unwrap()
+                .startup_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("may still launch on a later start"))
+        );
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn stalled_download_preserves_pending_for_retry_without_recheck() {
         let bundle = fixture("bundle");
