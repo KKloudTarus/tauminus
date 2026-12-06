@@ -89,6 +89,16 @@ impl Ledger {
             + self.pending.get(host).copied().unwrap_or(0)
     }
 
+    /// An admitted launch of `host` has finished or failed.
+    fn give_back(&mut self, host: &HostId) {
+        if let Some(count) = self.pending.get_mut(host) {
+            *count -= 1;
+            if *count == 0 {
+                self.pending.remove(host);
+            }
+        }
+    }
+
     fn total(&self) -> usize {
         self.sessions.len() + self.pending.values().sum::<usize>()
     }
@@ -261,12 +271,7 @@ impl LaunchGuard {
     ) -> Result<(), RegisterError> {
         {
             let mut ledger = self.ledger();
-            if let Some(count) = ledger.pending.get_mut(&admission.host) {
-                *count -= 1;
-                if *count == 0 {
-                    ledger.pending.remove(&admission.host);
-                }
-            }
+            ledger.give_back(&admission.host);
             ledger.sessions.insert(
                 session,
                 Tracked {
@@ -322,17 +327,15 @@ impl LaunchGuard {
     /// a host with no tracked session has none to stop here: a refused launch
     /// stops its own.
     pub fn host_removed(&self, host: &HostId) {
-        let newest = {
-            let mut ledger = self.ledger();
-            let newest = ledger
-                .sessions
-                .values()
-                .filter(|tracked| &tracked.host == host)
-                .map(|tracked| tracked.incarnation)
-                .max();
-            ledger.sessions.retain(|_, tracked| &tracked.host != host);
-            newest
-        };
+        let mut ledger = self.ledger();
+        let newest = ledger
+            .sessions
+            .values()
+            .filter(|tracked| &tracked.host == host)
+            .map(|tracked| tracked.incarnation)
+            .max();
+        ledger.sessions.retain(|_, tracked| &tracked.host != host);
+        // Under the ledger's lock, as in `release`.
         if let Some(incarnation) = newest {
             let _ = self.broker.stop(host, Some(incarnation));
         }
@@ -359,21 +362,19 @@ impl LaunchGuard {
     /// Gives a user of the broker back: the last one stops it, another one
     /// keeps it and takes the agent off it.
     fn release(&self, host: &HostId, incarnation: u64, ended: Option<&str>) {
-        let last = {
-            let mut ledger = self.ledger();
-            if ended.is_none()
-                && let Some(count) = ledger.pending.get_mut(host)
-            {
-                *count -= 1;
-                if *count == 0 {
-                    ledger.pending.remove(host);
-                }
-            }
-            ledger.users(host) == 0
-        };
-        if last {
+        let mut ledger = self.ledger();
+        if ended.is_none() {
+            ledger.give_back(host);
+        }
+        if ledger.users(host) == 0 {
+            // Stopped under the ledger's lock, so an admit cannot count itself
+            // a user between this decision and the stop, and then find its
+            // broker gone. `GuardBroker::stop` is synchronous and takes only the
+            // hub's lock; the hub and the host's task never call into the
+            // ledger, so the two locks are always taken in this order.
             let _ = self.broker.stop(host, Some(incarnation));
         } else if let Some(agent) = ended {
+            drop(ledger);
             self.broker.unregister(host, agent);
         }
     }
