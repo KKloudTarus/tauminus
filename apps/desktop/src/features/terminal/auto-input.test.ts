@@ -105,7 +105,7 @@ describe("Automatic input", () => {
     expect(store.getSnapshot().every((row) => !row.confirmable)).toBe(true);
   });
 
-  it("skips an interrupt to a pane still taking earlier keys, at once, and drops those keys", async () => {
+  it("sends an interrupt at once while earlier keys wait for a status read, and drops them", async () => {
     const pending = deferred<InputDecision<AgentInputConfirmationView>>();
     let checks = 0;
     const store = new AutomaticInput(() => (++checks === 1 ? pending.promise : allowed));
@@ -113,18 +113,25 @@ describe("Automatic input", () => {
     const pane = target();
     const first = store.send(pane, "Broadcast keys", () => delivered.push("a"));
     const second = store.send(pane, "Broadcast keys", () => delivered.push("b"));
-    const interrupt = store.interrupt(pane, "Interrupt", () => delivered.push("interrupt"));
-    // The earlier keys drain before their probe answers: the interrupt was
-    // already decided when it was pressed, and the drained pane never gets it.
+    // The status read reserved no writer: the idle writer takes the
+    // interrupt before the read answers.
+    expect(await store.interrupt(pane, "Interrupt", () => delivered.push("interrupt"))).toBe(true);
+    expect(delivered).toEqual(["interrupt"]);
     pending.resolve(allowed);
-    expect(await interrupt).toBe(false);
     await Promise.all([first, second]);
-    expect(delivered).toEqual([]);
-    expect(store.getSnapshot()).toMatchObject([
-      { action: "Interrupt", reason: "Input busy" },
-      { action: "Broadcast keys", reason: "Session unavailable" },
-    ]);
+    expect(delivered).toEqual(["interrupt"]);
     expect(checks).toBe(1);
+  });
+
+  it("skips an interrupt a busy writer cannot take and never sends it later", async () => {
+    const write = vi.fn<NonNullable<TerminalSession["writeAutomatic"]>>(async () => busy);
+    const store = new AutomaticInput(async () => allowed);
+    const deliver = vi.fn<() => void>();
+    expect(await store.interrupt(target(write), "Interrupt", deliver)).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(write).toHaveBeenCalledOnce();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(store.getSnapshot()).toMatchObject([{ action: "Interrupt", reason: busy.reason }]);
   });
 
   it("sends an interrupt to an idle pane through the native write alone", async () => {
@@ -138,16 +145,6 @@ describe("Automatic input", () => {
     expect(check).not.toHaveBeenCalled();
     expect(write).toHaveBeenCalledOnce();
     expect(deliver).toHaveBeenCalledOnce();
-  });
-
-  it("does not retry an interrupt its transport could not take", async () => {
-    const write = vi.fn<NonNullable<TerminalSession["writeAutomatic"]>>(async () => busy);
-    const store = new AutomaticInput(async () => allowed);
-    const deliver = vi.fn<() => void>();
-    expect(await store.interrupt(target(write), "Interrupt", deliver)).toBe(false);
-    expect(write).toHaveBeenCalledOnce();
-    expect(deliver).not.toHaveBeenCalled();
-    expect(store.getSnapshot()).toMatchObject([{ reason: busy.reason }]);
   });
 
   it("retries a busy write and sends it once its transport takes it", async () => {

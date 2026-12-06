@@ -151,18 +151,11 @@ export class AutomaticInput {
   ): Promise<boolean> {
     // Earlier keys not yet sent must not follow it.
     this.#epochs.set(controller, (this.#epochs.get(controller) ?? 0) + 1);
+    // It queues behind nothing: keys still waiting for a status read are
+    // dropped by the epoch above, and the native write decides at once
+    // whether the pane's writer can take it, refusing it as busy otherwise.
     const session = controller.sessionId;
-    // A pane still taking earlier input is busy now: the interrupt is
-    // skipped, never kept for when that input is done.
-    if (session !== undefined && this.#tails.has(session)) {
-      this.skipped(
-        controller.title || controller.defaultTitle || "Terminal",
-        session,
-        action,
-        "Input busy",
-      );
-      return Promise.resolve(false);
-    }
+    if (session !== undefined) this.#tails.delete(session);
     return this.send(controller, action, deliver, valid, false, false, true);
   }
 
