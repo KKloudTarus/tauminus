@@ -528,6 +528,55 @@ describe("UpdatesStore", () => {
     expect(store.getSnapshot().update?.version).toBe("0.15.0");
   });
 
+  it("keeps a newly discovered local rejection visible after Retry until a subsequent Retry checks the server", async () => {
+    let checkCalls = 0;
+    let mode: "unreadable" | "rejected" = "unreadable";
+    const store = new UpdatesStore(
+      {
+        version: async () =>
+          mode === "unreadable"
+            ? {
+                current: "0.14.0",
+                ready: null,
+                startupError:
+                  "Could not read the staged update manifest; any postponed update may still launch on a later start.",
+                startupUnresolved: true,
+              }
+            : {
+                current: "0.14.0",
+                ready: null,
+                startupError: "staged bundle signature verification failed",
+                startupUnresolved: false,
+              },
+        check: async () => {
+          checkCalls += 1;
+          return { current: "0.14.0", update: NEW };
+        },
+        install: async () => {},
+        postpone: async () => {},
+        restart: async () => {},
+      },
+      memory(),
+    );
+
+    await store.startup();
+    expect(store.getSnapshot().phase).toBe("failed");
+
+    // First Retry rechecks local staging and discovers the bundle was tampered;
+    // it must stop and show that rejection instead of immediately checking the server.
+    mode = "rejected";
+    await store.check(true);
+    expect(checkCalls).toBe(0);
+    expect(store.getSnapshot().phase).toBe("failed");
+    expect(store.getSnapshot().error).toBe("staged bundle signature verification failed");
+
+    // Subsequent Retry checks the release server for a fresh package.
+    await store.check(true);
+    expect(checkCalls).toBe(1);
+    expect(store.getSnapshot().phase).toBe("available");
+    expect(store.getSnapshot().update).toEqual(NEW);
+  });
+
   it("reports download progress and stops in Ready to restart when finished", async () => {
     let step: ((percent: number) => void) | undefined;
     let finish: (() => void) | undefined;

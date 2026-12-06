@@ -123,8 +123,17 @@ export class UpdatesStore {
             error: status.startupError,
           });
         } else {
+          const clearedStartupError = this.#startupBlocked && this.#state.phase === "failed";
           this.#startupBlocked = false;
-          if (current && !this.#state.current) {
+          if (clearedStartupError) {
+            this.#set({
+              ...this.#state,
+              phase: "idle",
+              current,
+              error: undefined,
+              failed: undefined,
+            });
+          } else if (current && !this.#state.current) {
             this.#set({ ...this.#state, current });
           }
         }
@@ -154,10 +163,12 @@ export class UpdatesStore {
 
   /** Looks for a new version; `asked` when the user did, so the answer shows either way. */
   async check(asked = true): Promise<void> {
-    await this.loadVersion(this.#startupBlocked);
-    // If local staging is still unreadable, keep its warning visible instead
-    // of hiding an unknown next-start schedule behind a remote check.
-    if (this.#startupBlocked) return;
+    const wasBlocked = this.#startupBlocked;
+    await this.loadVersion(wasBlocked);
+    // If local staging is still unreadable, or if rechecking it just
+    // uncovered a new rejection (e.g. missing/tampered bundle), keep that
+    // rejection visible; a subsequent Retry can check the release server.
+    if (this.#startupBlocked || (wasBlocked && this.#state.phase === "failed")) return;
     if (this.#state.phase === "checking") {
       // The check running answers the user too.
       if (asked && !this.#state.asked) this.#set({ ...this.#state, asked: true });
