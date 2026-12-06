@@ -1649,6 +1649,31 @@ async fn a_lost_rename_reply_checks_imported_records_among_concurrent_changes() 
 }
 
 #[tokio::test]
+async fn an_all_skipped_import_detects_a_host_removed_in_another_window() {
+    let file = Arc::new(SharedFile::default());
+    let first = HostBook::open(Arc::new(Window::new(&file))).await.unwrap();
+    let entries = vec![reached("db", "ops", "db.internal", 22)];
+    let (report, _) = first
+        .import_entries(IMPORT_GROUP, entries.clone())
+        .await
+        .unwrap();
+    let other = HostBook::open(Arc::new(Window::new(&file))).await.unwrap();
+    other
+        .edit(|list| list.remove_host(&report.added[0]).map(|_| ()))
+        .await
+        .unwrap();
+    let result = first.import_entries(IMPORT_GROUP, entries.clone()).await;
+    assert!(matches!(
+        result,
+        Err(HostBookError::Store(StoreError::Conflict))
+    ));
+    assert_eq!(first.snapshot().await, file.saved());
+    let (retried, _) = first.import_entries(IMPORT_GROUP, entries).await.unwrap();
+    assert_eq!(retried.added.len(), 1);
+    assert!(retried.skipped.is_empty());
+}
+
+#[tokio::test]
 async fn failed_reread_preserves_only_a_confirmed_publication_and_its_version() {
     for uncertain in [false, true] {
         let (store, book) = book().await;

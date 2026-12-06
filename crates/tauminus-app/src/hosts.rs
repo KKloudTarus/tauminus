@@ -334,7 +334,16 @@ impl HostBook {
     /// a reload has been reconciled and saved. O(H + G) plus the
     /// reconciliation's cost.
     async fn reload(&self, current: &mut Inventory) -> Result<(), HostBookError> {
-        let (mut loaded, mut version) = self.store.load().await?;
+        let (loaded, version) = self.store.load().await?;
+        self.adopt_loaded(current, loaded, version).await
+    }
+
+    async fn adopt_loaded(
+        &self,
+        current: &mut Inventory,
+        mut loaded: Inventory,
+        mut version: StoreVersion,
+    ) -> Result<(), HostBookError> {
         let as_read = loaded.clone();
         loaded.adopt_policy_revisions(current)?;
         if loaded != as_read {
@@ -598,7 +607,7 @@ impl HostBook {
         &self,
         change: impl FnOnce(&mut Inventory) -> Result<bool, HostsError>,
     ) -> Result<(Inventory, Inventory), HostBookError> {
-        let edit = self.edit_when_by(None, change).await?;
+        let edit = self.edit_when_by(None, false, change).await?;
         Ok((edit.before, edit.after))
     }
 
@@ -608,12 +617,32 @@ impl HostBook {
     async fn edit_when_by(
         &self,
         deadline: Option<ImportDeadline>,
+        verify_unchanged: bool,
         change: impl FnOnce(&mut Inventory) -> Result<bool, HostsError>,
     ) -> Result<HostEdit, HostBookError> {
         let at = deadline.as_ref().map(|d| d.at);
         let mut current = self.lock_by(at).await?;
         let mut next = current.clone();
         if !change(&mut next)? {
+            if verify_unchanged {
+                // Duplicate and capacity decisions come from the cached inventory.
+                // A read witnesses a no-op import without publishing a new file.
+                let verify = async {
+                    let (loaded, version) = self.store.load().await?;
+                    if version != self.version() {
+                        self.adopt_loaded(&mut current, loaded, version).await?;
+                        return Err(HostBookError::Store(StoreError::Conflict));
+                    }
+                    Ok(())
+                };
+                if let Some(until) = at {
+                    tokio::time::timeout_at(until, verify)
+                        .await
+                        .map_err(|_| HostBookError::TimedOut)??;
+                } else {
+                    verify.await?;
+                }
+            }
             return Ok(HostEdit {
                 before: current.clone(),
                 after: next,
@@ -924,7 +953,7 @@ impl HostBook {
         let name = group.to_owned();
         let mut report = ImportReport::default();
         let edit = self
-            .edit_when_by(deadline, |inventory| {
+            .edit_when_by(deadline, true, |inventory| {
                 let mut fresh = group_ids.into_iter();
                 let name = Label::parse(&name)?;
                 // The import's own group is a top-level one: a folder of the
