@@ -294,6 +294,40 @@ describe("TerminalController with TerminalView", () => {
     );
     expect(sessions.session.write.mock.calls.map(([text]) => text)).not.toContain("\r");
   });
+  it("keeps a held accept valid through cursor-only output and drops it when the line changes", async () => {
+    const { sessions, controller } = setup({
+      suggestions: {
+        current: () => "a",
+        read: async () => ({ history: ["git status --short"], snippets: [] }),
+        subscribe: () => () => {},
+      },
+    });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    sessions.events.onOutput(new TextEncoder().encode("\x1b]133;A\x07$ \x1b]133;B\x07git"));
+    await vi.waitFor(() =>
+      expect(document.querySelector(".terminal-history-suggestion")?.textContent).toBe(
+        " status --short",
+      ),
+    );
+    const held = deferred();
+    let valid: (() => boolean) | undefined;
+    controller.setInputListener(undefined, (_data, check) => {
+      valid = check;
+      return held.promise.then(() => false);
+    });
+    controller.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    await vi.waitFor(() => expect(valid).toBeDefined());
+    // Hides the cursor; the paste mode after it marks the chunk as parsed.
+    sessions.events.onOutput(new TextEncoder().encode("\x1b[?25l\x1b[?2004h"));
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
+    expect(valid?.()).toBe(true);
+    sessions.events.onOutput(new TextEncoder().encode("x"));
+    await vi.waitFor(() => expect(valid?.()).toBe(false));
+    held.resolve();
+  });
   it.each([
     ["{ArrowRight}", " status --short"],
     ["{End}", " status --short"],

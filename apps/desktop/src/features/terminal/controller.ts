@@ -1155,10 +1155,13 @@ export class TerminalController {
     )
       return false;
     const text = word ? suggestionWord(ghost.rest) : ghost.rest;
+    // Valid while the host, prompt and typed line it was accepted for stand.
+    // Output redraws the suggestion as a new object (a cursor shown or
+    // hidden does), which changes none of them.
     this.#acceptText(
       text,
       () =>
-        this.#ghost === ghost &&
+        this.#suggestions?.current(this.#integratedShell) === ghost.host &&
         this.#marks.promptMarker === ghost.prompt &&
         this.#typedLine() === ghost.line,
       () => this.#clearGhost(),
@@ -1252,12 +1255,10 @@ export class TerminalController {
     // As if typed: panes typing together get it too, as they got the rest
     // of the word.
     const prompt = this.#marks.promptMarker;
+    // As for a suggestion: the prompt and the line, whatever closed the list.
     this.#acceptText(
       rest,
-      () =>
-        this.#completion === open &&
-        this.#marks.promptMarker === prompt &&
-        this.#typedLine() === open.line,
+      () => this.#marks.promptMarker === prompt && this.#typedLine() === open.line,
       () => this.#closeCompletion(),
     );
   }
