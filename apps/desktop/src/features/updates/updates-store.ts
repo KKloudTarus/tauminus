@@ -135,7 +135,9 @@ export class UpdatesStore {
   /** Looks once at start, when on and the last look is a day old. */
   async startup(): Promise<void> {
     await this.loadVersion();
-    if (this.#state.phase === "ready") return;
+    // Do not let an automatic daily check overwrite a recovered local update
+    // or a startup rejection error; keep it visible until the user acts.
+    if (this.#state.phase === "ready" || this.#state.phase === "failed") return;
     if (!this.#state.auto) return;
     const last = Number(read(this.#storage, LAST_KEY) ?? 0);
     const now = this.#now();

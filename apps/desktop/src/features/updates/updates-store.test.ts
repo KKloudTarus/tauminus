@@ -437,7 +437,8 @@ describe("UpdatesStore", () => {
     expect(store.getSnapshot().error).toBe("could not disarm postponed update");
   });
 
-  it("surfaces a startup rejection error in Settings with Retry to check for a fresh package", async () => {
+  it("preserves a startup rejection error across a due startup() check until the user clicks Retry", async () => {
+    let checkCalls = 0;
     const store = new UpdatesStore(
       {
         version: async () => ({
@@ -445,7 +446,10 @@ describe("UpdatesStore", () => {
           ready: null,
           startupError: "staged bundle signature verification failed",
         }),
-        check: async () => ({ current: "0.14.0", update: NEW }),
+        check: async () => {
+          checkCalls += 1;
+          return { current: "0.14.0", update: NEW };
+        },
         install: async () => {},
         postpone: async () => {},
         restart: async () => {},
@@ -453,13 +457,16 @@ describe("UpdatesStore", () => {
       memory(),
     );
 
-    await store.loadVersion();
+    // Even when the daily automatic check is due, startup() keeps the rejection visible.
+    await store.startup();
+    expect(checkCalls).toBe(0);
     expect(store.getSnapshot().phase).toBe("failed");
     expect(store.getSnapshot().failed).toBe("check");
     expect(store.getSnapshot().error).toBe("staged bundle signature verification failed");
 
-    // Retry checks for and offers a fresh package.
+    // Explicit user Retry checks for and offers a fresh package.
     await store.check(true);
+    expect(checkCalls).toBe(1);
     expect(store.getSnapshot().phase).toBe("available");
     expect(store.getSnapshot().update).toEqual(NEW);
   });
