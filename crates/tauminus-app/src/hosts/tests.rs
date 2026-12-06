@@ -2114,3 +2114,164 @@ async fn another_clients_import_skips_only_a_name_saved_before() {
         [("db".to_owned(), "already saved".to_owned())]
     );
 }
+
+fn cloud_listing(instances: &[(&str, &str, &str)]) -> crate::cloud::Listing {
+    crate::cloud::Listing {
+        provider: "AWS EC2".into(),
+        account: "111122223333".into(),
+        instances: instances
+            .iter()
+            .map(|(id, name, address)| crate::cloud::Instance {
+                origin: tauminus_domain::Origin::parse(&format!(
+                    "aws-ec2:111122223333:eu-west-1:{id}"
+                ))
+                .unwrap(),
+                name: (*name).into(),
+                public: Some((*address).into()),
+                private: None,
+                user: None,
+                tags: Vec::new(),
+                region: "eu-west-1".into(),
+            })
+            .collect(),
+        whole: vec!["aws-ec2:111122223333".into()],
+        unreadable: 0,
+        failed: Vec::new(),
+    }
+}
+
+fn by_label<'a>(list: &'a Inventory, label: &str) -> &'a Host {
+    list.hosts().find(|h| h.label.as_str() == label).unwrap()
+}
+
+/// An import that only changes saved hosts adds no id to witness it: the
+/// reloaded list must show the change itself.
+#[tokio::test]
+async fn an_update_only_cloud_import_with_a_lost_reply_reports_the_moved_host() {
+    for fault in [ImportFault::LostRenameReply, ImportFault::RenameNotApplied] {
+        let (store, book) = book().await;
+        let first = cloud_listing(&[("i-1", "web", "203.0.113.7")]);
+        let (report, list) = book
+            .import_cloud(&first, crate::cloud::Address::Public)
+            .await
+            .unwrap();
+        assert_eq!(report.added.len(), 1);
+        let web = by_label(&list, "web").id.clone();
+        *store.import_fault.lock().unwrap() = Some(fault);
+
+        let result = book
+            .import_cloud_by(
+                &cloud_listing(&[("i-1", "web", "203.0.113.9")]),
+                crate::cloud::Address::Public,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await;
+
+        let address = |list: &Inventory| list.host(&web).unwrap().address.as_str().to_owned();
+        if matches!(fault, ImportFault::LostRenameReply) {
+            let (report, list) = result.unwrap();
+            assert_eq!(report.moved, std::slice::from_ref(&web));
+            assert_eq!(report.added, Vec::<HostId>::new());
+            assert_eq!(report.skipped, Vec::<(String, String)>::new());
+            assert!(
+                report
+                    .durability_warning
+                    .unwrap()
+                    .contains("rename reply lost")
+            );
+            assert_eq!(address(&list), "203.0.113.9");
+        } else {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("does not match"), "{message}");
+            assert_eq!(address(&book.snapshot().await), "203.0.113.7");
+        }
+        assert_eq!(Some(book.snapshot().await), *store.saved.lock().unwrap());
+    }
+}
+
+/// A mixed import whose reply was lost while another edit changed one of
+/// its records reports what the list shows and leaves the rest out.
+#[tokio::test]
+async fn a_mixed_cloud_import_with_a_lost_reply_reports_only_the_changes_that_held() {
+    #[derive(Clone, Copy, Debug)]
+    enum Later {
+        MovedAgain,
+        AddedDeleted,
+    }
+    for later in [Later::MovedAgain, Later::AddedDeleted] {
+        let (store, book) = book().await;
+        let first = cloud_listing(&[("i-1", "web", "203.0.113.7")]);
+        let (_, list) = book
+            .import_cloud(&first, crate::cloud::Address::Public)
+            .await
+            .unwrap();
+        let web = by_label(&list, "web").id.clone();
+        *store.import_fault.lock().unwrap() = Some(ImportFault::LostRenameReply);
+        let moved_web = web.clone();
+        *store.after_publish.lock().unwrap() = Some(Box::new(move |list| match later {
+            Later::MovedAgain => {
+                let mut host = list.host(&moved_web).unwrap().clone();
+                host.address = HostName::parse("198.51.100.1").unwrap();
+                list.put_host(host).unwrap();
+            }
+            Later::AddedDeleted => {
+                let db = by_label(list, "db").id.clone();
+                list.remove_host(&db).unwrap();
+            }
+        }));
+
+        let (report, list) = book
+            .import_cloud_by(
+                &cloud_listing(&[("i-1", "web", "203.0.113.9"), ("i-2", "db", "203.0.113.8")]),
+                crate::cloud::Address::Public,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+
+        assert!(report.durability_warning.is_some(), "{later:?}");
+        match later {
+            Later::MovedAgain => {
+                assert_eq!(report.moved, Vec::<HostId>::new());
+                assert_eq!(report.added, [by_label(&list, "db").id.clone()]);
+                assert_eq!(report.skipped, [("web".into(), UNCONFIRMED.into())]);
+                assert_eq!(list.host(&web).unwrap().address.as_str(), "198.51.100.1");
+            }
+            Later::AddedDeleted => {
+                assert_eq!(report.moved, std::slice::from_ref(&web));
+                assert_eq!(report.added, Vec::<HostId>::new());
+                assert_eq!(report.skipped, [("db".into(), UNCONFIRMED.into())]);
+                assert!(list.hosts().all(|h| h.label.as_str() != "db"));
+            }
+        }
+        assert_eq!(Some(book.snapshot().await), *store.saved.lock().unwrap());
+    }
+}
+
+/// A file import whose reply was lost keeps the hosts the list shows and
+/// reports a host another edit removed as left out.
+#[tokio::test]
+async fn a_file_import_with_a_lost_reply_reports_only_the_hosts_that_held() {
+    let (store, book) = book().await;
+    *store.import_fault.lock().unwrap() = Some(ImportFault::LostRenameReply);
+    *store.after_publish.lock().unwrap() = Some(Box::new(|list| {
+        let gone = by_label(list, "cache").id.clone();
+        list.remove_host(&gone).unwrap();
+    }));
+
+    let (report, list) = book
+        .import_entries_by(
+            IMPORT_GROUP,
+            vec![
+                reached("db", "ops", "db.internal", 22),
+                reached("cache", "ops", "cache.internal", 22),
+            ],
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.added, [by_label(&list, "db").id.clone()]);
+    assert_eq!(report.skipped, [("cache".into(), UNCONFIRMED.into())]);
+    assert!(report.durability_warning.is_some());
+}

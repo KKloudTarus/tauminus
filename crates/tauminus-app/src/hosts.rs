@@ -53,37 +53,102 @@ struct HostEdit {
     before: Inventory,
     after: Inventory,
     durability_warning: Option<String>,
+    /// Hosts an unconfirmed write changed that the reloaded list does not
+    /// show as changed, with their labels. Empty after a confirmed save.
+    unconfirmed: Vec<(HostId, String)>,
 }
 
-/// An uncertain rename is witnessed by every newly assigned host id, its
-/// contents, and its destination group hierarchy. Unrelated concurrent edits
-/// remain in the reloaded list.
-fn imported_records_present(before: &Inventory, intended: &Inventory, loaded: &Inventory) -> bool {
+/// Why a change an uncertain import write made is left out of its report.
+pub(crate) const UNCONFIRMED: &str =
+    "changed elsewhere before the import's write was confirmed: import it again";
+
+/// What the reloaded list shows of an import whose write was not confirmed.
+#[derive(Debug, Default)]
+struct Witness {
+    /// Hosts the import added, changed or removed that hold its change.
+    confirmed: usize,
+    /// The others, with their labels: another edit changed them first.
+    unconfirmed: Vec<(HostId, String)>,
+}
+
+/// Reads the whole change from `before` to `intended` back from `loaded`.
+/// An added host must be there as intended; a changed host must hold every
+/// field the import set; a removed host must be gone. A host whose group
+/// the import set also needs that group chain as intended. Unrelated
+/// concurrent edits stay in the reloaded list. O(H + G) with the chain
+/// walk bounded by [`MAX_GROUP_DEPTH`].
+fn witness(before: &Inventory, intended: &Inventory, loaded: &Inventory) -> Witness {
+    let mut out = Witness::default();
     let mut checked_groups = std::collections::HashSet::new();
-    let mut saw_host = false;
-    for host in intended
-        .hosts()
-        .filter(|host| before.host(&host.id).is_none())
-    {
-        saw_host = true;
-        if loaded.host(&host.id) != Some(host) {
-            return false;
-        }
-        let mut destination = host.group.as_ref();
-        while let Some(id) = destination {
-            if !checked_groups.insert(id) {
-                break;
+    for host in intended.hosts() {
+        let held = match before.host(&host.id) {
+            None => {
+                loaded.host(&host.id) == Some(host)
+                    && groups_held(intended, loaded, host, &mut checked_groups)
             }
-            let Some(group) = intended.group(id) else {
-                return false;
-            };
-            if loaded.group(id) != Some(group) {
-                return false;
-            }
-            destination = group.parent.as_ref();
+            Some(old) if old == host => continue,
+            Some(old) => loaded.host(&host.id).is_some_and(|now| {
+                fields_held(old, host, now)
+                    && (old.group == host.group
+                        || groups_held(intended, loaded, host, &mut checked_groups))
+            }),
+        };
+        if held {
+            out.confirmed += 1;
+        } else {
+            out.unconfirmed
+                .push((host.id.clone(), host.label.as_str().to_owned()));
         }
     }
-    saw_host
+    for old in before.hosts().filter(|h| intended.host(&h.id).is_none()) {
+        if loaded.host(&old.id).is_none() {
+            out.confirmed += 1;
+        } else {
+            out.unconfirmed
+                .push((old.id.clone(), old.label.as_str().to_owned()));
+        }
+    }
+    out
+}
+
+/// Every field `intended` changed from `old` has its new value in `now`.
+fn fields_held(old: &Host, intended: &Host, now: &Host) -> bool {
+    fn held<T: PartialEq + ?Sized>(old: &T, intended: &T, now: &T) -> bool {
+        old == intended || now == intended
+    }
+    held(&old.label, &intended.label, &now.label)
+        && held(&old.address, &intended.address, &now.address)
+        && held(&old.origin, &intended.origin, &now.origin)
+        && held(&old.group, &intended.group, &now.group)
+        && held(old.tags(), intended.tags(), now.tags())
+        && held(&old.settings, &intended.settings, &now.settings)
+        && held(&old.forwards, &intended.forwards, &now.forwards)
+        && held(&old.startup, &intended.startup, &now.startup)
+        && held(&old.protocol, &intended.protocol, &now.protocol)
+}
+
+/// The destination group of `host` and its parents are in `loaded` as
+/// `intended` has them.
+fn groups_held<'a>(
+    intended: &'a Inventory,
+    loaded: &Inventory,
+    host: &'a Host,
+    checked: &mut std::collections::HashSet<&'a GroupId>,
+) -> bool {
+    let mut destination = host.group.as_ref();
+    while let Some(id) = destination {
+        if !checked.insert(id) {
+            break;
+        }
+        let Some(group) = intended.group(id) else {
+            return false;
+        };
+        if loaded.group(id) != Some(group) {
+            return false;
+        }
+        destination = group.parent.as_ref();
+    }
+    true
 }
 
 /// Name of the group that hosts imported from `~/.ssh/config` go into.
@@ -689,6 +754,7 @@ impl HostBook {
                 before: current.clone(),
                 after: next,
                 durability_warning: None,
+                unconfirmed: Vec::new(),
             });
         }
         next.carry_policy_revisions(&current)?;
@@ -729,6 +795,7 @@ impl HostBook {
             before,
             after: next,
             durability_warning: None,
+            unconfirmed: Vec::new(),
         })
     }
 
@@ -779,6 +846,7 @@ impl HostBook {
                     durability_warning: Some(format!(
                         "The import replaced the host list, but the changes may be lost after a crash ({error}). The current list could not be reloaded: {why}"
                     )),
+                    unconfirmed: Vec::new(),
                 });
             }
             return Err(StoreError::Io(std::io::Error::other(format!(
@@ -786,13 +854,19 @@ impl HostBook {
             )))
             .into());
         }
-        if published.is_some() || imported_records_present(&before, &next, current) {
+        // Every host the import added, changed or removed is read back. A
+        // rename known to have landed, or one witnessed by at least one of
+        // its changes, reports the changes the list shows; the rest were
+        // changed by a later edit and are left out like a conflict.
+        let seen = witness(&before, &next, current);
+        if published.is_some() || seen.confirmed > 0 || seen.unconfirmed.is_empty() {
             return Ok(HostEdit {
                 before,
                 after: current.clone(),
                 durability_warning: Some(format!(
                     "The updated host list is visible, but the changes may be lost after a crash. The write could not be confirmed: {error}"
                 )),
+                unconfirmed: seen.unconfirmed,
             });
         }
         Err(StoreError::Io(std::io::Error::other(format!(
@@ -1148,6 +1222,12 @@ impl HostBook {
             })
             .await?;
         report.durability_warning = edit.durability_warning;
+        for (id, label) in edit.unconfirmed {
+            if let Some(at) = report.added.iter().position(|added| *added == id) {
+                report.added.remove(at);
+                report.skipped.push((label, UNCONFIRMED.to_owned()));
+            }
+        }
         Ok((report, edit.after))
     }
 }
@@ -1224,6 +1304,11 @@ impl HostBook {
             .await?;
         let mut report = report.unwrap_or_default();
         report.durability_warning = edit.durability_warning;
+        for (id, label) in edit.unconfirmed {
+            if report.forget(&id) {
+                report.skipped.push((label, UNCONFIRMED.to_owned()));
+            }
+        }
         Ok((report, edit.after))
     }
 }

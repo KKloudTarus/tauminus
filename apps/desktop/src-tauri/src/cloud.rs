@@ -331,9 +331,9 @@ async fn import(
             other => CommandError::from(other),
         })?;
     Ok(CloudResult {
-        moved: count(report.moved),
-        back: count(report.back),
-        gone: count(report.gone),
+        moved: count(report.moved.len()),
+        back: count(report.back.len()),
+        gone: count(report.gone.len()),
         result: import_result(
             ImportReport {
                 added: report.added,
