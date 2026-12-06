@@ -10,7 +10,10 @@
 //! ```text
 //! no broker --admit--> starting --> live (hook in the plan) --launched--> in use
 //!                         |            \--> refused (hook not in the plan yet)
-//!                         \--> refused with the broker's reason
+//!                         |--> refused with the broker's reason
+//!                         \--> still starting: refused, and the broker is kept
+//! kept --live--> kept until its deadline, for the next launch
+//! kept --deadline, or another reason, and no other user--> no broker
 //! in use --session ended, others remain--> in use (the agent is unregistered)
 //! in use --last session ended--> no broker (the channel closes)
 //! any --host removed--> no broker
@@ -25,7 +28,11 @@
 //!    own reason, or the hook's absence. The check is never skipped for a CLI
 //!    that does not need a hook, because nothing else would hold its commands.
 //! 2. The broker is started by a launch the user asked for and by nothing else.
-//!    A refused launch that nothing else holds the broker for stops it again.
+//!    A refused launch that nothing else holds the broker for stops it again,
+//!    except a broker still starting: one keep per host holds it until it
+//!    leaves `Starting` for a reason, or until [`KEEP_STARTING`] after the
+//!    launch, the broker's own open and ready deadlines. A slow helper is then
+//!    live for the next launch, and a broker that never comes up is stopped.
 //! 3. A broker stops when the last session that used it ends or the host is
 //!    removed. A start in flight (`pending`) counts as a user of the broker, so
 //!    the end of an older session does not close the channel under it.
@@ -51,6 +58,11 @@ pub const MAX_TRACKED: usize = 256;
 
 /// How long an admit waits for a broker that is starting.
 pub const START_WAIT: Duration = Duration::from_secs(3);
+
+/// How long a broker still starting when its launch gave up on it is kept:
+/// the broker's own deadlines to open the channel and to hear the helper
+/// (20 s each).
+pub const KEEP_STARTING: Duration = Duration::from_secs(40);
 
 const POLL: Duration = Duration::from_millis(50);
 
@@ -81,12 +93,17 @@ struct Ledger {
     sessions: HashMap<SessionKey, Tracked>,
     /// Admitted launches that have not finished, by host.
     pending: HashMap<HostId, usize>,
+    /// Hosts whose broker is kept while it starts: its incarnation and the
+    /// ticket of the keep, so a keep that ended never ends a later one.
+    kept: HashMap<HostId, (u64, u64)>,
+    tickets: u64,
 }
 
 impl Ledger {
     fn users(&self, host: &HostId) -> usize {
         self.sessions.values().filter(|s| &s.host == host).count()
             + self.pending.get(host).copied().unwrap_or(0)
+            + usize::from(self.kept.contains_key(host))
     }
 
     /// An admitted launch of `host` has finished or failed.
@@ -220,12 +237,67 @@ impl LaunchGuard {
                 Ok(admission)
             }
             Availability::Live(_) => Err(NO_HOOK.to_owned()),
+            // A helper slower than the wait: stopping its broker now would
+            // refuse every launch after this one too.
+            Availability::Unavailable(Unavailable::Starting) => {
+                self.keep_starting(&mut admission);
+                Err(Unavailable::Starting.message())
+            }
             // The broker is stopped with this refusal, so "starting it again"
             // would be untrue: the launch says what to do instead.
             Availability::Unavailable(Unavailable::BrokerLost(why)) => Err(format!(
                 "The guard on this host could not start ({why}). Start the agent again when the host is connected."
             )),
             Availability::Unavailable(why) => Err(why.message()),
+        }
+    }
+
+    /// Turns the place of a launch refused while its broker starts into the
+    /// host's keep, so the broker has a user throughout.
+    fn keep_starting(self: &Arc<Self>, admission: &mut Admission) {
+        let host = admission.host.clone();
+        let incarnation = admission.incarnation;
+        let ticket = {
+            let mut ledger = self.ledger();
+            ledger.give_back(&host);
+            if ledger.kept.contains_key(&host) {
+                None
+            } else {
+                ledger.tickets += 1;
+                let ticket = ledger.tickets;
+                ledger.kept.insert(host.clone(), (incarnation, ticket));
+                Some(ticket)
+            }
+        };
+        admission.open = false;
+        if let Some(ticket) = ticket {
+            let guard = Arc::clone(self);
+            tokio::spawn(async move { guard.kept(host, incarnation, ticket).await });
+        }
+    }
+
+    /// Holds the keep of `host` while its broker starts, or while it is live,
+    /// until [`KEEP_STARTING`] has passed; then gives it back, which stops the
+    /// broker when nothing else uses it. O(1) per poll of [`POLL`].
+    async fn kept(self: Arc<Self>, host: HostId, incarnation: u64, ticket: u64) {
+        let deadline = tokio::time::Instant::now() + KEEP_STARTING - START_WAIT;
+        while tokio::time::Instant::now() < deadline
+            && matches!(
+                self.broker.availability(&host),
+                Availability::Unavailable(Unavailable::Starting) | Availability::Live(_)
+            )
+        {
+            tokio::time::sleep(POLL).await;
+        }
+        let mut ledger = self.ledger();
+        // The host was removed meanwhile, or this keep was replaced.
+        if ledger.kept.get(&host).map(|(_, t)| *t) != Some(ticket) {
+            return;
+        }
+        ledger.kept.remove(&host);
+        if ledger.users(&host) == 0 {
+            // Under the ledger's lock, as in `release`.
+            let _ = self.broker.stop(&host, Some(incarnation));
         }
     }
 
@@ -335,8 +407,9 @@ impl LaunchGuard {
             .map(|tracked| tracked.incarnation)
             .max();
         ledger.sessions.retain(|_, tracked| &tracked.host != host);
+        let kept = ledger.kept.remove(host).map(|(incarnation, _)| incarnation);
         // Under the ledger's lock, as in `release`.
-        if let Some(incarnation) = newest {
+        if let Some(incarnation) = newest.max(kept) {
             let _ = self.broker.stop(host, Some(incarnation));
         }
     }

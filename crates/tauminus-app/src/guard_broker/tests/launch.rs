@@ -14,7 +14,7 @@ use tauminus_domain::agent_launch::LaunchToken;
 use tauminus_domain::{HostId, HostRef, RuntimeId, RuntimeInstance, SessionKey};
 
 use super::fakes::{Channels, Helper, Peer, Policy};
-use crate::guard_broker::launch::{LaunchGuard, LinkIncarnations};
+use crate::guard_broker::launch::{KEEP_STARTING, LaunchGuard, LinkIncarnations, START_WAIT};
 use crate::guard_broker::{Availability, GuardBroker, GuardDeps, Unavailable};
 use crate::ports::{AgentRuntimeError, AgentStarted};
 
@@ -316,4 +316,134 @@ async fn past_the_cap_a_launch_is_refused() {
     let refused = rig.guard.admit(&host()).await.expect_err("past the cap");
     assert!(refused.contains("Too many"), "{refused}");
     drop(held);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broker_slower_than_the_wait_is_kept_and_the_next_launch_is_admitted() {
+    let rig = rig(true);
+    let mut peer = rig.channels.add(16);
+    let guard = Arc::clone(&rig.guard);
+    let task = tokio::spawn(async move { guard.admit(&host()).await });
+    // The helper takes longer than the wait to say hello.
+    tokio::time::sleep(START_WAIT + Duration::from_millis(200)).await;
+    let refused = task.await.unwrap().expect_err("still starting");
+    assert_eq!(refused, Unavailable::Starting.message());
+    assert!(rig.broker.state(&host()).is_some(), "the broker is kept");
+    assert!(!peer.terminated());
+
+    peer.handshake(1).await;
+    until(|| matches!(rig.broker.availability(&host()), Availability::Live(_))).await;
+    let admission = rig
+        .guard
+        .admit(&host())
+        .await
+        .expect("the next launch is admitted on the broker that was kept");
+    assert_eq!(rig.channels.opens.load(Ordering::SeqCst), 1);
+    // That launch fails to start: the keep still holds the broker.
+    drop(admission);
+    tokio::task::yield_now().await;
+    assert!(rig.broker.state(&host()).is_some(), "the keep holds it");
+    assert!(!peer.terminated());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_broker_that_never_goes_live_is_stopped_and_not_retried() {
+    let rig = rig(true);
+    let mut peer = rig.channels.add(16);
+    let refused = rig.guard.admit(&host()).await.expect_err("still starting");
+    assert_eq!(refused, Unavailable::Starting.message());
+    assert!(rig.broker.state(&host()).is_some(), "kept while it starts");
+    assert!(!peer.terminated());
+
+    // The helper says hello and never applies the policy: the broker gives
+    // up on it, and the keep stops it instead of letting it retry.
+    assert_eq!(peer.recv().await["type"], "hello");
+    peer.send(&super::support::hello_json(super::support::SHA))
+        .await;
+    let mut waited = 0;
+    while rig.broker.state(&host()).is_some() {
+        assert!(waited < 30, "the broker was never stopped");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        waited += 1;
+    }
+    assert!(peer.terminated());
+    tokio::time::sleep(KEEP_STARTING).await;
+    assert_eq!(rig.channels.opens.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_broker_no_launch_uses_is_stopped_at_the_deadline_of_the_keep() {
+    let rig = rig(true);
+    let mut peer = rig.channels.add(16);
+    let refused = rig.guard.admit(&host()).await.expect_err("still starting");
+    assert_eq!(refused, Unavailable::Starting.message());
+    peer.handshake(1).await;
+    until(|| matches!(rig.broker.availability(&host()), Availability::Live(_))).await;
+
+    // The helper stays well: it answers every heartbeat until past the keep.
+    let stopped_at = stay_live(&rig, &mut peer, KEEP_STARTING.as_secs() + 5).await;
+    // Refused at START_WAIT, kept until KEEP_STARTING after the launch.
+    let keep = (KEEP_STARTING - START_WAIT).as_secs();
+    let stopped_at = stopped_at.expect("the keep ended");
+    assert!(
+        (keep..=keep + 1).contains(&stopped_at),
+        "stopped {stopped_at} s after the refusal"
+    );
+    assert!(peer.terminated());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_host_ends_the_keep_of_a_broker_that_starts() {
+    let rig = rig(true);
+    let peer = rig.channels.add(16);
+    let refused = rig.guard.admit(&host()).await.expect_err("still starting");
+    assert_eq!(refused, Unavailable::Starting.message());
+    rig.guard.host_removed(&host());
+    until(|| rig.broker.state(&host()).is_none()).await;
+    until(|| peer.terminated()).await;
+}
+
+/// Answers every heartbeat for `seconds`, one second at a time. The second
+/// the broker of the host was first seen gone, if it went.
+async fn stay_live(rig: &Rig, peer: &mut Peer, seconds: u64) -> Option<u64> {
+    let mut stopped_at = None;
+    for second in 1..=seconds {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        while let Some(frame) = peer.try_recv() {
+            if frame["type"] == "heartbeat" {
+                let seq = frame["seq"].as_u64().unwrap();
+                peer.send_lossy(&format!(r#"{{"type":"heartbeat","seq":{seq}}}"#))
+                    .await;
+            }
+        }
+        if stopped_at.is_none() && rig.broker.state(&host()).is_none() {
+            stopped_at = Some(second);
+        }
+    }
+    stopped_at
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_keep_ended_by_a_host_removal_never_ends_the_next_keep() {
+    let rig = rig(true);
+    let first = rig.channels.add(16);
+    let refused = rig.guard.admit(&host()).await.expect_err("still starting");
+    assert_eq!(refused, Unavailable::Starting.message());
+    // The keep is between two looks when the host goes.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    rig.guard.host_removed(&host());
+    until(|| first.terminated()).await;
+
+    // The host is added again and a launch keeps a new broker, which then
+    // goes live. The first keep's deadline passes while it is kept.
+    let mut second = rig.channels.add(16);
+    let refused = rig.guard.admit(&host()).await.expect_err("still starting");
+    assert_eq!(refused, Unavailable::Starting.message());
+    second.handshake(1).await;
+    let stopped_at = stay_live(&rig, &mut second, KEEP_STARTING.as_secs() + 5).await;
+    let keep = (KEEP_STARTING - START_WAIT).as_secs();
+    assert!(
+        stopped_at.is_some_and(|at| at >= keep),
+        "the second broker was stopped {stopped_at:?} s after its refusal"
+    );
 }
