@@ -216,6 +216,64 @@ describe("named workspaces", () => {
     expect(app.activeController()).toBe(original);
   });
 
+  it("returns to an inactive tab when its SSH prompt arrives during Open workspace", async () => {
+    const hosts = fakeHosts();
+    const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!.id;
+    const store = fakeWorkspace();
+    let ask!: () => void;
+    const beforePrompt = new Promise<void>((resolve) => {
+      ask = resolve;
+    });
+    const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+      if (spec.kind !== "runtime") return fakeSessions.open(spec, size, events);
+      await beforePrompt;
+      await events.onPrompt!({ kind: "password", endpoint: "me@work" });
+      return fakeSessions.open({ kind: "local", project: "home" }, size, events);
+    });
+    const app = shell(hosts, { ...fakeSessions, open });
+    await app.restoreWorkspace(store);
+    const view = await render(<Root shell={app} />);
+    const localTab = app.workspace.activeTab!.id;
+    await store.saveNamed("Local", {
+      activeTab: "local",
+      tabs: [
+        {
+          id: "local",
+          title: "Local",
+          kind: "terminal",
+          hostId: null,
+          projectId: "home",
+          tree: { kind: "pane", launch: { kind: "local" } },
+        },
+      ],
+    });
+    app.connect({
+      kind: "runtime",
+      label: "work",
+      hostId: host,
+      key: { instance: "tmux:1:2", runtimeId: "$0" },
+      witness: 11,
+    });
+    const tab = app.workspace.activeTab!;
+    const terminal = app.activeController()!;
+    await vi.waitFor(() =>
+      expect(open.mock.calls.some(([spec]) => spec.kind === "runtime")).toBe(true),
+    );
+    app.showTab(localTab);
+    const waiting = vi.spyOn(terminal, "waitForRuntimeOpen");
+    app.setWorkspaceAction("open");
+    await view.getByRole("button", { name: "Open", exact: true }).click();
+    await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
+    ask();
+    await vi.waitFor(() => {
+      expect(app.getState().workspaceAction).toBeUndefined();
+      expect(app.workspace.activeTab?.id).toBe(tab.id);
+      expect(app.activeController()?.getPrompt()?.kind).toBe("password");
+    });
+    expect(app.workspace.getSnapshot().tabs).toHaveLength(2);
+    await expect.element(view.getByLabelText("Password", { exact: true })).toBeVisible();
+  });
+
   it("waits for an opening runtime PTY, keeps the layout on close failure and waits for a successful retry", async () => {
     const hosts = fakeHosts();
     const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!.id;

@@ -2007,7 +2007,9 @@ export class TerminalController {
 
   /** A pending attach can acquire a control client. Wait until its callbacks have registered it. */
   async waitForRuntimeOpen(): Promise<void> {
-    if (this.#spec.kind === "runtime" || this.#spec.kind === "runtime-new") await this.#inflight;
+    if (this.#spec.kind !== "runtime" && this.#spec.kind !== "runtime-new") return;
+    await this.waitForOpenOrPrompt();
+    if (this.getPrompt()) throw new Error("Answer the SSH prompt before opening a workspace.");
   }
 
   /** Releases this runtime client's permit and attachment claim before the next layout starts.

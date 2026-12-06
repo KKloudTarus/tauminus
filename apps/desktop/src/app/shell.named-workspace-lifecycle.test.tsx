@@ -118,6 +118,19 @@ it("counts retained shells in Quit and update Restart, then removes an exited sh
   if (typeof spec === "string") throw new Error(spec);
   app.connect(spec);
   await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe("running"));
+  app.connect({
+    kind: "serial",
+    port: {
+      path: "COM4",
+      baud: 9600,
+      dataBits: 8,
+      parity: "none",
+      stopBits: 1,
+      flow: "none",
+      encoding: "UTF-8",
+    },
+  });
+  await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe("running"));
   await store.saveNamed("Tmux", {
     activeTab: "tmux",
     tabs: [
@@ -146,7 +159,7 @@ it("counts retained shells in Quit and update Restart, then removes an exited sh
   app.openQuitDialog();
   const quit = view.getByRole("dialog", { name: "Quit tauminus?" });
   await expect
-    .element(quit.getByText("1 local terminal and agent tab", { exact: true }))
+    .element(quit.getByText("2 local terminal and agent tabs", { exact: true }))
     .toBeVisible();
   await expect
     .element(quit.getByText("1 plain SSH session on Build", { exact: true }))
@@ -155,11 +168,12 @@ it("counts retained shells in Quit and update Restart, then removes an exited sh
   app.settings.open({ group: "updates" });
   await view.getByRole("button", { name: "Restart…" }).click();
   const restart = view.getByRole("group", { name: "Restart impact" });
-  await expect.element(restart.getByText(/1 local terminal and agent tab stop/u)).toBeVisible();
+  await expect.element(restart.getByText(/2 local terminal and agent tabs stop/u)).toBeVisible();
   await expect.element(restart.getByText(/1 plain SSH session on Build end/u)).toBeVisible();
   exitLocal!();
   await expect
-    .element(restart.getByText(/1 local terminal and agent tab stop/u))
+    .element(restart.getByText(/2 local terminal and agent tabs stop/u))
     .not.toBeInTheDocument();
-  expect(app.quitImpact().localTabs).toBe(0);
+  await expect.element(restart.getByText(/1 local terminal and agent tab stop/u)).toBeVisible();
+  expect(app.quitImpact().localTabs).toBe(1);
 });

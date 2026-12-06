@@ -302,7 +302,7 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
     }
   }
   for (const { tab, terminal } of input.retained ?? []) {
-    if (terminal.spec.kind === "local") localTabs.add(tab.id);
+    if (terminal.spec.kind === "local" || terminal.spec.kind === "serial") localTabs.add(tab.id);
     countSession(terminal.spec, tab);
   }
 

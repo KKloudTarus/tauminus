@@ -2454,7 +2454,29 @@ export class AppShell {
       this.#planNamedSwitch(loaded);
       const opening: Promise<void>[] = [];
       this.workspace.forEachTerminal((terminal) => opening.push(terminal.waitForRuntimeOpen()));
-      await Promise.all(opening);
+      try {
+        await Promise.all(opening);
+      } catch (error) {
+        // A prompt can arrive after the user hid the tab that owns it. Reveal it
+        // before detaching anything so its original connection can finish.
+        for (const tab of this.workspace.getSnapshot().tabs) {
+          const pending = paneIds(tab.root).find((paneId) => {
+            const pane = this.workspace.terminal(paneId);
+            return (
+              (pane?.spec.kind === "runtime" || pane?.spec.kind === "runtime-new") &&
+              pane.getPrompt()
+            );
+          });
+          if (pending) {
+            this.setWorkspaceAction(undefined);
+            this.showTab(tab.id);
+            this.workspace.focusPane(pending);
+            this.#toast("Answer the SSH prompt, then open the workspace again.");
+            return;
+          }
+        }
+        throw error;
+      }
       await this.runtimeTabs.detachForWorkspaceSwitch();
       const releasing: Promise<void>[] = [];
       this.workspace.forEachTerminal((terminal) =>
