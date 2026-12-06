@@ -1364,6 +1364,41 @@ describe("Add host, closed while it reads who signs in", () => {
     expect(made.closed).toEqual(["closed"]);
   });
 
+  it("closes by no means once a replacement is sent, though a Discard question was opened before", async () => {
+    const held = heldLogin();
+    const opened: (() => void)[] = [];
+    const made = await setup({
+      wrap: (client) =>
+        held.wrap({
+          ...client,
+          test: async (host, limits, replace, ask) => {
+            if (replace) await new Promise<void>((resolve) => opened.push(resolve));
+            return client.test(host, limits, replace, ask);
+          },
+        }),
+    });
+    await open(made);
+    await quick("vinh@changed.test");
+    await connectButton().click();
+    await expect.element(button("Replace saved key and continue")).toBeVisible();
+    held.hold();
+    await button("Replace saved key and continue").click();
+    await expect
+      .element(button("Replace saved key and continue"))
+      .toHaveAttribute("aria-busy", "true");
+    // Before the replacement is sent, the dialog may still be discarded.
+    await userEvent.keyboard("{Escape}");
+    await expect.element(button("Discard")).toBeVisible();
+    held.release();
+    await expect.poll(() => opened.length).toBe(1);
+    await button("Discard").click();
+    await settle();
+    expect(made.closed).toEqual([]);
+    for (const go of opened) go();
+    await expect.poll(() => savedHosts(made).map((h) => h.label)).toEqual(["changed"]);
+    expect(made.closed).toEqual(["closed"]);
+  });
+
   it("keeps a changed key on screen until its replacement ends, so none goes on behind Connection", async () => {
     const held = heldLogin();
     const made = await setup({ wrap: held.wrap });

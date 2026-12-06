@@ -144,6 +144,13 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
   // it ends: nothing closes the dialog in that time, as a closed dialog
   // cannot take the write back.
   const [replacing, setReplacing] = useState(false);
+  // What `close` reads: a Discard question opened before the try was sent
+  // keeps the callback of its own render, which must still find it sent.
+  const sent = useRef(false);
+  const sending = (now: boolean) => {
+    sent.current = now;
+    setReplacing(now);
+  };
   const [asking, setAsking] = useState<Asking>();
   const [advanced, setAdvanced] = useState(
     () => form.jump !== "" || form.options !== "" || importedCommand(host) !== undefined,
@@ -175,8 +182,12 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     },
     [],
   );
-  /** Closes the dialog, and with it any try or save not under way yet. */
+  /**
+   * Closes the dialog, and with it any try or save not under way yet. Never
+   * once a key replacement was sent: it may write the key until it ends.
+   */
   const close = () => {
+    if (sent.current) return;
     attempt.current += 1;
     open.current?.(CANCEL);
     onClose();
@@ -288,11 +299,11 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     const checked = await ready();
     if (!checked || mine !== attempt.current) return;
     setBusy(`Connecting to ${targetOf(checked.login)}…`);
-    setReplacing(replace !== null);
+    sending(replace !== null);
     try {
       const result = await shell.hosts
         .test(draft, limitsOf(form), replace, ask(mine))
-        .finally(() => setReplacing(false));
+        .finally(() => sending(false));
       if (mine !== attempt.current) return;
       if (result.kind === "hostKeyChanged") {
         setVerify({ kind: "changed", view: result });
@@ -462,9 +473,7 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
           : "Connect over SSH, check the environment, then open it as a host."
       }
       dirty={dirty && !replacing}
-      onClose={() => {
-        if (!replacing) close();
-      }}
+      onClose={close}
       footer={footer}
     >
       <div ref={content} className="relative">
