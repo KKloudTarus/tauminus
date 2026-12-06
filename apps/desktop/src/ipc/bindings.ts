@@ -453,7 +453,8 @@ export const commands = {
 	cloudImport: (token: number) => typedError<CloudResult, CommandError>(__TAURI_INVOKE("cloud_import", { token })),
 	/**
 	 *  Returns the running application's version string and any staged update
-	 *  recovered on startup that can be retried offline.
+	 *  recovered on startup that can be retried offline. If a prior startup read
+	 *  error left the local staging state unknown, re-inspects it without launching.
 	 */
 	updateVersion: () => __TAURI_INVOKE<UpdateStatusView>("update_version"),
 	/**

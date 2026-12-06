@@ -53,6 +53,7 @@ export class UpdatesStore {
   readonly #now: () => number;
   readonly #listeners = new Set<() => void>();
   #versionLoaded = false;
+  #startupBlocked = false;
   #versionLoading: Promise<void> | undefined;
   #state: UpdatesState;
 
@@ -83,12 +84,12 @@ export class UpdatesStore {
 
   getSnapshot = (): UpdatesState => this.#state;
 
-  /** Loads the running application's installed version and any recovered staged update once. */
-  async loadVersion(): Promise<void> {
-    if (this.#versionLoaded) return;
+  /** Loads the running application's installed version and any recovered staged update. */
+  async loadVersion(force = false): Promise<void> {
+    if (this.#versionLoaded && !force) return;
     if (this.#versionLoading) {
       await this.#versionLoading;
-      return;
+      if (!force) return;
     }
     this.#versionLoading = this.#client
       .version()
@@ -96,6 +97,7 @@ export class UpdatesStore {
         this.#versionLoaded = true;
         const current = status.current || this.#state.current;
         if (status.ready && this.#state.phase !== "downloading") {
+          this.#startupBlocked = false;
           this.#set({
             ...this.#state,
             phase: "ready",
@@ -110,7 +112,8 @@ export class UpdatesStore {
             postponed: status.ready.postponed,
             error: status.ready.error ?? undefined,
           });
-        } else if (status.startupError && this.#state.phase === "idle") {
+        } else if (status.startupError && this.#state.phase !== "downloading") {
+          this.#startupBlocked = true;
           this.#set({
             ...this.#state,
             phase: "failed",
@@ -119,8 +122,11 @@ export class UpdatesStore {
             asked: true,
             error: status.startupError,
           });
-        } else if (current && !this.#state.current) {
-          this.#set({ ...this.#state, current });
+        } else {
+          this.#startupBlocked = false;
+          if (current && !this.#state.current) {
+            this.#set({ ...this.#state, current });
+          }
         }
       })
       .catch(() => {
@@ -148,7 +154,10 @@ export class UpdatesStore {
 
   /** Looks for a new version; `asked` when the user did, so the answer shows either way. */
   async check(asked = true): Promise<void> {
-    await this.loadVersion();
+    await this.loadVersion(this.#startupBlocked);
+    // If local staging is still unreadable, keep its warning visible instead
+    // of hiding an unknown next-start schedule behind a remote check.
+    if (this.#startupBlocked) return;
     if (this.#state.phase === "checking") {
       // The check running answers the user too.
       if (asked && !this.#state.asked) this.#set({ ...this.#state, asked: true });

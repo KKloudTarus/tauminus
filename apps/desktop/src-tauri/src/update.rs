@@ -48,6 +48,28 @@ const STAGE_INSTALL_UNTIL_RESTART: bool = cfg!(target_os = "windows");
 const STAGED_MANIFEST_FILE: &str = "staged.json";
 const STAGED_BUNDLE_FILE: &str = "staged.bin";
 
+static BUNDLE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn default_bundle_file() -> String {
+    STAGED_BUNDLE_FILE.to_owned()
+}
+
+fn next_bundle_filename(version: &str) -> String {
+    let safe_ver: String = version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let nonce = BUNDLE_NONCE.fetch_add(1, Ordering::Relaxed);
+    format!("staged-{safe_ver}-{}-{nonce}.bin", std::process::id())
+}
+
 /// Persisted metadata needed to reverify and apply a postponed staged update
 /// offline on the next launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +81,8 @@ pub(crate) struct StagedManifest {
     pub(crate) signature: String,
     pub(crate) download_url: String,
     pub(crate) postponed: bool,
+    #[serde(default = "default_bundle_file")]
+    pub(crate) bundle_file: String,
 }
 
 /// Result of inspecting the staging directory on startup.
@@ -227,14 +251,29 @@ fn persist_staged_files(
     manifest: &StagedManifest,
     bytes: &[u8],
 ) -> Result<(), CommandError> {
-    let bundle_path = dir.join(STAGED_BUNDLE_FILE);
     let manifest_path = dir.join(STAGED_MANIFEST_FILE);
+    // Remember any previous bundle file so we can remove it only AFTER the
+    // new manifest is durably committed, never clobbering an existing pair.
+    let previous_bundle = std::fs::read(&manifest_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<StagedManifest>(&raw).ok())
+        .map(|prev| prev.bundle_file)
+        .filter(|prev| prev != &manifest.bundle_file);
+
+    let bundle_path = dir.join(&manifest.bundle_file);
     let manifest_bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
     write_atomic(&bundle_path, bytes)
         .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
-    write_atomic(&manifest_path, &manifest_bytes)
-        .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
+    if let Err(err) = write_atomic(&manifest_path, &manifest_bytes) {
+        // Clean up the newly written orphan bundle while leaving any previous
+        // manifest + bundle pair completely intact.
+        let _ = std::fs::remove_file(&bundle_path);
+        return Err(CommandError::new(ErrorCode::StoreFailed, err.to_string()));
+    }
+    if let Some(prev) = previous_bundle {
+        let _ = std::fs::remove_file(dir.join(prev));
+    }
     Ok(())
 }
 
@@ -248,7 +287,13 @@ fn persist_manifest_only(dir: &Path, manifest: &StagedManifest) -> Result<(), Co
 }
 
 fn clear_staged_files(dir: &Path) {
-    let _ = std::fs::remove_file(dir.join(STAGED_MANIFEST_FILE));
+    let manifest_path = dir.join(STAGED_MANIFEST_FILE);
+    if let Ok(raw) = std::fs::read(&manifest_path)
+        && let Ok(manifest) = serde_json::from_slice::<StagedManifest>(&raw)
+    {
+        let _ = std::fs::remove_file(dir.join(manifest.bundle_file));
+    }
+    let _ = std::fs::remove_file(&manifest_path);
     let _ = std::fs::remove_file(dir.join(STAGED_BUNDLE_FILE));
 }
 
@@ -374,7 +419,6 @@ where
     F: FnOnce(&StagedManifest, &[u8]) -> Result<(), String>,
 {
     let manifest_path = staging_dir.join(STAGED_MANIFEST_FILE);
-    let bundle_path = staging_dir.join(STAGED_BUNDLE_FILE);
     let record_rejection = |reason: String| -> PostponedOutcome {
         if let Some(store) = updates {
             store
@@ -409,6 +453,7 @@ where
         clear_staged_files(staging_dir);
         return PostponedOutcome::AlreadyInstalled;
     }
+    let bundle_path = staging_dir.join(&manifest.bundle_file);
     let bytes = match std::fs::read(&bundle_path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -561,8 +606,109 @@ fn launch_postponed_installer(_manifest: &StagedManifest, _bytes: &[u8]) -> Resu
     Ok(())
 }
 
+/// Re-inspects the staging directory without launching an installer, used when
+/// the user retries after a startup staging read error.
+pub(crate) fn recheck_staged_without_launching(
+    staging_dir: &Path,
+    running_version: &str,
+    pubkey_b64: &str,
+    updates: &Updates,
+) -> PostponedOutcome {
+    let manifest_path = staging_dir.join(STAGED_MANIFEST_FILE);
+    let manifest_raw = match std::fs::read(&manifest_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            updates
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .startup_error = None;
+            return PostponedOutcome::None;
+        }
+        Err(err) => {
+            let reason = format!(
+                "Could not read the staged update manifest ({err}); any postponed update may still launch on a later start."
+            );
+            updates
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .startup_error = Some(reason.clone());
+            return PostponedOutcome::Rejected(reason);
+        }
+    };
+    let Ok(manifest) = serde_json::from_slice::<StagedManifest>(&manifest_raw) else {
+        clear_staged_files(staging_dir);
+        let reason = "staged update manifest is corrupt".to_owned();
+        updates
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .startup_error = Some(reason.clone());
+        return PostponedOutcome::Rejected(reason);
+    };
+    if !is_newer_version(&manifest.version, running_version) {
+        clear_staged_files(staging_dir);
+        updates
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .startup_error = None;
+        return PostponedOutcome::AlreadyInstalled;
+    }
+    let bundle_path = staging_dir.join(&manifest.bundle_file);
+    let bytes = match std::fs::read(&bundle_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            clear_staged_files(staging_dir);
+            let reason = "staged update bundle is missing".to_owned();
+            updates
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .startup_error = Some(reason.clone());
+            return PostponedOutcome::Rejected(reason);
+        }
+        Err(err) => {
+            let reason = format!(
+                "Could not read the staged update bundle ({err}); any postponed update may still launch on a later start."
+            );
+            updates
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .startup_error = Some(reason.clone());
+            return PostponedOutcome::Rejected(reason);
+        }
+    };
+    if let Err(reason) =
+        verify_staged_bundle(&bytes, &manifest.signature, pubkey_b64, &manifest.version)
+    {
+        clear_staged_files(staging_dir);
+        updates
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .startup_error = Some(reason.clone());
+        return PostponedOutcome::Rejected(reason);
+    }
+    let version = manifest.version.clone();
+    let mut state = updates
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.startup_error = None;
+    state.ready = Some(ReadyUpdate::Recovered {
+        manifest,
+        bytes,
+        error: None,
+    });
+    PostponedOutcome::Recovered(version)
+}
+
 /// Returns the running application's version string and any staged update
-/// recovered on startup that can be retried offline.
+/// recovered on startup that can be retried offline. If a prior startup read
+/// error left the local staging state unknown, re-inspects it without launching.
 #[tauri::command]
 #[specta::specta]
 pub(crate) fn update_version<R: tauri::Runtime>(
@@ -570,6 +716,22 @@ pub(crate) fn update_version<R: tauri::Runtime>(
     updates: State<'_, Updates>,
 ) -> UpdateStatusView {
     let current = shown(&app.package_info().version.to_string(), MAX_FIELD);
+    let recheck_dir = {
+        let state = updates
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.ready.is_none() && state.startup_error.is_some() {
+            state.staging_dir.clone()
+        } else {
+            None
+        }
+    };
+    if let Some(dir) = recheck_dir
+        && let Some(pubkey) = configured_pubkey(&app)
+    {
+        let _ = recheck_staged_without_launching(&dir, &current, &pubkey, &updates);
+    }
     let (ready, startup_error) = {
         let state = updates
             .0
@@ -696,6 +858,7 @@ pub(crate) async fn install_with_options(
             signature: update.signature.clone(),
             download_url: update.download_url.to_string(),
             postponed: false,
+            bundle_file: next_bundle_filename(&update.version),
         };
         if let Some(dir) = &staging_dir
             && let Err(err) = persist_staged_files(dir, &manifest, &bytes)

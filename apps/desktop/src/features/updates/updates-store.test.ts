@@ -439,13 +439,29 @@ describe("UpdatesStore", () => {
 
   it("preserves a startup rejection error across a due startup() check until the user clicks Retry", async () => {
     let checkCalls = 0;
+    let versionCalls = 0;
+    let startupState: "unreadable" | "recovered" | "cleared" = "unreadable";
     const store = new UpdatesStore(
       {
-        version: async () => ({
-          current: "0.14.0",
-          ready: null,
-          startupError: "staged bundle signature verification failed",
-        }),
+        version: async () => {
+          versionCalls += 1;
+          if (startupState === "unreadable") {
+            return {
+              current: "0.14.0",
+              ready: null,
+              startupError:
+                "Could not read the staged update manifest; any postponed update may still launch on a later start.",
+            };
+          }
+          if (startupState === "recovered") {
+            return {
+              current: "0.14.0",
+              ready: { version: "0.15.0", current: "0.14.0", postponed: true, error: null },
+              startupError: null,
+            };
+          }
+          return { current: "0.14.0", ready: null, startupError: null };
+        },
         check: async () => {
           checkCalls += 1;
           return { current: "0.14.0", update: NEW };
@@ -462,13 +478,22 @@ describe("UpdatesStore", () => {
     expect(checkCalls).toBe(0);
     expect(store.getSnapshot().phase).toBe("failed");
     expect(store.getSnapshot().failed).toBe("check");
-    expect(store.getSnapshot().error).toBe("staged bundle signature verification failed");
+    expect(store.getSnapshot().error).toContain("may still launch on a later start");
 
-    // Explicit user Retry checks for and offers a fresh package.
+    // Retry while local staging is still unreadable keeps the warning visible and skips remote check.
     await store.check(true);
-    expect(checkCalls).toBe(1);
-    expect(store.getSnapshot().phase).toBe("available");
-    expect(store.getSnapshot().update).toEqual(NEW);
+    expect(versionCalls).toBe(2);
+    expect(checkCalls).toBe(0);
+    expect(store.getSnapshot().phase).toBe("failed");
+
+    // Once readable again, Retry recovers the postponed local update without hitting the release server.
+    startupState = "recovered";
+    await store.check(true);
+    expect(versionCalls).toBe(3);
+    expect(checkCalls).toBe(0);
+    expect(store.getSnapshot().phase).toBe("ready");
+    expect(store.getSnapshot().postponed).toBe(true);
+    expect(store.getSnapshot().update?.version).toBe("0.15.0");
   });
 
   it("reports download progress and stops in Ready to restart when finished", async () => {

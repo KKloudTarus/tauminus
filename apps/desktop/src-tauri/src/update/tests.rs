@@ -66,8 +66,9 @@ mod signed {
     use super::super::{
         CommandError, ErrorCode, PostponedOutcome, ReadyUpdate, StagedManifest, Updates, WATCH,
         apply_postponed_from_dir, apply_postponed_with_verifier, download, install_with_options,
-        is_newer_version, postpone_ready, retry_recovered_update, update_check, update_install,
-        update_restart, update_version, windows_installer_command,
+        is_newer_version, persist_staged_files, postpone_ready, recheck_staged_without_launching,
+        retry_recovered_update, update_check, update_install, update_restart, update_version,
+        windows_installer_command,
     };
 
     /// A bundle and its signatures, made with the test key in
@@ -378,11 +379,17 @@ mod signed {
             // User chooses Later: persists postponed=true to disk and app keeps running.
             postpone_ready(&app.state::<Updates>()).unwrap();
             assert!(staging_dir.join("staged.json").exists());
-            assert!(staging_dir.join("staged.bin").exists());
+            let saved: StagedManifest =
+                serde_json::from_slice(&std::fs::read(staging_dir.join("staged.json")).unwrap())
+                    .unwrap();
+            assert!(staging_dir.join(&saved.bundle_file).exists());
             // App exits (dropped here).
         }
 
         // Session 2: offline relaunch (zero network calls) reverifies and applies the bundle.
+        let saved_before: StagedManifest =
+            serde_json::from_slice(&std::fs::read(staging_dir.join("staged.json")).unwrap())
+                .unwrap();
         let mut applied_bytes: Option<Vec<u8>> = None;
         let outcome = apply_postponed_from_dir(
             &staging_dir,
@@ -399,7 +406,7 @@ mod signed {
         assert_eq!(outcome, PostponedOutcome::Applied("99.0.0".to_owned()));
         assert_eq!(applied_bytes.as_deref(), Some(bundle.as_slice()));
         assert!(!staging_dir.join("staged.json").exists());
-        assert!(!staging_dir.join("staged.bin").exists());
+        assert!(!staging_dir.join(&saved_before.bundle_file).exists());
 
         // Subsequent launch finds nothing left to apply.
         let again =
@@ -433,6 +440,7 @@ mod signed {
             signature: "test-sig".to_owned(),
             download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v0.15.0-2/tauminus_0.15.0-2_x64-setup.exe".to_owned(),
             postponed: true,
+            bundle_file: "staged.bin".to_owned(),
         };
         std::fs::write(
             staging_dir.join("staged.json"),
@@ -527,11 +535,11 @@ mod signed {
             }
         );
         // Staged files remain on disk, with postponed disarmed so it will not auto-loop.
-        assert!(staging_dir.join("staged.bin").exists());
         let saved: StagedManifest =
             serde_json::from_slice(&std::fs::read(staging_dir.join("staged.json")).unwrap())
                 .unwrap();
         assert!(!saved.postponed);
+        assert!(staging_dir.join(&saved.bundle_file).exists());
 
         // Session 3 (another restart): does NOT auto-launch, but recovers for explicit retry.
         let updates_next = Updates::default();
@@ -555,7 +563,7 @@ mod signed {
         .unwrap();
         assert_eq!(retried_bytes.as_deref(), Some(bundle.as_slice()));
         assert!(!staging_dir.join("staged.json").exists());
-        assert!(!staging_dir.join("staged.bin").exists());
+        assert!(!staging_dir.join(&saved.bundle_file).exists());
         let _ = std::fs::remove_dir_all(&staging_dir);
     }
 
@@ -576,6 +584,7 @@ mod signed {
             signature: "test-sig".to_owned(),
             download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v99.0.0/tauminus_99.0.0_x64-setup.exe".to_owned(),
             postponed: true,
+            bundle_file: "staged.bin".to_owned(),
         };
         std::fs::write(
             staging_dir.join("staged.json"),
@@ -640,6 +649,7 @@ mod signed {
             signature: "test-sig".to_owned(),
             download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v99.0.0/tauminus_99.0.0_x64-setup.exe".to_owned(),
             postponed: false,
+            bundle_file: "staged.bin".to_owned(),
         };
         updates.0.lock().unwrap().ready = Some(ReadyUpdate::Recovered {
             manifest,
@@ -681,6 +691,7 @@ mod signed {
             signature: signature.trim().to_owned(),
             download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v99.0.0/tauminus_99.0.0_x64-setup.exe".to_owned(),
             postponed: false,
+            bundle_file: "staged.bin".to_owned(),
         };
         std::fs::write(
             staging_dir.join("staged.json"),
@@ -806,6 +817,7 @@ mod signed {
             signature: String::new(),
             download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v0.15.0/Tauminus_0.15.0_x64-setup.exe".to_owned(),
             postponed: true,
+            bundle_file: "staged.bin".to_owned(),
         };
         let (nsis_prog, nsis_args) = windows_installer_command(
             &nsis_manifest,
@@ -883,10 +895,13 @@ mod signed {
             postpone_ready(&app.state::<Updates>()).unwrap();
         }
 
-        // Tamper with staged.bin on disk before relaunch.
+        // Tamper with the persisted bundle on disk before relaunch.
+        let saved: StagedManifest =
+            serde_json::from_slice(&std::fs::read(staging_dir.join("staged.json")).unwrap())
+                .unwrap();
         let mut tampered = bundle;
         tampered[0] ^= 1;
-        std::fs::write(staging_dir.join("staged.bin"), &tampered).unwrap();
+        std::fs::write(staging_dir.join(&saved.bundle_file), &tampered).unwrap();
 
         let updates_relaunch = Updates::default();
         updates_relaunch.set_staging_dir(staging_dir.clone());
@@ -936,6 +951,7 @@ mod signed {
             signature: "test-sig".to_owned(),
             download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v99.0.0/tauminus_99.0.0_x64-setup.exe".to_owned(),
             postponed: false,
+            bundle_file: "staged.bin".to_owned(),
         };
         let updates = Updates::default();
         updates.set_staging_dir(staging_dir.clone());
@@ -1008,6 +1024,105 @@ mod signed {
                 .as_deref()
                 .is_some_and(|msg| msg.contains("may still launch on a later start"))
         );
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
+    #[test]
+    fn failed_replacement_manifest_preserves_previous_staged_pair() {
+        let staging_dir = std::env::temp_dir().join(format!(
+            "tauminus-update-atomic-pair-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        let old_manifest = StagedManifest {
+            version: "98.0.0".to_owned(),
+            current_version: "0.14.0".to_owned(),
+            target: "windows-x86_64".to_owned(),
+            signature: text("bundle-98.0.0.sig").trim().to_owned(),
+            download_url:
+                "https://github.com/KKloudTarus/tauminus/releases/download/v98.0.0/tauminus.exe"
+                    .to_owned(),
+            postponed: true,
+            bundle_file: "staged-98.0.0-old.bin".to_owned(),
+        };
+        let old_bytes = b"old-verified-bundle";
+        persist_staged_files(&staging_dir, &old_manifest, old_bytes).unwrap();
+
+        // Block `staged.tmp` so writing the replacement `staged.json` fails.
+        std::fs::create_dir(staging_dir.join("staged.tmp")).unwrap();
+        let new_manifest = StagedManifest {
+            version: "99.0.0".to_owned(),
+            bundle_file: "staged-99.0.0-new.bin".to_owned(),
+            ..old_manifest.clone()
+        };
+        let err = persist_staged_files(&staging_dir, &new_manifest, b"new-bundle")
+            .expect_err("manifest commit failure must error");
+        assert_eq!(err.code, ErrorCode::StoreFailed);
+
+        // The old manifest and old bundle bytes are completely intact, and the orphan new bundle was cleaned up.
+        assert!(!staging_dir.join(&new_manifest.bundle_file).exists());
+        let preserved_manifest: StagedManifest =
+            serde_json::from_slice(&std::fs::read(staging_dir.join("staged.json")).unwrap())
+                .unwrap();
+        assert_eq!(preserved_manifest, old_manifest);
+        assert_eq!(
+            std::fs::read(staging_dir.join(&old_manifest.bundle_file)).unwrap(),
+            old_bytes
+        );
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
+    #[test]
+    fn recheck_staged_without_launching_recovers_postponed_update_after_transient_read_error() {
+        let bundle = fixture("bundle");
+        let pubkey = text("signer.key.pub");
+        let staging_dir = std::env::temp_dir().join(format!(
+            "tauminus-update-recheck-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        let manifest = StagedManifest {
+            version: "99.0.0".to_owned(),
+            current_version: "0.14.0".to_owned(),
+            target: "tauminus-test".to_owned(),
+            signature: text("bundle-99.0.0.sig").trim().to_owned(),
+            download_url:
+                "https://github.com/KKloudTarus/tauminus/releases/download/v99.0.0/tauminus.exe"
+                    .to_owned(),
+            postponed: true,
+            bundle_file: "staged-99.0.0.bin".to_owned(),
+        };
+        persist_staged_files(&staging_dir, &manifest, &bundle).unwrap();
+
+        let updates = Updates::default();
+        updates.set_staging_dir(staging_dir.clone());
+        updates.0.lock().unwrap().startup_error = Some(
+            "Could not read the staged update manifest; any postponed update may still launch on a later start."
+                .to_owned(),
+        );
+
+        let outcome =
+            recheck_staged_without_launching(&staging_dir, "0.14.0", pubkey.trim(), &updates);
+        assert_eq!(outcome, PostponedOutcome::Recovered("99.0.0".to_owned()));
+        let state = updates.0.lock().unwrap();
+        assert!(state.startup_error.is_none());
+        match &state.ready {
+            Some(ReadyUpdate::Recovered {
+                manifest: recovered,
+                ..
+            }) => {
+                assert!(recovered.postponed);
+                assert_eq!(recovered.version, "99.0.0");
+            }
+            _ => panic!("expected Recovered postponed update"),
+        }
+        drop(state);
         let _ = std::fs::remove_dir_all(&staging_dir);
     }
 
