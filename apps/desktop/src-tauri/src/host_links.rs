@@ -307,7 +307,7 @@ fn check_ssh(inventory: &Inventory, id: &HostId) -> Result<(), CommandError> {
     }
 }
 
-async fn with_ssh_host<T>(
+pub(crate) async fn with_ssh_host<T>(
     hosts: &Hosts,
     value: &str,
     register: impl FnOnce(HostId) -> Result<T, CommandError>,
