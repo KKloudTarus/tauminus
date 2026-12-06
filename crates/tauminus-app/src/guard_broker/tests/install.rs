@@ -1068,3 +1068,42 @@ async fn a_noexec_home_stays_unsupported_on_the_next_status_until_a_retry_works(
         "a mark of another account applied"
     );
 }
+
+#[tokio::test]
+async fn a_host_retargeted_after_the_offer_is_refused_before_anything_is_written() {
+    let rig = rig();
+    let asked = request(&offer(&rig).await);
+    // The saved address was changed: the same uid, home and platform answer from
+    // another server, and the login the host resolves to is another one.
+    *rig.bindings.0.lock().unwrap() = "login-b".to_owned();
+    assert_eq!(
+        rig.installer.install(asked, Origin::User).await,
+        InstallOutcome::Rejected(Rejected::Differs)
+    );
+    assert!(rig.fs.writes().is_empty(), "something was written");
+    assert!(
+        rig.records.begun.lock().unwrap().is_empty(),
+        "a consent was recorded"
+    );
+    assert!(rig.records.finished.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_host_retargeted_after_the_consent_stops_the_install_and_is_not_recorded_as_installed() {
+    let rig = rig();
+    let asked = request(&offer(&rig).await);
+    // The login changes right after the consent is stored, before the first write.
+    let bindings = Arc::clone(&rig.bindings);
+    *rig.records.on_begin.lock().unwrap() = Some(Box::new(move || {
+        *bindings.0.lock().unwrap() = "login-b".to_owned();
+    }));
+    assert_eq!(
+        rig.installer.install(asked, Origin::User).await,
+        InstallOutcome::Rejected(Rejected::Differs)
+    );
+    assert!(rig.fs.writes().is_empty(), "something was written");
+    assert!(rig.fs.node(&helper_path()).is_none());
+    let finished = rig.records.finished.lock().unwrap().clone();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].1, RunOutcome::Failed, "recorded as installed");
+}

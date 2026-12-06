@@ -32,6 +32,7 @@ fn plan() -> Plan {
         ],
         path: "/home/a/.local/share/tauminus/guard/1.2.3/tauminus-guard".to_owned(),
         partial: "/home/a/.local/share/tauminus/guard/1.2.3/tauminus-guard.partial-0".to_owned(),
+        binding: "login-a".to_owned(),
     }
 }
 

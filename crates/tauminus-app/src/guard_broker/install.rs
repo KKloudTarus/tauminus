@@ -97,6 +97,10 @@ pub struct Plan {
     pub folders: Vec<String>,
     pub path: String,
     pub partial: String,
+    /// The login the host resolved to when this was read: its destination,
+    /// account and route, as the app admits them. An offer is for this one, and
+    /// a host whose address was changed after it is another host.
+    pub binding: String,
 }
 
 /// What the executor does next.
@@ -577,6 +581,7 @@ pub fn offer_digest(plan: &Plan, revision: u64) -> String {
         &plan.size.to_string(),
         &plan.account,
         &plan.path,
+        &plan.binding,
         &revision.to_string(),
     ]
     .into_iter()
@@ -612,6 +617,7 @@ pub struct HelperInstaller {
     records: Arc<dyn GuardRecords>,
     guard: Arc<dyn InstallGuard>,
     clock: Arc<dyn Clock>,
+    bindings: Arc<dyn crate::preflight::HostBindings>,
     busy: Arc<Mutex<HashSet<HostId>>>,
 }
 
@@ -634,6 +640,8 @@ pub struct InstallerDeps {
     pub records: Arc<dyn GuardRecords>,
     pub guard: Arc<dyn InstallGuard>,
     pub clock: Arc<dyn Clock>,
+    /// The login a saved host resolves to now.
+    pub bindings: Arc<dyn crate::preflight::HostBindings>,
 }
 
 impl std::fmt::Debug for InstallerDeps {
@@ -678,6 +686,7 @@ impl HelperInstaller {
             records: deps.records,
             guard: deps.guard,
             clock: deps.clock,
+            bindings: deps.bindings,
             busy: Arc::default(),
         }
     }
@@ -692,6 +701,21 @@ impl HelperInstaller {
             .with_stderr(COMMAND_OUTPUT);
         request.live_only = true;
         self.exec.run(&HostRef::Saved(host.clone()), request).await
+    }
+
+    /// The login `host` resolves to now, `NoLink` when it cannot be resolved.
+    async fn current_binding(&self, host: &HostId) -> Result<String, Unavailable> {
+        match self.bindings.current(&HostRef::Saved(host.clone())).await {
+            Ok(Some(binding)) => Ok(binding),
+            Ok(None) | Err(_) => Err(Unavailable::NoLink),
+        }
+    }
+
+    /// Whether `host` still resolves to the login the offer was for.
+    async fn on_target(&self, host: &HostId, binding: &str) -> bool {
+        self.current_binding(host)
+            .await
+            .is_ok_and(|now| now == binding)
     }
 
     /// What the host is and what an install would write, read-only: the link
@@ -729,6 +753,9 @@ impl HelperInstaller {
         {
             return Err(Unavailable::NoLink);
         }
+        // The login this host resolves to now: the offer and the install are for
+        // it, and the install checks it again before it writes.
+        let binding = self.current_binding(host).await?;
         let home = self
             .folders
             .home(&at)
@@ -774,6 +801,7 @@ impl HelperInstaller {
                 folders: chain,
                 path,
                 partial,
+                binding,
             },
             bundled,
             fs,
@@ -923,7 +951,23 @@ impl HelperInstaller {
         let mut stage: Option<Box<dyn ProjectStage>> = None;
         let mut record: Option<String> = None;
         let mut step = machine.next(Event::Start);
+        let mut checked = false;
         let mut outcome = loop {
+            // Before the first write, and before each step that is sent to the
+            // host by its id and not over the connection already open: the host
+            // still resolves to the login the offer was for. A host retargeted
+            // meanwhile is refused, and nothing more is written.
+            let sent_by_id = matches!(
+                step,
+                Step::Sweep | Step::Exec | Step::Final | Step::Folder(_)
+            );
+            if sent_by_id
+                && (!checked || !matches!(step, Step::Folder(_)))
+                && !self.on_target(&request.host, &plan.binding).await
+            {
+                break InstallOutcome::Rejected(Rejected::Differs);
+            }
+            checked = checked || sent_by_id;
             let event = match step {
                 Step::Done(outcome) => break outcome,
                 Step::Consent => Event::Consented(self.consent(&plan, &mut record).await),

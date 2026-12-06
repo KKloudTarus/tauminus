@@ -630,6 +630,8 @@ pub(super) struct Records {
     pub(super) fail: Mutex<bool>,
     /// What an install observed about a host that cannot run the helper.
     pub(super) unsupported: Mutex<BTreeMap<HostId, Unsupported>>,
+    /// Runs when the consent is stored: a test changes the world there.
+    pub(super) on_begin: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Closing a record fails.
     pub(super) fail_finish: Mutex<bool>,
     /// Holds `begin` until released, to keep an install in flight.
@@ -652,6 +654,14 @@ impl GuardRecords for Records {
             }
             if *self.fail.lock().unwrap_or_else(PoisonError::into_inner) {
                 return Err(RecordError);
+            }
+            if let Some(hook) = self
+                .on_begin
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                hook();
             }
             if let Some(log) = self
                 .log
@@ -777,6 +787,22 @@ impl HelperLocator for Locator {
     }
 }
 
+/// The login a saved host resolves to now, set by the test.
+pub(super) struct Bindings(pub(super) Mutex<String>);
+
+impl crate::preflight::HostBindings for Bindings {
+    fn current<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            Ok(Some(
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ))
+        })
+    }
+}
+
 struct FixedClock;
 
 impl Clock for FixedClock {
@@ -795,6 +821,7 @@ pub(super) struct Rig {
     pub(super) guard: Arc<Guard>,
     pub(super) source: Arc<Source>,
     pub(super) locator: Arc<Locator>,
+    pub(super) bindings: Arc<Bindings>,
     pub(super) log: Arc<Mutex<Vec<String>>>,
     pub(super) bytes: Vec<u8>,
 }
@@ -830,6 +857,7 @@ pub(super) fn rig() -> Rig {
         revision: 4,
     })));
     let locator = Arc::new(Locator::default());
+    let bindings = Arc::new(Bindings(Mutex::new("login-a".to_owned())));
     let installer = Arc::new(HelperInstaller::new(InstallerDeps {
         version: VERSION.to_owned(),
         fs: Arc::clone(&hosts) as _,
@@ -840,6 +868,7 @@ pub(super) fn rig() -> Rig {
         records: Arc::clone(&records) as _,
         guard: Arc::clone(&guard) as _,
         clock: Arc::new(FixedClock),
+        bindings: Arc::clone(&bindings) as _,
     }));
     Rig {
         installer,
@@ -850,6 +879,7 @@ pub(super) fn rig() -> Rig {
         guard,
         source,
         locator,
+        bindings,
         log,
         bytes,
     }

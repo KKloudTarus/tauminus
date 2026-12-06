@@ -687,6 +687,7 @@ fn manage_guard<R: tauri::Runtime>(
                     book: Arc::clone(hosts),
                 }),
                 clock: Arc::new(tauminus_app::ports::SystemClock),
+                bindings: Arc::clone(saved) as Arc<dyn tauminus_app::preflight::HostBindings>,
             },
         );
         let helpers = Arc::new(helpers);
