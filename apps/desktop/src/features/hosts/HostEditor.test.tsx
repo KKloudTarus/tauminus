@@ -217,6 +217,11 @@ describe("withHiddenSaved", () => {
     startup: ["tmux", "env"],
   };
 
+  /** The environment a Mosh host saves from a draft with `env`. */
+  const hide = (env: string) =>
+    withHiddenSaved({ ...saved, session: { ...saved.session, env } }, saved, hostFieldsFor("mosh"))
+      .session.env;
+
   it("keeps every field a protocol shows as drafted", () => {
     const draft: HostDraft = { ...saved, user: "bob", session: { ...saved.session, env: "BAD" } };
     expect(withHiddenSaved(draft, saved, hostFieldsFor("ssh"))).toEqual(draft);
@@ -236,16 +241,25 @@ describe("withHiddenSaved", () => {
       ...saved,
       // Clearing is kept, so a host can leave its jump hosts behind for Telnet.
       jumps: " ",
-      session: { forwardAgent: "on", history: "on", encoding: "Big5", env: "TERM=vt100" },
+      session: { forwardAgent: "on", history: "on", encoding: "Big5", env: "TERM=vt100\nLANG=C" },
       startup: ["env"],
     });
     expect(withHiddenSaved(draft, saved, hostFieldsFor("mosh")).session).toEqual({
       forwardAgent: "on",
       history: "on",
       encoding: "UTF-8",
-      // The incomplete FOO line was never saved and is dropped; LANG was deleted.
-      env: "TERM=vt100",
+      // The unfinished FOO line may stand where LANG was, so every saved line stays.
+      env: "TERM=vt100\nLANG=C",
     });
+  });
+
+  it("drops a hidden environment line only when every drafted line is finished", () => {
+    // LANG=C replaced by an unfinished LA: the saved value wins.
+    expect(hide("TERM=vt100\nLA")).toBe("TERM=vt100\nLANG=C");
+    expect(hide("=C\nTERM=xterm")).toBe("TERM=vt100\nLANG=C");
+    // Every line finished: LANG was deleted, and TERM keeps its saved value.
+    expect(hide("TERM=xterm\n\nFOO=1")).toBe("TERM=vt100");
+    expect(hide("")).toBe("");
   });
 });
 
@@ -500,6 +514,45 @@ describe("EditorDialog", () => {
     await expect
       .element(second.getByRole("textbox", { name: /^Environment variables/u }))
       .toHaveValue("TERM=vt100");
+  });
+
+  it("keeps a saved environment line replaced by an unfinished one after a switch to Mosh", async () => {
+    const client = fakeHosts();
+    await client.saveHost({
+      label: "dev",
+      address: "dev.lan",
+      settings: { env: [{ name: "LANG", value: "C.UTF-8" }] },
+    });
+    const store = new HostsStore(client);
+    await store.load();
+    let closed = false;
+    const first = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "host", host: store.getSnapshot().view.hosts[0]! }}
+        onClose={() => (closed = true)}
+      />,
+    );
+    await first.getByText("Session", { exact: true }).click();
+    const env = first.getByRole("textbox", { name: /^Environment variables/u });
+    await expect.element(env).toHaveValue("LANG=C.UTF-8");
+    await env.fill("LA");
+    await first.getByRole("combobox", { name: "Protocol" }).selectOptions("mosh");
+    await first.getByRole("button", { name: "Save" }).click();
+    await expect.poll(() => closed).toBe(true);
+    const saved = store.getSnapshot().view.hosts[0]!;
+    expect(saved.protocol).toBe("mosh");
+    expect(saved.settings.env).toEqual([{ name: "LANG", value: "C.UTF-8" }]);
+    await first.unmount();
+
+    const second = await render(
+      <EditorDialog store={store} editing={{ kind: "host", host: saved }} onClose={() => {}} />,
+    );
+    await second.getByRole("combobox", { name: "Protocol" }).selectOptions("ssh");
+    await second.getByText("Session", { exact: true }).click();
+    await expect
+      .element(second.getByRole("textbox", { name: /^Environment variables/u }))
+      .toHaveValue("LANG=C.UTF-8");
   });
 
   it("shows a forward rule's error in its section and clears it with the rule", async () => {

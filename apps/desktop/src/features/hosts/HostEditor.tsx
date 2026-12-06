@@ -1010,9 +1010,15 @@ function envName(line: string): string {
   return (at > 0 ? line.slice(0, at) : line).trim();
 }
 
-/** The saved `NAME=value` lines whose names the draft still has. O(n + m). */
+/**
+ * The saved `NAME=value` lines whose names the draft still has. A draft with
+ * an unfinished line (no `NAME=`) keeps every saved line: that line may stand
+ * where a saved one was, and the saved value wins. O(n + m).
+ */
 function keptEnv(draft: string, saved: string): string {
-  const names = new Set(draft.split("\n").map(envName));
+  const drafted = draft.split("\n").filter((line) => !blank(line));
+  if (drafted.some((line) => line.indexOf("=") <= 0)) return saved;
+  const names = new Set(drafted.map(envName));
   return saved
     .split("\n")
     .filter((line) => !blank(line) && names.has(envName(line)))
@@ -1023,8 +1029,9 @@ function keptEnv(draft: string, saved: string): string {
  * The draft with each field `shown` leaves out put back as saved, so a hidden
  * field saves nothing the form did not check. A field cleared before the
  * protocol changed stays cleared: a host can drop its jump hosts on its way
- * to Telnet. Entries added or edited there are dropped. O(n + m) over the
- * environment lines and startup snippets.
+ * to Telnet. Entries added or edited there are dropped, and an unfinished
+ * environment line keeps every saved variable. O(n + m) over the environment
+ * lines and startup snippets.
  */
 export function withHiddenSaved(
   draft: HostDraft,
