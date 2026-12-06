@@ -23,7 +23,10 @@ trap 'exit 125' HUP INT TERM
 # The session loop yields one digit per session, including on tmux 3.2a and 3.3a.
 # list-commands expands server formats even without a pane on tmux 3.0/3.1.
 # Select one command in the format; 3.0 cannot filter by command argument.
-out=$( { (ulimit -f 16385 || exit 125
+out=$( { (limit=$(LC_ALL=C ulimit -S -f) || exit 125
+  if [ "$limit" = unlimited ] || [ "$limit" -gt 16385 ]; then
+    ulimit -S -f 16385 || exit 125
+  fi
   exec tmux -u -S "$sock" \
   if-shell -F '#{==:#{S:1},}' \
     "list-commands -F '#{?#{==:#{command_list_name},list-sessions},E 0 #{pid},}'" \

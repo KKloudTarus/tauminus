@@ -55,9 +55,13 @@ fn host() -> HostRef {
 /// Runs the script with `path` as the only place programs are found and
 /// `tmpdir` as where tmux sockets live, as the host's shell would.
 async fn run_script(path: &str, tmpdir: &Path) -> ExecOutput {
+    run_shell(SCAN_SCRIPT, path, tmpdir).await
+}
+
+async fn run_shell(script: &str, path: &str, tmpdir: &Path) -> ExecOutput {
     let out = Command::new("/bin/sh")
         .arg("-c")
-        .arg(SCAN_SCRIPT)
+        .arg(script)
         .kill_on_drop(true)
         .env_clear()
         .env("PATH", path)
@@ -172,6 +176,22 @@ async fn the_stand_in_listing_reads_through_the_script_trailer() {
     let facts = parse(&run_script(&path, scratch.path()).await).unwrap();
     assert_eq!(facts.sessions.len(), 2);
     assert_eq!(facts.runtimes[0].version.as_deref(), Some("3.4"));
+}
+
+#[tokio::test]
+async fn a_small_inventory_respects_lower_inherited_file_limits() {
+    for limits in ["ulimit -f 16", "ulimit -S -f 16"] {
+        let scratch = Scratch::new("file-limit");
+        let body = format!(
+            "[ \"$(ulimit -S -f)\" = 16 ] || exit 42\n{}",
+            listing_body()
+        );
+        let path = stand_in(&scratch, &body);
+        let script = format!("{limits} || exit 1\n{SCAN_SCRIPT}");
+        let output = run_shell(&script, &path, scratch.path()).await;
+        assert_eq!(output.code, Some(0), "{limits}");
+        assert_eq!(parse(&output).unwrap().sessions.len(), 2);
+    }
 }
 
 #[tokio::test]
