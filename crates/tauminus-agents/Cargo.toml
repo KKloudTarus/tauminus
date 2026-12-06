@@ -26,6 +26,7 @@ unicode-width.workspace = true
 vte.workspace = true
 
 [dev-dependencies]
+tauminus-app = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
 
 [lints]

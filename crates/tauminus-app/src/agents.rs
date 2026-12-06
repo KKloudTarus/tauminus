@@ -879,11 +879,13 @@ impl AgentSessions {
         )
     }
 
-    /// Records a session found running, such as by an inventory scan,
-    /// with no evidence yet: Unknown.
+    /// Records a session found running with no evidence yet: Unknown. A
+    /// fixture of tests: nothing in production finds a session this way (a
+    /// restart finds it with [`Self::restored`]).
     ///
     /// # Errors
     /// [`AgentError::Duplicate`] when `key` has a record.
+    #[cfg(any(test, feature = "testing"))]
     pub fn discovered(
         &self,
         key: SessionKey,
@@ -1015,7 +1017,14 @@ impl AgentSessions {
             if let Some(existing) = book.records.get_mut(&key) {
                 existing.agent = record.agent;
                 existing.pane = existing.pane.or(record.pane);
+                let cli_before = existing.cli;
                 existing.cli = existing.cli.or(record.cli);
+                // As above: a pane attached while the CLI was unknown is told.
+                if cli_before.is_none()
+                    && let (Some(cli), Some(session)) = (existing.cli, existing.attached)
+                {
+                    self.sessions.set_agent_of_tap(session, cli.id());
+                }
                 existing.project = existing.project.take().or(record.project);
                 existing.folder = existing.folder.take().or(record.folder);
                 existing.conversation = existing.conversation.take().or(record.conversation);
@@ -2012,17 +2021,14 @@ impl AgentSessions {
         })
     }
 
-    /// A stream of an agent session is attached: the record shows it
-    /// attached, and the pane's screen model starts reporting on it. `slot`
-    /// was reserved before the stream opened, so the cap held before any
-    /// stream opened; `session` is the stream. The screen model's signals
-    /// feed [`Self::pane`] until the stream ends. A pane's status comes from
-    /// its screen; the host's hook journal and the process check are other
-    /// sources, which have no production reader yet and so are not fed here.
+    /// A stream of an agent session is attached with nothing held for the
+    /// screen model: [`Self::stream_started_replaying`] without a held tap. A
+    /// fixture of the tests of this crate and of its users: production attaches
+    /// through the enrolment, which always has a held tap.
     ///
     /// # Errors
-    /// [`AgentError::NotFound`] when the record went or the session ended
-    /// meanwhile, and [`AgentError::Cap`]; nothing stays attached then.
+    /// As [`Self::stream_started_replaying`].
+    #[cfg(any(test, feature = "testing"))]
     pub fn stream_started(
         self: &Arc<Self>,
         slot: AttachSlot,
@@ -2034,14 +2040,23 @@ impl AgentSessions {
         self.stream_started_replaying(slot, session, stream, screens, size, None)
     }
 
-    /// As [`Self::stream_started`] for a stream that has a [`HeldTap`] on it:
-    /// what the held tap kept is handed to the screen model, in order, before
-    /// the model's tap takes the held tap's place, so the screen the stream
-    /// showed first (a control client's capture) is read by the model though
-    /// it arrived before the decision to enrol.
+    /// A stream of an agent session is attached: the record shows it
+    /// attached, and the pane's screen model starts reporting on it. `slot`
+    /// was reserved before the stream opened, so the cap held before any
+    /// stream opened; `session` is the stream. The screen model's signals
+    /// feed [`Self::pane`] until the stream ends. A pane's status comes from
+    /// its screen; the host's hook journal ([`Self::journal`]) and the process
+    /// check ([`Self::follow_processes`]) are other sources, fed by their own
+    /// tasks.
+    ///
+    /// What the [`HeldTap`] on the stream kept is handed to the screen model,
+    /// in order, before the model's tap takes the held tap's place, so the
+    /// screen the stream showed first (a control client's capture) is read by
+    /// the model though it arrived before the decision to enrol.
     ///
     /// # Errors
-    /// As [`Self::stream_started`].
+    /// [`AgentError::NotFound`] when the record went or the session ended
+    /// meanwhile, and [`AgentError::Cap`]; nothing stays attached then.
     pub fn stream_started_replaying(
         self: &Arc<Self>,
         slot: AttachSlot,

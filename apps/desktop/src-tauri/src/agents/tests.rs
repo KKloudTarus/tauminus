@@ -2703,6 +2703,18 @@ mod runtime {
     /// status it had.
     #[tokio::test]
     async fn a_start_that_supplies_the_cli_of_an_attached_restored_row_reaches_its_screen_worker() {
+        a_start_supplies_the_cli_of_an_attached_row(false).await;
+    }
+
+    /// The same for the bare row a second launch with a known key leaves (a
+    /// session listed without its launch key): the start that adopts the session
+    /// fills the row, and tells the pane's worker.
+    #[tokio::test]
+    async fn a_start_that_adopts_an_attached_bare_row_reaches_its_screen_worker() {
+        a_start_supplies_the_cli_of_an_attached_row(true).await;
+    }
+
+    async fn a_start_supplies_the_cli_of_an_attached_row(bare: bool) {
         use tauminus_app::ports::TerminalEvent;
         use tauminus_domain::agent_status::Activity;
         let manager = Arc::new(SessionManager::new(SessionConfig::default()));
@@ -2727,9 +2739,13 @@ mod runtime {
             tauminus_agents::rules::RuleBook::built_in(),
             tokio::runtime::Handle::current(),
         );
-        sessions
-            .restored(key.clone(), agent.clone(), launch_pane(610))
-            .unwrap();
+        if bare {
+            sessions.discovered(key.clone(), None, None, None).unwrap();
+        } else {
+            sessions
+                .restored(key.clone(), agent.clone(), launch_pane(610))
+                .unwrap();
+        }
 
         // The pane's stream attaches in control mode with the agent unknown.
         let (to_app, from_host) = tokio::sync::mpsc::channel(64);
