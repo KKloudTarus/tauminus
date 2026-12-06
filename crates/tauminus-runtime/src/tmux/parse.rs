@@ -174,6 +174,14 @@ fn sort_lines(stdout: &[u8]) -> Result<Scan<'_>, Reason> {
             }
         }
     }
+    // A nonempty successful inventory always reached both list separators.
+    // Even a complete session row is only a prefix without them.
+    if section != 2
+        && matches!(scan.trailer, Some(Trailer { kind: Kind::Ok, .. }))
+        && scan.records.iter().any(|r| r.tag == b'S')
+    {
+        return Err(Reason::BadOutput);
+    }
     Ok(scan)
 }
 

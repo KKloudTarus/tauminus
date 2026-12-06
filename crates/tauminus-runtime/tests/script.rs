@@ -194,6 +194,28 @@ async fn a_small_inventory_respects_lower_inherited_file_limits() {
     }
 }
 
+/// A regular file can accept exactly one session row, then reject every
+/// later write while the client still reports success. Pipes have no such limit.
+#[tokio::test]
+async fn a_full_spool_cannot_hide_sessions_after_a_complete_row() {
+    let scratch = Scratch::new("short-write");
+    let first = "S 42 100 $0 101 1 0 ";
+    let second = "S 42 100 $1 102 1 0 ";
+    let body = format!(
+        "trap '' XFSZ\nprintf '%s\\n' '{first}{}'\nprintf '%s\\n' '{second}{}' 'S 42 100 $2 103 1 0 later' '=W=' '=P='\nexit 0",
+        "a".repeat(511 - first.len()),
+        "b".repeat(511 - second.len())
+    );
+    let path = stand_in(&scratch, &body);
+    // Either a 512-byte or a 1024-byte block ends on a complete session row.
+    let script = format!("ulimit -f 1 || exit 1\n{SCAN_SCRIPT}");
+    let output = run_shell(&script, &path, scratch.path()).await;
+    let facts = parse(&output).unwrap();
+    assert_eq!(facts.skipped, 0);
+    assert_eq!(facts.sessions.len(), 3);
+    assert_eq!(facts.sessions[2].session.name, "later");
+}
+
 #[tokio::test]
 async fn a_marker_inside_a_name_cannot_hide_the_following_sessions() {
     let scratch = Scratch::new("marker-name");
