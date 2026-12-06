@@ -736,10 +736,31 @@ pub(crate) fn postpone_ready(updates: &Updates) -> Result<(), CommandError> {
     }
 }
 
+fn disarm_before_launch(
+    staging_dir: Option<&Path>,
+    manifest: &mut StagedManifest,
+) -> Result<(), CommandError> {
+    let prev = manifest.postponed;
+    manifest.postponed = false;
+    if let Some(dir) = staging_dir
+        && let Err(err) = persist_manifest_only(dir, manifest)
+    {
+        manifest.postponed = prev;
+        return Err(CommandError::new(
+            ErrorCode::StoreFailed,
+            format!(
+                "could not disarm postponed update before launch: {}",
+                err.message
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn retry_recovered_payload<F>(
     updates: &Updates,
     staging_dir: Option<PathBuf>,
-    manifest: StagedManifest,
+    mut manifest: StagedManifest,
     bytes: Vec<u8>,
     pubkey_b64: &str,
     apply_fn: F,
@@ -754,6 +775,18 @@ where
             clear_staged_files(dir);
         }
         return Err(CommandError::new(ErrorCode::ProtocolError, reason));
+    }
+    if let Err(err) = disarm_before_launch(staging_dir.as_deref(), &mut manifest) {
+        updates
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ready = Some(ReadyUpdate::Recovered {
+            manifest,
+            bytes,
+            error: Some(err.message.clone()),
+        });
+        return Err(err);
     }
     match apply_fn(&manifest, &bytes) {
         Ok(()) => {
@@ -846,9 +879,17 @@ pub(crate) async fn update_restart<R: tauri::Runtime>(
             bytes,
             mut manifest,
         } => {
-            if let Some(dir) = &staging_dir {
-                manifest.postponed = false;
-                let _ = persist_manifest_only(dir, &manifest);
+            if let Err(err) = disarm_before_launch(staging_dir.as_deref(), &mut manifest) {
+                updates
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ready = Some(ReadyUpdate::Staged {
+                    update,
+                    bytes,
+                    manifest,
+                });
+                return Err(err);
             }
             let version = update.version.clone();
             tracing::info!(version = %version, "installing staged update and restarting");

@@ -643,6 +643,142 @@ mod signed {
         assert!(matches!(state.ready, Some(ReadyUpdate::Recovered { .. })));
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_retry_disarms_postponed_flag_and_halts_if_disarm_fails() {
+        let bundle = fixture("bundle");
+        let pubkey = text("signer.key.pub");
+        let signature = text("bundle-99.0.0.sig");
+        let staging_dir = std::env::temp_dir().join(format!(
+            "tauminus-update-explicit-disarm-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        let manifest = StagedManifest {
+            version: "99.0.0".to_owned(),
+            current_version: "0.14.0".to_owned(),
+            target: "windows-x86_64".to_owned(),
+            signature: signature.trim().to_owned(),
+            download_url: "https://github.com/KKloudTarus/tauminus/releases/download/v99.0.0/tauminus_99.0.0_x64-setup.exe".to_owned(),
+            postponed: false,
+        };
+        std::fs::write(
+            staging_dir.join("staged.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(staging_dir.join("staged.bin"), &bundle).unwrap();
+
+        let updates = Updates::default();
+        updates.set_staging_dir(staging_dir.clone());
+        updates.0.lock().unwrap().ready = Some(ReadyUpdate::Recovered {
+            manifest,
+            bytes: bundle.clone(),
+            error: None,
+        });
+
+        // User chooses Later on the recovered update, arming `postponed = true` on disk.
+        postpone_ready(&updates).unwrap();
+        let armed: StagedManifest =
+            serde_json::from_slice(&std::fs::read(staging_dir.join("staged.json")).unwrap())
+                .unwrap();
+        assert!(armed.postponed);
+
+        // If disarm cannot be written, explicit Retry stops before launching and retains the package.
+        std::fs::create_dir(staging_dir.join("staged.tmp")).unwrap();
+        let err = retry_recovered_update(&updates, pubkey.trim(), |_, _| {
+            panic!("must not launch when disarm fails on explicit retry")
+        })
+        .expect_err("disarm failure must fail explicit retry");
+        assert_eq!(err.code, ErrorCode::StoreFailed);
+        assert!(err.message.contains("could not disarm postponed update"));
+        assert!(matches!(
+            updates.0.lock().unwrap().ready,
+            Some(ReadyUpdate::Recovered { .. })
+        ));
+
+        // Once writable again, explicit Retry disarms `postponed = false` on disk BEFORE launch.
+        std::fs::remove_dir(staging_dir.join("staged.tmp")).unwrap();
+        retry_recovered_update(&updates, pubkey.trim(), |m, bytes| {
+            assert!(!m.postponed);
+            assert_eq!(bytes, bundle.as_slice());
+            let on_disk: StagedManifest =
+                serde_json::from_slice(&std::fs::read(staging_dir.join("staged.json")).unwrap())
+                    .unwrap();
+            assert!(
+                !on_disk.postponed,
+                "staged.json must be disarmed on disk before launching installer"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(!staging_dir.join("staged.json").exists());
+        assert!(!staging_dir.join("staged.bin").exists());
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn staged_update_restart_halts_and_retains_bundle_when_disarm_fails() {
+        let bundle = fixture("bundle");
+        let pubkey = text("signer.key.pub");
+        let staging_dir = std::env::temp_dir().join(format!(
+            "tauminus-update-staged-disarm-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+
+        let mut settings = app_settings();
+        settings["endpoints"] = json!([serve(bundle, &text("bundle-99.0.0.sig"))]);
+        settings["pubkey"] = json!(pubkey.trim());
+        let mut context = mock_context(noop_assets());
+        context
+            .config_mut()
+            .plugins
+            .0
+            .insert("updater".into(), settings);
+        let app = mock_builder()
+            .plugin(
+                tauri_plugin_updater::Builder::new()
+                    .target("tauminus-test")
+                    .build(),
+            )
+            .build(context)
+            .unwrap();
+        let updates = Updates::default();
+        updates.set_staging_dir(staging_dir.clone());
+        app.manage(updates);
+
+        let _ = update_check::<MockRuntime>(app.handle().clone(), app.state())
+            .await
+            .unwrap();
+        install_with_options(
+            &app.state::<Updates>(),
+            Channel::new(|_| Ok(())),
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            true,
+        )
+        .await
+        .unwrap();
+        postpone_ready(&app.state::<Updates>()).unwrap();
+
+        // Block `staged.tmp` so disarming fails when the user clicks Restart now.
+        std::fs::create_dir(staging_dir.join("staged.tmp")).unwrap();
+        let err = update_restart::<MockRuntime>(app.handle().clone(), app.state())
+            .await
+            .expect_err("staged Restart now must halt when disarm write fails");
+        assert_eq!(err.code, ErrorCode::StoreFailed);
+        assert!(err.message.contains("could not disarm postponed update"));
+        let store = app.state::<Updates>();
+        let state = store.0.lock().unwrap();
+        assert!(matches!(state.ready, Some(ReadyUpdate::Staged { .. })));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
     #[test]
     fn windows_installer_command_preserves_relaunch_for_nsis_and_msi() {
         let nsis_manifest = StagedManifest {
