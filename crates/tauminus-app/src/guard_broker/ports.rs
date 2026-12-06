@@ -7,10 +7,12 @@ use std::fmt;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
-use tauminus_domain::HostId;
+use tauminus_domain::{HostId, OsFamily};
 
 use super::core::{Expected, Snapshot};
-use crate::ports::{BoxFuture, TerminalStream};
+use crate::ports::{
+    BoxFuture, ExecError, ExecOutput, ExecRequest, FsError, ProjectFs, TerminalStream,
+};
 
 /// The largest helper a host gets (ADR 0045, "Where the helper comes from").
 pub const MAX_HELPER_BYTES: usize = 3 << 20;
@@ -249,6 +251,32 @@ pub enum RunOutcome {
 /// Why a record could not be written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordError;
+
+/// One open, authorized connection of a saved host, held for one look at the
+/// host or one install. Everything the install reads, writes and runs goes
+/// over this connection: a host whose saved address changes meanwhile never
+/// gets a step meant for the one the user agreed to.
+pub trait InstallLink: Send + Sync {
+    /// The login binding the connection was authorized for
+    /// (`preflight::login_binding`).
+    fn binding(&self) -> &str;
+    /// The family of the system at the other end.
+    fn family(&self) -> OsFamily;
+    /// Runs a command over this connection.
+    fn run(&self, request: ExecRequest) -> BoxFuture<'_, Result<ExecOutput, ExecError>>;
+    /// A file session over this connection.
+    fn files(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>>;
+    /// The account's home folder, absolute, as this connection's SFTP server
+    /// resolves it.
+    fn home(&self) -> BoxFuture<'_, Result<String, FsError>>;
+}
+
+/// Gives the open connection of a saved host. It never logs in and never
+/// prompts: an install cannot start a connection by itself.
+pub trait InstallLinks: Send + Sync + 'static {
+    /// `None` when the host has no open, authorized connection.
+    fn link<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Option<Arc<dyn InstallLink>>>;
+}
 
 /// A home that cannot run the helper, as an install observed it: bound to the
 /// login, the account, the version and the path it was tested with, so a host

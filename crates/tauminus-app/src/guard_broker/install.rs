@@ -33,6 +33,11 @@
 //!    and is created only when missing. No link is followed.
 //! 6. An older version's folder is never touched: a new version is a new folder.
 //! 7. The helper is bundled with the app: nothing is downloaded on the host.
+//! 8. One look at the host and one install each hold one open, authorized
+//!    connection ([`InstallLink`]): every read, write and command goes over it,
+//!    never over a connection looked up again by the host's id. Before each
+//!    step that reaches the host, the host must still resolve to the login the
+//!    offer was for.
 //!
 //! One deviation from the ADR text: a folder this install creates gets the
 //! host's default mode (the filesystem port has no `chmod` for a folder), and is
@@ -50,13 +55,13 @@ use tauminus_domain::{HostId, HostRef, OsFamily};
 
 use super::Unavailable;
 use super::ports::{
-    Bundled, ConsentRecord, ExpectedHelper, GuardRecords, HelperSource, RunOutcome, Target,
-    Unsupported, expected, hex,
+    Bundled, ConsentRecord, ExpectedHelper, GuardRecords, HelperSource, InstallLink, InstallLinks,
+    RunOutcome, Target, Unsupported, expected, hex,
 };
 use crate::host_install::InstallGuard;
 use crate::ports::{
-    BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator, HostExec,
-    HostFolders, HostFs, ProjectFs, ProjectStage, PublishTarget,
+    BoxFuture, Clock, EntryKind, ExecError, ExecRequest, FsError, FsStat, HelperLocator, ProjectFs,
+    ProjectStage, PublishTarget,
 };
 
 /// The mode of the helper file.
@@ -609,9 +614,7 @@ pub enum HelperStatus {
 /// A host's helper: status for any caller, install for a click.
 pub struct HelperInstaller {
     version: String,
-    fs: Arc<dyn HostFs>,
-    folders: Arc<dyn HostFolders>,
-    exec: Arc<dyn HostExec>,
+    links: Arc<dyn InstallLinks>,
     source: Arc<dyn HelperSource>,
     locator: Arc<dyn HelperLocator>,
     records: Arc<dyn GuardRecords>,
@@ -632,9 +635,9 @@ pub struct InstallerDeps {
     /// The helper version of this app: the workspace version. A parameter so a
     /// test can name an older one; the app passes `HELPER_VERSION`.
     pub version: String,
-    pub fs: Arc<dyn HostFs>,
-    pub folders: Arc<dyn HostFolders>,
-    pub exec: Arc<dyn HostExec>,
+    /// The host's open connection, which every step of a look or an install
+    /// goes over.
+    pub links: Arc<dyn InstallLinks>,
     pub source: Arc<dyn HelperSource>,
     pub locator: Arc<dyn HelperLocator>,
     pub records: Arc<dyn GuardRecords>,
@@ -665,10 +668,12 @@ impl Drop for BusyGuard {
     }
 }
 
-/// A host seen over its live link: what the steps work on.
+/// A host seen over its live link: what the steps work on, and the one
+/// connection they go over.
 struct Seen {
     target: Target,
     bundled: Bundled,
+    link: Arc<dyn InstallLink>,
     fs: Arc<dyn ProjectFs>,
     plan: Plan,
 }
@@ -678,9 +683,7 @@ impl HelperInstaller {
     pub fn new(deps: InstallerDeps) -> Self {
         Self {
             version: deps.version,
-            fs: deps.fs,
-            folders: deps.folders,
-            exec: deps.exec,
+            links: deps.links,
             source: deps.source,
             locator: deps.locator,
             records: deps.records,
@@ -691,44 +694,36 @@ impl HelperInstaller {
         }
     }
 
+    /// Runs `argv` over `link`, never over a connection looked up again.
     async fn run(
-        &self,
-        host: &HostId,
+        link: &dyn InstallLink,
         argv: &[&str],
     ) -> Result<crate::ports::ExecOutput, ExecError> {
         let mut request = ExecRequest::new(argv.iter().map(|word| (*word).to_owned()).collect())
             .limited(COMMAND_OUTPUT, COMMAND)
             .with_stderr(COMMAND_OUTPUT);
         request.live_only = true;
-        self.exec.run(&HostRef::Saved(host.clone()), request).await
+        link.run(request).await
     }
 
-    /// The login `host` resolves to now, `NoLink` when it cannot be resolved.
-    async fn current_binding(&self, host: &HostId) -> Result<String, Unavailable> {
-        match self.bindings.current(&HostRef::Saved(host.clone())).await {
-            Ok(Some(binding)) => Ok(binding),
-            Ok(None) | Err(_) => Err(Unavailable::NoLink),
-        }
-    }
-
-    /// Whether `host` still resolves to the login the offer was for.
+    /// Whether `host` still resolves to the login the offer was for. A host
+    /// that cannot be resolved does not.
     async fn on_target(&self, host: &HostId, binding: &str) -> bool {
-        self.current_binding(host)
-            .await
-            .is_ok_and(|now| now == binding)
+        matches!(
+            self.bindings.current(&HostRef::Saved(host.clone())).await,
+            Ok(Some(now)) if now == binding
+        )
     }
 
     /// What the host is and what an install would write, read-only: the link
     /// must be up, and nothing is changed on the host.
     async fn see(&self, host: &HostId) -> Result<Seen, Unavailable> {
-        let at = HostRef::Saved(host.clone());
-        match self.folders.family_live(&at).await {
-            Ok(OsFamily::Posix) => {}
-            Ok(OsFamily::Windows) => return Err(Unavailable::WindowsHost),
-            Err(_) => return Err(Unavailable::NoLink),
+        // One connection for everything below, and for the install's steps.
+        let link = self.links.link(host).await.ok_or(Unavailable::NoLink)?;
+        if link.family() == OsFamily::Windows {
+            return Err(Unavailable::WindowsHost);
         }
-        let uname = self
-            .run(host, &["uname", "-sm"])
+        let uname = Self::run(link.as_ref(), &["uname", "-sm"])
             .await
             .map_err(|_| Unavailable::NoLink)?;
         let text = String::from_utf8_lossy(&uname.stdout).into_owned();
@@ -744,8 +739,7 @@ impl HelperInstaller {
             .await
             .filter(|bundled| bundled.version() == self.version)
             .ok_or(Unavailable::NoBundledHelper)?;
-        let id = self
-            .run(host, &["id", "-u"])
+        let id = Self::run(link.as_ref(), &["id", "-u"])
             .await
             .map_err(|_| Unavailable::NoLink)?;
         let account = String::from_utf8_lossy(&id.stdout).trim().to_owned();
@@ -753,19 +747,12 @@ impl HelperInstaller {
         {
             return Err(Unavailable::NoLink);
         }
-        // The login this host resolves to now: the offer and the install are for
-        // it, and the install checks it again before it writes.
-        let binding = self.current_binding(host).await?;
-        let home = self
-            .folders
-            .home(&at)
-            .await
-            .map_err(|_| Unavailable::NoLink)?;
-        let fs = self
-            .fs
-            .open_live(&at)
-            .await
-            .map_err(|error| map_open(&error))?;
+        // The login the connection was authorized for: the offer and the
+        // install are for it, and the install checks before each step that the
+        // host still resolves to it.
+        let binding = link.binding().to_owned();
+        let home = link.home().await.map_err(|_| Unavailable::NoLink)?;
+        let fs = link.files().await.map_err(|error| map_open(&error))?;
         let fs = Arc::clone(&fs)
             .bind_root(home.as_str())
             .await
@@ -804,6 +791,7 @@ impl HelperInstaller {
                 binding,
             },
             bundled,
+            link,
             fs,
         })
     }
@@ -954,6 +942,11 @@ impl HelperInstaller {
         {
             return InstallOutcome::Rejected(Rejected::Name);
         }
+        // The connection was taken for this login; a host that resolves to
+        // another one since gets no consent record.
+        if !self.on_target(&request.host, &plan.binding).await {
+            return InstallOutcome::Rejected(Rejected::Differs);
+        }
         let mut machine = Install::new(plan.clone(), origin);
         // One install per host.
         let _busy = {
@@ -969,23 +962,16 @@ impl HelperInstaller {
         let mut stage: Option<Box<dyn ProjectStage>> = None;
         let mut record: Option<String> = None;
         let mut step = machine.next(Event::Start);
-        let mut checked = false;
         let mut outcome = loop {
-            // Before the first write, and before each step that is sent to the
-            // host by its id and not over the connection already open: the host
-            // still resolves to the login the offer was for. A host retargeted
-            // meanwhile is refused, and nothing more is written.
-            let sent_by_id = matches!(
-                step,
-                Step::Sweep | Step::Exec | Step::Final | Step::Folder(_)
-            );
-            if sent_by_id
-                && (!checked || !matches!(step, Step::Folder(_)))
-                && !self.on_target(&request.host, &plan.binding).await
-            {
+            // Every step goes over the connection `see` took. Before each one
+            // that reaches the host, the host still resolves to the login the
+            // offer was for: a host retargeted meanwhile is refused, and nothing
+            // more is written. Removing this install's own partial is not
+            // refused: it goes over the same connection to the same host.
+            let reaches_host = !matches!(step, Step::Done(_) | Step::Consent | Step::Discard);
+            if reaches_host && !self.on_target(&request.host, &plan.binding).await {
                 break InstallOutcome::Rejected(Rejected::Differs);
             }
-            checked = checked || sent_by_id;
             let event = match step {
                 Step::Done(outcome) => break outcome,
                 Step::Consent => Event::Consented(self.consent(&plan, &mut record).await),
@@ -996,7 +982,7 @@ impl HelperInstaller {
                 }
                 Step::Upload => self.upload(&seen, &mut stage).await,
                 Step::Inspect => Event::Target(self.inspect(&seen).await),
-                Step::Exec => Event::Exec(self.verdict(&request.host, &plan.partial).await),
+                Step::Exec => Event::Exec(self.verdict(&seen, &plan.partial).await),
                 Step::Publish { replace } => {
                     Event::Published(self.publish(&seen, &mut stage, replace).await)
                 }
@@ -1007,7 +993,7 @@ impl HelperInstaller {
                     };
                     Event::Discarded(removed)
                 }
-                Step::Final => Event::Final(self.verdict(&request.host, &plan.path).await),
+                Step::Final => Event::Final(self.verdict(&seen, &plan.path).await),
             };
             step = machine.next(event);
         };
@@ -1199,8 +1185,13 @@ impl HelperInstaller {
                 .entry
                 .modified
                 .is_some_and(|modified| now.saturating_sub(modified) >= PARTIAL_AGE_SECS);
+            // The removal goes over the connection the file was looked at on,
+            // and only while the host still resolves to the login consented to.
             if stat.entry.kind == EntryKind::File && file_owned(&stat, &plan.account) && old {
-                let _ = self.run(&plan.host, &["rm", "-f", "--", &path]).await;
+                if !self.on_target(&plan.host, &plan.binding).await {
+                    return;
+                }
+                let _ = Self::run(seen.link.as_ref(), &["rm", "-f", "--", &path]).await;
             }
         }
     }
@@ -1219,8 +1210,8 @@ impl HelperInstaller {
         }
     }
 
-    async fn verdict(&self, host: &HostId, path: &str) -> ExecVerdict {
-        match self.run(host, &[path, "version"]).await {
+    async fn verdict(&self, seen: &Seen, path: &str) -> ExecVerdict {
+        match Self::run(seen.link.as_ref(), &[path, "version"]).await {
             Ok(output) if !output.truncated => {
                 exec_verdict(&self.version, output.code, &output.stdout, &output.stderr)
             }

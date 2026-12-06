@@ -619,7 +619,7 @@ fn manage_projects<R: tauri::Runtime>(
         ),
     ))));
     manage_host_discovery(app, &access, &saved, &store, &hosts);
-    manage_guard(app, &access, &saved, &hosts, &host_fs);
+    manage_guard(app, &saved, &hosts);
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
         Arc::clone(&access) as Arc<dyn tauminus_app::ports::HostFolders>,
@@ -659,10 +659,8 @@ fn manage_projects<R: tauri::Runtime>(
 /// when the launch plan asks for it (`M6-06`).
 fn manage_guard<R: tauri::Runtime>(
     app: &tauri::App<R>,
-    access: &Arc<tauminus_app::Routed<LocalHost, tauminus_app::SshHosts>>,
     saved: &Arc<tauminus_app::SshHosts>,
     hosts: &Arc<HostBook>,
-    host_fs: &Arc<SshHostFs>,
 ) {
     let state = app.state::<settings::StateDb>().store.clone().ok();
     let parts = state.and_then(|state| {
@@ -670,9 +668,7 @@ fn manage_guard<R: tauri::Runtime>(
         let helpers = tauminus_app::guard_broker::HelperInstaller::new(
             tauminus_app::guard_broker::InstallerDeps {
                 version: tauminus_domain::agent_journal::HELPER_VERSION.to_owned(),
-                fs: Arc::clone(host_fs) as Arc<dyn tauminus_app::ports::HostFs>,
-                folders: Arc::clone(access) as Arc<dyn tauminus_app::ports::HostFolders>,
-                exec: Arc::clone(access) as Arc<dyn tauminus_app::ports::HostExec>,
+                links: Arc::clone(saved) as Arc<dyn tauminus_app::guard_broker::InstallLinks>,
                 source: Arc::new(guard::BundledHelpers::new(
                     app.path()
                         .resource_dir()

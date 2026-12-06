@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 use tauminus_domain::OsFamily;
 use tokio::sync::Notify;
 
-use super::fake_host::{Node, Rig, UID, VERSION, dir, helper_dir, helper_path, host, rig};
+use super::fake_host::{
+    FakeFs, Node, Rig, UID, VERSION, dir, helper_dir, helper_path, host, rig, server,
+};
 use super::fakes::{Channels, Policy};
 use crate::guard_broker::install::{
     FailedAt, HelperStatus, InstallOffer, InstallOutcome, InstallRequest, Origin, Rejected,
@@ -1123,6 +1125,84 @@ async fn a_host_retargeted_after_the_consent_stops_the_install_and_is_not_record
     assert_eq!(finished[0].1, RunOutcome::Failed, "recorded as installed");
 }
 
+#[tokio::test]
+async fn a_host_retargeted_while_the_sweep_looks_at_a_partial_removes_nothing_on_the_new_one() {
+    use super::fake_host::NOW;
+    let old = format!("{}/tauminus-guard.partial-aaaaaaaaaaaaaaaa", helper_dir());
+    // Both servers have the account's folders and an old partial at one path.
+    let seed = |fs: &FakeFs| {
+        for path in [
+            dir(".local"),
+            dir(".local/share"),
+            dir(".local/share/tauminus"),
+            dir(".local/share/tauminus/guard"),
+            helper_dir(),
+        ] {
+            fs.set(
+                &path,
+                Node::Dir {
+                    mode: 0o700,
+                    uid: UID,
+                },
+            );
+        }
+        fs.set(
+            &old,
+            Node::File {
+                bytes: b"x".to_vec(),
+                mode: 0o700,
+                uid: UID,
+            },
+        );
+        fs.set_mtime(&old, NOW - 7200);
+    };
+    let rig = rig();
+    seed(&rig.fs);
+    let other = FakeFs::with_home();
+    seed(&other);
+    let asked = request(&offer(&rig).await);
+    // While the sweep looks at the old partial, the saved address is changed
+    // and the host reconnects to another server.
+    let replacement = server(&other, "login-b");
+    let commands = Arc::clone(&replacement.commands);
+    let links = Arc::clone(&rig.links);
+    let bindings = Arc::clone(&rig.bindings);
+    rig.fs.state().on_lstat = Some((
+        old.clone(),
+        Box::new(move || {
+            *bindings.0.lock().unwrap() = "login-b".to_owned();
+            links.reach(replacement);
+        }),
+    ));
+    let given = *rig.links.given.lock().unwrap();
+    assert_eq!(
+        rig.installer.install(asked, Origin::User).await,
+        InstallOutcome::Rejected(Rejected::Differs)
+    );
+    // The install held one connection throughout.
+    assert_eq!(*rig.links.given.lock().unwrap(), given + 1);
+    // Nothing reached the replacement server.
+    assert!(
+        commands.ran.lock().unwrap().is_empty(),
+        "{:?}",
+        commands.ran.lock().unwrap()
+    );
+    assert!(other.writes().is_empty(), "{:?}", other.writes());
+    assert!(other.node(&old).is_some());
+    // And nothing more was done on the first one once the host resolved
+    // elsewhere: the partial looked at stays, and no helper was written.
+    assert!(rig.fs.node(&old).is_some(), "removed after the retarget");
+    assert!(rig.fs.node(&helper_path()).is_none());
+    assert!(
+        !rig.fs
+            .writes()
+            .iter()
+            .any(|write| write.starts_with("write")),
+        "{:?}",
+        rig.fs.writes()
+    );
+}
+
 /// Makes `HOME/.local` open to others: a folder nothing under it can trust.
 fn unsafe_folder(rig: &Rig) {
     rig.fs.set(
@@ -1171,8 +1251,7 @@ async fn a_noexec_mark_of_another_login_is_not_applied_to_a_retargeted_host() {
     );
     // The saved address now resolves to another server with the same uid, home
     // and version: the mark was observed on the other one.
-    *rig.bindings.0.lock().unwrap() = "login-b".to_owned();
-    *rig.commands.refuse.lock().unwrap() = None;
+    rig.retarget(server(&rig.fs, "login-b"));
     let HelperStatus::Unavailable { why, offer } = rig.installer.status(&host()).await else {
         panic!("installed");
     };

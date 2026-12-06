@@ -59,9 +59,9 @@ use crate::hosts::HostBook;
 use crate::ports::{
     BoundHostExec, BoxFuture, ConnectError, ControlChannel, DirIdentity, EntryKind,
     ExecChannelStream, ExecCloseState, ExecError, ExecEvent, ExecOutput, ExecRequest,
-    FolderProblem, FolderScan, HostExec, HostFolders, MAX_GIT_INDEX_SNAPSHOT_BYTES,
-    MAX_PINNED_FILE_BYTES, OutputLimit, PathPin, PinnedFile, Prompter, RemoteEntry, SftpError,
-    SftpPort, SshConnection, SubFolder, exec_cancelled,
+    FolderProblem, FolderScan, FsError, HostExec, HostFolders, MAX_GIT_INDEX_SNAPSHOT_BYTES,
+    MAX_PINNED_FILE_BYTES, OutputLimit, PathPin, PinnedFile, ProjectFs, Prompter, RemoteEntry,
+    SftpError, SftpPort, SshConnection, SubFolder, exec_cancelled,
 };
 use crate::vault::Vault;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -427,6 +427,80 @@ impl PreflightLease {
     }
 }
 
+/// An install's connection is its lease: the steps go over the connection the
+/// lease authorized, never over one looked up again by the host's id.
+impl crate::guard_broker::InstallLink for PreflightLease {
+    fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    fn family(&self) -> OsFamily {
+        self.family
+    }
+
+    fn run(&self, request: ExecRequest) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async move {
+            // The quoting is POSIX.
+            if self.family == OsFamily::Windows {
+                return Err(ExecError::Spawn(
+                    "commands on a Windows host are not supported yet".into(),
+                ));
+            }
+            if !self.connection.is_open() {
+                return Err(ExecError::Unreachable("the connection ended".into()));
+            }
+            self.bound().run(request).await
+        })
+    }
+
+    fn files(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>> {
+        Box::pin(async move {
+            if !self.connection.is_open() {
+                return Err(FsError::Disconnected("the connection ended".into()));
+            }
+            self.connection
+                .open_project_fs()
+                .await
+                .map_err(|error| FsError::Disconnected(error.to_string()))
+        })
+    }
+
+    fn home(&self) -> BoxFuture<'_, Result<String, FsError>> {
+        Box::pin(async move {
+            let read = async {
+                let sftp = open_sftp(&self.channels.opens, OpenClass::Regular, &self.connection)
+                    .await
+                    .map_err(FsError::Disconnected)?;
+                let home = sftp
+                    .canonicalize(".")
+                    .await
+                    .map_err(|error| FsError::Disconnected(error.to_string()))?;
+                from_sftp_path(self.family, &home)
+                    .map(|path| path.as_str().to_owned())
+                    .map_err(|error| FsError::Io(error.to_string()))
+            };
+            tokio::time::timeout(PROBE_TIMEOUT, read)
+                .await
+                .unwrap_or_else(|_| Err(FsError::Disconnected("did not answer".into())))
+        })
+    }
+}
+
+impl crate::guard_broker::InstallLinks for SshHosts {
+    fn link<'a>(
+        &'a self,
+        host: &'a HostId,
+    ) -> BoxFuture<'a, Option<Arc<dyn crate::guard_broker::InstallLink>>> {
+        Box::pin(async move {
+            let lease = self
+                .install_lease(&HostRef::Saved(host.clone()))
+                .await
+                .ok()?;
+            Some(Arc::new(lease) as Arc<dyn crate::guard_broker::InstallLink>)
+        })
+    }
+}
+
 impl crate::preflight::HostBindings for SshHosts {
     fn current<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<Option<String>, String>> {
         Box::pin(async move {
@@ -676,6 +750,9 @@ impl SshHosts {
         let HostRef::Saved(id) = host else {
             return Err(crate::preflight::Reason::NotConnected);
         };
+        // The host's admission is read before its login is resolved: a host
+        // disabled or enabled again in between is refused below.
+        let admitted = *self.connections.gate(id).mode.borrow();
         let login = self
             .logins
             .login(id)
@@ -689,10 +766,14 @@ impl SshHosts {
         );
         *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(binding.clone());
         let connection = if live_only {
-            self.connection_with(host, true)
-                .await
-                .map(|(_, connection)| connection)
-                .map_err(|_| crate::preflight::Reason::NotConnected)?
+            // The connection of the login resolved above, never of one looked
+            // up again: the binding of the lease is the one its connection
+            // serves, even when the saved address changes meanwhile.
+            self.connections
+                .authorized_live(&login, admitted)
+                .ok()
+                .flatten()
+                .ok_or(crate::preflight::Reason::NotConnected)?
         } else {
             self.connections
                 .acquire_background(&login)

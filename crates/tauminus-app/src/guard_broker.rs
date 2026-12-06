@@ -113,8 +113,8 @@ pub use self::install::{
 pub use self::launch::{Admission, LaunchGuard, LinkIncarnations};
 pub use self::ports::{
     BrokerTransport, Bundled, ConsentRecord, ExpectedHelper, GuardRecords, HelperSource,
-    MAX_HELPER_BYTES, OpenError, Opened, PolicyError, PolicySource, RecordError, RunOutcome,
-    Target, Unsupported,
+    InstallLink, InstallLinks, MAX_HELPER_BYTES, OpenError, Opened, PolicyError, PolicySource,
+    RecordError, RunOutcome, Target, Unsupported,
 };
 pub use self::run::{
     GuardBroker, GuardDeps, RegisterError, ReplyError, STABLE_RUN, StartResult, backoff,

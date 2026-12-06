@@ -2,26 +2,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A host the install runs against: an in-memory filesystem with faults the
-//! test turns on, a command runner, the records and the other ports of
-//! `HelperInstaller`. Fakes of our own ports only.
+//! test turns on, a command runner, the connection that reaches them, the
+//! records and the other ports of `HelperInstaller`. Fakes of our own ports
+//! only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tauminus_domain::agent_journal::{HELPER_FILE, HELPER_FOLDER};
-use tauminus_domain::{HostId, HostPath, HostRef, OsFamily};
+use tauminus_domain::{HostId, HostRef, OsFamily};
 use tokio::sync::Notify;
 
 use crate::guard_broker::install::{HelperInstaller, InstallerDeps, expected_version_line};
 use crate::guard_broker::ports::{
-    Bundled, ConsentRecord, GuardRecords, HelperSource, RecordError, RunOutcome, Target,
-    Unsupported,
+    Bundled, ConsentRecord, GuardRecords, HelperSource, InstallLink, InstallLinks, RecordError,
+    RunOutcome, Target, Unsupported,
 };
 use crate::host_install::{GuardRead, InstallGuard};
 use crate::ports::{
-    BoxFuture, Clock, EntryKind, ExecError, ExecOutput, ExecRequest, FolderProblem, FolderScan,
-    FsError, FsStat, HelperLocator, HostExec, HostFolders, HostFs, ProjectFs, ProjectReadHandle,
-    ProjectStage, PublishTarget, RemoteEntry,
+    BoxFuture, Clock, EntryKind, ExecError, ExecOutput, ExecRequest, FsError, FsStat,
+    HelperLocator, HostExec, ProjectFs, ProjectReadHandle, ProjectStage, PublishTarget,
+    RemoteEntry,
 };
 
 pub(super) const HOME: &str = "/home/a";
@@ -72,6 +73,8 @@ pub(super) struct FsState {
     pub(super) mtimes: BTreeMap<String, u64>,
     /// The commands that ran: the path of each `<path> version`.
     pub(super) log: Option<Arc<Mutex<Vec<String>>>>,
+    /// Runs once, the first time this path is looked at with `lstat`.
+    pub(super) on_lstat: Option<(String, Box<dyn FnOnce() + Send>)>,
 }
 
 #[derive(Clone)]
@@ -324,6 +327,19 @@ impl ProjectFs for FakeFs {
 
     fn lstat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
+            let hook = {
+                let mut state = self.state();
+                match state.on_lstat.take() {
+                    Some((at, hook)) if at == path => Some(hook),
+                    other => {
+                        state.on_lstat = other;
+                        None
+                    }
+                }
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
             self.node(path)
                 .map(|node| self.stat_of(path, &node))
                 .ok_or_else(|| FsError::NotFound(path.to_owned()))
@@ -470,66 +486,98 @@ impl ProjectFs for FakeFs {
     }
 }
 
+/// What the file side of a server is: its files, its system and the home
+/// its SFTP server resolves.
 pub(super) struct Hosts {
     pub(super) fs: FakeFs,
     pub(super) family: Mutex<OsFamily>,
     pub(super) home: Mutex<String>,
 }
 
-impl HostFs for Hosts {
-    fn open<'a>(
-        &'a self,
-        _host: &'a HostRef,
-    ) -> BoxFuture<'a, Result<Arc<dyn ProjectFs>, FsError>> {
-        let fs = Arc::new(self.fs.clone()) as Arc<dyn ProjectFs>;
-        Box::pin(async move { Ok(fs) })
-    }
+/// One server a connection reaches: its files, its commands and the login it
+/// was authorized for.
+pub(super) struct Server {
+    pub(super) hosts: Arc<Hosts>,
+    pub(super) commands: Arc<Commands>,
+    pub(super) binding: String,
+}
 
-    fn open_live<'a>(
-        &'a self,
-        host: &'a HostRef,
-    ) -> BoxFuture<'a, Result<Arc<dyn ProjectFs>, FsError>> {
-        self.open(host)
+/// The host's open connection: the server it reaches now. A host whose saved
+/// address changes reaches another one; a link already given keeps its own.
+pub(super) struct Links {
+    pub(super) server: Mutex<Arc<Server>>,
+    /// How many links were given.
+    pub(super) given: Mutex<usize>,
+}
+
+impl Links {
+    pub(super) fn reach(&self, server: Server) {
+        *self.server.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(server);
     }
 }
 
-impl HostFolders for Hosts {
-    fn family_live<'a>(
-        &'a self,
-        _host: &'a HostRef,
-    ) -> BoxFuture<'a, Result<OsFamily, FolderProblem>> {
-        let family = *self.family.lock().unwrap_or_else(PoisonError::into_inner);
-        Box::pin(async move { Ok(family) })
+impl InstallLinks for Links {
+    fn link<'a>(&'a self, _host: &'a HostId) -> BoxFuture<'a, Option<Arc<dyn InstallLink>>> {
+        let server = Arc::clone(&self.server.lock().unwrap_or_else(PoisonError::into_inner));
+        *self.given.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Box::pin(async move { Some(Arc::new(Link(server)) as Arc<dyn InstallLink>) })
+    }
+}
+
+struct Link(Arc<Server>);
+
+impl InstallLink for Link {
+    fn binding(&self) -> &str {
+        &self.0.binding
     }
 
-    fn family<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<OsFamily, FolderProblem>> {
-        self.family_live(host)
+    fn family(&self) -> OsFamily {
+        *self
+            .0
+            .hosts
+            .family
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn probe<'a>(
-        &'a self,
-        _host: &'a HostRef,
-        _path: &'a HostPath,
-    ) -> BoxFuture<'a, Result<(), FolderProblem>> {
-        Box::pin(async { Ok(()) })
+    fn run(&self, request: ExecRequest) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        Box::pin(async move { self.0.commands.run(&HostRef::Saved(host()), request).await })
     }
 
-    fn home<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Result<HostPath, FolderProblem>> {
+    fn files(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, FsError>> {
+        let fs = Arc::new(self.0.hosts.fs.clone()) as Arc<dyn ProjectFs>;
+        Box::pin(async move { Ok(fs) })
+    }
+
+    fn home(&self) -> BoxFuture<'_, Result<String, FsError>> {
         let home = self
+            .0
+            .hosts
             .home
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let home = HostPath::parse(OsFamily::Posix, &home).unwrap();
         Box::pin(async move { Ok(home) })
     }
+}
 
-    fn list<'a>(
-        &'a self,
-        _host: &'a HostRef,
-        _path: &'a HostPath,
-    ) -> BoxFuture<'a, Result<FolderScan, FolderProblem>> {
-        Box::pin(async { Ok(FolderScan::default()) })
+/// A server: the files, system, home and commands of a fresh one.
+pub(super) fn server(fs: &FakeFs, binding: &str) -> Server {
+    Server {
+        hosts: Arc::new(Hosts {
+            fs: fs.clone(),
+            family: Mutex::new(OsFamily::Posix),
+            home: Mutex::new(HOME.to_owned()),
+        }),
+        commands: Arc::new(Commands {
+            fs: fs.clone(),
+            uname: Mutex::new("Linux x86_64\n".to_owned()),
+            uid: Mutex::new(UID),
+            refuse: Mutex::default(),
+            says: Mutex::default(),
+            ran: Mutex::default(),
+        }),
+        binding: binding.to_owned(),
     }
 }
 
@@ -822,6 +870,7 @@ pub(super) struct Rig {
     pub(super) source: Arc<Source>,
     pub(super) locator: Arc<Locator>,
     pub(super) bindings: Arc<Bindings>,
+    pub(super) links: Arc<Links>,
     pub(super) log: Arc<Mutex<Vec<String>>>,
     pub(super) bytes: Vec<u8>,
 }
@@ -836,18 +885,12 @@ pub(super) fn rig() -> Rig {
         Target::LinuxX86_64.triple().to_owned(),
         bundled,
     )]))));
-    let hosts = Arc::new(Hosts {
-        fs: fs.clone(),
-        family: Mutex::new(OsFamily::Posix),
-        home: Mutex::new(HOME.to_owned()),
-    });
-    let commands = Arc::new(Commands {
-        fs: fs.clone(),
-        uname: Mutex::new("Linux x86_64\n".to_owned()),
-        uid: Mutex::new(UID),
-        refuse: Mutex::default(),
-        says: Mutex::default(),
-        ran: Mutex::default(),
+    let first = server(&fs, "login-a");
+    let hosts = Arc::clone(&first.hosts);
+    let commands = Arc::clone(&first.commands);
+    let links = Arc::new(Links {
+        server: Mutex::new(Arc::new(first)),
+        given: Mutex::new(0),
     });
     let records = Arc::new(Records::default());
     *records.log.lock().unwrap() = Some(Arc::clone(&log));
@@ -860,9 +903,7 @@ pub(super) fn rig() -> Rig {
     let bindings = Arc::new(Bindings(Mutex::new("login-a".to_owned())));
     let installer = Arc::new(HelperInstaller::new(InstallerDeps {
         version: VERSION.to_owned(),
-        fs: Arc::clone(&hosts) as _,
-        folders: Arc::clone(&hosts) as _,
-        exec: Arc::clone(&commands) as _,
+        links: Arc::clone(&links) as _,
         source: Arc::clone(&source) as _,
         locator: Arc::clone(&locator) as _,
         records: Arc::clone(&records) as _,
@@ -880,7 +921,21 @@ pub(super) fn rig() -> Rig {
         source,
         locator,
         bindings,
+        links,
         log,
         bytes,
+    }
+}
+
+impl Rig {
+    /// The saved address now resolves to `server`: the next look at the host
+    /// reaches it, and the host resolves to its login.
+    pub(super) fn retarget(&self, server: Server) {
+        *self
+            .bindings
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = server.binding.clone();
+        self.links.reach(server);
     }
 }
