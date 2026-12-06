@@ -325,37 +325,16 @@ fn write_loop(
     mut input: mpsc::Receiver<TerminalInput>,
 ) {
     while let Some(message) = input.blocking_recv() {
-        let Some((message, _delivery)) = message.at_writer() else {
+        let Some((message, delivery)) = message.at_writer() else {
             continue;
         };
-        match message {
+        let written = match message {
             TerminalInput::Pending(..) => unreachable!("delivery unwrapped at writer"),
-            TerminalInput::Data(bytes) => {
-                if let Err(e) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
-                    debug!(error = %e, "pty write failed; shell has exited");
-                    return;
-                }
-            }
+            TerminalInput::Data(bytes) => write_flush(&mut writer, &bytes),
             // A local shell speaks the system's UTF-8.
-            TerminalInput::Text(text) => {
-                if let Err(e) = writer
-                    .write_all(text.as_bytes())
-                    .and_then(|()| writer.flush())
-                {
-                    debug!(error = %e, "pty write failed; shell has exited");
-                    return;
-                }
-            }
+            TerminalInput::Text(text) => write_flush(&mut writer, text.as_bytes()),
             // Wiped when it drops, after the write.
-            TerminalInput::Secret(secret) => {
-                if let Err(e) = writer
-                    .write_all(secret.as_bytes())
-                    .and_then(|()| writer.flush())
-                {
-                    debug!(error = %e, "pty write failed; shell has exited");
-                    return;
-                }
-            }
+            TerminalInput::Secret(secret) => write_flush(&mut writer, secret.as_bytes()),
             TerminalInput::Resize(size) => {
                 let resized = master
                     .lock()
@@ -364,9 +343,22 @@ fn write_loop(
                 if let Err(e) = resized {
                     warn!(error = %e, "pty resize failed");
                 }
+                continue;
             }
+        };
+        if let Err(e) = written {
+            // The agent that sent it hears that the terminal did not take it.
+            if let Some(delivery) = &delivery {
+                delivery.failed();
+            }
+            debug!(error = %e, "pty write failed; shell has exited");
+            return;
         }
     }
+}
+
+fn write_flush(writer: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
+    writer.write_all(bytes).and_then(|()| writer.flush())
 }
 
 #[cfg(test)]

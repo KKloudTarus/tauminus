@@ -141,6 +141,10 @@ pub const HELD_FOR: Duration = Duration::from_secs(120);
 /// Changes a subscriber may fall behind by before it gets every row again.
 const CHANGES: usize = 1024;
 
+/// Withdrawals kept for writes that have not arrived. Past this, those whose
+/// write is gone or never came are dropped.
+const MAX_LEASES: usize = 256;
+
 #[derive(Debug, Error)]
 pub enum AgentError {
     #[error("at most {MAX_ATTACHED} agent sessions can be attached at once: detach one first")]
@@ -781,6 +785,8 @@ pub struct AgentSessions {
     /// source, strictly increasing, so a poller that replaces another does not
     /// start again from one under the numbers the rows already took.
     process_seq: std::sync::atomic::AtomicU64,
+    /// Withdrawal flags of automatic writes, by stream and the caller's lease.
+    leases: Mutex<HashMap<(SessionId, String), Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl std::fmt::Debug for AgentSessions {
@@ -804,6 +810,7 @@ impl AgentSessions {
             sessions,
             clock: Arc::new(clock),
             process_seq: std::sync::atomic::AtomicU64::new(0),
+            leases: Mutex::default(),
         }
     }
 
@@ -1981,7 +1988,7 @@ impl AgentSessions {
         &self,
         id: SessionId,
         confirmed: Option<&InputConfirmation>,
-    ) -> Result<(), InputRefused> {
+    ) -> Result<(), Box<InputRefused>> {
         self.check_locked(&mut self.book(), id, confirmed)
     }
 
@@ -1992,18 +1999,90 @@ impl AgentSessions {
         id: SessionId,
         text: String,
         confirmed: Option<&InputConfirmation>,
-    ) -> Result<Result<(), InputRefused>, crate::session::SessionError> {
-        let Some(permit) = self.sessions.try_reserve_input(id)? else {
-            return Ok(Err(InputRefused {
-                skip: GateSkip {
-                    id,
-                    key: None,
-                    refusal: Refusal::Busy,
-                },
+        lease: Option<&str>,
+    ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
+        let withdrawn = lease.map(|lease| self.lease(id, lease));
+        let result = self
+            .admit_input(id, text, confirmed, withdrawn.clone())
+            .await;
+        if let (Some(lease), Some(flag)) = (lease, withdrawn) {
+            let mut leases = self.leases();
+            let key = (id, lease.to_owned());
+            if leases
+                .get(&key)
+                .is_some_and(|held| Arc::ptr_eq(held, &flag))
+            {
+                leases.remove(&key);
+            }
+        }
+        result
+    }
+
+    /// The caller's view of the target changed while its write waits: a
+    /// broadcast peer left the group, a sign-in prompt showed, or the
+    /// completion's line moved. A write not yet handed to the transport is
+    /// then refused; one already handed off is not recalled. A withdrawal
+    /// may arrive before the write it names.
+    pub fn withdraw_input(&self, id: SessionId, lease: &str) {
+        let mut leases = self.leases();
+        if leases.len() >= MAX_LEASES {
+            // Withdrawals whose write has come and gone, or never came.
+            leases.retain(|_, flag| Arc::strong_count(flag) > 1);
+        }
+        leases
+            .entry((id, lease.to_owned()))
+            .or_default()
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn leases(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(SessionId, String), Arc<std::sync::atomic::AtomicBool>>>
+    {
+        self.leases.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lease(&self, id: SessionId, lease: &str) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(self.leases().entry((id, lease.to_owned())).or_default())
+    }
+
+    async fn admit_input(
+        self: &Arc<Self>,
+        id: SessionId,
+        text: String,
+        confirmed: Option<&InputConfirmation>,
+        withdrawn: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
+        let refused = move |key, refusal| {
+            Box::new(InputRefused {
+                skip: GateSkip { id, key, refusal },
                 confirmation: None,
-            }));
+            })
         };
+        let is_withdrawn = move || {
+            withdrawn
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        };
+        if is_withdrawn() {
+            return Ok(Err(refused(None, Refusal::Withdrawn)));
+        }
+        let Some(permit) = self.sessions.try_reserve_input(id)? else {
+            return Ok(Err(refused(None, Refusal::Busy)));
+        };
+        // An interrupt is skipped, never queued, wherever it would wait.
+        let nonblocking = text.contains(char::from(3));
         let (reply, written) = tokio::sync::oneshot::channel();
+        // Held only by the check and the report: once both are gone without
+        // answering, the wait below ends.
+        let answer = {
+            let reply = Arc::new(Mutex::new(Some(reply)));
+            move |result| {
+                if let Some(reply) = reply.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                    let _ = reply.send(result);
+                }
+            }
+        };
         {
             let mut book = self.book();
             if let Err(refused) = self.check_locked(&mut book, id, confirmed) {
@@ -2011,13 +2090,18 @@ impl AgentSessions {
             }
             let ticket = confirmed.and_then(|_| book.prompt_tickets.get(&id).cloned());
             let agents = Arc::downgrade(self);
-            let mut reply = Some(reply);
+            let decide = answer.clone();
             let check = Box::new(move |start: &mut dyn FnMut() -> bool| {
                 let Some(agents) = agents.upgrade() else {
                     return Some(false);
                 };
                 let mut book = agents.book();
-                let result = if let Some(ticket) = &ticket {
+                let result = if is_withdrawn() {
+                    Err(refused(
+                        ticket.as_ref().map(|t| t.offer.key.clone()),
+                        Refusal::Withdrawn,
+                    ))
+                } else if let Some(ticket) = &ticket {
                     let same = book.current_stream_key(id).as_ref() == Some(&ticket.offer.key)
                         && agents.sessions.meta(id).is_ok()
                         && book.records.get(&ticket.offer.key).is_some_and(|record| {
@@ -2028,36 +2112,37 @@ impl AgentSessions {
                                 && ticket.kind == state.input_kind()
                                 && Some(ticket.source) == state.source()
                         });
-                    same.then_some(()).ok_or(InputRefused {
-                        skip: GateSkip {
-                            id,
-                            key: Some(ticket.offer.key.clone()),
-                            refusal: Refusal::Changed,
-                        },
-                        confirmation: None,
-                    })
+                    same.then_some(())
+                        .ok_or_else(|| refused(Some(ticket.offer.key.clone()), Refusal::Changed))
                 } else {
                     agents.check_locked(&mut book, id, None)
                 };
-                let allowed = result.is_ok();
-                if reply.as_ref().is_none_or(|tx| tx.is_closed()) {
+                if let Err(refusal) = result {
+                    decide(Err(refusal));
                     return Some(false);
                 }
-                if allowed && !start() {
-                    return None;
+                if start() {
+                    // The report sends the outcome of this first write.
+                    return Some(true);
                 }
-                let _ = reply.take().expect("one write verdict").send(result);
-                Some(allowed)
+                if nonblocking {
+                    decide(Err(refused(None, Refusal::Busy)));
+                    return Some(false);
+                }
+                None
             });
-            if !self.sessions.admit_text(id, permit, text, check)? {
-                return Ok(Err(InputRefused {
-                    skip: GateSkip {
-                        id,
-                        key: None,
-                        refusal: Refusal::Busy,
-                    },
-                    confirmation: None,
-                }));
+            let report = Box::new(move |sent: bool| {
+                answer(if sent {
+                    Ok(())
+                } else {
+                    Err(refused(None, Refusal::Failed))
+                });
+            });
+            if !self
+                .sessions
+                .admit_text(id, permit, text, nonblocking, (check, report))?
+            {
+                return Ok(Err(refused(None, Refusal::Busy)));
             }
             if confirmed.is_some() {
                 book.prompt_tickets.remove(&id);
@@ -2073,14 +2158,16 @@ impl AgentSessions {
         book: &mut Book,
         id: SessionId,
         confirmed: Option<&InputConfirmation>,
-    ) -> Result<(), InputRefused> {
-        let hard = |refusal| InputRefused {
-            skip: GateSkip {
-                id,
-                key: None,
-                refusal,
-            },
-            confirmation: None,
+    ) -> Result<(), Box<InputRefused>> {
+        let hard = |refusal| {
+            Box::new(InputRefused {
+                skip: GateSkip {
+                    id,
+                    key: None,
+                    refusal,
+                },
+                confirmation: None,
+            })
         };
         let meta = self.sessions.meta(id).map_err(|_| hard(Refusal::Gone))?;
         let key = book.current_stream_key(id);
@@ -2094,13 +2181,15 @@ impl AgentSessions {
             };
         };
         let state = book.records[&key].state;
-        let refused = |refusal, confirmation| InputRefused {
-            skip: GateSkip {
-                id,
-                key: Some(key.clone()),
-                refusal,
-            },
-            confirmation,
+        let refused = |refusal, confirmation| {
+            Box::new(InputRefused {
+                skip: GateSkip {
+                    id,
+                    key: Some(key.clone()),
+                    refusal,
+                },
+                confirmation,
+            })
         };
         let reason = agent_gate::check(&state).err();
         let prompt_source = state.source().filter(|_| {

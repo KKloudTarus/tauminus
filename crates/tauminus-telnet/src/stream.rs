@@ -9,16 +9,17 @@
 //! bytes, never across a wait.
 
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tauminus_app::ports::{
-    BoxFuture, ConnectError, TelnetConnector, TerminalEvent, TerminalInput, TerminalStream,
-    Terminator,
+    BoxFuture, ConnectError, InputDelivery, TelnetConnector, TerminalEvent, TerminalInput,
+    TerminalStream, Terminator,
 };
 use tauminus_charset::Transcoder;
 use tauminus_domain::{TelnetTarget, TerminalSize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc};
 use tracing::debug;
@@ -158,10 +159,10 @@ async fn run(
     close: Arc<Notify>,
 ) {
     let (mut reader, writer) = socket.into_split();
-    let (wire_tx, wire_rx) = mpsc::channel(WIRE_QUEUE);
+    let (wire_tx, wire_rx) = Wire::new();
     let first = lock(&telnet).start();
     let _ = wire_tx.send((first, None)).await;
-    let writing = tokio::spawn(write_wire(writer, wire_rx));
+    let writing = tokio::spawn(write_wire(writer, wire_rx, Arc::clone(&wire_tx.queued)));
     let typing = tokio::spawn(forward_input(
         Arc::clone(&telnet),
         input,
@@ -235,22 +236,96 @@ async fn run(
     let _ = events.send(end).await;
 }
 
-async fn write_wire(
-    mut writer: tokio::net::tcp::OwnedWriteHalf,
-    mut wire: mpsc::Receiver<(Vec<u8>, Option<tauminus_app::ports::InputDelivery>)>,
+/// Bytes for the socket, with the delivery a managed write carries.
+type WireItem = (Vec<u8>, Option<InputDelivery>);
+
+/// The queue toward the socket writer. `queued` counts items sent and not
+/// yet finished by the writer, so an interrupt can tell an idle socket from
+/// one with anything in front of it.
+#[derive(Clone)]
+struct Wire {
+    tx: mpsc::Sender<WireItem>,
+    queued: Arc<AtomicUsize>,
+}
+
+/// Takes back a count whose item never reached the queue, for a send that
+/// was cancelled or failed.
+struct Counted<'a>(Option<&'a AtomicUsize>);
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        if let Some(queued) = self.0 {
+            queued.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Wire {
+    fn new() -> (Self, mpsc::Receiver<WireItem>) {
+        let (tx, rx) = mpsc::channel(WIRE_QUEUE);
+        let queued = Arc::default();
+        (Self { tx, queued }, rx)
+    }
+
+    async fn send(&self, item: WireItem) -> Result<(), ()> {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        let mut counted = Counted(Some(&self.queued));
+        self.tx.send(item).await.map_err(drop)?;
+        counted.0 = None;
+        Ok(())
+    }
+
+    /// Queue an interrupt only when nothing is queued or being written, so it
+    /// never waits behind other bytes. Otherwise it is refused as busy.
+    fn send_alone(&self, item: WireItem) -> Result<(), ()> {
+        if self
+            .queued
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            if let Some(delivery) = &item.1 {
+                delivery.skip_busy();
+            }
+            return Ok(());
+        }
+        let mut counted = Counted(Some(&self.queued));
+        match self.tx.try_send(item) {
+            Ok(()) => {
+                counted.0 = None;
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full((_, delivery))) => {
+                if let Some(delivery) = delivery {
+                    delivery.skip_busy();
+                }
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+        }
+    }
+}
+
+async fn write_wire<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut wire: mpsc::Receiver<WireItem>,
+    queued: Arc<AtomicUsize>,
 ) {
     while let Some((bytes, delivery)) = wire.recv().await {
+        // The item counts as queued until it has left or been dropped.
+        let _done = Counted(Some(&queued));
         let mut rest = bytes.as_slice();
         if let Some(delivery) = delivery.as_ref().filter(|d| d.is_conditional()) {
             if rest.is_empty() {
                 delivery.begin();
                 continue;
             }
+            // The decision is made when the socket takes the first bytes,
+            // which is the most it will take now. Bytes it took are sent.
             let first = std::future::poll_fn(|cx| {
-                delivery.poll_start(|| {
-                    use tokio::io::AsyncWrite;
-                    std::pin::Pin::new(&mut writer).poll_write(cx, rest)
-                })
+                delivery.poll_start(
+                    || std::pin::Pin::new(&mut writer).poll_write(cx, rest),
+                    |written| matches!(written, Ok(n) if *n > 0),
+                )
             })
             .await;
             match first {
@@ -269,7 +344,7 @@ async fn write_wire(
 async fn forward_input(
     telnet: Arc<Mutex<Telnet>>,
     mut input: mpsc::Receiver<TerminalInput>,
-    wire: mpsc::Sender<(Vec<u8>, Option<tauminus_app::ports::InputDelivery>)>,
+    wire: Wire,
     codec: Transcoder,
 ) {
     while let Some(message) = input.recv().await {
@@ -284,9 +359,167 @@ async fn forward_input(
             TerminalInput::Data(bytes) => lock(&telnet).send(&bytes),
             TerminalInput::Resize(size) => lock(&telnet).resize(size),
         };
-        if (!bytes.is_empty() || delivery.is_some()) && wire.send((bytes, delivery)).await.is_err()
-        {
+        if bytes.is_empty() && delivery.is_none() {
+            continue;
+        }
+        let sent = if delivery.as_ref().is_some_and(InputDelivery::is_nonblocking) {
+            wire.send_alone((bytes, delivery))
+        } else {
+            wire.send((bytes, delivery)).await
+        };
+        if sent.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tauminus_app::ports::TestOutcome;
+
+    use super::*;
+
+    /// A socket that fails, takes nothing, stays full or takes everything.
+    #[derive(Clone, Copy)]
+    enum Socket {
+        Broken,
+        Zero,
+        Full,
+        Open,
+    }
+
+    struct FakeSocket(Socket, Arc<Mutex<Vec<u8>>>);
+
+    impl AsyncWrite for FakeSocket {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self.0 {
+                Socket::Broken => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                Socket::Zero => Poll::Ready(Ok(0)),
+                Socket::Full => Poll::Pending,
+                Socket::Open => {
+                    self.1.lock().unwrap().extend_from_slice(buf);
+                    Poll::Ready(Ok(buf.len()))
+                }
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Writes one conditional item to a fake socket and returns what the
+    /// delivery reported and what the socket received.
+    async fn write_one(
+        socket: Socket,
+        nonblocking: bool,
+        allow: impl Fn() -> bool + Send + 'static,
+    ) -> (Option<TestOutcome>, Vec<u8>) {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (wire, rx) = Wire::new();
+        let (delivery, outcome) = InputDelivery::for_test(nonblocking, allow);
+        let writing = tokio::spawn(write_wire(
+            FakeSocket(socket, Arc::clone(&written)),
+            rx,
+            Arc::clone(&wire.queued),
+        ));
+        wire.send((b"ls\r".to_vec(), Some(delivery))).await.unwrap();
+        drop(wire);
+        if matches!(socket, Socket::Full) && !nonblocking {
+            // A full socket keeps the writer waiting; the prompt check runs
+            // on every wake, so give it time to refuse.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            writing.abort();
+        }
+        let _ = writing.await;
+        let seen = outcome.try_recv().ok();
+        let bytes = written.lock().unwrap().clone();
+        (seen, bytes)
+    }
+
+    #[tokio::test]
+    async fn a_socket_error_before_the_first_byte_reports_the_target_failed() {
+        let (outcome, written) = write_one(Socket::Broken, false, || true).await;
+        assert_eq!(outcome, Some(TestOutcome::Failed));
+        assert_eq!(written, b"");
+    }
+
+    #[tokio::test]
+    async fn a_zero_byte_first_write_reports_the_target_failed() {
+        let (outcome, written) = write_one(Socket::Zero, false, || true).await;
+        assert_eq!(outcome, Some(TestOutcome::Failed));
+        assert_eq!(written, b"");
+    }
+
+    #[tokio::test]
+    async fn an_accepted_first_write_reports_sent() {
+        let (outcome, written) = write_one(Socket::Open, false, || true).await;
+        assert_eq!(outcome, Some(TestOutcome::Sent));
+        assert_eq!(written, b"ls\r");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_change_while_the_socket_is_full_refuses() {
+        let (outcome, written) = write_one(Socket::Full, false, || false).await;
+        assert_eq!(outcome, Some(TestOutcome::Refused));
+        assert_eq!(written, b"");
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_on_a_full_socket_is_busy() {
+        let (outcome, written) = write_one(Socket::Full, true, || true).await;
+        assert_eq!(outcome, Some(TestOutcome::Busy));
+        assert_eq!(written, b"");
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_behind_queued_bytes_is_busy_and_never_queued() {
+        let (wire, mut rx) = Wire::new();
+        wire.send((b"reply".to_vec(), None)).await.unwrap();
+        let (delivery, outcome) = InputDelivery::for_test(true, || true);
+        wire.send_alone((b"\x03".to_vec(), Some(delivery))).unwrap();
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Busy));
+        assert_eq!(
+            rx.recv().await.map(|(bytes, _)| bytes),
+            Some(b"reply".to_vec())
+        );
+        assert!(rx.try_recv().is_err(), "the interrupt was not queued");
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_on_an_idle_wire_is_queued() {
+        let (wire, mut rx) = Wire::new();
+        let (delivery, _outcome) = InputDelivery::for_test(true, || true);
+        wire.send_alone((b"\x03".to_vec(), Some(delivery))).unwrap();
+        assert_eq!(
+            rx.recv().await.map(|(bytes, _)| bytes),
+            Some(b"\x03".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_send_gives_back_its_place() {
+        let (wire, _rx) = Wire::new();
+        for _ in 0..WIRE_QUEUE {
+            wire.send((b"x".to_vec(), None)).await.unwrap();
+        }
+        let blocked = wire.send((b"y".to_vec(), None));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), blocked)
+                .await
+                .is_err()
+        );
+        assert_eq!(wire.queued.load(Ordering::Acquire), WIRE_QUEUE);
     }
 }

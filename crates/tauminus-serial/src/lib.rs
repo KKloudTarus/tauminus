@@ -14,7 +14,8 @@ use std::thread;
 use std::time::Duration;
 
 use tauminus_app::ports::{
-    LaunchError, SerialPorts, TerminalEvent, TerminalInput, TerminalStream, Terminator,
+    InputDelivery, LaunchError, SerialPorts, TerminalEvent, TerminalInput, TerminalStream,
+    Terminator,
 };
 use tauminus_charset::Transcoder;
 use tauminus_domain::{Parity, SerialFlow, SerialPortInfo, SerialSettings, StopBits};
@@ -211,29 +212,54 @@ fn write_loop(
     codec: &Transcoder,
 ) {
     while let Some(message) = input.blocking_recv() {
-        let Some((message, _delivery)) = message.at_writer() else {
+        let Some((message, delivery)) = message.at_writer() else {
             continue;
         };
         let bytes = match message {
             TerminalInput::Pending(..) => unreachable!("delivery unwrapped at writer"),
-            TerminalInput::Text(text) => codec.encode(&text),
-            TerminalInput::Secret(secret) => {
-                let bytes = zeroize::Zeroizing::new(codec.encode(&secret));
-                if let Err(e) = write_held(&mut *port, &bytes, closed) {
-                    debug!(error = %e, "serial write failed");
-                    return;
-                }
-                continue;
-            }
-            TerminalInput::Data(bytes) => bytes,
+            TerminalInput::Text(text) => zeroize::Zeroizing::new(codec.encode(&text)),
+            TerminalInput::Secret(secret) => zeroize::Zeroizing::new(codec.encode(&secret)),
+            TerminalInput::Data(bytes) => zeroize::Zeroizing::new(bytes),
             // A serial line carries no window size.
             TerminalInput::Resize(_) => continue,
         };
-        if let Err(e) = write_held(&mut *port, &bytes, closed) {
-            debug!(error = %e, "serial write failed");
-            return;
+        let written = if delivery.as_ref().is_some_and(InputDelivery::is_nonblocking) {
+            // An interrupt does not wait for a held line: one attempt, and
+            // a line that takes nothing is reported as not accepting it.
+            match port.write(&bytes) {
+                Ok(n) if n > 0 => write_held(&mut *port, &bytes[n..], closed),
+                Ok(_) => Err(std::io::ErrorKind::WouldBlock.into()),
+                Err(e) => Err(e),
+            }
+        } else {
+            write_held(&mut *port, &bytes, closed)
+        };
+        match written {
+            Ok(()) => {}
+            Err(e) if is_held(&e) => {
+                if let Some(delivery) = &delivery {
+                    delivery.failed();
+                }
+            }
+            Err(e) => {
+                if let Some(delivery) = &delivery {
+                    delivery.failed();
+                }
+                debug!(error = %e, "serial write failed");
+                return;
+            }
         }
     }
+}
+
+/// The line is held or the write timed out: nothing is wrong with it.
+fn is_held(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    )
 }
 
 /// Writes all of `bytes`, waiting as long as the device holds the line
@@ -251,13 +277,7 @@ fn write_held(
         match port.write(bytes) {
             Ok(0) => {}
             Ok(n) => bytes = &bytes[n..],
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                        | std::io::ErrorKind::WouldBlock
-                ) => {}
+            Err(e) if is_held(&e) => {}
             Err(e) => return Err(e),
         }
     }

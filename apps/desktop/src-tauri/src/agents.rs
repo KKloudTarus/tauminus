@@ -1629,7 +1629,8 @@ pub(crate) fn agent_gate_input(
     ))
 }
 
-/// Admits one automatic write to the live session.
+/// Admits one automatic write to the live session. `lease` names it for
+/// [`agent_withdraw_input`] while it waits for the transport.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn agent_write_input(
@@ -1637,14 +1638,28 @@ pub(crate) async fn agent_write_input(
     session: SessionHandle,
     data: String,
     confirmed: Option<AgentInputConfirmationView>,
+    lease: Option<String>,
 ) -> Result<AgentInputGateView, CommandError> {
     let confirmed = input_confirmation(confirmed)?;
     Ok(input_verdict(
         agents
             .sessions
-            .write_input(session.into(), data, confirmed.as_ref())
+            .write_input(session.into(), data, confirmed.as_ref(), lease.as_deref())
             .await?,
     ))
+}
+
+/// The caller's target or prompt changed: refuse the automatic write named
+/// `lease` unless it already reached the transport.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn agent_withdraw_input(
+    agents: State<'_, AgentsState>,
+    session: SessionHandle,
+    lease: String,
+) {
+    agents.sessions.withdraw_input(session.into(), &lease);
 }
 
 fn input_confirmation(
@@ -1660,7 +1675,9 @@ fn input_confirmation(
         .transpose()
 }
 
-fn input_verdict(result: Result<(), tauminus_app::agents::InputRefused>) -> AgentInputGateView {
+fn input_verdict(
+    result: Result<(), Box<tauminus_app::agents::InputRefused>>,
+) -> AgentInputGateView {
     match result {
         Ok(()) => AgentInputGateView::Allowed,
         Err(refused) => AgentInputGateView::Skipped {

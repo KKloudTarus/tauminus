@@ -689,14 +689,18 @@ async fn a_refused_write_at_the_tmux_transport_preserves_the_next_reply() {
                 id,
                 permit,
                 "old answer".repeat(200),
-                Box::new(move |start| {
-                    let allowed = prompt.load(Ordering::Acquire);
-                    if allowed && !start() {
-                        return None;
-                    }
-                    refused.take().unwrap().send(!allowed).unwrap();
-                    Some(allowed)
-                })
+                false,
+                (
+                    Box::new(move |start| {
+                        let allowed = prompt.load(Ordering::Acquire);
+                        if allowed && !start() {
+                            return None;
+                        }
+                        refused.take().unwrap().send(!allowed).unwrap();
+                        Some(allowed)
+                    }),
+                    Box::new(|_| {})
+                )
             )
             .unwrap()
     );
@@ -5584,4 +5588,115 @@ async fn a_pane_s_launch_tag_is_read_as_a_key_and_the_pane_s_own_pid_or_not_at_a
             "{bad:?}"
         );
     }
+}
+
+/// Admits an interrupt to `id` the way the agent gate does and says whether
+/// its first write started or it was skipped as busy.
+fn admit_interrupt(world: &World, id: SessionId) -> oneshot::Receiver<&'static str> {
+    let permit = world.sessions.try_reserve_input(id).unwrap().unwrap();
+    let (tell, verdict) = oneshot::channel();
+    let mut tell = Some(tell);
+    assert!(
+        world
+            .sessions
+            .admit_text(
+                id,
+                permit,
+                "\u{3}".into(),
+                true,
+                (
+                    Box::new(move |start| {
+                        let started = start();
+                        tell.take()
+                            .unwrap()
+                            .send(if started { "sent" } else { "busy" })
+                            .unwrap();
+                        Some(started)
+                    }),
+                    Box::new(|_| {})
+                )
+            )
+            .unwrap()
+    );
+    verdict
+}
+
+fn interrupted(world: &World, pane: u32) -> bool {
+    world
+        .tmux
+        .state()
+        .keys
+        .get(&pane)
+        .is_some_and(|keys| keys.contains(&3))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupt_behind_an_unanswered_line_of_the_client_is_skipped_as_busy() {
+    let world = world("3.4", &["@1 %1 1 a", "@2 %2 1 b"]);
+    let opened = world.open().await.unwrap();
+    let sink = Sink::default();
+    let id = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(1),
+            TerminalSize::new(100, 30).unwrap(),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    until("pane confirmed", || !sink.text().is_empty()).await;
+    // Another pane's capture is out with its reply held: the client's shared
+    // writer has a line in front of anything written now.
+    world.tmux.state().hold_capture = true;
+    let _other = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(2),
+            TerminalSize::default(),
+            Sink::default(),
+        )
+        .await
+        .unwrap();
+    until("the capture reached tmux", || {
+        world
+            .tmux
+            .commands()
+            .iter()
+            .any(|c| c.starts_with("capture-pane") && c.contains("%2"))
+    })
+    .await;
+    assert_eq!(admit_interrupt(&world, id).await.unwrap(), "busy");
+    let release = Arc::clone(&world.tmux.state().release);
+    release.notify_one();
+    let control = world.tmuxes.control(opened.control).unwrap();
+    assert_eq!(control.ask(TmuxCommand::Version).await.unwrap(), ["3.4"]);
+    assert!(!interrupted(&world, 1));
+    // With nothing in front of it, the interrupt goes out.
+    assert_eq!(admit_interrupt(&world, id).await.unwrap(), "sent");
+    until("the interrupt", || interrupted(&world, 1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupt_to_a_pane_not_yet_confirmed_is_skipped_as_busy() {
+    let world = world("3.4", &["@1 %1 1 a"]);
+    let opened = world.open().await.unwrap();
+    world.tmux.state().hold_capture = true;
+    let id = world
+        .tmuxes
+        .attach_pane(
+            opened.control,
+            PaneId(1),
+            TerminalSize::default(),
+            Sink::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admit_interrupt(&world, id).await.unwrap(), "busy");
+    let release = Arc::clone(&world.tmux.state().release);
+    release.notify_one();
+    let control = world.tmuxes.control(opened.control).unwrap();
+    assert_eq!(control.ask(TmuxCommand::Version).await.unwrap(), ["3.4"]);
+    assert!(!interrupted(&world, 1));
 }

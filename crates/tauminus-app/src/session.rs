@@ -470,7 +470,8 @@ impl SessionManager {
         id: SessionId,
         permit: mpsc::OwnedPermit<TerminalInput>,
         text: String,
-        check: crate::ports::BeginWrite,
+        nonblocking: bool,
+        check: (crate::ports::BeginWrite, crate::ports::ReportWrite),
     ) -> Result<bool, SessionError> {
         let interrupt = text.contains(char::from(3));
         if self.gate(id, false)? {
@@ -480,7 +481,7 @@ impl SessionManager {
                 return Err(SessionError::NotFound(id));
             }
             let Some(delivery) =
-                InputDelivery::reserve(&entry.control.pending_writes, interrupt, Some(check))
+                InputDelivery::reserve(&entry.control.pending_writes, nonblocking, Some(check))
             else {
                 return Ok(false);
             };

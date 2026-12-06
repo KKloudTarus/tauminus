@@ -335,11 +335,19 @@ export const commands = {
 	key: AgentKeyView,
 	stamp: string,
 } | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_input", { session, confirmed })),
-	/**  Admits one automatic write to the live session. */
+	/**
+	 *  Admits one automatic write to the live session. `lease` names it for
+	 *  [`agent_withdraw_input`] while it waits for the transport.
+	 */
 	agentWriteInput: (session: SessionHandle, data: string, confirmed: {
 	key: AgentKeyView,
 	stamp: string,
-} | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_input", { session, data, confirmed })),
+} | null, lease: string | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_input", { session, data, confirmed, lease })),
+	/**
+	 *  The caller's target or prompt changed: refuse the automatic write named
+	 *  `lease` unless it already reached the transport.
+	 */
+	agentWithdrawInput: (session: SessionHandle, lease: string) => __TAURI_INVOKE<void>("agent_withdraw_input", { session, lease }),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
 	/**  The current workspace; empty when none was saved. */

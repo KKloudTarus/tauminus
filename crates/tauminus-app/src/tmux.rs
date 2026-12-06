@@ -1943,61 +1943,73 @@ impl Reader {
         let _ = self.input.send(line);
     }
 
-    fn write(&mut self, request: Outgoing) {
-        let (request, delivery) = match request {
-            Outgoing::Keys(command, delivery) => (Outgoing::Command(command, None), Some(delivery)),
-            other => (other, None),
+    /// Writes `command`'s lines. Keys under `delivery` exist in `fifo` only
+    /// if the transport sends their guarded line.
+    fn write_command(
+        &mut self,
+        mut command: TmuxCommand,
+        mut reply: Option<oneshot::Sender<Reply>>,
+        delivery: Option<&crate::ports::InputDelivery>,
+    ) {
+        let encoded = command.encode();
+        // Guarded keys: each line has the reply of the check, then the
+        // reply of the keys or of the refusal.
+        let guarded = match &command {
+            TmuxCommand::Guarded {
+                pane,
+                attach,
+                window,
+                command,
+            } if matches!(**command, TmuxCommand::Keys { .. }) => Some((*pane, *attach, *window)),
+            _ => None,
         };
-        match request {
-            Outgoing::Keys(..) => unreachable!("normalized above"),
-            Outgoing::Command(mut command, mut reply) => {
-                let encoded = command.encode();
-                // Guarded keys: each line has the reply of the check, then the
-                // reply of the keys or of the refusal.
-                let guarded = match &command {
-                    TmuxCommand::Guarded {
+        wipe(&mut command);
+        let mut lines = encoded.into_iter().peekable();
+        while let Some(line) = lines.next() {
+            if let Some((pane, generation, window)) = guarded {
+                self.line_for(
+                    line,
+                    Pending::Guard {
                         pane,
-                        attach,
+                        generation,
                         window,
-                        command,
-                    } if matches!(**command, TmuxCommand::Keys { .. }) => {
-                        Some((*pane, *attach, *window))
-                    }
-                    _ => None,
-                };
-                wipe(&mut command);
-                let mut lines = encoded.into_iter().peekable();
-                while let Some(line) = lines.next() {
-                    if let Some((pane, generation, window)) = guarded {
-                        self.line_for(
-                            line,
-                            Pending::Guard {
-                                pane,
-                                generation,
-                                window,
-                                branches: 1,
-                            },
-                            delivery.as_ref(),
-                        );
-                        if self.broken.is_none() {
-                            self.pending_for(
-                                Pending::Keys(pane, generation, window),
-                                delivery.as_ref(),
-                            );
-                        }
-                        continue;
-                    }
-                    // One reply per line; the waiter takes the last one's.
-                    let pending = match (lines.peek(), reply.take()) {
-                        (None, Some(reply)) => Pending::Reply(reply),
-                        (_, taken) => {
-                            reply = taken;
-                            Pending::Ignore
-                        }
-                    };
-                    self.line(line, pending);
+                        branches: 1,
+                    },
+                    delivery,
+                );
+                if self.broken.is_none() {
+                    self.pending_for(Pending::Keys(pane, generation, window), delivery);
+                }
+                continue;
+            }
+            // One reply per line; the waiter takes the last one's.
+            let pending = match (lines.peek(), reply.take()) {
+                (None, Some(reply)) => Pending::Reply(reply),
+                (_, taken) => {
+                    reply = taken;
+                    Pending::Ignore
+                }
+            };
+            self.line(line, pending);
+        }
+    }
+
+    fn write(&mut self, request: Outgoing) {
+        match request {
+            Outgoing::Keys(mut command, delivery) => {
+                // The client's writer is shared by every pane and control
+                // command: an interrupt behind any line not yet answered
+                // would be queued, so it is skipped. Every line written
+                // holds a place in `fifo` until tmux answers it.
+                self.discard_refused();
+                if delivery.is_nonblocking() && !self.fifo.is_empty() {
+                    wipe(&mut command);
+                    delivery.skip_busy();
+                } else {
+                    self.write_command(command, None, Some(&delivery));
                 }
             }
+            Outgoing::Command(command, reply) => self.write_command(command, reply, None),
             Outgoing::Pane {
                 pane,
                 generation,
@@ -2053,21 +2065,28 @@ impl Reader {
         }
     }
 
+    /// What the next reply answers: refused conditional lines were never
+    /// written, so they get none. Ends an untargeted listing in flight, and
+    /// says whether another was asked for meanwhile.
+    fn next_reply(&mut self) -> (Option<Pending>, bool) {
+        self.discard_refused();
+        let popped = self.fifo.pop_front().map(|pending| match pending {
+            Pending::Conditional(_, pending) => *pending,
+            other => other,
+        });
+        let listing = matches!(popped, Some(Pending::Windows { targeted: false }));
+        if listing {
+            self.list_in_flight = false;
+        }
+        (popped, listing && std::mem::take(&mut self.list_again))
+    }
+
     /// `Some` when the client ended: why, and whether the link was lost.
     fn handle(&mut self, event: ControlEvent) -> Option<(Option<String>, bool)> {
         let control = self.control.upgrade()?;
         match event {
             ControlEvent::Reply { ok, lines, .. } => {
-                self.discard_refused();
-                let popped = self.fifo.pop_front().map(|pending| match pending {
-                    Pending::Conditional(_, pending) => *pending,
-                    other => other,
-                });
-                let relist = matches!(popped, Some(Pending::Windows { targeted: false }))
-                    && std::mem::take(&mut self.list_again);
-                if matches!(popped, Some(Pending::Windows { targeted: false })) {
-                    self.list_in_flight = false;
-                }
+                let (popped, relist) = self.next_reply();
                 match popped {
                     Some(Pending::Reply(tx)) => {
                         let _ = tx.send(Reply { ok, lines });
@@ -2094,10 +2113,13 @@ impl Reader {
                             ));
                         }
                     }
-                    Some(Pending::Conditional(..)) => {
-                        unreachable!("conditional reply unwrapped above")
-                    }
-                    Some(Pending::Ignore | Pending::Windows { .. } | Pending::Panes { .. })
+                    // `next_reply` unwraps a conditional reply.
+                    Some(
+                        Pending::Ignore
+                        | Pending::Conditional(..)
+                        | Pending::Windows { .. }
+                        | Pending::Panes { .. },
+                    )
                     | None => {}
                 }
                 if relist {
@@ -2597,10 +2619,31 @@ async fn keys(
                 continue;
             }
         };
+        // An interrupt waits for nothing: not for the pane's window to be
+        // confirmed, and not for the client's shared queue.
+        let nonblocking = delivery.as_ref().filter(|d| d.is_nonblocking());
+        if let Some(delivery) = nonblocking {
+            let ready = tokio::select! {
+                biased;
+                ready = confirmed(&shared, bound.epoch) => Some(ready),
+                () = std::future::ready(()) => None,
+            };
+            match ready {
+                Some(true) => {}
+                Some(false) => {
+                    bytes.zeroize();
+                    return;
+                }
+                None => {
+                    bytes.zeroize();
+                    delivery.skip_busy();
+                    continue;
+                }
+            }
         // The wait holds the bytes and no strong reference to the client, and
         // ends with the pane: input of a showing that ended before it was
         // confirmed is wiped, and the inputs behind it go with this task.
-        if !confirmed(&shared, bound.epoch).await {
+        } else if !confirmed(&shared, bound.epoch).await {
             bytes.zeroize();
             return;
         }
@@ -2617,11 +2660,34 @@ async fn keys(
                 bytes,
             }),
         };
-        let outgoing = match delivery {
-            Some(delivery) => Outgoing::Keys(command, delivery),
-            None => Outgoing::Command(command, None),
-        };
-        let _ = control.outgoing.send(outgoing).await;
+        match delivery {
+            Some(delivery) if delivery.is_nonblocking() => {
+                if let Err(full) = control
+                    .outgoing
+                    .try_send(Outgoing::Keys(command, delivery.clone()))
+                {
+                    let (mpsc::error::TrySendError::Full(Outgoing::Keys(mut command, _))
+                    | mpsc::error::TrySendError::Closed(Outgoing::Keys(mut command, _))) = full
+                    else {
+                        unreachable!("sent keys come back as keys");
+                    };
+                    wipe(&mut command);
+                    delivery.skip_busy();
+                }
+            }
+            Some(delivery) => {
+                let _ = control
+                    .outgoing
+                    .send(Outgoing::Keys(command, delivery))
+                    .await;
+            }
+            None => {
+                let _ = control
+                    .outgoing
+                    .send(Outgoing::Command(command, None))
+                    .await;
+            }
+        }
     }
 }
 

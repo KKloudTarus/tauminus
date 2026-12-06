@@ -9,6 +9,7 @@
 //! buffer is full. One task doing both would wait on itself after a paste
 //! larger than the window into a program that echoes it.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -16,8 +17,8 @@ use std::time::Duration;
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
 use tauminus_app::ports::{
-    ExecChannelStream, ExecCloseState, ExecEvent, TerminalEvent, TerminalInput, TerminalStream,
-    Terminator,
+    ExecChannelStream, ExecCloseState, ExecEvent, InputDelivery, TerminalEvent, TerminalInput,
+    TerminalStream, Terminator,
 };
 use tauminus_charset::Transcoder;
 use tauminus_domain::Encoding;
@@ -381,6 +382,10 @@ async fn forward_input(
     mut input: mpsc::Receiver<TerminalInput>,
     codec: Transcoder,
 ) {
+    // The largest packet the channel has offered. A conditional write goes
+    // out as one packet of up to this size, so the prompt decision covers
+    // every byte of an ordinary line.
+    let mut packet = writer.writable_packet_size().await;
     while let Some(message) = input.recv().await {
         let (message, delivery) = message.split_delivery();
         let bytes = match message {
@@ -400,29 +405,87 @@ async fn forward_input(
             TerminalInput::Pending(..) => unreachable!("delivery split above"),
         };
         if let Some(delivery) = delivery.as_ref().filter(|d| d.is_conditional()) {
-            // russh may wait on the remote window or channel capacity. A
-            // single-byte first send is ready only after that byte is handed
-            // off. Recheck on every wake; then send the rest normally.
-            if let Some((&first, rest)) = bytes.split_first() {
-                let first = writer.data_bytes(vec![first]);
-                tokio::pin!(first);
-                let sent =
-                    std::future::poll_fn(|cx| delivery.poll_start(|| first.as_mut().poll(cx)))
-                        .await;
-                match sent {
-                    None => continue,
-                    Some(Err(_)) => break,
-                    Some(Ok(())) => {}
-                }
-                if !rest.is_empty() && writer.data_bytes(rest.to_vec()).await.is_err() {
-                    break;
-                }
-            } else {
-                delivery.begin();
+            match hand_off(writer.as_ref(), delivery, &bytes, &mut packet).await {
+                Handed::Sent | Handed::Refused => {}
+                Handed::Broken => break,
             }
         } else if writer.data_bytes(bytes).await.is_err() {
             break;
         }
+    }
+}
+
+/// How often a conditional write that waits for window rechecks its prompt.
+const WINDOW_RETRY: Duration = Duration::from_millis(10);
+
+/// The two calls a conditional handoff makes on the channel.
+trait Link {
+    /// Bytes the channel can take in one packet now.
+    fn room(&self) -> impl Future<Output = usize> + Send;
+    fn send(&self, bytes: Vec<u8>) -> impl Future<Output = Result<(), russh::Error>> + Send;
+}
+
+impl Link for ChannelWriteHalf<Msg> {
+    fn room(&self) -> impl Future<Output = usize> + Send {
+        self.writable_packet_size()
+    }
+
+    fn send(&self, bytes: Vec<u8>) -> impl Future<Output = Result<(), russh::Error>> + Send {
+        self.data_bytes(bytes)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Handed {
+    Sent,
+    Refused,
+    Broken,
+}
+
+/// Hand a conditional write to the channel. The first packet, up to the
+/// largest packet seen, is sent only once the window can take all of it, so
+/// no prefix leaves while the rest waits; until then the prompt is rechecked
+/// every [`WINDOW_RETRY`]. An interrupt that finds no room is refused as busy.
+/// A refusal while russh still waits on its own queue drops a send that may
+/// have reserved window: at most one packet, only when the session queue is
+/// full.
+async fn hand_off<L: Link>(
+    link: &L,
+    delivery: &InputDelivery,
+    bytes: &[u8],
+    packet: &mut usize,
+) -> Handed {
+    if bytes.is_empty() {
+        delivery.begin();
+        return Handed::Sent;
+    }
+    loop {
+        let room = link.room().await;
+        *packet = (*packet).max(room);
+        let first = bytes.len().min((*packet).max(1));
+        if room >= first {
+            let message = link.send(bytes[..first].to_vec());
+            tokio::pin!(message);
+            let sent = std::future::poll_fn(|cx| {
+                delivery.poll_start(|| message.as_mut().poll(cx), Result::is_ok)
+            })
+            .await;
+            return match sent {
+                None => Handed::Refused,
+                Some(Err(_)) => Handed::Broken,
+                Some(Ok(())) => {
+                    if first < bytes.len() && link.send(bytes[first..].to_vec()).await.is_err() {
+                        Handed::Broken
+                    } else {
+                        Handed::Sent
+                    }
+                }
+            };
+        }
+        if !delivery.still_allowed() {
+            return Handed::Refused;
+        }
+        tokio::time::sleep(WINDOW_RETRY).await;
     }
 }
 
@@ -721,5 +784,127 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A channel whose window the test sets; sends are recorded.
+    #[derive(Default)]
+    struct FakeLink {
+        room: std::sync::atomic::AtomicUsize,
+        fail: AtomicBool,
+        sent: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl FakeLink {
+        fn with_room(room: usize) -> Self {
+            Self {
+                room: room.into(),
+                ..Self::default()
+            }
+        }
+
+        fn sent(&self) -> Vec<Vec<u8>> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl Link for FakeLink {
+        fn room(&self) -> impl Future<Output = usize> + Send {
+            ready(self.room.load(Ordering::SeqCst))
+        }
+
+        fn send(&self, bytes: Vec<u8>) -> impl Future<Output = Result<(), russh::Error>> + Send {
+            if self.fail.load(Ordering::SeqCst) {
+                return ready(Err(russh::Error::SendError));
+            }
+            self.sent.lock().unwrap().push(bytes);
+            ready(Ok(()))
+        }
+    }
+
+    fn allowed_for(checks: usize) -> impl Fn() -> bool + Send + 'static {
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        move || seen.fetch_add(1, Ordering::SeqCst) < checks
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_window_sends_no_prefix_and_rechecks_the_prompt() {
+        use tauminus_app::ports::TestOutcome;
+        // One byte of window for a five-byte line: nothing may leave until
+        // all of it fits, and the prompt changes while it waits.
+        let link = FakeLink::with_room(1);
+        let (delivery, outcome) = InputDelivery::for_test(false, allowed_for(3));
+        let mut packet = 5;
+        let handed = hand_off(&link, &delivery, b"ls\r\n!", &mut packet).await;
+        assert_eq!(handed, Handed::Refused);
+        assert_eq!(link.sent(), Vec::<Vec<u8>>::new());
+        drop(delivery);
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Refused));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_line_that_fits_goes_out_as_one_packet() {
+        use tauminus_app::ports::TestOutcome;
+        let link = FakeLink::with_room(64);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        let mut packet = 0;
+        let handed = hand_off(&link, &delivery, b"echo hi\r", &mut packet).await;
+        assert_eq!(handed, Handed::Sent);
+        assert_eq!(link.sent(), vec![b"echo hi\r".to_vec()]);
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Sent));
+        drop(delivery);
+        assert!(outcome.try_recv().is_err(), "reported once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_window_opening_later_sends_the_whole_line() {
+        let link = Arc::new(FakeLink::with_room(2));
+        let (delivery, _outcome) = InputDelivery::for_test(false, || true);
+        let opener = Arc::clone(&link);
+        tokio::spawn(async move {
+            tokio::time::sleep(WINDOW_RETRY * 3).await;
+            opener.room.store(64, Ordering::SeqCst);
+        });
+        let mut packet = 64;
+        let handed = hand_off(link.as_ref(), &delivery, b"make\r", &mut packet).await;
+        assert_eq!(handed, Handed::Sent);
+        assert_eq!(link.sent(), vec![b"make\r".to_vec()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_longer_write_sends_the_rest_after_the_first_packet() {
+        let link = FakeLink::with_room(4);
+        let (delivery, _outcome) = InputDelivery::for_test(false, || true);
+        let mut packet = 4;
+        let handed = hand_off(&link, &delivery, b"abcdefg", &mut packet).await;
+        assert_eq!(handed, Handed::Sent);
+        assert_eq!(link.sent(), vec![b"abcd".to_vec(), b"efg".to_vec()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupt_without_room_is_busy_at_once() {
+        use tauminus_app::ports::TestOutcome;
+        let link = FakeLink::with_room(0);
+        let (delivery, outcome) = InputDelivery::for_test(true, || true);
+        let mut packet = 32;
+        let started = tokio::time::Instant::now();
+        let handed = hand_off(&link, &delivery, b"\x03", &mut packet).await;
+        assert_eq!(handed, Handed::Refused);
+        assert_eq!(started.elapsed(), Duration::ZERO, "never waits");
+        assert_eq!(link.sent(), Vec::<Vec<u8>>::new());
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Busy));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_first_send_reports_the_target_failed() {
+        use tauminus_app::ports::TestOutcome;
+        let link = FakeLink::with_room(64);
+        link.fail.store(true, Ordering::SeqCst);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        let mut packet = 64;
+        let handed = hand_off(&link, &delivery, b"ls\r", &mut packet).await;
+        assert_eq!(handed, Handed::Broken);
+        drop(delivery);
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Failed));
+        assert!(outcome.try_recv().is_err(), "reported once");
     }
 }

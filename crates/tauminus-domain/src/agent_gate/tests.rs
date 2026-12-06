@@ -125,6 +125,11 @@ fn unknown_starting_stale_and_inferred_have_distinct_reasons() {
         Refusal::Starting,
         Refusal::Unknown,
         Refusal::Inferred,
+        Refusal::Busy,
+        Refusal::Gone,
+        Refusal::Changed,
+        Refusal::Withdrawn,
+        Refusal::Failed,
     ]
     .map(Refusal::reason);
     for (i, a) in reasons.iter().enumerate() {

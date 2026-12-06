@@ -1047,7 +1047,7 @@ async fn the_gate_refuses_unknown_and_stale_targets_with_distinct_reasons() {
         .agents
         .gate(&[SessionId::new(1), SessionId::new(2), SessionId::new(3)]);
 
-    assert!(gated.allowed.is_empty());
+    assert_eq!(gated.allowed, Vec::<SessionId>::new());
     let reasons: Vec<_> = gated
         .skipped
         .iter()
@@ -1101,7 +1101,7 @@ async fn an_automatic_interrupt_never_waits_for_queue_space() {
     assert_eq!(
         world
             .agents
-            .write_input(id, "\u{3}".into(), None)
+            .write_input(id, "\u{3}".into(), None, None)
             .await
             .unwrap()
             .unwrap_err()
@@ -1118,7 +1118,7 @@ async fn an_automatic_interrupt_never_waits_for_queue_space() {
     assert_eq!(
         world
             .agents
-            .write_input(id, "\u{3}".into(), None)
+            .write_input(id, "\u{3}".into(), None, None)
             .await
             .unwrap()
             .unwrap_err()
@@ -1136,7 +1136,7 @@ async fn an_automatic_interrupt_never_waits_for_queue_space() {
     }
     let skipped = world
         .agents
-        .write_input(id, "\u{3}".into(), None)
+        .write_input(id, "\u{3}".into(), None, None)
         .await
         .unwrap()
         .unwrap_err();
@@ -1146,9 +1146,10 @@ async fn an_automatic_interrupt_never_waits_for_queue_space() {
             matches!(input.at_writer().unwrap().0, crate::ports::TerminalInput::Text(s) if s == "manual")
         );
     }
-    let (result, input) = tokio::join!(world.agents.write_input(id, "\u{3}".into(), None), async {
-        receiver.recv().await.unwrap().at_writer().unwrap().0
-    });
+    let (result, input) = tokio::join!(
+        world.agents.write_input(id, "\u{3}".into(), None, None),
+        async { receiver.recv().await.unwrap().at_writer().unwrap().0 }
+    );
     assert_eq!(result.unwrap(), Ok(()));
     assert!(matches!(input, crate::ports::TerminalInput::Text(s) if s == "\u{3}"));
 }
@@ -1204,7 +1205,7 @@ async fn a_confirmed_answer_refuses_a_new_prompt_at_the_held_writer() {
     let prior = input.recv().await.unwrap().at_writer().unwrap();
     let writing = world
         .agents
-        .write_input(id, "old answer".into(), Some(&offer));
+        .write_input(id, "old answer".into(), Some(&offer), None);
     tokio::pin!(writing);
     let answer = tokio::select! {
         biased;
@@ -1217,13 +1218,13 @@ async fn a_confirmed_answer_refuses_a_new_prompt_at_the_held_writer() {
     // SSH can have dequeued the answer while its channel still has no window.
     assert!(
         delivery
-            .poll_start(|| std::task::Poll::<()>::Pending)
+            .poll_start(|| std::task::Poll::<()>::Pending, |()| false)
             .is_pending()
     );
     world.agents.journal(&web, hook(1, 3, HookReport::Working));
     world.agents.journal(&web, hook(1, 4, prompt));
     assert_eq!(
-        delivery.poll_start::<()>(|| panic!("old answer reached the writer")),
+        delivery.poll_start::<()>(|| panic!("old answer reached the writer"), |()| true),
         std::task::Poll::Ready(None)
     );
     assert_eq!(
@@ -1231,6 +1232,26 @@ async fn a_confirmed_answer_refuses_a_new_prompt_at_the_held_writer() {
         Refusal::Changed
     );
     assert!(input.try_recv().is_err());
+}
+
+/// The confirmation offered for `id`'s current prompt.
+fn offered(world: &World, id: SessionId) -> InputConfirmation {
+    world
+        .agents
+        .gate_input(id, None)
+        .unwrap_err()
+        .confirmation
+        .unwrap()
+}
+
+/// Why `id` refuses input confirmed with `offer`.
+fn refusal_with(world: &World, id: SessionId, offer: &InputConfirmation) -> Refusal {
+    world
+        .agents
+        .gate_input(id, Some(offer))
+        .unwrap_err()
+        .skip
+        .refusal
 }
 
 #[tokio::test]
@@ -1253,55 +1274,33 @@ async fn a_confirmation_allows_exactly_one_send_to_that_session() {
         &web,
         hook(1, 2, HookReport::NeedsInput(Some(InputKind::Permission))),
     );
-    let offer = world
-        .agents
-        .gate_input(first, None)
-        .unwrap_err()
-        .confirmation
-        .unwrap();
+    let offer = offered(&world, first);
     assert_eq!(offer.key, waiting);
     let blocked = world
         .agents
-        .write_input(first, "unexpected".into(), None)
+        .write_input(first, "unexpected".into(), None, None)
         .await
         .unwrap()
         .unwrap_err();
     assert_eq!(blocked.skip.refusal, Refusal::NeedsInput);
     assert!(receiver.try_recv().is_err());
-    assert_eq!(
-        world
-            .agents
-            .gate_input(second, Some(&offer))
-            .unwrap_err()
-            .skip
-            .refusal,
-        Refusal::Changed
-    );
+    assert_eq!(refusal_with(&world, second, &offer), Refusal::Changed);
     assert_eq!(world.agents.gate_input(first, Some(&offer)), Ok(()));
     // Concurrent callers race the same offer; only one may enqueue.
     let (left, right, input) = tokio::join!(
-        world.agents.write_input(first, "one".into(), Some(&offer)),
-        world.agents.write_input(first, "two".into(), Some(&offer)),
+        world
+            .agents
+            .write_input(first, "one".into(), Some(&offer), None),
+        world
+            .agents
+            .write_input(first, "two".into(), Some(&offer), None),
         async { receiver.recv().await.unwrap().at_writer().unwrap().0 }
     );
     assert_ne!(left.unwrap().is_ok(), right.unwrap().is_ok());
     assert!(matches!(input, crate::ports::TerminalInput::Text(_)));
     assert!(receiver.try_recv().is_err());
-    assert_eq!(
-        world
-            .agents
-            .gate_input(first, Some(&offer))
-            .unwrap_err()
-            .skip
-            .refusal,
-        Refusal::Changed
-    );
-    let next = world
-        .agents
-        .gate_input(first, None)
-        .unwrap_err()
-        .confirmation
-        .unwrap();
+    assert_eq!(refusal_with(&world, first, &offer), Refusal::Changed);
+    let next = offered(&world, first);
     world.agents.journal(&web, hook(1, 3, HookReport::Working));
     let changed = world.agents.gate_input(first, Some(&next)).unwrap_err();
     assert_eq!(changed.skip.refusal, Refusal::Changed);
@@ -1309,19 +1308,14 @@ async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     world
         .agents
         .journal(&web, hook(1, 4, HookReport::NeedsInput(None)));
-    let question = world
-        .agents
-        .gate_input(first, None)
-        .unwrap_err()
-        .confirmation
-        .unwrap();
+    let question = offered(&world, first);
     world.agents.journal(
         &web,
         hook(1, 5, HookReport::NeedsInput(Some(InputKind::Permission))),
     );
     let changed = world
         .agents
-        .write_input(first, "outdated".into(), Some(&question))
+        .write_input(first, "outdated".into(), Some(&question), None)
         .await
         .unwrap()
         .unwrap_err();
@@ -1333,15 +1327,7 @@ async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     assert_eq!(stale.skip.refusal, Refusal::Changed);
     assert!(stale.confirmation.is_none());
     world.sessions.close(first).unwrap();
-    assert_eq!(
-        world
-            .agents
-            .gate_input(first, Some(&latest))
-            .unwrap_err()
-            .skip
-            .refusal,
-        Refusal::Gone
-    );
+    assert_eq!(refusal_with(&world, first, &latest), Refusal::Gone);
 }
 
 #[tokio::test]
@@ -3713,5 +3699,110 @@ mod follower_identity {
         new.abort();
         let _ = new.await;
         assert!(!row(&world.agents, &key).tracking.process);
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawn_write_held_at_the_writer_is_refused_before_any_byte() {
+    let world = world();
+    let (id, _keep, mut receiver) = gate_stream_with_input(&world, false);
+    let writing = world
+        .agents
+        .write_input(id, "make deploy\r".into(), None, Some("lease-1"));
+    tokio::pin!(writing);
+    let message = tokio::select! {
+        biased;
+        result = &mut writing => panic!("returned before handoff: {result:?}"),
+        message = receiver.recv() => message.unwrap(),
+    };
+    let (_, delivery) = message.split_delivery();
+    let delivery = delivery.unwrap();
+    // The writer waits for capacity; the broadcast group changes meanwhile.
+    assert!(
+        delivery
+            .poll_start(|| std::task::Poll::<()>::Pending, |()| false)
+            .is_pending()
+    );
+    world.agents.withdraw_input(id, "lease-1");
+    assert_eq!(
+        delivery.poll_start::<()>(|| panic!("withdrawn write reached the writer"), |()| true),
+        std::task::Poll::Ready(None)
+    );
+    assert_eq!(
+        writing.await.unwrap().unwrap_err().skip.refusal,
+        Refusal::Withdrawn
+    );
+}
+
+#[tokio::test]
+async fn a_withdrawal_that_arrives_first_refuses_its_write() {
+    let world = world();
+    let (id, _keep, mut receiver) = gate_stream_with_input(&world, false);
+    world.agents.withdraw_input(id, "early");
+    let refused = world
+        .agents
+        .write_input(id, "ls\r".into(), None, Some("early"))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::Withdrawn);
+    assert!(receiver.try_recv().is_err());
+    // Another lease on the same session is not affected. The writer takes
+    // it, and dropping its delivery reports it sent.
+    let (result, input) = tokio::join!(
+        world
+            .agents
+            .write_input(id, "pwd\r".into(), None, Some("other")),
+        async { receiver.recv().await.unwrap().at_writer().unwrap().0 }
+    );
+    assert!(matches!(input, crate::ports::TerminalInput::Text(_)));
+    assert_eq!(result.unwrap(), Ok(()));
+}
+
+#[tokio::test]
+async fn a_first_write_that_fails_or_takes_nothing_is_reported_as_failed() {
+    for first in [Err(()), Ok(0_usize)] {
+        let world = world();
+        let (id, _keep, mut receiver) = gate_stream_with_input(&world, false);
+        let (result, ()) = tokio::join!(
+            world.agents.write_input(id, "ls\r".into(), None, None),
+            async {
+                let (_, delivery) = receiver.recv().await.unwrap().split_delivery();
+                let delivery = delivery.unwrap();
+                let handed = delivery.poll_start(
+                    || std::task::Poll::Ready(first),
+                    |written| matches!(written, Ok(n) if *n > 0),
+                );
+                assert_eq!(handed, std::task::Poll::Ready(Some(first)));
+            }
+        );
+        assert_eq!(
+            result.unwrap().unwrap_err().skip.refusal,
+            Refusal::Failed,
+            "{first:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_blocking_writer_that_fails_reports_failed_and_one_that_writes_reports_sent() {
+    for fails in [true, false] {
+        let world = world();
+        let (id, _keep, mut receiver) = gate_stream_with_input(&world, false);
+        let (result, ()) = tokio::join!(
+            world.agents.write_input(id, "ls\r".into(), None, None),
+            async {
+                let (_, delivery) = receiver.recv().await.unwrap().at_writer().unwrap();
+                if fails {
+                    delivery.unwrap().failed();
+                }
+            }
+        );
+        let result = result.unwrap();
+        if fails {
+            assert_eq!(result.unwrap_err().skip.refusal, Refusal::Failed);
+        } else {
+            assert_eq!(result, Ok(()));
+        }
     }
 }

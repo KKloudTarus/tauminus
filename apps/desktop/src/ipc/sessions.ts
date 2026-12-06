@@ -241,11 +241,20 @@ export interface SessionEvents {
 export interface TerminalSession {
   readonly id: number;
   write(data: string): Promise<void>;
-  /** Checks the current prompt and admits automatic input in one native operation. */
+  /**
+   * Checks the current prompt and admits automatic input in one native
+   * operation. `lease` names the write for {@link withdrawAutomatic}.
+   */
   writeAutomatic?(
     data: string,
     confirmed: AgentInputConfirmationView | null,
+    lease?: string,
   ): Promise<AgentInputGateView>;
+  /**
+   * The target changed while the write named `lease` waits for its writer:
+   * it is refused unless its first byte has already left.
+   */
+  withdrawAutomatic?(lease: string): Promise<void>;
   /** Bytes that are not valid UTF-8, such as legacy mouse reports. */
   writeBytes(data: Uint8Array): Promise<void>;
   resize(size: GridSize): Promise<void>;
@@ -413,7 +422,9 @@ export const tauriSessions: SessionClient = {
     return {
       id,
       write: (data) => done(commands.sessionWrite(id, data)),
-      writeAutomatic: (data, confirmed) => unwrap(commands.agentWriteInput(id, data, confirmed)),
+      writeAutomatic: (data, confirmed, lease) =>
+        unwrap(commands.agentWriteInput(id, data, confirmed, lease ?? null)),
+      withdrawAutomatic: (lease) => commands.agentWithdrawInput(id, lease),
       writeBytes: (data) => done(commands.sessionWriteBytes(id, [...data])),
       resize: (next) => done(commands.sessionResize(id, next)),
       acknowledge: (bytes) => done(commands.sessionAcknowledge(id, bytes)),
