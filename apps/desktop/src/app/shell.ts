@@ -1598,7 +1598,7 @@ export class AppShell {
   }
 
   /**
-   * Opens `hosts` in a new tab, one pane each, broadcasting together, and
+   * Opens `hosts` in a new tab, one pane each, and
    * types the snippet into each once its session is up and its startup
    * snippets typed. A host that cannot connect is left out and named.
    */
@@ -1642,7 +1642,6 @@ export class AppShell {
     }
     // One notice: each would replace the one before.
     if (unable.length > 0) this.hosts.notify(`Not run on ${unable.join(", ")}`);
-    this.broadcast.set(panes);
     for (const pane of panes) {
       const controller = this.workspace.terminal(pane);
       if (!controller) continue;
