@@ -516,7 +516,8 @@ export const commands = {
 	/**
 	 *  Imports hosts from `kind`: from the file or folder the user picks, or
 	 *  for [`ImportKind::Putty`] from PuTTY's own store. `None` when the user
-	 *  picked nothing.
+	 *  picked nothing. The read and the save after the pick take at most
+	 *  [`IMPORT_LIMIT`] (see [`import_read`]).
 	 */
 	hostsImportFrom: (kind: ImportKind) => typedError<{
 	added: number,
@@ -528,6 +529,12 @@ export const commands = {
 	skippedCount: number,
 	skipped: SkippedHost[],
 	view: HostsView,
+	/**
+	 *  Set when a timed import's write could not be confirmed durable, as
+	 *  a file import's can: the hosts are saved and shown, and may be lost
+	 *  after a crash. `~/.ssh/config` carries it beside the result instead.
+	 */
+	durabilityWarning: string | null,
 } | null, CommandError>(__TAURI_INVOKE("hosts_import_from", { kind })),
 	/**
 	 *  Lists a cloud account through its CLI and shows what an import would
@@ -1994,6 +2001,12 @@ export type ImportResult = {
 	skippedCount: number,
 	skipped: SkippedHost[],
 	view: HostsView,
+	/**
+	 *  Set when a timed import's write could not be confirmed durable, as
+	 *  a file import's can: the hosts are saved and shown, and may be lost
+	 *  after a crash. `~/.ssh/config` carries it beside the result instead.
+	 */
+	durabilityWarning: string | null,
 };
 
 export type ImportSettlement = { kind: "complete"; done: SshConfigImported } | { kind: "failed"; error: CommandError };

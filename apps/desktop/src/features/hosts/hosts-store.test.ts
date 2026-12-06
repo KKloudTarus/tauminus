@@ -255,6 +255,7 @@ describe("HostsStore", () => {
         skipped: listed,
         skippedCount: 60,
         view: await client.list(),
+        durabilityWarning: null,
       }),
     });
     await store.load();

@@ -71,6 +71,7 @@ export function importNotice(result: ImportResult, from: string): string {
   const unlisted = skipped - result.skipped.length;
   const listed = result.skipped.map((s) => `${s.alias} (${s.reason})`).join(", ");
   return (
+    (result.durabilityWarning ? `${result.durabilityWarning} ` : "") +
     `Imported ${result.added} ${result.added === 1 ? "host" : "hosts"} from ${from}` +
     (skipped > 0 ? `; skipped ${skipped}: ${listed}` : "") +
     (unlisted > 0 ? `, and ${unlisted} more` : "")
@@ -331,14 +332,21 @@ export class HostsStore {
 
   /**
    * Imports from another client's file, which the backend asks the user
-   * for; picking nothing changes nothing and gives `null`.
+   * for; picking nothing changes nothing and gives `null`. A `detached`
+   * import keeps its progress and result here, as `backgroundImport`, so
+   * Add host can close while it runs: a file on a stalled mount must not
+   * keep the dialog open, and the backend ends the import by its deadline.
    */
-  async importFrom(kind: ImportKind): Promise<ImportResult | null> {
+  async importFrom(kind: ImportKind, detached = false): Promise<ImportResult | null> {
     const from = IMPORT_SOURCES[kind] ?? kind;
-    return this.#importOther(from, async () => {
-      const result = await this.#client.importFrom(kind);
-      return result && { result, notice: importNotice(result, from) };
-    });
+    return this.#importOther(
+      from,
+      async () => {
+        const result = await this.#client.importFrom(kind);
+        return result && { result, notice: importNotice(result, from) };
+      },
+      detached,
+    );
   }
 
   /** What importing a cloud account would do, as its CLI lists it now. */
@@ -366,10 +374,12 @@ export class HostsStore {
   async #importOther(
     from: string,
     write: () => Promise<{ result: ImportResult; notice: string } | null>,
+    detached = false,
   ): Promise<ImportResult | null> {
     if (this.#state.backgroundImport?.kind === "pending")
       throw new Error("Another import is still running");
-    const background = this.#state.sshImport?.kind === "finalizing";
+    const finalizing = this.#state.sshImport?.kind === "finalizing";
+    const background = finalizing || detached;
     if (background || this.#state.backgroundImport) {
       this.#set({
         ...this.#state,
@@ -385,13 +395,12 @@ export class HostsStore {
         return null;
       }
       const { result, notice } = done;
-      if (background) {
-        this.#set({
-          ...this.#state,
-          notice,
-          backgroundImport: { kind: "report", text: notice, partial: result.skippedCount > 0 },
-        });
+      const report = { kind: "report", text: notice, partial: result.skippedCount > 0 } as const;
+      if (finalizing) {
+        this.#set({ ...this.#state, notice, backgroundImport: report });
         void this.#loadView();
+      } else if (detached) {
+        this.#setView(result.view, { notice, backgroundImport: report });
       } else {
         this.#setView(result.view, { notice });
       }

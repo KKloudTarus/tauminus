@@ -807,6 +807,51 @@ describe("File or cloud", () => {
     await expect.element(page.getByRole("status")).not.toBeInTheDocument();
   });
 
+  it("closes while a file read hangs, and reports the import's time-out after", async () => {
+    let expire!: () => void;
+    const expired = new Promise<void>((resolve) => {
+      expire = resolve;
+    });
+    let reads = 0;
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        // A file on a stalled mount: the backend fails the import at its
+        // deadline, with nothing saved.
+        async importFrom() {
+          reads += 1;
+          await expired;
+          throw new Error("the import took longer than 30 s: nothing was saved");
+        },
+      }),
+    });
+    const first = await open(made, { mode: "fileOrCloud" });
+    const source = page.getByRole("button", { name: "A CSV file…" });
+    await source.click();
+    await expect.poll(() => reads).toBe(1);
+    await expect.element(page.getByText(/You can close this dialog/)).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Done", exact: true }))
+      .not.toHaveAttribute("aria-disabled", "true");
+    await userEvent.keyboard("{Escape}");
+    expect(made.closed).toEqual(["closed"]);
+    await first.unmount();
+    // Reopened while it runs: no second import starts.
+    const reopened = await open(made, { mode: "fileOrCloud" });
+    await expect.element(source).toHaveAttribute("aria-disabled", "true");
+    await page.getByRole("button", { name: "Done", exact: true }).click();
+    expect(made.closed).toEqual(["closed", "closed"]);
+    await reopened.unmount();
+    expire();
+    await expect.poll(() => made.app.hosts.getSnapshot().backgroundImport?.kind).toBe("failed");
+    expect(made.app.hosts.getSnapshot().notice).toMatch(/nothing was saved/);
+    await open(made, { mode: "fileOrCloud" });
+    await expect.element(page.getByText(/nothing was saved/)).toBeVisible();
+    await expect.element(source).not.toHaveAttribute("aria-disabled", "true");
+    expect(savedHosts(made)).toEqual([]);
+    expect(reads).toBe(1);
+  });
+
   it("shows every list a cloud preview has, saves nothing until accepted, and sets no prod tag", async () => {
     const made = await setup({
       saved: [{ label: "old-web", address: "198.51.100.1", tags: ["cloud-gone"], settings: {} }],

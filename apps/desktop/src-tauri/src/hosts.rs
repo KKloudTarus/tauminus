@@ -361,6 +361,10 @@ pub(crate) struct ImportResult {
     pub(crate) skipped_count: u32,
     pub(crate) skipped: Vec<SkippedHost>,
     pub(crate) view: HostsView,
+    /// Set when a timed import's write could not be confirmed durable, as
+    /// a file import's can: the hosts are saved and shown, and may be lost
+    /// after a crash. `~/.ssh/config` carries it beside the result instead.
+    pub(crate) durability_warning: Option<String>,
 }
 
 impl From<HostBookError> for CommandError {
@@ -1337,6 +1341,7 @@ pub(crate) fn import_result_listing(
         }
     };
     let skipped_count = u32::try_from(report.skipped.len()).unwrap_or(u32::MAX);
+    let durability_warning = report.durability_warning;
     let skipped: Vec<SkippedHost> = report
         .skipped
         .into_iter()
@@ -1351,6 +1356,7 @@ pub(crate) fn import_result_listing(
         skipped_count,
         skipped,
         view: view(inventory),
+        durability_warning,
     }
 }
 

@@ -949,6 +949,26 @@ impl HostBook {
             .await
     }
 
+    /// As [`HostBook::import`], by `deadline`, with the rules of
+    /// [`HostBook::import_entries_by`]: past it before the rename, nothing
+    /// is saved and the import fails with [`HostBookError::TimedOut`].
+    pub async fn import_by(
+        &self,
+        source: &dyn SshConfigSource,
+        deadline: impl Into<ImportDeadline>,
+    ) -> Result<(ImportReport, Inventory), HostBookError> {
+        let deadline = deadline.into();
+        let entries = tokio::time::timeout_at(deadline.at, source.hosts())
+            .await
+            .map_err(|_| HostBookError::TimedOut)?
+            .map_err(|error| HostBookError::Config {
+                what: source.what().to_owned(),
+                error,
+            })?;
+        self.add_entries(source.group(), entries, Repeats::Name, Some(deadline))
+            .await
+    }
+
     /// What importing each of `entries` would do, in their order (spec
     /// 4.4-R2): the checks [`HostBook::import_entries`] makes, against the
     /// hosts as the store holds them now (see [`HostBook::saved_now`]).

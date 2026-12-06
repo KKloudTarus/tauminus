@@ -101,7 +101,8 @@ export function useFileOrCloudImport({
     setBusy(`Importing from ${IMPORT_SOURCES[kind]}…`);
     setFile(undefined);
     try {
-      const result = await store.importFrom(kind);
+      // Detached: Done, Close and Escape work while it runs (#130).
+      const result = await store.importFrom(kind, true);
       // Picking nothing changes nothing.
       if (result && alive.current) {
         setFile({

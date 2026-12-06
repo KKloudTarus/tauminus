@@ -399,7 +399,13 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
         saveHost({ ...entry, group: group.id, settings: {}, forwards: [] }, false);
         added += 1;
       }
-      return { added, skipped, skippedCount: skipped.length, view: view() };
+      return {
+        added,
+        skipped,
+        skippedCount: skipped.length,
+        view: view(),
+        durabilityWarning: null,
+      };
     },
     cloudPreview: async (ask) => {
       if (ask.scope === "broken") {
@@ -453,7 +459,7 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
         moved: 0,
         back: 0,
         gone: 0,
-        result: { added, skipped, skippedCount: 1, view: view() },
+        result: { added, skipped, skippedCount: 1, view: view(), durabilityWarning: null },
       };
     },
     sshConfigPreview: async () => {
@@ -510,7 +516,13 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
         added += 1;
       }
       return {
-        result: { added, skipped, skippedCount: skipped.length, view: view() },
+        result: {
+          added,
+          skipped,
+          skippedCount: skipped.length,
+          view: view(),
+          durabilityWarning: null,
+        },
         preview: configPreview(token),
         durabilityWarning: null,
       };
