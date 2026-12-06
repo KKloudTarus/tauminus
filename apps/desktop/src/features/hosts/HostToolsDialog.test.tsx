@@ -736,6 +736,34 @@ describe("Host tools edit form", () => {
     });
   });
 
+  it("keeps what a host inherited when its group is deleted from the host form", async () => {
+    const client = fakeHosts();
+    const guard = { enabled: true, allow: [], deny: ["reboot"] };
+    await client.saveGroup({ name: "ops", settings: { port: 2222, user: "ops", guard } });
+    const group = (await client.list()).groups[0]!.id;
+    await client.saveHost({ label: "db", address: "db.lan", group });
+    const { screen, hosts, groups, left } = await open(client, { host: "db" });
+    const user = screen.getByRole("textbox", { name: /^User/u });
+    await user.fill("me");
+    await screen.getByRole("button", { name: "Edit group" }).click();
+    await screen.getByRole("button", { name: "Delete" }).click();
+    await screen.getByRole("button", { name: "Confirm delete" }).click();
+    await expect.poll(groups).toEqual([]);
+    // The delete copied port and guard onto the host; the draft takes them,
+    // and the user typed before stays.
+    await expect.element(screen.getByLabelText("Port", { exact: true })).toHaveValue("2222");
+    await expect.element(screen.getByRole("combobox", { name: "Group" })).toHaveValue("");
+    await expect.element(user).toHaveValue("me");
+    await screen.getByRole("textbox", { name: "Notes" }).fill("moved");
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.poll(left).toBe(true);
+    const saved = hosts()[0]!;
+    expect(saved.settings).toMatchObject({ port: 2222, user: "me", guard });
+    expect(saved.guarded).toBe(true);
+    expect(saved.group).toBeNull();
+    expect(saved.notes).toBe("moved");
+  });
+
   it.each(["save", "delete"] as const)(
     "leaves a newer host draft open when an earlier group %s resolves",
     async (operation) => {

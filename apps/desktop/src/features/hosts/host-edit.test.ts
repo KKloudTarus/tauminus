@@ -3,21 +3,24 @@
 
 import { describe, expect, it } from "vitest";
 
-import type { ForwardSpec } from "@/ipc/index.ts";
+import type { ForwardSpec, HostView } from "@/ipc/index.ts";
 
 import { newRow, ruleRow } from "@/features/forwards/rules.ts";
 
 import {
   type HostDraft,
+  changedFields,
   envEntry,
   envList,
   guardFields,
+  hostFields,
   hostFieldsFor,
   identityAgentProblem,
   keyFilesProblem,
   mergedEnvProblem,
   patternsProblem,
   problemsOf,
+  rebased,
   savedForwards,
   sessionFields,
   sessionSettingsFor,
@@ -468,5 +471,56 @@ describe("mergedEnvProblem", () => {
       "At most 32 environment variables with those its groups set: this host would get 33",
     );
     expect(mergedEnvProblem([], [])).toBeUndefined();
+  });
+});
+
+/** A saved host in group `ops` with `settings`, and `extra` over the rest. */
+const savedHost = (settings: HostView["settings"], extra: Partial<HostView> = {}): HostView => ({
+  id: "h1",
+  label: "db",
+  address: "db.lan",
+  protocol: "ssh",
+  group: "ops",
+  tags: [],
+  notes: "",
+  favourite: false,
+  target: null,
+  problem: null,
+  guarded: false,
+  forwardsAgent: false,
+  forwards: [],
+  startup: [],
+  settings,
+  ...extra,
+});
+
+describe("rebased", () => {
+  it("moves untouched fields onto the saved host and keeps the changed ones", () => {
+    const before = hostFields(savedHost({}));
+    const after = hostFields(
+      savedHost(
+        { port: 2222, user: "ops", guard: { enabled: true, allow: [], deny: ["reboot"] } },
+        { group: null },
+      ),
+    );
+    const draft = { ...before, user: "me", notes: "typed" };
+    const next = rebased(draft, before, after);
+    expect(next.port).toBe("2222");
+    expect(next.guard).toEqual({ enabled: "on", allow: "", deny: "reboot" });
+    expect(next.group).toBe("");
+    expect(next.user).toBe("me");
+    expect(next.notes).toBe("typed");
+    expect(changedFields(next, after)).toEqual(["user", "notes"]);
+  });
+
+  it("keeps forward rules as they are when the person left them alone", () => {
+    const forwards: ForwardSpec[] = [
+      { id: "f1", label: "web", kind: "local", bind: "loopback", port: 8080, autoStart: false },
+    ];
+    const before = hostFields(savedHost({}, { forwards }));
+    const after = hostFields(savedHost({ port: 2222 }, { forwards }));
+    const next = rebased(before, before, after);
+    expect(next.rules).toBe(after.rules);
+    expect(changedFields(next, after)).toEqual([]);
   });
 });

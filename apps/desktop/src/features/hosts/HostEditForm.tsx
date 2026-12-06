@@ -13,12 +13,13 @@ import type {
 } from "@/ipc/index.ts";
 
 import { ForwardFields } from "@/features/forwards/ForwardFields.tsx";
-import { type RuleError, ruleRow, rulesToSave } from "@/features/forwards/rules.ts";
+import { type RuleError, rulesToSave } from "@/features/forwards/rules.ts";
 
 import { hostOf } from "./add-host.ts";
 import {
   ENCODINGS,
   type GuardFieldsState,
+  type HostFields,
   type ProblemField,
   type Problems,
   type SessionFieldsState,
@@ -28,9 +29,12 @@ import {
   groupPaths,
   guardChoice,
   guardFields,
+  changedFields,
   hostDraft,
+  hostFields,
   hostFieldsFor,
   inheritedConnection,
+  rebased,
   list,
   mergedEnvProblem,
   ownEnvNames,
@@ -44,6 +48,7 @@ import {
   withSession,
   withTriggers,
 } from "./host-edit.ts";
+import { useEditorRun } from "./editor-run.ts";
 import { type HostsStore, messageOf } from "./hosts-store.ts";
 
 const FIELD = "field";
@@ -111,41 +116,44 @@ export function HostForm({
   onCancel?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
 }) {
-  const [saved] = useState(() => hostDraft(host));
-  const [identity, setIdentity] = useState(saved.identity);
-  const [triggers, setTriggers] = useState<readonly string[]>(() => host.settings.triggers ?? []);
+  // The host as the draft started from it; deleting a group saves it again
+  // behind the form, and the draft then moves onto the new copy.
+  const [base, setBase] = useState(() => hostFields(host));
+  const [saved, setSaved] = useState(() => hostDraft(host));
+  const [identity, setIdentity] = useState(base.identity);
+  const [triggers, setTriggers] = useState(base.triggers);
   const { view } = store.getSnapshot();
-  const [label, setLabel] = useState(host.label ?? "");
-  const [address, setAddress] = useState(host.address ?? "");
-  const [protocol, setProtocol] = useState<ProtocolSpec>(host.protocol ?? "ssh");
-  const [user, setUser] = useState(saved.user);
-  const [portText, setPortText] = useState(host.settings.port?.toString() ?? "");
-  const [group, setGroup] = useState(host.group ?? "");
+  const [label, setLabel] = useState(base.label);
+  const [address, setAddress] = useState(base.address);
+  const [protocol, setProtocol] = useState<ProtocolSpec>(base.protocol);
+  const [user, setUser] = useState(base.user);
+  const [portText, setPortText] = useState(base.port);
+  const [group, setGroup] = useState(base.group);
   const [groupEditor, setGroupEditor] = useState<"new" | "edit">();
+  const groupRun = useEditorRun();
   const inherited = inheritedConnection(view.groups, group, identities);
-  const [tags, setTags] = useState(host.tags.join(", ") ?? "");
-  const [initialNotes] = useState(host.notes ?? "");
-  const [notes, setNotes] = useState(initialNotes);
-  const [jumps, setJumps] = useState(saved.jumps);
-  const [direct, setDirect] = useState(saved.direct);
-  const [identityFiles, setIdentityFiles] = useState(saved.identityFiles);
-  const [identityAgent, setIdentityAgent] = useState(saved.identityAgent);
-  const [guard, setGuard] = useState(() => guardFields(host.settings.guard));
-  const [session, setSession] = useState(saved.session);
-  const [rules, setRules] = useState(() => (host.forwards ?? []).map(ruleRow));
-  const [startup, setStartup] = useState(saved.startup);
+  const [tags, setTags] = useState(base.tags);
+  const [notes, setNotes] = useState(base.notes);
+  const [jumps, setJumps] = useState(base.jumps);
+  const [direct, setDirect] = useState(base.direct);
+  const [identityFiles, setIdentityFiles] = useState(base.identityFiles);
+  const [identityAgent, setIdentityAgent] = useState(base.identityAgent);
+  const [guard, setGuard] = useState(base.guard);
+  const [session, setSession] = useState(base.session);
+  const [rules, setRules] = useState(base.rules);
+  const [startup, setStartup] = useState(base.startup);
   const [error, setError] = useState<string | undefined>();
   const [forwardError, setForwardError] = useState<RuleError | undefined>();
   const check = useProblems();
   const shown = hostFieldsFor(protocol);
   const [saving, setSaving] = useState(false);
   const [groupDirty, setGroupDirty] = useState(false);
-  const draft = JSON.stringify([
+  const current: HostFields = {
     label,
     address,
     protocol,
     user,
-    portText,
+    port: portText,
     group,
     tags,
     notes,
@@ -159,12 +167,53 @@ export function HostForm({
     rules,
     startup,
     triggers,
-  ]);
-  const [initialDraft] = useState(draft);
-  useEffect(
-    () => onDirtyChange?.(groupDirty || draft !== initialDraft),
-    [draft, initialDraft, groupDirty, onDirtyChange],
-  );
+  };
+  const changed = changedFields(current, base).length > 0;
+  useEffect(() => onDirtyChange?.(groupDirty || changed), [changed, groupDirty, onDirtyChange]);
+
+  /** Puts `next` in the form, field by field. */
+  const show = (next: HostFields) => {
+    setLabel(next.label);
+    setAddress(next.address);
+    setProtocol(next.protocol);
+    setUser(next.user);
+    setPortText(next.port);
+    setGroup(next.group);
+    setTags(next.tags);
+    setNotes(next.notes);
+    setJumps(next.jumps);
+    setDirect(next.direct);
+    setIdentityFiles(next.identityFiles);
+    setIdentityAgent(next.identityAgent);
+    setIdentity(next.identity);
+    setGuard(next.guard);
+    setSession(next.session);
+    setRules(next.rules);
+    setStartup(next.startup);
+    setTriggers(next.triggers);
+  };
+
+  /**
+   * Back from the group form, with the group it saved if any. A group delete
+   * copies what the host inherited onto it, so the draft moves onto the host
+   * as saved now: each field left alone takes the saved value, each changed
+   * field keeps the change, and a chosen group that is gone falls back to
+   * "No group".
+   */
+  const backFromGroup = (savedGroup?: string) => {
+    groupRun.next();
+    setGroupEditor(undefined);
+    setGroupDirty(false);
+    const { view: now } = store.getSnapshot();
+    const persisted = now.hosts.find((item) => item.id === host.id);
+    const next = persisted ? rebased(current, base, hostFields(persisted)) : current;
+    const kept = now.groups.some((item) => item.id === next.group) ? next.group : "";
+    show({ ...next, group: savedGroup ?? kept });
+    if (persisted) {
+      setBase(hostFields(persisted));
+      setSaved(hostDraft(persisted));
+    }
+  };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -218,7 +267,7 @@ export function HostForm({
         protocol,
         group: group || null,
         tags: list(tags) ?? [],
-        ...(notes !== initialNotes ? { notes } : {}),
+        ...(notes !== base.notes ? { notes } : {}),
         settings: withTriggers(
           withGuard(
             withEdits(withOptions, {
@@ -245,6 +294,7 @@ export function HostForm({
   };
 
   if (groupEditor) {
+    const started = groupRun.run;
     return (
       <GroupForm
         store={store}
@@ -252,14 +302,11 @@ export function HostForm({
         identities={identities}
         highlightSets={highlightSets}
         titleId={titleId}
-        onSavedGroup={setGroup}
         onDirtyChange={setGroupDirty}
-        onDone={() => {
-          setGroupEditor(undefined);
-          setGroupDirty(false);
-          setGroup((selected) =>
-            store.getSnapshot().view.groups.some((item) => item.id === selected) ? selected : "",
-          );
+        onCancel={() => backFromGroup()}
+        onDone={(savedGroup) => {
+          // A save or delete that resolves after its group form closed leaves this draft be.
+          if (groupRun.current(started)) backFromGroup(savedGroup);
         }}
       />
     );
@@ -538,7 +585,6 @@ export function GroupForm({
   titleId,
   onDone,
   onCancel,
-  onSavedGroup,
   onDirtyChange,
 }: {
   store: HostsStore;
@@ -546,10 +592,10 @@ export function GroupForm({
   identities: readonly IdentityView[];
   highlightSets: readonly TriggerSetView[] | undefined;
   titleId: string;
-  onDone: () => void;
+  /** After a save, with the group's id, or after a delete. */
+  onDone: (saved?: string) => void;
   /** Leaves without saving; `onDone` when absent. */
   onCancel?: () => void;
-  onSavedGroup?: (id: string) => void;
   onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [identity, setIdentity] = useState(group?.settings.identity ?? "");
@@ -606,8 +652,7 @@ export function GroupForm({
           highlightSets ? triggers : undefined,
         ),
       });
-      onDone();
-      onSavedGroup?.(id);
+      onDone(id);
     } catch (failure) {
       setError(messageOf(failure));
       setSaving(false);
@@ -624,8 +669,8 @@ export function GroupForm({
       onSubmit={(event) => {
         void submit(event);
       }}
-      onCancel={onCancel ?? onDone}
-      onDelete={group ? () => store.deleteGroup(group.id).then(onDone) : undefined}
+      onCancel={onCancel ?? (() => onDone())}
+      onDelete={group ? () => store.deleteGroup(group.id).then(() => onDone()) : undefined}
       deleteNote="Its hosts and groups move up a level and keep their settings."
     >
       <Field label="Name" {...check.error("label")}>

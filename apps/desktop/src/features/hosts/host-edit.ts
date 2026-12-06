@@ -15,7 +15,7 @@ import type {
   SettingsSpec,
 } from "@/ipc/index.ts";
 
-import type { RuleRow } from "@/features/forwards/rules.ts";
+import { type RuleRow, ruleRow } from "@/features/forwards/rules.ts";
 import { isUserName } from "@/features/ssh/destination.ts";
 
 import {
@@ -562,6 +562,112 @@ export function hostDraft(host: HostView): HostDraft {
     identity: host.settings.identity ?? "",
     session: sessionFields(host.settings),
     startup: host.startup ?? [],
+  };
+}
+
+/** Every field the host form edits, as the form holds it. */
+export interface HostFields {
+  readonly label: string;
+  readonly address: string;
+  readonly protocol: ProtocolSpec;
+  readonly user: string;
+  readonly port: string;
+  readonly group: string;
+  readonly tags: string;
+  readonly notes: string;
+  readonly jumps: string;
+  readonly direct: boolean;
+  readonly identityFiles: string;
+  readonly identityAgent: string;
+  readonly identity: string;
+  readonly guard: GuardFieldsState;
+  readonly session: SessionFieldsState;
+  readonly rules: readonly RuleRow[];
+  readonly startup: readonly string[];
+  readonly triggers: readonly string[];
+}
+
+export function hostFields(host: HostView): HostFields {
+  const draft = hostDraft(host);
+  return {
+    label: host.label ?? "",
+    address: host.address ?? "",
+    protocol: host.protocol ?? "ssh",
+    user: draft.user,
+    port: host.settings.port?.toString() ?? "",
+    group: host.group ?? "",
+    tags: host.tags.join(", "),
+    notes: host.notes ?? "",
+    jumps: draft.jumps,
+    direct: draft.direct,
+    identityFiles: draft.identityFiles,
+    identityAgent: draft.identityAgent,
+    identity: draft.identity,
+    guard: guardFields(host.settings.guard),
+    session: draft.session,
+    rules: (host.forwards ?? []).map(ruleRow),
+    startup: draft.startup,
+    triggers: host.settings.triggers ?? [],
+  };
+}
+
+const HOST_FIELDS = [
+  "label",
+  "address",
+  "protocol",
+  "user",
+  "port",
+  "group",
+  "tags",
+  "notes",
+  "jumps",
+  "direct",
+  "identityFiles",
+  "identityAgent",
+  "identity",
+  "guard",
+  "session",
+  "rules",
+  "startup",
+  "triggers",
+] as const satisfies readonly (keyof HostFields)[];
+
+const sameField = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** The fields `draft` changed from `base`. O(n) in the size of the fields. */
+export function changedFields(draft: HostFields, base: HostFields): (keyof HostFields)[] {
+  return HOST_FIELDS.filter((key) => !sameField(draft[key], base[key]));
+}
+
+/**
+ * The draft over the host as saved again behind it, as deleting its group
+ * does when it copies what the host inherited onto it: a field the draft
+ * left as `before` takes the saved value, and a field the person changed
+ * keeps the change. O(n) in the size of the fields.
+ */
+export function rebased(draft: HostFields, before: HostFields, after: HostFields): HostFields {
+  const changed = new Set(changedFields(draft, before));
+  const pick = <K extends keyof HostFields>(key: K): HostFields[K] =>
+    changed.has(key) ? draft[key] : after[key];
+  return {
+    label: pick("label"),
+    address: pick("address"),
+    protocol: pick("protocol"),
+    user: pick("user"),
+    port: pick("port"),
+    group: pick("group"),
+    tags: pick("tags"),
+    notes: pick("notes"),
+    jumps: pick("jumps"),
+    direct: pick("direct"),
+    identityFiles: pick("identityFiles"),
+    identityAgent: pick("identityAgent"),
+    identity: pick("identity"),
+    guard: pick("guard"),
+    session: pick("session"),
+    rules: pick("rules"),
+    startup: pick("startup"),
+    triggers: pick("triggers"),
   };
 }
 
