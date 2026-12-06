@@ -15,16 +15,21 @@ import {
   type GuardSpec,
   type GuardVerdict,
   type HostInput,
+  type HostLoginView,
   type HostMoveResult,
   type HostMoveTarget,
+  type HostTestView,
   type HostView,
   type HostsView,
   type ImportKind,
   type ImportResult,
+  type KeyReplacementSpec,
+  type LinkLimitsSpec,
+  type LoginIdentityView,
   type SettingsSpec,
   commands,
 } from "./bindings.ts";
-import { SessionCommandError } from "./sessions.ts";
+import { type PromptHandler, SessionCommandError, promptChannel } from "./sessions.ts";
 
 export type {
   CloudAsk,
@@ -42,10 +47,15 @@ export type {
   HostInput,
   HostMoveResult,
   HostMoveTarget,
+  HostLoginView,
+  LoginIdentityView,
+  HostTestView,
   HostView,
   HostsView,
   ImportKind,
   ImportResult,
+  KeyReplacementSpec,
+  LinkLimitsSpec,
   SettingsSpec,
 };
 
@@ -54,6 +64,24 @@ export interface HostsClient {
   list(): Promise<HostsView>;
   saveHost(host: HostInput): Promise<HostsView>;
   setFavourite(id: string, favourite: boolean): Promise<HostsView>;
+  /**
+   * Signs in to `host` once, as it would be saved, and closes the
+   * connection; nothing is saved (spec 4.1-R5). Questions go to `ask`. A
+   * changed host key comes back as a result; `replace` names the key the
+   * user chose to replace it with.
+   */
+  test(
+    host: HostInput,
+    limits: LinkLimitsSpec | null,
+    replace: KeyReplacementSpec | null,
+    ask: PromptHandler,
+  ): Promise<HostTestView>;
+  /**
+   * Who `host` signs in as, resolved as it would be saved: its user, port
+   * and the vault identity that applies, without connecting. Nothing is
+   * saved.
+   */
+  login(host: HostInput): Promise<HostLoginView>;
   duplicateHost(id: string): Promise<HostsView>;
   deleteHost(id: string): Promise<HostsView>;
   moveHost(
@@ -101,6 +129,9 @@ export const tauriHosts: HostsClient = {
   list: () => unwrap(commands.hostsList()),
   saveHost: (host) => unwrap(commands.hostSave(host)),
   setFavourite: (id, favourite) => unwrap(commands.hostSetFavourite(id, favourite)),
+  test: (host, limits, replace, ask) =>
+    unwrap(commands.hostTest(host, limits, replace, promptChannel(ask))),
+  login: (host) => unwrap(commands.hostLogin(host)),
   duplicateHost: (id) => unwrap(commands.hostDuplicate(id)),
   deleteHost: (id) => unwrap(commands.hostDelete(id)),
   moveHost: (id, target, fallback) =>

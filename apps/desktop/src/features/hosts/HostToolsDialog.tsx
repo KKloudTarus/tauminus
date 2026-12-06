@@ -9,6 +9,7 @@ import type { AnswerSpec, HostLinkClient, PromptKind } from "@/ipc/index.ts";
 import { Dialog } from "@/design/Dialog.tsx";
 import type { InventoryView, PreflightClient } from "@/ipc/preflight.ts";
 
+import { AddHostDialog } from "./AddHostDialog.tsx";
 import { HostForm, inheritedConnection } from "./HostEditor.tsx";
 import { describeLink } from "./HostLinkStatus.tsx";
 import { isProd } from "./hosts-store.ts";
@@ -245,6 +246,21 @@ export function HostToolsDialog({
     }
   };
 
+  if (editing === "add") {
+    return (
+      <AddHostDialog
+        shell={shell}
+        identities={vault.identities}
+        inHostTools
+        onClose={finishEditing}
+        onSaved={(id) => {
+          setTag("");
+          setOnlyFavourites(false);
+          changeTarget(id);
+        }}
+      />
+    );
+  }
   return (
     <Dialog
       size="lg"
@@ -329,10 +345,10 @@ export function HostToolsDialog({
         )}
         <output>{connection}</output>
       </div>
-      {editing && (editing === "add" || host) ? (
+      {editing === "edit" && host ? (
         <HostForm
           store={shell.hosts}
-          host={editing === "edit" ? host : undefined}
+          host={host}
           identities={vault.identities}
           snippets={snippets?.loaded ? snippets.snippets : undefined}
           highlightSets={triggers?.loaded ? triggers.sets : undefined}

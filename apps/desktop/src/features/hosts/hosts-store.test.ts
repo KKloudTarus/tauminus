@@ -28,6 +28,60 @@ describe("HostsStore", () => {
     expect(store.groupName(store.getSnapshot().view.hosts[0]!)).toBe("");
   });
 
+  it.each(["delete", "rename", "clear favourite"] as const)(
+    "keeps the stored result of %s when an earlier favourite reply arrives last",
+    async (edit) => {
+      const backend = fakeHosts();
+      let release!: () => void;
+      let committed!: () => void;
+      const reply = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const wrote = new Promise<void>((resolve) => {
+        committed = resolve;
+      });
+      const store = new HostsStore({
+        ...backend,
+        async setFavourite(id, value) {
+          const snapshot = await backend.setFavourite(id, value);
+          if (value) {
+            committed();
+            await reply;
+          }
+          return snapshot;
+        },
+      });
+      const id = (await store.saveHost({
+        label: "Before",
+        address: "router.test",
+        notes: "keep",
+      }))!;
+      const first = store.setFavourite(id, true);
+      await wrote;
+      if (edit === "delete") await store.deleteHost(id);
+      else if (edit === "rename")
+        await store.saveHost({ id, label: "After", address: "router.test" });
+      else await store.setFavourite(id, false);
+      release();
+      await first;
+      const stored = await backend.list();
+      expect(store.getSnapshot().view).toEqual(stored);
+      expect(
+        stored.hosts.map(({ label, notes, favourite }) => ({ label, notes, favourite })),
+      ).toEqual(
+        edit === "delete"
+          ? []
+          : [
+              {
+                notes: "keep",
+                label: edit === "rename" ? "After" : "Before",
+                favourite: edit === "rename",
+              },
+            ],
+      );
+    },
+  );
+
   it("keeps the old list when a save fails", async () => {
     const client: HostsClient = {
       ...fakeHosts(),

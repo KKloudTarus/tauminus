@@ -235,7 +235,7 @@ describe("Terminal settings in the dialog", () => {
     expect(page.getByRole("dialog").elements()).toHaveLength(1);
     await tools.getByRole("button", { name: "Cancel" }).click();
     await tools.getByRole("button", { name: "Add host" }).click();
-    await expect.element(tools.getByRole("heading", { name: "New host" })).toBeVisible();
+    await expect.element(tools.getByRole("heading", { name: "Add host" })).toBeVisible();
     expect(page.getByRole("dialog").elements()).toHaveLength(1);
     await tools.getByRole("button", { name: "Cancel" }).click();
     await tools.getByRole("button", { name: "Close", exact: true }).click();
@@ -244,6 +244,30 @@ describe("Terminal settings in the dialog", () => {
     expect(terminal.buffer.active.viewportY).toBe(3);
     expect(stopTransfer).not.toHaveBeenCalled();
     expect(stopTunnel).not.toHaveBeenCalled();
+  });
+
+  it("verifies a new host inside Host tools and selects it after an explicit save", async () => {
+    const { app } = await start(async () => {});
+    app.openHostTools(null);
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    await tools.getByRole("button", { name: "Add host" }).click();
+    await tools.getByRole("textbox", { name: "Quick connect" }).fill("ops@prompt.test");
+    await tools.getByRole("button", { name: "Connect & check environment" }).click();
+    const steps = tools.getByRole("list", { name: "Add host steps" });
+    await expect
+      .element(steps.getByRole("listitem").filter({ hasText: "Verify identity" }))
+      .toHaveAttribute("aria-current", "step");
+    expect(page.getByRole("dialog").elements()).toHaveLength(1);
+    expect(app.hosts.getSnapshot().view.hosts.some((h) => h.address === "prompt.test")).toBe(false);
+    await tools.getByRole("button", { name: "Back" }).click();
+    await tools.getByRole("button", { name: "Save host" }).click();
+    const target = tools.getByRole("combobox", { name: "Target host" });
+    await vi.waitFor(() => {
+      const saved = app.hosts.getSnapshot().view.hosts.find((h) => h.address === "prompt.test");
+      expect(saved).toBeDefined();
+      expect(target.element()).toHaveValue(saved!.id);
+    });
+    expect(page.getByRole("dialog").elements()).toHaveLength(1);
   });
 
   it("keeps the foreground agent in the same terminal across Host tools", async () => {
