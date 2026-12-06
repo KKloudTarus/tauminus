@@ -51,10 +51,13 @@ async function setup({
   localShells,
   projectPath = "/srv/api",
   settings,
+  holdOpen,
 }: {
   localShells?: () => Promise<LocalShellView[]>;
   projectPath?: string;
   settings?: SettingsClient;
+  /** Opens wait for it before they reach the fake. */
+  holdOpen?: Promise<void>;
 } = {}): Promise<Setup> {
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "web", address: "web.test", tags: [] });
@@ -78,8 +81,20 @@ async function setup({
   });
   await projects.add({ host: saved.id, path: projectPath, name: "api" });
   const inventory = new FakeSessionInventory();
+  const sessions = fakeSessionsOver(projects);
   const app = new AppShell({
-    sessions: { ...fakeSessionsOver(projects), ...(localShells ? { localShells } : {}) },
+    sessions: {
+      ...sessions,
+      ...(localShells ? { localShells } : {}),
+      ...(holdOpen
+        ? {
+            open: async (...args: Parameters<SessionClient["open"]>) => {
+              await holdOpen;
+              return sessions.open(...args);
+            },
+          }
+        : {}),
+    },
     agents: () => Promise.resolve(fakeAgents),
     runtime: fakeRuntimeClient,
     inventory,
@@ -322,6 +337,27 @@ describe("TabStrip", () => {
     await page.getByRole("dialog").getByRole("button", { name: "End process" }).click();
     await expect.poll(() => app.workspace.getSnapshot().tabs.length).toBe(0);
     await vi.waitFor(() => expect(row()).toBeUndefined());
+  });
+
+  it("shows a plain agent tab as Starting while its open is pending", async () => {
+    let release!: () => void;
+    const holdOpen = new Promise<void>((done) => {
+      release = done;
+    });
+    const { app } = await setup({ holdOpen });
+    expect(app.openPlainAgent(codexHere, "Codex", "This computer").ok).toBe(true);
+    const id = app.workspace.activeTab!.id;
+    await show(app);
+    const status = () => document.getElementById(`tab-agent-status-${id}`);
+    await vi.waitFor(() => expect(status()?.textContent).toBe("Starting"));
+    const tab = app.workspace.getSnapshot().tabs.find((t) => t.id === id)!;
+    expect(app.workspace.terminal(tab.focused)?.getStatus().kind).toBe("starting");
+
+    release();
+    await running(app, id);
+    const spec = app.workspace.terminal(tab.focused)?.spec;
+    expect(spec?.kind === "plain-agent" && spec.key !== undefined).toBe(true);
+    expect(status()).not.toBeNull();
   });
 
   it("closes from the Close button to the tab it was opened from, else the last tab", async () => {

@@ -79,6 +79,9 @@ const MARKS: Record<
   },
 };
 
+/** A plain agent tab whose open has not returned its key yet. */
+const PENDING_AGENT = "pending";
+
 /** The origin marks: each kind its own shape, with its words as the name. */
 const ORIGIN_ICONS: Record<OriginKind, (props: IconProps) => React.ReactNode> = {
   plain: (props) => <span {...{ title: props["aria-label"] }}>PTY</span>,
@@ -329,10 +332,27 @@ function TabItem({
   // Read as plain values, so a render sees the change.
   const originKind = useSyncExternalStore(subscribeSpecs, () => originNow()?.kind);
   const originLabel = useSyncExternalStore(subscribeSpecs, () => originNow()?.label);
-  const agentSession = useSyncExternalStore(subscribeSpecs, () => {
+  // A plain agent has its key only once its open returns: until then it is
+  // Starting, and a pane whose open failed shows no agent status.
+  const subscribeAgent = useCallback(
+    (listener: () => void) => {
+      const stopSpecs = subscribeSpecs(listener);
+      const stopPanes = subscribePanes(listener);
+      return () => {
+        stopSpecs();
+        stopPanes();
+      };
+    },
+    [subscribeSpecs, subscribePanes],
+  );
+  const agentSession = useSyncExternalStore(subscribeAgent, () => {
     if (tab.kind !== "agent") return undefined;
-    const spec = workspace.terminal(tab.focused)?.spec;
-    if (spec?.kind === "plain-agent" && spec.key) return agentKeyId(spec.key);
+    const terminal = workspace.terminal(tab.focused);
+    const spec = terminal?.spec;
+    if (spec?.kind === "plain-agent") {
+      if (spec.key) return agentKeyId(spec.key);
+      return terminal?.getStatus().kind === "starting" ? PENDING_AGENT : undefined;
+    }
     return spec?.kind === "runtime" ? agentKeyId({ hostId: spec.hostId, ...spec.key }) : undefined;
   });
   const agentStatusId = `tab-agent-status-${tab.id}`;
@@ -450,13 +470,19 @@ function TabItem({
             className={cx("size-3.5 shrink-0", selected ? "text-accent" : "text-faint")}
           />
           <span className="min-w-0 flex-1 truncate">{name}</span>
-          {agentSession && (
-            <AgentTabStatus
-              key={agentSession}
-              agents={shell.agents}
-              session={agentSession}
-              id={agentStatusId}
-            />
+          {agentSession === PENDING_AGENT ? (
+            <span id={agentStatusId} className="shrink-0 text-xs text-muted">
+              Starting
+            </span>
+          ) : (
+            agentSession && (
+              <AgentTabStatus
+                key={agentSession}
+                agents={shell.agents}
+                session={agentSession}
+                id={agentStatusId}
+              />
+            )
           )}
           {origin && (
             <span
