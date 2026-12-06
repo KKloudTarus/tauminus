@@ -384,9 +384,12 @@ async fn forward_input(
 ) {
     while let Some(message) = input.recv().await {
         let (message, delivery) = message.split_delivery();
+        let whole = matches!(message, TerminalInput::ControlLine(_));
         let bytes = match message {
             TerminalInput::Text(text) => codec.encode(&text),
-            TerminalInput::Secret(secret) => codec.encode(&secret),
+            TerminalInput::Secret(secret) | TerminalInput::ControlLine(secret) => {
+                codec.encode(&secret)
+            }
             TerminalInput::Data(bytes) => bytes,
             TerminalInput::Resize(size) => {
                 if writer
@@ -401,7 +404,7 @@ async fn forward_input(
             TerminalInput::Pending(..) => unreachable!("delivery split above"),
         };
         if let Some(delivery) = delivery.as_ref().filter(|d| d.is_conditional()) {
-            match hand_off(writer.as_ref(), delivery, &bytes).await {
+            match hand_off(writer.as_ref(), delivery, &bytes, whole).await {
                 Handed::Sent | Handed::Refused => {}
                 Handed::Broken => break,
             }
@@ -411,9 +414,10 @@ async fn forward_input(
     }
 }
 
-/// The longest first line a conditional write hands off: russh's largest
-/// packet. Longer, the line could never go out in one packet, and is refused
-/// as failed.
+/// The most a conditional write hands off at its decision: russh's largest
+/// packet. A tmux control line longer than this could never go out in one
+/// packet, and is refused as failed; ordinary input sends this much first
+/// and the rest after it.
 const LONGEST_LINE: usize = 32_768;
 
 /// The two calls a conditional handoff makes on the channel.
@@ -449,15 +453,34 @@ fn first_line(bytes: &[u8]) -> usize {
         .map_or(bytes.len(), |end| end + 1)
 }
 
+/// The bytes a conditional write must hand to the channel in one packet at
+/// its decision, or `None` if no packet can hold them. A tmux control line
+/// (`whole`) goes whole. Ordinary input goes as its first line, or as one
+/// full packet of a line longer than that; the packets after it follow on
+/// the same decision.
+fn first_packet(bytes: &[u8], whole: bool) -> Option<usize> {
+    let line = first_line(bytes);
+    if whole {
+        (line <= LONGEST_LINE).then_some(line)
+    } else {
+        Some(line.min(LONGEST_LINE))
+    }
+}
+
 /// Hand a conditional write to the channel. It is decided before any russh
-/// call: allowed only if the window takes its whole first line in one packet
-/// now, and refused as busy otherwise, so no prefix of a line leaves on an
-/// old decision and a refusal spends no window. Only this task spends the
+/// call: allowed only if the window takes its [`first_packet`] now, and
+/// refused as busy otherwise, so no prefix of a line leaves on an old
+/// decision and a refusal spends no window. Only this task spends the
 /// window, which other tasks only grow, so the room read here still holds
-/// when the line is sent. Once allowed, the send is awaited to the end:
+/// when the packet is sent. Once allowed, the send is awaited to the end:
 /// russh takes the window before it waits for its own queue, and a dropped
 /// send would lose that window.
-async fn hand_off<L: Link>(link: &L, delivery: &InputDelivery, bytes: &[u8]) -> Handed {
+async fn hand_off<L: Link>(
+    link: &L,
+    delivery: &InputDelivery,
+    bytes: &[u8],
+    whole: bool,
+) -> Handed {
     /// Reports the first line as not sent unless it went out.
     struct Unsent<'a>(Option<&'a InputDelivery>);
     impl Drop for Unsent<'_> {
@@ -471,11 +494,10 @@ async fn hand_off<L: Link>(link: &L, delivery: &InputDelivery, bytes: &[u8]) -> 
         delivery.begin();
         return Handed::Sent;
     }
-    let first = first_line(bytes);
-    if first > LONGEST_LINE {
+    let Some(first) = first_packet(bytes, whole) else {
         let _ = delivery.poll_start(|| std::task::Poll::Ready(()), |()| false);
         return Handed::Refused;
-    }
+    };
     let room = link.room().await;
     if !delivery.begin_if(room >= first) {
         return Handed::Refused;
@@ -850,7 +872,7 @@ mod tests {
         let link = FakeLink::with_room(1);
         let (delivery, outcome) = InputDelivery::for_test(false, || true);
         let started = tokio::time::Instant::now();
-        let handed = hand_off(&link, &delivery, b"ls\r").await;
+        let handed = hand_off(&link, &delivery, b"ls\r", false).await;
         assert_eq!(handed, Handed::Refused);
         assert_eq!(started.elapsed(), Duration::ZERO, "never waits");
         assert_eq!(link.sent(), Vec::<Vec<u8>>::new());
@@ -867,11 +889,17 @@ mod tests {
         let command = b"send-keys -t %1 -H 79 0d\n";
         let link = FakeLink::with_room(4);
         let (delivery, outcome) = InputDelivery::for_test(false, || true);
-        assert_eq!(hand_off(&link, &delivery, command).await, Handed::Refused);
+        assert_eq!(
+            hand_off(&link, &delivery, command, true).await,
+            Handed::Refused
+        );
         assert_eq!(outcome.try_recv(), Ok(TestOutcome::Busy));
         link.window.store(64, Ordering::SeqCst);
         let (retry, outcome) = InputDelivery::for_test(false, || false);
-        assert_eq!(hand_off(&link, &retry, command).await, Handed::Refused);
+        assert_eq!(
+            hand_off(&link, &retry, command, true).await,
+            Handed::Refused
+        );
         assert_eq!(outcome.try_recv(), Ok(TestOutcome::Refused));
         assert_eq!(link.sent(), Vec::<Vec<u8>>::new());
         assert_eq!(link.window(), 64);
@@ -882,7 +910,7 @@ mod tests {
         use tauminus_app::ports::TestOutcome;
         let link = FakeLink::with_room(64);
         let (delivery, outcome) = InputDelivery::for_test(false, || true);
-        let handed = hand_off(&link, &delivery, b"echo hi\r").await;
+        let handed = hand_off(&link, &delivery, b"echo hi\r", false).await;
         assert_eq!(handed, Handed::Sent);
         assert_eq!(link.sent(), vec![b"echo hi\r".to_vec()]);
         drop(delivery);
@@ -894,7 +922,7 @@ mod tests {
     async fn the_rest_follows_once_the_first_line_went_out() {
         let link = FakeLink::with_room(3);
         let (delivery, _outcome) = InputDelivery::for_test(false, || true);
-        let handed = hand_off(&link, &delivery, b"ls\rpwd\r").await;
+        let handed = hand_off(&link, &delivery, b"ls\rpwd\r", false).await;
         assert_eq!(handed, Handed::Sent);
         assert_eq!(link.sent(), vec![b"ls\r".to_vec(), b"pwd\r".to_vec()]);
     }
@@ -906,11 +934,17 @@ mod tests {
         // russh call, so the byte is still there for the key typed next.
         let link = FakeLink::with_full_queue(1);
         let (delivery, outcome) = InputDelivery::for_test(true, || false);
-        assert_eq!(hand_off(&link, &delivery, b"\x03").await, Handed::Refused);
+        assert_eq!(
+            hand_off(&link, &delivery, b"\x03", false).await,
+            Handed::Refused
+        );
         assert_eq!(outcome.try_recv(), Ok(TestOutcome::Refused));
         assert_eq!(link.window(), 1);
         let (busy, outcome) = InputDelivery::for_test(true, || true);
-        assert_eq!(hand_off(&link, &busy, b"\x03\x03").await, Handed::Refused);
+        assert_eq!(
+            hand_off(&link, &busy, b"\x03\x03", false).await,
+            Handed::Refused
+        );
         assert_eq!(outcome.try_recv(), Ok(TestOutcome::Busy));
         assert_eq!(link.window(), 1);
         link.drain();
@@ -925,7 +959,7 @@ mod tests {
         let (delivery, outcome) = InputDelivery::for_test(true, || true);
         let sender = Arc::clone(&link);
         let handing = tokio::spawn(async move {
-            let handed = hand_off(sender.as_ref(), &delivery, b"\x03").await;
+            let handed = hand_off(sender.as_ref(), &delivery, b"\x03", false).await;
             drop(delivery);
             handed
         });
@@ -942,7 +976,7 @@ mod tests {
         use tauminus_app::ports::TestOutcome;
         let link = FakeLink::with_full_queue(8);
         let (delivery, outcome) = InputDelivery::for_test(false, || true);
-        let handing = hand_off(&link, &delivery, b"ls\r");
+        let handing = hand_off(&link, &delivery, b"ls\r", false);
         // The session ends while russh still waits for its queue.
         assert!(
             tokio::time::timeout(Duration::from_millis(10), handing)
@@ -955,14 +989,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_first_line_longer_than_any_packet_is_refused_as_failed() {
+    async fn a_control_line_longer_than_any_packet_is_refused_as_failed() {
         use tauminus_app::ports::TestOutcome;
         let link = FakeLink::with_room(usize::MAX);
         let (delivery, outcome) = InputDelivery::for_test(false, || true);
         let long = vec![b'a'; LONGEST_LINE + 1];
-        assert_eq!(hand_off(&link, &delivery, &long).await, Handed::Refused);
+        assert_eq!(
+            hand_off(&link, &delivery, &long, true).await,
+            Handed::Refused
+        );
         assert_eq!(outcome.try_recv(), Ok(TestOutcome::Failed));
         assert_eq!(link.sent(), Vec::<Vec<u8>>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_snippet_line_longer_than_a_packet_goes_out_in_packets() {
+        use tauminus_app::ports::TestOutcome;
+        // A 40 KiB one-line snippet on a direct shell: one full packet on
+        // the decision, the rest after it.
+        let mut snippet = vec![b'a'; 40 * 1024];
+        snippet.push(b'\r');
+        let link = FakeLink::with_room(64 * 1024);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        assert_eq!(
+            hand_off(&link, &delivery, &snippet, false).await,
+            Handed::Sent
+        );
+        let sent = link.sent();
+        assert_eq!(sent[0].len(), LONGEST_LINE);
+        assert_eq!(sent.concat(), snippet);
+        drop(delivery);
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Sent));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_snippet_line_waits_for_a_full_packet_of_window() {
+        use tauminus_app::ports::TestOutcome;
+        let link = FakeLink::with_room(LONGEST_LINE - 1);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        let long = vec![b'a'; LONGEST_LINE + 1];
+        assert_eq!(
+            hand_off(&link, &delivery, &long, false).await,
+            Handed::Refused
+        );
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Busy));
+        assert_eq!(link.sent(), Vec::<Vec<u8>>::new());
+        assert_eq!(link.window(), LONGEST_LINE - 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -971,7 +1043,7 @@ mod tests {
         let link = FakeLink::with_room(64);
         link.fail.store(true, Ordering::SeqCst);
         let (delivery, outcome) = InputDelivery::for_test(false, || true);
-        let handed = hand_off(&link, &delivery, b"ls\r").await;
+        let handed = hand_off(&link, &delivery, b"ls\r", false).await;
         assert_eq!(handed, Handed::Broken);
         drop(delivery);
         assert_eq!(outcome.try_recv(), Ok(TestOutcome::Failed));

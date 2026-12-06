@@ -1934,7 +1934,8 @@ impl Reader {
         delivery: Option<&crate::ports::InputDelivery>,
     ) {
         self.discard_refused();
-        let line = TerminalInput::Secret(Zeroizing::new(line)).with_delivery(delivery.cloned());
+        let line =
+            TerminalInput::ControlLine(Zeroizing::new(line)).with_delivery(delivery.cloned());
         if self.fifo.len() >= MAX_PENDING {
             self.broken = Some("tmux stopped answering");
             return;
@@ -2601,7 +2602,9 @@ async fn keys(
             TerminalInput::Data(bytes) => bytes,
             // Hex on a command line, like any key: the bytes are wiped once
             // encoded, and the line once written.
-            TerminalInput::Secret(secret) => secret.as_bytes().to_vec(),
+            TerminalInput::Secret(secret) | TerminalInput::ControlLine(secret) => {
+                secret.as_bytes().to_vec()
+            }
             TerminalInput::Resize(size) => {
                 let Some(control) = control.upgrade() else {
                     return;

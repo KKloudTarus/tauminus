@@ -334,7 +334,9 @@ fn write_loop(
             // A local shell speaks the system's UTF-8.
             TerminalInput::Text(text) => write_flush(&mut writer, text.as_bytes()),
             // Wiped when it drops, after the write.
-            TerminalInput::Secret(secret) => write_flush(&mut writer, secret.as_bytes()),
+            TerminalInput::Secret(secret) | TerminalInput::ControlLine(secret) => {
+                write_flush(&mut writer, secret.as_bytes())
+            }
             TerminalInput::Resize(size) => {
                 let resized = master
                     .lock()

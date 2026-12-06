@@ -355,7 +355,7 @@ async fn forward_input(
             TerminalInput::Pending(..) => unreachable!("delivery split above"),
             TerminalInput::Text(text) => lock(&telnet).send(&codec.encode(&text)),
             // The first copy is wiped; what the link sends is its own.
-            TerminalInput::Secret(secret) => {
+            TerminalInput::Secret(secret) | TerminalInput::ControlLine(secret) => {
                 lock(&telnet).send(&zeroize::Zeroizing::new(codec.encode(&secret)))
             }
             TerminalInput::Data(bytes) => lock(&telnet).send(&bytes),

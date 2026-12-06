@@ -218,7 +218,9 @@ impl FakeTmux {
             };
             let text = match input {
                 TerminalInput::Data(bytes) => String::from_utf8(bytes).unwrap(),
-                TerminalInput::Secret(secret) => secret.as_str().to_owned(),
+                TerminalInput::Secret(secret) | TerminalInput::ControlLine(secret) => {
+                    secret.as_str().to_owned()
+                }
                 _ => continue,
             };
             // `a ; b` is two commands, each with its reply.
@@ -3233,7 +3235,9 @@ mod real {
                     };
                     let bytes = match input {
                         TerminalInput::Data(bytes) => bytes,
-                        TerminalInput::Secret(secret) => secret.as_bytes().to_vec(),
+                        TerminalInput::Secret(secret) | TerminalInput::ControlLine(secret) => {
+                            secret.as_bytes().to_vec()
+                        }
                         _ => continue,
                     };
                     if stdin.write_all(&bytes).await.is_err() {

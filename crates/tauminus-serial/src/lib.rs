@@ -232,7 +232,9 @@ fn write_loop<L: Line>(
         let bytes = match message {
             TerminalInput::Pending(..) => unreachable!("delivery split above"),
             TerminalInput::Text(text) => zeroize::Zeroizing::new(codec.encode(&text)),
-            TerminalInput::Secret(secret) => zeroize::Zeroizing::new(codec.encode(&secret)),
+            TerminalInput::Secret(secret) | TerminalInput::ControlLine(secret) => {
+                zeroize::Zeroizing::new(codec.encode(&secret))
+            }
             TerminalInput::Data(bytes) => zeroize::Zeroizing::new(bytes),
             // A serial line carries no window size.
             TerminalInput::Resize(_) => continue,

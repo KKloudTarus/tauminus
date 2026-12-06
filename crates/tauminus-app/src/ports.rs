@@ -36,6 +36,11 @@ pub enum TerminalInput {
     Data(Vec<u8>),
     /// A password from the vault, typed as text is; wiped once sent.
     Secret(Secret),
+    /// One line of tmux's control protocol, wiped once sent. A conditional
+    /// one is handed off whole or not at all: tmux acts on a line only once
+    /// its end arrives, so a prefix sent on one decision would run on a
+    /// later prompt.
+    ControlLine(Secret),
     Resize(TerminalSize),
     /// Kept through every adapter queue until the transport starts this write.
     Pending(Box<TerminalInput>, InputDelivery),
@@ -48,6 +53,7 @@ impl fmt::Debug for TerminalInput {
             Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
             Self::Data(bytes) => f.debug_tuple("Data").field(bytes).finish(),
             Self::Secret(_) => f.write_str("Secret(..)"),
+            Self::ControlLine(_) => f.write_str("ControlLine(..)"),
             Self::Resize(size) => f.debug_tuple("Resize").field(size).finish(),
             Self::Pending(_, _) => f.write_str("Pending(..)"),
         }
