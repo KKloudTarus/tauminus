@@ -23,8 +23,50 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The guard helper copied to hosts (ADR 0045): static musl binaries built on
+  # Linux and binaries that load only libSystem built on macOS, which the app
+  # bundles for every host it may install them on. Each OS builds its two
+  # targets, and the bundle jobs below download all four.
+  guard-helper:
+    name: Guard helper (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-22.04
+            targets: x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          - name: macos
+            os: macos-latest
+            targets: x86_64-apple-darwin aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the helpers
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          # shellcheck disable=SC2086
+          rustup target add $TARGETS
+          cargo xtask guard-helper
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guard-helper-${{ matrix.name }}
+          path: target/guard-helper-dist/tauminus-guard-*
+          if-no-files-found: error
+          retention-days: 7
+
   build:
     name: Build (${{ matrix.name }})
+    needs: guard-helper
     strategy:
       fail-fast: false
       matrix:
@@ -51,6 +93,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # The helpers go in the folder tauri.conf.json bundles as resources
+      # (`guard-helper/*`), so the installed app can offer to put one on a host.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: guard-helper-*
+          merge-multiple: true
+          path: apps/desktop/src-tauri/guard-helper
 
       - name: Check that the tag matches the app version
         if: github.ref_type == 'tag'

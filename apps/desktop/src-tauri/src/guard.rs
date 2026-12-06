@@ -98,6 +98,17 @@ impl PolicySource for BookPolicy {
     }
 }
 
+/// The folder of the resource directory the helper binaries are read from.
+/// `tauri.conf.json` bundles the files of the folder of this name
+/// (`bundle.resources`), and a test holds the two together.
+pub(crate) const BUNDLE_DIR: &str = "guard-helper";
+
+/// The name of the helper file for `target` in [`BUNDLE_DIR`], as
+/// `cargo xtask guard-helper` names its output.
+fn bundled_name(target: Target) -> String {
+    format!("tauminus-guard-{}", target.triple())
+}
+
 /// The helper binaries of the app bundle: one file per target in `dir`, named
 /// `tauminus-guard-<target triple>`, as `cargo xtask guard-helper` writes them.
 /// A build that bundled none has none, and the guard says so: agents stay

@@ -397,3 +397,48 @@ fn a_build_without_the_guard_answers_every_command_with_a_store_failure() {
         serde_json::to_value(ErrorCode::StoreFailed).unwrap()
     );
 }
+
+/// The conf bundles the folder the loader reads, so a packaged app has the
+/// helpers the installer offers.
+#[test]
+fn the_tauri_conf_bundles_the_folder_the_loader_reads() {
+    const CONF: &str = include_str!("../../tauri.conf.json");
+    let conf: serde_json::Value = serde_json::from_str(CONF).unwrap();
+    let resources = conf["bundle"]["resources"]
+        .as_object()
+        .expect("bundle.resources is a map of source to destination");
+    // The files of the folder, into a folder of the same name under the
+    // resource directory, which is where `resource_dir().join(BUNDLE_DIR)` looks.
+    assert_eq!(
+        resources.get(&format!("{BUNDLE_DIR}/*")),
+        Some(&serde_json::Value::String(format!("{BUNDLE_DIR}/")))
+    );
+    // The source folder exists in the repository, so a build with no helpers
+    // still has something to bundle.
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BUNDLE_DIR);
+    assert!(folder.join("README.txt").is_file());
+    // The loader's file names are those the helper build writes.
+    assert_eq!(
+        bundled_name(Target::LinuxAarch64),
+        "tauminus-guard-aarch64-unknown-linux-musl"
+    );
+}
+
+/// The release workflow builds the helpers for the four targets and puts them
+/// in the folder the conf bundles, before the bundle is made.
+#[test]
+fn the_release_workflow_puts_the_helpers_in_the_bundled_folder() {
+    const FLOW: &str = include_str!("../../../../../.github/workflows/release.yml");
+    assert!(FLOW.contains("cargo xtask guard-helper"));
+    for target in [
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "x86_64-apple-darwin",
+        "aarch64-apple-darwin",
+    ] {
+        assert!(FLOW.contains(target), "{target}");
+    }
+    assert!(FLOW.contains(&format!("path: apps/desktop/src-tauri/{BUNDLE_DIR}")));
+    assert!(FLOW.contains("needs: guard-helper"));
+    assert!(FLOW.contains("pattern: guard-helper-*"));
+}

@@ -677,7 +677,7 @@ fn manage_guard<R: tauri::Runtime>(
                     app.path()
                         .resource_dir()
                         .ok()
-                        .map(|dir| dir.join("guard-helper")),
+                        .map(|dir| dir.join(guard::BUNDLE_DIR)),
                 )),
                 locator: Arc::clone(saved) as Arc<dyn tauminus_app::ports::HelperLocator>,
                 records: Arc::new(tauminus_store::guard_records::StateGuardRecords::new(
