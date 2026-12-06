@@ -21,12 +21,28 @@
 //! Every limit is checked before anything starts, and a refusal names sizes
 //! only, never argument contents.
 //!
-//! cmd.exe cannot start in a network folder. There a batch launcher runs
-//! without it only when it is an npm launcher: the script reads the file,
-//! and when its text is the template npm's cmd-shim writes for a `node`
-//! script, starts the `node.exe` beside it, or else the first one on
-//! `PATH`, with that script and the quoted words, in the folder. Any other
-//! batch launcher is refused there with a sentence that says why.
+//! cmd.exe cannot start in a network folder. There the script reads a
+//! batch launcher's file and takes the first of these that applies:
+//!
+//! 1. When its text is the template npm's cmd-shim writes for a `node`
+//!    script and a `node.exe` is beside it or on `PATH`, that `node.exe`
+//!    starts with the script and the quoted words, in the folder.
+//! 2. Any other batch launcher runs through the cmd.exe command line a
+//!    drive letter uses, started by an outer cmd.exe that maps a free drive
+//!    letter to the folder with `pushd` first and removes it with `popd`
+//!    after. The outer cmd.exe takes the folder, the command line and a
+//!    record path from environment variables with delayed expansion, which
+//!    never parses a value again, so the words reach the batch launcher as
+//!    they do from a drive letter. The batch launcher sees those variables
+//!    too.
+//! 3. When `pushd` maps no letter, the `.ps1` launcher of the same name runs
+//!    instead if the execution policy runs scripts; else the launch is
+//!    refused with a sentence that says why.
+//!
+//! The record of (2) is a file in the temporary folder that holds the share
+//! and the letter. A launch killed before `popd` leaves it, and each launch
+//! on that account first removes the letter of such a record when it still
+//! maps that share and no process uses it, then the record.
 //!
 //! A staged file the agent never read, because the connection dropped
 //! between the two requests, lives until the next launch on that host
@@ -77,12 +93,23 @@ const SHIM_TAIL: &str = "\" %*\r\n";
 const SHIM_PATH: &str = r"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\._-@+~ ";
 /// The longest launcher read: the template and a long script path.
 const SHIM_BYTES: usize = 4096;
-/// The refusal of a batch launcher in a network folder that is not an npm
-/// launcher. A `PowerShell` string: it holds no `'`.
-const NO_SHIM: &str = "The agent launcher is a .cmd or .bat file. cmd.exe cannot run in a network folder, and this launcher is not an npm launcher that Tauminus can start without cmd.exe. Open the project from a drive letter.";
-/// The refusal of an npm launcher in a network folder with no `node.exe`
-/// beside it or on `PATH`.
-const NO_NODE: &str = "The agent launcher is an npm launcher, and Tauminus could not find node.exe beside it or on PATH.";
+/// The arguments of the outer cmd.exe that runs a batch launcher in a
+/// network folder. It holds no `%`, `^` or user text: the folder, the
+/// quoted cmd.exe, the drive-letter command line and the record expand
+/// from `TAUMINUS_LAUNCH_*` with delayed expansion, after cmd.exe has
+/// split the line, and are never parsed again. The record gets the mapped
+/// letter only when `pushd` succeeded. `popd` runs after the batch launcher
+/// returns, and the outer cmd.exe exits with the batch launcher's code. No
+/// `call`, which would expand `%` once more. A `PowerShell` string: it
+/// holds no `'`.
+const OUTER: &str = r#"/d /e:ON /v:ON /s /c "pushd "!TAUMINUS_LAUNCH_DIR!" && (>>"!TAUMINUS_LAUNCH_RECORD!" echo(!CD:~0,2!& !TAUMINUS_LAUNCH_CMD! !TAUMINUS_LAUNCH_LINE!& set "TAUMINUS_LAUNCH_CODE=!errorlevel!"& popd& exit !TAUMINUS_LAUNCH_CODE!)""#;
+/// Room on the outer cmd.exe's line for the quoted path of cmd.exe, at most
+/// `MAX_PATH`, and the space before the drive-letter command line.
+const CMD_PATH_ROOM: usize = 263;
+/// The refusal of a batch launcher in a network folder that `pushd` could
+/// not map and that has no `.ps1` launcher the execution policy runs. A
+/// `PowerShell` string: it holds no `'`.
+const NO_DRIVE: &str = "The agent launcher is a .cmd or .bat file, and cmd.exe could not map a drive letter to this network folder to run it. A .ps1 launcher of the same name runs instead only when the execution policy runs scripts. Free a drive letter, or open the project from a drive letter.";
 
 // The arguments Settings accepts always fit a native executable: quoting
 // at most doubles a word and adds two quotes and a space, and a UTF-8 text
@@ -90,8 +117,35 @@ const NO_NODE: &str = "The agent launcher is an npm launcher, and Tauminus could
 const _: () = assert!(2 * MAX_ARG_BYTES + 3 * MAX_ARGS + PLAN_ROOM <= PROCESS_LINE);
 
 /// The `PowerShell` that starts the launch fields in `$p`. Errors print a
-/// fixed sentence and the exception's message, never the fields.
+/// fixed sentence and the exception's message, never the fields. It
+/// travels with the fields, so no command line carries its size.
 const SCRIPT: &str = r#"try {
+    function Clear-Drive {
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().Owner
+        $cutoff = [DateTime]::UtcNow.AddMinutes(-RECORD_MINUTES)
+        $drives = $null
+        foreach ($f in @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'tauminus-drive-*.txt' -File -ErrorAction SilentlyContinue)) {
+            try {
+                if ($f.Name -cnotmatch '^tauminus-drive-[0-9a-f]{32}\.txt$' -or $f.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]) -ne $me) { continue }
+                $record = @([IO.File]::ReadAllLines($f.FullName))
+                $keep = $f.LastWriteTimeUtc -gt $cutoff
+                if ($record.Count -ge 2 -and $record[1] -match '^[A-Z]:$') {
+                    $keep = $false
+                    if ($null -eq $drives) {
+                        $network = New-Object -ComObject WScript.Network
+                        $drives = @($network.EnumNetworkDrives())
+                    }
+                    for ($i = 0; $i + 1 -lt $drives.Count; $i += 2) {
+                        if ($drives[$i] -eq $record[1] -and $drives[$i + 1] -eq $record[0]) {
+                            try { $network.RemoveNetworkDrive($record[1], $false, $false) } catch { $keep = $true }
+                        }
+                    }
+                }
+                if (-not $keep) { Remove-Item -LiteralPath $f.FullName -Force }
+            } catch { }
+        }
+    }
+    Clear-Drive
     if ($null -ne $p.folder) {
         Set-Location -LiteralPath $p.folder
         [Environment]::CurrentDirectory = (Get-Location).ProviderPath
@@ -104,51 +158,85 @@ const SCRIPT: &str = r#"try {
     }
     $program = $p.program
     $line = $p.line
-    if ($p.mode -eq 'batch') { $program = [IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe') }
-    if ($p.mode -eq 'shim') {
+    $folder = [Environment]::CurrentDirectory
+    $cmd = [IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe')
+    $record = $null
+    if ($p.mode -eq 'batch') { $program = $cmd }
+    if ($p.mode -eq 'network') {
         $file = New-Object IO.FileInfo([IO.Path]::GetFullPath($program))
         $text = ''
         if ($file.Exists -and $file.Length -le SHIM_BYTES) { $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file.FullName)) }
         $rest = $text.Length - $p.head.Length - $p.tail.Length
         $target = ''
         if ($rest -gt 0 -and $text.StartsWith($p.head, 'Ordinal') -and $text.EndsWith($p.tail, 'Ordinal')) { $target = $text.Substring($p.head.Length, $rest) }
-        if (-not $target -or $target.Trim($p.safe.ToCharArray()) -or $target.StartsWith('\') -or $target.EndsWith('\')) {
-            [Console]::Error.WriteLine('NO_SHIM')
-            exit 1
-        }
-        $dp0 = $file.DirectoryName.TrimEnd('\') + '\'
-        $program = $dp0 + '\node.exe'
-        if (-not [IO.File]::Exists($program)) {
-            $program = ''
-            $pathext = if ($env:PATHEXT) { $env:PATHEXT } else { '.COM;.EXE;.BAT;.CMD' }
-            $extensions = @($pathext -split ';' | Where-Object { $_ -and $_ -ne '.js' })
-            foreach ($dir in $env:PATH -split ';') {
-                $dir = $dir.Trim('"').TrimEnd('\')
-                foreach ($e in $extensions) { if (-not $program -and $dir -and [IO.File]::Exists("$dir\node$e")) { $program = "$dir\node$e" } }
-            }
-            if ([IO.Path]::GetExtension($program) -notin '.exe', '.com') {
-                [Console]::Error.WriteLine('NO_NODE')
-                exit 1
+        $node = ''
+        if ($target -and -not $target.Trim($p.safe.ToCharArray()) -and -not $target.StartsWith('\') -and -not $target.EndsWith('\')) {
+            $dp0 = $file.DirectoryName.TrimEnd('\') + '\'
+            $node = $dp0 + '\node.exe'
+            if (-not [IO.File]::Exists($node)) {
+                $node = ''
+                $pathext = if ($env:PATHEXT) { $env:PATHEXT } else { '.COM;.EXE;.BAT;.CMD' }
+                $extensions = @($pathext -split ';' | Where-Object { $_ -and $_ -ne '.js' })
+                foreach ($dir in $env:PATH -split ';') {
+                    $dir = $dir.Trim('"').TrimEnd('\')
+                    foreach ($e in $extensions) { if (-not $node -and $dir -and [IO.File]::Exists("$dir\node$e")) { $node = "$dir\node$e" } }
+                }
+                if ([IO.Path]::GetExtension($node) -notin '.exe', '.com') { $node = '' }
             }
         }
-        $line = '"' + $dp0 + '\' + $target + '"'
-        if ($p.line) { $line += ' ' + $p.line }
+        if ($node) {
+            $program = $node
+            $line = '"' + $dp0 + '\' + $target + '"'
+            if ($p.line) { $line += ' ' + $p.line }
+        } else {
+            $record = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'tauminus-drive-' + [guid]::NewGuid().ToString('N') + '.txt')
+            $security = New-Object Security.AccessControl.FileSecurity
+            $security.SetAccessRuleProtection($true, $false)
+            $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'Allow')))
+            $share = [Text.Encoding]::UTF8.GetBytes([regex]::Match($folder, '^\\\\[^\\]+\\[^\\]+').Value + "`r`n")
+            $stream = New-Object IO.FileStream($record, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $security)
+            try { $stream.Write($share, 0, $share.Length) } finally { $stream.Dispose() }
+            $outer = @{ DIR = $folder; CMD = '"' + $cmd + '"'; LINE = $p.batch; RECORD = $record }
+            foreach ($name in $outer.Keys) { [Environment]::SetEnvironmentVariable('TAUMINUS_LAUNCH_' + $name, $outer[$name], 'Process') }
+            $program = $cmd
+            $line = 'OUTER_LINE'
+            $folder = [Environment]::SystemDirectory
+        }
     }
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.UseShellExecute = $false
-    $start.WorkingDirectory = [Environment]::CurrentDirectory
+    $start.WorkingDirectory = $folder
     $start.FileName = $program
     $start.Arguments = $line
     $process = [Diagnostics.Process]::Start($start)
+    if ($record) { foreach ($name in $outer.Keys) { [Environment]::SetEnvironmentVariable('TAUMINUS_LAUNCH_' + $name, $null, 'Process') } }
     $process.WaitForExit()
-    exit $process.ExitCode
+    $code = $process.ExitCode
+    if ($record) {
+        # A record another launch removed had its letter.
+        $mapped = $true
+        try { $mapped = @([IO.File]::ReadAllLines($record)).Count -ge 2 } catch { }
+        if (-not $mapped) { Remove-Item -LiteralPath $record -Force -ErrorAction SilentlyContinue }
+        Clear-Drive
+        if (-not $mapped) {
+            $companion = [IO.Path]::ChangeExtension($p.program, '.ps1')
+            if ([IO.File]::Exists($companion) -and [string](Get-ExecutionPolicy) -notin 'Restricted', 'Undefined') {
+                $words = @($p.args)
+                & $companion @words
+                exit $LASTEXITCODE
+            }
+            [Console]::Error.WriteLine('NO_DRIVE')
+            exit 1
+        }
+    }
+    exit $code
 } catch {
     [Console]::Error.WriteLine('Tauminus could not start the agent: ' + $_.Exception.Message)
     exit 1
 }"#;
 
-/// Reads the fields of a local launch from the environment and clears them
-/// before anything starts.
+/// Reads the fields of a local launch from the environment, clears them
+/// before anything starts, and runs [`SCRIPT`] from them.
 const LOCAL_FIELDS: &str = r"$ErrorActionPreference = 'Stop'
 function Take([string] $name) {
     $key = 'TAUMINUS_LAUNCH_' + $name
@@ -161,11 +249,14 @@ $p = [pscustomobject]@{
     mode = Take 'MODE'
     program = Take 'PROGRAM'
     line = Take 'LINE'
+    batch = Take 'BATCH'
     head = Take 'HEAD'
     tail = Take 'TAIL'
     safe = Take 'SAFE'
+    script = Take 'SCRIPT'
     args = @(for ($i = 0; $i -lt $count; $i++) { Take ('ARG_' + $i) })
 }
+& ([ScriptBlock]::Create($p.script))
 ";
 
 fn units(text: &str) -> usize {
@@ -274,20 +365,24 @@ fn native_line(args: &[String]) -> String {
 }
 
 /// What runs the plan's program: `PowerShell` itself for a script, cmd.exe
-/// with its whole command for a batch file, `node.exe` with the script of
-/// an npm launcher in a network folder, or the program with its quoted
-/// words.
+/// with its whole command for a batch file, a batch file in a network
+/// folder, or the program with its quoted words.
 #[derive(Debug, PartialEq, Eq)]
 enum Target<'a> {
     Script {
         program: &'a str,
         args: &'a [String],
     },
-    /// Runs when the host finds the launcher an npm one, and is refused
-    /// otherwise. `line` holds the words after the script's path.
-    Shim {
+    /// A batch launcher in a network folder, which the host starts by the
+    /// first rule of the module's list that applies: `line` holds the
+    /// words `node.exe` gets after the script's path, `batch` the
+    /// drive-letter cmd.exe command line, and `args` the words of a `.ps1`
+    /// launcher.
+    Network {
         program: &'a str,
+        args: &'a [String],
         line: String,
+        batch: String,
     },
     Batch {
         line: String,
@@ -315,22 +410,30 @@ fn target<'a>(plan: &'a LaunchPlan, folder: Option<&str>) -> Result<Target<'a>, 
     match extension.as_deref() {
         Some("ps1") => Ok(Target::Script { program, args }),
         Some("cmd" | "bat") => {
-            if folder.is_some_and(network_folder) {
-                // `node.exe` sees its path, the script's and the words;
-                // both paths fit in the room the plan keeps.
-                let line = native_line(args);
-                let length = units(&windows_word(program)) + 1 + units(&line);
-                if length > PROCESS_LINE {
-                    return Err(too_long("Windows command line", length, PROCESS_LINE));
-                }
-                return Ok(Target::Shim { program, line });
-            }
-            let line = batch_line(program, args)?;
-            let length = units(&line);
+            let batch = batch_line(program, args)?;
+            let network = folder.is_some_and(network_folder);
+            // In a network folder the outer cmd.exe's line holds the quoted
+            // cmd.exe before the command line.
+            let length = units(&batch) + if network { CMD_PATH_ROOM } else { 0 };
             if length > CMD_LINE {
                 return Err(too_long("batch command", length, CMD_LINE));
             }
-            Ok(Target::Batch { line })
+            if !network {
+                return Ok(Target::Batch { line: batch });
+            }
+            // `node.exe` sees its path, the script's and the words; both
+            // paths fit in the room the plan keeps.
+            let line = native_line(args);
+            let length = units(&windows_word(program)) + 1 + units(&line);
+            if length > PROCESS_LINE {
+                return Err(too_long("Windows command line", length, PROCESS_LINE));
+            }
+            Ok(Target::Network {
+                program,
+                args,
+                line,
+                batch,
+            })
         }
         _ => {
             let line = native_line(args);
@@ -344,9 +447,8 @@ fn target<'a>(plan: &'a LaunchPlan, folder: Option<&str>) -> Result<Target<'a>, 
     }
 }
 
-/// The `-EncodedCommand` of `script`, each line without its indentation,
-/// which the commands' size limit cannot spare. No script here holds a
-/// string that spans lines. O(n).
+/// The `-EncodedCommand` of `script`, each line without its indentation.
+/// No script here holds a string that spans lines. O(n).
 fn encode(script: &str) -> String {
     let script = script
         .lines()
@@ -368,18 +470,20 @@ fn powershell(flags: &str, script: &str) -> String {
     )
 }
 
-/// The `-EncodedCommand` of a local launch, which reads its fields from
-/// the variables of [`local_env`].
+/// The `-EncodedCommand` of a local launch, which reads its fields and
+/// its script from the variables of [`local_env`].
 pub(super) fn local_command() -> String {
-    encode(&format!("{LOCAL_FIELDS}{}", script()))
+    encode(LOCAL_FIELDS)
 }
 
-/// [`SCRIPT`] with its limit and refusals filled in.
+/// [`SCRIPT`] with its limits, the outer cmd.exe line and the refusal
+/// filled in.
 fn script() -> String {
     SCRIPT
+        .replace("RECORD_MINUTES", &STAGED_LIFETIME_MINUTES.to_string())
         .replace("SHIM_BYTES", &SHIM_BYTES.to_string())
-        .replace("NO_SHIM", NO_SHIM)
-        .replace("NO_NODE", NO_NODE)
+        .replace("OUTER_LINE", OUTER)
+        .replace("NO_DRIVE", NO_DRIVE)
 }
 
 /// Removes this account's launch files older than
@@ -407,26 +511,37 @@ pub(super) fn local_env(
     plan: &LaunchPlan,
     folder: Option<&str>,
 ) -> Result<Vec<(String, String)>, CommandError> {
+    fn put_args(put: &mut dyn FnMut(&str, &str), args: &[String]) {
+        put("COUNT", &args.len().to_string());
+        for (index, arg) in args.iter().enumerate() {
+            put(&format!("ARG_{index}"), arg);
+        }
+    }
     let mut fields = Vec::new();
     let mut put = |name: &str, value: &str| {
         fields.push((format!("{LAUNCH_PREFIX}{name}"), format!(".{value}")));
     };
+    put("SCRIPT", &script());
     match target(plan, folder)? {
         Target::Script { program, args } => {
             put("MODE", "script");
             put("PROGRAM", program);
-            put("COUNT", &args.len().to_string());
-            for (index, arg) in args.iter().enumerate() {
-                put(&format!("ARG_{index}"), arg);
-            }
+            put_args(&mut put, args);
         }
-        Target::Shim { program, line } => {
-            put("MODE", "shim");
+        Target::Network {
+            program,
+            args,
+            line,
+            batch,
+        } => {
+            put("MODE", "network");
             put("PROGRAM", program);
             put("LINE", &line);
+            put("BATCH", &batch);
             put("HEAD", SHIM_HEAD);
             put("TAIL", SHIM_TAIL);
             put("SAFE", SHIM_PATH);
+            put_args(&mut put, args);
         }
         Target::Batch { line } => {
             put("MODE", "batch");
@@ -454,10 +569,17 @@ fn remote_data(plan: &LaunchPlan, folder: Option<&str>) -> Result<Vec<u8>, Comma
         Target::Script { program, args } => {
             serde_json::json!({ "mode": "script", "program": program, "args": args })
         }
-        Target::Shim { program, line } => serde_json::json!({
-            "mode": "shim",
+        Target::Network {
+            program,
+            args,
+            line,
+            batch,
+        } => serde_json::json!({
+            "mode": "network",
             "program": program,
+            "args": args,
             "line": line,
+            "batch": batch,
             "head": SHIM_HEAD,
             "tail": SHIM_TAIL,
             "safe": SHIM_PATH,
@@ -469,6 +591,7 @@ fn remote_data(plan: &LaunchPlan, folder: Option<&str>) -> Result<Vec<u8>, Comma
     };
     data["folder"] = folder.into();
     data["env"] = serde_json::json!(plan.env);
+    data["script"] = script().into();
     Ok(data.to_string().into_bytes())
 }
 
@@ -536,7 +659,9 @@ try {{
 }}
 exit 0"
     );
-    // The agent reads the file and removes it before anything starts.
+    // The agent reads the file and removes it before anything starts, then
+    // runs the script the file holds. The file is this account's alone,
+    // like the program it names.
     let read = format!(
         r"$ErrorActionPreference = 'Stop'
 $path = {path}
@@ -547,12 +672,11 @@ try {{
 }} finally {{
     Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
 }}
-if ($null -eq $p) {{
+if ($null -eq $p -or $p.script -isnot [string]) {{
     [Console]::Error.WriteLine('Tauminus could not read the agent launch data.')
     exit 1
 }}
-{script}",
-        script = script()
+& ([ScriptBlock]::Create($p.script))"
     );
     let remove =
         format!("{sweep}Remove-Item -LiteralPath ({path}) -Force -ErrorAction SilentlyContinue");
@@ -757,43 +881,51 @@ mod tests {
         }
     }
 
+    /// Words with every character cmd.exe treats specially, an empty word
+    /// and a trailing backslash.
+    const NETWORK_WORDS: [&str; 7] = [
+        "",
+        "say \"hi\"",
+        "trailing\\",
+        "100% %PATH% ^&|<>!",
+        "!PATH! ^^ \"&\" (x)",
+        "two words",
+        "%%cd:~,%",
+    ];
+
     #[test]
-    fn a_batch_launcher_in_a_network_folder_starts_as_an_npm_launcher() {
-        let args = [
-            "",
-            "say \"hi\"",
-            "trailing\\",
-            "100% %PATH% ^&|<>!",
-            "two words",
-        ];
-        let line = args
-            .iter()
-            .map(|w| windows_word(w))
-            .collect::<Vec<_>>()
-            .join(" ");
+    fn a_batch_launcher_in_a_network_folder_carries_the_drive_letter_command_line() {
+        let line = native_line(&NETWORK_WORDS.map(str::to_owned));
         assert_eq!(
             line,
-            r#""" "say \"hi\"" "trailing\\" "100% %PATH% ^&|<>!" "two words""#
+            r#""" "say \"hi\"" "trailing\\" "100% %PATH% ^&|<>!" "!PATH! ^^ \"&\" (x)" "two words" "%%cd:~,%""#
         );
         for program in [r"C:\npm\codex.cmd", r"C:\Tools\Agent.BAT"] {
-            let launch = plan(program, &args);
+            let launch = plan(program, &NETWORK_WORDS);
+            // What cmd.exe runs from a drive letter, byte for byte.
+            let Target::Batch { line: drive } = target(&launch, Some(r"C:\Work")).unwrap() else {
+                panic!("batch");
+            };
+            assert_eq!(drive, batch_line(program, &launch.argv[1..]).unwrap());
+            assert_eq!(fields(&local_env(&launch, None).unwrap())["MODE"], "batch");
             for folder in [r"\\files\projects\app", "//files/projects/app"] {
                 let local = fields(&local_env(&launch, Some(folder)).unwrap());
-                assert_eq!(local["MODE"], "shim");
+                assert_eq!(local["MODE"], "network");
                 assert_eq!(local["PROGRAM"], program);
                 assert_eq!(local["LINE"], line);
-                assert!(!local.contains_key("COUNT"));
+                assert_eq!(local["BATCH"], drive);
+                assert_eq!(local["COUNT"], NETWORK_WORDS.len().to_string());
+                for (index, word) in NETWORK_WORDS.iter().enumerate() {
+                    assert_eq!(local[&format!("ARG_{index}")], *word);
+                }
                 let (_, _, data) = remote(&launch, Some(folder));
-                assert_eq!(data["mode"], "shim");
+                assert_eq!(data["mode"], "network");
                 assert_eq!(data["program"], program);
                 assert_eq!(data["line"], line.as_str());
+                assert_eq!(data["batch"], drive.as_str());
+                assert_eq!(data["args"], serde_json::json!(NETWORK_WORDS));
                 assert_eq!(data["folder"], folder);
             }
-            // On a drive letter cmd.exe starts the batch launcher itself.
-            let (_, _, data) = remote(&launch, Some(r"C:\Work"));
-            assert_eq!(data["mode"], "batch");
-            assert_eq!(data["folder"], r"C:\Work");
-            assert_eq!(fields(&local_env(&launch, None).unwrap())["MODE"], "batch");
         }
         // PowerShell and a native executable keep a network folder as they are.
         for (program, mode) in [
@@ -804,9 +936,81 @@ mod tests {
             assert_eq!(data["mode"], mode);
             assert_eq!(data["program"], program);
         }
-        // A line break, which cmd.exe cannot take, is a word like any other.
-        let (_, _, data) = remote(&plan(r"C:\npm\codex.cmd", &["two\nlines"]), Some(r"\\f\a"));
-        assert_eq!(data["line"], "\"two\nlines\"");
+        // What cmd.exe refuses from a drive letter it refuses here too.
+        for folder in [r"C:\Work", r"\\files\app"] {
+            let launch = plan(r"C:\npm\codex.cmd", &["two\nlines"]);
+            assert!(local_env(&launch, Some(folder)).is_err());
+            assert!(remote_launch(&launch, Some(folder), NAME).is_err());
+        }
+        // The outer line keeps room for the quoted cmd.exe.
+        let long = "x".repeat(CMD_LINE - 40);
+        let launch = plan(r"C:\a.cmd", &[&long]);
+        assert!(target(&launch, Some(r"C:\Work")).is_ok());
+        let error = target(&launch, Some(r"\\files\app")).unwrap_err();
+        assert!(error.message.contains("characters") && !error.message.contains("xxx"));
+    }
+
+    #[test]
+    fn the_outer_cmd_runs_the_drive_letter_line_without_parsing_it_again() {
+        // cmd.exe reads `%` and `^` before it splits the line; the outer line
+        // has neither, and no `call`, which would expand `%` once more.
+        assert!(!OUTER.contains(['%', '^', '\'']));
+        assert!(!OUTER.to_ascii_lowercase().contains("call"));
+        assert!(OUTER.starts_with(r#"/d /e:ON /v:ON /s /c ""#) && OUTER.ends_with(r#")""#));
+        // The folder is current through a mapped letter, the record gets
+        // that letter only once `pushd` succeeded, and the batch launcher
+        // runs as from a drive letter: the quoted cmd.exe and its line, each
+        // a value of its own.
+        let pushd = OUTER.find(r#"pushd "!TAUMINUS_LAUNCH_DIR!" && ("#).unwrap();
+        let record = OUTER
+            .find(r#">>"!TAUMINUS_LAUNCH_RECORD!" echo(!CD:~0,2!&"#)
+            .unwrap();
+        let run = OUTER
+            .find("& !TAUMINUS_LAUNCH_CMD! !TAUMINUS_LAUNCH_LINE!&")
+            .unwrap();
+        let code = OUTER
+            .find(r#"set "TAUMINUS_LAUNCH_CODE=!errorlevel!"&"#)
+            .unwrap();
+        let popd = OUTER.find("popd&").unwrap();
+        let exit = OUTER.find("exit !TAUMINUS_LAUNCH_CODE!)").unwrap();
+        assert!(pushd < record && record < run && run < code && code < popd && popd < exit);
+        // Every variable it reads is one the script sets, and clears after.
+        let mut read = OUTER
+            .split('!')
+            .filter_map(|part| part.strip_prefix(LAUNCH_PREFIX))
+            .filter(|name| *name != "CODE")
+            .collect::<Vec<_>>();
+        read.sort_unstable();
+        read.dedup();
+        // The script sets exactly these, in `$outer`.
+        let set = ["CMD", "DIR", "LINE", "RECORD"];
+        assert_eq!(read, set);
+        let script = script();
+        assert!(script.contains(
+            r#"$outer = @{ DIR = $folder; CMD = '"' + $cmd + '"'; LINE = $p.batch; RECORD = $record }"#
+        ));
+        assert!(script.contains("foreach ($name in $outer.Keys) { [Environment]::SetEnvironmentVariable('TAUMINUS_LAUNCH_' + $name, $null, 'Process') }"));
+        // cmd.exe is the system's, never one in the project folder, and it
+        // starts outside the network folder it cannot start in.
+        assert!(
+            script.contains("$cmd = [IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe')")
+        );
+        assert!(script.contains(&format!("$line = '{OUTER}'")));
+        assert!(script.contains("$folder = [Environment]::SystemDirectory"));
+        // What the outer cmd.exe starts once the values expand is what a
+        // drive letter starts: the same program and the same line.
+        let launch = plan(r"C:\npm\codex.cmd", &NETWORK_WORDS);
+        let Target::Network { batch, .. } = target(&launch, Some(r"\\f\a")).unwrap() else {
+            panic!("network");
+        };
+        let Target::Batch { line } = target(&launch, None).unwrap() else {
+            panic!("batch");
+        };
+        let system = r"C:\Windows\system32\cmd.exe";
+        let outer = OUTER
+            .replace("!TAUMINUS_LAUNCH_CMD!", &format!("\"{system}\""))
+            .replace("!TAUMINUS_LAUNCH_LINE!", &batch);
+        assert!(outer.contains(&format!("& \"{system}\" {line}&")));
     }
 
     #[test]
@@ -838,26 +1042,152 @@ mod tests {
             "$rest = $text.Length - $p.head.Length - $p.tail.Length",
             "$rest -gt 0 -and $text.StartsWith($p.head, 'Ordinal') -and $text.EndsWith($p.tail, 'Ordinal')",
             "$target = $text.Substring($p.head.Length, $rest)",
-            r"if (-not $target -or $target.Trim($p.safe.ToCharArray()) -or $target.StartsWith('\') -or $target.EndsWith('\'))",
+            r"if ($target -and -not $target.Trim($p.safe.ToCharArray()) -and -not $target.StartsWith('\') -and -not $target.EndsWith('\'))",
         ] {
             assert!(script.contains(check), "{check}");
         }
         // node.exe beside the launcher, else the first on PATH that is a
         // native executable; never a .js file, never the current folder.
-        assert!(script.contains(r"$program = $dp0 + '\node.exe'"));
+        assert!(script.contains(r"$node = $dp0 + '\node.exe'"));
         assert!(script.contains("$_ -ne '.js'"));
-        assert!(script.contains("-notin '.exe', '.com'"));
+        assert!(
+            script.contains(
+                "if ([IO.Path]::GetExtension($node) -notin '.exe', '.com') { $node = '' }"
+            )
+        );
         // Node sees the script as the launcher passes it, then the words.
-        assert!(script.contains(r#"$line = '"' + $dp0 + '\' + $target + '"'"#));
-        assert!(script.contains("if ($p.line) { $line += ' ' + $p.line }"));
+        // Without a template or a node.exe the batch launcher itself runs.
+        let node = script.find("if ($node) {").unwrap();
+        let other = script.find("} else {\n            $record =").unwrap();
+        assert!(node < other);
+        assert!(script[node..other].contains(r#"$line = '"' + $dp0 + '\' + $target + '"'"#));
+        assert!(script[node..other].contains("if ($p.line) { $line += ' ' + $p.line }"));
         assert!(script.contains("$start.FileName = $program"));
         assert!(script.contains("$start.Arguments = $line"));
-        let start = script.find("[Diagnostics.Process]::Start").unwrap();
-        for refusal in [NO_SHIM, NO_NODE] {
-            assert!(!refusal.contains('\''));
-            assert!(script.find(refusal).unwrap() < start);
-            assert!(script_of(&local_command()).contains(refusal));
+    }
+
+    /// What the host does with one drive record, from its text, whether it
+    /// was written in the last [`STAGED_LIFETIME_MINUTES`], and the
+    /// network drives mapped now as (letter, share). The script in
+    /// [`SCRIPT`] decides the same way; a removal that fails because a
+    /// process uses the letter keeps the record. O(n).
+    #[derive(Debug, PartialEq, Eq)]
+    enum Stale {
+        /// Remove this letter's mapping, then the record.
+        Unmap(String),
+        /// Remove the record only.
+        Drop,
+        /// Leave both.
+        Keep,
+    }
+
+    fn stale(text: &str, recent: bool, drives: &[(&str, &str)]) -> Stale {
+        let record = text.lines().collect::<Vec<_>>();
+        let letter = record.get(1).filter(|letter| {
+            let bytes = letter.as_bytes();
+            bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+        });
+        let Some(letter) = letter else {
+            return if recent { Stale::Keep } else { Stale::Drop };
+        };
+        if drives.iter().any(|(mapped, share)| {
+            mapped.eq_ignore_ascii_case(letter) && share.eq_ignore_ascii_case(record[0])
+        }) {
+            Stale::Unmap((*letter).to_owned())
+        } else {
+            Stale::Drop
         }
+    }
+
+    #[test]
+    fn a_killed_launch_s_mapping_is_removed_only_while_it_still_maps_its_share() {
+        let share = r"\\files\projects";
+        let drives = [("Z:", share), ("Y:", r"\\other\share")];
+        // A killed run: the letter still maps the share it recorded.
+        let killed = format!("{share}\r\nZ:\r\n");
+        assert_eq!(stale(&killed, false, &drives), Stale::Unmap("Z:".into()));
+        assert_eq!(stale(&killed, true, &drives), Stale::Unmap("Z:".into()));
+        assert_eq!(
+            stale(&killed.to_lowercase(), false, &drives),
+            Stale::Unmap("z:".into())
+        );
+        // The letter is free again, or maps another share now: leave it.
+        assert_eq!(stale(&killed, false, &[]), Stale::Drop);
+        assert_eq!(
+            stale(&killed, false, &[("Z:", r"\\files\other")]),
+            Stale::Drop
+        );
+        assert_eq!(
+            stale(&format!("{share}\r\nY:\r\n"), false, &drives),
+            Stale::Drop
+        );
+        // No letter yet: a launch still mapping, or one `pushd` refused.
+        assert_eq!(stale(&format!("{share}\r\n"), true, &drives), Stale::Keep);
+        assert_eq!(stale(&format!("{share}\r\n"), false, &drives), Stale::Drop);
+        assert_eq!(stale("", false, &drives), Stale::Drop);
+        assert_eq!(
+            stale(&format!("{share}\r\nZ:\\x\r\n"), true, &drives),
+            Stale::Keep
+        );
+        // The script makes the same decisions, on records it wrote.
+        let script = script();
+        for check in [
+            "-Filter 'tauminus-drive-*.txt' -File",
+            r"$f.Name -cnotmatch '^tauminus-drive-[0-9a-f]{32}\.txt$'",
+            "$me = [Security.Principal.WindowsIdentity]::GetCurrent().Owner",
+            "$f.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]) -ne $me) { continue }",
+            &format!("$cutoff = [DateTime]::UtcNow.AddMinutes(-{STAGED_LIFETIME_MINUTES})"),
+            "$keep = $f.LastWriteTimeUtc -gt $cutoff",
+            "if ($record.Count -ge 2 -and $record[1] -match '^[A-Z]:$') {",
+            "$drives = @($network.EnumNetworkDrives())",
+            "if ($drives[$i] -eq $record[1] -and $drives[$i + 1] -eq $record[0]) {",
+            // Not forced: a letter a process still uses stays, and so does
+            // its record.
+            "try { $network.RemoveNetworkDrive($record[1], $false, $false) } catch { $keep = $true }",
+            "if (-not $keep) { Remove-Item -LiteralPath $f.FullName -Force }",
+        ] {
+            assert!(script.contains(check), "{check}");
+        }
+        // The record holds the folder's share before `pushd` runs, in a new
+        // file only this account may open, and every launch clears old
+        // records before it starts anything.
+        let write = script
+            .find(r"$share = [Text.Encoding]::UTF8.GetBytes([regex]::Match($folder, '^\\\\[^\\]+\\[^\\]+').Value")
+            .unwrap();
+        for check in [
+            "$security.SetAccessRuleProtection($true, $false)",
+            "$stream = New-Object IO.FileStream($record, [IO.FileMode]::CreateNew,",
+        ] {
+            assert!(script[..write + 400].contains(check), "{check}");
+        }
+        let start = script.find("[Diagnostics.Process]::Start").unwrap();
+        assert!(write < start);
+        assert!(script.find("    Clear-Drive\n").unwrap() < script.find("Set-Location").unwrap());
+        assert!(script[start..].contains("        Clear-Drive\n"));
+    }
+
+    #[test]
+    fn a_launcher_pushd_cannot_map_falls_back_to_powershell_only_under_its_policy() {
+        let script = script();
+        let after = &script[script.find("$process.WaitForExit()").unwrap()..];
+        // Only when no letter was recorded, so the batch launcher never ran.
+        let unmapped = after
+            .find("if (-not $mapped) {\n            $companion")
+            .unwrap();
+        let companion = after
+            .find("$companion = [IO.Path]::ChangeExtension($p.program, '.ps1')")
+            .unwrap();
+        let policy = after
+            .find("[IO.File]::Exists($companion) -and [string](Get-ExecutionPolicy) -notin 'Restricted', 'Undefined'")
+            .unwrap();
+        let run = after.find("& $companion @words").unwrap();
+        let refuse = after
+            .find(&format!("[Console]::Error.WriteLine('{NO_DRIVE}')"))
+            .unwrap();
+        assert!(unmapped < companion && companion < policy && policy < run && run < refuse);
+        // The policy is read, never set.
+        assert!(!script.contains("Set-ExecutionPolicy") && !script.contains(" -ExecutionPolicy"));
+        assert!(!NO_DRIVE.contains('\''));
     }
 
     #[test]
@@ -967,16 +1297,28 @@ mod tests {
         assert_eq!(small.0.len(), large.0.len());
         assert_eq!(small.1.write, large.1.write);
         assert_eq!(small.1.remove, large.1.remove);
+        // Every command fits cmd.exe, the shell Windows `OpenSSH` runs it
+        // with; the local one too, though it starts without cmd.exe.
         for command in [&large.0, &large.1.write, &large.1.remove] {
             assert!(command.len() <= CMD_LINE, "{}", command.len());
         }
         assert!(local_command().len() <= CMD_LINE);
-        // The file is created for this account alone, and read once.
+        // The script travels with the fields on both transports.
+        let script = script();
+        assert!(units(&script) <= ENV_VALUE);
+        let data = serde_json::from_slice::<serde_json::Value>(&large.1.data).unwrap();
+        assert_eq!(data["script"], script.as_str());
+        let local = fields(&local_env(&plan(r"C:\a.exe", &[]), None).unwrap());
+        assert_eq!(local["SCRIPT"], script);
+        assert!(script_of(&local_command()).ends_with("& ([ScriptBlock]::Create($p.script))"));
+        // The file is created for this account alone, read once, and its
+        // script runs only after it is gone.
         let write = script_of(&large.1.write);
         assert!(write.contains("[IO.FileMode]::CreateNew"));
         assert!(write.contains("SetAccessRuleProtection($true, $false)"));
         let read = script_of(&large.0);
         assert!(read.contains("} finally {\nRemove-Item -LiteralPath $path"));
+        assert!(read.ends_with("& ([ScriptBlock]::Create($p.script))"));
     }
 
     #[test]
@@ -1052,14 +1394,19 @@ mod tests {
     const NO_SCRIPTS: (&str, &str) = ("PSExecutionPolicyPreference", "Restricted");
 
     #[cfg(windows)]
-    fn run_local(launch: &LaunchPlan, folder: &std::path::Path) -> std::process::ExitStatus {
+    fn spawn_local(launch: &LaunchPlan, folder: &std::path::Path) -> std::process::Child {
         std::process::Command::new("powershell.exe")
             .args(["-NoLogo", "-NoProfile", "-EncodedCommand", &local_command()])
             .envs(local_env(launch, folder.to_str()).unwrap())
             .env(NO_SCRIPTS.0, NO_SCRIPTS.1)
             .current_dir(folder)
-            .status()
+            .spawn()
             .unwrap()
+    }
+
+    #[cfg(windows)]
+    fn run_local(launch: &LaunchPlan, folder: &std::path::Path) -> std::process::ExitStatus {
+        spawn_local(launch, folder).wait().unwrap()
     }
 
     /// Runs a launch as Windows `OpenSSH` would: each request through
@@ -1104,6 +1451,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_batch_launcher_receives_percent_signs_literally() {
+        let _launches = one_launcher();
         let dir = scratch("percent");
         let script = dir.join("echo.cmd");
         std::fs::write(&script, "@echo off\r\n>\"%~dp0out.txt\" echo(%*\r\n").unwrap();
@@ -1121,6 +1469,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_batch_launcher_runs_in_the_project_folder() {
+        let _launches = one_launcher();
         let dir = scratch("folder");
         let work = dir.join("work");
         let script = dir.join("cd.cmd");
@@ -1160,6 +1509,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_native_executable_receives_the_reviewed_arguments_unchanged() {
+        let _launches = one_launcher();
         let dir = scratch("native");
         let work = dir.join("work");
         receives(|launch| run_local(launch, &work), '"', 8_180);
@@ -1190,6 +1540,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn an_npm_launcher_in_a_network_folder_runs_node_there_with_exact_words() {
+        let _launches = one_launcher();
         let dir = scratch("shim");
         let share = unc(&dir.join("work"));
         assert!(share.is_dir(), "{}", share.display());
@@ -1223,15 +1574,6 @@ mod tests {
             assert_eq!(run_local(&launch, &share).code(), Some(7));
             assert_eq!(run_remote(&launch, &share).code(), Some(7));
         }
-        // Any other batch launcher is refused there, and never runs.
-        std::fs::write(
-            npm.join("cd.cmd"),
-            "@echo off\r\n>>\"%~dp0cmd.txt\" echo(%CD%\r\n",
-        )
-        .unwrap();
-        let other = plan(npm.join("cd.cmd").to_str().unwrap(), &[]);
-        assert_eq!(run_local(&other, &share).code(), Some(1));
-        assert_eq!(run_remote(&other, &share).code(), Some(1));
         // The policy holds: a script file is not run.
         std::fs::write(
             npm.join("codex.ps1"),
@@ -1241,9 +1583,9 @@ mod tests {
         let script = plan(npm.join("codex.ps1").to_str().unwrap(), &[]);
         assert!(!run_local(&script, &share).success());
         let seen = std::fs::read_to_string(bin.join("seen.txt")).unwrap_or_default();
-        let refused = (npm.join("cmd.txt").exists(), npm.join("ps.txt").exists());
+        let refused = npm.join("ps.txt").exists();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(refused, (false, false));
+        assert!(!refused);
         let seen = seen
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
@@ -1265,9 +1607,198 @@ mod tests {
         }
     }
 
+    /// Runs the tests that launch one at a time. Every launch first removes
+    /// the mappings of killed launches, which would race a test that keeps
+    /// one on purpose, and each test compares the mappings it leaves.
+    #[cfg(windows)]
+    fn one_launcher() -> std::sync::MutexGuard<'static, ()> {
+        static LAUNCHES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LAUNCHES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The network drives of this logon session as (letter, share).
+    #[cfg(windows)]
+    fn mapped() -> Vec<(String, String)> {
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-Command",
+                "$d = @((New-Object -ComObject WScript.Network).EnumNetworkDrives()); \
+                 for ($i = 0; $i + 1 -lt $d.Count; $i += 2) { $d[$i] + ' ' + $d[$i + 1] }",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let mut drives = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(letter, share)| (letter.to_ascii_uppercase(), share.to_ascii_lowercase()))
+            .collect::<Vec<_>>();
+        drives.sort();
+        drives
+    }
+
+    /// The drive records in this account's temporary folder.
+    #[cfg(windows)]
+    fn records() -> Vec<std::path::PathBuf> {
+        let mut records = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("tauminus-drive-"))
+            })
+            .collect::<Vec<_>>();
+        records.sort();
+        records
+    }
+
+    /// The share `pushd` maps for `path`, as `mapped` prints it.
+    #[cfg(windows)]
+    fn share_of(path: &std::path::Path) -> String {
+        let text = path.to_str().unwrap().to_ascii_lowercase();
+        let rest = text.strip_prefix(r"\\").unwrap();
+        let mut parts = rest.splitn(3, '\\');
+        format!(r"\\{}\{}", parts.next().unwrap(), parts.next().unwrap())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_batch_launcher_in_a_network_folder_runs_there_as_from_a_drive_letter() {
+        let _launches = one_launcher();
+        let before = (mapped(), records());
+        let dir = scratch("network");
+        let work = dir.join("work");
+        let share = unc(&work);
+        assert!(share.is_dir(), "{}", share.display());
+        // The npm launcher with a comment and a line added by hand: not the
+        // template any more, so cmd.exe runs it.
+        let npm = dir.join("npm");
+        let bin = npm.join(r"node_modules\@openai\codex\bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let launcher = GLOBAL_SHIM.replacen(
+            "@ECHO off\r\n",
+            "@ECHO off\r\nrem Edited by hand.\r\n>>\"%~dp0cd.txt\" echo(%CD%\r\n",
+            1,
+        );
+        assert_eq!(shim_script(&launcher), None);
+        std::fs::write(npm.join("codex.cmd"), launcher).unwrap();
+        std::fs::write(
+            bin.join("codex.js"),
+            "const fs = require('fs'), path = require('path');\n\
+             fs.appendFileSync(path.join(__dirname, 'seen.txt'), \
+             JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }) + '\\n');\n\
+             fs.writeFileSync(path.join(process.cwd(), 'mark-' + process.pid), '');\n\
+             process.exitCode = 7;\n",
+        )
+        .unwrap();
+        let launch = plan(npm.join("codex.cmd").to_str().unwrap(), &NETWORK_WORDS);
+        // From a drive letter, then from the share on both transports.
+        assert_eq!(run_local(&launch, &work).code(), Some(7));
+        assert_eq!(run_local(&launch, &share).code(), Some(7));
+        assert_eq!(run_remote(&launch, &share).code(), Some(7));
+        let after = (mapped(), records());
+        let seen = std::fs::read_to_string(bin.join("seen.txt")).unwrap_or_default();
+        let cds = std::fs::read_to_string(npm.join("cd.txt")).unwrap_or_default();
+        let marks = std::fs::read_dir(&work)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with("mark-"))
+            })
+            .count();
+        let _ = std::fs::remove_dir_all(&dir);
+        // No letter and no record is left behind.
+        assert_eq!(after, before);
+        let seen = seen
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let cds = cds.lines().collect::<Vec<_>>();
+        assert_eq!((seen.len(), cds.len(), marks), (3, 3, 3));
+        // The words arrive as they do from a drive letter.
+        for run in &seen[1..] {
+            assert_eq!(run["argv"], seen[0]["argv"]);
+        }
+        // %CD% is the drive letter's folder, then a mapped letter whose
+        // folder is the share's: each run left its mark in `work`.
+        let work = work.to_str().unwrap();
+        assert!(cds[0].eq_ignore_ascii_case(work), "{}", cds[0]);
+        for (cd, run) in cds[1..].iter().zip(&seen[1..]) {
+            assert_eq!(cd.as_bytes()[1], b':', "{cd}");
+            assert!(!cd[..1].eq_ignore_ascii_case(&work[..1]), "{cd}");
+            assert!(cd[2..].eq_ignore_ascii_case(&work[2..]), "{cd}");
+            assert!(run["cwd"].as_str().unwrap().eq_ignore_ascii_case(cd));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_killed_network_launch_leaves_a_mapping_the_next_launch_removes() {
+        let _launches = one_launcher();
+        let before = (mapped(), records());
+        let dir = scratch("killed");
+        let work = dir.join("work");
+        let share = unc(&work);
+        let waits = dir.join("waits.cmd");
+        std::fs::write(
+            &waits,
+            "@echo off\r\nrem Waits to be killed.\r\n>\"%~dp0cd.tmp\" echo(%CD%\r\nmove /y \"%~dp0cd.tmp\" \"%~dp0cd.txt\" >nul\r\nping -n 120 127.0.0.1 >nul\r\n",
+        )
+        .unwrap();
+        let mut child = spawn_local(&plan(waits.to_str().unwrap(), &[]), &share);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let cd = loop {
+            match std::fs::read_to_string(dir.join("cd.txt")) {
+                Ok(cd) => break cd,
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the launcher never ran"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        };
+        let letter = cd[..2].to_ascii_uppercase();
+        let drive = (letter.clone(), share_of(&share));
+        assert!(mapped().contains(&drive), "{drive:?}");
+        // Another launch while it runs leaves the letter in use alone.
+        let whoami = plan(r"C:\Windows\System32\whoami.exe", &[]);
+        assert!(run_local(&whoami, &work).success());
+        assert!(mapped().contains(&drive));
+        let status = std::process::Command::new("taskkill.exe")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let _ = child.wait();
+        // The letter and its record outlive the run that was killed.
+        assert!(mapped().contains(&drive));
+        let left = records()
+            .into_iter()
+            .filter(|record| !before.1.contains(record))
+            .collect::<Vec<_>>();
+        assert_eq!(left.len(), 1);
+        let record = std::fs::read_to_string(&left[0]).unwrap();
+        assert!(record.to_ascii_lowercase().contains(&drive.1));
+        assert!(record.to_ascii_uppercase().contains(&letter));
+        // The next launch on this account removes both before it starts.
+        assert!(run_local(&whoami, &work).success());
+        let after = (mapped(), records());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, before);
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_staging_removes_launch_files_a_dropped_connection_left() {
+        let _launches = one_launcher();
         let temp = std::env::temp_dir();
         // A connection dropped after its staging: the file stayed, and the
         // cleanup that would have run over that connection never did.
