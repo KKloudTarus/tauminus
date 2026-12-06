@@ -184,6 +184,19 @@ pub(crate) const JOURNAL_RETRY: std::time::Duration = std::time::Duration::from_
 #[cfg(test)]
 pub(crate) use tauminus_app::agents::{TAG_QUERY_WAIT, hold_for_enrolment, within_tag_wait};
 
+/// A tmux client on a PTY shows whichever window of its session is selected, and
+/// the user can change that at any time, so nothing can show its screen to be the
+/// agent's pane. Such a stream never joins a record, replaces and closes no
+/// stream, and feeds no screen model: only a stream bound to the agent's own pane
+/// does ([`AgentSessions::enroll_launch`]). It keeps its agent protections (no
+/// fill, no forwarding), and its output is released from the pump's hold for a
+/// screen model.
+pub(crate) fn release_pty(manager: &tauminus_app::SessionManager, session: SessionId) {
+    if manager.meta(session).is_ok_and(|meta| meta.agent) {
+        let _ = manager.set_tap(session, tauminus_app::TapKind::Agent, None);
+    }
+}
+
 /// A host that refused the stream (no verified helper) is asked this many times
 /// more rarely than one whose link dropped.
 const JOURNAL_REFUSED_FACTOR: u32 = 12;
@@ -245,57 +258,76 @@ impl AgentsState {
         }
     }
 
-    /// A tmux client on a PTY was attached to the session `key`: it shows whichever
-    /// window of the session is selected, and the user can change that at any time,
-    /// so nothing can show its screen to be the agent's pane. Such a stream
-    /// therefore never joins a record, replaces and closes no stream, and feeds no
-    /// screen model; only a stream bound to the agent's own pane does
-    /// ([`Self::enroll_launch`]). It keeps its agent protections (no fill, no
-    /// forwarding), and its output is released from the pump's hold for a screen
-    /// model.
-    ///
-    /// What it may still do is the restart discovery: a session that carries
+    /// Whether the restart discovery makes a row for the session `key`: it carries
     /// `TAUMINUS_AGENT` itself (a start made it, and the app restarted) and holds a
-    /// launch pane that belongs to no other record gets one bare row, with no tap
-    /// and not attached. `marked` is the session's marker, never a pane's tag.
-    pub(crate) fn pty_attached(
+    /// launch pane that belongs to no other record. `marked` is the session's
+    /// marker, never a pane's tag. A marked session with only a shell, a launch
+    /// pane with no session marker, and a pane that belongs to another record make
+    /// no row.
+    fn discovery_applies(
         &self,
-        manager: &tauminus_app::SessionManager,
         key: &SessionKey,
-        session: SessionId,
+        marked: bool,
+        launches: &[tauminus_app::PaneLaunch],
+    ) -> bool {
+        marked
+            && !launches.is_empty()
+            && self
+                .sessions
+                .launches_owner(key, launches)
+                .is_none_or(|owner| &owner == key)
+    }
+
+    /// The restart discovery, for a PTY and for a control client. The row is made
+    /// with link tracking in the same step: the host's agent link watcher is
+    /// registered first (as `agent_start` does), the row gets the launch key of the
+    /// session's launch pane so the pane's own stream can find it
+    /// (`launch_record`) and no pane is known, and it starts from the current link
+    /// state: a link that is down makes it stale at once, and the watcher marks it
+    /// when the link goes and follows the existing rules when it returns. A PTY is
+    /// never the row's stream and is no evidence of its screen, so its end changes
+    /// nothing about the row. The session's panes are shown by streams of their own
+    /// after this, and the one whose tag names the key joins the row.
+    pub(crate) async fn restore(
+        &self,
+        hosts: &crate::hosts::Hosts,
+        links: &crate::host_links::SavedLinks,
+        key: &SessionKey,
         marked: bool,
         launches: &[tauminus_app::PaneLaunch],
     ) {
-        if manager.meta(session).is_ok_and(|meta| meta.agent) {
-            let _ = manager.set_tap(session, tauminus_app::TapKind::Agent, None);
+        if !self.discovery_applies(key, marked, launches) {
+            return;
         }
-        self.discover(key, marked, launches);
+        self.watch_host(hosts, links, &key.host).await;
+        if self.discover(key, marked, launches)
+            && let HostRef::Saved(id) = &key.host
+            && links
+                .status(id)
+                .is_some_and(|status| status.borrow().is_lost())
+        {
+            self.sessions.link_lost(&key.host);
+        }
     }
 
-    /// The restart discovery, for a PTY and for a control client: a session that
-    /// carries `TAUMINUS_AGENT` itself and holds a launch pane that belongs to no
-    /// record gets one bare row, which has the launch key of that pane so the
-    /// pane's own stream can find it (`launch_record`), and no pane known. The
-    /// session's panes are shown by streams of their own after this, and the one
-    /// whose tag names the key joins the row.
+    /// Makes the bare row of the restart discovery, if it applies: see
+    /// [`Self::restore`]. `true` when a row was made. A record that is there
+    /// already (Duplicate) keeps what it has.
     pub(crate) fn discover(
         &self,
         key: &SessionKey,
         marked: bool,
         launches: &[tauminus_app::PaneLaunch],
-    ) {
-        if marked
-            && let Some(first) = launches.first()
-            && self
-                .sessions
-                .launches_owner(key, launches)
-                .is_none_or(|owner| &owner == key)
-        {
-            // A record that is there already (Duplicate) keeps what it has.
-            let _ = self
-                .sessions
-                .discovered(key.clone(), Some(first.agent.clone()), None, None);
+    ) -> bool {
+        if !self.discovery_applies(key, marked, launches) {
+            return false;
         }
+        let Some(first) = launches.first() else {
+            return false;
+        };
+        self.sessions
+            .discovered(key.clone(), Some(first.agent.clone()), None, None)
+            .is_ok()
     }
 
     /// Shows `pane` of `window` of the control client `control` and enrols its

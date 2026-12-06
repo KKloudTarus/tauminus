@@ -561,20 +561,20 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
     // for a screen model for 5 s. A PTY joins no record (it shows whichever window
     // is selected), so that hold is released at once, and only the restart
     // discovery of a marked session that holds a launch pane may make a row.
-    match &attached.how {
-        AttachedHow::Pty(session) => agents.pty_attached(
-            &sessions,
+    if let AttachedHow::Pty(session) = &attached.how {
+        crate::agents::release_pty(&sessions, *session);
+    }
+    // The restart discovery, with the host's link tracking, for either way of
+    // attaching (a control client's panes join the row by their tags).
+    agents
+        .restore(
+            &hosts,
+            &links,
             &record_key,
-            *session,
             attached.session_marked,
             &attached.launches,
-        ),
-        // Each pane of a control client is a stream of its own and joins its record
-        // by its launch tag when it is shown: only the discovery is made here.
-        AttachedHow::Control(_) => {
-            agents.discover(&record_key, attached.session_marked, &attached.launches);
-        }
-    }
+        )
+        .await;
     if let Some(monitor) = monitor {
         let _ = monitor.await;
     }

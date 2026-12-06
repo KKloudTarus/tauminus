@@ -2329,17 +2329,12 @@ mod runtime {
         let agent = started_agent(&app, &tmux, &events);
         let state = tauri::Manager::state::<AgentsState>(&app);
         let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
+        assert!(state.sessions.is_agent(&agent.key_a));
 
         // The session holds the agent's pane (window 1) and the PTY shows window 2.
         let seen = Seen::default();
         let (shell_feed, pty, _stream) = begin_agent_stream(&app, seen.clone());
-        state.pty_attached(
-            &manager,
-            &agent.key_a,
-            pty,
-            false,
-            &[agent.its_pane(&agent.key_a)],
-        );
+        release_pty(&manager, pty);
         shell_feed
             .try_send(tauminus_app::ports::TerminalEvent::Output(
                 PROMPT.as_bytes().to_vec(),
@@ -2375,9 +2370,9 @@ mod runtime {
         let manager = tauri::Manager::state::<Arc<SessionManager>>(&app);
         let size = TerminalSize::new(100, 30).unwrap();
         let (key_b, key_c) = (agent.other("$9"), agent.other("$10"));
-        let register_pty = |key: &SessionKey| {
+        let register_pty = |_session: &SessionKey| {
             let (feed, pty, _stream) = begin_agent_stream(&app, Quiet);
-            state.pty_attached(&manager, key, pty, false, &[agent.its_pane(key)]);
+            release_pty(&manager, pty);
             (feed, pty)
         };
 
@@ -2494,6 +2489,74 @@ mod runtime {
         assert!(manager.meta(pane).unwrap().agent && manager.meta(shell).unwrap().agent);
     }
 
+    /// After a restart nothing was started or resumed in this run: attaching a
+    /// surviving marked session makes the bare row, and the same step registers the
+    /// host's link watcher and starts the row from the current link state. A
+    /// link that is down makes it stale at once, and it stays listed; a PTY's end
+    /// is no part of this, since a PTY owns nothing.
+    #[test]
+    fn a_restored_row_has_link_tracking_and_starts_from_the_current_link_state() {
+        let (app, _scratch, _tmux, events) = app("agent-restart-link");
+        let _inside = tauri::async_runtime::handle().inner().enter();
+        let state = tauri::Manager::state::<AgentsState>(&app);
+        let hosts = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+        let links = tauri::Manager::state::<Arc<crate::host_links::SavedLinks>>(&app);
+        let web = HostId::parse("web").unwrap();
+        let key = SessionKey::new(
+            HostRef::Saved(web.clone()),
+            RuntimeInstance::tmux(4242, 1_700_000_000),
+            RuntimeId::parse("$41").unwrap(),
+        );
+        let launch = tauminus_app::PaneLaunch {
+            server: key.clone(),
+            agent: LaunchToken::from_bytes([41; 16]),
+            pane: launch_pane(410),
+        };
+        assert_eq!(state.sessions.rows(), [], "nothing was started in this run");
+        assert!(state.watching.lock().unwrap().is_empty());
+
+        tauri::async_runtime::block_on(state.restore(
+            &hosts,
+            &links,
+            &key,
+            true,
+            std::slice::from_ref(&launch),
+        ));
+
+        // The link watcher is registered with the row, with no agent started.
+        assert!(state.watching.lock().unwrap().contains_key(&web));
+        let rows = state.sessions.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, key);
+        // The host cannot be reached in this run (nothing listens at its address): the
+        // link watcher sees the link lost, or the row started from that state, and
+        // the row is stale and stays listed. Without the watcher it would stay
+        // fresh for good.
+        for _ in 0..400 {
+            if state.sessions.rows()[0].state.is_stale() {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            state.sessions.rows()[0].state.is_stale(),
+            "a link loss marks the restored row stale"
+        );
+        call(&app, "agent_list", json!({ "onEvent": "__CHANNEL__:1" })).unwrap();
+        wait_for(&events, |seen| !seen.is_empty());
+        let listed = events.lock().unwrap()[0]["rows"][0].clone();
+        assert_eq!(listed["stale"], true);
+
+        // A session that does not qualify makes no row and registers nothing new.
+        let other = SessionKey::new(
+            HostRef::Saved(web),
+            key.instance.clone(),
+            RuntimeId::parse("$42").unwrap(),
+        );
+        tauri::async_runtime::block_on(state.restore(&hosts, &links, &other, false, &[]));
+        assert_eq!(state.sessions.rows().len(), 1);
+    }
+
     /// The restart discovery, then the attach: a marked session with no record and a
     /// launch pane gets one bare row that has the pane's launch key, and the
     /// control client's stream of that pane joins it.
@@ -2558,7 +2621,8 @@ mod runtime {
         };
         let attach = |key: &SessionKey, marked: bool, launches: &[tauminus_app::PaneLaunch]| {
             let (feed, session, _stream) = begin_agent_stream(&app, Quiet);
-            state.pty_attached(&manager, key, session, marked, launches);
+            release_pty(&manager, session);
+            state.discover(key, marked, launches);
             (feed, session)
         };
         let (a, b, c) = (key("$21"), key("$22"), key("$23"));
