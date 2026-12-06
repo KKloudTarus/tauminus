@@ -65,6 +65,7 @@ fn session(
     sessions: &SessionManager,
     meta: SessionMeta,
 ) -> (SessionId, mpsc::Sender<TerminalEvent>, Typed) {
+    let meta_is_agent = meta.agent;
     let (events_tx, events) = mpsc::channel(64);
     let (input, mut input_rx) = mpsc::channel(64);
     let typed: Typed = Arc::default();
@@ -86,7 +87,25 @@ fn session(
         Quiet,
         meta,
     );
+    // An agent's session holds its output until its screen model's tap is in
+    // (or `AGENT_TAP_WAIT` passes), as production does: the tap is put on the
+    // session the way the agent enrolment does, so the output arrives at once and
+    // the hold itself is left as it is.
+    if meta_is_agent {
+        sessions
+            .set_tap(id, crate::TapKind::Agent, Some(Arc::new(NoTap)))
+            .unwrap();
+    }
     (id, events_tx, typed)
+}
+
+/// A screen model's tap that keeps nothing: the session only needs one in.
+struct NoTap;
+
+impl crate::ports::OutputTap for NoTap {
+    fn output(&self, _bytes: &[u8]) {}
+    fn resize(&self, _size: tauminus_domain::TerminalSize) {}
+    fn end(&self) {}
 }
 
 struct World {
