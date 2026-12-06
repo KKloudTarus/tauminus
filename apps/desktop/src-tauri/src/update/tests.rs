@@ -419,11 +419,12 @@ mod signed {
 
     #[test]
     fn semver_precedence_and_numeric_prerelease_offline_relaunch() {
-        assert!(is_newer_version("0.15.0-2", "0.15.0-1"));
-        assert!(is_newer_version("0.15.0-10", "0.15.0-2"));
-        assert!(is_newer_version("0.15.0", "0.15.0-2"));
-        assert!(!is_newer_version("0.15.0-1", "0.15.0-2"));
-        assert!(!is_newer_version("0.15.0-2", "0.15.0-2"));
+        assert_eq!(is_newer_version("0.15.0-2", "0.15.0-1"), Ok(true));
+        assert_eq!(is_newer_version("0.15.0-10", "0.15.0-2"), Ok(true));
+        assert_eq!(is_newer_version("0.15.0", "0.15.0-2"), Ok(true));
+        assert_eq!(is_newer_version("0.15.0-1", "0.15.0-2"), Ok(false));
+        assert_eq!(is_newer_version("0.15.0-2", "0.15.0-2"), Ok(false));
+        assert!(is_newer_version("not-a-semver", "0.15.0").is_err());
 
         // Offline relaunch from 0.15.0-1 to 0.15.0-2 must apply, not discard.
         let staging_dir = std::env::temp_dir().join(format!(
@@ -1327,6 +1328,83 @@ mod signed {
         let updates = app.state::<Updates>();
         let state = updates.0.lock().unwrap();
         assert!(matches!(state.ready, Some(ReadyUpdate::Staged { .. })));
+    }
+
+    #[test]
+    fn malformed_staged_manifest_version_is_rejected_on_startup_and_recheck() {
+        let staging_dir = std::env::temp_dir().join(format!(
+            "tauminus-update-bad-ver-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        let bad_manifest = StagedManifest {
+            version: "not-a-valid-version".to_owned(),
+            current_version: "0.14.0".to_owned(),
+            target: "windows-x86_64".to_owned(),
+            signature: "sig".to_owned(),
+            download_url:
+                "https://github.com/KKloudTarus/tauminus/releases/download/v99.0.0/tauminus.exe"
+                    .to_owned(),
+            postponed: true,
+            bundle_file: "staged.bin".to_owned(),
+        };
+        let manifest_bytes = serde_json::to_vec(&bad_manifest).unwrap();
+
+        // 1) Startup path rejects malformed version instead of treating it as AlreadyInstalled.
+        std::fs::write(staging_dir.join("staged.json"), &manifest_bytes).unwrap();
+        std::fs::write(staging_dir.join("staged.bin"), b"payload").unwrap();
+        let startup_updates = Updates::default();
+        startup_updates.set_staging_dir(staging_dir.clone());
+        let outcome = apply_postponed_with_verifier(
+            &staging_dir,
+            "0.14.0",
+            Some(&startup_updates),
+            |_, _| Ok(()),
+            |_, _| panic!("must not launch with malformed version"),
+        );
+        match outcome {
+            PostponedOutcome::Rejected(reason) => {
+                assert!(reason.contains("invalid version"), "{reason}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+        assert!(matches!(
+            startup_updates.0.lock().unwrap().startup_error.as_ref(),
+            Some(StartupError::Rejected(msg)) if msg.contains("invalid version")
+        ));
+        assert!(!staging_dir.join("staged.json").exists());
+        assert!(!staging_dir.join("staged.bin").exists());
+
+        // 2) Local Retry recheck path also rejects malformed version and records StartupError::Rejected.
+        std::fs::write(staging_dir.join("staged.json"), &manifest_bytes).unwrap();
+        std::fs::write(staging_dir.join("staged.bin"), b"payload").unwrap();
+        let recheck_updates = Updates::default();
+        recheck_updates.set_staging_dir(staging_dir.clone());
+        recheck_updates.0.lock().unwrap().startup_error =
+            Some(StartupError::UnresolvedRead("temporary lock".to_owned()));
+        let recheck = recheck_staged_without_launching(
+            &staging_dir,
+            "0.14.0",
+            text("signer.key.pub").trim(),
+            &recheck_updates,
+        );
+        match recheck {
+            PostponedOutcome::Rejected(reason) => {
+                assert!(reason.contains("invalid version"), "{reason}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+        assert!(matches!(
+            recheck_updates.0.lock().unwrap().startup_error.as_ref(),
+            Some(StartupError::Rejected(msg)) if msg.contains("invalid version")
+        ));
+        assert!(!staging_dir.join("staged.json").exists());
+        assert!(!staging_dir.join("staged.bin").exists());
+
+        let _ = std::fs::remove_dir_all(&staging_dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]

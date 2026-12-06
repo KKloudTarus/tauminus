@@ -407,12 +407,15 @@ pub(crate) fn verify_staged_bundle(
 
 /// Full SemVer 2.0.0 precedence comparison (matching `tauri-plugin-updater`),
 /// including numeric prerelease identifiers such as `0.15.0-1` < `0.15.0-2`.
-pub(crate) fn is_newer_version(candidate: &str, running: &str) -> bool {
+/// Returns `Err` when either version string is malformed rather than silently
+/// treating invalid metadata as already installed.
+pub(crate) fn is_newer_version(candidate: &str, running: &str) -> Result<bool, String> {
     let parse = |s: &str| semver::Version::parse(s.trim().trim_start_matches('v'));
-    match (parse(candidate), parse(running)) {
-        (Ok(next), Ok(curr)) => next > curr,
-        _ => false,
-    }
+    let next = parse(candidate)
+        .map_err(|e| format!("staged update manifest has an invalid version ({e})"))?;
+    let curr =
+        parse(running).map_err(|e| format!("running app version could not be parsed ({e})"))?;
+    Ok(next > curr)
 }
 
 /// Builds the Windows installer executable and argument list for passive
@@ -513,9 +516,16 @@ where
             "staged update manifest is corrupt".to_owned(),
         ));
     };
-    if !is_newer_version(&manifest.version, running_version) {
-        clear_staged_files(staging_dir);
-        return PostponedOutcome::AlreadyInstalled;
+    match is_newer_version(&manifest.version, running_version) {
+        Ok(true) => {}
+        Ok(false) => {
+            clear_staged_files(staging_dir);
+            return PostponedOutcome::AlreadyInstalled;
+        }
+        Err(reason) => {
+            clear_staged_files(staging_dir);
+            return record_error(StartupError::Rejected(reason));
+        }
     }
     let Some(bundle_path) = safe_bundle_path(staging_dir, &manifest.bundle_file) else {
         clear_staged_files(staging_dir);
@@ -718,14 +728,26 @@ pub(crate) fn recheck_staged_without_launching(
             .startup_error = Some(StartupError::Rejected(reason.clone()));
         return PostponedOutcome::Rejected(reason);
     };
-    if !is_newer_version(&manifest.version, running_version) {
-        clear_staged_files(staging_dir);
-        updates
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .startup_error = None;
-        return PostponedOutcome::AlreadyInstalled;
+    match is_newer_version(&manifest.version, running_version) {
+        Ok(true) => {}
+        Ok(false) => {
+            clear_staged_files(staging_dir);
+            updates
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .startup_error = None;
+            return PostponedOutcome::AlreadyInstalled;
+        }
+        Err(reason) => {
+            clear_staged_files(staging_dir);
+            updates
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .startup_error = Some(StartupError::Rejected(reason.clone()));
+            return PostponedOutcome::Rejected(reason);
+        }
     }
     let Some(bundle_path) = safe_bundle_path(staging_dir, &manifest.bundle_file) else {
         clear_staged_files(staging_dir);
