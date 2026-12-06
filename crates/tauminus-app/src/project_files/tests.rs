@@ -2659,6 +2659,54 @@ impl SaveGate for ScriptedGate {
     }
 }
 
+/// A host turned guarded while the save reads `app.rs` again, once the file
+/// is staged: from that read on, the gate refuses.
+struct GuardedOnReread(Arc<Mutex<FakeFsState>>);
+
+impl SaveGate for GuardedOnReread {
+    fn check(&self) -> BoxFuture<'_, Result<(), String>> {
+        let reread = {
+            let state = self.0.lock().unwrap();
+            state
+                .ops
+                .iter()
+                .skip_while(|op| !op.starts_with("write_staged:"))
+                .any(|op| op.as_str() == "open_read:/srv/project/app.rs")
+        };
+        Box::pin(async move {
+            if reread {
+                Err("guarded".into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_automatic_save_asks_the_gate_after_its_last_read_so_a_guard_turned_on_then_stops_it() {
+    let (pf, state) = saving_project(b"original");
+    let gate = GuardedOnReread(Arc::clone(&state));
+    let err = pf
+        .save(
+            &scope(),
+            "app.rs",
+            "auto",
+            WriteOptions::default(),
+            &Expected::Baseline(identity(b"original")),
+            Some(&gate),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, ProjectFilesError::NotEligible("guarded".into()));
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.entries["/srv/project/app.rs"].1, b"original");
+        assert!(!s.ops.iter().any(|op| op.starts_with("publish_replace:")));
+    }
+    assert!(!staged_left(&state));
+}
+
 #[tokio::test]
 async fn an_automatic_save_stops_when_the_gate_refuses_before_it_starts_or_before_the_rename() {
     let (pf, state) = saving_project(b"original");

@@ -1267,8 +1267,10 @@ struct Staged {
     path: String,
 }
 
-/// Steps 5 and 6: the gate again, the baseline again, the editability
-/// check, then the rename. A failed check removes the staged file.
+/// Steps 5 and 6: the baseline again, the editability check, the gate
+/// again, then the rename. The gate goes last, next to the rename, so a host
+/// guarded while the file is read again stops the save. A failed check
+/// removes the staged file.
 async fn publish_save(
     fs: &dyn ProjectFs,
     staged: Staged,
@@ -1279,13 +1281,7 @@ async fn publish_save(
     gate: Option<&dyn SaveGate>,
 ) -> Result<(), ProjectFilesError> {
     let Staged { stage, path } = staged;
-    if let Some(gate) = gate
-        && let Err(reason) = gate.check().await
-    {
-        let primary = ProjectFilesError::NotEligible(reason);
-        return Err(discard_after_error(stage, path, primary).await);
-    }
-    if let Some(stat) = existing {
+    if existing.is_some() {
         if let Expected::Baseline(baseline) = expected
             && let Err(primary) = check_baseline(fs, &target.full_path, baseline).await
         {
@@ -1294,6 +1290,14 @@ async fn publish_save(
         if let Err(primary) = ensure_editable_target(fs, target, original).await {
             return Err(discard_after_error(stage, path, primary).await);
         }
+    }
+    if let Some(gate) = gate
+        && let Err(reason) = gate.check().await
+    {
+        let primary = ProjectFilesError::NotEligible(reason);
+        return Err(discard_after_error(stage, path, primary).await);
+    }
+    if let Some(stat) = existing {
         stage
             .publish_replace(&target.full_path, publish_target(stat))
             .await?;
