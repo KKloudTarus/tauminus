@@ -515,6 +515,80 @@ describe("Terminal settings in the dialog", () => {
     },
   );
 
+  it("holds Edit on the same target while removing it from a favourites-only picker", async () => {
+    const { app, web } = await start(async () => {});
+    await app.hosts.setFavourite(web, true);
+    const update = app.hosts.setFavourite.bind(app.hosts);
+    let finish!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.spyOn(app.hosts, "setFavourite").mockImplementation(async (id, value) => {
+      await wait;
+      await update(id, value);
+    });
+    app.openHostTools(web);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    await dialog.getByRole("checkbox", { name: "Favourites only" }).click();
+    await dialog.getByRole("button", { name: "Favourite", exact: true }).click();
+    await expect.element(dialog.getByRole("button", { name: "Edit host" })).toBeDisabled();
+    finish();
+    await expect.element(dialog.getByRole("combobox", { name: "Target host" })).toHaveValue("");
+  });
+
+  it("cancels a late SSH prompt when a compact page goes back to sections", async () => {
+    const reconnect = vi.fn<HostLinkClient["reconnect"]>(async () => {});
+    const { app, web } = await start(async () => {}, {
+      hostLinks: {
+        subscribe: () => () => {},
+        reconnect,
+        cancel: async () => {},
+        disable: async () => {},
+      },
+    });
+    try {
+      await page.viewport(639, 800);
+      app.openHostTools(web);
+      const dialog = page.getByRole("dialog", { name: "Host tools" });
+      await dialog.getByRole("button", { name: "Reconnect" }).click();
+      const ask = reconnect.mock.calls[0]![1];
+      await dialog.getByRole("button", { name: "Back to sections" }).click();
+      expect(await ask({ kind: "password", endpoint: "web" })).toEqual({ kind: "cancel" });
+      expect(page.getByRole("dialog", { name: "Password for web" }).elements()).toHaveLength(0);
+    } finally {
+      await page.viewport(1280, 900);
+    }
+  });
+
+  it("honours an explicit empty SSH key list and omits SSH identity from a Telnet summary", async () => {
+    const { app, web } = await start(async () => {});
+    await app.hosts.saveGroup({
+      name: "Ops",
+      settings: { identityFiles: ["~/.ssh/ops"], identity: "ops-key" },
+    });
+    const group = app.hosts.getSnapshot().view.groups[0]!.id;
+    await app.hosts.saveHost({
+      id: web,
+      label: "web",
+      address: "web.test",
+      group,
+      settings: { identityFiles: [] },
+    });
+    app.openHostTools(web, true);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    expect(dialog.getByText("Inherited from Ops: ~/.ssh/ops").elements()).toHaveLength(0);
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    expect(
+      app.hosts.getSnapshot().view.hosts.find((host) => host.id === web)?.settings.identityFiles,
+    ).toEqual([]);
+    await dialog.getByRole("button", { name: "Edit host" }).click();
+    await dialog.getByRole("combobox", { name: "Protocol" }).selectOptions("telnet");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.element(dialog.getByText("TELNET", { exact: true })).toBeVisible();
+    expect(dialog.getByText("Identity", { exact: true }).elements()).toHaveLength(0);
+    expect(dialog.getByText("Inherited from Ops: Saved identity").elements()).toHaveLength(0);
+  });
+
   it("cancels both visible and late SSH prompts after the acknowledged reconnect loses its view", async () => {
     const reconnect = vi.fn<HostLinkClient["reconnect"]>(async () => {});
     const { app, web, db } = await start(async () => {}, {

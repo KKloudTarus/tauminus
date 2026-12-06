@@ -623,9 +623,9 @@ export function HostForm({
               spellCheck={false}
               className={`${FIELD} font-mono`}
             />
-            {!identityFiles.trim() && inherited.identityFiles && (
-              <small>{inherited.identityFiles}</small>
-            )}
+            {!identityFiles.trim() &&
+              host.settings.identityFiles?.length !== 0 &&
+              inherited.identityFiles && <small>{inherited.identityFiles}</small>}
           </Field>
           <Field label="Agent socket (IdentityAgent; blank inherits, else the default agent; none turns it off)">
             <input

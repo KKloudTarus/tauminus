@@ -17,6 +17,14 @@ import { rescanReason } from "./inventory-store.ts";
 
 import "./host-tools.css";
 
+const compactQuery = "(width < 640px), (height < 560px)";
+const isCompact = () => window.matchMedia(compactQuery).matches;
+function subscribeCompact(update: () => void) {
+  const media = window.matchMedia(compactQuery);
+  media.addEventListener("change", update);
+  return () => media.removeEventListener("change", update);
+}
+
 const noSubscribe = () => () => {};
 
 function HostEnvironment({
@@ -183,7 +191,8 @@ export function HostToolsDialog({
     shell.triggers?.getSnapshot(),
   );
   const [onlyFavourites, setOnlyFavourites] = useState(false);
-  const [savingFavourite, setSavingFavourite] = useState(false);
+  const [savingFavourite, setSavingFavourite] = useState<string>();
+  const compact = useSyncExternalStore(subscribeCompact, isCompact);
   const [level, setLevel] = useState<"sections" | "page">("page");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [tag, setTag] = useState("");
@@ -234,7 +243,7 @@ export function HostToolsDialog({
   };
   const toggleFavourite = async () => {
     if (!host || savingFavourite) return;
-    setSavingFavourite(true);
+    setSavingFavourite(host.id);
     try {
       await shell.hosts.setFavourite(host.id, !host.favourite);
       if (selected.current === host.id && onlyFavourites && host.favourite) changeTarget("");
@@ -242,7 +251,7 @@ export function HostToolsDialog({
       if (selected.current === host.id)
         setMessage(failure instanceof Error ? failure.message : String(failure));
     } finally {
-      setSavingFavourite(false);
+      setSavingFavourite(undefined);
     }
   };
 
@@ -275,7 +284,7 @@ export function HostToolsDialog({
           Filter by tag
           <select
             className="field"
-            disabled={Boolean(editing) || savingFavourite}
+            disabled={Boolean(editing) || Boolean(savingFavourite)}
             value={tag}
             onChange={(event) => {
               const value = event.target.value;
@@ -321,7 +330,7 @@ export function HostToolsDialog({
           <input
             type="checkbox"
             checked={onlyFavourites}
-            disabled={Boolean(editing) || savingFavourite}
+            disabled={Boolean(editing) || Boolean(savingFavourite)}
             onChange={(event) => {
               setOnlyFavourites(event.target.checked);
               if (event.target.checked && host && !host.favourite) changeTarget("");
@@ -334,7 +343,7 @@ export function HostToolsDialog({
             className="btn"
             type="button"
             aria-pressed={host.favourite}
-            disabled={savingFavourite}
+            disabled={Boolean(savingFavourite)}
             onClick={() => void toggleFavourite()}
           >
             Favourite
@@ -373,7 +382,7 @@ export function HostToolsDialog({
                 onClick={() => {
                   setSection(item);
                   setLevel("page");
-                  if (window.matchMedia("(width < 640px), (height < 560px)").matches) {
+                  if (compact) {
                     requestAnimationFrame(() => page.current?.focus());
                   }
                   setConfirmDelete(false);
@@ -384,163 +393,178 @@ export function HostToolsDialog({
               </button>
             ))}
           </nav>
-          <section
-            ref={page}
-            tabIndex={-1}
-            className="min-w-0 flex-1 space-y-3"
-            aria-label={section}
-          >
-            <button
-              className="btn tm-host-tools-back"
-              onClick={() => {
-                setLevel("sections");
-                requestAnimationFrame(() =>
-                  nav.current?.querySelector<HTMLElement>('[aria-current="page"]')?.focus(),
-                );
-              }}
-              type="button"
+          {(!compact || level === "page") && (
+            <section
+              ref={page}
+              tabIndex={-1}
+              className="min-w-0 flex-1 space-y-3"
+              aria-label={section}
             >
-              Back to sections
-            </button>
-            {section === "Hosts" && (
-              <>
-                <button className="btn" type="button" onClick={() => setEditing("add")}>
-                  Add host
-                </button>
-                {host && (
-                  <button className="btn" type="button" onClick={() => setEditing("edit")}>
-                    Edit host
+              <button
+                className="btn tm-host-tools-back"
+                onClick={() => {
+                  setLevel("sections");
+                  requestAnimationFrame(() =>
+                    nav.current?.querySelector<HTMLElement>('[aria-current="page"]')?.focus(),
+                  );
+                }}
+                type="button"
+              >
+                Back to sections
+              </button>
+              {section === "Hosts" && (
+                <>
+                  <button className="btn" type="button" onClick={() => setEditing("add")}>
+                    Add host
                   </button>
-                )}
-                <h3>{host?.label ?? (missing ? "Saved host unavailable" : "This computer")}</h3>
-                {host && (
-                  <dl>
-                    <dt>Address</dt>
-                    <dd>{host.address}</dd>
-                    <dt>Protocol</dt>
-                    <dd>{host.protocol.toUpperCase()}</dd>
-                    {host.notes && (
-                      <>
-                        <dt>Notes</dt>
-                        <dd className="whitespace-pre-wrap break-words">{host.notes}</dd>
-                      </>
-                    )}
-                    <dt>Identity</dt>
-                    <dd>{identity ?? "Host defaults"}</dd>
-                  </dl>
-                )}
-                {host && (
-                  <ReconnectHost
-                    key={host.id}
-                    client={shell.hostLinks}
-                    host={host.id}
-                    disabled={host.protocol === "telnet" || link?.kind === "disabled"}
-                    report={setMessage}
-                  />
-                )}
-                {host &&
-                  (confirmDelete ? (
-                    <div>
-                      <p>Delete {host.label} from saved hosts?</p>
-                      <button className="btn" type="button" onClick={() => setConfirmDelete(false)}>
-                        Cancel
-                      </button>
-                      <button
-                        className="btn btn-danger"
-                        type="button"
-                        onClick={() => {
-                          void shell.hosts.deleteHost(host.id).then(
-                            () => {
-                              if (selected.current === host.id) changeTarget("");
-                            },
-                            (failure: unknown) =>
-                              selected.current === host.id &&
-                              setMessage(
-                                failure instanceof Error ? failure.message : String(failure),
-                              ),
-                          );
-                        }}
-                      >
-                        Confirm delete
-                      </button>
-                    </div>
-                  ) : (
-                    <button className="btn" type="button" onClick={() => setConfirmDelete(true)}>
-                      Delete host
-                    </button>
-                  ))}
-                {!missing && (
-                  <>
-                    <HostEnvironment
-                      key={target}
-                      client={shell.preflight}
-                      host={host?.id ?? null}
-                    />
-                    <h4>Projects</h4>
-                    <ul>
-                      {projects
-                        .filter((p) => p.host === (host?.id ?? null))
-                        .map((p) => (
-                          <li key={p.id}>{p.name}</li>
-                        ))}
-                    </ul>
+                  {host && (
                     <button
                       className="btn"
                       type="button"
-                      disabled={link?.kind === "disabled"}
-                      onClick={() => void openTerminal()}
+                      disabled={savingFavourite === host.id}
+                      onClick={() => setEditing("edit")}
                     >
-                      Open terminal
+                      Edit host
                     </button>
-                    {host && (
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={scanReason !== undefined}
-                        title={scanReason}
-                        onClick={() => void shell.inventory?.scan(host.id, { label: host.label })}
-                      >
-                        Rescan sessions
+                  )}
+                  <h3>{host?.label ?? (missing ? "Saved host unavailable" : "This computer")}</h3>
+                  {host && (
+                    <dl>
+                      <dt>Address</dt>
+                      <dd>{host.address}</dd>
+                      <dt>Protocol</dt>
+                      <dd>{host.protocol.toUpperCase()}</dd>
+                      {host.notes && (
+                        <>
+                          <dt>Notes</dt>
+                          <dd className="whitespace-pre-wrap break-words">{host.notes}</dd>
+                        </>
+                      )}
+                      {host.protocol !== "telnet" && (
+                        <>
+                          <dt>Identity</dt>
+                          <dd>{identity ?? "Host defaults"}</dd>
+                        </>
+                      )}
+                    </dl>
+                  )}
+                  {host && (
+                    <ReconnectHost
+                      key={host.id}
+                      client={shell.hostLinks}
+                      host={host.id}
+                      disabled={host.protocol === "telnet" || link?.kind === "disabled"}
+                      report={setMessage}
+                    />
+                  )}
+                  {host &&
+                    (confirmDelete ? (
+                      <div>
+                        <p>Delete {host.label} from saved hosts?</p>
+                        <button
+                          className="btn"
+                          type="button"
+                          onClick={() => setConfirmDelete(false)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          className="btn btn-danger"
+                          type="button"
+                          onClick={() => {
+                            void shell.hosts.deleteHost(host.id).then(
+                              () => {
+                                if (selected.current === host.id) changeTarget("");
+                              },
+                              (failure: unknown) =>
+                                selected.current === host.id &&
+                                setMessage(
+                                  failure instanceof Error ? failure.message : String(failure),
+                                ),
+                            );
+                          }}
+                        >
+                          Confirm delete
+                        </button>
+                      </div>
+                    ) : (
+                      <button className="btn" type="button" onClick={() => setConfirmDelete(true)}>
+                        Delete host
                       </button>
-                    )}
-                  </>
-                )}
-              </>
-            )}
-            {(section === "SFTP" || (section === "Hosts" && host)) && (
-              <button
-                type="button"
-                className="btn"
-                disabled={!host || host.protocol === "telnet" || !shell.files}
-                onClick={browse}
-              >
-                Browse files
-              </button>
-            )}
-            {section !== "Hosts" &&
-              section !== "SFTP" &&
-              commands[section].map((id) => {
-                const command = shell.commands.get(id);
-                if (!command) return null;
-                const reason = shell.commands.unavailableReason(id);
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    className="btn"
-                    title={reason}
-                    disabled={reason !== undefined}
-                    onClick={() => {
-                      onClose();
-                      shell.commands.run(id);
-                    }}
-                  >
-                    {command.label}
-                  </button>
-                );
-              })}
-            <output aria-live="polite">{message || (status === "failed" ? error : "")}</output>
-          </section>
+                    ))}
+                  {!missing && (
+                    <>
+                      <HostEnvironment
+                        key={target}
+                        client={shell.preflight}
+                        host={host?.id ?? null}
+                      />
+                      <h4>Projects</h4>
+                      <ul>
+                        {projects
+                          .filter((p) => p.host === (host?.id ?? null))
+                          .map((p) => (
+                            <li key={p.id}>{p.name}</li>
+                          ))}
+                      </ul>
+                      <button
+                        className="btn"
+                        type="button"
+                        disabled={link?.kind === "disabled"}
+                        onClick={() => void openTerminal()}
+                      >
+                        Open terminal
+                      </button>
+                      {host && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={scanReason !== undefined}
+                          title={scanReason}
+                          onClick={() => void shell.inventory?.scan(host.id, { label: host.label })}
+                        >
+                          Rescan sessions
+                        </button>
+                      )}
+                    </>
+                  )}
+                </>
+              )}
+              {(section === "SFTP" || (section === "Hosts" && host)) && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!host || host.protocol === "telnet" || !shell.files}
+                  onClick={browse}
+                >
+                  Browse files
+                </button>
+              )}
+              {section !== "Hosts" &&
+                section !== "SFTP" &&
+                commands[section].map((id) => {
+                  const command = shell.commands.get(id);
+                  if (!command) return null;
+                  const reason = shell.commands.unavailableReason(id);
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      className="btn"
+                      title={reason}
+                      disabled={reason !== undefined}
+                      onClick={() => {
+                        onClose();
+                        shell.commands.run(id);
+                      }}
+                    >
+                      {command.label}
+                    </button>
+                  );
+                })}
+              <output aria-live="polite">{message || (status === "failed" ? error : "")}</output>
+            </section>
+          )}
         </div>
       )}
     </Dialog>
