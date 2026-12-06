@@ -78,6 +78,7 @@
     "allow-agent-cancel",
     "allow-agent-resume",
     "allow-agent-gate-input",
+    "allow-agent-write-input",
     "allow-agent-seen",
     "allow-workspace-load",
     "allow-workspace-named-list",

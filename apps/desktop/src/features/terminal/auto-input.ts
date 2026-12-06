@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import type { AgentInputConfirmationView } from "@/ipc/index.ts";
+import type { AgentInputConfirmationView, TerminalSession } from "@/ipc/index.ts";
+
+export interface AutomaticAdmission {
+  write(session: TerminalSession, data: string): Promise<boolean>;
+  finish(sent: boolean): void;
+}
 
 interface Target {
   readonly title: string;
@@ -9,6 +14,7 @@ interface Target {
   readonly sessionId: number | undefined;
   readonly atSecretPrompt: boolean;
   getStatus(): { kind: string };
+  withAutomaticInput(admission: AutomaticAdmission, deliver: () => void): void;
 }
 
 export type InputDecision<Key> =
@@ -31,10 +37,10 @@ type Check<Key> = (
   confirmed: Key | null,
 ) => InputDecision<Key> | Promise<InputDecision<Key>>;
 
-export class AutomaticInput<Key = AgentInputConfirmationView> {
-  readonly #check: Check<Key>;
+export class AutomaticInput {
+  readonly #check: Check<AgentInputConfirmationView>;
 
-  constructor(check: Check<Key>) {
+  constructor(check: Check<AgentInputConfirmationView>) {
     this.#check = check;
   }
 
@@ -161,36 +167,68 @@ export class AutomaticInput<Key = AgentInputConfirmationView> {
     const blocked = invalid();
     if (this.#disposed || session === undefined || blocked)
       return Promise.resolve(skip(blocked ?? "Session unavailable"));
-    const run = async (confirmed: Key | null): Promise<boolean> => {
+    const run = async (confirmed: AgentInputConfirmationView | null): Promise<boolean> => {
       const before = invalid();
       if (this.#disposed || before) return skip(before ?? "Session unavailable");
-      let decision: InputDecision<Key>;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const deadline = new Promise<InputDecision<Key>>((resolve) => {
-          timer = setTimeout(
-            () => resolve({ kind: "skipped", reason: "Status unreadable", confirmation: null }),
-            1500,
-          );
-        });
-        const verdict = this.#check(session, confirmed);
-        decision = "kind" in verdict ? verdict : await Promise.race([verdict, deadline]);
-      } catch {
-        return skip("Status unreadable");
-      } finally {
-        clearTimeout(timer);
+      const refuse = (
+        decision: Extract<InputDecision<AgentInputConfirmationView>, { kind: "skipped" }>,
+      ) => {
+        const token = decision.confirmation;
+        return skip(decision.reason, confirmable && token ? () => enqueue(token) : undefined);
+      };
+      // Confirmation is checked and consumed only by the native write. Probing with it
+      // here could spend it while a paste or production guard still awaits a decision.
+      if (confirmed === null) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const probe = this.#check(session, null);
+          const verdict =
+            "kind" in probe
+              ? probe
+              : await Promise.race([
+                  probe,
+                  new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => reject(Error("Status unreadable")), 1500);
+                  }),
+                ]);
+          if (verdict.kind === "skipped") return refuse(verdict);
+        } catch {
+          return skip("Status unreadable");
+        } finally {
+          clearTimeout(timer);
+        }
       }
       const after = invalid();
       if (this.#disposed || after) return skip(after ?? "Session unavailable");
-      if (decision.kind === "skipped") {
-        const key = decision.confirmation;
-        return skip(decision.reason, confirmable && key !== null ? () => enqueue(key) : undefined);
-      }
-      deliver();
-      if (reportSent) this.#record(session, target, action, "", undefined, "sent");
-      return true;
+      return new Promise<boolean>((resolve) => {
+        let reported = false;
+        const admission: AutomaticAdmission = {
+          write: async (stream, data) => {
+            const changed = invalid();
+            if (this.#disposed || changed || stream.id !== session || !stream.writeAutomatic) {
+              reported = true;
+              return skip(changed ?? "Session unavailable");
+            }
+            try {
+              const verdict = await stream.writeAutomatic(data, confirmed);
+              if (verdict.kind === "allowed") return true;
+              reported = true;
+              return refuse(verdict);
+            } catch {
+              reported = true;
+              return skip("Automatic write could not be verified");
+            }
+          },
+          finish: (sent) => {
+            if (sent && reportSent) this.#record(session, target, action, "", undefined, "sent");
+            if (!sent && !reported) skip("Input was cancelled");
+            resolve(sent);
+          },
+        };
+        controller.withAutomaticInput(admission, deliver);
+      });
     };
-    const enqueue = (key: Key | null): Promise<boolean> => {
+    const enqueue = (key: AgentInputConfirmationView | null): Promise<boolean> => {
       const tail = this.#tails.get(session);
       const depth = this.#depth.get(session) ?? 0;
       if (!priority && depth >= 64) return Promise.resolve(skip("Input busy"));

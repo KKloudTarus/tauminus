@@ -5,7 +5,7 @@ import { useSyncExternalStore } from "react";
 
 import type { AutomaticInput } from "./auto-input.ts";
 
-export function AutoInputReport<Key>({ store }: { store: AutomaticInput<Key> }) {
+export function AutoInputReport({ store }: { store: AutomaticInput }) {
   const reports = useSyncExternalStore(store.subscribe, store.getSnapshot);
   if (!reports.length) return null;
   return (

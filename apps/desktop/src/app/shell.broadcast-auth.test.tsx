@@ -209,7 +209,8 @@ describe("broadcast at authentication prompts", () => {
     app.workspace.focusPane(left!);
     await write(two, "\r\n[sudo] password for me: ");
     one.acceptCompletion(entry);
-    expect(source).toHaveBeenCalledWith("tus ");
+    await vi.waitFor(() => expect(source).toHaveBeenCalledWith("tus "));
+    await vi.waitFor(() => expect(notices.at(-1)).toContain(right));
     expect(peer).not.toHaveBeenCalled();
     expect(notices.at(-1)).toContain(right);
   });

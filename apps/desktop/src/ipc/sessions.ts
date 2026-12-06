@@ -5,6 +5,8 @@ import { Channel } from "@tauri-apps/api/core";
 
 import {
   type AnswerSpec,
+  type AgentInputGateView,
+  type AgentInputConfirmationView,
   type CommandError,
   type EndpointSpec,
   type EndView,
@@ -239,6 +241,11 @@ export interface SessionEvents {
 export interface TerminalSession {
   readonly id: number;
   write(data: string): Promise<void>;
+  /** Checks the current prompt and admits automatic input in one native operation. */
+  writeAutomatic?(
+    data: string,
+    confirmed: AgentInputConfirmationView | null,
+  ): Promise<AgentInputGateView>;
   /** Bytes that are not valid UTF-8, such as legacy mouse reports. */
   writeBytes(data: Uint8Array): Promise<void>;
   resize(size: GridSize): Promise<void>;
@@ -406,6 +413,7 @@ export const tauriSessions: SessionClient = {
     return {
       id,
       write: (data) => done(commands.sessionWrite(id, data)),
+      writeAutomatic: (data, confirmed) => unwrap(commands.agentWriteInput(id, data, confirmed)),
       writeBytes: (data) => done(commands.sessionWriteBytes(id, [...data])),
       resize: (next) => done(commands.sessionResize(id, next)),
       acknowledge: (bytes) => done(commands.sessionAcknowledge(id, bytes)),

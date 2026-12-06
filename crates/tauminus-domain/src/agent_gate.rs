@@ -36,6 +36,8 @@ pub enum Refusal {
     Starting,
     /// Not enough reliable data, also after the agent exited.
     Unknown,
+    /// No space is available for the action in the terminal input queue.
+    Busy,
     /// The terminal stream no longer exists.
     Gone,
     /// The stream no longer shows the confirmed session.
@@ -54,6 +56,7 @@ impl Refusal {
             Self::Stale => "the agent's status may be out of date",
             Self::Starting => "the agent has not confirmed it is ready",
             Self::Unknown => "the agent's status is unknown",
+            Self::Busy => "the terminal input queue is busy",
             Self::Gone => "the terminal session is no longer open",
             Self::Changed => "status changed since confirmation",
             Self::Advisory => "the agent reports its own status; type in this pane",

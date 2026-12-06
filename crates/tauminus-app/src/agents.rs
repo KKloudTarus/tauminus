@@ -1961,7 +1961,44 @@ impl AgentSessions {
         id: SessionId,
         confirmed: Option<&InputConfirmation>,
     ) -> Result<(), InputRefused> {
+        self.check_locked(&mut self.book(), id, confirmed)
+    }
+
+    /// Reserves capacity without holding the record lock, then validates and
+    /// enqueues before any other evidence or confirmation can intervene.
+    pub fn write_input(
+        &self,
+        id: SessionId,
+        text: String,
+        confirmed: Option<&InputConfirmation>,
+    ) -> Result<Result<(), InputRefused>, crate::session::SessionError> {
+        let Some(permit) = self.sessions.try_reserve_input(id)? else {
+            return Ok(Err(InputRefused {
+                skip: GateSkip {
+                    id,
+                    key: None,
+                    refusal: Refusal::Busy,
+                },
+                confirmation: None,
+            }));
+        };
         let mut book = self.book();
+        if let Err(refused) = self.check_locked(&mut book, id, confirmed) {
+            return Ok(Err(refused));
+        }
+        self.sessions.admit_text(id, permit, text)?;
+        if confirmed.is_some() {
+            book.prompt_tickets.remove(&id);
+        }
+        Ok(Ok(()))
+    }
+
+    fn check_locked(
+        &self,
+        book: &mut Book,
+        id: SessionId,
+        confirmed: Option<&InputConfirmation>,
+    ) -> Result<(), InputRefused> {
         let hard = |refusal| InputRefused {
             skip: GateSkip {
                 id,
@@ -2017,7 +2054,6 @@ impl AgentSessions {
         if let Some(offer) = &same_prompt
             && confirmed == Some(offer)
         {
-            book.prompt_tickets.remove(&id);
             return Ok(());
         }
         let offer = same_prompt.unwrap_or_else(|| {

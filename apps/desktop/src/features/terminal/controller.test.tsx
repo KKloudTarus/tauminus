@@ -125,6 +125,40 @@ afterEach(() => {
 });
 
 describe("TerminalController with TerminalView", () => {
+  it("keeps the manually typed line when an automatic Enter is refused", async () => {
+    const { controller } = await running("web");
+    controller.type("manual");
+    const finish = vi.fn<(sent: boolean) => void>();
+    controller.withAutomaticInput({ write: async () => false, finish }, () =>
+      controller.type("\r"),
+    );
+    await expect.poll(() => finish.mock.calls).toEqual([[false]]);
+    expect(controller.canSendFromTrigger).toBe(false);
+  });
+
+  it("settles unused automatic admissions and drops automatic input behind a cancelled paste", async () => {
+    const { controller, sessions } = await running("web");
+    const write = vi.fn<(session: TerminalSession, data: string) => Promise<boolean>>(
+      async () => true,
+    );
+    const unused = vi.fn<(sent: boolean) => void>();
+    controller.withAutomaticInput({ write, finish: unused }, () => {});
+    expect(unused.mock.calls).toEqual([[false]]);
+
+    const paste = vi.fn<(sent: boolean) => void>();
+    const following = vi.fn<(sent: boolean) => void>();
+    controller.withAutomaticInput({ write, finish: paste }, () =>
+      controller.type("one\rtwo\r", { paste: true }),
+    );
+    expect(controller.getPasteRequest()).toBeDefined();
+    controller.withAutomaticInput({ write, finish: following }, () => controller.type("three"));
+    controller.answerPaste(false);
+    expect(paste.mock.calls).toEqual([[false]]);
+    expect(following.mock.calls).toEqual([[false]]);
+    expect(write).not.toHaveBeenCalled();
+    expect(sessions.session.write).not.toHaveBeenCalled();
+  });
+
   it("holds its first open until the pane it replaces has closed its session", async () => {
     const { sessions, controller } = setup({
       spec: {

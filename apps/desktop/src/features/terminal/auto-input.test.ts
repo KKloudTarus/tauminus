@@ -3,7 +3,8 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import { AutomaticInput, type InputDecision } from "./auto-input.ts";
+import type { AgentInputConfirmationView, TerminalSession } from "@/ipc/index.ts";
+import { AutomaticInput, type AutomaticAdmission, type InputDecision } from "./auto-input.ts";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -13,26 +14,48 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-const target = () => ({
+const allowed = { kind: "allowed" } as const;
+const token: AgentInputConfirmationView = {
+  key: { hostId: null, instance: "instance", runtimeId: "one" },
+  stamp: "question1",
+};
+const needsInput = {
+  kind: "skipped",
+  reason: "Waiting for an answer",
+  confirmation: token,
+} as const;
+const target = (write: NonNullable<TerminalSession["writeAutomatic"]> = async () => allowed) => ({
   title: "build",
   sessionId: 42,
   atSecretPrompt: false,
   getStatus: () => ({ kind: "running" }),
+  withAutomaticInput(admission: AutomaticAdmission, deliver: () => void) {
+    const stream: TerminalSession = {
+      id: this.sessionId,
+      writeAutomatic: write,
+      write: async () => {},
+      writeBytes: async () => {},
+      acknowledge: async () => {},
+      resize: async () => {},
+      close: async () => {},
+    };
+    void admission.write(stream, "text").then((sent) => {
+      if (sent) deliver();
+      admission.finish(sent);
+    });
+  },
 });
-const allowed = { kind: "allowed" } as const;
-const needsInput = {
-  kind: "skipped",
-  reason: "Waiting for an answer",
-  confirmation: "question1",
-} as const;
 describe("Automatic input", () => {
   it("rechecks one confirmation for exactly one target and input", async () => {
-    const check = vi.fn<(session: number, key: string | null) => Promise<InputDecision<string>>>(
-      async (_session, key) => (key ? allowed : needsInput),
+    const check = vi.fn<() => Promise<InputDecision<AgentInputConfirmationView>>>(
+      async () => needsInput,
+    );
+    const write = vi.fn<NonNullable<TerminalSession["writeAutomatic"]>>(async (_, confirmation) =>
+      confirmation?.stamp === token.stamp ? allowed : needsInput,
     );
     const store = new AutomaticInput(check);
     const deliver = vi.fn<() => void>();
-    await store.send(target(), "Run snippet", deliver, undefined, true);
+    await store.send(target(write), "Run snippet", deliver, undefined, true);
     const [report] = store.getSnapshot();
     expect(report).toMatchObject({
       target: "build",
@@ -45,10 +68,8 @@ describe("Automatic input", () => {
       true,
       false,
     ]);
-    expect(check.mock.calls).toEqual([
-      [42, null],
-      [42, "question1"],
-    ]);
+    expect(check).toHaveBeenCalledExactlyOnceWith(42, null);
+    expect(write).toHaveBeenCalledExactlyOnceWith("text", token);
     expect(deliver).toHaveBeenCalledOnce();
   });
 
@@ -63,7 +84,7 @@ describe("Automatic input", () => {
   });
 
   it.each(["secret", "replace", "dispose"])("drops in-flight input on %s", async (transition) => {
-    const pending = deferred<InputDecision<string>>();
+    const pending = deferred<InputDecision<AgentInputConfirmationView>>();
     const store = new AutomaticInput(async () => pending.promise);
     const pane = target();
     const send = vi.fn<() => void>();
@@ -78,7 +99,7 @@ describe("Automatic input", () => {
   });
 
   it("prioritizes an interrupt and invalidates earlier pending keys", async () => {
-    const pending = deferred<InputDecision<string>>();
+    const pending = deferred<InputDecision<AgentInputConfirmationView>>();
     let checks = 0;
     const store = new AutomaticInput(() => (++checks === 1 ? pending.promise : allowed));
     const delivered: string[] = [];

@@ -44,11 +44,13 @@ import {
 } from "./config.ts";
 import {
   CommandGuard,
+  type GuardDelivery,
   type GuardRequest,
   type GuardSource,
   atSecretPrompt,
   isPasswordPrompt,
 } from "./command-guard.ts";
+import type { AutomaticAdmission } from "./auto-input.ts";
 import { CommandRecorder, type RecordedCommand } from "./recorder.ts";
 import type { ZmodemHub, ZmodemState } from "./zmodem.ts";
 import { ShellMarks } from "./shell-marks.ts";
@@ -286,7 +288,9 @@ export class TerminalController {
   #queryTail = new Uint8Array(0);
   readonly #mac: boolean;
   #integratedShell: string | undefined;
-  #onAccept: ((data: string, valid: () => boolean, deliver: () => void) => void) | undefined;
+  #onAccept:
+    | ((data: string, valid: () => boolean, deliver: () => void, close: () => void) => void)
+    | undefined;
   #onInput: ((data: string) => void) | undefined;
   /** Whether the pane is on screen; what happens then is seen. */
   #watched = true;
@@ -364,9 +368,15 @@ export class TerminalController {
         readonly kind: "paste";
         readonly request: PasteRequest;
         readonly data: string;
+        readonly delivery?: GuardDelivery;
         readonly broadcast?: () => void;
       }
-    | { readonly kind: "input"; readonly data: string; readonly broadcast?: () => void }
+    | {
+        readonly kind: "input";
+        readonly data: string;
+        readonly delivery?: GuardDelivery;
+        readonly broadcast?: () => void;
+      }
   )[] = [];
   /** Backend OSC 52 clipboard policy gate; absent means fail closed. */
   readonly #clipboardGate: ClipboardGateClient | undefined;
@@ -955,7 +965,7 @@ export class TerminalController {
   /** Hears what the user types here, for broadcast input. */
   setInputListener(
     listener: ((data: string) => void) | undefined,
-    accept?: (data: string, valid: () => boolean, deliver: () => void) => void,
+    accept?: (data: string, valid: () => boolean, deliver: () => void, close: () => void) => void,
   ): void {
     this.#onAccept = accept;
     this.#onInput = listener;
@@ -1139,14 +1149,12 @@ export class TerminalController {
   }
   #acceptText(text: string, valid: () => boolean, close: () => void): void {
     if (this.#status.kind !== "running" || this.#inputLocked() || this.atSecretPrompt) return;
-    const deliver = () => {
-      this.type(text);
-      close();
-    };
-    if (this.#onAccept) this.#onAccept(text, valid, deliver);
+    const deliver = () => this.type(text);
+    if (this.#onAccept) this.#onAccept(text, valid, deliver, close);
     else if (valid()) {
       this.#onInput?.(text);
       deliver();
+      close();
     }
   }
 
@@ -1297,6 +1305,7 @@ export class TerminalController {
    * Enter, Ctrl+C, Ctrl+D, or Ctrl+U.
    */
   #typing = false;
+  #typingRevision = 0;
 
   #noteTyping(data: string): void {
     const end = Math.max(
@@ -1310,8 +1319,10 @@ export class TerminalController {
     // Keys that type something: not a lone escape sequence such as an arrow.
     // oxlint-disable-next-line no-control-regex -- escape sequences are what is left out
     const typed = after.replaceAll(/\u001b(\[[0-9;?]*[ -/]*[@-~]|O.|.)/gu, "").length > 0;
-    if (end >= 0) this.#typing = typed;
-    else if (typed) this.#typing = true;
+    if (end >= 0 || typed) {
+      this.#typing = typed;
+      this.#typingRevision += 1;
+    }
   }
 
   /**
@@ -1337,13 +1348,78 @@ export class TerminalController {
   }
   #used = false;
 
+  #automatic:
+    | { admission: AutomaticAdmission; session: TerminalSession; claimed: boolean }
+    | undefined;
+
+  /** Capture one synchronous type/interrupt call; deferred stages own its delivery. */
+  withAutomaticInput(admission: AutomaticAdmission, deliver: () => void): void {
+    const session = this.#session;
+    if (!session || this.#disposed || this.#status.kind !== "running" || this.#inputLocked()) {
+      admission.finish(false);
+      return;
+    }
+    const previous = this.#automatic;
+    const operation = { admission, session, claimed: false };
+    this.#automatic = operation;
+    try {
+      deliver();
+    } finally {
+      this.#automatic = previous;
+      if (!operation.claimed) admission.finish(false);
+    }
+  }
+
+  #claimDelivery(): GuardDelivery | undefined {
+    const operation = this.#automatic;
+    if (!operation) return undefined;
+    operation.claimed = true;
+    const { admission, session } = operation;
+    const typingRevision = this.#typingRevision;
+    return {
+      drop: () => admission.finish(false),
+      send: (data) =>
+        new Promise<boolean>((resolve) => {
+          this.#input.push({
+            kind: "automatic",
+            write: async () => {
+              if (
+                this.#session !== session ||
+                this.#disposed ||
+                this.#status.kind !== "running" ||
+                this.#inputLocked()
+              )
+                return false;
+              const sent = await admission.write(session, data);
+              if (sent && this.#session === session && !this.#disposed) {
+                // Keys typed while the write waited describe the newer line.
+                if (this.#typingRevision === typingRevision) this.#noteTyping(data);
+                this.#checkFill();
+                this.#sent(data);
+                this.#recorder?.input(data);
+              }
+              return sent;
+            },
+            finish: (sent) => {
+              admission.finish(sent);
+              resolve(sent);
+            },
+          });
+        }),
+    };
+  }
+
   /** Ctrl+C at once, ahead of input the prod guard holds for a check. */
   interrupt(): void {
-    if (this.#inputLocked()) return;
+    if (this.#inputLocked() || this.#automatic?.claimed || (this.#automatic && !this.#input.idle))
+      return;
+    const delivery = this.#claimDelivery();
     this.#used = true;
     this.#clearPasteQueue();
     if (this.#guard) {
-      this.#guard.interrupt();
+      this.#guard.interrupt(delivery);
+    } else if (delivery) {
+      void delivery.send("\u0003");
     } else {
       this.#recorder?.input("\u0003");
       this.#input.push({ kind: "text", data: "\u0003" });
@@ -1360,11 +1436,14 @@ export class TerminalController {
    * broadcast peers until this pane confirms and delivers them.
    */
   type(data: string, options?: { paste?: boolean; broadcast?: boolean }): void {
-    if (this.#inputLocked()) return;
+    if (this.#inputLocked() || this.#automatic?.claimed || (this.#automatic && !data)) return;
+    const delivery = this.#claimDelivery();
     if (!TERMINAL_REPLY.test(data)) this.#used = true;
     // Broadcast keys and snippets type on the line as the user's own do.
-    this.#noteTyping(data);
-    this.#checkFill();
+    if (!delivery) {
+      this.#noteTyping(data);
+      this.#checkFill();
+    }
     const fromPaste = options?.paste === true;
     const broadcast = options?.broadcast === true ? () => this.#onInput?.(data) : undefined;
     if (this.#pasteQueue.length > 0) {
@@ -1373,11 +1452,12 @@ export class TerminalController {
         (this.#config.paste === "ask" || this.#guardSource?.prod()) &&
         isMultiLinePaste(data)
       ) {
-        this.#enqueuePaste(data, broadcast);
+        this.#enqueuePaste(data, broadcast, delivery);
       } else {
         this.#pasteQueue.push({
           kind: "input",
           data,
+          ...(delivery ? { delivery } : {}),
           ...(broadcast ? { broadcast } : {}),
         });
       }
@@ -1389,33 +1469,37 @@ export class TerminalController {
         (this.#guard.pending ||
           (fromPaste && (isMultiLinePaste(data) || pastedText(data) !== undefined)));
       if (defer) {
-        this.#guard.input(data, broadcast);
+        this.#guard.input(data, broadcast, delivery);
       } else {
         broadcast?.();
-        this.#guard.input(data);
+        this.#guard.input(data, undefined, delivery);
       }
     } else if (
       fromPaste &&
       (this.#config.paste === "ask" || this.#guardSource?.prod()) &&
       isMultiLinePaste(data)
     ) {
-      this.#enqueuePaste(data, broadcast);
+      this.#enqueuePaste(data, broadcast, delivery);
     } else if (this.#guard) {
       broadcast?.();
-      this.#guard.input(data);
+      this.#guard.input(data, undefined, delivery);
     } else {
       broadcast?.();
-      this.#deliver(data);
+      this.#deliver(data, delivery);
     }
   }
 
-  #deliver(data: string): void {
+  #deliver(data: string, delivery?: GuardDelivery): void {
+    if (delivery) {
+      void delivery.send(data);
+      return;
+    }
     this.#sent(data);
     this.#recorder?.input(data);
     this.#input.push({ kind: "text", data });
   }
 
-  #enqueuePaste(data: string, broadcast?: () => void): void {
+  #enqueuePaste(data: string, broadcast?: () => void, delivery?: GuardDelivery): void {
     const request: PasteRequest = {
       text: pasteBody(data),
       lines: pasteLineCount(data),
@@ -1424,6 +1508,7 @@ export class TerminalController {
       kind: "paste",
       request,
       data,
+      ...(delivery ? { delivery } : {}),
       ...(broadcast ? { broadcast } : {}),
     });
     this.#notify();
@@ -1431,6 +1516,7 @@ export class TerminalController {
 
   #clearPasteQueue(): void {
     if (this.#pasteQueue.length === 0) return;
+    for (const entry of this.#pasteQueue) entry.delivery?.drop();
     this.#pasteQueue = [];
     this.#notify();
   }
@@ -1450,27 +1536,27 @@ export class TerminalController {
     const pending = this.#pasteQueue.shift();
     if (!pending || pending.kind !== "paste") return;
     if (paste && !this.#disposed && !this.#inputLocked()) {
-      this.#flushHeldInput(pending.data, pending.broadcast);
-    }
+      this.#flushHeldInput(pending.data, pending.broadcast, pending.delivery);
+    } else pending.delivery?.drop();
     while (this.#pasteQueue[0]?.kind === "input") {
       const next = this.#pasteQueue.shift();
       if (paste && next && !this.#disposed && !this.#inputLocked()) {
-        this.#flushHeldInput(next.data, next.broadcast);
-      }
+        this.#flushHeldInput(next.data, next.broadcast, next.delivery);
+      } else next?.delivery?.drop();
     }
     this.#notify();
     if (this.#pasteQueue.length === 0) this.focus();
   }
 
-  #flushHeldInput(data: string, broadcast?: () => void): void {
+  #flushHeldInput(data: string, broadcast?: () => void, delivery?: GuardDelivery): void {
     if (this.#guard && this.#guardSource?.active()) {
-      this.#guard.input(data, broadcast);
+      this.#guard.input(data, broadcast, delivery);
     } else {
       broadcast?.();
       if (this.#guard) {
-        this.#guard.input(data);
+        this.#guard.input(data, undefined, delivery);
       } else {
-        this.#deliver(data);
+        this.#deliver(data, delivery);
       }
     }
   }
@@ -2149,7 +2235,7 @@ export class TerminalController {
     this.#recorder?.dispose();
     this.#guardRequest?.resolve(false);
     this.#guardRequest = undefined;
-    this.#pasteQueue = [];
+    this.#clearPasteQueue();
     this.#clipboardBlocked = undefined;
     this.#input.close();
     this.#stopImeFix?.();
@@ -2352,7 +2438,7 @@ export class TerminalController {
     );
     this.#guardRequest?.resolve(false);
     this.#guardRequest = undefined;
-    this.#pasteQueue = [];
+    this.#clearPasteQueue();
     this.#clipboardBlocked = undefined;
     this.#guard?.reset();
     this.#closeCompletion();

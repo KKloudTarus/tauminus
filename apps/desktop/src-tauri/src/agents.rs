@@ -1592,31 +1592,57 @@ pub(crate) fn agent_gate_input(
     session: SessionHandle,
     confirmed: Option<AgentInputConfirmationView>,
 ) -> Result<AgentInputGateView, CommandError> {
-    let confirmed = confirmed
+    let confirmed = input_confirmation(confirmed)?;
+    Ok(input_verdict(
+        agents
+            .sessions
+            .gate_input(session.into(), confirmed.as_ref()),
+    ))
+}
+
+/// Admits one automatic write to the live session.
+#[tauri::command]
+#[specta::specta]
+pub(crate) fn agent_write_input(
+    agents: State<'_, AgentsState>,
+    session: SessionHandle,
+    data: String,
+    confirmed: Option<AgentInputConfirmationView>,
+) -> Result<AgentInputGateView, CommandError> {
+    let confirmed = input_confirmation(confirmed)?;
+    Ok(input_verdict(agents.sessions.write_input(
+        session.into(),
+        data,
+        confirmed.as_ref(),
+    )?))
+}
+
+fn input_confirmation(
+    confirmed: Option<AgentInputConfirmationView>,
+) -> Result<Option<tauminus_app::agents::InputConfirmation>, CommandError> {
+    confirmed
         .map(|view| {
             Ok::<_, CommandError>(tauminus_app::agents::InputConfirmation {
                 key: view.key.try_into()?,
                 stamp: view.stamp,
             })
         })
-        .transpose()?;
-    Ok(
-        match agents
-            .sessions
-            .gate_input(session.into(), confirmed.as_ref())
-        {
-            Ok(()) => AgentInputGateView::Allowed,
-            Err(refused) => AgentInputGateView::Skipped {
-                reason: refused.skip.refusal.reason().into(),
-                confirmation: refused
-                    .confirmation
-                    .map(|offer| AgentInputConfirmationView {
-                        key: (&offer.key).into(),
-                        stamp: offer.stamp,
-                    }),
-            },
+        .transpose()
+}
+
+fn input_verdict(result: Result<(), tauminus_app::agents::InputRefused>) -> AgentInputGateView {
+    match result {
+        Ok(()) => AgentInputGateView::Allowed,
+        Err(refused) => AgentInputGateView::Skipped {
+            reason: refused.skip.refusal.reason().into(),
+            confirmation: refused
+                .confirmation
+                .map(|offer| AgentInputConfirmationView {
+                    key: (&offer.key).into(),
+                    stamp: offer.stamp,
+                }),
         },
-    )
+    }
 }
 
 /// This device showed the session's result to the user.

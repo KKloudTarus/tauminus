@@ -787,19 +787,23 @@ export class AppShell {
         });
         controller.setInputListener(
           (data) => this.#broadcastFrom(paneId, data),
-          (data, valid, deliver) => {
+          (data, valid, deliver, close) => {
             if (!this.#acceptTarget(paneId, true)) return;
             const { reached, paused } = this.#reachOf(paneId);
             const route = this.#inputRoute(paneId, paused ? [] : reached, true);
-            void this.automaticInput.send(
-              controller,
-              "Completion",
-              () => {
-                deliver();
-                this.#route(paneId, data, route);
-              },
-              () => valid() && this.#acceptTarget(paneId, true),
-            );
+            void this.automaticInput
+              .send(
+                controller,
+                "Completion",
+                deliver,
+                () => valid() && this.#acceptTarget(paneId, true),
+              )
+              .then((sent) => {
+                if (sent) {
+                  close();
+                  this.#route(paneId, data, route);
+                }
+              });
           },
         );
         // A secret typed into a session that went away ends with it: the next
@@ -1459,6 +1463,7 @@ export class AppShell {
           controller,
           "Trigger",
           () => {
+            if (!controller.canSendFromTrigger) return;
             // Counted only when it could be sent.
             const allowed = this.#sends.allow(key, Date.now());
             if (allowed === "off") {
@@ -1469,7 +1474,7 @@ export class AppShell {
             if (allowed === true)
               controller.sendFromTrigger(`${action.text}${action.enter ? "\r" : ""}`);
           },
-          () => controller.canSendFromTrigger && (stillWaiting?.() ?? true),
+          () => (stillWaiting?.() ?? true) && controller.canSendFromTrigger,
         );
       }
     }

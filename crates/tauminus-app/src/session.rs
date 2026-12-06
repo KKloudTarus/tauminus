@@ -446,6 +446,44 @@ impl SessionManager {
         self.send(id, TerminalInput::Data(data)).await
     }
 
+    /// An automatic action belongs to the current prompt. If the PTY is busy,
+    /// report it immediately instead of retaining bytes (especially Ctrl+C).
+    pub(crate) fn try_reserve_input(
+        &self,
+        id: SessionId,
+    ) -> Result<Option<mpsc::OwnedPermit<TerminalInput>>, SessionError> {
+        let sender = lock(&self.sessions)
+            .get(&id)
+            .map(|entry| entry.input.clone())
+            .ok_or(SessionError::NotFound(id))?;
+        match sender.try_reserve_owned() {
+            Ok(permit) => Ok(Some(permit)),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(None),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(SessionError::NotFound(id)),
+        }
+    }
+
+    pub(crate) fn admit_text(
+        &self,
+        id: SessionId,
+        permit: mpsc::OwnedPermit<TerminalInput>,
+        text: String,
+    ) -> Result<(), SessionError> {
+        let interrupt = text.contains(char::from(3));
+        if self.gate(id, false)? {
+            let sessions = lock(&self.sessions);
+            let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
+            if entry.input.is_closed() {
+                return Err(SessionError::NotFound(id));
+            }
+            if !interrupt {
+                entry.control.inputs.fetch_add(1, Ordering::Relaxed);
+            }
+            permit.send(TerminalInput::Text(text));
+        }
+        Ok(())
+    }
+
     /// Nothing may reach a session while a transfer runs: keys would go
     /// into the protocol. A write with Ctrl+C in it cancels the transfer
     /// instead, and is not sent.

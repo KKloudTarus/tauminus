@@ -335,6 +335,11 @@ export const commands = {
 	key: AgentKeyView,
 	stamp: string,
 } | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_input", { session, confirmed })),
+	/**  Admits one automatic write to the live session. */
+	agentWriteInput: (session: SessionHandle, data: string, confirmed: {
+	key: AgentKeyView,
+	stamp: string,
+} | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_input", { session, data, confirmed })),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
 	/**  The current workspace; empty when none was saved. */

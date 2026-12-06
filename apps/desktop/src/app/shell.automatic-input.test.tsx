@@ -64,7 +64,7 @@ it("checks current peer status for each broadcast after the group was selected",
   shell.workspace.newTab(HOME_TERMINAL);
   for (let i = 0; i < 3; i++) shell.commands.run("pane.splitRight");
   const [source, ...peers] = await mount(shell);
-  const writes = peers.map((peer) => vi.spyOn(peer, "typeShared").mockImplementation(() => {}));
+  const writes = peers.map((peer) => vi.spyOn(peer, "typeShared"));
   shell.commands.run("broadcast.tab");
   source!.terminal.input("x");
   await vi.waitFor(() => expect(writes.map((s) => s.mock.calls.length)).toEqual([1, 1, 1]));
@@ -84,15 +84,31 @@ it("reports each of four snippet targets and rechecks a single confirmation once
   let denied: number | undefined;
   const token = { key: { hostId: null, instance: "agent", runtimeId: "1" }, stamp: "question-1" };
   const calls: number[] = [];
-  const shell = make((session, confirmed) => {
+  const gate: AgentsClient["gateInput"] = (session) => {
     denied ??= session;
-    if (session !== denied) return allowed;
-    if (confirmed?.stamp === token.stamp) {
-      calls.push(session);
-      return allowed;
-    }
-    return { kind: "skipped", reason: "Waiting for an answer", confirmation: token };
-  }, hosts);
+    return session === denied
+      ? { kind: "skipped", reason: "Waiting for an answer", confirmation: token }
+      : allowed;
+  };
+  const sessions: SessionClient = {
+    async open(spec, size, events) {
+      const stream = await fakeSessions.open(spec, size, events);
+      stream.writeAutomatic = async (data, confirmed) => {
+        if (stream.id === denied && confirmed?.stamp !== token.stamp)
+          return { kind: "skipped", reason: "Waiting for an answer", confirmation: token };
+        if (confirmed) calls.push(stream.id);
+        await stream.write(data);
+        return allowed;
+      };
+      return stream;
+    },
+  };
+  const shell = make(
+    gate,
+    hosts,
+    fakeSnippets(() => []),
+    sessions,
+  );
   await shell.hosts.load();
   await shell.snippets!.save({ id: null, name: "up", folder: null, body: "uptime" });
   const ids = shell.hosts.getSnapshot().view.hosts.map((h) => h.id);
@@ -107,6 +123,50 @@ it("reports each of four snippet targets and rechecks a single confirmation once
   expect(await shell.automaticInput.confirm(report.id)).toBe(false);
   expect(calls).toEqual([denied]);
 });
+it("reports the current prompt when native admission refuses a snippet or its confirmation", async () => {
+  const key = { hostId: null, instance: "instance", runtimeId: "agent" };
+  const first = { key, stamp: "first" };
+  const next = { key, stamp: "second" };
+  const chunks: string[] = [];
+  const admissions: (string | undefined)[] = [];
+  const sessions: SessionClient = {
+    async open(spec, size, events) {
+      const session = await fakeSessions.open(spec, size, events);
+      session.writeAutomatic = async (data, confirmed) => {
+        admissions.push(confirmed?.stamp);
+        if (!confirmed)
+          return { kind: "skipped", reason: "Waiting for an answer", confirmation: first };
+        if (confirmed.stamp !== next.stamp)
+          return { kind: "skipped", reason: "Status changed", confirmation: next };
+        chunks.push(data);
+        await session.write(data);
+        return allowed;
+      };
+      return session;
+    },
+  };
+  const shell = make(
+    () => allowed,
+    fakeHosts(),
+    fakeSnippets(() => []),
+    sessions,
+  );
+  shell.workspace.newTab(HOME_TERMINAL);
+  await mount(shell);
+  await shell.snippets!.save({ id: null, name: "status", folder: null, body: "pwd" });
+  await shell.runSnippet("snippet-1", {});
+  const [waiting] = shell.automaticInput.getSnapshot();
+  expect(waiting).toMatchObject({ reason: "Waiting for an answer", confirmable: true });
+  expect(await shell.automaticInput.confirm(waiting!.id)).toBe(false);
+  expect(chunks).toEqual([]);
+  const [changed] = shell.automaticInput.getSnapshot();
+  expect(changed).toMatchObject({ reason: "Status changed", confirmable: true });
+  expect(await shell.automaticInput.confirm(changed!.id)).toBe(true);
+  expect(await shell.automaticInput.confirm(changed!.id)).toBe(false);
+  expect(admissions).toEqual([undefined, "first", "second"]);
+  expect(chunks).toEqual(["pwd\r"]);
+});
+
 it("counts repeated trigger refusals from separate terminal output lines", async () => {
   const shell = make(() => ({ kind: "skipped", reason: "Unknown status", confirmation: null }));
   await shell.triggers!.save({
