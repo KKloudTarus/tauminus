@@ -6,7 +6,7 @@
 import "@/app/styles.css";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Root } from "@/app/Root.tsx";
@@ -317,6 +317,12 @@ describe("Terminal settings in the dialog", () => {
     expect(forwarding.element().querySelector("option:checked")?.textContent).toBe(
       "Inherited from Child: Off",
     );
+    const protocol = dialog.getByRole("combobox", { name: "Protocol" });
+    await protocol.selectOptions("telnet");
+    await expect.element(port).toHaveAttribute("placeholder", "23");
+    expect(dialog.getByText("Inherited from Child: 2022").elements()).toHaveLength(0);
+    await protocol.selectOptions("ssh");
+    await dialog.getByText("Session", { exact: true }).click();
     await port.fill("65536");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
     await expect.element(port).toHaveAttribute("aria-invalid", "true");
@@ -398,6 +404,117 @@ describe("Terminal settings in the dialog", () => {
     await dialog.getByRole("button", { name: "Confirm delete" }).click();
     await expect.element(dialog.getByRole("combobox", { name: "Target host" })).toHaveValue("");
     expect(app.hosts.getSnapshot().view.hosts.some((h) => h.id === web)).toBe(false);
+  });
+
+  it("keeps unsaved host notes through Escape, Close and a scrim press until discarded", async () => {
+    const { app, web } = await start(async () => {});
+    app.openHostTools(web, true);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    const notes = dialog.getByRole("textbox", { name: "Notes" });
+    await notes.fill("pending maintenance");
+    const scrim = dialog.element().parentElement!;
+    for (const close of [
+      () => userEvent.keyboard("{Escape}"),
+      () => dialog.getByRole("button", { name: "Close", exact: true }).click(),
+      () => scrim.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })),
+    ]) {
+      await close();
+      await dialog.getByRole("button", { name: "Keep editing" }).click();
+      await expect.element(notes).toHaveValue("pending maintenance");
+    }
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await dialog.getByRole("button", { name: "Discard", exact: true }).click();
+    expect(dialog.elements()).toHaveLength(0);
+    expect(app.hosts.getSnapshot().view.hosts.find((h) => h.id === web)?.notes).toBe("");
+  });
+
+  it("finishes deleting one host while preserving another host's open draft", async () => {
+    const { app, web, db } = await start(async () => {});
+    const remove = app.hosts.deleteHost.bind(app.hosts);
+    let release!: () => void;
+    const wait = new Promise<void>((done) => {
+      release = done;
+    });
+    const pending = vi.spyOn(app.hosts, "deleteHost").mockImplementation(async (id) => {
+      await wait;
+      await remove(id);
+    });
+    app.openHostTools(web);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    await dialog.getByRole("button", { name: "Delete host" }).click();
+    await dialog.getByRole("button", { name: "Confirm delete" }).click();
+    expect(pending).toHaveBeenCalledWith(web);
+    const target = dialog.getByRole("combobox", { name: "Target host" });
+    await target.selectOptions(db);
+    await dialog.getByRole("button", { name: "Edit host" }).click();
+    const notes = dialog.getByRole("textbox", { name: "Notes" });
+    await notes.fill("db draft");
+    release();
+    await vi.waitFor(() =>
+      expect(app.hosts.getSnapshot().view.hosts.some((h) => h.id === web)).toBe(false),
+    );
+    await expect.element(target).toHaveValue(db);
+    await expect.element(notes).toHaveValue("db draft");
+  });
+
+  it.each(["success", "failure"])(
+    "keeps the new target when a previous favourite change ends in %s",
+    async (outcome) => {
+      const { app, db, web } = await start(async () => {});
+      await app.hosts.setFavourite(web, true);
+      await app.hosts.setFavourite(db, true);
+      const update = app.hosts.setFavourite.bind(app.hosts);
+      let reply!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        reply = resolve;
+      });
+      const pending = vi.spyOn(app.hosts, "setFavourite").mockImplementation(async (id, value) => {
+        await wait;
+        if (outcome === "failure") throw new Error("Old target favourite failed");
+        await update(id, value);
+      });
+      app.openHostTools(web);
+      const dialog = page.getByRole("dialog", { name: "Host tools" });
+      await dialog.getByRole("checkbox", { name: "Favourites only" }).click();
+      await dialog.getByRole("button", { name: "Favourite", exact: true }).click();
+      const target = dialog.getByRole("combobox", { name: "Target host" });
+      await target.selectOptions(db);
+      await dialog.getByRole("button", { name: "Edit host" }).click();
+      const notes = dialog.getByRole("textbox", { name: "Notes" });
+      await notes.fill("notes for db");
+      reply();
+      await pending.mock.results[0]!.value.catch(() => {});
+      await expect.element(target).toHaveValue(db);
+      await expect.element(notes).toHaveValue("notes for db");
+      await dialog.getByRole("button", { name: "Save", exact: true }).click();
+      expect(dialog.getByText("Old target favourite failed").elements()).toHaveLength(0);
+    },
+  );
+
+  it("cancels both visible and late SSH prompts after the acknowledged reconnect loses its view", async () => {
+    const reconnect = vi.fn<HostLinkClient["reconnect"]>(async () => {});
+    const { app, web, db } = await start(async () => {}, {
+      hostLinks: {
+        subscribe: () => () => {},
+        reconnect,
+        cancel: async () => {},
+        disable: async () => {},
+      },
+    });
+    app.openHostTools(web);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    const retry = dialog.getByRole("button", { name: "Reconnect" });
+    await retry.click();
+    const first = reconnect.mock.calls[0]![1];
+    await dialog.getByRole("combobox", { name: "Target host" }).selectOptions(db);
+    expect(await first({ kind: "password", endpoint: "web" })).toEqual({ kind: "cancel" });
+    await retry.click();
+    const second = reconnect.mock.calls[1]![1];
+    const pending = second({ kind: "password", endpoint: "db" });
+    await expect.element(page.getByRole("dialog", { name: "Password for db" })).toBeVisible();
+    app.closeHostTools();
+    expect(await pending).toEqual({ kind: "cancel" });
+    expect(await second({ kind: "password", endpoint: "db" })).toEqual({ kind: "cancel" });
   });
 
   it("creates and edits a group from the host draft and restores its pending fields", async () => {

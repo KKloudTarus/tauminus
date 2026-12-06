@@ -317,6 +317,8 @@ export function HostForm({
   highlightSets,
   titleId,
   onDone,
+  onCancel,
+  onDirtyChange,
 }: {
   store: HostsStore;
   host: HostView | undefined;
@@ -325,6 +327,8 @@ export function HostForm({
   highlightSets: readonly TriggerSetView[] | undefined;
   titleId: string;
   onDone: () => void;
+  onCancel?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [identity, setIdentity] = useState(host?.settings.identity ?? "");
   const [triggers, setTriggers] = useState<readonly string[]>(() => host?.settings.triggers ?? []);
@@ -352,6 +356,32 @@ export function HostForm({
   const [startup, setStartup] = useState<readonly string[]>(() => host?.startup ?? []);
   const [error, setError] = useState<string | undefined>();
   const [saving, setSaving] = useState(false);
+  const [groupDirty, setGroupDirty] = useState(false);
+  const draft = JSON.stringify([
+    label,
+    address,
+    protocol,
+    user,
+    portText,
+    group,
+    tags,
+    notes,
+    jumps,
+    direct,
+    identityFiles,
+    identityAgent,
+    identity,
+    guard,
+    session,
+    rules,
+    startup,
+    triggers,
+  ]);
+  const [initialDraft] = useState(draft);
+  useEffect(
+    () => onDirtyChange?.(groupDirty || draft !== initialDraft),
+    [draft, initialDraft, groupDirty, onDirtyChange],
+  );
   const [portError, setPortError] = useState(false);
   const portId = useId();
 
@@ -416,8 +446,10 @@ export function HostForm({
         highlightSets={highlightSets}
         titleId={titleId}
         onSavedGroup={setGroup}
+        onDirtyChange={setGroupDirty}
         onDone={() => {
           setGroupEditor(undefined);
+          setGroupDirty(false);
           setGroup((selected) =>
             store.getSnapshot().view.groups.some((item) => item.id === selected) ? selected : "",
           );
@@ -435,7 +467,7 @@ export function HostForm({
       onSubmit={(event) => {
         void submit(event);
       }}
-      onCancel={onDone}
+      onCancel={onCancel ?? onDone}
       onDelete={host ? () => store.deleteHost(host.id).then(onDone) : undefined}
     >
       <Field label="Name">
@@ -512,7 +544,9 @@ export function HostForm({
             placeholder={protocol === "telnet" ? "23" : "22"}
             className={FIELD}
           />
-          {!portText.trim() && inherited.port && <small>{inherited.port}</small>}
+          {protocol !== "telnet" && !portText.trim() && inherited.port && (
+            <small>{inherited.port}</small>
+          )}
           {portError && (
             <span id={portId} role="alert" className="block text-error">
               Port must be 1 to 65535
@@ -633,6 +667,7 @@ function GroupForm({
   titleId,
   onDone,
   onSavedGroup,
+  onDirtyChange,
 }: {
   store: HostsStore;
   group: GroupView | undefined;
@@ -641,6 +676,7 @@ function GroupForm({
   titleId: string;
   onDone: () => void;
   onSavedGroup?: (id: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [identity, setIdentity] = useState(group?.settings.identity ?? "");
   const [triggers, setTriggers] = useState<readonly string[]>(() => group?.settings.triggers ?? []);
@@ -654,6 +690,19 @@ function GroupForm({
   const [session, setSession] = useState(() => sessionFields(group?.settings));
   const [error, setError] = useState<string | undefined>();
   const [saving, setSaving] = useState(false);
+  const draft = JSON.stringify([
+    name,
+    parent,
+    user,
+    portText,
+    jumps,
+    identity,
+    guard,
+    session,
+    triggers,
+  ]);
+  const [initialDraft] = useState(draft);
+  useEffect(() => onDirtyChange?.(draft !== initialDraft), [draft, initialDraft, onDirtyChange]);
   const excluded = group ? descendants(view.groups, group.id) : new Set<string>();
 
   const submit = async (event: FormEvent) => {

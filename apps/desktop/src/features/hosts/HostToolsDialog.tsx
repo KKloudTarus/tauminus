@@ -83,7 +83,9 @@ function ReconnectHost({
   }>();
   useEffect(() => () => attempt.current?.abort(), []);
   const reconnect = async () => {
-    if (!client || attempt.current) return;
+    if (!client || busy) return;
+    attempt.current?.abort();
+    setQuestion(undefined);
     const current = new AbortController();
     attempt.current = current;
     setBusy(true);
@@ -113,11 +115,9 @@ function ReconnectHost({
       if (!current.signal.aborted)
         report(failure instanceof Error ? failure.message : String(failure));
     } finally {
-      attempt.current = undefined;
-      if (!current.signal.aborted) {
-        setQuestion(undefined);
-        setBusy(false);
-      }
+      // Reconnect acknowledges dispatch; authentication can ask later. Keep its
+      // signal until this view leaves or the user starts a different attempt.
+      if (!current.signal.aborted) setBusy(false);
     }
   };
   return (
@@ -167,6 +167,9 @@ export function HostToolsDialog({
   const { projects } = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const { hostLinks } = useSyncExternalStore(shell.subscribe, shell.getState);
   const [target, setTarget] = useState(initialHost ?? "");
+  const selected = useRef(target);
+  const [dirty, setDirty] = useState(false);
+  const leave = useRef<((then: () => void) => void) | null>(null);
   const [editing, setEditing] = useState<"add" | "edit" | undefined>(
     initialEdit ? "edit" : undefined,
   );
@@ -206,10 +209,15 @@ export function HostToolsDialog({
   const connection = host ? describeLink(link) : missing ? "Saved host unavailable" : "Local";
   const nav = useRef<HTMLElement>(null);
   const page = useRef<HTMLElement>(null);
+  const finishEditing = () => {
+    setEditing(undefined);
+    setDirty(false);
+  };
   const changeTarget = (id: string) => {
+    selected.current = id;
     setTarget(id);
     setConfirmDelete(false);
-    setEditing(undefined);
+    finishEditing();
     setMessage("");
   };
   const openTerminal = async () => {
@@ -228,16 +236,24 @@ export function HostToolsDialog({
     setSavingFavourite(true);
     try {
       await shell.hosts.setFavourite(host.id, !host.favourite);
-      if (onlyFavourites && host.favourite) changeTarget("");
+      if (selected.current === host.id && onlyFavourites && host.favourite) changeTarget("");
     } catch (failure) {
-      setMessage(failure instanceof Error ? failure.message : String(failure));
+      if (selected.current === host.id)
+        setMessage(failure instanceof Error ? failure.message : String(failure));
     } finally {
       setSavingFavourite(false);
     }
   };
 
   return (
-    <Dialog size="lg" title="Host tools" className="tm-host-tools" onClose={onClose}>
+    <Dialog
+      size="lg"
+      title="Host tools"
+      className="tm-host-tools"
+      dirty={dirty}
+      leaveRef={leave}
+      onClose={onClose}
+    >
       <div className="tm-host-tools-target flex flex-wrap items-end gap-3 border-b border-line p-3">
         <label>
           Filter by tag
@@ -261,7 +277,7 @@ export function HostToolsDialog({
           Target host
           <select
             className="field"
-            disabled={Boolean(editing) || savingFavourite}
+            disabled={Boolean(editing)}
             value={target}
             onChange={(event) => changeTarget(event.target.value)}
           >
@@ -321,7 +337,9 @@ export function HostToolsDialog({
           snippets={snippets?.loaded ? snippets.snippets : undefined}
           highlightSets={triggers?.loaded ? triggers.sets : undefined}
           titleId={titleId}
-          onDone={() => setEditing(undefined)}
+          onDone={finishEditing}
+          onDirtyChange={setDirty}
+          onCancel={() => leave.current?.(finishEditing)}
         />
       ) : (
         <div className="tm-host-tools-layout" data-level={level}>
@@ -416,8 +434,11 @@ export function HostToolsDialog({
                         type="button"
                         onClick={() => {
                           void shell.hosts.deleteHost(host.id).then(
-                            () => changeTarget(""),
+                            () => {
+                              if (selected.current === host.id) changeTarget("");
+                            },
                             (failure: unknown) =>
+                              selected.current === host.id &&
                               setMessage(
                                 failure instanceof Error ? failure.message : String(failure),
                               ),
