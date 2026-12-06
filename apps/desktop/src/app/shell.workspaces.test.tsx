@@ -289,6 +289,73 @@ describe("named workspaces", () => {
     ).toBe("/deleted");
   });
 
+  it.each(["SSH", "local"])(
+    "returns and splits a %s pane whose repair completed in the background",
+    async (kind) => {
+      const hosts = fakeHosts();
+      const hostId = (await hosts.saveHost({ label: "Build", address: "reconnect.test" })).hosts[0]!
+        .id;
+      const store = fakeWorkspace();
+      const launch =
+        kind === "SSH"
+          ? ({ kind: "host", hostId, transport: "plainSsh" } as const)
+          : ({ kind: "local" } as const);
+      await store.save({
+        tabs: [
+          {
+            id: "repair",
+            title: "Repair",
+            hostId: kind === "SSH" ? hostId : null,
+            projectId: kind === "SSH" ? "api" : "home",
+            kind: "terminal",
+            folder: "/gone",
+            tree: { kind: "pane", launch },
+          },
+        ],
+      });
+      await store.saveNamed("Empty", { tabs: [] });
+      let confirm!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        confirm = resolve;
+      });
+      const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+        if (spec.kind === "local" || spec.kind === "host") {
+          if (spec.folder === "/gone")
+            throw new SessionCommandError({
+              code: "folder_unavailable",
+              message: "Folder disappeared",
+            });
+          if (spec.folder === "/fixed") await pending;
+        }
+        return fakeSessions.open(spec, size, events);
+      });
+      const app = shell(hosts, { ...fakeSessions, open });
+      await app.restoreWorkspace(store);
+      const view = await render(<Root shell={app} />);
+      const original = app.activeController()!;
+      await view.getByRole("textbox", { name: "New folder" }).fill("/fixed");
+      await view.getByRole("button", { name: "Open in this folder" }).click();
+      await vi.waitFor(() => expect(open.mock.lastCall?.[0]).toMatchObject({ folder: "/fixed" }));
+      app.setWorkspaceAction("open");
+      await app.openNamedWorkspace((await store.listNamed())[0]!.id);
+      app.setWorkspaceAction(undefined);
+      const retained = app.workspace
+        .getRetainedTerminals()
+        .find((entry) => entry.terminal === original)!;
+      expect(retained.terminal.getStatus().kind).toBe("starting");
+      confirm();
+      await vi.waitFor(() => expect(original.getStatus().kind).toBe("running"));
+      app.setPaletteOpen(true);
+      await view.getByRole("option", { name: /Return to running terminal/u }).click();
+      await view.getByRole("button", { name: new RegExp(retained.paneId, "u") }).click();
+      expect(app.activeController()).toBe(original);
+      expect(app.workspace.split("row").ok).toBe(true);
+      await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe("running"));
+      expect(open.mock.lastCall?.[0]).toMatchObject({ kind: launch.kind, folder: "/fixed" });
+      expect(app.workspace.activeTab?.folder).toBe(kind === "local" ? "/fixed" : "/gone");
+    },
+  );
+
   it("returns a retained shell to a visible tab and closes that original process", async () => {
     const app = shell();
     const store = fakeWorkspace();

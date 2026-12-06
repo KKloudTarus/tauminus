@@ -190,6 +190,8 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     {
       paneId: PaneId;
       tab: Tab;
+      /** Folder to restore when this pane returns as its own tab. */
+      folder: string | undefined;
       terminal: T;
       spec: S | undefined;
       unsubscribe: () => void;
@@ -706,7 +708,14 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
           this.#update(this.#snapshot);
         }
       });
-      this.#background.set(id, { paneId: id, tab, spec: entry.spec, terminal, unsubscribe });
+      this.#background.set(id, {
+        paneId: id,
+        tab,
+        folder: tab.folder,
+        spec: entry.spec,
+        terminal,
+        unsubscribe,
+      });
     }
     this.#refreshRetained();
     this.#update({ tabs: [], activeTabId: undefined });
@@ -719,7 +728,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#resumePane(paneId);
     this.#add(entry.tab, pane(paneId), paneId, {
       name: entry.tab.name,
-      ...(entry.tab.folder !== undefined ? { folder: entry.tab.folder } : {}),
+      ...(entry.folder !== undefined ? { folder: entry.folder } : {}),
     });
   }
 
@@ -769,6 +778,12 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   /** Future splits inherit the confirmed launch. A local repair also updates the tab's legacy folder. */
   confirmPaneFolder(paneId: PaneId, spec: S, folder?: string): void {
+    const retained = this.#background.get(paneId);
+    if (retained) {
+      retained.spec = spec;
+      if (folder !== undefined) retained.folder = folder;
+      return;
+    }
     const entry = this.#terminals.get(paneId);
     if (!entry) return;
     entry.spec = spec;
