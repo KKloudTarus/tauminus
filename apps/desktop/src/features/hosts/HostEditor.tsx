@@ -202,15 +202,29 @@ export function groupPaths(groups: readonly GroupView[]): { id: string; path: st
 }
 
 /** Nearest group providing each connection field in the currently selected ancestry. */
-function inheritedConnection(groups: readonly GroupView[], groupId: string) {
+export function inheritedConnection(
+  groups: readonly GroupView[],
+  groupId: string,
+  identities: readonly IdentityView[],
+) {
   const byId = new Map(groups.map((group) => [group.id, group]));
   const seen = new Set<string>();
   const inherited: Partial<
     Record<"user" | "port" | "jumps" | "identityFiles" | "identityAgent", string>
   > = {};
+  let identity: string | undefined;
+  let forwarding: { group: string; enabled: boolean } | undefined;
   let group = byId.get(groupId);
   while (group && !seen.has(group.id)) {
     seen.add(group.id);
+    if (identity === undefined && group.settings.identity) {
+      const identityId = group.settings.identity;
+      const name = identities.find((item) => item.id === identityId)?.name ?? "Saved identity";
+      identity = `Inherited from ${group.name}: ${name}`;
+    }
+    if (!forwarding && group.settings.forwardAgent != null) {
+      forwarding = { group: group.name, enabled: group.settings.forwardAgent };
+    }
     for (const key of ["user", "port", "jumps", "identityFiles", "identityAgent"] as const) {
       const value = group.settings[key];
       if (inherited[key] === undefined && value != null) {
@@ -220,7 +234,7 @@ function inheritedConnection(groups: readonly GroupView[], groupId: string) {
     }
     group = group.parent ? byId.get(group.parent) : undefined;
   }
-  return inherited;
+  return { ...inherited, identity, forwarding };
 }
 
 /** A group and everything below it, which cannot become its parent. */
@@ -322,7 +336,7 @@ export function HostForm({
   const [portText, setPortText] = useState(host?.settings.port?.toString() ?? "");
   const [group, setGroup] = useState(host?.group ?? "");
   const [groupEditor, setGroupEditor] = useState<"new" | "edit">();
-  const inherited = inheritedConnection(view.groups, group);
+  const inherited = inheritedConnection(view.groups, group, identities);
   const [tags, setTags] = useState(host?.tags.join(", ") ?? "");
   const [initialNotes] = useState(host?.notes ?? "");
   const [notes, setNotes] = useState(initialNotes);
@@ -590,12 +604,13 @@ export function HostForm({
               <small>{inherited.identityAgent}</small>
             )}
           </Field>
-          <IdentityField value={identity} onChange={setIdentity} identities={identities} />
-          <SessionFields
-            value={session}
-            onChange={setSession}
-            inherited={host?.forwardsAgent ?? false}
+          <IdentityField
+            value={identity}
+            onChange={setIdentity}
+            identities={identities}
+            inherited={inherited.identity}
           />
+          <SessionFields value={session} onChange={setSession} forwarding={inherited.forwarding} />
         </>
       )}
       <GuardFields value={guard} onChange={setGuard} inherited="Inherit (on when tagged prod)" />
@@ -748,16 +763,18 @@ function IdentityField({
   value,
   onChange,
   identities,
+  inherited,
 }: {
   value: string;
   onChange: (next: string) => void;
   identities: readonly IdentityView[];
+  inherited?: string | undefined;
 }) {
   const known = identities.some((i) => i.id === value);
   return (
     <Field label="Identity from the vault">
       <select value={value} onChange={(e) => onChange(e.target.value)} className={FIELD}>
-        <option value="">None (inherit)</option>
+        <option value="">{inherited ?? "None (inherit)"}</option>
         {value && !known && <option value={value}>{`${value} (vault locked)`}</option>}
         {identities.map((identity) => (
           <option key={identity.id} value={identity.id}>
@@ -772,14 +789,15 @@ function IdentityField({
 function SessionFields({
   value,
   onChange,
-  inherited = false,
+  forwarding,
 }: {
   value: SessionFieldsState;
   onChange: (next: SessionFieldsState) => void;
   /** Forwarding is on through a group. */
-  inherited?: boolean;
+  forwarding?: { group: string; enabled: boolean } | undefined;
 }) {
-  const forwards = value.forwardAgent === "on" || (value.forwardAgent === "inherit" && inherited);
+  const forwards =
+    value.forwardAgent === "on" || (value.forwardAgent === "inherit" && forwarding?.enabled);
   const set = (patch: Partial<SessionFieldsState>) => onChange({ ...value, ...patch });
   return (
     <details className="disclosure mb-3">
@@ -791,7 +809,11 @@ function SessionFields({
             onChange={(e) => set({ forwardAgent: guardChoice(e.target.value) })}
             className={FIELD}
           >
-            <option value="inherit">Inherit (off by default)</option>
+            <option value="inherit">
+              {forwarding
+                ? `Inherited from ${forwarding.group}: ${forwarding.enabled ? "On" : "Off"}`
+                : "Inherit (off by default)"}
+            </option>
             <option value="on">On</option>
             <option value="off">Off</option>
           </select>

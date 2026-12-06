@@ -12,7 +12,7 @@ import { render } from "vitest-browser-react";
 import { Root } from "@/app/Root.tsx";
 import { AppShell } from "@/app/shell.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
-import { fakeSessionsOver } from "@/ipc/fake.ts";
+import { fakeSessions, fakeSessionsOver } from "@/ipc/fake.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { fakeForwards } from "@/ipc/fake-forwards.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
@@ -20,7 +20,7 @@ import { fakeInventory, fakePreflight } from "@/ipc/fake-preflight.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
-import type { HostLinkClient, SettingsClient } from "@/ipc/index.ts";
+import type { HostLinkClient, SessionClient, SettingsClient } from "@/ipc/index.ts";
 
 const apps: AppShell[] = [];
 beforeEach(() => fakeInventory.reset());
@@ -38,7 +38,9 @@ interface Started {
 /** Two saved hosts, web and db, and the settings the test seeded. */
 async function start(
   seed: (settings: SettingsClient, hosts: Record<string, string>) => Promise<void>,
-  clients: Pick<ConstructorParameters<typeof AppShell>[0], "files" | "forwards" | "hostLinks"> = {},
+  clients: Pick<ConstructorParameters<typeof AppShell>[0], "files" | "forwards" | "hostLinks"> & {
+    sessions?: SessionClient;
+  } = {},
 ) {
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "web", address: "web.test", tags: [] });
@@ -53,8 +55,8 @@ async function start(
     windowsHosts: [],
   });
   const app = new AppShell({
-    ...clients,
     sessions: fakeSessionsOver(projects),
+    ...clients,
     projects,
     hosts,
     vault: fakeVault(),
@@ -244,11 +246,61 @@ describe("Terminal settings in the dialog", () => {
     expect(stopTunnel).not.toHaveBeenCalled();
   });
 
+  it("keeps the foreground agent in the same terminal across Host tools", async () => {
+    // Model a coding CLI waiting for its next instruction with the fake shell's
+    // interactive foreground command. Each instance accepts its own answer.
+    const close = vi.fn<() => void>();
+    const write = vi.fn<(data: string) => void>();
+    const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+      const session = await fakeSessions.open(spec, size, events);
+      const send = session.write.bind(session);
+      const end = session.close.bind(session);
+      session.write = (data) => {
+        write(data);
+        return send(data === "codex\r" ? "ask Agent instruction?\r" : data);
+      };
+      session.close = () => {
+        close();
+        return end();
+      };
+      return session;
+    });
+    const { app, web } = await start(async () => {}, { sessions: { open } });
+    expect((await app.newLocalTerminal()).ok).toBe(true);
+    const controller = terminals(app)[0]!.controller;
+    const screen = () => {
+      const buffer = controller.terminal.buffer.active;
+      return Array.from({ length: buffer.length }, (_, i) =>
+        buffer.getLine(i)?.translateToString(true),
+      ).join("\n");
+    };
+    await vi.waitFor(() => expect(controller.getStatus().kind).toBe("running"));
+    controller.type("codex\r");
+    await vi.waitFor(() => expect(screen()).toContain("Agent instruction?"));
+    const opened = open.mock.calls.length;
+    const sent = write.mock.calls.length;
+    app.openHostTools(web);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    expect(close).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledTimes(opened);
+    expect(write).toHaveBeenCalledTimes(sent);
+    controller.type("continue reviewing\r");
+    await vi.waitFor(() => expect(screen()).toContain("answer: continue reviewing"));
+  });
+
   it("shows the nearest inherited connection values and keeps overrides when moving a host", async () => {
     const { app, web } = await start(async () => {});
-    await app.hosts.saveGroup({ name: "Parent", settings: { user: "operator", port: 2222 } });
+    await app.hosts.saveGroup({
+      name: "Parent",
+      settings: { user: "operator", port: 2222, identity: "vault-key", forwardAgent: true },
+    });
     const parent = app.hosts.getSnapshot().view.groups[0]!;
-    await app.hosts.saveGroup({ name: "Child", parent: parent.id, settings: { port: 2022 } });
+    await app.hosts.saveGroup({
+      name: "Child",
+      parent: parent.id,
+      settings: { port: 2022, forwardAgent: false },
+    });
     const child = app.hosts.getSnapshot().view.groups.find((g) => g.name === "Child")!;
     await app.hosts.saveHost({ id: web, label: "web", address: "web.test", group: child.id });
     app.openHostTools(web, true);
@@ -256,6 +308,15 @@ describe("Terminal settings in the dialog", () => {
     await expect.element(dialog.getByText("Inherited from Parent: operator")).toBeVisible();
     await expect.element(dialog.getByText("Inherited from Child: 2022")).toBeVisible();
     const port = dialog.getByRole("textbox", { name: /^Port/u });
+    const identity = dialog.getByRole("combobox", { name: "Identity from the vault" });
+    expect(identity.element().querySelector("option:checked")?.textContent).toBe(
+      "Inherited from Parent: Saved identity",
+    );
+    await dialog.getByText("Session", { exact: true }).click();
+    const forwarding = dialog.getByRole("combobox", { name: "Forward the SSH agent (ssh -A)" });
+    expect(forwarding.element().querySelector("option:checked")?.textContent).toBe(
+      "Inherited from Child: Off",
+    );
     await port.fill("65536");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
     await expect.element(port).toHaveAttribute("aria-invalid", "true");
@@ -266,6 +327,9 @@ describe("Terminal settings in the dialog", () => {
     await port.fill("3022");
     await dialog.getByRole("combobox", { name: "Group", exact: true }).selectOptions(parent.id);
     await expect.element(port).toHaveValue("3022");
+    expect(forwarding.element().querySelector("option:checked")?.textContent).toBe(
+      "Inherited from Parent: On",
+    );
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
     await expect.element(dialog.getByRole("button", { name: "Edit host" })).toBeVisible();
     expect(app.hosts.getSnapshot().view.hosts.find((h) => h.id === web)).toMatchObject({

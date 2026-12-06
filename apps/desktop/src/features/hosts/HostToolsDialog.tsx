@@ -9,7 +9,7 @@ import type { AnswerSpec, HostLinkClient, PromptKind } from "@/ipc/index.ts";
 import { Dialog } from "@/design/Dialog.tsx";
 import type { InventoryView, PreflightClient } from "@/ipc/preflight.ts";
 
-import { HostForm } from "./HostEditor.tsx";
+import { HostForm, inheritedConnection } from "./HostEditor.tsx";
 import { describeLink } from "./HostLinkStatus.tsx";
 import { isProd } from "./hosts-store.ts";
 import { rescanReason } from "./inventory-store.ts";
@@ -186,6 +186,10 @@ export function HostToolsDialog({
   const [section, setSection] = useState<Section>("Hosts");
   const [message, setMessage] = useState("");
   const host = view.hosts.find((item) => item.id === target);
+  const identity = host?.settings.identity
+    ? (vault.identities.find((item) => item.id === host.settings.identity)?.name ??
+      "Saved identity")
+    : inheritedConnection(view.groups, host?.group ?? "", vault.identities).identity;
   const missing = Boolean(target) && !host;
   const listed = shell.hosts
     .orderedHosts()
@@ -388,10 +392,7 @@ export function HostToolsDialog({
                       </>
                     )}
                     <dt>Identity</dt>
-                    <dd>
-                      {vault.identities.find((identity) => identity.id === host.settings.identity)
-                        ?.name ?? (host.settings.identity ? "Saved identity" : "Host defaults")}
-                    </dd>
+                    <dd>{identity ?? "Host defaults"}</dd>
                   </dl>
                 )}
                 {host && (
