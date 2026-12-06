@@ -102,6 +102,11 @@ function cursorQueries(data: Uint8Array): number {
   return count;
 }
 
+interface PendingCompletion {
+  result?: Promise<boolean>;
+  follow: (() => void)[];
+}
+
 /** The completion list a pane shows, at the cursor's cell. */
 export interface CompletionState {
   items: Suggestion[];
@@ -288,8 +293,9 @@ export class TerminalController {
   #queryTail = new Uint8Array(0);
   readonly #mac: boolean;
   #integratedShell: string | undefined;
+  #accepting: PendingCompletion | undefined;
   #onAccept:
-    | ((data: string, valid: () => boolean, deliver: () => void, close: () => void) => void)
+    | ((data: string, valid: () => boolean, deliver: () => void) => Promise<boolean> | undefined)
     | undefined;
   #onInput: ((data: string) => void) | undefined;
   /** Whether the pane is on screen; what happens then is seen. */
@@ -729,11 +735,13 @@ export class TerminalController {
         if (raw.includes("\u0003")) this.cancelZmodem();
         return;
       }
-      this.#clearGhost();
-      this.#closeCompletion();
       const data = defusePaste(raw);
-      this.#noteTyping(data);
-      this.#checkFill();
+      if (!this.#accepting || data === "\u0003") {
+        this.#clearGhost();
+        this.#closeCompletion();
+        this.#noteTyping(data);
+        this.#checkFill();
+      }
       // Wheel scrolling and Alt+click send arrow keys worked out from this
       // pane's screen; they mean nothing in another. Pastes that require
       // confirmation — and any input typed behind them while pending — hold
@@ -756,7 +764,9 @@ export class TerminalController {
     this.terminal.onBinary((data) => {
       if (!this.#inputLocked()) {
         this.#used = true;
-        this.#input.push({ kind: "bytes", data: binaryStringToBytes(data) });
+        const send = () => this.#input.push({ kind: "bytes", data: binaryStringToBytes(data) });
+        if (this.#accepting) this.#accepting.follow.push(send);
+        else send();
       }
     });
   }
@@ -965,7 +975,11 @@ export class TerminalController {
   /** Hears what the user types here, for broadcast input. */
   setInputListener(
     listener: ((data: string) => void) | undefined,
-    accept?: (data: string, valid: () => boolean, deliver: () => void, close: () => void) => void,
+    accept?: (
+      data: string,
+      valid: () => boolean,
+      deliver: () => void,
+    ) => Promise<boolean> | undefined,
   ): void {
     this.#onAccept = accept;
     this.#onInput = listener;
@@ -1121,7 +1135,7 @@ export class TerminalController {
   }
   #ghostKey(event: KeyboardEvent): boolean {
     const ghost = this.#ghost;
-    if (!ghost) return false;
+    if (!ghost || this.#accepting) return false;
     const plain = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
     const word =
       event.key === "ArrowRight" &&
@@ -1147,11 +1161,37 @@ export class TerminalController {
     event.preventDefault();
     return true;
   }
+  /** Later broadcast keys retain their original targets and depend on this suffix. */
+  get pendingCompletion(): Promise<boolean> | undefined {
+    return this.#accepting?.result;
+  }
+
   #acceptText(text: string, valid: () => boolean, close: () => void): void {
     if (this.#status.kind !== "running" || this.#inputLocked() || this.atSecretPrompt) return;
     const deliver = () => this.type(text);
-    if (this.#onAccept) this.#onAccept(text, valid, deliver, close);
-    else if (valid()) {
+    if (this.#accepting) return;
+    if (this.#onAccept) {
+      // Reserve before the source probe. Both the prompt mark and the editable
+      // line remain observable until the suffix reaches the original writer.
+      const pending: PendingCompletion = { follow: [] };
+      this.#accepting = pending;
+      const probe = this.#onAccept(text, () => this.#accepting === pending && valid(), deliver);
+      if (!probe) {
+        this.#accepting = undefined;
+        return;
+      }
+      const prompt = this.#marks.promptMarker;
+      pending.result = probe.then(
+        (sent) => sent && this.#accepting === pending && this.#marks.promptMarker === prompt,
+        () => false,
+      );
+      void pending.result.then((sent) => {
+        if (this.#accepting !== pending) return;
+        this.#accepting = undefined;
+        if (sent || pending.follow.length) close();
+        if (sent) for (const send of pending.follow) send();
+      });
+    } else if (valid()) {
       this.#onInput?.(text);
       deliver();
       close();
@@ -1227,7 +1267,7 @@ export class TerminalController {
   /** The keys the list takes while it shows; `true` when one was taken. */
   #completionKey(event: KeyboardEvent): boolean {
     const open = this.#completion;
-    if (!open) return false;
+    if (!open || this.#accepting) return false;
     if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return false;
     const plain = !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
     if (plain && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
@@ -1413,6 +1453,7 @@ export class TerminalController {
   interrupt(): void {
     if (this.#inputLocked() || this.#automatic?.claimed || (this.#automatic && !this.#input.idle))
       return;
+    if (!this.#automatic) this.#accepting = undefined;
     const delivery = this.#claimDelivery();
     this.#used = true;
     this.#clearPasteQueue();
@@ -1437,6 +1478,10 @@ export class TerminalController {
    */
   type(data: string, options?: { paste?: boolean; broadcast?: boolean }): void {
     if (this.#inputLocked() || this.#automatic?.claimed || (this.#automatic && !data)) return;
+    if (this.#accepting && !this.#automatic) {
+      this.#accepting.follow.push(() => this.type(data, options));
+      return;
+    }
     const delivery = this.#claimDelivery();
     if (!TERMINAL_REPLY.test(data)) this.#used = true;
     // Broadcast keys and snippets type on the line as the user's own do.
@@ -2211,6 +2256,7 @@ export class TerminalController {
       return;
     }
     this.#disposed = true;
+    this.#accepting = undefined;
     this.#stopSuggestions?.();
     this.#clearGhost();
     this.#suggestCache = undefined;
@@ -2640,6 +2686,7 @@ export class TerminalController {
   #setStatus(status: TerminalStatus): void {
     this.#status = status;
     if (status.kind !== "running") {
+      this.#accepting = undefined;
       this.#clearGhost();
       this.#suggestCache = undefined;
     }

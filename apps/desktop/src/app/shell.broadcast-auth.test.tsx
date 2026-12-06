@@ -293,6 +293,59 @@ describe("broadcast at authentication prompts", () => {
     expect(peer).not.toHaveBeenCalled();
   });
 
+  it.each(["same", "redrawn"] as const)(
+    "orders source and peer bytes across a delayed completion probe (prompt %s)",
+    async (prompt) => {
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const writes = new Map<number, string[]>();
+      const sessions: SessionClient = {
+        async open(spec, size, events) {
+          const stream = await fakeSessions.open(spec, size, events);
+          const bytes: string[] = [];
+          writes.set(stream.id, bytes);
+          stream.write = async (data) => {
+            bytes.push(data);
+          };
+          stream.writeAutomatic = async (data) => {
+            bytes.push(data);
+            return { kind: "allowed" };
+          };
+          return stream;
+        },
+      };
+      let waiting = false;
+      const { app, one, two } = await twoPanes(
+        async () => {
+          waiting = true;
+          await held;
+          return { kind: "allowed" };
+        },
+        { sessions },
+      );
+      app.workspace.focusPane(paneIds(app.workspace.activeTab!.root)[0]!);
+      broadcastTab(app);
+      await write(one, "\r\n\x1b]133;A\x07$ \x1b]133;B\x07git sta");
+      expect(await one.complete()).toBe(true);
+      one.acceptCompletion(one.getCompletion()!.items.findIndex((item) => item.name === "status"));
+      expect(waiting).toBe(true);
+      one.terminal.input("x");
+      one.terminal.input("\r");
+      expect(writes.get(one.sessionId!)?.join("")).toBe("");
+      if (prompt === "redrawn") await write(one, "\r\n\x1b]133;A\x07$ \x1b]133;B\x07git sta");
+      release();
+      const complete = () =>
+        prompt === "redrawn"
+          ? app.automaticInput.getSnapshot().some((row) => row.action === "Completion")
+          : writes.get(two.sessionId!)?.join("") === "tus x\r";
+      await vi.waitFor(() => expect(complete()).toBe(true));
+      for (const pane of [one, two])
+        expect(writes.get(pane.sessionId!)?.join("")).toBe(prompt === "same" ? "tus x\r" : "");
+    },
+  );
+
   it.each([false, true])(
     "orders completion before later peer input and discards it on source replacement (recovered=%s)",
     async (recovered) => {

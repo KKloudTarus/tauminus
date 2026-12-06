@@ -789,8 +789,8 @@ export class AppShell {
         });
         controller.setInputListener(
           (data) => this.#broadcastFrom(paneId, data),
-          (data, valid, deliver, close) => {
-            if (!this.#acceptTarget(paneId, true)) return;
+          (data, valid, deliver) => {
+            if (!this.#acceptTarget(paneId, true)) return undefined;
             const { reached, paused } = this.#reachOf(paneId);
             const route = this.#inputRoute(paneId, paused ? [] : reached, true);
             const sourceAdmission = this.automaticInput.send(
@@ -800,9 +800,7 @@ export class AppShell {
               () => valid() && this.#acceptTarget(paneId, true),
             );
             this.#route(paneId, data, { ...route, sourceAdmission });
-            void sourceAdmission.then((sent) => {
-              if (sent && route.sourceSession === controller.sessionId) close();
-            });
+            return sourceAdmission;
           },
         );
         // A secret typed into a session that went away ends with it: the next
@@ -1762,6 +1760,8 @@ export class AppShell {
   }
 
   #inputRoute(from: PaneId, peers: readonly PaneId[], acceptance = false): Route {
+    const source = this.workspace.terminal(from);
+    const pending = source?.pendingCompletion;
     return {
       peers: new Map(
         peers.map((pane) => [
@@ -1773,7 +1773,8 @@ export class AppShell {
         ]),
       ),
       sourceMembership: this.broadcast.membership(from),
-      sourceSession: this.workspace.terminal(from)?.sessionId,
+      sourceSession: source?.sessionId,
+      ...(pending ? { sourceAdmission: pending } : {}),
       acceptance,
     };
   }
