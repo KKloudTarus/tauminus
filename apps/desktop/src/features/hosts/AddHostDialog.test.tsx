@@ -1329,6 +1329,41 @@ describe("Add host, closed while it reads who signs in", () => {
     expect(savedHosts(made)).toEqual([]);
   });
 
+  it("closes by no means while a replacement it sent runs, as that try may write the key", async () => {
+    const opened: (() => void)[] = [];
+    const made = await setup({
+      wrap: (client) => ({
+        ...client,
+        test: async (host, limits, replace, ask) => {
+          if (replace) await new Promise<void>((resolve) => opened.push(resolve));
+          return client.test(host, limits, replace, ask);
+        },
+      }),
+    });
+    await open(made);
+    await quick("vinh@changed.test");
+    await connectButton().click();
+    await button("Replace saved key and continue").click();
+    // The replacement is sent: it may write the key from now on.
+    await expect.poll(() => opened.length).toBe(1);
+    const cancel = button("Cancel");
+    await expect.element(cancel).toHaveAttribute("aria-disabled", "true");
+    await expect.element(cancel).toHaveAccessibleDescription("Replacing the saved key");
+    // A click on it, which Playwright would wait out, does nothing.
+    cancel.element().dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await userEvent.keyboard("{Escape}");
+    await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
+    await settle();
+    expect(made.closed).toEqual([]);
+    await expect
+      .element(button("Replace saved key and continue"))
+      .toHaveAttribute("aria-busy", "true");
+    for (const go of opened) go();
+    // The replacement ends and saves the host it tried; the dialog closes then.
+    await expect.poll(() => savedHosts(made).map((h) => h.label)).toEqual(["changed"]);
+    expect(made.closed).toEqual(["closed"]);
+  });
+
   it("keeps a changed key on screen until its replacement ends, so none goes on behind Connection", async () => {
     const held = heldLogin();
     const made = await setup({ wrap: held.wrap });

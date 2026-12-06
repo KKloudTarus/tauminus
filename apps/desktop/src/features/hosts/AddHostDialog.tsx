@@ -140,6 +140,10 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
   const [verify, setVerify] = useState<Verify>();
   const [failure, setFailure] = useState<Failure>();
   const [busy, setBusy] = useState<string>();
+  // A replacement try may write the new key from the moment it is sent until
+  // it ends: nothing closes the dialog in that time, as a closed dialog
+  // cannot take the write back.
+  const [replacing, setReplacing] = useState(false);
   const [asking, setAsking] = useState<Asking>();
   const [advanced, setAdvanced] = useState(
     () => form.jump !== "" || form.options !== "" || importedCommand(host) !== undefined,
@@ -284,8 +288,11 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     const checked = await ready();
     if (!checked || mine !== attempt.current) return;
     setBusy(`Connecting to ${targetOf(checked.login)}…`);
+    setReplacing(replace !== null);
     try {
-      const result = await shell.hosts.test(draft, limitsOf(form), replace, ask(mine));
+      const result = await shell.hosts
+        .test(draft, limitsOf(form), replace, ask(mine))
+        .finally(() => setReplacing(false));
       if (mine !== attempt.current) return;
       if (result.kind === "hostKeyChanged") {
         setVerify({ kind: "changed", view: result });
@@ -364,12 +371,19 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
     body = <ChangedKey view={view} />;
     // Once Replace is pressed, Back waits for the try to end: leaving now
     // would let it replace the key and save the host behind Connection.
+    // Cancel waits too once the try is sent, as it may write the key.
     footer = (
       <>
         <Button disabled={busy !== undefined} reason="Replacing the saved key" onClick={back}>
           Back
         </Button>
-        <Button variant="primary" data-autofocus onClick={close}>
+        <Button
+          variant="primary"
+          data-autofocus
+          disabled={replacing}
+          reason="Replacing the saved key"
+          onClick={close}
+        >
           Cancel
         </Button>
         <Button
@@ -447,8 +461,10 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
           ? "Connect, verify its identity, and save what you changed."
           : "Connect over SSH, check the environment, then open it as a host."
       }
-      dirty={dirty}
-      onClose={close}
+      dirty={dirty && !replacing}
+      onClose={() => {
+        if (!replacing) close();
+      }}
       footer={footer}
     >
       <div ref={content} className="relative">
