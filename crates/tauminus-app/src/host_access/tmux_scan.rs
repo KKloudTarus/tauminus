@@ -403,6 +403,8 @@ pub(super) enum Wire {
     /// `-S` on the default socket: never creates a socket directory. The
     /// locale is C, so tmux's own messages read as documented.
     Listing,
+    /// One server version, including when an older server retains the client's stdout.
+    Version,
     /// `-L default`: creates the socket directory, for the one command that
     /// may start a server.
     Starting,
@@ -432,7 +434,17 @@ pub(super) fn tmux_command<'a>(
 /// Lists the running default server's version, in the same private socket directory as a
 /// session scan. Query the server directly, including when it has no sessions.
 pub(crate) fn server_version_request() -> ExecRequest {
-    let mut request = tmux_request(Wire::Listing, ["display-message", "-p", "#{version}"]);
+    // On 3.1c, list-commands can expand a global format without a pane, but
+    // invoking it directly starts a temporary server. if-shell requires a live one.
+    let mut request = tmux_request(
+        Wire::Version,
+        [
+            "if-shell",
+            "-F",
+            "1",
+            "list-commands -F '#{?#{==:#{command_list_name},list-sessions},#{version},}'",
+        ],
+    );
     request.live_only = true;
     request
 }
@@ -478,6 +490,15 @@ fn tmux_request<'a>(wire: Wire, args: impl IntoIterator<Item = &'a str>) -> Exec
     let script = match wire {
         Wire::Listing => {
             format!(r#"uid=$(id -u) || exit 125; {GUARD} exec tmux -S "$d/default" "$@" 2>&1"#)
+        }
+        Wire::Version => {
+            // A pre-3.2 server can retain the stdout fd sent by a newer client.
+            // Finish on the client's status even when its pipe stays open at the peer.
+            format!(
+                r#"uid=$(id -u) || exit 125; {GUARD}
+{{ tmux -S "$d/default" "$@" 2>&1; printf '\n#status %s\n' "$?"; }} |
+awk '/^#status [0-9]+$/ {{ done=1; status=$2; exit }} NF {{ print }} END {{ exit done ? status : 125 }}'"#
+            )
         }
         // The client's own terminal is read once, and written in place of
         // @TTY@ in the arguments that name it, so what the server writes goes
@@ -736,6 +757,77 @@ mod tests {
         for text in ["", "3.3a\n3.4\n", "version unknown"] {
             assert!(read_server_version(&reply(text, Some(0))).is_none());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_query_reads_a_live_empty_server_and_leaves_an_absent_socket_alone() {
+        use std::io::ErrorKind;
+        use std::process::Stdio;
+        use std::time::Duration;
+        use tokio::process::Command;
+        use tokio::time::timeout;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let binary = match Command::new("tmux").arg("-V").output().await {
+            Err(error) if error.kind() == ErrorKind::NotFound => return,
+            result => result.unwrap(),
+        };
+        assert!(binary.status.success());
+        let binary = String::from_utf8(binary.stdout).unwrap();
+        let version = binary.trim().strip_prefix("tmux ").unwrap();
+        let query = async || {
+            let request = server_version_request();
+            let mut cmd = Command::new(&request.argv[0]);
+            cmd.args(&request.argv[1..]).envs(request.env);
+            for name in request.env_remove {
+                cmd.env_remove(name);
+            }
+            // A freshly upgraded client may be querying an older, still-running server.
+            if let Some(path) = std::env::var_os("TAUMINUS_TEST_TMUX_CLIENT_PATH") {
+                cmd.env("PATH", path);
+            }
+            let out = timeout(
+                Duration::from_secs(3),
+                cmd.env("TMUX_TMPDIR", dir).kill_on_drop(true).output(),
+            )
+            .await;
+            out.map(|out| {
+                let out = out.unwrap();
+                read_server_version(&reply(
+                    std::str::from_utf8(&out.stdout).unwrap(),
+                    out.status.code(),
+                ))
+            })
+        };
+        assert!(matches!(query().await, Ok(Some(ServerVersion::Stopped))));
+        assert_eq!(dir.read_dir().unwrap().count(), 0);
+        let run = async |args: &[&str]| {
+            let ok = Command::new("tmux")
+                .args(args)
+                .env_remove("TMUX")
+                .env("TMUX_TMPDIR", dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .status()
+                .await
+                .unwrap();
+            assert!(ok.success(), "{args:?}");
+        };
+        run(&["-f", "/dev/null", "new-session", "-d", "-s", "last"]).await;
+        let active = query().await;
+        run(&["set-option", "-s", "exit-empty", "off"]).await;
+        run(&["kill-session", "-t", "last"]).await;
+        let empty = query().await;
+        run(&["kill-server"]).await;
+        for state in [active, empty] {
+            assert!(
+                matches!(state, Ok(Some(ServerVersion::Running(s))) if s == version),
+                "the client must return the live server's version {version} without waiting for pipe EOF"
+            );
+        }
+        assert!(matches!(query().await, Ok(Some(ServerVersion::Stopped))));
     }
 
     #[test]
