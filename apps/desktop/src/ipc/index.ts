@@ -82,7 +82,13 @@ export {
   fromSpec as settingFromSpec,
   toSpec as settingToSpec,
 } from "./settings.ts";
-export type { UpdatesClient, UpdateView } from "./updates.ts";
+export type {
+  ReadyUpdateView,
+  UpdateCheckView,
+  UpdatesClient,
+  UpdateStatusView,
+  UpdateView,
+} from "./updates.ts";
 export {
   type GitBranchView,
   type GitClient,
