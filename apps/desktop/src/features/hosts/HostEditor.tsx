@@ -29,6 +29,14 @@ export type Editing =
 
 const FIELD = "field";
 
+/**
+ * A problem with one field. Each failed save sets a new object, so the
+ * section that holds the field opens again even when the message repeats.
+ */
+interface FieldError {
+  readonly message: string;
+}
+
 /** `a, b ,c` → `["a", "b", "c"]`; blank → `undefined`, meaning inherit. */
 function list(text: string): string[] | undefined {
   const items = text
@@ -391,7 +399,7 @@ export function HostForm({
   const [startup, setStartup] = useState(saved.startup);
   const [error, setError] = useState<string | undefined>();
   const [forwardError, setForwardError] = useState<RuleError | undefined>();
-  const [envError, setEnvError] = useState<string | undefined>();
+  const [envError, setEnvError] = useState<FieldError | undefined>();
   const shown = hostFieldsFor(protocol);
   const [saving, setSaving] = useState(false);
   const [groupDirty, setGroupDirty] = useState(false);
@@ -449,7 +457,7 @@ export function HostForm({
       fields.session,
     );
     if (typeof withOptions === "string") {
-      setEnvError(withOptions);
+      setEnvError({ message: withOptions });
       return;
     }
     setSaving(true);
@@ -761,7 +769,7 @@ function GroupForm({
   const [session, setSession] = useState(() => sessionFields(group?.settings));
   const [error, setError] = useState<string | undefined>();
   const [portError, setPortError] = useState(false);
-  const [envError, setEnvError] = useState<string | undefined>();
+  const [envError, setEnvError] = useState<FieldError | undefined>();
   const portId = useId();
   const [saving, setSaving] = useState(false);
   const draft = JSON.stringify([
@@ -788,7 +796,7 @@ function GroupForm({
     }
     const withOptions = withSession({ ...group?.settings, identity: identity || null }, session);
     if (typeof withOptions === "string") {
-      setEnvError(withOptions);
+      setEnvError({ message: withOptions });
       return;
     }
     setSaving(true);
@@ -1100,8 +1108,11 @@ function SessionFields({
   >;
   /** The host's protocol; a group leaves it out. */
   protocol?: ProtocolSpec;
-  /** A line `withSession` could not read; it shows under the field, opened and focused. */
-  envError?: string | undefined;
+  /**
+   * A line `withSession` could not read; it shows under the field, and each
+   * failed save opens the section and focuses the field.
+   */
+  envError?: FieldError | undefined;
 }) {
   const shown = sessionSettingsFor(protocol);
   const detailsRef = useRef<HTMLDetailsElement>(null);
@@ -1213,7 +1224,7 @@ function SessionFields({
             </Field>
             {envError && (
               <p id={envErrorId} role="alert" className="mb-2 text-error">
-                {envError}
+                {envError.message}
               </p>
             )}
             {inheritedEnv.length > 0 && (

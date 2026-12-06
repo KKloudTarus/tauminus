@@ -62,7 +62,8 @@ export type RuleField = "label" | "port" | "bind" | "toHost" | "toPort";
 
 /**
  * The first problem `rulesToSave` found: the rule's index, its field, and
- * what to say there.
+ * what to say there. Each call returns a new object, so a form that keys an
+ * effect on it reveals the field again after every failed save.
  */
 export interface RuleError {
   readonly index: number;

@@ -573,6 +573,15 @@ describe("EditorDialog", () => {
     const rule = screen.getByRole("alert");
     await expect.element(rule).toHaveTextContent("Give rule 1 a name");
     expect(sectionOf(rule.element())).toBe("Port forwarding (1)");
+
+    // Closed with the same error showing: the next Save opens it again.
+    const name = screen.getByLabelText("Rule name");
+    await screen.getByText("Port forwarding (1)", { exact: true }).click();
+    await expect.element(name).not.toBeVisible();
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.element(name).toBeVisible();
+    await expect.element(name).toHaveFocus();
+    await expect.element(screen.getByRole("alert")).toHaveTextContent("Give rule 1 a name");
     await screen.getByRole("button", { name: "Remove rule" }).click();
     expect(screen.getByRole("alert").query()).toBeNull();
   });
@@ -658,7 +667,47 @@ describe("EditorDialog", () => {
     await expect.element(env).toHaveAttribute("aria-invalid", "true");
     await expect.element(env).toHaveFocus();
     expect(sectionOf(alert.element())).toBe("Session");
+
+    // Closed with the same error showing: the next Save opens it again.
+    await session.click();
+    // Hidden fields leave the accessibility tree, so the role locator finds none.
+    await expect.poll(() => env.query()).toBeNull();
+    await screen.getByRole("button", { name: "Save" }).click();
+    await expect.element(env).toBeVisible();
+    await expect.element(env).toHaveFocus();
     expect(closed).toBe(false);
+  });
+
+  it("opens a group's Session section again on each failed save", async () => {
+    const store = new HostsStore(fakeHosts());
+    await store.load();
+    const screen = await render(
+      <EditorDialog
+        store={store}
+        editing={{ kind: "group", group: undefined }}
+        onClose={() => {}}
+      />,
+    );
+    await screen.getByLabelText("Name").fill("Ops");
+    const session = screen.getByText("Session", { exact: true });
+    const env = screen.getByRole("textbox", { name: /^Environment variables/u });
+    await session.click();
+    await env.fill("BROKEN");
+    // Collapse, then Save with the same bad line: the section opens every time.
+    const collapseAndSave = async () => {
+      await session.click();
+      // Hidden fields leave the accessibility tree, so the role locator finds none.
+      await expect.poll(() => env.query()).toBeNull();
+      await screen.getByRole("button", { name: "Save" }).click();
+      await expect.element(env).toBeVisible();
+      await expect.element(env).toHaveFocus();
+      await expect
+        .element(screen.getByRole("alert"))
+        .toHaveTextContent('"BROKEN" is not NAME=value');
+    };
+    await collapseAndSave();
+    await collapseAndSave();
+    expect(store.getSnapshot().view.groups).toHaveLength(0);
   });
 
   it("shows a group's bad port at its field", async () => {

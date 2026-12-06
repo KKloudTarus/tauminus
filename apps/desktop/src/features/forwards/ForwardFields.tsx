@@ -28,8 +28,9 @@ const KINDS: { kind: ForwardKindSpec; name: string; hint: string }[] = [
 
 /**
  * A host's forwarding rules in the host editor. `error` is the problem
- * `rulesToSave` found; it shows at the field it names, and opens the section
- * and focuses that field.
+ * `rulesToSave` found; it shows at the field it names. Each failed save
+ * passes a new one, which opens the section and focuses that field again,
+ * even after the section was closed with the same problem showing.
  */
 export function ForwardFields({
   rows,

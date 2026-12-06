@@ -63,6 +63,11 @@ describe("rulesToSave", () => {
     });
     expect(Array.isArray(rulesToSave([{ ...good, port: "0" }]))).toBe(true);
   });
+
+  it("returns a new problem on every call", () => {
+    const rows = [{ ...ruleRow(local), label: "" }];
+    expect(rulesToSave(rows)).not.toBe(rulesToSave(rows));
+  });
 });
 
 describe("opensToNetwork", () => {
