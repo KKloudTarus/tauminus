@@ -332,6 +332,28 @@ export const commands = {
 	agentResume: (key: AgentKeyView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_resume", { key })),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
+	/**
+	 *  What the host has of the guard helper and of its broker. Reads the host and
+	 *  changes nothing on it.
+	 */
+	guardHelperStatus: (hostId: string) => typedError<GuardHelperStatusView, CommandError>(__TAURI_INVOKE("guard_helper_status", { hostId })),
+	/**
+	 *  Installs the helper on the host, after the user's yes. The dialog's offer
+	 *  comes back as the request: the host and the account are read again and the
+	 *  install runs only if they are what the user saw.
+	 */
+	guardHelperInstall: (request: InstallRequestView) => typedError<GuardInstallResultView, CommandError>(__TAURI_INVOKE("guard_helper_install", { request })),
+	/**
+	 *  Answers a call that waits for the user. The reply is written only if the
+	 *  request names a call of the live run under the revision it was held under.
+	 */
+	guardReply: (reply: GuardReplyView) => typedError<null, CommandError>(__TAURI_INVOKE("guard_reply", { reply })),
+	/**
+	 *  Streams the calls that wait for the user: those waiting now, then each new
+	 *  one once, and the end of each. A window that falls behind is dropped and
+	 *  subscribes again.
+	 */
+	guardApprovals: (onEvent: Channel<GuardApprovalEventView>) => typedError<null, CommandError>(__TAURI_INVOKE("guard_approvals", { onEvent })),
 	/**  The current workspace; empty when none was saved. */
 	workspaceLoad: () => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_load")),
 	/**  Named snapshots, including previously imported workspaces, in saved order. */
@@ -1010,6 +1032,24 @@ export type AnswerSpec = { kind: "trustHostKey"; remember: boolean } | { kind: "
 
 export type ApplyModeSpec = "now" | "apply" | "newSessions" | "reconnect" | "restart";
 
+/**  A call that waits for the user, once. */
+export type ApprovalView = {
+	hostId: string,
+	/**
+	 *  The channel run and the broker's request id: a call is named by the two,
+	 *  and a run number is never used twice.
+	 */
+	run: string,
+	id: string,
+	/**  The policy revision the call was held under. */
+	revision: string,
+	agent: string,
+	session: string | null,
+	cwd: string,
+	command: string,
+	findings: FindingView[],
+};
+
 export type AuthMethodSpec = "agent" | "publicKey" | "keyboardInteractive" | "password";
 
 /**
@@ -1034,6 +1074,16 @@ export type BranchSnapshot = {
 	maxPathBytes: number,
 	maxPathsBytes: number,
 };
+
+export type BrokerStateView = 
+/**  No broker runs for the host. */
+{ state: "none" } | { state: "starting" } | { state: "live" } | 
+/**  The channel ended; the next try is after a wait. */
+{ state: "waiting"; reason: string } | 
+/**  A retry cannot cure it. */
+{ state: "needsAttention"; reason: string } | 
+/**  The host cannot run a broker until the user acts. */
+{ state: "blocked"; reason: string };
 
 /**  One opened folder of the folder browser. */
 export type BrowseView = {
@@ -1397,6 +1447,11 @@ export type FillOfferView = {
 	login: string,
 };
 
+export type FindingView = {
+	rule: string,
+	command: string,
+};
+
 /**
  *  A trigger that fired: rule `rule` matched line `line` first from
  *  `start` to `end`. `text` is the line with secrets of a known shape
@@ -1703,6 +1758,17 @@ export type GroupView = {
 	settings: SettingsSpec,
 };
 
+export type GuardActionView = "install" | "update" | "retry";
+
+export type GuardApprovalEventView = { kind: "request"; approval: ApprovalView } | 
+/**  A call the view showed is over, with the sentence for the dialog. */
+{ kind: "withdrawn"; hostId: string; run: string; id: string; reason: string } | 
+/**
+ *  The subscription ended: the backend dropped it because the view fell
+ *  behind. Subscribing again gives the calls that wait, once more.
+ */
+{ kind: "closed" };
+
 /**
  *  What a verdict asks of the user, from least to most. On a host tagged
  *  `prod`, `highImpact` and `unread` ask for the typed host name; the
@@ -1710,12 +1776,41 @@ export type GroupView = {
  */
 export type GuardClass = "clean" | "ask" | "unread" | "highImpact";
 
+export type GuardDecisionView = "allow" | "deny";
+
 export type GuardFinding = {
 	/**  A stable rule name such as `recursive-delete`. */
 	rule: string,
 	reason: string,
 	/**  The command as the shell would run it, at most 200 characters. */
 	command: string,
+};
+
+export type GuardHelperStatusView = {
+	hostId: string,
+	helper: HelperStateView,
+	broker: BrokerStateView,
+};
+
+export type GuardInstallResultView = {
+	installed: boolean,
+	/**
+	 *  A fixed id: `installed`, `rejected`, `corrupted`, `noExec`, `checkFailed`,
+	 *  `unsafe` or `failed`.
+	 */
+	kind: string,
+	message: string,
+};
+
+/**  The reply of the user to one call that waits. */
+export type GuardReplyView = {
+	hostId: string,
+	/**  The run and request id the approval named, as it gave them. */
+	run: string,
+	id: string,
+	/**  The policy revision the approval named. */
+	revision: string,
+	decision: GuardDecisionView,
 };
 
 /**  The prod guard's settings on a host or group. */
@@ -1742,6 +1837,14 @@ export type GuardVerdict = {
 	 */
 	class: GuardClass,
 };
+
+export type HelperStateView = { state: "installed"; path: string; version: string } | 
+/**
+ *  Agents are unavailable on the host: `reason` says why in words and `code`
+ *  is a fixed id. `action` is what the user can do, and `offer` is the
+ *  install that action confirms.
+ */
+{ state: "unavailable"; code: string; reason: string; action: GuardActionView | null; offer: InstallOfferView | null };
 
 /**  A Herdr terminal's name, and the space its label names. */
 export type HerdrOriginView = {
@@ -2026,6 +2129,24 @@ export type InspectorSpec = {
 
 export type InstallEvent = { kind: "step"; index: number; total: number; command: string } | { kind: "log"; line: string };
 
+/**  What the dialog of **Install helper** shows and confirms. */
+export type InstallOfferView = {
+	version: string,
+	sha256: string,
+	size: number,
+	account: string,
+	path: string,
+	steps: string[],
+	/**  The host name to type, when the guard is on for the host. */
+	confirmName: string | null,
+	/**
+	 *  Decimal digits: a revision may pass what a JSON number holds exactly in
+	 *  every reader, and a view never does arithmetic on it.
+	 */
+	policyRevision: string,
+	update: boolean,
+};
+
 export type InstallPlanView = {
 	operation: DependencyActionView,
 	sessions: string[],
@@ -2039,6 +2160,17 @@ export type InstallPlanView = {
 	commands: string[],
 	confirmName: string | null,
 	expiresMs: number | null,
+};
+
+/**  What the user confirmed in the dialog: the offer as it was shown. */
+export type InstallRequestView = {
+	hostId: string,
+	version: string,
+	sha256: string,
+	account: string,
+	path: string,
+	policyRevision: string,
+	confirmName: string | null,
 };
 
 export type InstallStatusView = {

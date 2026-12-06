@@ -567,3 +567,27 @@ fn unregistering_withdraws_the_calls_of_the_agent() {
         "expected nothing"
     );
 }
+
+#[test]
+fn a_snapshot_carries_the_revision_the_flag_and_at_most_401_patterns() {
+    use tauminus_domain::{Pattern, Policy, PolicyRevision};
+    let pattern = |text: String| Pattern::parse(&text).unwrap();
+    let policy = |allow: usize, deny: usize, active: bool| Policy {
+        active,
+        allow: (0..allow).map(|n| pattern(format!("ls dir{n}"))).collect(),
+        deny: (0..deny).map(|n| pattern(format!("*rm{n}*"))).collect(),
+        prod: true,
+        revision: PolicyRevision::new(7).unwrap(),
+    };
+    let small = crate::guard_broker::Snapshot::from_policy(&policy(2, 1, false));
+    assert_eq!(small.revision, 7);
+    assert!(!small.active);
+    assert_eq!(small.allow, ["ls dir0", "ls dir1"]);
+    assert_eq!(small.deny, ["*rm0*"]);
+    // Past the cap the allow patterns come first and the deny patterns fill
+    // what is left: 401 in all.
+    let big = crate::guard_broker::Snapshot::from_policy(&policy(300, 300, true));
+    assert_eq!((big.allow.len(), big.deny.len()), (300, 101));
+    let huge = crate::guard_broker::Snapshot::from_policy(&policy(500, 10, true));
+    assert_eq!((huge.allow.len(), huge.deny.len()), (401, 0));
+}

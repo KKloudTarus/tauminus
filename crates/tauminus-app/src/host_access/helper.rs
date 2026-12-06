@@ -5,7 +5,8 @@
 //! journal streamed (ADR 0037, ADR 0045).
 //!
 //! Installing the helper is a user action of its own (ADR 0045, "Installing
-//! and checking the version") and is not here. This module only uses a helper
+//! and checking the version") and is not here: it is
+//! `guard_broker::HelperInstaller`. This module only uses a helper
 //! that an install put in the one place the ADR names, and only after it
 //! checked it:
 //!

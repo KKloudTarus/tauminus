@@ -107,9 +107,7 @@ pub use self::ports::{
     BrokerTransport, Bundled, ConsentRecord, ExpectedHelper, GuardRecords, HelperSource,
     MAX_HELPER_BYTES, OpenError, PolicyError, PolicySource, RecordError, RunOutcome, Target,
 };
-pub use self::run::{
-    GuardBroker, GuardDeps, RegisterError, ReplyError, StartResult, backoff,
-};
+pub use self::run::{GuardBroker, GuardDeps, RegisterError, ReplyError, StartResult, backoff};
 
 /// Why agents are unavailable on a guarded host, with the action that cures it.
 /// Every message is fixed text: nothing the host said is in it.
@@ -156,6 +154,27 @@ pub enum Action {
 }
 
 impl Unavailable {
+    /// A fixed id of the reason, for a view to branch on.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::NoLink => "no-link",
+            Self::WindowsHost => "windows-host",
+            Self::UnsupportedTarget => "unsupported-target",
+            Self::NoExec => "no-exec",
+            Self::UnsafeFolder => "unsafe-folder",
+            Self::PathNotPlain => "path-not-plain",
+            Self::NoBundledHelper => "no-bundled-helper",
+            Self::NotInstalled => "not-installed",
+            Self::TooOld { .. } => "too-old",
+            Self::CheckFailed => "check-failed",
+            Self::Starting => "starting",
+            Self::BrokerLost(_) => "broker-lost",
+            Self::NeedsAttention(_) => "needs-attention",
+            Self::NoPolicy => "no-policy",
+        }
+    }
+
     /// The sentence the launcher shows: why, in plain words.
     #[must_use]
     pub fn message(&self) -> String {

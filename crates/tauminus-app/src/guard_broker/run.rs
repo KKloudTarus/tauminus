@@ -218,6 +218,12 @@ impl GuardBroker {
         }
     }
 
+    /// Where the broker of `host` is, `None` when it has none.
+    #[must_use]
+    pub fn state(&self, host: &HostId) -> Option<BrokerState> {
+        self.hub.state_of(host)
+    }
+
     /// The hosts that have a broker, live or not.
     #[must_use]
     pub fn hosts(&self) -> Vec<HostId> {

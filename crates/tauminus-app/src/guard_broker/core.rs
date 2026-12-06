@@ -74,6 +74,35 @@ pub struct Snapshot {
     pub deny: Vec<String>,
 }
 
+impl Snapshot {
+    /// The snapshot of a host's policy: the allow patterns first, then the deny
+    /// patterns, at most [`MAX_WIRE_PATTERNS`](super::wire::MAX_WIRE_PATTERNS) in
+    /// all. A host with more than 400 patterns flags every line unread, so the
+    /// patterns past the 401st change no verdict (ADR 0045, "Wire framing"). O(p).
+    #[must_use]
+    pub fn from_policy(policy: &tauminus_domain::Policy) -> Self {
+        let room = super::wire::MAX_WIRE_PATTERNS;
+        let allow: Vec<String> = policy
+            .allow
+            .iter()
+            .take(room)
+            .map(|pattern| pattern.as_str().to_owned())
+            .collect();
+        let deny = policy
+            .deny
+            .iter()
+            .take(room - allow.len())
+            .map(|pattern| pattern.as_str().to_owned())
+            .collect();
+        Self {
+            revision: policy.revision.get(),
+            active: policy.active,
+            allow,
+            deny,
+        }
+    }
+}
+
 /// The identity of a held call, for a reply: the run it was held in and the
 /// broker's request id. A run number is never reused in a process, so an id
 /// of a closed run names nothing.
